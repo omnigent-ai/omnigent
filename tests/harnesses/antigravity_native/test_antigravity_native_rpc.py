@@ -1,7 +1,7 @@
 """Tests for the native Antigravity (agy) connect-RPC client.
 
 No live agy is launched here. The OS seams (``lsof`` / ``pgrep``) are
-monkeypatched, except for a stand-in process named ``agy`` that checks real
+monkeypatched, except for stand-in CLI processes that check real
 ``pgrep`` matching. The HTTP layer is driven through ``httpx.MockTransport`` so
 each RPC's URL / headers / body shape is asserted without a real socket.
 """
@@ -37,6 +37,7 @@ _LSOF_TWO_PORTS = (
 )
 
 _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
+_HOMEBREW_AGY_EXECUTABLE = "/opt/homebrew/Caskroom/antigravity-cli/1.2.3,456/antigravity"
 
 
 @pytest.fixture(autouse=True)
@@ -85,9 +86,15 @@ def _write_launch_log(directory: Path, pid: int, port: int, process: Mock) -> Pa
     return path
 
 
+@pytest.mark.parametrize("executable", ["/bin/agy", _HOMEBREW_AGY_EXECUTABLE], ids=["agy", "cask"])
 def test_authenticated_discovery_without_socket_attribution(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, authenticated_agy: dict[int, Mock]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authenticated_agy: dict[int, Mock],
+    executable: str,
 ) -> None:
+    args = authenticated_agy[102].cmdline()[1:]
+    authenticated_agy[102].cmdline = lambda: [executable, *args]
     for pid, port in [(101, 52548), (102, 52550)]:
         _write_launch_log(tmp_path / str(pid), pid, port, authenticated_agy[pid])
     monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
@@ -104,19 +111,18 @@ def test_authenticated_discovery_without_socket_attribution(
         return httpx.Response(200, json={"metadata": {"rootConversationId": owner}})
 
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(respond))
-    monkeypatch.setattr(rpc, "_pane_pid", lambda *_: 101)
-    monkeypatch.setattr(rpc, "_agy_pid_in_pane_subtree", lambda pid: pid)
-    assert rpc.discover_language_server_port(101) == 52548
+    monkeypatch.setattr(rpc, "_pane_pid", lambda *_: 102)
+    assert rpc.discover_language_server_port(102) == 52550
     assert (
         rpc.resolve_cold_start_agy_rpc_port(tmux_socket=tmp_path / "tmux.sock", tmux_target="main")
-        == 52548
+        == 52550
     )
     assert rpc.resolve_language_server_port(_CONVERSATION_ID) == 52550
     assert rpc._csrf_token_for_port(52549) is None
     assert set(seen) == {(52548, "first"), (52550, "second")}
 
 
-@pytest.mark.parametrize("invalid", ["wrong-pid", "stale", "dead", "shared", "symlink"])
+@pytest.mark.parametrize("invalid", ["wrong-pid", "stale", "dead", "shared", "symlink", "desktop"])
 def test_launch_log_cannot_bind_stale_or_untrusted_ports(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -134,10 +140,17 @@ def test_launch_log_cannot_bind_stale_or_untrusted_ports(
         process.is_running = lambda: False
     elif invalid == "shared":
         path.parent.chmod(0o755)
+    elif invalid == "desktop":
+        args = process.cmdline()[1:]
+        process.cmdline = lambda: [
+            "/Applications/Antigravity.app/Contents/MacOS/antigravity",
+            *args,
+        ]
     else:
         target = path.with_suffix(".target")
         path.rename(target)
         path.symlink_to(target)
+    assert rpc._logged_rpc_ports(101) == []
     assert rpc._csrf_token_for_port(52548) is None
 
 
@@ -371,7 +384,15 @@ def test_unreadable_process_does_not_leak_another_token(
     assert "sensitive-token" not in caplog.text
 
 
-@pytest.mark.parametrize("args", [["/bin/agy"], ["/bin/other", "/bin/agy", "--csrf_token=wrong"]])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["/bin/agy"],
+        ["/bin/other", "/bin/agy", "--csrf_token=wrong"],
+        ["/bin/other", _HOMEBREW_AGY_EXECUTABLE, "--csrf_token=wrong"],
+        ["/usr/local/bin/antigravity", "--csrf_token=wrong"],
+    ],
+)
 def test_legacy_or_unrelated_process_has_no_token(
     authenticated_agy: dict[int, Mock], args: list[str]
 ) -> None:
@@ -936,22 +957,25 @@ def test_list_agy_pids_skips_supervisors_and_finds_child(
         300: ["/usr/local/bin/agy-helper"],
         400: ["agy", "--csrf_token=user"],
         500: ["/bin/sh", "/tmp/slow-agy/agy"],
+        600: ["/bin/sh", _HOMEBREW_AGY_EXECUTABLE],
+        700: ["/Applications/Antigravity.app/Contents/MacOS/antigravity"],
+        800: ["/usr/local/bin/antigravity"],
+        900: [_HOMEBREW_AGY_EXECUTABLE],
     }
     monkeypatch.setattr(
-        subprocess, "run", lambda *a, **kw: _completed("100\n200\n300\n400\n500\n")
+        subprocess, "run", lambda *a, **kw: _completed("\n".join(map(str, commands)))
     )
     monkeypatch.setattr(
         rpc.psutil, "Process", lambda pid: SimpleNamespace(cmdline=lambda: commands[pid])
     )
     monkeypatch.setattr(rpc, "_child_pids", lambda pid: [200] if pid == 100 else [])
-    assert rpc._list_agy_pids() == [200, 400]
+    assert rpc._list_agy_pids() == [200, 400, 900]
     assert rpc._agy_pid_in_pane_subtree(100) == 200
 
 
 @pytest.mark.posix_only
-@pytest.mark.parametrize("argv0", ["agy", "/opt/vendor-bin/agy"])
-def test_list_agy_pids_finds_agy_outside_a_bin_directory(argv0: str) -> None:
-    """A user's agy started from a shell has the bare ``agy`` argv0 that pgrep must match."""
+@pytest.mark.parametrize("argv0", ["agy", "/opt/vendor-bin/agy", _HOMEBREW_AGY_EXECUTABLE])
+def test_list_agy_pids_finds_cli_with_pgrep(argv0: str) -> None:
     sleeper = subprocess.Popen([argv0, "60"], executable=shutil.which("sleep"))
     try:
         assert sleeper.pid in rpc._list_agy_pids()
@@ -997,11 +1021,9 @@ def test_list_agy_pids_falls_back_to_proc_on_pgrep_timeout(
     assert rpc._list_agy_pids() == [9999]
 
 
-def test_list_agy_pids_from_proc_matches_bin_agy(
+def test_list_agy_pids_from_proc_matches_cli_executables(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The /proc scan matches executables named ``agy`` and skips everything else."""
-
     def _write(pid: str, argv: list[str]) -> None:
         proc_dir = tmp_path / pid
         proc_dir.mkdir()
@@ -1014,10 +1036,13 @@ def test_list_agy_pids_from_proc_matches_bin_agy(
     _write("666", ["/usr/local/bin/agy-helper"])
     _write("777", ["agy", "--gemini_dir=/tmp/session"])  # started from a shell → matches
     _write("888", ["/bin/sh", "/tmp/slow-agy/agy"])  # script shim → skipped
+    _write("900", ["/opt/Custom Prefix/Caskroom/antigravity-cli/2.0-beta/antigravity"])
+    _write("901", ["/opt/Caskroom/antigravity/2.0-beta/antigravity"])
+    _write("902", ["/opt/Caskroom/antigravity-cli/2.0-beta/bin/antigravity"])
     (tmp_path / "not-a-pid").mkdir()  # non-numeric entry → skipped
 
     monkeypatch.setattr(rpc, "_PROC_FS", str(tmp_path))
-    assert sorted(rpc._list_agy_pids_from_proc()) == [111, 333, 777]
+    assert sorted(rpc._list_agy_pids_from_proc()) == [111, 333, 777, 900]
 
 
 def test_list_agy_pids_from_proc_skips_empty_cmdline(
