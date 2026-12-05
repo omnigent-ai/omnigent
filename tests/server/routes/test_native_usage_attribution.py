@@ -16,9 +16,11 @@ import json
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
+from omnigent.entities.conversation import Conversation
 from omnigent.errors import OmnigentError
 from omnigent.llms.context_window import ModelPricing
 from omnigent.runtime.policies.builder import load_session_usage
@@ -643,12 +645,21 @@ class _UsageTree:
     grandchild: str
 
 
-def _seed_usage_tree(store: SqlAlchemyConversationStore) -> _UsageTree:
-    root = store.create_conversation(title="root", agent_id=_AGENT_ID)
-    mid = store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
-    sibling = store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
-    leaf = store.create_conversation(kind="sub_agent", parent_conversation_id=mid.id)
-    grandchild = store.create_conversation(kind="sub_agent", parent_conversation_id=leaf.id)
+def _seed_usage_tree(
+    store: SqlAlchemyConversationStore, ids: _UsageTree | None = None
+) -> _UsageTree:
+    """Seed the tree, reusing *ids* (as an imported session keeps them) when given."""
+
+    def create(name: str, **kwargs: Any) -> Conversation:
+        return store.create_conversation(
+            conversation_id=getattr(ids, name) if ids is not None else None, **kwargs
+        )
+
+    root = create("root", title="root", agent_id=_AGENT_ID)
+    mid = create("mid", kind="sub_agent", parent_conversation_id=root.id)
+    sibling = create("sibling", kind="sub_agent", parent_conversation_id=root.id)
+    leaf = create("leaf", kind="sub_agent", parent_conversation_id=mid.id)
+    grandchild = create("grandchild", kind="sub_agent", parent_conversation_id=leaf.id)
     # Powers of two give every subtree a unique total, so summing the wrong
     # subtree (sibling included, grandchild dropped) changes the number.
     for conv, cost, tokens in (
@@ -872,6 +883,54 @@ async def test_hidden_cost_marks_every_event_of_a_flush_burst(
     assert {e.get("context_tokens") for e in usage_events} >= {11, 22}
     assert all(e.get("cost_hidden") is True for e in usage_events), usage_events
     assert all("total_cost_usd" not in e for e in usage_events), usage_events
+
+
+@pytest.mark.asyncio
+async def test_workspaces_sharing_tree_ids_each_settle_their_own_badges(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two workspaces holding the same tree ids (an imported session) roll up apart.
+
+    However their flushes interleave, each workspace's badges settle on its
+    own totals, published in that workspace.
+    """
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.server.routes import sessions as sessions_facade
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    published: list[tuple[int, dict]] = []
+
+    class _WorkspaceRecorder:
+        def publish(self, session_id: str, event: dict) -> None:
+            if event.get("type") == "session.usage":
+                published.append((current_workspace_id(), event))
+
+    monkeypatch.setattr(sessions_facade, "session_stream", _WorkspaceRecorder())
+    store = SqlAlchemyConversationStore(db_uri)
+    with workspace_scope(1):
+        tree = _seed_usage_tree(store)
+    with workspace_scope(2):
+        _seed_usage_tree(store, ids=tree)
+
+    for workspace_id, cost in ((1, 4.5), (2, 6.0), (1, 5.0)):
+        with workspace_scope(workspace_id):
+            await _flush(store, tree.leaf, {"cumulative_cost_usd": cost})
+
+    def latest(workspace_id: int) -> dict[str, float]:
+        return _latest_costs([e for w, e in published if w == workspace_id])
+
+    # leaf = own + grandchild 16; mid adds 2; root adds 1 + sibling 8.
+    settled = {
+        1: {tree.leaf: 21.0, tree.mid: 23.0, tree.root: 32.0},
+        2: {tree.leaf: 22.0, tree.mid: 24.0, tree.root: 33.0},
+    }
+    with suppress(AssertionError):
+        await poll_until_async(
+            lambda: {1: latest(1), 2: latest(2)} == settled, timeout_s=budget(10)
+        )
+    assert {1: latest(1), 2: latest(2)} == settled
 
 
 @pytest.mark.asyncio
