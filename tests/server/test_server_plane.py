@@ -83,7 +83,10 @@ def test_verify_policy_refuses_missing_schema_without_writes(tmp_path, boundary)
         lambda conn, cursor, statement, *a: statements.append(statement),
     )
     try:
-        with pytest.raises(RuntimeError, match="requires a ready"):
+        with pytest.raises(
+            RuntimeError,
+            match=r"prepared by an all server; run `omnigent server` once with the default plane",
+        ):
             if boundary == "primary":
                 utils._initialize_or_verify_schema(engine, uri, schema_policy="verify")
             elif boundary == "conversation":
@@ -219,7 +222,9 @@ def test_project_plane_does_not_initialize_a_database(
     uri = f"sqlite:///{tmp_path / 'unprepared.db'}"
     engine = _create_engine(uri)
     try:
-        with pytest.raises(RuntimeError, match=r"project plane.*ready|project.*prepared"):
+        with pytest.raises(
+            RuntimeError, match=r"ready database prepared by an all server; run `omnigent server`"
+        ):
             _initialize_or_verify_schema(engine, uri, schema_policy="verify")
         assert sa.inspect(engine).get_table_names() == []
     finally:
@@ -274,7 +279,7 @@ def test_project_plane_skips_other_schema_entrypoints(
 
     if entrypoint == "retry":
         monkeypatch.setattr(utils, "_run_migrations", forbid)
-        with pytest.raises(RuntimeError, match="project plane requires a ready database"):
+        with pytest.raises(RuntimeError, match="This server requires a ready database"):
             utils.run_migrations_with_retry(
                 f"sqlite:///{tmp_path / 'unprepared.db'}", schema_policy="verify"
             )
@@ -284,7 +289,7 @@ def test_project_plane_skips_other_schema_entrypoints(
         uri = f"sqlite:///{tmp_path / 'conversation.db'}"
         engine = utils._create_engine(uri)
         try:
-            with pytest.raises(RuntimeError, match="project plane requires a ready conversation"):
+            with pytest.raises(RuntimeError, match="This server requires a ready conversation"):
                 SqlAlchemyConversationStore(
                     db_uri, conversation_storage_location=uri, schema_policy="verify"
                 )
@@ -314,7 +319,7 @@ def test_project_plane_verifies_conversation_fts_without_writes(
                 db_uri, conversation_storage_location=uri, schema_policy="verify"
             )
         else:
-            with pytest.raises(RuntimeError, match="project plane requires a ready conversation"):
+            with pytest.raises(RuntimeError, match="This server requires a ready conversation"):
                 SqlAlchemyConversationStore(
                     db_uri, conversation_storage_location=uri, schema_policy="verify"
                 )
@@ -339,7 +344,7 @@ def test_project_plane_checks_existing_database_revision(
         if matching:
             utils._initialize_or_verify_schema(engine, uri, schema_policy="verify")
         else:
-            with pytest.raises(RuntimeError, match="project plane requires a ready database"):
+            with pytest.raises(RuntimeError, match="This server requires a ready database"):
                 utils._initialize_or_verify_schema(engine, uri, schema_policy="verify")
         assert utils._get_current_db_revision(engine) == revision
         assert sa.inspect(engine).get_table_names() == ["alembic_version"]

@@ -870,8 +870,9 @@ def _initialize_or_verify_schema(
         head = _get_head_db_revision(db_uri)
         if current != head:
             raise RuntimeError(
-                "The project plane requires a ready database prepared by an all or session "
-                f"server (found revision {current!r}, expected {head!r})"
+                "This server requires a ready database prepared by an all server; "
+                "run `omnigent server` once with the default plane "
+                f"(found revision {current!r}, expected {head!r})"
             )
         return
 
@@ -1563,8 +1564,9 @@ def _verify_conversation_schema(engine: Engine) -> None:
     missing = required - set(inspect(engine).get_table_names())
     if missing:
         raise RuntimeError(
-            "The project plane requires a ready conversation database prepared by an all "
-            f"or session server (missing tables: {', '.join(sorted(missing))})"
+            "This server requires a ready conversation database prepared by an all server; "
+            "run `omnigent server` once with the default plane "
+            f"(missing tables: {', '.join(sorted(missing))})"
         )
 
 
