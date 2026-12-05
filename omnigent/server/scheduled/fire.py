@@ -903,16 +903,23 @@ async def _run_fire_for_task(
     the legacy caller logs them, and persistent dispatch leaves the claimed run
     for recovery.
     """
+    from omnigent.factory.slack_trigger import factory_target
+
+    target = factory_target(task.prompt)
+    factory = getattr(deps.app_state, "factory", None)
+    if target is not None and factory is not None and not factory.may_be_enabled():
+        await recorder.finish(
+            "skipped",
+            error="Factory is disabled; this run was skipped.",
+            error_code="factory_disabled",
+        )
+        return
     # A deleted / rotated owner registration fires nothing — managed or
     # connected — and disables the task.
     start_fire_stage("owner_identity")
     if await _owner_is_deleted(deps, task):
         await _disable_for_deleted_owner(deps, task, recorder)
         return
-    from omnigent.factory.slack_trigger import factory_target
-
-    target = factory_target(task.prompt)
-    factory = getattr(deps.app_state, "factory", None)
     preflight = getattr(factory, "slack_manager_preflight", None)
     if (
         target is not None
@@ -923,7 +930,7 @@ async def _run_fire_for_task(
         await recorder.check()
         problem = await asyncio.to_thread(preflight, deps.scheduled_task_store, task, target)
         if problem is not None:
-            _logger.warning("scheduled fire: Slack manager %s paused: %s", task.id, problem)
+            _logger.warning("scheduled fire: Slack manager %s did not run: %s", task.id, problem)
             await recorder.finish(
                 "skipped", error=problem, error_code="factory_slack_binding_unavailable"
             )

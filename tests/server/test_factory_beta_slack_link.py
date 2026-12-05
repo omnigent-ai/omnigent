@@ -563,6 +563,8 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
         "missing-session",
         "offline-host",
         "failed-update",
+        "edit-before-pause",
+        "edit-before-restore",
         "lost-binding",
     ],
 )
@@ -611,7 +613,13 @@ async def test_manager_drift_is_visible_and_repairable(
         tasks.update(task_id, prompt=task.prompt.replace(CHANNEL, "C0OTHER"))
     elif drift == "new-mode":
         tasks.update(task_id, session_mode="new")
-    elif drift in ("missing-session", "offline-host", "failed-update"):
+    elif drift in (
+        "missing-session",
+        "offline-host",
+        "failed-update",
+        "edit-before-pause",
+        "edit-before-restore",
+    ):
         tasks.update(task_id, session_id=uuid.uuid4().hex)
         if drift == "offline-host":
             offline_host = uuid.uuid4().hex
@@ -645,11 +653,28 @@ async def test_manager_drift_is_visible_and_repairable(
         )
     visible = (await client.get(_links(project))).json()["data"][0]
     assert visible["manager_state"] == ("paused" if drift == "paused" else "needs_repair")
-    if drift == "failed-update":
+    if drift == "edit-before-pause":
+        update = tasks.update
+
+        def edit_before_pause(key: str, **fields: Any) -> Any:
+            if fields.get("state") == "paused":
+                update(key, prompt="The owner's changed instructions")
+            return update(key, **fields)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(tasks, "update", edit_before_pause)
+            failed = await client.post(f"{_links(project)}/{binding['id']}/repair")
+        assert failed.status_code == 409, failed.text
+        assert tasks.get(task_id).state == "active"
+        assert tasks.get(task_id).prompt == "The owner's changed instructions"
+        return
+    if drift in ("failed-update", "edit-before-restore"):
         update = tasks.update
 
         def refuse_configuration(task_id: str, **kwargs: Any) -> Any:
             if "prompt" in kwargs:
+                if drift == "edit-before-restore":
+                    update(task_id, prompt="The owner's changed instructions")
                 raise OmnigentError("Configuration failed", code=ErrorCode.CONFLICT)
             return update(task_id, **kwargs)
 
@@ -657,6 +682,11 @@ async def test_manager_drift_is_visible_and_repairable(
             fault.setattr(tasks, "update", refuse_configuration)
             failed = await client.post(f"{_links(project)}/{binding['id']}/repair")
         assert failed.status_code == 409, failed.text
+        if drift == "edit-before-restore":
+            assert "Configuration failed" in failed.text
+            assert tasks.get(task_id).state == "paused"
+            assert tasks.get(task_id).prompt == "The owner's changed instructions"
+            return
         assert tasks.get(task_id).state == "active"
         assert (await client.get(_links(project))).json()["data"][0][
             "manager_state"
@@ -1487,3 +1517,90 @@ async def test_reset_without_host_preserves_the_private_continuation(make: Any) 
     assert response.status_code == 409, response.text
     assert "Connect a host" in response.text
     assert tasks.get(previous.id) == previous
+
+
+@pytest.mark.asyncio
+async def test_manager_link_does_not_exhaust_a_one_worker_default_pool(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.budgets import budget
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    loop = asyncio.get_running_loop()
+    previous = loop._default_executor
+    assert previous is not None
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="manager-default-test")
+    loop.set_default_executor(pool)
+    try:
+        response = await asyncio.wait_for(_link(client, project), timeout=budget(10))
+        assert response.status_code == 200, response.text
+        task = app.state.scheduled_task_store.get(response.json()["manager_task_id"])
+        assert task.state == "active" and task.session_id is not None
+        path = f"/v1/scheduled-tasks/{task.id}"
+        tasks = app.state.scheduled_task_store
+        tasks.update(task.id, session_id=uuid.uuid4().hex)
+        repaired = await asyncio.wait_for(
+            client.post(f"{_links(project)}/{response.json()['id']}/repair"), timeout=budget(10)
+        )
+        assert repaired.status_code == 200, repaired.text
+        reset = await asyncio.wait_for(client.patch(path, json={"session_id": None}), budget(10))
+        assert reset.status_code == 200, reset.text
+        kept_session = tasks.get(task.id).session_id
+        update = tasks.update
+
+        def refuse_swap(key: str, **fields: Any) -> Any:
+            if fields.get("session_id") is not None:
+                raise OmnigentError("Reset failed", code=ErrorCode.CONFLICT)
+            return update(key, **fields)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(tasks, "update", refuse_swap)
+            failed = await asyncio.wait_for(
+                client.patch(path, json={"session_id": None}), budget(10)
+            )
+        assert failed.status_code == 409, failed.text
+        assert tasks.get(task.id).session_id == kept_session
+
+        import threading
+
+        prepared_ready, release = asyncio.Event(), threading.Event()
+        create = app.state.factory.slack_manager_create_session
+        unused = []
+
+        def prepare_then_wait(*args: Any) -> Any:
+            prepared = create(*args)
+            unused.append(prepared.session_id)
+            loop.call_soon_threadsafe(prepared_ready.set)
+            assert release.wait(budget(10))
+            return prepared
+
+        with monkeypatch.context() as fault:
+            fault.setattr(app.state.factory, "slack_manager_create_session", prepare_then_wait)
+            resetting = asyncio.create_task(client.patch(path, json={"session_id": None}))
+            try:
+                await asyncio.wait_for(prepared_ready.wait(), budget(10))
+                resetting.cancel()
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(resetting, budget(10))
+        assert tasks.get(task.id).session_id == kept_session
+        assert len(unused) == 1
+        assert app.state.factory.conversation_store.get_conversation(unused[0]) is None
+        assert app.state.permission_store.list_direct_for_session(unused[0], limit=2)[0] == []
+    finally:
+        loop.set_default_executor(previous)
+        # A failing control must release the blocked bridge and its queued store
+        # call, so the test reports a timeout instead of hanging during teardown.
+        pool._max_workers = 2
+        pool.submit(lambda: None)
+        await asyncio.to_thread(pool.shutdown, wait=True)
+    bridge_pool = app.state.factory.slack_manager_executor._executor
+    assert bridge_pool is not None
+    app.state.factory.close()
+    assert bridge_pool._shutdown
+    assert app.state.factory.slack_manager_executor._executor is None

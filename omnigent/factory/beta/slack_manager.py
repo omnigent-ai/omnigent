@@ -198,7 +198,7 @@ def pause_unbound_manager(
 ) -> str | None:
     """Pause an orphan before polling, using only its project and one binding read."""
     if not factory.enabled_for(task.user_id):
-        return None
+        return "Factory is disabled for this owner; this run was skipped."
     project_id, binding_id = target
     project = factory.project(project_id, refresh_gate=False)
     reason = "The Slack link or its project is no longer available; the manager is paused."
@@ -548,6 +548,8 @@ def _ensure_manager(
     binding = _link_json(binding_id, payload)
     task_id = payload.get("manager_task_id")
     task = tasks.get(task_id) if task_id else None
+    if task is not None:
+        _require_owner(task, project.user_id)
     session_id = _usable_manager_session(factory, task) if task is not None else None
     reserved = (
         task is None and task_id is not None and payload.get("created_manager_task_id") == task_id

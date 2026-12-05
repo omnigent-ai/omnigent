@@ -454,7 +454,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             else None
         )
         if saved_task is None:
-            found = await asyncio.to_thread(
+            found = await request.app.state.factory.slack_manager_executor.run(
                 ensure_manager, request.app.state.factory, caller.project, found["id"], agent_id
             )
         await sync_manager(request, found["manager_task_id"])
@@ -543,7 +543,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if key is None:
             raise _invalid("Give a binding id")
         agent_id = await manager_agent(request, caller)
-        found = await asyncio.to_thread(
+        found = await request.app.state.factory.slack_manager_executor.run(
             ensure_manager, request.app.state.factory, caller.project, key, agent_id
         )
         await sync_manager(request, found["manager_task_id"])

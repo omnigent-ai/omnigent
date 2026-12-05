@@ -42,7 +42,7 @@ async def test_runs_with_caller_context_on_its_own_threads_started_on_first_use(
         await executor.run(observe)
         watch.assert_called_once_with(executor._executor, thread_name_prefix="dedicated-test")
     finally:
-        executor._get_executor().shutdown(wait=True)
+        executor.close(wait=True)
 
 
 async def test_runs_while_the_default_executor_is_full() -> None:
@@ -56,4 +56,19 @@ async def test_runs_while_the_default_executor_is_full() -> None:
     finally:
         release.set()
         await default_job
-        executor._get_executor().shutdown(wait=True)
+        executor.close(wait=True)
+
+
+async def test_close_releases_the_pool_without_starting_unused_workers() -> None:
+    executor = DedicatedExecutor(max_workers=1, thread_name_prefix="dedicated-close-test")
+    executor.close()
+    assert executor._executor is None
+    assert await executor.run(lambda: 1) == 1
+    first = executor._executor
+    executor.close(wait=True)
+    assert first is not None and first._shutdown
+    assert executor._executor is None
+    assert await executor.run(lambda: 2) == 2
+    assert executor._executor is not first
+    executor.close(wait=True)
+    assert _pool_threads("dedicated-close-test") == []

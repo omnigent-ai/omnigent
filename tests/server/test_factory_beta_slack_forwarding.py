@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -202,9 +203,10 @@ async def test_early_gates_run_no_factory_query(manager: Any, condition: str) ->
             ) as fire_reads:
                 await fire.build_on_fire(deps, launch_dispatch=launch)(0, task.id)
                 await _drain()
-            if not ready:
+            if not ready or (targeted and not enabled):
                 assert launched == []
-                assert not fired.updates
+                if not ready:
+                    assert not fired.updates
                 assert not _beta_reads(fire_reads)
             else:
                 assert launched == [task.id]
@@ -1227,3 +1229,74 @@ async def test_manual_manager_bootstraps_then_association_resumes_it(
         await _drain()
         assert env.tasks.get(original.id).state == "paused"
         assert launches == [task_id, task_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["deployment", "owner"])
+async def test_disabled_factory_skips_only_managers_and_can_be_reenabled(
+    manager: Any, scope: str
+) -> None:
+    from omnigent.server.scheduled import fire
+    from tests.server.scheduled.test_fire import (
+        FakeAgentStore,
+        FakeHostRegistry,
+        FakeHostStore,
+        FakeScheduledTaskStore,
+        _deps,
+        _drain,
+        _FakeAgent,
+        _FakeHost,
+        _task,
+    )
+
+    env = manager
+    original = env.tasks.get(env.task_id)
+    task = _task(
+        id=original.id,
+        user_id=ALICE,
+        agent_id=original.agent_id,
+        prompt=original.prompt,
+        host_id="fire-host",
+        workspace="/workspace",
+    )
+    tasks = FakeScheduledTaskStore(rows={task.id: task})
+    deps = _deps(
+        tasks,
+        app_state=env.app.state,
+        agent_store=FakeAgentStore({task.agent_id: _FakeAgent(task.agent_id)}),
+        host_store=FakeHostStore({"fire-host": _FakeHost("fire-host", ALICE)}),
+        host_registry=FakeHostRegistry({"fire-host"}),
+    )
+    launched = []
+
+    async def launch(conv: Any, current: Any) -> None:
+        launched.append(current.id)
+
+    on_fire = fire.build_on_fire(deps, launch_dispatch=launch)
+    gate = "_may_be_enabled" if scope == "deployment" else "_enabled_for"
+    setattr(env.app.state.factory, gate, lambda *args: False)
+    with recorded_statements(
+        engines=[get_or_create_engine(env.db_uri), env.app.state.factory.beta._engine]
+    ) as statements:
+        await on_fire(task.workspace_id, task.id)
+        await _drain()
+    assert launched == []
+    assert tasks.get(task.id).state == "active"
+    assert not any(update.get("state") == "paused" for update in tasks.updates)
+    assert tasks.runs[-1]["status"] == "skipped"
+    assert statements == []
+
+    setattr(env.app.state.factory, gate, lambda *args: True)
+    await on_fire(task.workspace_id, task.id)
+    await _drain()
+    assert launched == [task.id]
+
+    setattr(env.app.state.factory, gate, lambda *args: False)
+    tasks._rows[task.id] = replace(task, prompt="Ordinary scheduled work")
+    with recorded_statements(
+        engines=[get_or_create_engine(env.db_uri), env.app.state.factory.beta._engine]
+    ) as statements:
+        await on_fire(task.workspace_id, task.id)
+        await _drain()
+    assert launched == [task.id, task.id]
+    assert statements == []

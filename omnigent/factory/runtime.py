@@ -77,6 +77,7 @@ from omnigent.stores.project_store.access import (
     ProjectAccessProvider,
 )
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
+from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -280,6 +281,9 @@ class FactoryRuntime:
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.slack_manager_tasks: Callable[[], Any] = lambda: None
         self.slack_manager_permissions: Any = None
+        self.slack_manager_executor = DedicatedExecutor(
+            max_workers=4, thread_name_prefix="factory-slack-manager"
+        )
         self.slack_manager_loop: asyncio.AbstractEventLoop | None = None
         self.slack_manager_create_session: (
             Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
@@ -1579,6 +1583,7 @@ class FactoryRuntime:
         # After the hook workers have stopped, and before the beta pool closes.
         if cost_buffer is not None:
             cost_buffer.close()
+        self.slack_manager_executor.close()
         beta = self._stores.get("beta")
         if beta is not None:
             beta.close()
