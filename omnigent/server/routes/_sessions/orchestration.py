@@ -168,6 +168,7 @@ from omnigent.server.bundles import (
     validate_agent_bundle,
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
+from omnigent.server.factory_turn_cap import enabled as _forwarded_caps_enabled
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.managed_hosts import (
@@ -231,6 +232,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _SUBAGENT_FORWARD_RECONNECT_WAIT_S,
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
+    _TURN_LEVEL_CAP_LABEL,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
@@ -433,6 +435,11 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_level_cap import (
+    continuation_level_cap,
+    has_level_cap,
+    refuse_capped_identity_session,
+)
 from omnigent.server.session_mcp_selection import (
     mcp_selection_for,
     session_mcp_services,
@@ -3517,6 +3524,7 @@ async def _persist_external_conversation_item(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
+    on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3542,6 +3550,7 @@ async def _persist_external_conversation_item(
             background_title_coordinator=background_title_coordinator,
             enabled=enabled,
             on_direct_input=on_direct_input,
+            on_input_receipt=on_input_receipt,
         )
     )
     try:
@@ -3580,6 +3589,7 @@ async def _persist_external_conversation_item_serialized(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
+    on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """
     Run :func:`_persist_external_conversation_item_unlocked` under the mirror lock.
@@ -3596,6 +3606,7 @@ async def _persist_external_conversation_item_serialized(
             background_title_coordinator=background_title_coordinator,
             enabled=enabled,
             on_direct_input=on_direct_input,
+            on_input_receipt=on_input_receipt,
         )
 
 
@@ -3608,6 +3619,7 @@ async def _persist_external_conversation_item_unlocked(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
+    on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3693,6 +3705,7 @@ async def _persist_external_conversation_item_unlocked(
             text,
             hold=True,
             claude_commands=native_agent is not None and native_agent.harness == "claude-native",
+            **({"report_ambiguity": True} if on_input_receipt is not None else {}),
         )
         drained = matched.matched
         match_method = matched.match_method
@@ -3890,6 +3903,15 @@ async def _persist_external_conversation_item_unlocked(
             response_id=persisted.response_id,
             match_method=match_method,
         )
+        if (
+            on_input_receipt is not None
+            and drained.stable_id is not None
+            and match_method in {"normalized_text", "attachment_normalized_text"}
+        ):
+            try:
+                await on_input_receipt(drained.stable_id)
+            except Exception:  # noqa: BLE001 - a failed receipt must retain the cap.
+                _logger.exception("Could not attribute a native input receipt; retaining its cap")
     for uncertain in uncertain_pending:
         cause_class = (
             "interrupted_or_lifecycle" if uncertain.interrupted else "reconciliation_ambiguity"
@@ -7934,6 +7956,7 @@ async def _forward_native_terminal_message(
     input_delivery: Mapping[str, object] | None = None,
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
+    factory_capped_input: bool = False,
 ) -> None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -7972,6 +7995,8 @@ async def _forward_native_terminal_message(
         input_delivery=input_delivery,
         agent_revision=agent_revision,
     )
+    if factory_capped_input:
+        event["factory_capped_input"] = True
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -9894,6 +9919,11 @@ async def _dispatch_session_event_to_runner_impl(
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
                 native_shell_authorized=native_shell_authorized,
+                factory_capped_input=(
+                    startup_input is not None
+                    and startup_input.factory_level_cap is not None
+                    and _forwarded_caps_enabled(startup_input.app, startup_input.user_id)
+                ),
             )
             forwarded = True
             if pending_id is not None:
@@ -10011,6 +10041,15 @@ def set_relay_host_offline_probe(probe: Callable[[str, str], Awaitable[bool]] | 
     """
     global _relay_turn_held_for_host
     _relay_turn_held_for_host = probe
+
+
+_relay_input_terminal_hook: Callable[..., Awaitable[None]] | None = None
+
+
+def set_relay_input_terminal_hook(hook: Callable[..., Awaitable[None]] | None) -> None:
+    """Install the optional feature reaction to an identity-linked input end."""
+    global _relay_input_terminal_hook
+    _relay_input_terminal_hook = hook
 
 
 async def _host_row_offline(
@@ -10881,6 +10920,22 @@ async def _relay_runner_stream_once(
                         continue
 
                     _record_native_input_lifecycle(session_id, event)
+                    if _relay_input_terminal_hook is not None and evt_type in {
+                        "response.completed",
+                        "response.failed",
+                        "response.cancelled",
+                        "response.incomplete",
+                        "input.native_turn_ended",
+                        "input.native_turn_candidate",
+                    }:
+                        try:
+                            await _relay_input_terminal_hook(
+                                session_id, event, conversation_store, runner_id
+                            )
+                        except Exception:  # noqa: BLE001 - failed cleanup must retain the cap.
+                            _logger.exception("Could not clear a forwarded input's cap")
+                    if evt_type in {"input.native_turn_ended", "input.native_turn_candidate"}:
+                        continue
 
                     # A failure for one queued input under its own response id leaves the
                     # tracked turn (still parked on its prompt) untouched.
@@ -13285,6 +13340,8 @@ async def _create_session_from_existing_agent(
         Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
     ) = None,
     identity_source_session_id: str | None = None,
+    continuation: Conversation | None = None,
+    level_cap: int | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -13331,11 +13388,20 @@ async def _create_session_from_existing_agent(
         function leaves that cleanup to it.
     :param identity_source_session_id: The verified agent session a server route
         starts a project identity's session for, when it isn't the creator above.
+    :param continuation: A native replacement's source, already authorized by the create route.
+    :param level_cap: The most the session may ever do in its project, below
+        *user_id*'s own level, such as ``LEVEL_EDIT``. Only server code passes it. It is
+        written as a server-internal label when the session is stored, and nothing
+        changes that label afterwards. A continuation of a capped session (a native
+        role's ``/clear``) keeps the lower of the two caps. An identity's session
+        can't have a cap.
     :returns: The newly created session snapshot, its conversation row, and
         the request body after project defaults were applied.
     :raises OmnigentError: 404 if no agent matches ``body.agent_id``;
         403/404 if ``parent_session_id`` or session-scoped ``agent_id``
-        fails authorization.
+        fails authorization or a continued session's cap can't be read;
+        400 for a cap other than Viewer
+        or Editor, or a cap on an identity's session.
     """
     from omnigent.server.routes._session_create_validation import (
         IdentitySessionTaken,
@@ -13357,14 +13423,25 @@ async def _create_session_from_existing_agent(
             permission_store=getattr(request.app.state, "permission_store", None),
         )
 
-    continuation = await authorize_role_continuation(
-        request,
-        body,
-        user_id=user_id,
-        conversation_store=conversation_store,
-        permission_store=permission_store,
-    )
+    if level_cap is not None:
+        from omnigent.factory.notifications import LEVEL_CAPS
+
+        if level_cap not in LEVEL_CAPS:
+            raise OmnigentError(
+                "A session can be capped only at Viewer or Editor", code=ErrorCode.INVALID_INPUT
+            )
+        refuse_capped_identity_session(getattr(body, "project_identity_id", None))
+    if continuation is None:
+        continuation = await authorize_role_continuation(
+            request,
+            body,
+            user_id=user_id,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        )
     if continuation is not None:
+        # A continuation replaces its source, so it keeps the source's cap.
+        level_cap = continuation_level_cap(continuation, level_cap)
         continuation_harness = await asyncio.to_thread(
             _resolve_harness, continuation, agent_store=agent_store, agent_cache=agent_cache
         )
@@ -13419,6 +13496,9 @@ async def _create_session_from_existing_agent(
                 raise OmnigentError(
                     "Role continuation source is no longer active", code=ErrorCode.CONFLICT
                 )
+    if level_cap is not None:
+        # Also an identity that a capped continuation would take over.
+        refuse_capped_identity_session(project_identity_id)
     # Set when another start of the same identity bound its session first.
     taken_by: str | None = None
     if (
@@ -13566,9 +13646,16 @@ async def _create_session_from_existing_agent(
         require_role_labels(body.labels)
         require_role_launch_flags(body.terminal_launch_args)
 
-    sandbox_profile = await prepare_profile(
-        request, body, user_id=user_id, inherited_session_id=body.parent_session_id
-    )
+    if continuation is not None and has_level_cap(continuation.labels):
+        from omnigent.server.sandbox_profile_launch import saved_profile
+
+        sandbox_profile = await saved_profile(
+            getattr(request.app.state, "sandbox_profiles", None), continuation.id, user_id=user_id
+        )
+    else:
+        sandbox_profile = await prepare_profile(
+            request, body, user_id=user_id, inherited_session_id=body.parent_session_id
+        )
     if sandbox_profile is not None and body.host_type == "managed":
         body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
 
@@ -13803,7 +13890,11 @@ async def _create_session_from_existing_agent(
 
     # Inherit runner affinity from the parent session so the child
     # is assigned to the same runner (sub-agent co-location).
-    inherited_runner_id: str | None = None
+    inherited_runner_id: str | None = (
+        continuation.runner_id
+        if continuation is not None and has_level_cap(continuation.labels)
+        else None
+    )
     if body.parent_session_id is not None:
         parent_conv = _parent_for_routing
         if parent_conv is not None:
@@ -14249,6 +14340,10 @@ async def _create_session_from_existing_agent(
     # racing the create must never return the row without it.
     if body.host_type == "managed" and body.requested_host_id is not None:
         initial_labels[REQUESTED_HOST_ID_LABEL_KEY] = body.requested_host_id
+    # The cap is stored with the row itself, so no read of the session ever finds it
+    # without its cap, and no turn ever runs without it.
+    if level_cap is not None:
+        initial_labels[_TURN_LEVEL_CAP_LABEL] = str(level_cap)
 
     snapshot_kwargs: dict[str, Any] = (
         {"inference_snapshot": inference_snapshot} if inference_snapshot is not None else {}
