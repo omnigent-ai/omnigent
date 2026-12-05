@@ -13,7 +13,7 @@ import pytest
 from omnigent.debug_logging import record_to_row
 from omnigent.harnesses.claude_native import bridge, forwarder
 from omnigent.harnesses.claude_native.failure_telemetry import claude_failure_context
-from omnigent.native.failure_telemetry import FailureContext
+from omnigent.native.failure_telemetry import FailureContext, failure_log_attributes
 
 
 @pytest.mark.parametrize(
@@ -913,9 +913,15 @@ async def test_explicit_transcript_api_error_is_observed_without_failing_session
         "uuid": "native-record",
         "sessionId": "native-session",
         "requestId": "native-request",
+        "timestamp": "2026-01-02T03:04:05.678Z",
         "request_id": "unqualified-record-request",
         "version": "2.0.0-test",
-        "message": {"role": "assistant", "model": "synthetic-model", "content": error_text},
+        "message": {
+            "id": "msg_synthetic",
+            "role": "assistant",
+            "model": "synthetic-model",
+            "content": error_text,
+        },
     }
     if block_count == 2:
         entry["message"]["content"] = [
@@ -988,6 +994,13 @@ async def test_explicit_transcript_api_error_is_observed_without_failing_session
     assert attrs["native_request_id"] == "native-request"
     assert attrs["native_error_request_id"] == "error-body-id"
     assert attrs["native_record_id"] == "native-record"
+    assert attrs["transcript_candidate_record_id"] == "native-record"
+    assert attrs["transcript_candidate_request_id"] == "native-request"
+    assert attrs["transcript_candidate_message_id"] == "msg_synthetic"
+    assert attrs["transcript_candidate_framework_response_id"] == items[0].response_id
+    assert float(attrs["transcript_candidate_origin_at"]) == 1767323045.678
+    assert attrs["transcript_candidate_origin_source"] == "native_record_timestamp"
+    assert "native_hook_prompt_id" not in attrs
     assert attrs["native_cli_version"] == "2.0.0-test"
     assert attrs["native_model"] == "synthetic-model"
     assert attrs["failure_decision"] == "observed"
@@ -1255,3 +1268,141 @@ def test_hook_inference_fields_are_parsed_before_display_truncation(tmp_path: Pa
     assert record.failure_context["provider_error_type"] == "invalid_request_error"
     assert record.failure_context["provider_error_param"] == "user"
     assert len(record.failure_context["native_error_message"]) == 1024
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected", "state"),
+    [
+        (
+            {"prompt_id": "11111111-1111-4111-8111-111111111111"},
+            "11111111-1111-4111-8111-111111111111",
+            "supplied_valid",
+        ),
+        ({}, None, "absent"),
+        ({"prompt_id": None}, None, "invalid"),
+        ({"prompt_id": True}, None, "invalid"),
+        ({"prompt_id": ""}, None, "invalid"),
+        ({"prompt_id": "native-user"}, None, "invalid"),
+    ],
+)
+def test_hook_prompt_provenance_uses_only_its_own_supplied_uuid(
+    tmp_path: Path, extra: dict[str, object], expected: str | None, state: str
+) -> None:
+    bridge.record_hook_event(
+        tmp_path, {"hook_event_name": "StopFailure", "session_id": "native-session", **extra}
+    )
+    (record,) = bridge.read_hook_events_since_with_position(tmp_path, 0).records
+    assert record.prompt_id == expected
+    assert record.prompt_id_state == state
+    context = forwarder._stop_failure_context(
+        record, session_id="conv_synthetic", parent_claude_session_ids={"native-session"}
+    )
+    assert context.get("native_hook_prompt_id") == expected
+    assert context["native_hook_prompt_id_state"] == state
+    assert context["native_hook_response_ownership"] == "unattested"
+
+
+@pytest.mark.parametrize(
+    "timestamp", [None, "not-a-time", "2026-01-02T03:04:05", 1767323045.678, True]
+)
+def test_candidate_origin_never_uses_receipt_time_or_a_naive_timestamp(
+    tmp_path: Path, timestamp: object
+) -> None:
+    path = tmp_path / "session.jsonl"
+    _append_transcript(
+        path,
+        {
+            "type": "assistant",
+            "uuid": "native-error",
+            "timestamp": timestamp,
+            "isApiErrorMessage": True,
+            "message": {"role": "assistant", "content": "Synthetic service error"},
+        },
+    )
+    _, _, items = bridge.read_transcript_items_since(path, 0, agent_name="test-agent")
+    assert items[0].failure_context["native_provenance_schema"] == 1
+    assert "transcript_candidate_origin_at" not in items[0].failure_context
+    assert "transcript_candidate_origin_source" not in items[0].failure_context
+
+
+@pytest.mark.asyncio
+async def test_hook_and_candidate_facts_survive_retry_without_attesting_ownership(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "session.jsonl"
+    bridge_dir = tmp_path / "bridge"
+    _append_transcript(
+        path,
+        {
+            "type": "user",
+            "uuid": "native-user",
+            "message": {"role": "user", "content": "Synthetic boundary"},
+        },
+        {
+            "type": "assistant",
+            "uuid": "native-error",
+            "requestId": "req_synthetic",
+            "timestamp": "2026-01-02T03:04:05.678Z",
+            "isApiErrorMessage": True,
+            "message": {
+                "id": "msg_synthetic",
+                "role": "assistant",
+                "content": "Synthetic service error",
+            },
+        },
+    )
+    bridge.record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "StopFailure",
+            "session_id": "native-session",
+            "prompt_id": "11111111-1111-4111-8111-111111111111",
+            "error": "server_error",
+        },
+    )
+    failures = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        event = json.loads(request.content)
+        if event["type"] == "external_session_status":
+            failures.append(event["data"])
+            return httpx.Response(503 if len(failures) == 1 else 204)
+        return httpx.Response(202, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        state = await _poll_transcript(
+            client,
+            bridge_dir,
+            forwarder.TranscriptForwardState(path, 0),
+            forwarder._ForwardDedupeState(),
+        )
+        restored = forwarder._read_forward_state(bridge_dir)
+        assert restored.api_error_context["transcript_candidate_origin_at"] == 1767323045.678
+        assert (
+            restored.api_error_context["transcript_candidate_framework_response_id"]
+            == state.current_response_id
+        )
+        for _ in range(2):
+            await _poll_hooks(
+                client,
+                bridge_dir,
+                forwarder.HookForwardState(0, 0),
+                forwarder._ForwardDedupeState(),
+                state.current_response_id,
+            )
+    assert len(failures) == 2 and failures[0] == failures[1]
+    context = failures[0]["failure_context"]
+    assert context["native_hook_prompt_id"] == "11111111-1111-4111-8111-111111111111"
+    assert context["native_hook_response_ownership"] == "unattested"
+    assert context["transcript_candidate_record_id"] == "native-error"
+    assert context["transcript_candidate_hook_ownership"] == "unattested"
+    assert context["transcript_error_context_state"] == "matched"
+    assert context["detail_source"] == "explicit_api_error"
+    assert context["native_record_id"] == "native-error"
+    assert failures[0]["failure_detail"] == "Synthetic service error"
+    assert failures[0]["response_id"] == state.current_response_id
+    attrs = failure_log_attributes(context)
+    assert attrs["native_hook_prompt_id"] == context["native_hook_prompt_id"]
+    assert float(attrs["transcript_candidate_origin_at"]) == 1767323045.678

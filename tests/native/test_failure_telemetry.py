@@ -158,3 +158,90 @@ def test_quoted_credentials_are_redacted_before_any_clipping(field: str) -> None
     value = 'password="first ' + "synthetic-credential-fragment " * 200 + '"'
     context = normalize_failure_context({field: value})
     assert context[field] == 'password="[REDACTED]"'
+
+
+@pytest.mark.parametrize(
+    "legacy", [{}, {"native_harness": "claude-native", "detail_source": "explicit_api_error"}]
+)
+def test_provenance_retention_preserves_every_legacy_log_attribute(
+    legacy: dict[str, object],
+) -> None:
+    provenance = {
+        "native_provenance_schema": 1,
+        "native_hook_prompt_id": "11111111-1111-4111-8111-111111111111",
+        "native_hook_prompt_id_state": "supplied_valid",
+        "native_hook_response_ownership": "unattested",
+        "transcript_candidate_record_id": "native-error",
+        "transcript_candidate_request_id": "req_synthetic",
+        "transcript_candidate_message_id": "msg_synthetic",
+        "transcript_candidate_framework_response_id": "resp_synthetic",
+        "transcript_candidate_origin_at": 1767323045.678,
+        "transcript_candidate_origin_source": "native_record_timestamp",
+        "transcript_candidate_hook_ownership": "unattested",
+    }
+    normalized = normalize_failure_context({**legacy, **provenance})
+    assert {key: normalized[key] for key in provenance} == provenance
+    attributes = failure_log_attributes({**legacy, **provenance})
+    assert {
+        key: value for key, value in attributes.items() if key not in provenance
+    } == failure_log_attributes(legacy)
+
+
+def test_provenance_rejects_invalid_identity_time_and_ownership_without_inference() -> None:
+    valid = {
+        "native_provenance_schema": 1,
+        "transcript_candidate_origin_at": 1767323045.678,
+        "transcript_candidate_origin_source": "native_record_timestamp",
+    }
+    assert normalize_failure_context(valid) == valid
+    for invalid_time in (None, True, "1767323045.678", -1, 0, float("nan"), float("inf")):
+        assert normalize_failure_context(
+            {**valid, "transcript_candidate_origin_at": invalid_time}
+        ) == {"native_provenance_schema": 1}
+    for source in (None, "hook_received", "forwarded"):
+        assert normalize_failure_context(
+            {**valid, "transcript_candidate_origin_source": source}
+        ) == {"native_provenance_schema": 1}
+    assert normalize_failure_context(
+        {
+            "native_provenance_schema": 1,
+            "transcript_candidate_origin_source": "native_record_timestamp",
+        }
+    ) == {"native_provenance_schema": 1}
+    for identity in (
+        None,
+        True,
+        3,
+        "",
+        "with space",
+        "with\ncontrol",
+        "x" * 257,
+        'password="synthetic secret"',
+    ):
+        for field in (
+            "native_hook_prompt_id",
+            "transcript_candidate_record_id",
+            "transcript_candidate_request_id",
+            "transcript_candidate_message_id",
+            "transcript_candidate_framework_response_id",
+        ):
+            assert normalize_failure_context({"native_provenance_schema": 1, field: identity}) == {
+                "native_provenance_schema": 1
+            }
+    for field in ("native_hook_response_ownership", "transcript_candidate_hook_ownership"):
+        assert normalize_failure_context({"native_provenance_schema": 1, field: "attested"}) == {
+            "native_provenance_schema": 1
+        }
+    without_source = {
+        key: value for key, value in valid.items() if key != "transcript_candidate_origin_source"
+    }
+    assert normalize_failure_context(without_source) == {"native_provenance_schema": 1}
+    for schema in (None, True, "1", 2):
+        assert normalize_failure_context({**valid, "native_provenance_schema": schema}) == {}
+    assert normalize_failure_context(
+        {
+            "native_provenance_schema": 1,
+            "native_hook_prompt_id": None,
+            "native_hook_prompt_id_state": "absent",
+        }
+    ) == {"native_provenance_schema": 1}
