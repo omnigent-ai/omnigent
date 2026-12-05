@@ -860,6 +860,22 @@ describe("a review of a repository folder", () => {
     expect(workspace.lists).toHaveLength(0);
   });
 
+  it("lists the workspace's last commit from the host too, where it serves snapshots", async () => {
+    const test = harness({ route: { state: "served", snapshots: true } });
+    test.setIntent("head");
+    test.owner.register(SESSION, consumer("surface"));
+    await settle();
+    expect(test.open(test.lists).map((list) => list.spec)).toEqual([LAST_COMMIT_SPEC]);
+    expect(test.snapshot().hostListsHead).toBe(true);
+
+    const older = harness({ route: { state: "served" } });
+    older.setIntent("head");
+    older.owner.register(SESSION, consumer("surface"));
+    await settle();
+    expect(older.lists).toHaveLength(0);
+    expect(older.snapshot().hostListsHead).toBe(false);
+  });
+
   it("drops what the branch point listed on Show uncommitted changes, and back", async () => {
     const test = harness({ repository: FOLDER });
     test.owner.register(SESSION, atFolder());

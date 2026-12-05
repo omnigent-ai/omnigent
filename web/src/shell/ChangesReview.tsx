@@ -1052,6 +1052,11 @@ function ChangesReviewAt({
             setChosenCommit({ oid: commit.oid, open: true });
             setCommitFocus({ target: "commit" });
           }}
+          // The host's snapshot of the working copy: its uncommitted changes, in Changes.
+          onChooseWorkingCopy={() => {
+            view.showLastCommit();
+            showSection("changes", false);
+          }}
         />
       )}
     </div>

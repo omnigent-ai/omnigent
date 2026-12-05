@@ -324,19 +324,22 @@ export function branchPointListingFrom(
   const expected = spec ? ComparisonKind.REVISIONS : ComparisonKind.BRANCH_POINT;
   if (base.kind !== expected || !base.base) return null;
   const headIsWorkingCopy = spec ? base.headIsWorkingCopy : true;
+  // Listed from a snapshot of the working copy: each file's head side is the snapshot's blob.
+  const snapshotCommit = headIsWorkingCopy ? base.snapshot?.commit || null : null;
   // The same commits name the same comparison; a newer listing of them replaces its files.
   // A worktree shares its commits with the workspace, so its folder is part of the name.
   const id = JSON.stringify([
     base.kind,
     base.base,
-    headIsWorkingCopy ? "" : base.head,
+    headIsWorkingCopy ? (snapshotCommit ?? "") : base.head,
     ...(repository ? [repository] : []),
   ]);
   const files = new Map<string, ComparedFile>();
   for (const file of response.files) {
     files.set(file.path, {
       baseObject: file.baseObject,
-      committedObject: headIsWorkingCopy ? null : (file.committed?.object ?? null),
+      committedObject:
+        headIsWorkingCopy && !snapshotCommit ? null : (file.committed?.object ?? null),
       deleted: file.status === ChangeStatus.DELETED,
       binary: file.binary,
       baseKind: ENTRY_KINDS[file.baseKind] ?? null,
@@ -349,7 +352,12 @@ export function branchPointListingFrom(
             : null,
     });
   }
-  remember(sessionId, id, { baseOid: base.base, headOid: base.head, files, repository });
+  remember(sessionId, id, {
+    baseOid: base.base,
+    headOid: snapshotCommit ?? base.head,
+    files,
+    repository,
+  });
   return {
     kind: "comparison",
     comparison: {
@@ -698,7 +706,8 @@ export const SHOWING_UNCOMMITTED = "Showing uncommitted changes";
 /** Whether the session's host serves Git comparisons: still asking, yes, or not yet. */
 export type WorkspaceGitRoute =
   | { state: "checking" }
-  | { state: "served" }
+  /** `snapshots`: the host lists the working copy from snapshot commits. */
+  | { state: "served"; snapshots?: boolean }
   | { state: "unserved" }
   /** Asking failed; asking again may help. */
   | { state: "unreachable"; message: string };

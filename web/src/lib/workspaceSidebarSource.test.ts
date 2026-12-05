@@ -37,6 +37,7 @@ const NOTHING_SERVED: WorkspaceSidebarApi = {
   searchText: unserved,
   resolveWorkingCopyBase: unserved,
   listWorkingCopyChanges: unserved,
+  servesWorkingCopySnapshots: () => Promise.resolve(false),
   readBaseFile: unserved,
   readLinkText: unserved,
   listRepositoryRefs: unserved,
