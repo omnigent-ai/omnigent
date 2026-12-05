@@ -16,6 +16,7 @@ from omnigent.db import utils as db_utils
 from omnigent.db.db_models import SqlProjectTicketEvent, workspace_scope
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import (
+    ACTOR_LEVEL_CAP_PAYLOAD_KEY,
     HANDOFF_PAYLOAD_KEY,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_HANDOFF_PENDING,
@@ -32,6 +33,7 @@ from omnigent.factory.ticket_store import (
     TicketStoreError,
     TicketValueTooLargeError,
 )
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 
@@ -527,20 +529,57 @@ def test_an_edit_chooses_its_change_from_the_locked_ticket(
             listing(project, after="x:y")
 
 
+def test_public_event_payload_filters_private_metadata_before_store_decoding() -> None:
+    payload = {
+        "text": "Ready for review",
+        ACTOR_LEVEL_CAP_PAYLOAD_KEY: LEVEL_EDIT,
+        HANDOFF_PAYLOAD_KEY: {"private": True},
+        ticket_store.BATCH_PAYLOAD_KEY: {"private": True},
+    }
+    event = ticket_store.TicketEvent(
+        workspace_id=0,
+        project_id="project",
+        ticket_id="ticket",
+        id="event",
+        position=0,
+        kind="comment",
+        actor=PERSON,
+        payload=payload,
+        created_at=0,
+        notification_state=NOTIFICATION_PENDING,
+    )
+    assert ACTOR_LEVEL_CAP_PAYLOAD_KEY in event.payload
+    assert ticket_store.public_event_payload(event) == {"text": "Ready for review"}
+    assert event.payload == payload and ACTOR_LEVEL_CAP_PAYLOAD_KEY in event.payload
+
+
 def test_events_take_consecutive_positions_and_count_comments(
     store: SqlAlchemyProjectTicketStore, project: str
 ) -> None:
     ticket = _create(store, project, "Chatty")
+    # A payload can't add a cap or drop the actor's cap.
+    actors = [
+        (PERSON, LEVEL_READ, None),
+        (
+            EventActor(user_id=PERSON.user_id, session_id=AGENT.session_id, level_cap=LEVEL_EDIT),
+            None,
+            LEVEL_EDIT,
+        ),
+    ]
     for index in range(5):
+        actor, written, kept = actors[index % 2]
         event = store.append_event(
             project,
             ticket.id,
             kind="comment" if index % 2 == 0 else "execution",
-            payload={"text": f"note {index}"},
-            actor=PERSON,
+            payload={"text": f"note {index}", ACTOR_LEVEL_CAP_PAYLOAD_KEY: written},
+            actor=actor,
             latest_update=f"note {index}",
         )
         assert event is not None and event.position == index + 1
+        stored = store.list_events(project, ticket.id, limit=1, newest_first=True).items[0]
+        assert stored.actor.level_cap == kept
+        assert stored.payload == {"text": f"note {index}"}
     current = store.get_ticket(project, ticket.id)
     assert current is not None and (current.comment_count, current.latest_update) == (3, "note 4")
     pages = _pages(lambda after: store.list_events(project, ticket.id, after=after, limit=2))
@@ -685,6 +724,32 @@ def test_events_take_consecutive_positions_and_count_comments(
             bounded_steps,
             bounded_plan,
         )
+
+    # Corrupt persisted provenance after the normal write path has set the actor cap.
+    from omnigent.db.db_models import PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
+    from omnigent.db.envelope import seal_envelopes
+
+    damaged = seal_envelopes(
+        0,
+        [{"text": "note 4", ACTOR_LEVEL_CAP_PAYLOAD_KEY: "editor"}],
+        max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+        domain="factory",
+    )[0]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == 0,
+                SqlProjectTicketEvent.project_id == project,
+                SqlProjectTicketEvent.ticket_id == ticket.id,
+                SqlProjectTicketEvent.id == latest.id,
+            )
+            .values(payload=sa.type_coerce(damaged, sa.LargeBinary))
+        )
+    decoded = store.latest_event(project, ticket.id, "comment")
+    assert decoded is not None and decoded.actor.level_cap == 0
+    assert decoded.payload == {"text": "note 4"}
+    assert ticket_store.public_event_payload(decoded) == {"text": "note 4"}
 
 
 def test_concurrent_appends_keep_positions_and_comment_counts(

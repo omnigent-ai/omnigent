@@ -53,6 +53,7 @@ from omnigent.server import session_hooks
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import FeatureFlags, resolve_feature_flags
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -392,6 +393,43 @@ def _fenced_json(result: dict[str, Any]) -> Any:
     assert not result["isError"]
     fenced = _text(result).split("<untrusted_content>\n", 1)[1]
     return json.loads(fenced.rsplit("\n</untrusted_content>", 1)[0])
+
+
+@pytest.mark.asyncio
+async def test_beta_tools_act_at_the_sessions_level_cap(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[BetaToolCall] = []
+
+    def record(call: BetaToolCall) -> str:
+        calls.append(call)
+        return "edited"
+
+    edit = BetaTool("Edit", {}, record, min_level=LEVEL_EDIT)
+    monkeypatch.setattr(tools, "TOOLS", {"sample_edit": edit})
+    _, client, _, session_id = await make("factory", opted_in=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    params = {"name": "sample_edit", "arguments": {}}
+    # The session's cap, written here as creating a capped session writes it, lowers the
+    # user's level and never raises it; one that can't be read refuses the call.
+    for cap, refusal in (
+        (None, None),
+        (str(LEVEL_EDIT), None),
+        (str(LEVEL_READ), "You need more access"),
+        (str(LEVEL_MANAGE), "can't be read"),
+    ):
+        if cap is None:
+            conversations.delete_label(session_id, _TURN_LEVEL_CAP_LABEL)
+        else:
+            conversations.set_labels(session_id, {_TURN_LEVEL_CAP_LABEL: cap})
+        calls.clear()
+        result = (await _rpc(client, session_id, "tools/call", params)).json()["result"]
+        if refusal is None:
+            assert not result.get("isError") and _text(result) == "edited", (cap, result)
+            assert len(calls) == 1 and calls[0].conversation.id == session_id
+        else:
+            assert result["isError"] and refusal in _text(result), (cap, result)
+            assert calls == [], cap
 
 
 @pytest.mark.asyncio
