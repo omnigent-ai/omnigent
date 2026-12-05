@@ -147,6 +147,29 @@ def _reject_uploaded_escaping_sandbox_grants(spec: AgentSpec) -> None:
         _reject_uploaded_escaping_sandbox_grants(sub)
 
 
+def _reject_uploaded_auth_command(spec: AgentSpec) -> None:
+    """Refuse ``auth_command`` MCP servers in uploaded bundles on a multi-tenant server.
+
+    ``auth_command`` runs a shell command for the caller on the server side.
+    On a multi-tenant server that is the same shared-infrastructure RCE that
+    refuses uploaded stdio MCP servers, so it is refused the same way. A local
+    single-user server is the operator's own machine and keeps it.
+
+    :raises OmnigentError: ``FORBIDDEN`` when an MCP server sets ``auth_command``.
+    """
+    from omnigent.server.auth import local_single_user_enabled  # lazy: avoids an import cycle
+
+    if local_single_user_enabled():
+        return
+    for server in spec.mcp_servers:
+        if server.auth_command is not None:
+            raise OmnigentError(
+                f"MCP server {server.name!r} uses auth_command, which is not permitted "
+                "on this server; use a static or OAuth credential instead.",
+                code=ErrorCode.FORBIDDEN,
+            )
+
+
 def validate_agent_bundle(
     bundle_bytes: bytes,
     *,
@@ -220,6 +243,9 @@ def validate_agent_bundle(
 
         # Server-side callables and source-file tools require operator-authored bundles.
         _reject_uploaded_callable_tools(spec)
+
+        # auth_command runs a shell command for the caller: refused on multi-tenant servers.
+        _reject_uploaded_auth_command(spec)
 
     return spec
 
