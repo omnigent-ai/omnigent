@@ -766,13 +766,18 @@ class WorkspaceReader:
         session_id: str | None = None,
         pr_url: str | None = None,
         *,
+        summary: bool = False,
         account_rights: bool = False,
     ) -> _WorkspacePayload:
         """PR context for an explicit session PR or the workspace branch.
 
+        :param summary: Read only the selected PR's
+            state, draft flag and title.
         :param account_rights: Whether the server asked for the host account's comment rights.
         """
-        info = pr_resource.pr_info(str(self._root), session_id=session_id, pr_url=pr_url)
+        info = pr_resource.pr_info(
+            str(self._root), session_id=session_id, pr_url=pr_url, summary=summary
+        )
         if not account_rights:
             info = review_fields.info_without_account_rights(info)
         return cast("_WorkspacePayload", info)

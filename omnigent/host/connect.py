@@ -4598,6 +4598,8 @@ class HostProcess:
             return r.github_info(
                 session_id,
                 cast("str | None", params.get("pr_url")),
+                # The server's listed-session refresh asks for a summary.
+                summary=params.get("summary") is True,
                 # Only a server that hides them from all but the owner asks for them.
                 account_rights=params.get("account_rights") is True,
             )
