@@ -25,6 +25,7 @@ import { applyDesktopAppAttribute } from "./lib/desktopAppLayout";
 import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
+import { initWorkspacePreviewReads } from "./lib/workspacePreview";
 import { initBrowserTelemetry } from "./lib/telemetry";
 import {
   applyStoredUiFontSize,
@@ -86,6 +87,9 @@ const bootIdentity = resolveIdentity();
 // Mirror the iOS shell's native bar footprints into the inset CSS variables.
 // No-op off the iOS shell (the inset vars stay at their env()-only defaults).
 initNativeInsets();
+
+// The desktop's Browser tabs load workspace previews through this page's file reads.
+initWorkspacePreviewReads();
 
 // Scope the macOS frameless-window CSS from <html> before first paint.
 applyMacElectronShellAttribute();

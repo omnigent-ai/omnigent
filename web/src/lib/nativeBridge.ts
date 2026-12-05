@@ -275,6 +275,14 @@ interface ElectronDesktopApi extends NativeShellApi, CodeHostDesktopApi {
   connectSshHost?: (destination: string) => Promise<ArcaConnectResult>;
   /** A workspace API call on a session host's local socket; absent on Windows and older shells. */
   workspaceSocketRequest?: (request: WorkspaceSocketRequest) => Promise<WorkspaceSocketResponse>;
+  /** The loopback origin serving a session's workspace to its Browser tabs; absent on older shells. */
+  workspacePreviewOrigin?: (
+    conversationId: string,
+  ) => Promise<{ ok: boolean; origin?: string; error?: string }>;
+  /** Subscribe to the shell's file reads for workspace previews; returns an unsubscribe. */
+  onWorkspacePreviewRead?: (callback: (request: WorkspacePreviewRead) => void) => () => void;
+  /** Answer one {@link WorkspacePreviewRead}. */
+  workspacePreviewReadResult?: (result: WorkspacePreviewReadResult) => Promise<void>;
   /** Extend this machine's running Arca instance with an approved mode. */
   extendArca?: (mode: ArcaExtendMode) => Promise<ArcaExtendResult>;
   /** Renew this machine's dbcert. */
@@ -610,6 +618,21 @@ export interface WorkspaceSocketRequest {
   path: string;
   headers: Record<string, string>;
   body: Uint8Array;
+}
+
+/** A file a workspace preview page loads, which the shell asks this page to read. */
+export interface WorkspacePreviewRead {
+  requestId: string;
+  conversationId: string;
+  /** Workspace-relative path, e.g. ``"site/style.css"``. */
+  path: string;
+}
+
+/** The page's answer to a {@link WorkspacePreviewRead}: the file's bytes, or an HTTP error status. */
+export interface WorkspacePreviewReadResult {
+  requestId: string;
+  status: number;
+  body?: Uint8Array;
 }
 
 /** The host's whole HTTP response to a {@link WorkspaceSocketRequest}. */
