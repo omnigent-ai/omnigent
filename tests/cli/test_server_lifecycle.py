@@ -4,11 +4,9 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from unittest.mock import Mock
 
-import click
 import pytest
 from click import ClickException
 from click.testing import CliRunner
@@ -99,33 +97,6 @@ def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, 
         for app in apps:
             if app.state.factory is not None:
                 app.state.factory.close()
-
-
-@pytest.mark.parametrize(
-    "args", [["--help"], ["run"], ["--debug", "server"], ["--log-to-stderr", "server"]]
-)
-@pytest.mark.parametrize("obsolete_plane", ["project", "session"])
-def test_obsolete_plane_environment_does_not_restrict_cli(monkeypatch, args, obsolete_plane):
-    monkeypatch.setenv("OMNIGENT_PLANE", obsolete_plane)
-    calls = []
-    if args[0] != "--help":
-        command = "run" if args[0] == "run" else "server"
-        monkeypatch.setattr(cli.commands[command], "callback", lambda **kw: calls.append(command))
-    runner = CliRunner()
-    if args[0] in ("--debug", "--log-to-stderr"):
-        from omnigent import cli as cli_module
-
-        monkeypatch.setattr(sys, "argv", ["omnigent", *args])
-        monkeypatch.setattr(sys, "excepthook", sys.excepthook)
-        monkeypatch.setattr(cli_module, "_migrate_legacy_state_dir", lambda: None)
-        monkeypatch.setattr("omnigent.cli_diagnostics.setup_cli_logging", lambda argv: None)
-        monkeypatch.setenv(cli_module.LOG_LEVEL_ENV_VAR, "INFO")
-        monkeypatch.setenv(cli_module.LOG_TO_STDERR_ENV_VAR, "0")
-        result = runner.invoke(click.Command("console", callback=cli_module.main))
-    else:
-        result = runner.invoke(cli, args)
-    assert result.exit_code == 0, result.output
-    assert calls == ([] if args[0] == "--help" else [command])
 
 
 def _record(

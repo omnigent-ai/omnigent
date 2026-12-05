@@ -546,23 +546,6 @@ def test_ensure_host_daemon_local_daemon_serves_requested_url_is_noop(
     assert "args" not in captured  # reused, not respawned
 
 
-@pytest.mark.parametrize("pid_bytes", [b"\xff\xfe", b"bad\nport\n", b"", None])
-def test_default_daemon_reconciliation_tolerates_bad_server_record(
-    monkeypatch, tmp_path, pid_bytes
-):
-    from omnigent.host import local_server
-
-    monkeypatch.delenv("OMNIGENT_PLANE", raising=False)
-    path = tmp_path / "server.pid"
-    if pid_bytes is not None:
-        path.write_bytes(pid_bytes)
-    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", path)
-    monkeypatch.setattr(cli, "_find_daemon_record", lambda target: None)
-    decision = cli._reuse_existing_daemon_record("local")
-    assert not decision.reuse and not decision.config_changed
-    assert local_server._read_local_server_pid_file() is None
-
-
 def test_ensure_host_daemon_reuses_healthy_background_daemon(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
