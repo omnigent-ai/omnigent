@@ -5459,6 +5459,10 @@ class HostProcess:
                     await self._maintenance_janitor.shutdown()
                     self._maintenance_janitor = None
             finally:
+                from omnigent.host.workspace_git import snapshots
+
+                # This host's working-copy stores go with it.
+                await asyncio.to_thread(snapshots.close)
                 if model_options_prewarm_task is not None:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await model_options_prewarm_task

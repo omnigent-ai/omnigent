@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import os
 import stat
@@ -266,6 +267,11 @@ class WorkingCopySnapshots:
                 state.capturing = asyncio.create_task(self._capture(state, checkout, workspace))
         return state.snapshot
 
+    def published(self, checkout: GitRepository) -> WorkingCopySnapshot | None:
+        """The last published snapshot for ``checkout``, without starting a capture."""
+        state = self._checkouts.get(checkout.top_level)
+        return state.snapshot if state is not None else None
+
     def capturing(self, checkout: GitRepository) -> bool:
         """Whether a capture for ``checkout`` is running."""
         state = self._checkouts.get(checkout.top_level)
@@ -293,6 +299,8 @@ class WorkingCopySnapshots:
         return self._clock() - snapshot.captured_at >= REFRESH_AFTER_S
 
     async def _capture(self, state: _Checkout, checkout: GitRepository, workspace: Path) -> None:
+        # Status covers the whole working tree, whichever folder the request compared.
+        checkout = dataclasses.replace(checkout, working_directory=checkout.top_level, prefix="")
         while True:
             state.again = False
             deadline = Deadline(CAPTURE_BUDGET_S)

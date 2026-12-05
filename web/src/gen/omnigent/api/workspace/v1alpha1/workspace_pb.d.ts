@@ -832,6 +832,16 @@ export declare type WorkingCopyBase = Message<"omnigent.api.workspace.v1alpha1.W
    * @generated from field: bool head_is_working_copy = 10;
    */
   headIsWorkingCopy: boolean;
+
+  /**
+   * For a working-copy comparison on a host with the feature
+   * "comparison.working_copy_snapshot": the snapshot the changes were listed
+   * from. Its files' contents come from `ChangedFile.committed` blobs, read
+   * with ReadBaseFile at `snapshot.commit`; the working tree isn't read.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.WorkingCopySnapshot snapshot = 11;
+   */
+  snapshot?: WorkingCopySnapshot | undefined;
 };
 
 /**
@@ -839,6 +849,51 @@ export declare type WorkingCopyBase = Message<"omnigent.api.workspace.v1alpha1.W
  * Use `create(WorkingCopyBaseSchema)` to create a new message.
  */
 export declare const WorkingCopyBaseSchema: GenMessage<WorkingCopyBase>;
+
+/**
+ * The working copy captured as a commit in the host's private store: HEAD's
+ * child holding the uncommitted work, untracked files included. Captured in
+ * the background; a request never waits for one.
+ *
+ * @generated from message omnigent.api.workspace.v1alpha1.WorkingCopySnapshot
+ */
+export declare type WorkingCopySnapshot = Message<"omnigent.api.workspace.v1alpha1.WorkingCopySnapshot"> & {
+  /**
+   * The snapshot commit. Empty when the working copy has no uncommitted
+   * changes, or before the first capture finishes; the changes listed are
+   * then the committed ones alone.
+   *
+   * @generated from field: string commit = 1;
+   */
+  commit: string;
+
+  /**
+   * When the snapshot was captured, as Unix seconds; 0 before the first one.
+   *
+   * @generated from field: int64 captured_at_unix = 2;
+   */
+  capturedAtUnix: bigint;
+
+  /**
+   * A capture is running, so a newer snapshot will follow.
+   *
+   * @generated from field: bool capturing = 3;
+   */
+  capturing: boolean;
+
+  /**
+   * Changed or untracked files left out of the snapshot by its size limits.
+   *
+   * @generated from field: uint32 skipped_files = 4;
+   */
+  skippedFiles: number;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.WorkingCopySnapshot.
+ * Use `create(WorkingCopySnapshotSchema)` to create a new message.
+ */
+export declare const WorkingCopySnapshotSchema: GenMessage<WorkingCopySnapshot>;
 
 /**
  * @generated from message omnigent.api.workspace.v1alpha1.ResolveWorkingCopyBaseRequest
@@ -1370,6 +1425,15 @@ export declare type ListBranchCommitsResponse = Message<"omnigent.api.workspace.
    * @generated from field: bool truncated = 3;
    */
   truncated: boolean;
+
+  /**
+   * The working copy's uncommitted changes as a commit above HEAD's, on a
+   * host with the feature "comparison.working_copy_snapshot". Listed only
+   * when the head asked for is HEAD.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.WorkingCopySnapshot working_copy = 4;
+   */
+  workingCopy?: WorkingCopySnapshot | undefined;
 };
 
 /**

@@ -405,7 +405,7 @@ class ComparisonUnavailable(_message.Message):
     def __init__(self, problem: _Optional[_Union[ComparisonProblem, str]] = ..., reference: _Optional[str] = ..., shallow: _Optional[bool] = ..., detail: _Optional[str] = ..., field: _Optional[_Union[ComparisonField, str]] = ...) -> None: ...
 
 class WorkingCopyBase(_message.Message):
-    __slots__ = ("kind", "head", "base", "reference", "reference_commit", "unavailable", "merge_base", "base_display", "head_display", "head_is_working_copy")
+    __slots__ = ("kind", "head", "base", "reference", "reference_commit", "unavailable", "merge_base", "base_display", "head_display", "head_is_working_copy", "snapshot")
     KIND_FIELD_NUMBER: _ClassVar[int]
     HEAD_FIELD_NUMBER: _ClassVar[int]
     BASE_FIELD_NUMBER: _ClassVar[int]
@@ -416,6 +416,7 @@ class WorkingCopyBase(_message.Message):
     BASE_DISPLAY_FIELD_NUMBER: _ClassVar[int]
     HEAD_DISPLAY_FIELD_NUMBER: _ClassVar[int]
     HEAD_IS_WORKING_COPY_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
     kind: ComparisonKind
     head: str
     base: str
@@ -426,7 +427,20 @@ class WorkingCopyBase(_message.Message):
     base_display: str
     head_display: str
     head_is_working_copy: bool
-    def __init__(self, kind: _Optional[_Union[ComparisonKind, str]] = ..., head: _Optional[str] = ..., base: _Optional[str] = ..., reference: _Optional[str] = ..., reference_commit: _Optional[str] = ..., unavailable: _Optional[_Union[ComparisonUnavailable, _Mapping]] = ..., merge_base: _Optional[str] = ..., base_display: _Optional[str] = ..., head_display: _Optional[str] = ..., head_is_working_copy: _Optional[bool] = ...) -> None: ...
+    snapshot: WorkingCopySnapshot
+    def __init__(self, kind: _Optional[_Union[ComparisonKind, str]] = ..., head: _Optional[str] = ..., base: _Optional[str] = ..., reference: _Optional[str] = ..., reference_commit: _Optional[str] = ..., unavailable: _Optional[_Union[ComparisonUnavailable, _Mapping]] = ..., merge_base: _Optional[str] = ..., base_display: _Optional[str] = ..., head_display: _Optional[str] = ..., head_is_working_copy: _Optional[bool] = ..., snapshot: _Optional[_Union[WorkingCopySnapshot, _Mapping]] = ...) -> None: ...
+
+class WorkingCopySnapshot(_message.Message):
+    __slots__ = ("commit", "captured_at_unix", "capturing", "skipped_files")
+    COMMIT_FIELD_NUMBER: _ClassVar[int]
+    CAPTURED_AT_UNIX_FIELD_NUMBER: _ClassVar[int]
+    CAPTURING_FIELD_NUMBER: _ClassVar[int]
+    SKIPPED_FILES_FIELD_NUMBER: _ClassVar[int]
+    commit: str
+    captured_at_unix: int
+    capturing: bool
+    skipped_files: int
+    def __init__(self, commit: _Optional[str] = ..., captured_at_unix: _Optional[int] = ..., capturing: _Optional[bool] = ..., skipped_files: _Optional[int] = ...) -> None: ...
 
 class ResolveWorkingCopyBaseRequest(_message.Message):
     __slots__ = ("comparison", "repository")
@@ -587,14 +601,16 @@ class BranchCommit(_message.Message):
     def __init__(self, object: _Optional[str] = ..., subject: _Optional[str] = ..., author_name: _Optional[str] = ..., author_time_unix: _Optional[int] = ..., root: _Optional[bool] = ..., body: _Optional[str] = ...) -> None: ...
 
 class ListBranchCommitsResponse(_message.Message):
-    __slots__ = ("base", "commits", "truncated")
+    __slots__ = ("base", "commits", "truncated", "working_copy")
     BASE_FIELD_NUMBER: _ClassVar[int]
     COMMITS_FIELD_NUMBER: _ClassVar[int]
     TRUNCATED_FIELD_NUMBER: _ClassVar[int]
+    WORKING_COPY_FIELD_NUMBER: _ClassVar[int]
     base: WorkingCopyBase
     commits: _containers.RepeatedCompositeFieldContainer[BranchCommit]
     truncated: bool
-    def __init__(self, base: _Optional[_Union[WorkingCopyBase, _Mapping]] = ..., commits: _Optional[_Iterable[_Union[BranchCommit, _Mapping]]] = ..., truncated: _Optional[bool] = ...) -> None: ...
+    working_copy: WorkingCopySnapshot
+    def __init__(self, base: _Optional[_Union[WorkingCopyBase, _Mapping]] = ..., commits: _Optional[_Iterable[_Union[BranchCommit, _Mapping]]] = ..., truncated: _Optional[bool] = ..., working_copy: _Optional[_Union[WorkingCopySnapshot, _Mapping]] = ...) -> None: ...
 
 class ResolveRepositoryContextRequest(_message.Message):
     __slots__ = ()
