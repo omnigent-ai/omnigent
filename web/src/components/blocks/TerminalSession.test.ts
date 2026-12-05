@@ -30,6 +30,7 @@ import {
   type WheelMouseState,
   type WheelScreenMetrics,
 } from "./TerminalSession";
+import { PALETTES } from "@/lib/themePalette";
 
 describe("openTerminalLink", () => {
   afterEach(() => {
@@ -285,7 +286,7 @@ describe("terminalTheme", () => {
     // theme that gray must be a pale surface so dark prompt text remains
     // readable.
     expect(theme.background).toBe("#ffffff");
-    expect(theme.foreground).toBe("#18181b");
+    expect(theme.foreground).toBe("#27272a");
     expect(theme.brightBlack).toBe("#e4e4e7");
 
     // CLIs that assume a dark terminal paint primary text with ANSI
@@ -300,9 +301,41 @@ describe("terminalTheme", () => {
 
     // Dark mode should retain the terminal-like contrast the rest of the
     // app expects rather than inheriting the light prompt-band treatment.
-    expect(theme.background).toBe("#0a0a0a");
-    expect(theme.foreground).toBe("#e4e4e7");
+    expect(theme.background).toBe("#0e0b19");
+    expect(theme.foreground).toBe("#f5f5f4");
     expect(theme.brightBlack).toBe("#71717a");
+  });
+
+  it("draws selected text as the app's own selection does", () => {
+    document.documentElement.setAttribute("data-theme", "solarized");
+    try {
+      const solarized = PALETTES.find((palette) => palette.id === "solarized")!;
+      for (const isDark of [false, true]) {
+        const tokens = solarized.tokens[isDark ? "dark" : "light"];
+        expect(terminalTheme(isDark)).toMatchObject({
+          selectionBackground: tokens.selectionBackground,
+          selectionForeground: tokens.selectionForeground,
+        });
+      }
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+    }
+  });
+
+  it("takes its background and text from the theme on screen", () => {
+    document.documentElement.setAttribute("data-theme", "nord");
+    try {
+      const nord = PALETTES.find((palette) => palette.id === "nord")!;
+      expect(terminalTheme(false)).toMatchObject({
+        background: nord.tokens.light.background,
+        foreground: nord.tokens.light.foreground,
+        cursorAccent: nord.tokens.light.background,
+        selectionBackground: nord.tokens.light.selectionBackground,
+      });
+      expect(terminalTheme(true).background).toBe(nord.tokens.dark.background);
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+    }
   });
 });
 

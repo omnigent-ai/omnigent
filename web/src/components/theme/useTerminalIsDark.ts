@@ -1,5 +1,10 @@
 import { useSyncExternalStore } from "react";
 import {
+  readTerminalSurfacePalette,
+  subscribeTerminalSurfaceColors,
+  type TerminalSurfaceColors,
+} from "@/lib/terminalPalette";
+import {
   readTerminalThemeMode,
   resolveTerminalIsDark,
   subscribeTerminalTheme,
@@ -44,4 +49,18 @@ export function useTerminalThemeMode(): TerminalThemeMode {
 export function useTerminalIsDark(): boolean {
   const appIsDark = useResolvedThemeMode() === "dark";
   return resolveTerminalIsDark(useTerminalThemeMode(), appIsDark);
+}
+
+/**
+ * The terminal's appearance and colors, taken from the theme on screen. Re-renders when the
+ * terminal theme setting, the app's appearance, the palette or a custom theme's colors change.
+ */
+export function useTerminalSurfaceColors(): { isDark: boolean; colors: TerminalSurfaceColors } {
+  const isDark = useTerminalIsDark();
+  const palette = useSyncExternalStore(
+    subscribeTerminalSurfaceColors,
+    readTerminalSurfacePalette,
+    readTerminalSurfacePalette,
+  );
+  return { isDark, colors: isDark ? palette.dark : palette.light };
 }

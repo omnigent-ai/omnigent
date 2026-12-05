@@ -44,10 +44,15 @@ function terminalFontOptions({ sizePx, family, weight }: CodeFont) {
 export const WS_CLOSE_WRONG_REPLICA = 4400;
 
 /**
- * Return an xterm `ITheme` object matched to the app's light or dark palette.
+ * Return an xterm `ITheme` in the given appearance of the theme on screen, custom ones included.
  */
 export function terminalTheme(isDark: boolean): ITheme {
-  const { background: bg, foreground, selection } = terminalSurfaceColors(isDark);
+  const {
+    background: bg,
+    foreground,
+    selection,
+    selectionForeground,
+  } = terminalSurfaceColors(isDark);
   return isDark
     ? {
         background: bg,
@@ -55,6 +60,7 @@ export function terminalTheme(isDark: boolean): ITheme {
         cursor: "#22d3ee",
         cursorAccent: bg,
         selectionBackground: selection,
+        selectionForeground,
         black: "#09090b",
         brightBlack: "#71717a",
       }
@@ -64,6 +70,7 @@ export function terminalTheme(isDark: boolean): ITheme {
         cursor: "#0891b2",
         cursorAccent: bg,
         selectionBackground: selection,
+        selectionForeground,
         black: "#18181b",
         brightBlack: "#e4e4e7",
         // CLIs that assume a dark terminal paint primary text with ANSI
