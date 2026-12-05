@@ -45,6 +45,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TypedDict
 
 _logger = logging.getLogger(__name__)
@@ -114,7 +115,11 @@ def _harness_path_env_var(canonical: str) -> str:
     return f"OMNIGENT_{base.upper().replace('-', '_')}_PATH"
 
 
-def resolve_harness_path(canonical: str) -> str | None:
+def resolve_harness_path(
+    canonical: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
     """Resolve a harness binary-path override from env, warning on legacy use.
 
     Precedence: the canonical ``OMNIGENT_<base>_PATH`` env var, then the
@@ -129,10 +134,13 @@ def resolve_harness_path(canonical: str) -> str | None:
     which adds the ``--command`` flag and config layers on top of this env read.
 
     :param canonical: A harness id (e.g. ``"codex"`` or ``"pi-native"``).
+    :param environ: Environment to resolve selectors from, or ``None`` for the
+        current process environment.
     :returns: The override path/name, or ``None`` when neither env var is set.
     """
     canonical_env = _harness_path_env_var(canonical)
-    value = os.environ.get(canonical_env, "").strip()
+    env = os.environ if environ is None else environ
+    value = env.get(canonical_env, "").strip()
     if value:
         return value
     base = _HARNESS_BINARY_BASE.get(canonical) or canonical.removesuffix("-native")
@@ -143,7 +151,7 @@ def resolve_harness_path(canonical: str) -> str | None:
     # ``HARNESS_CURSOR_PATH`` would invent a new knob under a deprecated name.
     if legacy_env not in _LEGACY_PATH_VARS:
         return None
-    legacy = os.environ.get(legacy_env, "").strip()
+    legacy = env.get(legacy_env, "").strip()
     if legacy:
         _warn_legacy_path(legacy_env, canonical_env)
         return legacy
@@ -328,6 +336,7 @@ def resolve_harness_command(
     default: str,
     explicit: str | None = None,
     cfg: Mapping[str, object] | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> str:
     """Resolve the executable to launch for *harness*.
 
@@ -346,6 +355,8 @@ def resolve_harness_command(
     :param cfg: Effective config dict (for the config-layer lookup), or
         ``None`` to skip it (e.g. when the caller already extracted
         overrides).
+    :param environ: Environment to resolve path selectors from, or ``None`` for
+        the current process environment.
     :returns: The resolved command string (never empty — *default* is
         the floor).
     """
@@ -356,7 +367,11 @@ def resolve_harness_command(
     # (via resolve_harness_path, which warns on legacy use) so that env always
     # wins over config per the shared precedence — a legacy HARNESS_* must not
     # be shadowed by a config ``harness.<id>.command``.
-    env_value = resolve_harness_path(canonical)
+    env_value = (
+        resolve_harness_path(canonical)
+        if environ is None
+        else resolve_harness_path(canonical, environ=environ)
+    )
     if env_value:
         return env_value
     if cfg is not None:
@@ -399,6 +414,37 @@ def resolve_harness_args(
             if isinstance(config_args, list):
                 base = list(config_args)
     return [*base, *cli_args]
+
+
+def resolve_harness_startup(
+    harness: str,
+    *,
+    default: str,
+    workspace: str | Path | None = None,
+    cli_args: tuple[str, ...] = (),
+    environ: Mapping[str, str] | None = None,
+) -> tuple[Mapping[str, object], str, list[str]]:
+    """Resolve one harness's effective config, command, and startup arguments.
+
+    The same environment selects the user config file and the command override.
+    This matters for a zygote child whose environment was replaced after Python
+    imported :mod:`omnigent.config`.
+
+    :param harness: Harness id, e.g. ``"claude-native"``.
+    :param default: Built-in command name, e.g. ``"claude"``.
+    :param workspace: Project workspace used for the local config layer.
+    :param cli_args: Per-invocation arguments appended after config arguments.
+    :param environ: Environment for both config and command selection, or
+        ``None`` to snapshot the current process environment.
+    :returns: ``(config, command, args)`` with resolved startup settings.
+    """
+    from omnigent.config import load_effective_config
+
+    env = os.environ if environ is None else environ
+    config = load_effective_config(workspace=workspace, environ=env)
+    command = resolve_harness_command(harness, default=default, cfg=config, environ=env)
+    args = resolve_harness_args(harness, cli_args, cfg=config)
+    return config, command, args
 
 
 def config_harness_path_override(

@@ -6,7 +6,9 @@ import getopt
 import os
 import re
 import shutil
+import subprocess
 from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -50,6 +52,16 @@ class HarnessStartup(BaseModel):
     configured_command: str | None = None
     configured_args: list[str] | None = None
     environment: HarnessEnvironment | None = None
+
+
+@dataclass(frozen=True)
+class ClaudeLaunchCheck:
+    """Launch check result; host-side ``outer_present`` never proves pane readiness."""
+
+    command: str
+    status: Literal["outer_present", "available", "missing", "deferred"]
+    reason: str | None = None
+    resolved_path: str | None = None
 
 
 def describe_harness_startup(harness: str) -> HarnessStartup:
@@ -102,6 +114,45 @@ def describe_harness_startup(harness: str) -> HarnessStartup:
         configured_args=entry.get("args", []),
         environment=environment,
     )
+
+
+def configured_claude_launch_preflight(
+    workspace: Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> ClaudeLaunchCheck | None:
+    """Check only context-invariant facts about a configured Claude command.
+
+    The final terminal environment applies per-session overrides, terminal
+    exclusions, and sandbox filtering. The terminal launch checks those facts
+    after assembling the pane environment; this host check never runs wrappers.
+    """
+    from omnigent.harness_startup_config import resolve_harness_startup
+
+    env = os.environ if environ is None else environ
+    _, command, _ = resolve_harness_startup(
+        "claude-native", default="claude", workspace=workspace, environ=env
+    )
+    if command == "claude":
+        return None
+    if not os.path.isabs(command):
+        return ClaudeLaunchCheck(command, "deferred")
+    if not os.path.isfile(command) or not os.access(command, os.X_OK):
+        if workspace is not None and not workspace.is_dir():
+            try:
+                Path(command).relative_to(workspace)
+            except ValueError:
+                pass
+            else:
+                return ClaudeLaunchCheck(command, "deferred")
+        return ClaudeLaunchCheck(
+            command,
+            "missing",
+            f"configured launch command {command!r} was not found",
+        )
+    if Path(command).name == "env":
+        return ClaudeLaunchCheck(command, "deferred")
+    return ClaudeLaunchCheck(command, "outer_present")
 
 
 def env_wrapper_environment(
@@ -173,6 +224,183 @@ def env_wrapper_command(
     """Return the executable and arguments after a supported single env wrapper."""
     parsed = _parse_env_wrapper(command, args, environ)
     return (parsed[2], parsed[3]) if parsed is not None else None
+
+
+def env_wrapper_launch_problem(
+    command: str,
+    args: list[str],
+    *,
+    environ: Mapping[str, str],
+    cwd: Path,
+) -> str | None:
+    """Describe an unusable command or working directory inside a supported env wrapper."""
+    check = _env_wrapper_launch_check(command, args, environ=environ, cwd=cwd, probe_version=False)
+    return check.reason if check.status == "missing" else None
+
+
+def _env_wrapper_launch_check(
+    command: str,
+    args: list[str],
+    *,
+    environ: Mapping[str, str],
+    cwd: Path,
+    probe_version: bool = True,
+) -> ClaudeLaunchCheck:
+    parsed = _parse_env_wrapper(command, args, environ)
+    if parsed is None:
+        if _env_wrapper_has_no_executable(command, args, environ):
+            return ClaudeLaunchCheck(
+                command, "missing", "configured launch wrapper has no executable"
+            )
+        return ClaudeLaunchCheck(command, "deferred")
+    environment, chdir, inner_command, _ = parsed
+    effective_cwd = cwd
+    if chdir is not None:
+        effective_cwd = (cwd / chdir).resolve()
+        if not chdir or not effective_cwd.is_dir() or not os.access(effective_cwd, os.X_OK):
+            return ClaudeLaunchCheck(
+                command,
+                "missing",
+                f"configured launch working directory {str(effective_cwd)!r} is unavailable",
+            )
+    effective_env: dict[str, str] = dict(environ) if environment.inherit else {}
+    for name in environment.unset:
+        effective_env.pop(name, None)
+    effective_env.update(environment.variables)
+    path = os.pathsep.join(
+        entry if os.path.isabs(entry) else str(effective_cwd / entry)
+        for entry in effective_env.get("PATH", os.defpath).split(os.pathsep)
+    )
+    lookup = (
+        str(effective_cwd / inner_command)
+        if os.path.dirname(inner_command) and not os.path.isabs(inner_command)
+        else inner_command
+    )
+    resolved = shutil.which(lookup, path=path)
+    if resolved is None:
+        return ClaudeLaunchCheck(
+            inner_command, "missing", f"configured launch command {inner_command!r} was not found"
+        )
+    return _claude_executable_launch_check(
+        inner_command, resolved, effective_env, effective_cwd, probe_version=probe_version
+    )
+
+
+def _claude_executable_launch_check(
+    command: str,
+    resolved: str,
+    environ: Mapping[str, str],
+    cwd: Path,
+    *,
+    probe_version: bool = True,
+) -> ClaudeLaunchCheck:
+    if Path(command).name != "claude":
+        return ClaudeLaunchCheck(command, "available", resolved_path=resolved)
+    if not probe_version:
+        return ClaudeLaunchCheck(
+            command,
+            "deferred",
+            "CLI version belongs to contained execution",
+            resolved_path=resolved,
+        )
+    from omnigent.onboarding.harness_install import (
+        ANTHROPIC_FAMILY,
+        READINESS_CLI_PROBE_TIMEOUT_S,
+        harness_cli_version_satisfies,
+    )
+
+    try:
+        supported = harness_cli_version_satisfies(
+            ANTHROPIC_FAMILY,
+            binary=resolved,
+            environ=environ,
+            cwd=cwd,
+            timeout=READINESS_CLI_PROBE_TIMEOUT_S,
+            raise_on_timeout=True,
+        )
+    except subprocess.TimeoutExpired:
+        return ClaudeLaunchCheck(command, "deferred", "Claude version probe did not respond")
+    if not supported:
+        return ClaudeLaunchCheck(
+            command,
+            "missing",
+            "configured Claude executable does not satisfy its supported version range",
+        )
+    return ClaudeLaunchCheck(command, "available", resolved_path=resolved)
+
+
+def claude_terminal_launch_check(
+    command: str,
+    args: list[str],
+    *,
+    environ: Mapping[str, str],
+    cwd: Path,
+    probe_version: bool = True,
+) -> ClaudeLaunchCheck:
+    """Check the final launch context; active sandboxes must disable host-side probes."""
+    if Path(command).name == "env":
+        outer = _resolve_terminal_command(command, environ, cwd, probe_version=probe_version)
+        if outer.status != "available":
+            return outer
+        inner = _env_wrapper_launch_check(
+            command, args, environ=environ, cwd=cwd, probe_version=probe_version
+        )
+        return replace(inner, resolved_path=outer.resolved_path)
+    return _resolve_terminal_command(command, environ, cwd, probe_version=probe_version)
+
+
+def _resolve_terminal_command(
+    command: str,
+    environ: Mapping[str, str],
+    cwd: Path,
+    *,
+    probe_version: bool = True,
+) -> ClaudeLaunchCheck:
+    """Resolve one terminal executable without changing process-global state."""
+    home = environ.get("HOME")
+    if os.path.dirname(command) and not os.path.isabs(command):
+        command = str(cwd / command)
+    path = os.pathsep.join(
+        entry if os.path.isabs(entry) else str(cwd / entry)
+        for entry in environ.get("PATH", os.defpath).split(os.pathsep)
+    )
+    fallback_home = Path(home) if home else None
+    on_path = shutil.which(command, path=path)
+    if on_path is not None:
+        return _claude_executable_launch_check(
+            command, on_path, environ, cwd, probe_version=probe_version
+        )
+    if os.path.isabs(command) or os.path.dirname(command):
+        return ClaudeLaunchCheck(
+            command,
+            "missing",
+            f"configured launch command {command!r} was not found",
+        )
+    if fallback_home is not None:
+        fallback = resolve_cli_binary(
+            command,
+            which=lambda candidate: shutil.which(candidate, path=path),
+            fallback_home=fallback_home,
+        )
+        if fallback is not None:
+            return ClaudeLaunchCheck(command, "deferred", "command exists outside the pane PATH")
+    return ClaudeLaunchCheck(command, "deferred")
+
+
+def _env_wrapper_has_no_executable(
+    command: str,
+    args: list[str],
+    environ: Mapping[str, str],
+) -> bool:
+    """Recognize supported env syntax whose expansions leave no command."""
+    if Path(command).name != "env":
+        return False
+    try:
+        normalized = _normalize_env_wrapper_args(args, environ=environ)
+        _, remaining = getopt.getopt(normalized, "iu:", ["ignore-environment", "unset="])
+    except (getopt.GetoptError, ValueError):
+        return False
+    return all("=" in argument and argument.partition("=")[0] for argument in remaining)
 
 
 def _normalize_env_wrapper_args(

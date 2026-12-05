@@ -35,6 +35,7 @@ when the credentials file is absent — see ``ambient._claude_login_detected``.)
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import logging
@@ -46,21 +47,25 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Mapping
 from pathlib import Path
 from typing import NamedTuple
 
+import yaml
 from packaging.version import InvalidVersion, Version
 
 from omnigent._platform import resolve_cli_binary
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.cli_invocation import cli_invocation
 from omnigent.harness_install_spec import HarnessInstallSpec, SetupStep
+from omnigent.harness_startup_config import resolve_harness_config
 from omnigent.harnesses.opencode_native.client import (
     OPENCODE_MAX_VERSION_EXCLUSIVE,
     OPENCODE_MIN_VERSION,
     OPENCODE_SKIP_VERSION_CHECK_ENV,
     opencode_version_check_skipped,
 )
+from omnigent.host import harness_startup
 from omnigent.inner import _proc
 from omnigent.inner._proc import run_isolated
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
@@ -699,6 +704,45 @@ def required_cli_for_harness(harness: str) -> HarnessInstallSpec | None:
     return _all_harness_install().get(key) if key is not None else None
 
 
+# Native Claude spellings whose terminal launch ``harness.claude-native.command`` sets.
+_NATIVE_CLAUDE_HARNESSES = frozenset({"claude-native", "native-claude"})
+
+
+def configured_native_claude_launcher(harness: str) -> harness_startup.HarnessStartup | None:
+    """
+    Describe the configured command a native Claude launch runs instead of ``claude``.
+
+    The host runner spawns ``harness.claude-native.command``, unwrapping an
+    ``env`` wrapper to the command it runs. A configured launcher can install
+    and pin the Claude Code it starts, so that command must be present rather
+    than a separate ``claude`` executable.
+
+    :param harness: A harness id, e.g. ``"claude-native"``.
+    :returns: The launch description when *harness* is native Claude and the
+        config runs another command, e.g. one whose ``command`` is ``"custom-launcher"``;
+        a missing outer ``env`` wrapper is reported as the unresolved command.
+        ``None`` for other harnesses, the default ``claude``, an
+        ``OMNIGENT_CLAUDE_PATH`` override, a configured ``claude`` path, an
+        ``env`` wrapper that can't be unwrapped, or an unreadable config.
+    """
+    if harness not in _NATIVE_CLAUDE_HARNESSES:
+        return None
+    try:
+        _, overrides = resolve_harness_config(harness_startup.load_global_config())
+        if "command" not in overrides.get("claude-native", {}):
+            return None
+        startup = harness_startup.describe_harness_startup("claude-native")
+    except (OSError, ValueError, yaml.YAMLError):
+        return None
+    # An ``env`` left here is a wrapper (``-C``, ``-S``, nested) that may still run Claude Code.
+    if startup.command_source != "config" or Path(startup.command).name in {"claude", "env"}:
+        return None
+    wrapper = startup.configured_command
+    if wrapper is not None and wrapper != startup.command and resolve_cli_binary(wrapper) is None:
+        return startup.model_copy(update={"command": wrapper, "resolved_path": None})
+    return startup
+
+
 def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessInstallSpec | None:
     """Return a harness's required CLI spec when that CLI can't be used.
 
@@ -726,6 +770,19 @@ def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessIn
     spec = required_cli_for_harness(harness)
     if spec is None:
         return None
+    launcher = configured_native_claude_launcher(harness)
+    if launcher is not None:
+        if launcher.resolved_path is not None:
+            return None
+        return dataclasses.replace(
+            spec,
+            binary=launcher.command,
+            package=None,
+            install_hint=f"the installer for `{launcher.command}`, which "
+            "harness.claude-native.command runs",
+            min_version=None,
+            max_version_exclusive=None,
+        )
     install_key = _all_harness_name_to_key().get(harness)
     if install_key is None:
         return spec
@@ -763,6 +820,12 @@ def harness_setup_hint(harness: str | None) -> str:
         https://cursor.com/install -fsS | bash`, then run `cursor-agent
         login`"`` for native Cursor, or the ``omni setup`` hint otherwise.
     """
+    launcher = configured_native_claude_launcher(harness or "")
+    if launcher is not None and launcher.resolved_path is None:
+        return (
+            f"install `{launcher.command}`, the command harness.claude-native.command "
+            "runs, on that machine"
+        )
     spec = required_cli_for_harness(harness or "")
     if spec is not None and spec.binary == "agy":
         from omnigent.errors import ErrorCode, OmnigentError
@@ -905,6 +968,8 @@ def _harness_cli_version_satisfies(
     timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
     *,
     raise_on_timeout: bool = False,
+    environ: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
 ) -> bool:
     """Check *binary*'s ``--version`` against *spec*'s declared range.
 
@@ -920,7 +985,14 @@ def _harness_cli_version_satisfies(
     """
     if spec.min_version is None and spec.max_version_exclusive is None:
         return True
-    version = _harness_cli_version_string(spec, binary, timeout, raise_on_timeout=raise_on_timeout)
+    if environ is None and cwd is None:
+        version = _harness_cli_version_string(
+            spec, binary, timeout, raise_on_timeout=raise_on_timeout
+        )
+    else:
+        version = _harness_cli_version_string(
+            spec, binary, timeout, raise_on_timeout=raise_on_timeout, environ=environ, cwd=cwd
+        )
     if version is None:
         return False
     if spec == _HARNESS_INSTALL[OPENCODE_KEY] and opencode_version_check_skipped():
@@ -989,7 +1061,15 @@ def harness_cli_binary(key: str) -> str | None:
     return resolve_cli_binary(command)
 
 
-def harness_cli_version_satisfies(key: str) -> bool:
+def harness_cli_version_satisfies(
+    key: str,
+    *,
+    binary: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+    timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
+    raise_on_timeout: bool = False,
+) -> bool:
     """Return whether the installed CLI for *key* satisfies its version range.
 
     Only harnesses that declare ``min_version`` / ``max_version_exclusive`` in
@@ -998,16 +1078,30 @@ def harness_cli_version_satisfies(key: str) -> bool:
     will then prompt for an upgrade before the runtime gate rejects it.
 
     :param key: A harness family key, e.g. :data:`OPENCODE_KEY`.
+    :param binary: Positively resolved executable, or ``None`` for the normal selector.
+    :param environ: Launch environment, or ``None`` for the process environment.
+    :param cwd: Launch directory, or ``None`` for the normal probe directory.
+    :param timeout: Seconds allowed for the version probe.
+    :param raise_on_timeout: Preserve an inconclusive probe as ``TimeoutExpired``.
     :returns: ``True`` when the binary is present and its version falls inside
         the declared range, or when the spec has no version bounds.
     """
     spec = harness_install_spec(key)
     if spec is None:
         return False
-    binary = harness_cli_binary(key)
+    binary = harness_cli_binary(key) if binary is None else binary
     if binary is None:
         return False
-    return _harness_cli_version_satisfies(spec, binary)
+    if (
+        environ is None
+        and cwd is None
+        and not raise_on_timeout
+        and timeout == _DEFAULT_CLI_PROBE_TIMEOUT_S
+    ):
+        return _harness_cli_version_satisfies(spec, binary)
+    return _harness_cli_version_satisfies(
+        spec, binary, timeout, raise_on_timeout=raise_on_timeout, environ=environ, cwd=cwd
+    )
 
 
 def harness_cli_installed(
@@ -1089,6 +1183,8 @@ def _harness_cli_version_string(
     timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
     *,
     raise_on_timeout: bool = False,
+    environ: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
 ) -> str | None:
     """Return the parsed, normalized version string from *binary* ``--version``.
 
@@ -1101,13 +1197,14 @@ def _harness_cli_version_string(
     :param raise_on_timeout: Re-raise :class:`subprocess.TimeoutExpired`
         instead of returning ``None``.
     """
-    probe_cwd = _cli_probe_cwd()
+    probe_cwd = _cli_probe_cwd() if cwd is None else str(cwd)
     if probe_cwd is not None and not os.path.isabs(binary):
         # The daemon's starting cwd is gone, so the probe would run under a
         # fallback dir; a relative discovered path re-resolves there to a
         # different executable, so report unverifiable instead of probing it.
         return None
-    sig = _binary_signature(binary)
+    # A launcher may select a different installation under another HOME or CWD.
+    sig = _binary_signature(binary) if environ is None and cwd is None else None
     if sig is not None:
         with _PROBE_CACHE_LOCK:
             cached = _VERSION_PROBE_CACHE.get(sig)
@@ -1121,6 +1218,7 @@ def _harness_cli_version_string(
             text=True,
             timeout=timeout,
             cwd=probe_cwd,
+            **({"env": dict(environ)} if environ is not None else {}),
         )
     except subprocess.TimeoutExpired:
         if raise_on_timeout:
