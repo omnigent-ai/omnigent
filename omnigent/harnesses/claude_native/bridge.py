@@ -100,6 +100,7 @@ from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
+from omnigent.native.mcp_startup_trace import trace as _startup_trace
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -8797,6 +8798,7 @@ def _serve_mcp(bridge_dir: Path) -> None:
     token = config.get("token")
     if not isinstance(token, str) or not token:
         raise SystemExit("bridge config missing token")
+    _startup_trace.record("configuration_read")
 
     notification_queue: queue.Queue[_JsonObject | None] = queue.Queue()
     stdout_lock = threading.Lock()
@@ -9586,6 +9588,8 @@ def _stdio_jsonrpc_loop(
             continue
         if request_id is None or not isinstance(method, str):
             continue
+        if method == "tools/list":
+            _startup_trace.record("tools_list_received")
         if request_slots.acquire(blocking=False):
             cancelled = threading.Event()
             with pending_lock:
@@ -9765,9 +9769,13 @@ def _handle_and_write_mcp_request(
         else None
     )
     heartbeat = _McpProgressHeartbeat(progress_token, stdout_lock, framed=framed)
+    if method == "initialize":
+        _startup_trace.record("initialize_received")
     try:
         with heartbeat:
             result = _handle_mcp_request(method, params, bridge_dir)
+        if method == "tools/list":
+            _startup_trace.record("tools_list_handler_returned")
         response: _JsonObject = {
             "jsonrpc": "2.0",
             "id": request_id,
@@ -9781,6 +9789,11 @@ def _handle_and_write_mcp_request(
         }
     try:
         _write_jsonrpc(response, stdout_lock, framed=framed)
+        if "result" in response:
+            if method == "initialize":
+                _startup_trace.record("initialize_answered")
+            elif method == "tools/list":
+                _startup_trace.record("tools_list_served")
     finally:
         request_slots.release()
 
@@ -9941,11 +9954,20 @@ def _call_relay_tool(
             "Content-Type": "application/json",
         },
     )
+    first_connection = False
     try:
         cancelled = _MCP_CALL_CANCEL_EVENT.get()
         if cancelled is not None and cancelled.is_set():
             return _mcp_error("Omnigent tool call cancelled before dispatch")
+        first_connection = _startup_trace.record("relay_connection_attempt")
         with request.urlopen(req, timeout=_TOOL_RELAY_POST_TIMEOUT_S) as resp:
+            if first_connection:
+                _startup_trace.record(
+                    "relay_connection_failed"
+                    if resp.status >= 400
+                    else "relay_connection_succeeded"
+                )
+                first_connection = False
             if resp.status >= 400:
                 return _mcp_error(f"tool relay POST failed with HTTP {resp.status}")
             if resp.headers.get("X-Omnigent-Relay-Heartbeat") == "1":
@@ -9970,6 +9992,8 @@ def _call_relay_tool(
     # through ``_call_mcp_tool`` → ``_stdio_jsonrpc_loop`` and kill the MCP
     # server.
     except OSError as exc:
+        if first_connection:
+            _startup_trace.record("relay_connection_failed")
         detail = str(exc).strip() or type(exc).__name__
         return _mcp_error(
             f"failed to call Omnigent tool relay: {detail}. Completion is unknown; "
