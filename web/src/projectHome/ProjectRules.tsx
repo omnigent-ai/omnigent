@@ -15,6 +15,7 @@ import {
 import { type ReactNode, useState } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { Spinner } from "@/components/ui/spinner";
 import { useViewerId } from "@/hooks/useViewerId";
 import { isCancelledStage, type TicketStage } from "@/lib/projectTicketsApi";
@@ -75,26 +76,37 @@ type SectionKey = "mandate" | "stages" | "approvals" | "people" | "advanced";
 const SECTIONS: Record<SectionKey, Omit<SectionNavItem<SectionKey>, "attention">> = {
   mandate: { key: "mandate", label: "Mandate", icon: FileTextIcon },
   stages: { key: "stages", label: "Stages", icon: ListOrderedIcon },
-  approvals: { key: "approvals", label: "Who approves what", icon: BadgeCheckIcon },
-  people: { key: "people", label: "People", icon: UsersIcon },
+  approvals: {
+    key: "approvals",
+    label: "Who approves what",
+    icon: BadgeCheckIcon,
+    dividerAfter: true,
+  },
+  people: { key: "people", label: "Ownership & access", icon: UsersIcon },
   advanced: { key: "advanced", label: "Advanced", icon: Settings2Icon },
 };
 
+const RULES_CARD = "rounded-[16px] border border-border/60 bg-background p-3 shadow-sm";
+const SETTINGS_CARDS =
+  "space-y-4 [&>section]:gap-3 [&>section]:rounded-[16px] [&>section]:border [&>section]:border-border/60 [&>section]:bg-background [&>section]:p-3 [&>section]:shadow-sm [&_h3]:text-sm [&_code]:text-sm [&_.text-xs]:text-sm";
+
 function RulesSection({
   title,
+  about,
   action,
   children,
   testId,
 }: {
   title: string;
+  about?: string;
   action?: ReactNode;
   children: ReactNode;
   testId: string;
 }) {
   return (
     <section aria-label={title} data-testid={testId}>
-      <SummarySectionHeader title={title} actions={action} />
-      <div className="space-y-3">{children}</div>
+      <SummarySectionHeader title={title} about={about} actions={action} />
+      <div className="space-y-4 text-sm">{children}</div>
     </section>
   );
 }
@@ -109,6 +121,7 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
   return (
     <RulesSection
       title="Mandate"
+      about="Bounds every agent in the project follows, including the Lead and its workers. Agents can propose changes; the owner or a product approver can approve them."
       testId="project-rules-mandate"
       action={
         <Button
@@ -122,16 +135,10 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
         </Button>
       }
     >
-      <p className="text-sm text-muted-foreground">
-        Bounds every agent in the project follows, including the Lead and its workers.{" "}
-        {canEdit
-          ? "You can change it."
-          : "Only the owner or a product approver can change it; agents can only propose changes."}
-      </p>
       {pending > 0 &&
         (canEdit ? (
           <div
-            className="flex items-center gap-3 rounded-lg border border-brand-accent/30 bg-brand-accent/5 px-3 py-2"
+            className="flex items-center gap-3 rounded-[16px] border border-brand-accent/30 bg-brand-accent/5 p-3"
             data-testid="project-rules-mandate-pending"
           >
             <span aria-hidden className="size-2 shrink-0 rounded-full bg-brand-accent" />
@@ -148,7 +155,10 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
             </Button>
           </div>
         ) : (
-          <p className="text-sm font-medium" data-testid="project-rules-mandate-pending">
+          <p
+            className={`${RULES_CARD} text-sm font-medium`}
+            data-testid="project-rules-mandate-pending"
+          >
             {pending === 1 ? "1 proposed change" : `${pending} proposed changes`} waiting for the
             owner or a product approver.
           </p>
@@ -156,14 +166,25 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
       {project.isPending ? (
         <Spinner aria-label="Loading mandate" />
       ) : mandate ? (
-        <div className="rounded-md bg-muted/50 px-4 py-3">
+        <div className={RULES_CARD}>
+          <div className="mb-4 flex items-center gap-2">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/5 text-primary">
+              <FileTextIcon aria-hidden className="size-4" />
+            </span>
+            <h3 className="text-sm font-medium">Agent instructions</h3>
+          </div>
           <TicketMarkdown className="text-sm leading-relaxed">{mandate}</TicketMarkdown>
         </div>
       ) : (
-        <p className="rounded-md bg-muted/50 px-4 py-3 text-sm text-muted-foreground">
+        <p className="rounded-[16px] border border-dashed border-border/60 bg-background p-3 text-sm text-muted-foreground">
           No mandate yet.
         </p>
       )}
+      <p className="text-sm text-muted-foreground">
+        {canEdit
+          ? "You can change the mandate."
+          : "Only the owner or a product approver can change it; agents can only propose changes."}
+      </p>
       {open && <ProjectMandateDialog projectName={projectName} onClose={() => setOpen(false)} />}
     </RulesSection>
   );
@@ -189,6 +210,7 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
   return (
     <RulesSection
       title="Stages"
+      about="The board’s columns, in order. Tickets start in the first stage. Moving into an end stage finishes a ticket; only Done outcomes count as delivered. Agents follow each stage’s instructions."
       testId="project-rules-stages"
       action={
         stages.supported &&
@@ -205,13 +227,8 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
         )
       }
     >
-      <p className="text-sm text-muted-foreground">
-        The board's columns, in order. Tickets start in the first, and moving one into an end stage
-        finishes it; only Done ones count as delivered. Agents follow each stage's instructions.
-        {!canEdit && " Only the owner or a product approver can change them."}
-      </p>
       {reviewerUnreachable && (
-        <Alert data-testid="project-rules-review-warning">
+        <Alert className="rounded-[16px] p-3" data-testid="project-rules-review-warning">
           <AlertTriangleIcon aria-hidden className="text-status-yellow" />
           <AlertTitle>Tickets never reach the Reviewer</AlertTitle>
           <AlertDescription>
@@ -223,35 +240,34 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
           </AlertDescription>
         </Alert>
       )}
-      <ol className="divide-y divide-border">
+      <ol className="divide-y divide-border/60 overflow-hidden rounded-[16px] border border-border/60 bg-background shadow-sm">
         {(stages.data?.stages ?? []).map((stage, index) => (
           <li
             key={stage.id}
-            className="grid grid-cols-[2rem_1fr] gap-x-2 py-2.5 @min-[40rem]/rules:grid-cols-[2rem_9rem_1fr_auto]"
+            className="grid grid-cols-[2.25rem_minmax(0,1fr)] items-start gap-x-3 gap-y-2 p-3"
             data-testid="project-rules-stage"
           >
-            <span aria-hidden className="pt-px text-xs text-muted-foreground tabular-nums">
+            <span
+              aria-hidden
+              className="row-span-2 flex size-9 items-center justify-center rounded-xl bg-primary/5 text-sm font-medium text-primary tabular-nums"
+            >
               {String(index + 1).padStart(2, "0")}
             </span>
-            <p className="flex items-center gap-2 text-sm font-semibold">
+            <p className="flex min-h-9 flex-wrap items-center gap-2 text-sm font-medium">
               <span className="sr-only">{index + 1}. </span>
               {stage.name}
-              {stage.is_complete && (
-                <span className="rounded-full border border-border px-2 py-px text-xs font-normal text-muted-foreground @min-[40rem]/rules:hidden">
-                  {endStageTag(stage)}
-                </span>
-              )}
+              {stage.is_complete && <Badge variant="secondary">{endStageTag(stage)}</Badge>}
               {stage.id === reviewStageId && (
-                <span
-                  className="rounded-full border border-border px-2 py-px text-xs font-normal text-muted-foreground"
+                <Badge
+                  variant="secondary"
                   title="Tickets moved here go to the project's Reviewer"
                   data-testid="project-rules-review-stage"
                 >
                   Review stage
-                </span>
+                </Badge>
               )}
             </p>
-            <div className="col-start-2 min-w-0 @min-[40rem]/rules:col-start-3">
+            <div className="col-start-2 min-w-0">
               {stage.instructions.trim() ? (
                 <TicketMarkdown className="text-sm text-muted-foreground">
                   {stage.instructions}
@@ -260,17 +276,14 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
                 <p className="text-sm text-muted-foreground">No instructions</p>
               )}
             </div>
-            {stage.is_complete && (
-              <span
-                aria-hidden
-                className="hidden self-start rounded-full border border-border px-2 py-px text-xs whitespace-nowrap text-muted-foreground @min-[40rem]/rules:block"
-              >
-                {endStageTag(stage)}
-              </span>
-            )}
           </li>
         ))}
       </ol>
+      {!canEdit && (
+        <p className="text-sm text-muted-foreground">
+          Only the owner or a product approver can change them.
+        </p>
+      )}
       {open && (
         <ProjectTicketStagesDialog projectName={projectName} onClose={() => setOpen(false)} />
       )}
@@ -280,25 +293,30 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
 
 function ApprovalRules({ projectId }: { projectId: string }) {
   return (
-    <RulesSection title="Who approves what" testId="project-rules-approvals">
-      <p className="text-sm text-muted-foreground">
-        A change lands only once it has every sign-off it needs. The Reviewer gives the review
-        approval; only people can give the others, never agents.
-      </p>
-      <dl className="divide-y divide-border">
+    <RulesSection
+      title="Who approves what"
+      about="A change lands only once it has every sign-off it needs. The Reviewer gives the review approval; only people can give the others, never agents."
+      testId="project-rules-approvals"
+    >
+      <dl className="grid grid-cols-1 gap-4 @min-[48rem]/rules:grid-cols-2">
         {SIGN_OFFS.map((signOff) => (
           <div
             key={signOff.label}
-            className="space-y-0.5 py-3"
+            className={`${RULES_CARD} flex flex-col gap-3`}
             data-testid="project-rules-sign-off"
           >
-            <dt className="text-sm font-semibold">{signOff.name}</dt>
-            <dd className="text-sm">{signOff.when}</dd>
-            <dd className="text-sm text-muted-foreground">{signOff.who}</dd>
+            <dt className="flex items-center gap-2 text-sm font-medium">
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/5 text-primary">
+                <BadgeCheckIcon aria-hidden className="size-4" />
+              </span>
+              {signOff.name}
+            </dt>
+            <dd className="rounded-xl bg-muted/20 p-3 text-sm">{signOff.when}</dd>
+            <dd className="mt-auto text-sm text-muted-foreground">{signOff.who}</dd>
           </div>
         ))}
       </dl>
-      <details className="text-sm" data-testid="project-rules-label-details">
+      <details className={`${RULES_CARD} text-sm`} data-testid="project-rules-label-details">
         <summary className="cursor-pointer rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none">
           Ticket labels
         </summary>
@@ -314,14 +332,16 @@ function ApprovalRules({ projectId }: { projectId: string }) {
             >
               <dt className="text-muted-foreground">{signOff.name}</dt>
               <dd>
-                <code className="font-mono text-xs">{signOff.label}</code>
+                <code className="font-mono text-sm">{signOff.label}</code>
               </dd>
             </div>
           ))}
         </dl>
       </details>
-      <ProjectProductApproversSection projectId={projectId} />
-      <ProjectReviewersSection projectId={projectId} />
+      <div className={SETTINGS_CARDS}>
+        <ProjectProductApproversSection projectId={projectId} />
+        <ProjectReviewersSection projectId={projectId} />
+      </div>
     </RulesSection>
   );
 }
@@ -329,11 +349,21 @@ function ApprovalRules({ projectId }: { projectId: string }) {
 function AdvancedRules({ projectName, projectId }: { projectName: string; projectId: string }) {
   const [open, setOpen] = useState(false);
   return (
-    <RulesSection title="Advanced" testId="project-rules-advanced">
-      <p className="text-sm text-muted-foreground">
-        Where new sessions run by default: host, working directory, worktree and agent.
-      </p>
-      <div>
+    <RulesSection
+      title="Advanced"
+      about="Configure the defaults used when starting new sessions in this project."
+      testId="project-rules-advanced"
+    >
+      <div className={`${RULES_CARD} flex flex-wrap items-center gap-3`}>
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/5 text-primary">
+          <Settings2Icon aria-hidden className="size-4" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <h3 className="text-sm font-medium">Session defaults</h3>
+          <p className="text-sm text-muted-foreground">
+            Host, working directory, worktree and agent for new sessions.
+          </p>
+        </div>
         <Button
           variant="outline"
           size="sm"
@@ -400,10 +430,12 @@ export function ProjectRules({ projectName }: { projectName: string }) {
         {selected === "stages" && <StageRules projectName={projectName} projectId={projectId} />}
         {selected === "approvals" && <ApprovalRules projectId={projectId} />}
         {selected === "people" && (
-          <RulesSection title="People" testId="project-rules-people">
-            <ProjectSharingSection projectId={projectId} />
-            <ProjectTransferSection projectId={projectId} />
-            <ProjectBoardReadersSection projectId={projectId} />
+          <RulesSection title="Ownership & access" testId="project-rules-people">
+            <div className={SETTINGS_CARDS}>
+              <ProjectSharingSection projectId={projectId} />
+              <ProjectBoardReadersSection projectId={projectId} />
+              <ProjectTransferSection projectId={projectId} />
+            </div>
           </RulesSection>
         )}
         {selected === "advanced" && (

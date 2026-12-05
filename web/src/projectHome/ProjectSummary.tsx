@@ -2,7 +2,7 @@ import { useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlignLeftIcon,
-  ChartNoAxesCombinedIcon,
+  PartyPopperIcon,
   TargetIcon,
   UsersIcon,
   BotIcon,
@@ -55,7 +55,7 @@ import { useTicketProject } from "./useProjectTickets";
 
 type SummarySection = "about" | "status" | "kpis" | "agents" | "people" | "insights";
 const SUMMARY_SECTIONS: SectionNavItem<SummarySection>[] = [
-  { key: "status", label: "Highlights", icon: ChartNoAxesCombinedIcon },
+  { key: "status", label: "Highlights", icon: PartyPopperIcon },
   { key: "kpis", label: "KPIs", icon: TargetIcon },
   { key: "insights", label: "Insights", icon: LightbulbIcon, dividerAfter: true },
   { key: "agents", label: "Agents", icon: BotIcon },
