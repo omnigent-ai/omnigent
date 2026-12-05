@@ -36,7 +36,7 @@ from omnigent.factory.beta.store import (
     WorkerLease,
 )
 from omnigent.factory.ticket_outputs import PULL_REQUEST_PATH_ALIASES
-from omnigent.git_providers import EnvInstances, provider, resolve_pr_url
+from omnigent.git_providers import EnvInstances, resolve_pr_url
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -289,7 +289,7 @@ def _advance_cursor(
 
 
 def canonical_pr_url(url: str) -> str:
-    """Normalize recognized forges, preserving repository case on other hosts."""
+    """Use ticket intake's provider identities, preserving case for generic URL forms."""
     match = re.fullmatch(r"(https?)://([^/?#]+)([^?#]*)(?:[?#].*)?", url.strip(), re.I)
     if match is None:
         raise BetaStoreError("A PR output must have an HTTP or HTTPS URL")
@@ -316,11 +316,9 @@ def canonical_pr_url(url: str) -> str:
             path = pr[0] if pr else path
         canonical = f"{authority.scheme}://{normalized_authority}{path.rstrip('/')}"
         parsed = resolve_pr_url(canonical, instances)
-        # The resolver also accepts GitHub-style paths on unrecognized hosts.
+        # Ticket intake accepts provider-shaped URLs on unconfigured hosts too.
         if parsed is not None:
-            descriptor = provider(parsed.provider)
-            if descriptor is not None and descriptor.matches_host(normalized_authority, instances):
-                return parsed.url
+            return parsed.url
     return canonical
 
 

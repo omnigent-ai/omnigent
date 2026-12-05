@@ -128,8 +128,12 @@ def refreshed_items(runtime: FactoryRuntime, project: str) -> dict[str, Any]:
         (URL + "/commits?x=1#comment", URL),
         (URL + "?x=1", URL),
         (URL + "/", URL),
-        ("HTTPS://EXAMPLE.COM/Team/Repo/pull/7", "https://example.com/Team/Repo/pull/7"),
-        ("https://example.com/Team/Repo/pull/7/files", "https://example.com/Team/Repo/pull/7"),
+        ("HTTPS://EXAMPLE.COM/Team/Repo/pull/7", URL),
+        ("https://example.com/Team/Repo/pull/7/files", URL),
+        (
+            "https://example.com/Team/Repo/pull-requests/7",
+            "https://example.com/Team/Repo/pull-requests/7",
+        ),
         (
             "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
             "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
@@ -243,7 +247,13 @@ def test_pr_keys_preserve_canonical_identity_and_distinct_namespaces(
 ) -> None:
     assert len(pr_key(URL)) == 32
     assert pr_key(URL + "/files") == pr_key(URL)
-    assert pr_key("https://example.com/Team/Repo/pull/7") != pr_key(URL)
+    assert pr_key("https://example.com/Team/Repo/pull/7") == pr_key(URL)
+    assert pr_key("https://example.com/Team/Repo/pull-requests/7") != pr_key(
+        "https://example.com/team/repo/pull-requests/7"
+    )
+    assert pr_key("https://code.example.com/Team/Space/Repo/-/merge_requests/7") != pr_key(
+        "https://code.example.com/team/space/repo/-/merge_requests/7"
+    )
     assert pr_key("https://gitlab.com/Team/Space/pull/42/Repo/-/merge_requests/7") != pr_key(
         "https://gitlab.com/Team/Space/pull/42/Other/-/merge_requests/9"
     )
@@ -314,6 +324,12 @@ def test_saved_build_rejects_malformed_nested_progress(
             id="github.com",
         ),
         pytest.param(
+            "https://forge.example.test/Team/Repo/pull/7",
+            "https://forge.example.test/Team/Repo/pull/7",
+            "https://forge.example.test/team/repo/pull/7",
+            id="unconfigured-provider-shaped",
+        ),
+        pytest.param(
             "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
             "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
             "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
@@ -322,8 +338,14 @@ def test_saved_build_rejects_malformed_nested_progress(
     ],
 )
 def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
-    runtime: FactoryRuntime, project: str, url: str, output_url: str, canonical: str
+    runtime: FactoryRuntime,
+    project: str,
+    url: str,
+    output_url: str,
+    canonical: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(pr_metrics.EnvInstances, "hosts_for", lambda self, provider: [])
     # Ticket intake trims PR subpages before the builder reads the stored output.
     stored_output_url = pull_request_url(output_url)
     assert stored_output_url == canonical
@@ -335,9 +357,11 @@ def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
     second = _ticket(runtime, project, stored_output_url + "?tab=checks")
     _ticket(runtime, project, url + "9", done=False)
     _ticket(runtime, project, None)
-    items = refreshed_items(runtime, project)
-    assert set(items) == {pr_key(canonical)}
-    item = items[pr_key(canonical)]
+    assert refresh(runtime, _project(runtime, project))["count"] == 1
+    page = snapshot_page(runtime.beta, project)
+    assert page.next_cursor is None and len(page.items) == 1
+    assert page.items[0].key.rsplit(":", 1)[-1] == pr_key(canonical)
+    item = page.items[0].payload["item"]
     assert item["url"] == canonical
     assert item["session_id"] == created != attached
     assert set(item["ticket_ids"]) == {first, second}
@@ -712,9 +736,11 @@ def test_refresh_refuses_gate_interruptions_and_retries(
 ) -> None:
     entity = _project(runtime, project)
     provider_change = gate_phase.startswith("provider_")
-    retained_url = "https://forge.example.test/Team/Repo/pull/7" if provider_change else URL
+    retained_url = (
+        "https://forge.example.test/Team/Repo/-/merge_requests/7" if provider_change else URL
+    )
     if provider_change:
-        monkeypatch.delenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", raising=False)
+        monkeypatch.delenv("OMNIGENT_GIT_PROVIDER_GITLAB_HOSTS", raising=False)
     retained_ticket = _ticket(runtime, project, retained_url)
     replacement = _ticket(runtime, project, URL + "9")
     assert refresh(runtime, entity)["count"] == 2
@@ -788,7 +814,7 @@ def test_refresh_refuses_gate_interruptions_and_retries(
                 "provider_"
             ):
                 interrupted.append(True)
-                monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", "forge.example.test")
+                monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITLAB_HOSTS", "forge.example.test")
                 raise BetaRateLimitError(
                     "Interrupted step after provider change", retry_after_seconds=1
                 )
@@ -865,7 +891,7 @@ def test_refresh_refuses_gate_interruptions_and_retries(
                 elif gate_phase == "normalization_version":
                     state = dict(saved)
                     with monkeypatch.context() as old_rules:
-                        old_rules.setattr(pr_metrics_build, "NORMALIZATION_VERSION", 1)
+                        old_rules.setattr(pr_metrics_build, "NORMALIZATION_VERSION", 2)
                         state["normalization"] = pr_metrics_build._normalization_fingerprint()
                 assert store.acquire_lease(lease.name, lease.holder, 60, state=state) == state
             raise BetaRateLimitError(

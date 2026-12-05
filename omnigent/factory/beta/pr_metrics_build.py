@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 BATCH = 16
 URL_MAX = 2_000
 # Bump when canonical URL normalization changes, even with identical provider settings.
-NORMALIZATION_VERSION = 2
+NORMALIZATION_VERSION = 3
 
 
 _Phase = Literal[
