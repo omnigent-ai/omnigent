@@ -6,12 +6,13 @@ import logging
 
 import pytest
 
-from omnigent.cli import (
+from omnigent.cli import _runner_tunnel_runner_ids_from_env
+from omnigent.runner.identity import (
     LEGACY_RUNNER_TUNNEL_TOKEN_ENV_VAR,
     LEGACY_RUNNER_TUNNEL_TOKEN_REMOVAL_RELEASE,
-    _runner_tunnel_runner_ids_from_env,
+    RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR,
+    token_bound_runner_id,
 )
-from omnigent.runner.identity import RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR, token_bound_runner_id
 
 _LEGACY_TOKEN = "legacy-binding-canary"
 _CURRENT_ID = "runner_token_current_canary"

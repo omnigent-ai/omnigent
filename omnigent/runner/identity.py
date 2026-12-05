@@ -110,6 +110,10 @@ RUNNER_TUNNEL_TOKENLESS_OPT_IN_ENV_VAR = "OMNIGENT_ALLOW_TOKENLESS_RUNNER_TUNNEL
 # Server-side allow-list: the token-derived runner id of the one local runner the
 # server accepts. Carries the derived id, never the binding token.
 RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR = "OMNIGENT_RUNNER_TUNNEL_ALLOWED_RUNNER_ID"
+# The server allow-list variable that held the binding token itself. Still honoured as
+# its derived runner id; deprecated, to be removed in the release below.
+LEGACY_RUNNER_TUNNEL_TOKEN_ENV_VAR = "OMNIGENT_RUNNER_TUNNEL_TOKEN"
+LEGACY_RUNNER_TUNNEL_TOKEN_REMOVAL_RELEASE = "0.26.0"
 # Sentinel ``Origin`` header that the project's own non-browser WebSocket
 # clients (runner -> server tunnel, host/daemon -> server tunnel,
 # terminal-attach) set on their handshakes so the server's CSWSH origin

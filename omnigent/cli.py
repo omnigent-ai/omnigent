@@ -4487,12 +4487,6 @@ class _CliRunnerProcess:
     log_path: Path | None = None
 
 
-# The server's allow-list used to be read from this variable, which held the binding
-# token. It is still honoured, as a token-derived id, for launchers not yet updated.
-LEGACY_RUNNER_TUNNEL_TOKEN_ENV_VAR = "OMNIGENT_RUNNER_TUNNEL_TOKEN"
-LEGACY_RUNNER_TUNNEL_TOKEN_REMOVAL_RELEASE = "0.26.0"
-
-
 def _runner_tunnel_runner_ids_from_env(
     environ: MutableMapping[str, str],
 ) -> frozenset[str] | None:
@@ -4506,6 +4500,8 @@ def _runner_tunnel_runner_ids_from_env(
     :returns: The allowed runner ids, or ``None`` when neither variable is set.
     """
     from omnigent.runner.identity import (
+        LEGACY_RUNNER_TUNNEL_TOKEN_ENV_VAR,
+        LEGACY_RUNNER_TUNNEL_TOKEN_REMOVAL_RELEASE,
         RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR,
         token_bound_runner_id,
     )

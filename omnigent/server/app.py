@@ -2085,7 +2085,6 @@ def create_app(
     artifact_store: ArtifactStore,
     agent_cache: AgentCache,
     runner_tunnel_runner_ids: frozenset[str] | None = None,
-    allow_tokenless_runner_tunnel: bool = False,
     comment_store: CommentStore | None = None,
     policy_store: PolicyStore | None = None,
     permission_store: PermissionStore | None = None,
@@ -2139,6 +2138,8 @@ def create_app(
     space_store: SpaceStore | None = None,
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
+    allow_tokenless_runner_tunnel: bool = False,
+    runner_tunnel_tokens: frozenset[str] | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2159,11 +2160,14 @@ def create_app(
         registering explicit agent bundles; skip a second refresh at startup.
     :param suppressed_agent_names: With ``default_agents_seeded``, the packaged
         built-ins the CLI's refresh suppressed; startup computes its own otherwise.
-    :param runner_tunnel_runner_ids: Optional allow-list of binding
-        tokens accepted by the runner WebSocket tunnel route, e.g.
-        ``frozenset({"uA6Zz..."})``. ``None`` accepts any
-        token-bound runner id, which is the shared remote-server
-        behavior.
+    :param runner_tunnel_runner_ids: Optional allow-list of token-derived runner
+        ids the runner WebSocket tunnel route accepts, e.g.
+        ``frozenset({"runner_token_..."})``. ``None`` accepts any token-bound
+        runner id, which is the shared remote-server behavior.
+    :param allow_tokenless_runner_tunnel: Accept runner tunnels without a binding
+        token, for a single-user loopback server only. Off by default.
+    :param runner_tunnel_tokens: Deprecated, to be removed in 0.26.0: binding
+        tokens whose derived runner ids join *runner_tunnel_runner_ids*.
     :param comment_store: Store for per-conversation review comments.
     :param inbox_item_store: Store for agent-posted Inbox items; ``None`` leaves
         the Inbox item routes unmounted.
@@ -3108,6 +3112,23 @@ def create_app(
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry
     app.state.mcp_registry_auth = auth_provider
+    if runner_tunnel_tokens is not None:
+        from omnigent.runner.identity import (
+            LEGACY_RUNNER_TUNNEL_TOKEN_REMOVAL_RELEASE,
+            token_bound_runner_id,
+        )
+
+        _logger.warning(
+            "create_app(runner_tunnel_tokens=...) is deprecated and will be removed in %s; "
+            "pass runner_tunnel_runner_ids with the ids the tokens derive instead",
+            LEGACY_RUNNER_TUNNEL_TOKEN_REMOVAL_RELEASE,
+        )
+        runner_tunnel_runner_ids = frozenset(
+            {
+                *(runner_tunnel_runner_ids or ()),
+                *(token_bound_runner_id(token) for token in runner_tunnel_tokens),
+            }
+        )
     app.state.runner_tunnel_runner_ids = runner_tunnel_runner_ids
 
     def _admit_host_launch(
