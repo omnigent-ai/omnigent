@@ -450,8 +450,8 @@ def test_a_pull_request_opened_from_the_list_shows_full_width_until_its_tab_show
         _open_listed_pull_request(sidebar, _NUMBER)
         expect(beside.filter(visible=True)).to_have_count(0)
 
-        # The first tab still shows its list.
-        sidebar.get_by_role("tab", name=re.compile(r"#9\b")).click()
+        # The first tab, named by its pull request's title, still shows its list.
+        sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(others[9])}")).click()
         expect(beside).to_be_visible()
         _assert_no_gh_call_failed(session.gh_binary)
 

@@ -19,10 +19,12 @@ from omnigent.db.compression import decode, encode
 from omnigent.db.db_models import SqlPreference, SqlProject, current_workspace_id
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -161,6 +163,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         self,
         storage_location: str,
         *,
+        schema_policy: SchemaPolicy = "create",
         access_provider: ProjectAccessProvider | None = None,
         factory_tables_ready: Callable[[], bool] | None = None,
         sql_grants_ready: Callable[[], bool] | None = None,
@@ -188,7 +191,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         self._deletion_readiness: ContextVar[tuple[bool, bool] | None] = ContextVar(
             "project_deletion_readiness", default=None
         )
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.project_store",

@@ -97,6 +97,20 @@ export function isBatchClosable(tab: WorkspaceTabRecord): boolean {
   return !isPinnedTab(tab) && (isUnknownTab(tab) || tab.binding?.kind !== "terminal");
 }
 
+/** The New tab page's apps, which Switch app opens in a closed tab's place. */
+export const NEW_TAB_PAGE: WorkspacePlace = { kind: "new" };
+export const SHOWS_NEW_TAB_PAGE_REASON = "This tab already shows the New tab page.";
+
+/**
+ * Why `tab` can't give its place to a New tab: it already is one, even on its shells page, or
+ * it's bound to a shell, web page, side chat or agent. Undefined when it can.
+ */
+export function newTabPageRefusal(tab: WorkspaceTab): string | undefined {
+  if (tab.place.kind === "new") return SHOWS_NEW_TAB_PAGE_REASON;
+  const planned = { id: tab.id, place: tab.place, binding: tab.binding, dirty: false };
+  return canShow(planned, NEW_TAB_PAGE) ? undefined : refusalForTab(tab);
+}
+
 /**
  * The strip holds only an empty New tab, the sidebar's resting state: it can't close,
  * and a reopened or restored tab takes its place. A New tab on its shells page is not empty.
@@ -776,6 +790,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       teardown?: () => Promise<boolean>;
       /** Releases the resource after the tab went, such as a browser view; never blocks it. */
       release?: () => Promise<boolean>;
+      /** A New tab takes the closed tab's spot in the strip and shows, as Switch app does. */
+      newTabInPlace?: boolean;
     } = {},
   ): Promise<GuardedResult> {
     if (!tabs.some((tab) => tab.id === tabId)) return { ok: false, reason: MISSING_TAB_REASON };
@@ -795,11 +811,24 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     // The resource is gone now, so its tab goes even if something moved during teardown.
     if (!tabs.some((tab) => tab.id === tabId)) return { ok: true };
     transact(() => {
+      if (closeOptions.newTabInPlace) showNewTabInPlaceOf(tabId);
       removeTab(tabId, true);
       commit();
     });
     releaseDetached(closeOptions.release, tabId);
     return { ok: true };
+  }
+
+  /**
+   * Put a selected New tab right after `tabId`, so removing it next lands nowhere else and the
+   * New tab ends up in its spot; Reopen closed tab brings the old tab back before it.
+   */
+  function showNewTabInPlaceOf(tabId: TabId) {
+    const index = indexOf(tabId);
+    const tab: WorkspaceTab = { id: newTabId(), place: NEW_TAB_PAGE, openedBy: "user" };
+    tabs = [...tabs.slice(0, index + 1), tab, ...tabs.slice(index + 1)];
+    markSelected(tab.id);
+    history.recordStep(visitOf(tab));
   }
 
   /**

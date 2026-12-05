@@ -24,6 +24,9 @@ import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCo
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequests";
+import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecord";
+import type * as PullRequestPageRouteModule from "@/pullRequestPage/pullRequestPageRoute";
+import type { PullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
 import type * as PanesViewGateModule from "../panesViewGate";
 import {
   appPaneTabActions,
@@ -57,6 +60,7 @@ import { resetTerminalGroupsCache, updateTerminalGroups } from "../terminalGroup
 import { requestTerminalOpen, resetTerminalOpenRequestsForTests } from "../terminalOpenRequest";
 import { resetTerminalPlacement, usePublishMainTerminalKeys } from "../terminalPlacement";
 import { MOUNTED_SHELL_TAB_LIMIT } from "./shellTabBudget";
+import { SWITCH_APP_LABEL } from "../workspaceCommands/model";
 import { LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
 import { terminalsQueryKey } from "@/lib/terminals";
 import { readRecentWorkspaceFiles } from "@/lib/recentWorkspaceFiles";
@@ -141,6 +145,17 @@ vi.mock("../ContentSearchPanel", () => ({
     contentSearch.onFileSelect = props.onFileSelect;
     return <input aria-label="Search text in workspace" ref={props.inputRef} />;
   },
+}));
+// Off as these tests' server reports it, with no route to the new page; a test turns them on.
+const pullRequestPage = vi.hoisted(() => ({
+  v2: false,
+  route: null as null | "loading" | PullRequestPageRoute,
+}));
+vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestPage.v2 }));
+vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
+  ...(await importOriginal<typeof PullRequestPageRouteModule>()),
+  // As the real hook, a view with no session asks for no route.
+  usePullRequestPageRoute: (sessionId: string) => (sessionId ? pullRequestPage.route : null),
 }));
 // Pull request facts a test knows already, as if the session had read them; null reads the cache.
 const knownPullRequests = vi.hoisted(() => ({
@@ -302,6 +317,8 @@ afterEach(() => {
   queryClient.clear();
   resetSessionResumes();
   knownPullRequests.facts = null;
+  pullRequestPage.v2 = false;
+  pullRequestPage.route = null;
   panesGate.shown = false;
   resetPaneSplitsCache();
   resetTerminalPlacement();
@@ -866,6 +883,81 @@ describe("pinning a tab from its menu", () => {
     };
     await chooseFromItsMenu(/^Pin tab/);
     await chooseFromItsMenu(/^Unpin tab/);
+  });
+});
+
+describe("Switch app from a tab's menu", () => {
+  const menuOf = (tabId: string) =>
+    fireEvent.contextMenu(
+      document
+        .querySelector(`[data-workspace-tab-id="${tabId}"]`)!
+        .closest("[data-tab-strip-entry]")!,
+    );
+
+  it("closes the tab and shows a New tab in its spot, and Reopen brings the tab back", async () => {
+    renderPanels([{ conversationId: "s-switch-app" }]);
+    const { store } = workspaceTabsSession("s-switch-app");
+    const ids: Record<string, string> = {};
+    await act(async () => {
+      for (const kind of ["changes", "files"] as const) {
+        // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+        const opened = await store.open(
+          { place: { kind } },
+          { opener: "user", disposition: "new" },
+        );
+        if (opened.ok) ids[kind] = opened.tabId;
+      }
+    });
+    const order = () => store.tabs().map((each) => each.id);
+    const changesAt = order().indexOf(ids.changes);
+    expect(store.selectedTabId()).toBe(ids.files);
+
+    menuOf(ids.changes);
+    fireEvent.click(await screen.findByRole("menuitem", { name: SWITCH_APP_LABEL }));
+    await waitFor(() => expect(store.findTab(ids.changes)).toBeUndefined());
+    const newTab = order()[changesAt];
+    expect(store.findTab(newTab)?.place).toEqual({ kind: "new" });
+    expect(store.selectedTabId()).toBe(newTab);
+    expect(order()).toHaveLength(2);
+
+    // A New tab has no Switch app of its own.
+    menuOf(newTab);
+    expect(await screen.findByRole("menuitem", { name: /^Close other tabs/ })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+    let reopened: string | null = null;
+    act(() => {
+      reopened = store.reopenClosed();
+    });
+    expect(store.findTab(reopened!)?.place).toEqual({ kind: "changes" });
+    expect(order()[changesAt]).toBe(reopened);
+  });
+
+  it("offers no Switch app on a pinned tab", async () => {
+    renderPanels([{ conversationId: "s-switch-app-pinned" }]);
+    const { store } = workspaceTabsSession("s-switch-app-pinned");
+    let pinnedTab = "";
+    await act(async () => {
+      const opened = await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      if (opened.ok) pinnedTab = opened.tabId;
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    act(() => store.setPinned([pinnedTab], true));
+    menuOf(pinnedTab);
+    expect(await screen.findByRole("menuitem", { name: /^Unpin tab/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+  });
+
+  it("offers no Switch app on a shell's tab, which can't show another app", async () => {
+    renderPanels([{ conversationId: "s-switch-app-shell", terminalKeys: ["terminal:term_1"] }]);
+    const { store } = workspaceTabsSession("s-switch-app-shell");
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:term_1" } }, { opener: "user" });
+    });
+    menuOf(store.selectedTabId()!);
+    expect(await screen.findByRole("menuitem", { name: /^Close other tabs/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
   });
 });
 
@@ -2157,6 +2249,59 @@ describe("closing a group of tabs", () => {
     await waitFor(() =>
       expect(store.tabs().some((tab) => "place" in tab && tab.place.kind === "pull")).toBe(false),
     );
+  });
+});
+
+describe("a pull request tab's label", () => {
+  const url = "https://github.example.com/acme/repo/pull/12";
+  const title = "Show who wrote each comment";
+  const newPageRoute: PullRequestPageRoute = {
+    route: "server",
+    key: "server:s",
+    served: new Set(),
+  };
+
+  /** The new pull request page's read of `url` in `conversationId`, as its query caches it. */
+  function newPageReads(conversationId: string) {
+    act(() => {
+      queryClient.setQueryData(
+        pullRequestRecordKey("pr-page-github-info", url, sessionRecordOwner(conversationId)),
+        { object: "session.github.info", available: true, pr: { url, number: 12, title } },
+      );
+    });
+  }
+
+  async function openPullRequestTab(conversationId: string) {
+    renderPanels([{ conversationId }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "pull", url, view: "summary" } }, { opener: "user" });
+    });
+  }
+
+  it("is the PR's title once the new page reads it, and its number until then", async () => {
+    pullRequestPage.v2 = true;
+    pullRequestPage.route = newPageRoute;
+    await openPullRequestTab("s-pull-title");
+    expect(await screen.findByRole("tab", { name: /^Pull request #12/ })).toBeInTheDocument();
+
+    // The PR isn't linked to the session: only the new page's own read knows its title.
+    newPageReads("s-pull-title");
+    const tab = await screen.findByRole("tab", { name: new RegExp(`^${title}`) });
+    expect(tab).not.toHaveTextContent("#12");
+  });
+
+  it.each([
+    { case: "with Pull Requests v2 off", v2: false, route: newPageRoute },
+    { case: "on a host the new page can't read through", v2: true, route: null },
+    { case: "while the page's route is still asked", v2: true, route: "loading" as const },
+  ])("keeps its number on the classic pull request page $case", async ({ v2, route }) => {
+    pullRequestPage.v2 = v2;
+    pullRequestPage.route = route;
+    await openPullRequestTab("s-pull-title-classic");
+    newPageReads("s-pull-title-classic");
+    expect(await screen.findByRole("tab", { name: /^Pull request #12/ })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: new RegExp(`^${title}`) })).toBeNull();
   });
 });
 
