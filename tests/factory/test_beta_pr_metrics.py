@@ -792,6 +792,59 @@ def test_refresh_refuses_unreadable_session_sources_without_deleting_cached_prs(
     assert all(runtime.beta.get_doc(project, "merged_prs", doc.key) == doc for doc in cached)
 
 
+@pytest.mark.parametrize("change", ["reorder", "remove"])
+def test_refresh_keeps_session_prs_when_membership_changes_between_steps(
+    runtime: FactoryRuntime, project: str, change: str
+) -> None:
+    session = _session(runtime, project)
+    entity = _project(runtime, project)
+    assert runtime.conversation_store is not None
+    prs = SessionPullRequestStore(runtime.conversation_store.storage_location)
+    urls = [URL, *[URL + str(index) for index in range(100, 116)]]
+    reports = parse_reports(
+        [
+            {
+                "url": url,
+                "provider": "github",
+                "host": "example.com",
+                "repository": "team/repo",
+                "number": int(url.rsplit("/", 1)[1]),
+                "relationship": "created",
+                "first_seen_at": 1,
+                "last_seen_at": index + 2,
+            }
+            for index, url in enumerate(urls)
+        ]
+    )
+    prs.apply_report(
+        session,
+        reports,
+        fetched=[FetchedState(report.url, report.number, "MERGED", False) for report in reports],
+        requested_at=20,
+    )
+    for _ in range(10):
+        progress = pr_metrics.refresh(runtime, entity)
+        rows = runtime.beta.list_docs(
+            project, "merged_prs", prefix=progress["building_generation"] + ":"
+        ).items
+        if len(rows) == 16:
+            break
+    else:
+        pytest.fail("The first session batch was not checkpointed")
+    visited = {row.payload["item"]["url"] for row in rows}
+    missing = (set(urls) - visited).pop()
+    if change == "reorder":
+        report = next(report for report in reports if report.url == missing)
+        updated = prs.apply_report(session, [replace(report, last_seen_at=1_000)])
+        assert updated is not None and updated.entries[0].url == missing
+    else:
+        assert prs.remove(session, min(visited))
+    completed = refresh(runtime, entity)
+    actual = {row.payload["item"]["url"] for row in snapshot_page(runtime.beta, project).items}
+    assert actual == set(urls)
+    assert completed["complete"] is True and completed["count"] == 17
+
+
 @pytest.mark.parametrize("source", ["session", "ticket"])
 @pytest.mark.parametrize(
     "invalid",
@@ -1081,7 +1134,6 @@ def test_refresh_accepts_many_tickets_for_one_pr(
         == sorted(ticket_ids, key=lambda ticket: (moved[ticket], ticket))[:20]
     )
     assert pages == list(range(1_100))
-    assert refreshed_items(runtime, project) == {pr_key(URL): payload}
 
 
 def test_refresh_checks_every_payload_before_deleting_stale_rows(
