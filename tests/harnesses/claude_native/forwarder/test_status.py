@@ -16,6 +16,7 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeHookRecord,
     record_hook_event,
 )
+from tests._helpers.polling import poll_until_async
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _start_recording_server,
@@ -148,11 +149,16 @@ async def test_forwarder_posts_idle_on_stop_and_ignores_user_prompt_submit(
 
     original_info = forwarder._logger.info
     submit_log_attempts = 0
+    hook_log_attempts = 0
 
     def log_info(message: object, *args: object, **kwargs: Any) -> None:
-        nonlocal submit_log_attempts
+        nonlocal submit_log_attempts, hook_log_attempts
         if kwargs.get("extra", {}).get("event_name") == "claude_native_prompt_submit_hook":
             submit_log_attempts += 1
+            if submit_log_fails:
+                raise OSError("log destination unavailable")
+        if str(message).startswith("Claude native hook status forwarded"):
+            hook_log_attempts += 1
             if submit_log_fails:
                 raise OSError("log destination unavailable")
         original_info(message, *args, **kwargs)
@@ -199,6 +205,7 @@ async def test_forwarder_posts_idle_on_stop_and_ignores_user_prompt_submit(
     )
     try:
         request = await _get_recorded_request(server)
+        await poll_until_async(lambda: hook_log_attempts == 1)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -222,6 +229,19 @@ async def test_forwarder_posts_idle_on_stop_and_ignores_user_prompt_submit(
         for r in caplog.records
         if getattr(r, "event_name", None) == "claude_native_prompt_submit_hook"
     ]
+    hook_rows = [
+        r.getMessage()
+        for r in caplog.records
+        if str(r.msg).startswith("Claude native hook status forwarded")
+    ]
+    assert hook_rows == (
+        []
+        if submit_log_fails
+        else [
+            "Claude native hook status forwarded: session=conv_abc status=idle "
+            "source=Stop background_tasks=absent"
+        ]
+    )
     assert submit_log_attempts == 1
     assert "private prompt" not in caplog.text
     if submit_log_fails:
@@ -237,6 +257,7 @@ async def test_forwarder_posts_idle_on_stop_and_ignores_user_prompt_submit(
 @pytest.mark.asyncio
 async def test_forwarder_posts_external_session_status_on_stop_failure_hook(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
     ``StopFailure`` maps to ``session.status`` failed, not idle.
@@ -245,6 +266,7 @@ async def test_forwarder_posts_external_session_status_on_stop_failure_hook(
     silently hide turn errors from the web UI — the user would see
     the session return to idle as if everything succeeded.
     """
+    caplog.set_level(logging.INFO, logger=forwarder.__name__)
     bridge_dir = tmp_path / "bridge"
     transcript_path = tmp_path / "session.jsonl"
     transcript_path.write_text("", encoding="utf-8")
@@ -274,6 +296,12 @@ async def test_forwarder_posts_external_session_status_on_stop_failure_hook(
     )
     try:
         request = await _get_recorded_request(server)
+        await poll_until_async(
+            lambda: any(
+                str(r.msg).startswith("Claude native hook status forwarded")
+                for r in caplog.records
+            )
+        )
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -282,6 +310,13 @@ async def test_forwarder_posts_external_session_status_on_stop_failure_hook(
         server.server_close()
         thread.join(timeout=5.0)
 
+    rows = [
+        r.getMessage()
+        for r in caplog.records
+        if str(r.msg).startswith("Claude native hook status forwarded")
+    ]
+    assert len(rows) == 1
+    assert "status=failed source=StopFailure" in rows[0]
     context = request["body"]["data"].pop("failure_context")
     assert context["detail_source"] == "missing"
     assert context["native_session_id"] == "claude-session"
@@ -434,6 +469,7 @@ def test_stop_failure_detail_uses_transcript_api_error_without_warning(
 @pytest.mark.asyncio
 async def test_forwarder_posts_idle_with_count_when_stop_has_background_tasks(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
     ``Stop`` with ``background_tasks`` posts ``idle`` plus the shell count.
@@ -444,6 +480,7 @@ async def test_forwarder_posts_idle_with_count_when_stop_has_background_tasks(
     ``shell`` literal is a boolean and the indicator renders a number, which
     is why this hook still posts at all.
     """
+    caplog.set_level(logging.INFO, logger=forwarder.__name__)
     bridge_dir = tmp_path / "bridge"
     transcript_path = tmp_path / "session.jsonl"
     transcript_path.write_text("", encoding="utf-8")
@@ -468,6 +505,8 @@ async def test_forwarder_posts_idle_with_count_when_stop_has_background_tasks(
                     "description": "Wait for CI",
                     "command": "sleep 120",
                 },
+                {"type": "local_agent", "status": "running", "description": "private text"},
+                {"type": "shell", "status": "completed"},
             ],
         },
     )
@@ -485,6 +524,12 @@ async def test_forwarder_posts_idle_with_count_when_stop_has_background_tasks(
     )
     try:
         request = await _get_recorded_request(server)
+        await poll_until_async(
+            lambda: any(
+                str(r.msg).startswith("Claude native hook status forwarded")
+                for r in caplog.records
+            )
+        )
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -513,6 +558,16 @@ async def test_forwarder_posts_idle_with_count_when_stop_has_background_tasks(
             ],
         },
     }
+
+    rows = [
+        r.getMessage()
+        for r in caplog.records
+        if str(r.msg).startswith("Claude native hook status forwarded")
+    ]
+    assert len(rows) == 1
+    assert "counts={'local_agent:running': 1, 'shell:completed': 1, 'shell:running': 1}" in rows[0]
+    assert "capped=False" in rows[0]
+    assert "private text" not in rows[0] and "sleep 120" not in rows[0]
 
 
 @pytest.mark.asyncio
@@ -887,3 +942,50 @@ async def test_forwarder_does_not_leave_running_open_for_slash_command_only_turn
         request["data"] for request in requests if request["type"] == "external_conversation_item"
     ]
     assert any(item["item_type"] == "slash_command" for item in forwarded)
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [(None, "absent"), ({}, "malformed"), ([], "counts={} capped=False")],
+)
+def test_background_task_summary_handles_malformed_payload(raw: object, expected: str) -> None:
+    from omnigent.harnesses.claude_native.bridge import _background_task_summary
+
+    assert _background_task_summary(raw) == expected
+
+
+def test_background_task_summary_caps_work_and_groups() -> None:
+    from omnigent.harnesses.claude_native.bridge import _background_task_summary
+
+    class RaisingText(str):
+        def __str__(self) -> str:
+            raise ValueError("must not format arbitrary input")
+
+    tasks = [{"type": "local_agent", "status": "running"}] * 101
+    summary = _background_task_summary(tasks)
+    assert summary == "counts={'local_agent:running': 100} capped=True"
+    assert _background_task_summary([{"type": RaisingText("private"), "status": []}]) == (
+        "counts={'other:other': 1} capped=False"
+    )
+    groups = [
+        {"type": kind, "status": status}
+        for kind in ["shell", "agent", "workflow"]
+        for status in ["running", "waiting", "completed", "failed", "stopped"]
+    ]
+    assert "capped=True" in _background_task_summary(groups)
+    for kind in (
+        "cloud session",
+        "monitor",
+        "MCP task",
+        "dream",
+        "auto-mode scan",
+        "memory import",
+    ):
+        for status in ("running", "pending", "completed", "failed", "killed", "stopped"):
+            expected = {f"{kind}:{status}": 1}
+            assert _background_task_summary([{"type": kind, "status": status}]) == (
+                f"counts={expected} capped=False"
+            )
+    assert _background_task_summary([{"type": "unknown task", "status": "unknown status"}]) == (
+        "counts={'other:other': 1} capped=False"
+    )

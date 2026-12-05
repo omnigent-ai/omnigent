@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from omnigent.debug_logging import record_to_row
 from omnigent.harnesses.claude_native import bridge, forwarder
 from omnigent.harnesses.claude_native.failure_telemetry import claude_failure_context
 from omnigent.native.failure_telemetry import FailureContext
@@ -993,6 +994,103 @@ async def test_explicit_transcript_api_error_is_observed_without_failing_session
     assert "provider_request_id" in attrs["failure_context_missing_fields"]
     assert "gateway_request_id" in attrs["failure_context_missing_fields"]
     assert "omnigent-event-post-id" not in str(attrs)
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+@pytest.mark.parametrize("logging_fails", [False, True], ids=["logged", "logging-fails"])
+@pytest.mark.asyncio
+async def test_hook_blocked_agent_delivery_logs_identity_without_payload(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    batch: bool,
+    logging_fails: bool,
+) -> None:
+    """Blocked deliveries retain their error items and expose only correlation metadata."""
+    private_fields = ("private-record", "private-sender", "private-report", "private-reason")
+    prompt = (
+        '<agent-message from="private-sender">private-report</agent-message>\n'
+        '<teammate-message teammate_id="private-sender">private-report</teammate-message>'
+    )
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        json.dumps(
+            {
+                "type": "system",
+                "uuid": "private-record",
+                "content": "UserPromptSubmit operation blocked by hook:\n"
+                f"private-reason\n\nOriginal prompt: {prompt}",
+                "promptSubmitEnding": {
+                    "ending": {"kind": "blocked_by_hook", "reason": "private-reason"}
+                },
+            }
+        )
+        + "\n"
+    )
+    _, _, items = bridge.read_transcript_items_since(transcript_path, 0, agent_name="test-agent")
+    assert len(items) == 2
+    posted = []
+    attempts = []
+    original_info = forwarder._logger.info
+
+    def observe(message: str, *args: object, **kwargs: object) -> None:
+        extra = kwargs.get("extra")
+        if (
+            isinstance(extra, dict)
+            and extra.get("event_name") == "claude_hook_blocked_agent_message"
+        ):
+            attempts.append(extra)
+            if logging_fails:
+                raise RuntimeError("private-logger-error")
+        original_info(message, *args, **kwargs)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content))
+        return httpx.Response(
+            202, json=[{"item_id": "item-1"}, {"item_id": "item-2"}] if batch else {}
+        )
+
+    monkeypatch.setattr(forwarder._logger, "info", observe)
+    caplog.set_level(logging.DEBUG, logger=forwarder.__name__)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        if batch:
+            await forwarder._post_external_conversation_item_batch(
+                client,
+                session_id="child-session",
+                items=[forwarder._PendingSubagentItem(item=item) for item in items],
+            )
+        else:
+            for item in items:
+                await forwarder._post_external_conversation_item(
+                    client, session_id="child-session", item=item
+                )
+    events = [event for payload in posted for event in (payload if batch else [payload])]
+    assert len(attempts) == len(events) == len(items)
+    for observation, event, item in zip(attempts, events, items, strict=True):
+        assert event == forwarder._external_conversation_item_event(item)
+        assert observation["session_id"] == "child-session"
+        assert observation["attributes"] == {
+            "response_id": event["data"]["response_id"],
+            "item_code": bridge.AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE,
+        }
+    logged = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "claude_hook_blocked_agent_message"
+    ]
+    assert len(logged) == (0 if logging_fails else len(items))
+    for record, item in zip(logged, items, strict=False):
+        row = record_to_row(record, "runner")
+        attributes = row["attributes"]
+        assert isinstance(attributes, dict)
+        assert row["session_id"] == "child-session"
+        assert attributes["response_id"] == item.response_id
+        assert "error_category" not in attributes
+        assert "error_impact" not in attributes
+    assert all(value not in caplog.text for value in (*private_fields, "private-logger-error"))
+    assert all(value not in json.dumps(attempts) for value in private_fields)
 
 
 def test_model_prose_does_not_become_explicit_error_evidence(tmp_path: Path) -> None:

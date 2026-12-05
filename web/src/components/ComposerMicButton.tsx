@@ -1,6 +1,7 @@
 "use client";
 
 import { KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
+import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
 import { useVoiceDictationHotkey, VOICE_DICTATION_KEYS } from "@/hooks/useVoiceDictationHotkey";
@@ -9,7 +10,7 @@ import { DictationBusyError, DictationSession } from "@/lib/dictation";
 import { isElectronShell, startSystemDictation, supportsSystemDictation } from "@/lib/nativeBridge";
 import { cn } from "@/lib/utils";
 import { Loader2Icon, MicIcon, SquareIcon } from "lucide-react";
-import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
+import { type RefObject, memo, useCallback, useEffect, useRef, useState } from "react";
 
 // Local-only types; speech-input.tsx already augments Window globally.
 interface SpeechRecognitionLike {
@@ -106,7 +107,7 @@ export interface ComposerMicButtonProps {
   /** The composer's text box. macOS Dictation types into the focused field, so
    *  the desktop app's macOS fallback focuses this first; without it there is no
    *  fallback. */
-  inputRef?: RefObject<HTMLTextAreaElement | null>;
+  inputRef?: RefObject<ComposerTextTarget | null>;
 }
 
 /** getUserMedia permission failures, distinct from transport failures. */
@@ -114,7 +115,7 @@ const isPermissionError = (error: unknown): boolean =>
   error instanceof DOMException &&
   (error.name === "NotAllowedError" || error.name === "SecurityError");
 
-export const ComposerMicButton = ({
+export const ComposerMicButton = memo(function ComposerMicButton({
   onTranscript,
   className,
   onInterim,
@@ -125,7 +126,7 @@ export const ComposerMicButton = ({
   onVoiceDiscard,
   onListeningChange,
   inputRef,
-}: ComposerMicButtonProps) => {
+}: ComposerMicButtonProps) {
   // Web Speech is primary wherever its constructor exists; a take that dies with
   // "network" falls back to the server for that take only (see handleError).
   // Electron has the constructor but never a backend, so there only the server can serve,
@@ -694,4 +695,4 @@ export const ComposerMicButton = ({
       </Button>
     </KeyboardShortcutTooltip>
   );
-};
+});

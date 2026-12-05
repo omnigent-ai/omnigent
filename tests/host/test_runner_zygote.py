@@ -560,16 +560,38 @@ def test_signal_targets_owned_live_runner(
         _wait_exit(proc)
 
 
-@pytest.mark.parametrize("operation", ["terminate", "kill"])
+@pytest.mark.parametrize("method", ["terminate", "kill"])
+@pytest.mark.parametrize("identity", ["reused", "gone", "cached_exit"])
+def test_signal_preserves_runner_identity(
+    monkeypatch: pytest.MonkeyPatch, method: str, identity: str
+) -> None:
+    proc = ZygoteRunnerProc(os.getpid(), ZygoteManager())
+    assert proc._process is not None
+    if identity == "reused":
+        proc._process._ident = (proc.pid, -1.0)
+    elif identity == "gone":
+        proc._process = None
+    else:
+        proc.returncode = 7
+    raw_signal = Mock()
+    monkeypatch.setattr("os.kill", raw_signal)
+
+    getattr(proc, method)()
+
+    raw_signal.assert_not_called()
+    assert proc.returncode == (7 if identity == "cached_exit" else None)
+
+
 @pytest.mark.parametrize(
-    "signal_error", [None, psutil.NoSuchProcess(123), psutil.AccessDenied(123), OSError()]
+    "method, expected_signal", [("terminate", signal.SIGTERM), ("kill", signal.SIGKILL)]
 )
-def test_signal_handles_identity_loss_or_denial(
-    monkeypatch: pytest.MonkeyPatch, operation: str, signal_error: Exception | None
+@pytest.mark.parametrize("failure", [None, psutil.NoSuchProcess, psutil.AccessDenied, OSError])
+def test_signal_uses_captured_process_without_control_exchange(
+    monkeypatch: pytest.MonkeyPatch, method: str, expected_signal: int, failure: type | None
 ) -> None:
     original_process = Mock()
-    original_process.is_running.return_value = True
-    original_process.send_signal.side_effect = signal_error
+    if failure is not None:
+        original_process.send_signal.side_effect = failure(123)
     process_factory = Mock(return_value=original_process)
     monkeypatch.setattr("psutil.Process", process_factory)
     manager = ZygoteManager()
@@ -577,29 +599,11 @@ def test_signal_handles_identity_loss_or_denial(
     process_factory.side_effect = AssertionError("must not recapture a recycled PID")
     monkeypatch.setattr(manager, "_exchange", Mock(side_effect=AssertionError("control IPC")))
     raw_signal = Mock()
-    monkeypatch.setattr(os, "kill", raw_signal)
+    monkeypatch.setattr("os.kill", raw_signal)
 
-    getattr(proc, operation)()
+    getattr(proc, method)()
 
-    original_process.send_signal.assert_called_once_with(
-        signal.SIGTERM if operation == "terminate" else signal.SIGKILL
-    )
-    raw_signal.assert_not_called()
-    assert proc.returncode is None
-
-
-@pytest.mark.parametrize("operation", ["terminate", "kill"])
-def test_signal_rejects_reused_process_identity(
-    monkeypatch: pytest.MonkeyPatch, operation: str
-) -> None:
-    proc = ZygoteRunnerProc(os.getpid(), ZygoteManager())
-    assert proc._process is not None
-    proc._process._ident = (proc.pid, -1.0)
-    raw_signal = Mock()
-    monkeypatch.setattr(os, "kill", raw_signal)
-
-    getattr(proc, operation)()
-
+    original_process.send_signal.assert_called_once_with(expected_signal)
     raw_signal.assert_not_called()
     assert proc.returncode is None
 
@@ -655,26 +659,19 @@ def test_stop_forked_runner_waits_for_exit_without_consuming_its_status(ignore_t
             child.stdout.close()
 
 
-@pytest.mark.parametrize("operation", ["stop", "terminate", "kill"])
-def test_forked_runner_preserves_cached_exit(
-    monkeypatch: pytest.MonkeyPatch, operation: str
-) -> None:
+def test_stop_forked_runner_preserves_cached_exit(monkeypatch: pytest.MonkeyPatch) -> None:
     proc = ZygoteRunnerProc(os.getpid(), ZygoteManager())
     proc.returncode = 7
-    signal_pid = Mock()
-    monkeypatch.setattr(os, "kill", signal_pid)
     monkeypatch.setattr("psutil.Process.terminate", lambda _self: pytest.fail("already exited"))
 
-    getattr(proc, operation)()
+    HostProcess._stop_runner_proc(proc)
 
     assert proc.returncode == 7
-    signal_pid.assert_not_called()
 
 
-@pytest.mark.parametrize("operation", ["stop", "terminate", "kill"])
 @pytest.mark.parametrize("already_gone", [False, True], ids=["reused", "gone-before-handle"])
-def test_forked_runner_does_not_signal_a_missing_identity(
-    monkeypatch: pytest.MonkeyPatch, already_gone: bool, operation: str
+def test_stop_forked_runner_does_not_signal_a_missing_identity(
+    monkeypatch: pytest.MonkeyPatch, already_gone: bool
 ) -> None:
     original_process = Mock()
     original_process.is_running.return_value = False
@@ -684,15 +681,11 @@ def test_forked_runner_does_not_signal_a_missing_identity(
     monkeypatch.setattr("psutil.Process", process_factory)
     proc = ZygoteRunnerProc(123, ZygoteManager())
     process_factory.side_effect = AssertionError("must not recapture a recycled PID")
-    signal_pid = Mock()
-    monkeypatch.setattr(os, "kill", signal_pid)
 
-    getattr(proc, operation)()
+    HostProcess._stop_runner_proc(proc)
 
     original_process.terminate.assert_not_called()
     original_process.kill.assert_not_called()
-    original_process.send_signal.assert_not_called()
-    signal_pid.assert_not_called()
     assert proc.returncode is None
 
 
