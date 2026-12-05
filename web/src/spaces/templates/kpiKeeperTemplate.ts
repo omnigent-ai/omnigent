@@ -830,8 +830,12 @@ const PAGE_SCRIPT = `
   // overflow. A decimal edge (1.5 ± 0.3) is a few ulps off in binary, so the allowance is a few ulps
   // of the largest operand; integer readings below 2^52 keep their exact difference.
   const withinBand = (value, center, half) => {
-    const slack = 2 * Number.EPSILON * Math.max(Math.abs(value), Math.abs(center), Math.abs(half));
-    return Math.abs(value / 2 - center / 2) <= half / 2 + slack;
+    const largest = Math.max(Math.abs(value), Math.abs(center), Math.abs(half));
+    const slack = 2 * Number.EPSILON * largest;
+    // Subtract directly unless the difference could overflow: halving would round subnormal operands.
+    return largest < Number.MAX_VALUE / 4
+      ? Math.abs(value - center) <= half + slack
+      : Math.abs(value / 2 - center / 2) <= half / 2 + slack / 2;
   };
   // The finite edges of the band: an edge that overflows is not drawn or listed.
   const bandEdgesOf = (st) => (isNum(st.target) && isNum(st.tolerance) ? [st.target - st.tolerance, st.target + st.tolerance] : []).filter(isNum);

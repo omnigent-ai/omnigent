@@ -466,6 +466,8 @@ describe("data story template", () => {
     const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
     expect(chart.getAttribute("viewBox")?.split(" ")[2]).toBe("280");
     for (const grid of chart.querySelectorAll("line.grid")) {
+      // The left margin is capped at 40% of the width, so the plot keeps the rest.
+      expect(Number(grid.getAttribute("x1"))).toBeLessThanOrEqual(0.4 * 280);
       expect(Number(grid.getAttribute("x1"))).toBeGreaterThanOrEqual(0);
       expect(Number(grid.getAttribute("x2"))).toBeGreaterThan(Number(grid.getAttribute("x1")));
     }
@@ -481,6 +483,45 @@ describe("data story template", () => {
     expect(ticks.length).toBeGreaterThan(0);
     for (const tick of ticks) expect(tick).toMatch(/e\d+$/);
     expect(chart.querySelector("text[transform]")?.textContent).toBe("(milliseconds/request)");
+  });
+
+  it("writes every tick in one form when the unit fits on some but not all", async () => {
+    const { load, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    measureAs(byId("view"), 1004);
+    measureAs(byId("column"), 310);
+    load({
+      ideas: IDEAS,
+      story: STORY,
+      series: {
+        weekly: {
+          ...WEEKLY,
+          y_label: "Rate",
+          unit: "requests/s",
+          series: [
+            {
+              name: "Requests",
+              points: [
+                { x: "Sep 1", y: 0 },
+                { x: "Sep 8", y: 5000 },
+              ],
+            },
+          ],
+          annotations: [],
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(byId("view").querySelector("#section-trend svg.chart")).not.toBeNull(),
+    );
+    const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
+    const ticks = [...chart.querySelectorAll('text.axis-label[text-anchor="end"]')].map(
+      (node) => node.textContent ?? "",
+    );
+    expect(ticks).toHaveLength(3);
+    // The unit is not on any tick, so it is on none, and the axis title carries it.
+    for (const tick of ticks) expect(tick).not.toContain("/s");
+    expect(chart.querySelector("text[transform]")?.textContent).toBe("Rate (requests/s)");
   });
 
   it.each([

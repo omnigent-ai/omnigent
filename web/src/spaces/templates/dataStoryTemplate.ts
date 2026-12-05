@@ -614,11 +614,9 @@ ${SPACE_KIT_HELPERS}
     var maxChars = Math.max(7, Math.floor((tickRoom - (data.y_label ? 30 : 12)) / 6.5));
     // A tick keeps its magnitude: the unit goes first, then the number's compact or exponent form.
     // When the unit does not fit on a tick, it moves to the axis title.
-    var unitOnTicks = true;
-    var tickText = ticks.map(function (value) {
-      var full = format(value, unit);
-      if (full.length <= maxChars) return full;
-      unitOnTicks = false;
+    var fullTexts = ticks.map(function (value) { return format(value, unit); });
+    var unitOnTicks = fullTexts.every(function (text) { return text.length <= maxChars; });
+    var tickText = unitOnTicks ? fullTexts : ticks.map(function (value) {
       var bare = format(value);
       return bare.length <= maxChars ? bare : value.toExponential(1).replace('+', '');
     });
