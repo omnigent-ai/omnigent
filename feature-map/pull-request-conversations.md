@@ -79,7 +79,7 @@ together in Comments.
   PRs up, a GitHub PR link in chat, a side chat's included, takes the PR's state
   color and icon once it's read, and hovering or focusing it opens a card with
   the PR's repository, number, title and state. The card's one action is **Open
-  in Sidebar** where the sidebar shows PRs in their own tabs, else **Open on
+  in sidebar** where the sidebar shows PRs in their own tabs, else **Open on
   GitHub**; Tab moves into it from the focused link. A host that can't look PRs
   up keeps the link plain, with no card.
 - `render-recovery`: A panel render failure shows **Try again** while chat,

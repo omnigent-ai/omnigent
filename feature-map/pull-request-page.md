@@ -111,7 +111,7 @@ manual steps after them check the labels.
   (“lets the owner delete a draft and discard the review”) and
   `web/src/pullRequestReviews/usePendingFinish.hosts.test.tsx`. Manually, start
   a review with one comment, open the **Review** menu and choose **Discard
-  Review…**. Confirm the dialog names one comment. Choose **Discard review** and
+  review…**. Confirm the dialog names one comment. Choose **Discard review** and
   confirm that GitHub shows no pending review.
 - `commit-history`:
   `web/src/pullRequestCommitHistory/PullRequestCommitHistory.test.tsx`.

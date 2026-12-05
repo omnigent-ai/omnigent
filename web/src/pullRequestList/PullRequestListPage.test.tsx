@@ -2377,7 +2377,11 @@ describe("PullRequestListPage's repository filters", () => {
     const repositoryCommands = () =>
       Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
-        .filter((command) => /Repository|Link to/.test(command.label));
+        .filter((command) =>
+          ["open-repository:", "copy-repository-name", "copy-repository-link:"].some((id) =>
+            command.id.includes(id),
+          ),
+        );
     renderList({ managesSessionLinks: false, selectionActions: () => [] });
     expect(await headerItems("Open")).toEqual(["Select all in group"]);
     expect(await headerItems("Draft")).toEqual(["Select all in group"]);
@@ -2388,6 +2392,19 @@ describe("PullRequestListPage's repository filters", () => {
     expect(await headerItems("alice")).toEqual(["Select all in group"]);
     expect(await headerItems("Unknown author")).toEqual(["Select all in group"]);
     expect(repositoryCommands()).toEqual([]);
+    cleanup();
+
+    // The same match finds them where a repository header does offer them.
+    fixture.rows = [
+      ...fixture.rows,
+      row({ number: 5, title: "Write docs", repository: "acme/docs" }),
+    ];
+    renderList(
+      { managesSessionLinks: false, selectionActions: () => [] },
+      { grouping: "repository" },
+    );
+    expect(await headerItems("acme/app")).toContain("Copy repository name");
+    expect(repositoryCommands()).not.toEqual([]);
   });
 
   it("filters to an author from their header, apart from the same login on another host", async () => {
