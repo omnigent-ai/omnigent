@@ -80,6 +80,10 @@ TOKENLESS_PROXIED_REASON = "tokenless tunnel refused: forwarded request"
 TOKENLESS_LIVE_TOKEN_TUNNEL_REASON = "tokenless tunnel refused: live token tunnel"
 RUNNER_ID_MISMATCH_REASON = "runner_id does not match tunnel token"
 TOKEN_NOT_AUTHORIZED_REASON = "runner tunnel token is not authorized"
+# Close code for a tunnel refused because a live tunnel already holds its runner id.
+# Not fatal: the runner retries from its initial backoff.
+RUNNER_SLOT_BUSY_CLOSE_CODE = 4009
+RUNNER_SLOT_BUSY_REASON = "runner id is held by a live tunnel"
 # Set to "1" on a single-user loopback server to accept tokenless runner tunnels, e.g.
 # a manual runner started with no binding token. Off by default.
 RUNNER_TUNNEL_TOKENLESS_OPT_IN_ENV_VAR = "OMNIGENT_ALLOW_TOKENLESS_RUNNER_TUNNEL"

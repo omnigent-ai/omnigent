@@ -173,3 +173,21 @@ def test_the_live_token_tunnel_refusal_applies_to_a_tokenless_peer() -> None:
     )
 
     assert reason == TOKENLESS_LIVE_TOKEN_TUNNEL_REASON
+
+
+async def test_the_router_default_refuses_a_tokenless_tunnel() -> None:
+    """The production default, with no opt-in argument, refuses a tokenless loopback runner."""
+    from fastapi import FastAPI
+
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.server.routes.runner_tunnel import create_runner_tunnel_router
+
+    registry = TunnelRegistry()
+    app = FastAPI()
+    app.include_router(create_runner_tunnel_router(registry), prefix="/v1")
+    communicator = await _connect_route(app, f"/v1/runners/{_LOCAL_RUNNER_ID}/tunnel")
+
+    code, reason = _close_message_of(await communicator.receive_output(timeout=5))
+
+    assert (code, reason) == (4004, TOKENLESS_DISABLED_REASON)
+    assert registry.online_runner_ids() == []

@@ -89,6 +89,9 @@ class HelloFrame:
     direct_attach_token: str | None = None
     capabilities: list[str] = field(default_factory=list)
     connection_id: str | None = None
+    # Per-process random id, sent on every connect of one runner process. A tunnel
+    # with a different id, or none, is a different process and cannot displace a live one.
+    runner_nonce: str | None = None
 
 
 @dataclass
@@ -284,6 +287,8 @@ def encode_frame(frame: Frame) -> str:
             payload["capabilities"] = list(frame.capabilities)
         if frame.connection_id:
             payload["connection_id"] = frame.connection_id
+        if frame.runner_nonce:
+            payload["runner_nonce"] = frame.runner_nonce
         # Emitted only when the listener is actually up, so old servers
         # (which ignore unknown keys) and advert-less runners share one
         # wire shape.
@@ -538,6 +543,7 @@ def _decode_hello(msg: _JsonObject) -> HelloFrame:
         direct_attach_token=direct_token,
         capabilities=_optional_str_list(msg, "capabilities"),
         connection_id=_optional_str(msg, "connection_id", "") or None,
+        runner_nonce=_optional_str(msg, "runner_nonce", "") or None,
     )
 
 

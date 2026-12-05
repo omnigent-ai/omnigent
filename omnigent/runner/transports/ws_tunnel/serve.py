@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import random
+import secrets
 import sys
 import time
 import uuid
@@ -43,6 +44,8 @@ from omnigent.runner.identity import (
     RUNNER_ID_MISMATCH_REASON,
     RUNNER_SIGN_IN_PENDING_WAIT_S,
     RUNNER_SLICE_KEY_ENV_VAR,
+    RUNNER_SLOT_BUSY_CLOSE_CODE,
+    RUNNER_SLOT_BUSY_REASON,
     RUNNER_TUNNEL_TOKEN_HEADER,
     TOKEN_NOT_AUTHORIZED_REASON,
     TOKENLESS_DISABLED_REASON,
@@ -116,6 +119,8 @@ _RECONNECT_JITTER_FRACTION = 0.5
 # Connections that die within 1-2 s are flaps; 5 s is comfortably above that.
 _STABLE_CONNECTION_DURATION_S = 5.0
 _FATAL_SERVER_CLOSE_CODES = {4001, 4002, 4004, 4500}
+# Random per runner process: reconnects present the same id, a second process does not.
+_RUNNER_PROCESS_NONCE = secrets.token_urlsafe(16)
 # Both 401 and 403 are treated as refreshable: the server may return 403
 # (not 401) when a previously-valid token expires while the machine is
 # offline or sleeping. A fresh token from the factory is obtained and the
@@ -785,7 +790,11 @@ async def serve_tunnel(
                             f"{RUNNER_TUNNEL_REJECTION_PREFIX}"
                             f"{_fatal_close_detail(close_code, _websocket_close_reason(exc))}"
                         ) from exc
-                    if (
+                    if close_code == RUNNER_SLOT_BUSY_CLOSE_CODE:
+                        # A live tunnel holds this runner id; retry from the initial backoff.
+                        delay_s = _INITIAL_RECONNECT_DELAY_S
+                        retry_reason = f"{RUNNER_SLOT_BUSY_REASON}; retrying"
+                    elif (
                         close_code in _TUNNEL_RECYCLE_CLOSE_CODES
                         or http_status in _TUNNEL_RECYCLE_HTTP_STATUSES
                     ):
@@ -1685,6 +1694,7 @@ async def _send_hello(
             HelloFrame(
                 runner_version=runner_version,
                 frame_protocol_version=1,
+                runner_nonce=_RUNNER_PROCESS_NONCE,
                 capabilities=[
                     CAP_FILESYSTEM_ATTACHMENTS,
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,

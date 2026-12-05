@@ -55,6 +55,8 @@ from tests.server.helpers import wait_for_tunnel_registration
 pytestmark = pytest.mark.asyncio
 
 _RUNNER_ID = "runner-route-test-1"
+# One runner process presents this nonce on every reconnect.
+_SAME_PROCESS_NONCE = "same-process-nonce"
 _TUNNEL_PATH = f"/v1/runners/{_RUNNER_ID}/tunnel"
 
 
@@ -216,6 +218,7 @@ async def _send_hello(
     *,
     runner_id: str = _RUNNER_ID,
     connection_id: str | None = None,
+    runner_nonce: str | None = None,
 ) -> None:
     """Send the runner hello frame.
 
@@ -223,6 +226,8 @@ async def _send_hello(
     :param registry: Registry shared with the tunnel router.
     :param runner_id: Runner id expected to register.
     :param connection_id: Optional runner-minted connection id to advertise.
+    :param runner_nonce: Optional per-process nonce; the same value on a reconnect
+        of one runner process replaces its tunnel at once.
     :returns: None.
     """
     hello = HelloFrame(
@@ -231,6 +236,7 @@ async def _send_hello(
         harnesses=["claude-sdk"],
         envs=["os_sandbox"],
         connection_id=connection_id,
+        runner_nonce=runner_nonce,
     )
     await communicator.send_input(
         {"type": "websocket.receive", "text": encode_frame(hello)},
@@ -774,13 +780,20 @@ async def test_tunnel_end_cancels_and_joins_only_its_recovery(
     first = await _connect_route(app, _TUNNEL_PATH)
     second = None
     try:
-        await _send_hello(first, registry, connection_id="conn-original")
+        await _send_hello(
+            first, registry, connection_id="conn-original", runner_nonce=_SAME_PROCESS_NONCE
+        )
         await asyncio.wait_for(entered.wait(), budget(1))
         old = registry.get(_RUNNER_ID)
         assert old is not None
         if end == "replacement":
             second = await _connect_route(app, _TUNNEL_PATH)
-            await _send_hello(second, registry, connection_id="conn-replacement")
+            await _send_hello(
+                second,
+                registry,
+                connection_id="conn-replacement",
+                runner_nonce=_SAME_PROCESS_NONCE,
+            )
             await asyncio.wait_for(replacement_entered.wait(), budget(1))
         elif end == "shutdown":
             first.future.cancel()
@@ -830,8 +843,12 @@ async def test_replacement_logs_close_for_only_the_retired_connection(
     first = await _connect_route(route_app.app, _TUNNEL_PATH)
     second = await _connect_route(route_app.app, _TUNNEL_PATH)
     try:
-        await _send_hello(first, route_app.registry, connection_id="conn-old")
-        await _send_hello(second, route_app.registry, connection_id="conn-new")
+        await _send_hello(
+            first, route_app.registry, connection_id="conn-old", runner_nonce=_SAME_PROCESS_NONCE
+        )
+        await _send_hello(
+            second, route_app.registry, connection_id="conn-new", runner_nonce=_SAME_PROCESS_NONCE
+        )
         close = await first.receive_output(timeout=budget(1.0))
         assert close == {
             "type": "websocket.close",

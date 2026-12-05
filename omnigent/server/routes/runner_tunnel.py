@@ -32,6 +32,8 @@ from omnigent.debug_logging import add_audit_attrs, debug_event, set_current_use
 from omnigent.errors import ErrorCategory, ErrorCode, ErrorImpact, ErrorPhase, OmnigentError
 from omnigent.runner.identity import (
     RUNNER_ID_MISMATCH_REASON,
+    RUNNER_SLOT_BUSY_CLOSE_CODE,
+    RUNNER_SLOT_BUSY_REASON,
     RUNNER_TUNNEL_TOKEN_HEADER,
     TOKEN_NOT_AUTHORIZED_REASON,
     TOKENLESS_DISABLED_REASON,
@@ -87,6 +89,10 @@ _CLEAN_CLOSE_CODES = frozenset({1000, 1001})
 # via its token factory, so a compromised sandbox's credential is usable
 # only briefly, while a live session refreshes indefinitely with no cap.
 _MANAGED_RUNNER_TOKEN_TTL_S = 1800
+
+# How long a live tunnel may take to answer a ping before a different runner process
+# may take its id. Only a pong counts as an answer.
+_TAKEOVER_PROBE_TIMEOUT_S = 5.0
 
 
 class _TunnelConnectionAttrs(TunnelDiagnosticAttrs):
@@ -202,6 +208,64 @@ def _resolve_tunnel_owner(
         # checks work uniformly in single-user mode.
         owner = RESERVED_USER_LOCAL
     return owner
+
+
+async def _tunnel_answers_ping(registry: TunnelRegistry, session: RunnerSession) -> bool:
+    """Whether the live tunnel answers a ping within the takeover deadline.
+
+    :param registry: The tunnel registry that owns *session*.
+    :param session: The tunnel currently holding the runner id.
+    :returns: ``True`` when the tunnel sends any frame after the probe, or a pong for this
+        probe or a later ping, before the deadline. A keepalive or concurrent probe's pong
+        can overwrite this probe's, so an exact timestamp match would misread a live tunnel.
+    """
+    ping_ts = int(time.time() * 1000)
+    probe_started = time.monotonic()
+    try:
+        await registry.send_text(session, encode_frame(PingFrame(ts=ping_ts)), app_ping_ts=ping_ts)
+    except (ConnectionError, RuntimeError):
+        return False
+    deadline = probe_started + _TAKEOVER_PROBE_TIMEOUT_S
+    while time.monotonic() < deadline:
+        last_pong_ts = session.last_pong_ts
+        if last_pong_ts is not None and last_pong_ts >= ping_ts:
+            return True
+        if session.last_frame_monotonic > probe_started:
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+async def _admit_takeover(registry: TunnelRegistry, runner_id: str, hello: HelloFrame) -> bool:
+    """Decide whether a new tunnel may take a runner id that already has a live tunnel.
+
+    The same runner process reconnecting (same nonce) replaces at once. A different
+    process, or one with no nonce, may take the id only when the live tunnel does not
+    answer a ping. A live tunnel that answers keeps the id, and the new one is refused.
+
+    :param registry: The tunnel registry.
+    :param runner_id: The runner id the new tunnel claims.
+    :param hello: The new tunnel's hello frame.
+    :returns: ``True`` when the new tunnel may register.
+    """
+    existing = registry.get(runner_id)
+    if existing is None:
+        return True
+    if hello.runner_nonce is not None and existing.hello.runner_nonce == hello.runner_nonce:
+        return True
+    if await _tunnel_answers_ping(registry, existing):
+        _logger.warning(
+            "Refused a second tunnel for runner %s: the live tunnel answered a ping",
+            runner_id,
+            extra=debug_event("runner_tunnel_takeover", runner_id=runner_id, outcome="refused"),
+        )
+        return False
+    _logger.warning(
+        "Replaced an unanswered tunnel for runner %s with a different runner process",
+        runner_id,
+        extra=debug_event("runner_tunnel_takeover", runner_id=runner_id, outcome="replaced"),
+    )
+    return True
 
 
 def _is_proxied_request(headers: Mapping[str, str]) -> bool:
@@ -671,6 +735,9 @@ def create_runner_tunnel_router(
                 and not await asyncio.to_thread(admit_managed_runner, runner_id)
             ):
                 await ws.close(code=4004, reason="runner binding was replaced")
+                return
+            if not await _admit_takeover(registry, runner_id, frame):
+                await ws.close(code=RUNNER_SLOT_BUSY_CLOSE_CODE, reason=RUNNER_SLOT_BUSY_REASON)
                 return
             # Durable before the tunnel takes work, so another replica cannot settle
             # this runner's running sessions as orphaned once it is accepted here.
