@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import itertools
 import json
 import threading
@@ -22,6 +24,7 @@ from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
     write_active_session_id,
 )
+from tests._helpers.polling import poll_until_async
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _start_recording_server,
@@ -981,6 +984,77 @@ async def test_resume_seen_claude_fork_does_not_create_second_omnigent_fork(
 
     assert rotated_to is None
     assert read_active_session_id(bridge_dir) == "conv_old"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotation", ["clear", "fork"])
+async def test_forward_loop_carries_running_subagent_across_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rotation: str
+) -> None:
+    """A /clear or /fork keeps a running child's cursor, restarted for the new directory."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    running_child = forwarder.SubagentEntry(
+        subagent_id="worker",
+        child_conversation_id="conv_child",
+        byte_offset=512,
+        seen_source_ids=("worker:0:message",),
+        last_status="running",
+    )
+    forwarder._write_subagent_forward_state(
+        bridge_dir, forwarder.SubagentForwardState(subagents={"worker": running_child})
+    )
+    rotated = asyncio.Event()
+
+    async def rotate_once(*, session_id: str, **_kwargs: Any) -> str | None:
+        if session_id != "conv_old":
+            return None
+        rotated.set()
+        return "conv_new"
+
+    async def no_rotation(**_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(forwarder, "_maybe_rotate_session_on_clear", no_rotation)
+    monkeypatch.setattr(forwarder, "_maybe_rotate_session_on_fork", no_rotation)
+    monkeypatch.setattr(forwarder, f"_maybe_rotate_session_on_{rotation}", rotate_once)
+
+    @contextlib.asynccontextmanager
+    async def open_mock_client(*_args: Any, **_kwargs: Any) -> Any:
+        transport = httpx.MockTransport(lambda _request: httpx.Response(202, json={}))
+        async with httpx.AsyncClient(transport=transport, base_url="http://ap") as client:
+            yield client
+
+    monkeypatch.setattr("omnigent.cli_auth.open_server_client", open_mock_client)
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url="http://ap",
+            headers={},
+            session_id="conv_old",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        await asyncio.wait_for(rotated.wait(), timeout=10.0)
+        await poll_until_async(
+            lambda: (
+                forwarder._read_subagent_forward_state(bridge_dir).subagents
+                != {"worker": running_child}
+            ),
+            timeout_s=10.0,
+            interval_s=0.01,
+        )
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert forwarder._read_subagent_forward_state(bridge_dir).subagents == {
+        "worker": dataclasses.replace(running_child, byte_offset=0)
+    }
 
 
 @pytest.mark.asyncio
