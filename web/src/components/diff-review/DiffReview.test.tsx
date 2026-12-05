@@ -16,7 +16,7 @@ import type {
   DiffLineAnnotation,
   SelectedLineRange,
 } from "@pierre/diffs";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isCommandAvailable, usePaletteCommandsStore } from "@/store/paletteCommands";
 import {
   DiffReview,
@@ -2264,7 +2264,6 @@ describe("the toolbar's changes by language", () => {
   ] as const)(
     "keeps the viewed ring's count and total while %s hides a viewed file",
     async (_name, narrowing) => {
-      onTestFinished(() => window.localStorage.clear());
       const user = userEvent.setup();
       // Only the test file's changes are loaded, so it's the one file ⌘K can mark viewed.
       const pythonReady: DiffReviewContent = {
