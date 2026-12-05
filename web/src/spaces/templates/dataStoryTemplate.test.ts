@@ -434,6 +434,48 @@ describe("data story template", () => {
     for (const tick of ticks) expect(tick).toMatch(/\d users$/);
   });
 
+  it("keeps a narrow chart's plot wide when its tick labels are long", async () => {
+    const { load, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    measureAs(byId("view"), 1004);
+    measureAs(byId("column"), 310);
+    load({
+      ideas: IDEAS,
+      story: STORY,
+      series: {
+        weekly: {
+          ...WEEKLY,
+          y_label: "Response time",
+          unit: "milliseconds/request",
+          series: [
+            {
+              name: "Latency",
+              points: [
+                { x: "Sep 1", y: 1e22 },
+                { x: "Sep 8", y: 2e22 },
+              ],
+            },
+          ],
+          annotations: [],
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(byId("view").querySelector("#section-trend svg.chart")).not.toBeNull(),
+    );
+    const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
+    expect(chart.getAttribute("viewBox")?.split(" ")[2]).toBe("280");
+    for (const grid of chart.querySelectorAll("line.grid")) {
+      expect(Number(grid.getAttribute("x1"))).toBeGreaterThanOrEqual(0);
+      expect(Number(grid.getAttribute("x2"))).toBeGreaterThan(Number(grid.getAttribute("x1")));
+    }
+    const dots = [...chart.querySelectorAll("circle.dot")].map((dot) =>
+      Number(dot.getAttribute("cx")),
+    );
+    expect(dots).toHaveLength(2);
+    expect(dots[1]).toBeGreaterThan(dots[0]);
+  });
+
   it.each([
     ["negative", [-40, -10, -25]],
     ["equal negative", [-20, -20, -20]],

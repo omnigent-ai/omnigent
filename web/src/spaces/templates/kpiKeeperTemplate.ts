@@ -826,11 +826,13 @@ const PAGE_SCRIPT = `
     return null;
   }
   const planWaiting = (w) => !!w && w.value.stage === "planned" && !workingAction() && !busy.has("go") && !busy.has("rev") && unresolved.size === 0;
-  // Both edges count as inside. Binary floats put a decimal edge (1.5 ± 0.3) a few ulps away from
-  // where it should be, and the error grows with the magnitude of the operands, so the allowance
-  // is a few ulps of the largest operand.
-  const withinBand = (value, center, half) =>
-    Math.abs(value - center) <= half + 8 * Number.EPSILON * Math.max(Math.abs(value), Math.abs(center), Math.abs(half));
+  // Both edges count as inside. The operands are scaled by the largest of them first, so the
+  // differences cannot overflow; binary floats leave a decimal edge (1.5 ± 0.3) a few ulps off, and
+  // the allowance covers that in the scaled units.
+  const withinBand = (value, center, half) => {
+    const scale = Math.max(Math.abs(value), Math.abs(center), Math.abs(half)) || 1;
+    return Math.abs(value / scale - center / scale) <= half / scale + 8 * Number.EPSILON;
+  };
   function stats(w) {
     const s = primaryOf(w);
     const metric = (w && w.value.metric) || {};
@@ -1373,6 +1375,10 @@ const PAGE_SCRIPT = `
       if (members.length > 1) {
         const mid = members.reduce((sum, i) => sum + ly[i], 0) / members.length;
         members.forEach((i, k) => { ly[i] = mid + (k - (members.length - 1) / 2) * 26; });
+        // Keep the cluster's labels, and their values below them, inside the chart's height.
+        const lowest = Math.min(...members.map((i) => ly[i])), highest = Math.max(...members.map((i) => ly[i]));
+        const shift = lowest < 12 ? 12 - lowest : highest > H - 12 ? H - 12 - highest : 0;
+        for (const i of members) ly[i] += shift;
       }
       start = end;
     }

@@ -608,16 +608,23 @@ ${SPACE_KIT_HELPERS}
     if (bars) hi = Math.max(0, hi);
     if (hi === lo) hi = lo + 1;
     // The axes carry the unit on every value tick, and the chart's own axis labels when it has them.
+    // Tick labels get at most 40% of the width, so the plot keeps room whatever the values are.
     var ticks = [0, 0.5, 1].map(function (step) { return lo + (hi - lo) * step; });
-    var widest = Math.max.apply(null, ticks.map(function (value) { return format(value, unit).length; }));
-    var pad = { l: Math.max(40, Math.ceil(widest * 6.5) + 8) + (data.y_label ? 24 : 6), r: 16, t: 16, b: data.x_label ? 42 : 28 };
+    var tickRoom = Math.floor(width * 0.4);
+    var maxChars = Math.max(4, Math.floor((tickRoom - (data.y_label ? 30 : 12)) / 6.5));
+    var tickText = ticks.map(function (value) {
+      var text = format(value, unit);
+      return text.length > maxChars ? text.slice(0, maxChars - 1) + '…' : text;
+    });
+    var widest = Math.max.apply(null, tickText.map(function (text) { return text.length; }));
+    var pad = { l: Math.min(tickRoom, Math.max(40, Math.ceil(widest * 6.5) + 8) + (data.y_label ? 24 : 6)), r: 16, t: 16, b: data.x_label ? 42 : 28 };
     var y = scale(lo, hi, height - pad.b, pad.t);
     var band = (width - pad.l - pad.r) / Math.max(1, xs.length);
     var x = function (key) { return pad.l + band * xs.indexOf(key) + band / 2; };
     var node = svg('svg', { class: 'chart', viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': data.title || 'Chart' });
-    ticks.forEach(function (value) {
+    ticks.forEach(function (value, index) {
       node.appendChild(svg('line', { class: 'grid', x1: pad.l, x2: width - pad.r, y1: y(value), y2: y(value) }));
-      node.appendChild(svg('text', { class: 'axis-label', x: pad.l - 6, y: y(value) + 4, 'text-anchor': 'end', text: format(value, unit) }));
+      node.appendChild(svg('text', { class: 'axis-label', x: pad.l - 6, y: y(value) + 4, 'text-anchor': 'end', text: tickText[index] }));
     });
     if (data.y_label) {
       node.appendChild(svg('text', { class: 'axis-label', transform: 'translate(12 ' + ((pad.t + height - pad.b) / 2) + ') rotate(-90)', 'text-anchor': 'middle', text: String(data.y_label).slice(0, 60) }));

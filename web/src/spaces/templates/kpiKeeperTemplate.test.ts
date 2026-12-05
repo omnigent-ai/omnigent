@@ -1045,6 +1045,55 @@ describe("kpi keeper band and chart", () => {
     expect(document.querySelector("[data-chart] svg")?.innerHTML).not.toMatch(/NaN|Infinity/);
   });
 
+  it("classifies a reading against an extreme band without overflow", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: Number.MAX_VALUE,
+          tolerance: Number.MAX_VALUE,
+          points: [{ at: "2026-12-01T10:00:00Z", value: -Number.MAX_VALUE }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Latest"));
+    // The band runs from 0 to 2 × MAX_VALUE, so a reading of -MAX_VALUE is outside it.
+    expect(document.body.textContent).toContain("Latest is outside the band");
+  });
+
+  it("keeps reference labels inside the chart when they sit at its top edge", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: 100,
+          tolerance: 0.1,
+          points: [
+            { at: "2026-11-30T10:00:00Z", value: 0 },
+            { at: "2026-12-01T10:00:00Z", value: 100 },
+          ],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    const svg = document.querySelector("[data-chart] svg") as SVGSVGElement;
+    const labels = [...svg.querySelectorAll("text")].filter((node) =>
+      ["Target", "Threshold"].includes(node.textContent ?? ""),
+    );
+    expect(labels).toHaveLength(3);
+    for (const label of labels) {
+      const y = Number(label.getAttribute("y"));
+      expect(y).toBeGreaterThanOrEqual(10);
+      expect(y).toBeLessThanOrEqual(246);
+    }
+  });
+
   it("draws both edges of a two-sided band, not only the upper one", async () => {
     const { load, ready } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
@@ -1072,7 +1121,7 @@ describe("kpi keeper band and chart", () => {
 });
 
 describe("kpi keeper stale request messages", () => {
-  it("keeps the retry for an uncertain Go request after the watch moves on", async () => {
+  it("keeps an uncertain Go request's message after the watch moves on, with its retry disabled", async () => {
     const page = startKeeper({
       request: () =>
         Promise.reject(Object.assign(new Error("timeout"), { operationId: "go-operation" })),
@@ -1093,6 +1142,8 @@ describe("kpi keeper stale request messages", () => {
     } as never);
     await waitFor(() => expect(button("Pause")).toBeDefined());
     expect(document.body.textContent).toContain("The request may have been accepted.");
+    expect(document.body.textContent).toContain("The watch has moved past this step.");
+    expect(button("Retry")?.disabled).toBe(true);
   });
 
   it("clears a pre-start request error once the watch has moved past that step", async () => {
