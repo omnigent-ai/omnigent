@@ -488,11 +488,17 @@ function useTicketWrite<TVariables>(
   {
     onDone,
     mutationKey,
-  }: { onDone?: (variables: TVariables) => void; mutationKey?: MutationKey } = {},
+    keepFailures = false,
+  }: {
+    onDone?: (variables: TVariables) => void;
+    mutationKey?: MutationKey;
+    keepFailures?: boolean;
+  } = {},
 ) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationKey,
+    ...(keepFailures ? { gcTime: Number.POSITIVE_INFINITY } : {}),
     mutationFn: write,
     onSuccess: (_result, variables) => {
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
@@ -603,11 +609,18 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
     ({ sent }: TicketEditSubmission) => updateTicket(projectId, ticketId, sent),
     {
       mutationKey,
+      keepFailures: true,
       onDone: ({ sent, sender, scope: submittedScope }) => {
         for (const field of ["title", "description"] as const) {
           const value = sent[field];
           if (value !== undefined)
             clearSentFactoryDrafts(projectId, ticketId, { [field]: value }, sender);
+        }
+        const cache = queryClient.getMutationCache();
+        for (const mutation of cache.findAll({ mutationKey, exact: true })) {
+          const earlier = mutation.state.variables as TicketEditSubmission | undefined;
+          if (mutation.state.status !== "pending" && earlier?.sender.owner === sender.owner)
+            cache.remove(mutation);
         }
         setLocalEdit((current) => (current?.scope === submittedScope ? null : current));
       },

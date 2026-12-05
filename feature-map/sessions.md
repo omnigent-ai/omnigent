@@ -176,8 +176,9 @@ the header menu), and each place is a separate entry point.
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
   tickets. **Edit title**, **Edit description** and **Add description** enter the
-  chosen field; **Save** keeps refused input for retry, and **Cancel** leaves the
-  comment draft alone. Inline edits resume after closing/reopening the ticket,
+  chosen field; **Save** keeps refused input for retry. Press **Escape** or choose
+  **Cancel** to discard inline edits and keep the comment draft. Inline edits
+  resume after closing/reopening the ticket,
   and a pending save stays disabled through a remount. Expansion preserves input
   and focus. Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for

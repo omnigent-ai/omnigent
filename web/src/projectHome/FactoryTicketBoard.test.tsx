@@ -645,7 +645,7 @@ describe("Factory project home gate", () => {
         expect(within(panel).queryByRole("region", { name: "Attachments" })).toBeNull(),
       );
       expect(within(panel).queryByRole("button", { name: "Retry attachments" })).toBeNull();
-      expect(within(panel).getByRole("button", { name: "Edit title" })).toBeInTheDocument();
+      expect(within(panel).getByRole("button", { name: /^Edit title: / })).toBeInTheDocument();
       expect(within(panel).getByRole("button", { name: "Edit description" })).toBeInTheDocument();
       fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
       fireEvent.click(screen.getByRole("button", { name: "Files" }));
