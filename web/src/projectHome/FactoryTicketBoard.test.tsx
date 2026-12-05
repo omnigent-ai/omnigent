@@ -1915,6 +1915,12 @@ describe("Factory board cursor and draft handling", () => {
     expect(await screen.findByRole("button", { name: /Linked notes/ })).toBeInTheDocument();
     expect(screen.getByTestId("location")).toHaveTextContent("view=files&folder=design%2Fresearch");
     expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+    fireEvent.click(screen.getByRole("button", { name: /Linked notes/ }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("region", { name: "Project files" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent("view=files&folder=design%2Fresearch");
   });
 
   it("opens a newly created ticket from Files", async () => {
