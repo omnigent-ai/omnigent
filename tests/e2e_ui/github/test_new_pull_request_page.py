@@ -404,14 +404,14 @@ def test_a_chat_pull_request_link_shows_its_hover_card(
     """
     session = pull_request_session
     link = _open_chat_pull_request_link(page, session)
+    # The chat draws a plain link until the server's flags arrive, then the PR's; a hover on
+    # the plain one would be lost with it, so the hover waits for the PR's state.
+    expect(link).to_have_attribute("data-pull-request-state", "open", timeout=30_000)
     link.hover()
     card = page.get_by_test_id("pull-request-reference-card")
     expect(card).to_be_visible(timeout=30_000)
-    expect(card.get_by_test_id("pull-request-reference-card-title")).to_have_text(
-        _TITLE, timeout=30_000
-    )
+    expect(card.get_by_test_id("pull-request-reference-card-title")).to_have_text(_TITLE)
     expect(card.get_by_test_id("pull-request-reference-card-state")).to_have_text("Open")
-    expect(link).to_have_attribute("data-pull-request-state", "open")
     card.get_by_test_id("pull-request-reference-open-in-sidebar").click()
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
