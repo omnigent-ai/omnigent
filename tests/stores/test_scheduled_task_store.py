@@ -1972,6 +1972,165 @@ def _due_task(store: SqlAlchemyScheduledTaskStore, seed: str = "dispatch"):
     return store.get(task.id)
 
 
+def _startup_failure(
+    store: SqlAlchemyScheduledTaskStore,
+    task,
+    attempt: int,
+    *,
+    at: int,
+    error_code: str = "sandbox_create_failed",
+):
+    return store.create_run(
+        _uid(f"{task.id}:startup:{attempt}"),
+        task.id,
+        "failed",
+        at,
+        fired_at=at,
+        finished_at=at,
+        error="sandbox startup failed",
+        error_code=error_code,
+    )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sandbox_startup_backoff_survives_restarts_and_pauses_after_repeated_failures(
+    store: SqlAlchemyScheduledTaskStore, legacy: bool
+) -> None:
+    task = _due_task(store)
+    task = store.update(task.id, execution_target="managed_sandbox", host_id=None)
+    initial = task.next_run_at
+    for attempt in range(5):
+        at = initial + attempt * 1000
+        _startup_failure(store, task, attempt, at=at)
+        store.update(task.id, last_run_at=at, last_run_conversation_id=_uid("failed-session"))
+        # Recreate the store to exercise persisted outcomes rather than process-local state.
+        replica = SqlAlchemyScheduledTaskStore(store.storage_location)
+        replica.configure_dispatch(not legacy)
+        snapshot = replica.get(task.id)
+        if legacy:
+            assert not replica.admit_scheduled_startup(snapshot, now=at)
+        else:
+            assert (
+                replica.claim_scheduled_run(
+                    snapshot, now=at, next_run_at=at + 1, host_id=None, lease_seconds=120
+                )
+                is None
+            )
+        deferred = replica.get(task.id)
+        if attempt == 4:
+            assert (deferred.state, deferred.next_run_at) == ("paused", None)
+        else:
+            deadline = at + 60 * 2**attempt
+            if not legacy:
+                assert deferred.next_run_at == deadline
+            assert not replica.admit_scheduled_startup(deferred, now=deadline - 1)
+            assert replica.admit_scheduled_startup(replica.get(task.id), now=deadline)
+        assert len(replica.list_runs(task.id)[0]) == attempt + 1
+    assert store.list_runs(task.id)[0][0].error == "sandbox startup failed"
+
+
+@pytest.mark.parametrize("recovery", ["resume", "edit", "success"])
+def test_an_owner_recovery_or_success_clears_startup_backoff(
+    store: SqlAlchemyScheduledTaskStore, recovery: str
+) -> None:
+    task = _due_task(store)
+    task = store.update(task.id, execution_target="managed_sandbox", host_id=None)
+    at = task.next_run_at
+    for attempt in range(2 if recovery == "edit" else 5):
+        _startup_failure(store, task, attempt, at=at + attempt)
+    assert not store.admit_scheduled_startup(task, now=at + 5)
+    assert store.get(task.id).state == ("active" if recovery == "edit" else "paused")
+    if recovery == "resume":
+        recovered = store.update(task.id, state="active")
+    elif recovery == "edit":
+        recovered = store.update(task.id, prompt="fixed prompt")
+    else:
+        # Run now is available while paused, without reopening the recurring schedule.
+        from omnigent.server.scheduled.schedule import occurrence_host_id
+
+        paused = store.get(task.id)
+        pending = store.request_manual_run(
+            paused,
+            now=at + 10,
+            trigger_key="manual:retry",
+            host_id=occurrence_host_id(paused, "manual:retry"),
+        )
+        _snapshot, run = store.claim_pending_run(pending, now=at + 10, lease_seconds=120)
+        store.transition_starting_run(run, now=lambda: at + 10, status="running")
+        recovered = store.update(task.id, state="active")
+    assert store.admit_scheduled_startup(recovered, now=at + 10)
+    assert len(store.list_runs(task.id)[0]) == {"success": 6, "resume": 5, "edit": 2}[recovery]
+    _startup_failure(store, task, 6, at=at + 20)
+    assert not store.admit_scheduled_startup(store.get(task.id), now=at + 20)
+    assert store.get(task.id).state == "active"
+    assert store.admit_scheduled_startup(store.get(task.id), now=at + 80)
+
+
+def test_a_successful_startup_breaks_the_failure_streak(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _due_task(store)
+    task = store.update(task.id, execution_target="managed_sandbox", host_id=None)
+    at = task.next_run_at
+    for attempt in range(4):
+        _startup_failure(store, task, attempt, at=at + attempt)
+    store.create_run(_uid("started"), task.id, "running", at + 10, fired_at=at + 10)
+    _startup_failure(store, task, 5, at=at + 20)
+    assert not store.admit_scheduled_startup(task, now=at + 20)
+    assert store.get(task.id).state == "active"
+    assert store.admit_scheduled_startup(store.get(task.id), now=at + 80)
+
+
+def test_custom_startup_backoff_is_capped(store: SqlAlchemyScheduledTaskStore) -> None:
+    store.configure_startup_retry(failure_limit=10, initial_seconds=7, max_seconds=10)
+    task = _due_task(store)
+    task = store.update(task.id, execution_target="managed_sandbox", host_id=None)
+    at = task.next_run_at
+    for attempt in range(4):
+        _startup_failure(store, task, attempt, at=at + attempt)
+    assert not store.admit_scheduled_startup(task, now=at + 12)
+    assert store.get(task.id).next_run_at == at + 13
+    assert store.admit_scheduled_startup(store.get(task.id), now=at + 13)
+
+
+def test_a_permanent_sandbox_host_failure_pauses_without_another_attempt(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _due_task(store)
+    task = store.update(task.id, execution_target="managed_sandbox", host_id=None)
+    _startup_failure(store, task, 0, at=task.next_run_at, error_code="sandbox_host_deleted")
+    assert not store.admit_scheduled_startup(task, now=task.next_run_at + 1)
+    assert store.get(task.id).state == "paused"
+
+
+def test_startup_backoff_does_not_change_connected_hosts_or_agent_failures(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _due_task(store)
+    at = task.next_run_at
+    for attempt in range(6):
+        _startup_failure(store, task, attempt, at=at + attempt)
+    assert store.admit_scheduled_startup(task, now=at + 10)
+    task = store.update(task.id, execution_target="managed_sandbox", host_id=None)
+    _startup_failure(store, task, 10, at=at + 20, error_code="agent_failed")
+    assert store.admit_scheduled_startup(task, now=at + 21)
+
+
+def test_startup_retry_respects_tenant_scope_and_concurrent_edits(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    with workspace_scope(31):
+        task = _due_task(store)
+        task = store.update(task.id, execution_target="managed_sandbox", host_id=None)
+        _startup_failure(store, task, 0, at=task.next_run_at)
+    assert not store.admit_scheduled_startup(task, now=task.next_run_at)
+    with workspace_scope(31):
+        edited = store.update(task.id, prompt="new instructions")
+        assert not store.admit_scheduled_startup(task, now=task.next_run_at)
+        assert store.get(task.id) == edited
+        assert store.admit_scheduled_startup(edited, now=task.next_run_at)
+
+
 def test_dispatch_claim_is_atomic_across_replicas(store: SqlAlchemyScheduledTaskStore) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -2322,7 +2481,12 @@ def test_manual_requests_stay_bound_to_the_authorized_session(store, phase) -> N
 
 
 def _failed_claim(
-    store: SqlAlchemyScheduledTaskStore, task, *, retryable: bool = True, after: int = 30
+    store: SqlAlchemyScheduledTaskStore,
+    task,
+    *,
+    retryable: bool = True,
+    after: int = 30,
+    error_code: str = "host_offline",
 ):
     """Claim *task*'s due occurrence and fail its startup *after* seconds later."""
     now = task.next_run_at
@@ -2333,13 +2497,83 @@ def _failed_claim(
         run,
         now=lambda: now + after,
         status="failed",
-        error_code="host_offline",
+        error_code=error_code,
         retryable=retryable,
     )
 
 
 def _pending_retries(store: SqlAlchemyScheduledTaskStore, task_id: str):
     return [run for run in store.list_pending_runs() if run.scheduled_task_id == task_id]
+
+
+@pytest.mark.parametrize("pending_kind", ["retry", "queued"])
+@pytest.mark.parametrize("failures", [1, 5])
+def test_pending_sandbox_starts_obey_persisted_startup_backoff(
+    store: SqlAlchemyScheduledTaskStore, pending_kind: str, failures: int
+) -> None:
+    from omnigent.server.scheduled.schedule import occurrence_host_id
+
+    task = store.update(
+        _due_task(store).id,
+        execution_target="managed_sandbox",
+        host_id=None,
+        max_retries=1,
+        overlap_mode="queue",
+    )
+    if pending_kind == "retry":
+        failed = _failed_claim(store, task, error_code="sandbox_create_failed")
+        [pending] = _pending_retries(store, task.id)
+        failed_at = failed.finished_at
+    else:
+        pending = store.queue_overlapping_occurrence(
+            task,
+            now=task.next_run_at,
+            next_run_at=task.next_run_at + 3600,
+            host_id=occurrence_host_id(task, f"schedule:{task.next_run_at}"),
+        )
+        failed_at = task.next_run_at + 30
+        _startup_failure(store, task, 0, at=failed_at)
+    for attempt in range(1, failures):
+        _startup_failure(store, task, attempt, at=failed_at - attempt)
+
+    replica = SqlAlchemyScheduledTaskStore(store.storage_location)
+    replica.configure_dispatch(True)
+    assert (
+        replica.claim_pending_run(
+            pending, now=failed_at, lease_seconds=120, queued_task=replica.get(task.id)
+        )
+        is None
+    )
+    assert replica.get_run(pending.id).status == "scheduled"
+    if failures == 5:
+        assert replica.get(task.id).state == "paused"
+        assert (
+            replica.claim_pending_run(
+                pending,
+                now=failed_at + 3600,
+                lease_seconds=120,
+                queued_task=replica.get(task.id),
+            )
+            is None
+        )
+        assert replica.get_run(pending.id).status == "skipped"
+    else:
+        assert (
+            replica.claim_pending_run(
+                pending,
+                now=failed_at + 59,
+                lease_seconds=120,
+                queued_task=replica.get(task.id),
+            )
+            is None
+        )
+        _snapshot, started = replica.claim_pending_run(
+            pending,
+            now=failed_at + 60,
+            lease_seconds=120,
+            queued_task=replica.get(task.id),
+        )
+        assert started.status == "starting"
 
 
 def _bounded_run_reads(store: SqlAlchemyScheduledTaskStore, action) -> list[tuple[str, str]]:
