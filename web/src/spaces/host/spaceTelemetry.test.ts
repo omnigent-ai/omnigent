@@ -164,6 +164,21 @@ describe("space_action", () => {
     expect(interactions("space_action")).toHaveLength(1);
   });
 
+  it("is not refused when the viewer cancels the request, or its delivery may have reached the session", async () => {
+    const cancelled = Object.assign(new Error("The call was cancelled."), { code: "CANCELLED" });
+    const aborted = new DOMException("The call was aborted.", "AbortError");
+    const uncertain = Object.assign(new Error("The session may not have got it"), {
+      notSent: false,
+    });
+
+    const outcomes = [cancelled, aborted, uncertain].map((failure) =>
+      expect(timeSpaceAction(() => Promise.reject(failure))).rejects.toBe(failure),
+    );
+    await Promise.all(outcomes);
+
+    expect(interactions("space_action").filter((event) => event.phase === "complete")).toEqual([]);
+  });
+
   it("is refused when the request fails, and rethrows the failure", async () => {
     const failure = new Error("Needs edit access.");
 

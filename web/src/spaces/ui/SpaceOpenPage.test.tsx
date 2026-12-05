@@ -148,6 +148,29 @@ describe("a space's link", () => {
     await waitFor(() => expect(openSpaceFullScreen).toHaveBeenCalledTimes(2));
   });
 
+  it("times the retried open of a space as a new open", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen)
+      .mockRejectedValueOnce(new Error("Network error"))
+      .mockResolvedValueOnce(undefined);
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+    const opens = () =>
+      events.filter(
+        (event) =>
+          event.type === "interaction_phase" &&
+          event.interactionKind === "open_space" &&
+          event.phase === "start",
+      ).length;
+    await waitFor(() => expect(opens()).toBe(1));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+
+    await waitFor(() => expect(opens()).toBe(2));
+    setOmnigentHostConfig({});
+  });
+
   it("says a deleted or unshared space isn't available, without retrying, and offers Unpin", async () => {
     vi.mocked(getSpace).mockRejectedValue(
       new SpaceApiError({ status: 404, code: "NOT_FOUND", message: "Space not found" }),

@@ -37,10 +37,10 @@ export function SpaceOpenPage() {
   const [openError, setOpenError] = useState<unknown>(undefined);
   const [attempt, setAttempt] = useState(0);
 
-  // Timed from the page's own open, before the space's metadata loads.
+  // Timed from the page's own open, before the space's metadata loads; a retry is a new open.
   useEffect(() => {
     beginOpenSpace(spaceId, entry);
-  }, [spaceId, entry]);
+  }, [spaceId, entry, attempt]);
 
   const data = space.data;
   useEffect(() => {

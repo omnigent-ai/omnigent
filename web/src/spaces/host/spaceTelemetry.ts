@@ -140,10 +140,22 @@ function startSpaceActionTiming(): (outcome: "delivered" | "refused") => void {
 }
 
 /**
+ * Whether a failed action request was refused outright. A request the viewer cancelled, or one
+ * whose delivery may have reached its session before the failure (`notSent` false), was not.
+ * Checked by shape: this module cannot import the spaces' error classes without a cycle.
+ */
+function isDefinitiveRefusal(error: unknown): boolean {
+  if ((error as { name?: unknown } | null)?.name === "AbortError") return false;
+  if ((error as { code?: unknown } | null)?.code === "CANCELLED") return false;
+  return (error as { notSent?: unknown } | null)?.notSent !== false;
+}
+
+/**
  * Times one action request the frame made, from its acceptance to its outcome. `send` gets the
  * callback to call when a request left in New session reaches a session. It is `delivered` once
- * the request reached a session (immediately, or through that callback), `refused` if the request
- * failed. A request still waiting in New session stays open.
+ * the request reached a session (immediately, or through that callback), and `refused` when it
+ * failed outright. A cancelled request, or one whose delivery is uncertain, is not recorded as
+ * refused. A request still waiting in New session stays open.
  */
 export async function timeSpaceAction<T extends { delivery?: unknown }>(
   send: (onDelivered: () => void) => Promise<T>,
@@ -153,7 +165,7 @@ export async function timeSpaceAction<T extends { delivery?: unknown }>(
   try {
     outcome = await send(() => settle("delivered"));
   } catch (error) {
-    settle("refused");
+    if (isDefinitiveRefusal(error)) settle("refused");
     throw error;
   }
   if (outcome.delivery !== "starting") settle("delivered");
