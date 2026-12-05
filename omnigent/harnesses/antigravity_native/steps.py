@@ -486,10 +486,8 @@ def _normalize_file_uri(value: str) -> str:
 
 def _parse_json_object(raw: object, step_type: str) -> dict[str, object] | None:
     """Parse a JSON object string into a dict with agy display keys removed."""
-    if not isinstance(raw, str):
+    if not isinstance(raw, str) or not raw.strip():
         return None
-    if not raw.strip():
-        return {}
     try:
         parsed: object = json.loads(raw)
     except json.JSONDecodeError:
@@ -660,8 +658,7 @@ def _tool_arguments(step: dict[str, object], step_type: str) -> dict[str, object
     if step_type == _TYPE_MCP_TOOL and body is not None:
         inner_call = body.get("toolCall")
         if isinstance(inner_call, dict):
-            parsed_mcp = _parse_json_object(inner_call.get("argumentsJson"), step_type)
-            return parsed_mcp if parsed_mcp is not None else {}
+            return _parse_json_object(inner_call.get("argumentsJson"), step_type) or {}
     tool_call = _tool_call_block(step)
     if tool_call is not None:
         parsed_call = _parse_json_object(tool_call.get("argumentsJson"), step_type)
@@ -1036,10 +1033,11 @@ def _parse_exit_code(raw: object) -> int | None:
     """Parse an integer exit code (excluding bool), accepting signed digit strings."""
     if isinstance(raw, int) and not isinstance(raw, bool):
         return raw
-    if isinstance(raw, str):
-        text = raw.strip()
-        if text.lstrip("-").isdigit() and text != "-":
-            return int(text)
+    if isinstance(raw, str) and re.fullmatch(r"[+-]?[0-9]+", raw.strip()):
+        try:
+            return int(raw)
+        except ValueError:
+            return None
     return None
 
 
@@ -1047,8 +1045,7 @@ def _run_command_output(step: dict[str, object]) -> str | None:
     """
     Extract the combined output text and non-zero exit code from a RUN_COMMAND step.
 
-    Appends ``[exit code: N]`` on non-zero exits (matching ``codex-suffix`` in
-    ``shellToolOutput.ts``) while leaving exit-0 output untouched.
+    Appends a human-readable exit code on its own line for non-zero exits.
 
     :param step: RUN_COMMAND step dict.
     :returns: Output text (with optional exit-code suffix), or ``None`` when absent.
@@ -1062,10 +1059,10 @@ def _run_command_output(step: dict[str, object]) -> str | None:
     exit_code = _parse_exit_code(run_command.get("exitCode"))
     if exit_code is not None and exit_code != 0:
         suffix = f"[exit code: {exit_code}]"
-        stripped = text.rstrip("\r\n") if text is not None else ""
-        if stripped:
-            return f"{stripped}\n{suffix}"
-        return suffix
+        if not text:
+            return suffix
+        separator = "" if text.endswith("\n") else "\n"
+        return f"{text}{separator}{suffix}"
     return text
 
 

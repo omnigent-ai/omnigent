@@ -1401,12 +1401,20 @@ class TestStreamProjection:
         """Non-zero exit codes append [exit code: N]; native run_command keeps body cwd."""
         step = copy.deepcopy(_load("stream_run_command_done"))
         step["metadata"]["argumentsOrder"] = ["CommandLine", "WaitMsBeforeAsync"]
+        step["metadata"]["toolCall"] = {"name": "run_command", "argumentsJson": "  "}
+        step["runCommand"]["commandLine"] = "echo sample"
+        step["runCommand"]["cwd"] = "/workspace/project"
         step["runCommand"]["exitCode"] = 2
         step["runCommand"]["combinedOutput"] = {"full": "pytest: 1 failed\n"}
         call, output = self._pair_step(step, label="run_command_nonzero")
         parsed_args = json.loads(str(call["arguments"]))
-        assert parsed_args["cwd"] == "/Users/bryanli/.gemini/antigravity-cli/scratch"
+        assert parsed_args["commandLine"] == "echo sample"
+        assert parsed_args["cwd"] == "/workspace/project"
         assert output["output"] == "pytest: 1 failed\n[exit code: 2]"
+
+        step["runCommand"]["combinedOutput"] = {"full": "no trailing newline"}
+        _, unterminated_output = self._pair_step(step, label="unterminated_line")
+        assert unterminated_output["output"] == "no trailing newline\n[exit code: 2]"
 
         silent_fail = copy.deepcopy(step)
         silent_fail["runCommand"].pop("combinedOutput", None)
@@ -1421,11 +1429,10 @@ class TestStreamProjection:
         view_call, _ = self._pair_step(view_step, label="native_read_file_rehydrated")
         assert json.loads(str(view_call["arguments"]))["path"] == "/repo/my dir/package.json"
 
-        list_call, _ = self._pair("stream_list_directory_done")
-        assert (
-            json.loads(str(list_call["arguments"]))["directoryPathUri"]
-            == "/Users/bryanli/.gemini/antigravity-cli/scratch"
-        )
+        list_step = _load("stream_list_directory_done")
+        list_step["listDirectory"]["directoryPathUri"] = "file:///workspace/project"
+        list_call, _ = self._pair_step(list_step, label="streamed_list_directory")
+        assert json.loads(str(list_call["arguments"]))["directoryPathUri"] == "/workspace/project"
 
         find_step: dict[str, Any] = {
             "type": "CORTEX_STEP_TYPE_FIND",
@@ -1500,15 +1507,23 @@ class TestStreamProjection:
 
         crlf_cmd = copy.deepcopy(_load("run_command_done"))
         crlf_cmd["metadata"]["toolCall"]["argumentsJson"] = json.dumps({"CommandLine": "false"})
+        crlf_cmd["runCommand"]["cwd"] = "/workspace/project"
         crlf_cmd["runCommand"]["exitCode"] = "1"
-        crlf_cmd["runCommand"]["combinedOutput"] = {"full": "boom\r\n"}
+        crlf_cmd["runCommand"]["combinedOutput"] = {"full": "boom\r\n\r\n"}
         cmd_call, cmd_out = self._pair_step(crlf_cmd, label="crlf_polled_cmd")
-        assert json.loads(str(cmd_call["arguments"]))["cwd"] == (
-            "/Users/bryanli/.gemini/antigravity-cli/scratch"
-        )
-        assert cmd_out["output"] == "boom\n[exit code: 1]"
+        assert json.loads(str(cmd_call["arguments"]))["cwd"] == "/workspace/project"
+        assert cmd_out["output"] == "boom\r\n\r\n[exit code: 1]"
 
         newline_only = copy.deepcopy(crlf_cmd)
         newline_only["runCommand"]["combinedOutput"] = {"full": "\r\n"}
         _, nl_out = self._pair_step(newline_only, label="newline_only_fail")
-        assert nl_out["output"] == "[exit code: 1]"
+        assert nl_out["output"] == "\r\n[exit code: 1]"
+
+    def test_marker_shaped_stdout_on_success_or_malformed_exit_code(self) -> None:
+        step = _load("stream_run_command_done")
+        step["runCommand"]["commandLine"] = "printf '[exit code: 2]\\n'"
+        step["runCommand"]["combinedOutput"] = {"full": "[exit code: 2]\n"}
+        for exit_code in (0, "--1", "²", "1_2", "1" * 5000, True):
+            step["runCommand"]["exitCode"] = exit_code
+            _, output = self._pair_step(step, label="literal_marker")
+            assert output["output"] == "[exit code: 2]\n"

@@ -667,15 +667,38 @@ describe("Antigravity native tool formatting", () => {
     });
   });
 
-  it("recognizes run_command in shellToolCall and folded run labels", () => {
+  it.each([
+    ["view_file_outline", { absolutePathUri: "file:///repo/example.ts" }, "Outline"],
+    ["view_code_item", { File: "/repo/example.ts" }, "View symbol"],
+    ["write_file", { Path: "/repo/example.ts" }, "Write"],
+    ["multi_replace_file_content", { TargetFile: "/repo/example.ts" }, "Edit"],
+  ] as const)("formats %s with its workspace path", (name, args, verb) => {
+    expect(formatToolTitle(name, args)).toEqual({
+      verb,
+      body: "/repo/example.ts",
+      filePath: "/repo/example.ts",
+    });
+  });
+
+  it.each([
+    ["code_search", { Query: "example" }, "Search:"],
+    ["find", { pattern: "example" }, "Find files:"],
+  ] as const)("formats %s with its search term", (name, args, verb) => {
+    expect(formatToolTitle(name, args)).toEqual({ verb, body: "example" });
+  });
+
+  it("keeps run_command output plain for live and recorded calls", () => {
     expect(shellToolCall("run_command", { commandLine: "pnpm test" })).toEqual({
       command: "pnpm test",
-      outputFormat: "codex-suffix",
+      outputFormat: "plain",
     });
     expect(shellToolCall("run_command", { CommandLine: "pytest" })).toEqual({
       command: "pytest",
-      outputFormat: "codex-suffix",
+      outputFormat: "plain",
     });
+  });
+
+  it("recognizes run_command in folded run labels", () => {
     expect(
       formatToolRunLabel([
         { name: "run_command", args: { commandLine: "pytest" } },

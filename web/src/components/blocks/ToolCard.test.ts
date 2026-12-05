@@ -1294,7 +1294,7 @@ describe("ToolGroupSummary", () => {
 });
 
 describe("Antigravity ToolCard rendering", () => {
-  it("renders run_command in ShellTerminalPanel with Cwd and non-zero exit code", () => {
+  it("shows run_command output and Cwd without inferring a status from stdout", () => {
     const { container } = renderCard({
       name: "run_command",
       arguments: { CommandLine: "pytest -q", Cwd: "/home/u/ws" },
@@ -1308,7 +1308,8 @@ describe("Antigravity ToolCard rendering", () => {
     const terminal = screen.getByTestId("shell-tool-terminal");
     expect(terminal).toHaveTextContent("/home/u/ws");
     expect(terminal).toHaveTextContent("1 failed");
-    expect(terminal).toHaveTextContent("exit 2");
+    expect(terminal).toHaveTextContent("[exit code: 2]");
+    expect(screen.queryByText("exit 2")).not.toBeInTheDocument();
   });
 
   it("links Antigravity file:// URIs to FileViewer as workspace-relative paths", () => {

@@ -599,7 +599,6 @@ export interface ShellToolCall {
 const SHELL_OUTPUT_FORMATS: Record<string, ShellOutputFormat> = {
   sys_os_shell: "sys-os-json",
   shell: "codex-suffix",
-  run_command: "codex-suffix",
 };
 
 /**
