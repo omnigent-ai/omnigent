@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import builtins
+import io
 import json
 import os
 import stat
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -52,19 +54,29 @@ def test_entry_point_traces_only_enabled_phases_without_payloads(
         bridge, "_write_jsonrpc", lambda response, *a, **kw: responses.append(response)
     )
 
-    def serve_requests(*args: object) -> None:
-        for method in ("initialize", "tools/list", "tools/list"):
-            request_slots = threading.BoundedSemaphore(1)
-            request_slots.acquire()
-            bridge._handle_and_write_mcp_request(
-                "private-request-id",
-                method,
-                {"private-argument": "private-value"},
-                bridge_dir,
-                threading.Lock(),
-                False,
-                request_slots,
+    stdio_loop = bridge._stdio_jsonrpc_loop
+
+    def request_thread(
+        *, target: Callable[..., None], args: tuple[object, ...], **kwargs: object
+    ) -> Mock:
+        return Mock(start=lambda: target(*args))
+
+    def serve_requests(stdout_lock: threading.Lock, path: Path) -> None:
+        requests = "".join(
+            json.dumps(
+                {
+                    "id": "private-request-id",
+                    "method": method,
+                    "params": {"private-argument": "private-value"},
+                }
             )
+            + "\n"
+            for method in ("initialize", "tools/list", "tools/list")
+        )
+        with monkeypatch.context() as dispatch_patch:
+            dispatch_patch.setattr(bridge.sys, "stdin", Mock(buffer=io.BytesIO(requests.encode())))
+            dispatch_patch.setattr(bridge.threading, "Thread", request_thread)
+            stdio_loop(stdout_lock, path)
 
     monkeypatch.setattr(bridge, "_stdio_jsonrpc_loop", serve_requests)
     mcp_bridge.main(["serve-mcp", "--bridge-dir", str(bridge_dir)])
@@ -77,7 +89,9 @@ def test_entry_point_traces_only_enabled_phases_without_payloads(
     )
     enabled = setting in {"1", "true"}
     assert json.loads(configured) == str(int(enabled))
-    stderr = capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    stderr = captured.err
     paths = list((tmp_path / "data").rglob("*.log"))
     if not enabled:
         assert stderr == ""
@@ -92,6 +106,8 @@ def test_entry_point_traces_only_enabled_phases_without_payloads(
         "configuration_read",
         "initialize_received",
         "initialize_answered",
+        "tools_list_received",
+        "tools_list_handler_returned",
         "tools_list_served",
         "process_exit",
     ]

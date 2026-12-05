@@ -9588,6 +9588,8 @@ def _stdio_jsonrpc_loop(
             continue
         if request_id is None or not isinstance(method, str):
             continue
+        if method == "tools/list":
+            _startup_trace.record("tools_list_received")
         if request_slots.acquire(blocking=False):
             cancelled = threading.Event()
             with pending_lock:
@@ -9772,6 +9774,8 @@ def _handle_and_write_mcp_request(
     try:
         with heartbeat:
             result = _handle_mcp_request(method, params, bridge_dir)
+        if method == "tools/list":
+            _startup_trace.record("tools_list_handler_returned")
         response: _JsonObject = {
             "jsonrpc": "2.0",
             "id": request_id,

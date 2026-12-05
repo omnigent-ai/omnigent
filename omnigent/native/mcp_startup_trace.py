@@ -19,6 +19,8 @@ Phase = Literal[
     "configuration_read",
     "initialize_received",
     "initialize_answered",
+    "tools_list_received",
+    "tools_list_handler_returned",
     "tools_list_served",
     "relay_connection_attempt",
     "relay_connection_succeeded",
