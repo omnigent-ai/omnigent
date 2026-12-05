@@ -160,6 +160,25 @@ describe("the header's account", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 
+  it("names a managed user's login and offers to switch to the host's other account", async () => {
+    // What the host reports for gh's two github.com accounts, the active one a managed user's.
+    const hostAccounts = [
+      { login: "mona-cat_octo", active: true, state: "success", host: "github.com" },
+      { login: "monacat", active: false, state: "success", host: "github.com" },
+    ];
+    renderTrigger(account({ accounts: hostAccounts, selected_account: "mona-cat_octo" }));
+    const trigger = screen.getByRole("button", { name: "Changes as @mona-cat_octo. Change" });
+    expect(trigger).toHaveTextContent("@mona-cat_octo");
+    expect(screen.queryByText("Account unknown")).toBeNull();
+    await userEvent.click(trigger);
+    const menu = await screen.findByRole("menu");
+    expect(
+      within(menu)
+        .getAllByRole("menuitemradio")
+        .map((item) => item.textContent),
+    ).toEqual([expect.stringContaining("@mona-cat_octo"), expect.stringContaining("@monacat")]);
+  });
+
   it("switches through the session that changes the PR, saying the choice is the repository's", async () => {
     renderTrigger(account());
     await userEvent.click(screen.getByRole("button", { name: "Changes as @octo. Change" }));
@@ -331,6 +350,28 @@ describe("shownLogin", () => {
     expect(shownLogin("octo-work")).toBe("octo-work");
     expect(shownLogin("a".repeat(39))).toBe("a".repeat(39));
     for (const bad of ["", "-octo", "octo-", "oc--to", "a".repeat(40), "octo cat", "<b>", null]) {
+      expect(shownLogin(bad)).toBeNull();
+    }
+  });
+
+  it("keeps a managed user's login, its `_` and enterprise code within GitHub's 39 characters", () => {
+    expect(shownLogin("mona-cat_octo")).toBe("mona-cat_octo");
+    const longest = `${"a".repeat(34)}_octo`;
+    expect(longest).toHaveLength(39);
+    expect(shownLogin(longest)).toBe(longest);
+    for (const bad of [
+      `${"a".repeat(35)}_octo`,
+      "mona_",
+      "_octo",
+      "mona__octo",
+      "mona_oc-to",
+      "mona_octo_cat",
+      "mona-_octo",
+      "monä_octo",
+      "mona_octé",
+      "mona_octo\n",
+      "mona\u0000_octo",
+    ]) {
       expect(shownLogin(bad)).toBeNull();
     }
   });

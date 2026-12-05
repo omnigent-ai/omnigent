@@ -99,8 +99,13 @@ def graphql_query():
 
 if args[:2] == ["auth", "status"]:
     account = {"login": config["login"], "active": True, "state": "success"}
+    # More accounts gh is signed in to on github.com, none of them active.
+    inactive = [
+        {"login": login, "active": False, "state": "success"}
+        for login in config.get("other_logins", [])
+    ]
     if "--json" in args:
-        answer({"hosts": {"github.com": [account]}})
+        answer({"hosts": {"github.com": [account, *inactive]}})
     finish(0, text=f"github.com\n  Logged in to github.com account {config['login']}\n")
 # A write runs as the active account, so the host reads its token first.
 if args[:2] == ["auth", "token"]:
@@ -207,6 +212,7 @@ def pull_request_config(
     draft: bool = False,
     others: dict[int, str] | None = None,
     stats: dict[int, dict[str, Any]] | None = None,
+    other_logins: list[str] | None = None,
 ) -> dict[str, Any]:
     """One open PR on the checkout's ``feature`` branch, signed in as ``login``.
 
@@ -214,11 +220,13 @@ def pull_request_config(
     :param others: Titles by number of more open PRs in ``repo``, each on a branch of its own.
     :param stats: By number, the ``additions``, ``deletions`` and ``updatedAt`` the list's
         stats read answers; a PR without an entry is one GitHub doesn't answer for.
+    :param other_logins: More github.com accounts gh is signed in to, after the active ``login``.
     """
     pr = _overview(repo, number, title, draft=draft, branch="feature")
     return {
         "repo": repo,
         "login": login,
+        "other_logins": list(other_logins or []),
         "pr": pr,
         "others": [
             _overview(repo, other, other_title, draft=False, branch=f"topic-{other}")

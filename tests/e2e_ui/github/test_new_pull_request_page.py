@@ -95,6 +95,8 @@ def _pull_request_stack(
     features: str = _FEATURES,
     others: dict[int, str] | None = None,
     stats: dict[int, dict[str, Any]] | None = None,
+    login: str = "contributor",
+    other_logins: list[str] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -103,6 +105,8 @@ def _pull_request_stack(
     :param features: The server's ``OMNIGENT_FEATURES``.
     :param others: Titles by number of more open PRs in the repository, linked too.
     :param stats: What the list's stats read answers, by PR number.
+    :param login: gh's active github.com account on the host.
+    :param other_logins: More github.com accounts gh is signed in to, not active.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -128,10 +132,11 @@ def _pull_request_stack(
         repo=_REPO,
         number=_NUMBER,
         title=_TITLE,
-        login="contributor",
+        login=login,
         draft=draft,
         others=others,
         stats=stats,
+        other_logins=other_logins,
     )
     write_fake_gh(binary, {**config, "revisions": _REVISIONS})
     server_env = {
@@ -482,6 +487,47 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     expect(sidebar.get_by_text("Outdated", exact=True)).to_have_count(0)
     expect(sidebar.get_by_text("Updating to the latest push…")).to_have_count(0)
     page.screenshot(path=str(tmp_path / "changes-latest-push.png"), animations="disabled")
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
+# gh's active account, a managed user's, and the user's own account beside it.
+_MANAGED_LOGIN = "mona-cat_octo"
+_OTHER_LOGIN = "monacat"
+
+
+@pytest.fixture
+def managed_user_pull_request_session(
+    built_spa: None, tmp_path: Path
+) -> Iterator[PullRequestSession]:
+    """The linked PR, on a host whose gh is signed in to two accounts, a managed user's active."""
+    with _pull_request_stack(
+        tmp_path, login=_MANAGED_LOGIN, other_logins=[_OTHER_LOGIN]
+    ) as session:
+        yield session
+
+
+def test_the_header_names_a_managed_users_account_and_offers_the_other(
+    page: Page, managed_user_pull_request_session: PullRequestSession
+) -> None:
+    """The PR page's header names gh's active account, a managed user's login, and its menu
+    offers the host's other account."""
+    session = managed_user_pull_request_session
+    sidebar = _open_pull_request_list(page, session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    row.get_by_text(_TITLE, exact=True).click()
+    account = sidebar.get_by_role("button", name=f"Changes as @{_MANAGED_LOGIN}. Change")
+    expect(account).to_be_visible(timeout=60_000)
+    expect(sidebar.get_by_text("Account unknown")).to_have_count(0)
+    account.click()
+    menu = page.get_by_role("menu")
+    expect(
+        menu.get_by_role("menuitemradio", name=re.compile(rf"@{_MANAGED_LOGIN}"))
+    ).to_be_visible(timeout=10_000)
+    expect(
+        menu.get_by_role("menuitemradio", name=re.compile(rf"@{_OTHER_LOGIN}\b"))
+    ).to_be_visible()
+    page.keyboard.press("Escape")
     _assert_no_gh_call_failed(session.gh_binary)
 
 
