@@ -724,14 +724,14 @@ function WithChatPullRequestMenu({
       pullRequest={pullRequest}
       href={href}
       reference={reference}
-      plainLink={plainLink}
     />
   );
 }
 
 /**
- * A chat PR link as a reference, with its status and hover card, where the session's host looks
- * PRs up; elsewhere `plainLink`, so a host that can't offers no card at all.
+ * A chat PR link as a reference: its status and hover card where the session's host looks PRs
+ * up. Where it can't, nothing is read and no card opens, so the link stays as plain as before;
+ * it's the same element either way, so a menu open on it stays open as the host's answer comes.
  */
 function ChatPullRequestReferenceLink({
   sessionId,
@@ -739,18 +739,15 @@ function ChatPullRequestReferenceLink({
   pullRequest,
   href,
   reference,
-  plainLink,
 }: {
   sessionId: string;
   hostSession: string;
   pullRequest: CodeHostPullRequest;
   href: string;
   reference: ChatPullRequestReferenceLook;
-  plainLink: React.ReactElement;
 }) {
   const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
   const behavior = useChatPullRequestLinkBehavior(sessionId);
-  if (!looksUp) return plainLink;
   return (
     <PullRequestReferenceLink
       reference={{ target: pullRequest, label: shortPullRequestLabel(pullRequest) }}
@@ -758,7 +755,7 @@ function ChatPullRequestReferenceLink({
       linkProps={reference.linkProps}
       plain={reference.plain}
       wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
-      cardAction={behavior.cardAction(pullRequest)}
+      cardAction={looksUp ? behavior.cardAction(pullRequest) : undefined}
     >
       {reference.written}
     </PullRequestReferenceLink>
