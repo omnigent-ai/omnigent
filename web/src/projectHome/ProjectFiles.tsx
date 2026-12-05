@@ -117,7 +117,7 @@ export function ProjectFileUpload({
         ref={input}
         type="file"
         hidden
-        accept="image/*,application/pdf,text/*,.md,.json,.csv,.log"
+        accept="image/*,application/pdf,text/*,.md,.txt,.csv,.json,.log,.ts,.tsx,.js,.jsx,.py,.sh,.yaml,.yml,.toml,.xml"
         aria-label={ticketId ? "Upload attachment" : "Upload project file"}
         onChange={(event) => {
           const file = event.target.files?.[0];
