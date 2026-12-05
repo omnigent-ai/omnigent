@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { browserViewId } from "@/lib/browserTabs";
+import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequests";
@@ -923,6 +924,92 @@ describe("a browser view's tab", () => {
       Reflect.deleteProperty(window, "omnigentDesktop");
       localStorage.clear();
     }
+  });
+});
+
+describe("the desktop app's Close (⌘W)", () => {
+  type CommandListener = (event: { command: string; browserViewId: string | null }) => void;
+  let sendCommand: CommandListener = () => {};
+  const close = (focusedViewId: string | null = null) =>
+    act(() => sendCommand({ command: "close", browserViewId: focusedViewId }));
+
+  beforeEach(() => {
+    Object.assign(window, {
+      omnigentDesktop: {
+        kind: "electron",
+        onDesktopCommand: (callback: CommandListener) => {
+          sendCommand = callback;
+          return () => {};
+        },
+        setDesktopCommandState: () => {},
+        browserClose: vi.fn().mockResolvedValue({ ok: true }),
+      },
+    });
+  });
+
+  afterEach(() => {
+    resetDesktopCommandsForTests();
+    Reflect.deleteProperty(window, "omnigentDesktop");
+  });
+
+  /** Two tabs open, Files then Diffs, which the strip selects; and the session's own Close. */
+  async function twoTabs(conversationId: string) {
+    const leaveSession = vi.fn();
+    renderHook(() => useDesktopCommand("close", leaveSession));
+    renderPanels([{ conversationId }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+      await store.open({ place: { kind: "changes" } }, { opener: "user", disposition: "new" });
+    });
+    const kinds = () => store.tabs().map((tab) => ("place" in tab ? tab.place.kind : "unknown"));
+    return { store, kinds, leaveSession };
+  }
+
+  it("closes the selected tab while focus is in the sidebar, and keeps the session", async () => {
+    const { kinds, leaveSession } = await twoTabs("s-desktop-close");
+    const diffs = await screen.findByRole("tab", { name: /^Diffs/ });
+    act(() => diffs.focus());
+
+    close();
+    await waitFor(() => expect(kinds()).not.toContain("changes"));
+    expect(kinds()).toContain("files");
+    expect(leaveSession).not.toHaveBeenCalled();
+    // Focus stays in the sidebar, so the next Close closes the tab shown next.
+    await waitFor(() =>
+      expect(screen.getByRole("complementary", { name: "Workspace" })).toContainElement(
+        document.activeElement as HTMLElement,
+      ),
+    );
+  });
+
+  it("leaves Close to the session while focus is elsewhere", async () => {
+    const { kinds, leaveSession } = await twoTabs("s-desktop-close-elsewhere");
+    const outside = document.body.appendChild(document.createElement("button"));
+    onTestFinished(() => outside.remove());
+    act(() => outside.focus());
+
+    close();
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+    expect(kinds()).toEqual(expect.arrayContaining(["files", "changes"]));
+  });
+
+  it("closes a web page's tab while the page has focus, and only the sidebar's own pages", async () => {
+    const conversationId = "s-desktop-close-page";
+    const { store, kinds, leaveSession } = await twoTabs(conversationId);
+    act(() => {
+      store.openBrowserView("v1", { select: true, opener: "user" });
+    });
+    expect(kinds()).toContain("web");
+
+    // Another session's page passes Close on.
+    close(browserViewId("s-other", "v1"));
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+    expect(kinds()).toContain("web");
+
+    close(browserViewId(conversationId, "v1"));
+    await waitFor(() => expect(kinds()).not.toContain("web"));
+    expect(leaveSession).toHaveBeenCalledTimes(1);
   });
 });
 

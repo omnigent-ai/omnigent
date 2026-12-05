@@ -1006,6 +1006,14 @@ function WorkspaceTabsPanelImpl({
       showToast("Open the session's terminal first, then try again.");
     }
   };
+  // The web pages the sidebar shows itself, not those shown as panes.
+  const sidebarBrowserViewIds = new Set(
+    knownTabs.flatMap((tab) =>
+      tab.binding?.kind === "browser-view" && !isShownAsPane(tab.id)
+        ? [browserViewId(conversationId, tab.binding.viewKey)]
+        : [],
+    ),
+  );
   const actions = useWorkspaceSidebarTabActions({
     store,
     scopeId: commandsActive ? conversationId : null,
@@ -1052,6 +1060,11 @@ function WorkspaceTabsPanelImpl({
     pinning: {
       refusalFor: (tabId) => (groupEntryOf.has(tabId) ? SPLIT_PIN_REASON : undefined),
     },
+    // The desktop app's ⌘W closes the tab while the sidebar, or a web page it shows, has focus.
+    ownsDesktopClose: (event) =>
+      event.browserViewId !== null
+        ? sidebarBrowserViewIds.has(event.browserViewId)
+        : railRef.current?.contains(document.activeElement) === true,
     tabGroups: {
       groupOf: tabGroupOf,
       merged: (tab) => {

@@ -5,6 +5,7 @@
 
 import type { KeyboardEvent } from "react";
 
+import type { DesktopCommandEvent } from "@/lib/desktopCommands";
 import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
 import { type CommandAvailability, isCommandAvailable } from "@/store/paletteCommands";
 
@@ -97,6 +98,8 @@ export interface WorkspaceSidebarTabActionsOptions {
   };
   /** Puts the sidebar on screen, as reopening a tab does. */
   onReveal?: () => void;
+  /** Whether the desktop app's Close (⌘W) is the sidebar's, to close its selected tab. */
+  ownsDesktopClose?: (event: DesktopCommandEvent) => boolean;
   /**
    * Tabs the sidebar doesn't show, such as one shown as a pane: they're never the selected tab
    * here, and the counts and commands leave them out.
@@ -312,7 +315,13 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
   };
 
   // New, Close and Reopen also have chords, which work with the sidebar closed too.
-  useWorkspaceTabChords({ conversationId: scopeId, commands, facts, run });
+  useWorkspaceTabChords({
+    conversationId: scopeId,
+    commands,
+    facts,
+    run,
+    ownsDesktopClose: options.ownsDesktopClose,
+  });
   // ⌘⇧[ / ⌘⇧] step the strip's entries.
   useWorkspaceTabStepping({
     entryIds,
