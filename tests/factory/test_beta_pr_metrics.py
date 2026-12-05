@@ -204,7 +204,7 @@ def refreshed_items(runtime: FactoryRuntime, project: str) -> dict[str, Any]:
         ),
     ],
 )
-def test_urls_are_canonicalized_without_changing_repository_case(
+def test_urls_use_provider_identities_and_preserve_generic_repository_case(
     url: str, expected: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", "forge.example.test")
