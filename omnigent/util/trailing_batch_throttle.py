@@ -27,7 +27,6 @@ class _KeyState:
     running: bool = False
     not_before: float = 0.0
     pending: dict[str, None] = field(default_factory=dict)
-    batch: Callable[[list[str]], Awaitable[None]] | None = None
     trailer: asyncio.Task[None] | None = None
 
 
@@ -81,15 +80,14 @@ class TrailingBatchThrottle:
         :param inline: Work for *member* alone. Its exception propagates to this
             caller, as if there were no throttle.
         :param batch: Work for every member queued since the last run began, in
-            arrival order; the latest caller's *batch* is the one that runs. It
-            runs later in a background task, is logged and dropped if it raises,
-            and is dropped if the loop shuts down first.
-        :param spawn: Starts that background task when this call schedules it,
-            while this caller is still in flight, e.g. so a request-scoped
-            context stays valid after the caller returns. The task serves every
-            later batch for *key* until no member is queued, so *batch* must not
-            rely on resources owned by a later caller. ``None`` uses
-            ``loop.create_task``.
+            arrival order. It runs later in a background task, is logged and
+            dropped if it raises, and is dropped if the loop shuts down first.
+        :param spawn: Starts that background task while this caller is still in
+            flight, e.g. so a request-scoped context stays valid after the caller
+            returns. ``None`` uses ``loop.create_task``. The task keeps the
+            *batch* of the call that started it for every later batch of *key*
+            until no member is queued; later callers' *batch* and *spawn* go
+            unused meanwhile.
         :returns: ``True`` when *inline* ran, ``False`` when *member* was queued.
         """
         state = self._state(key)
@@ -100,11 +98,10 @@ class TrailingBatchThrottle:
                 await inline()
             finally:
                 self._finish(state, started)
-                self._schedule(key, state, spawn)
+                self._schedule(key, state, batch, spawn)
             return True
         state.pending[member] = None
-        state.batch = batch
-        self._schedule(key, state, spawn)
+        self._schedule(key, state, batch, spawn)
         return False
 
     def _state(self, key: str) -> _KeyState:
@@ -123,10 +120,16 @@ class TrailingBatchThrottle:
         gap = self._duration_multiple * (self._clock() - started)
         state.not_before = started + min(self._max_interval_s, max(self._min_interval_s, gap))
 
-    def _schedule(self, key: str, state: _KeyState, spawn: Spawn | None) -> None:
+    def _schedule(
+        self,
+        key: str,
+        state: _KeyState,
+        batch: Callable[[list[str]], Awaitable[None]],
+        spawn: Spawn | None,
+    ) -> None:
         if state.running or _has_trailer(state) or not state.pending:
             return
-        coroutine = self._trail(key, state)
+        coroutine = self._trail(key, state, batch)
         try:
             trailer = (spawn or state.loop.create_task)(coroutine)
         except BaseException as exc:
@@ -138,9 +141,11 @@ class TrailingBatchThrottle:
             return
         state.trailer = trailer
 
-    async def _trail(self, key: str, state: _KeyState) -> None:
+    async def _trail(
+        self, key: str, state: _KeyState, batch: Callable[[list[str]], Awaitable[None]]
+    ) -> None:
         try:
-            while state.pending and state.batch is not None:
+            while state.pending:
                 # Re-check after waking: a loop timer may fire up to its clock
                 # resolution early.
                 while (delay := state.not_before - self._clock()) > 0:
@@ -150,7 +155,7 @@ class TrailingBatchThrottle:
                 state.running = True
                 started = self._clock()
                 try:
-                    await state.batch(members)
+                    await batch(members)
                 except Exception:
                     _logger.warning(
                         "Deferred batch for %s failed; dropped %d member(s)",

@@ -234,3 +234,18 @@ async def test_a_spawn_that_fails_leaves_members_for_the_next_caller(
     assert "Could not start the deferred batch for tree" in caplog.text
     assert await throttle.run_or_defer("tree", "c", rec.inline("c"), rec.batch) is False
     assert await rec.next_batch() == ["b", "c"]
+
+
+async def test_the_batch_task_keeps_the_batch_of_the_call_that_started_it() -> None:
+    throttle, rec = _throttle(min_interval_s=0.2), _Recorder()
+    later_batches: list[list[str]] = []
+
+    async def later_batch(members: list[str]) -> None:
+        later_batches.append(members)
+
+    await throttle.run_or_defer("tree", "a", rec.inline("a"), rec.batch)
+    # "b" starts the batch task with its own batch; "c" joins it with another.
+    assert await throttle.run_or_defer("tree", "b", rec.inline("b"), rec.batch) is False
+    assert await throttle.run_or_defer("tree", "c", rec.inline("c"), later_batch) is False
+    assert await rec.next_batch() == ["b", "c"]
+    assert later_batches == []
