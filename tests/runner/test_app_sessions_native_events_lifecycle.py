@@ -19,6 +19,7 @@ import httpx
 import pytest
 
 from omnigent.entities.session_resources import SessionResourceView
+from omnigent.harnesses.antigravity_native import bridge as antigravity_native_bridge
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 from omnigent.harnesses.claude_native.bridge import (
     bridge_dir_for_conversation_id,
@@ -6210,10 +6211,30 @@ async def test_events_codex_side_chat_message_failure_is_structured(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("harness_name", "bridge_module", "exit_message"),
+    [
+        (
+            "claude-native",
+            claude_native_bridge,
+            "The Claude Code terminal is no longer running.",
+        ),
+        (
+            "antigravity-native",
+            antigravity_native_bridge,
+            "Could not deliver the turn to the agy TUI: the agy terminal exited "
+            "before the message could be submitted; restart the session",
+        ),
+    ],
+    ids=["claude", "antigravity"],
+)
 async def test_events_stop_session_during_delivery_cancels_the_turn(
     monkeypatch: pytest.MonkeyPatch,
+    harness_name: str,
+    bridge_module: Any,
+    exit_message: str,
 ) -> None:
-    """A Stop while Claude's terminal is still booting ends the turn cancelled, not failed.
+    """A Stop while the native terminal still awaits delivery ends the turn cancelled, not failed.
 
     The kill makes the waiting delivery fail with a terminal-exit error; that
     error is the stop's own effect, so the turn must not be published as failed.
@@ -6233,7 +6254,7 @@ async def test_events_stop_session_during_delivery_cancels_the_turn(
                         "id": "resp_stop",
                         "error": {
                             "code": "RuntimeError",
-                            "message": "The Claude Code terminal is no longer running.",
+                            "message": exit_message,
                         },
                     },
                 }
@@ -6242,11 +6263,11 @@ async def test_events_stop_session_during_delivery_cancels_the_turn(
         pane_killed,
     )
     monkeypatch.setattr(
-        claude_native_bridge,
+        bridge_module,
         "kill_session",
         lambda bridge_dir, *, timeout_s: pane_killed.set(),
     )
-    spec = _harness_spec("claude-native")
+    spec = _harness_spec(harness_name)
 
     async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
         del agent_id, session_id

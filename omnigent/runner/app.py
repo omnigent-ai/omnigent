@@ -8787,9 +8787,9 @@ def create_runner_app(
             resource_registry.note_terminal_control_request(conversation_id, "stop_session")
             _cancel_claude_prompt_waiter(conversation_id)
             _harness = _session_harness_name(conversation_id)
-            # Killing Claude's pane fails a turn still waiting to deliver into it;
+            # Killing the native pane fails a turn still waiting to deliver into it;
             # mark that turn interrupted first so it ends cancelled, not failed.
-            _cancels_turn = _harness == "claude-native" and isinstance(
+            _cancels_turn = _harness in ("claude-native", "antigravity-native") and isinstance(
                 _active_turns.get(conversation_id), asyncio.Task
             )
             if _cancels_turn:
