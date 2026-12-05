@@ -149,3 +149,29 @@ async def test_reports_beyond_the_viewers_limit_answer_429_and_other_viewers_are
     assert len(recorded) == 2
     # The other viewer's key is separate; BOB cannot read the space, so 404, not 429.
     assert other_viewer.status_code == 404
+
+
+async def test_a_new_viewer_is_refused_while_the_tracked_viewers_fill_the_table(
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recorded: list[dict[str, Any]],
+) -> None:
+    monkeypatch.setattr(spaces_module, "MAX_FRAME_ERROR_TRACKED_VIEWERS", 2)
+    body = {"category": "connect_timeout"}
+    async for client in _client(_app(stores, tmp_path)):
+        space = await _published(client)
+        url = f"/v1/spaces/{space['id']}/frame-errors"
+        alice = await client.post(url, json=body, headers=_as(ALICE))
+        # BOB cannot read the space, but his reports still count toward the table.
+        await client.post(url, json=body, headers=_as(BOB))
+        stranger = await client.post(url, json=body, headers=_as("carol@example.com"))
+        alice_again = await client.post(url, json=body, headers=_as(ALICE))
+
+    assert alice.status_code == 204
+    assert stranger.status_code == 429
+    assert alice_again.status_code == 204
+    assert [row["space_frame_error_category"] for row in recorded] == [
+        "connect_timeout",
+        "connect_timeout",
+    ]

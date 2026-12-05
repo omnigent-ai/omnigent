@@ -33,7 +33,6 @@ from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
-from omnigent.server.routes._oauth import SlidingWindowRateLimiter
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes.scheduled_task_permissions import display_names_or_ids
 from omnigent.server.routes.space_permissions import register_space_permissions_routes
@@ -48,7 +47,7 @@ from omnigent.spaces.access import (
 )
 from omnigent.spaces.actions import ACTION_STATES
 from omnigent.spaces.constraints import ConstraintViolation
-from omnigent.spaces.frame_errors import frame_error_fields
+from omnigent.spaces.frame_errors import ReportRateLimiter, frame_error_fields
 from omnigent.spaces.progress import SessionStateReader
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer, canonical_bytes
 from omnigent.stores import ConversationStore
@@ -65,8 +64,10 @@ from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 MAX_RPC_BYTES = 64 * 1024
-# In-frame error reports one viewer may send per minute, across all their spaces.
+# In-frame error reports one viewer may send per minute, across all their spaces, and how many
+# viewers the limit tracks at once. A viewer beyond those is refused while the table is full.
 MAX_FRAME_ERROR_REPORTS_PER_MINUTE = 120
+MAX_FRAME_ERROR_TRACKED_VIEWERS = 4096
 # ``GET /spaces/{id}/revisions/published``: revision IDs are hex, so this never names one.
 PUBLISHED_REVISION = "published"
 _NO_STORE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
@@ -280,7 +281,9 @@ def create_spaces_router(
         agent's call from a shared session, and names grantees; ``None`` skips those.
     """
     router = APIRouter(route_class=_SpaceRoute)
-    frame_error_limiter = SlidingWindowRateLimiter(MAX_FRAME_ERROR_REPORTS_PER_MINUTE, 60, 4096)
+    frame_error_limiter = ReportRateLimiter(
+        MAX_FRAME_ERROR_REPORTS_PER_MINUTE, 60, MAX_FRAME_ERROR_TRACKED_VIEWERS
+    )
 
     def _require_template_sharing(request: Request) -> None:
         """Refuse template routes where spaces can't be shared, as the share routes do."""

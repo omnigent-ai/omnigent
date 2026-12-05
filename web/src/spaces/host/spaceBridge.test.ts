@@ -1,8 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { waitFor } from "@testing-library/react";
-
-import { type OmnigentAnalyticsEvent, setOmnigentHostConfig } from "@/lib/host";
 
 import type {
   SpaceActionRequest,
@@ -1425,10 +1423,6 @@ describe("startSpaceBridge", () => {
 });
 
 describe("bridge reports", () => {
-  afterEach(() => {
-    setOmnigentHostConfig({});
-  });
-
   it("reports the wire code of a data call the server refused", async () => {
     const onRpcFailed = vi.fn<(code: string) => void>();
     const callRpc = vi
@@ -1444,10 +1438,10 @@ describe("bridge reports", () => {
     expect(onRpcFailed).toHaveBeenCalledExactlyOnceWith("NOT_FOUND");
   });
 
-  it("does not report a revision change as a failed call, nor a cancelled one", async () => {
+  it("does not report a revision change as a failed call", async () => {
     const onRpcFailed = vi.fn<(code: string) => void>();
     const onRevisionChanged = vi.fn<() => void>();
-    const revision = vi.fn<CallRpc>().mockRejectedValue(
+    const callRpc = vi.fn<CallRpc>().mockRejectedValue(
       new SpaceApiError({
         status: 409,
         code: "CONFLICT",
@@ -1455,62 +1449,11 @@ describe("bridge reports", () => {
         details: { reason: "REVISION_CHANGED", published_revision: "rev-2" },
       }),
     );
-    const { port } = start({ callRpc: revision, onRpcFailed, onRevisionChanged });
+    const { port } = start({ callRpc, onRpcFailed, onRevisionChanged });
     port.fromFrame(request("r1", "data.v1.get", { collection: "cards", id: "c1" }));
     await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
 
     expect(onRevisionChanged).toHaveBeenCalledOnce();
     expect(onRpcFailed).not.toHaveBeenCalled();
-  });
-
-  it("times an action request from its acceptance to delivery, naming only the outcome", async () => {
-    const events: OmnigentAnalyticsEvent[] = [];
-    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
-    const requestAction = vi.fn(() => Promise.resolve({ actionId: "a1", delivery: "sent" }));
-    const { port } = start({ requestAction });
-
-    port.fromFrame(request("r1", "agent.v1.request", { action: "run_card", params: { c: 1 } }));
-
-    await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
-    const actionEvents = events.filter(
-      (event) => event.type === "interaction_phase" && event.interactionKind === "space_action",
-    );
-    expect(actionEvents).toMatchObject([
-      { type: "interaction_phase", phase: "start" },
-      { type: "interaction_phase", phase: "complete", status: "success", name: "delivered" },
-    ]);
-    // Neither the action's name nor its params leave the bridge.
-    expect(JSON.stringify(events)).not.toContain("run_card");
-  });
-
-  it("names a refused action request refused, with a failed outcome", async () => {
-    const events: OmnigentAnalyticsEvent[] = [];
-    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
-    const requestAction = vi.fn(() =>
-      Promise.reject(new BridgeError("PERMISSION_DENIED", "Needs edit access.")),
-    );
-    const { port } = start({ requestAction });
-
-    port.fromFrame(request("r1", "agent.v1.request", { action: "run_card" }));
-
-    await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
-    expect(events.at(-1)).toMatchObject({
-      type: "interaction_phase",
-      interactionKind: "space_action",
-      phase: "complete",
-      status: "failure",
-      name: "refused",
-    });
-  });
-
-  it("times nothing for an action the host cannot take", async () => {
-    const events: OmnigentAnalyticsEvent[] = [];
-    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
-    const { port } = start();
-
-    port.fromFrame(request("r1", "agent.v1.request", { action: "run_card" }));
-
-    await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
-    expect(events).toEqual([]);
   });
 });

@@ -104,7 +104,7 @@ import {
   isFrameErrorReportFor,
   type FrameErrorReporter,
 } from "./spaceFrameErrors";
-import { completeOpenSpace } from "./spaceTelemetry";
+import { completeOpenSpace, timeSpaceAction } from "./spaceTelemetry";
 import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource";
 import { SPACE_DESIGN_KIT_CSS, readSpaceTheme } from "../sdk/spaceDesignKit";
 
@@ -586,12 +586,16 @@ export function SpaceFrame({
           "Omnigent runs an action only right after a click in the space.",
         );
       }
-      return requestSpaceAction(
-        latestRef.current.app,
-        request,
-        goTo,
-        latestRef.current.sessionId,
-        signal,
+      // Timed from the accepted request to its delivery; the timing names only the outcome.
+      return timeSpaceAction((onDelivered) =>
+        requestSpaceAction(
+          latestRef.current.app,
+          request,
+          goTo,
+          latestRef.current.sessionId,
+          signal,
+          onDelivered,
+        ),
       );
     },
     [claimGesture, goTo],
@@ -986,7 +990,7 @@ export function SpaceFrame({
       }
       if (isFrameErrorReportFor(data, mount)) {
         // Only enumerated values pass; the reporter checks them and the throttle.
-        reporterRef.current?.report(data.category, data.detail);
+        if (!preview) reporterRef.current?.report(data.category, data.detail);
         return;
       }
       if (handshakeDoneRef.current || !isHelloFor(data, mount.frameId, mount.nonce)) {
@@ -1000,7 +1004,7 @@ export function SpaceFrame({
       pendingHelloRef.current = undefined;
       connect(frameWindow);
     },
-    [connect, mount, stopLeavingFrame],
+    [connect, mount, preview, stopLeavingFrame],
   );
 
   const handleFrameLoad = useCallback(
@@ -1035,15 +1039,18 @@ export function SpaceFrame({
     loadsRef.current = 0;
     frameWindowRef.current = HostFrame ? null : (iframeRef.current?.contentWindow ?? null);
     pendingHelloRef.current = undefined;
-    reporterRef.current = createFrameErrorReporter({
-      send: ({ category, detail }) => {
-        void reportSpaceFrameError(latestRef.current.app.id, {
-          category,
-          ...(detail !== undefined ? { detail } : {}),
-        }).catch(() => undefined);
-      },
-    });
-  }, [HostFrame, mount]);
+    // A preview's frame reports nothing: its space is a template's, not a viewer's.
+    reporterRef.current = preview
+      ? null
+      : createFrameErrorReporter({
+          send: ({ category, detail }) => {
+            void reportSpaceFrameError(latestRef.current.app.id, {
+              category,
+              ...(detail !== undefined ? { detail } : {}),
+            }).catch(() => undefined);
+          },
+        });
+  }, [HostFrame, mount, preview]);
 
   // A document whose hello never arrives within the connect budget: its SDK did not connect.
   useEffect(() => {

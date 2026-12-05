@@ -88,3 +88,38 @@ def frame_error_fields(body: Mapping[str, object]) -> tuple[str, str | None]:
     if not isinstance(detail, str) or detail not in details:
         raise InvalidInput("Unknown frame error detail")
     return category, detail
+
+
+class ReportRateLimiter:
+    """Reports per viewer in a sliding window, for a bounded table of viewers.
+
+    A viewer not yet in the table is refused when the table is full of viewers who reported
+    within the window, so every viewer keeps the limit however many others are tracked.
+    """
+
+    def __init__(self, max_reports: int, window_s: float, max_viewers: int) -> None:
+        self._max_reports = max_reports
+        self._window_s = window_s
+        self._max_viewers = max_viewers
+        self._reports: dict[str, list[float]] = {}
+
+    def allow(self, viewer: str, now: float) -> bool:
+        """Record a report by *viewer* at *now*; whether it is within the limit."""
+        cutoff = now - self._window_s
+        reports = self._reports.get(viewer)
+        if reports is None:
+            if len(self._reports) >= self._max_viewers:
+                self._forget_idle(cutoff)
+            if len(self._reports) >= self._max_viewers:
+                return False
+            reports = self._reports[viewer] = []
+        reports[:] = [at for at in reports if at > cutoff]
+        if len(reports) >= self._max_reports:
+            return False
+        reports.append(now)
+        return True
+
+    def _forget_idle(self, cutoff: float) -> None:
+        """Drop the viewers with no report inside the window."""
+        for viewer in [v for v, at in self._reports.items() if not any(t > cutoff for t in at)]:
+            del self._reports[viewer]

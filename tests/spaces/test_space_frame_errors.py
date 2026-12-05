@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from omnigent.spaces.frame_errors import FRAME_ERROR_DETAILS, frame_error_fields
+from omnigent.spaces.frame_errors import (
+    FRAME_ERROR_DETAILS,
+    ReportRateLimiter,
+    frame_error_fields,
+)
 from omnigent.stores.space_store import InvalidInput
 
 
@@ -57,3 +61,34 @@ def test_a_category_without_details_is_accepted_alone() -> None:
 def test_anything_else_is_invalid_input(body: dict) -> None:
     with pytest.raises(InvalidInput):
         frame_error_fields(body)
+
+
+def test_a_viewer_gets_their_reports_in_each_window_and_no_more() -> None:
+    limiter = ReportRateLimiter(max_reports=2, window_s=60, max_viewers=10)
+
+    assert [limiter.allow("alice", 0.0), limiter.allow("alice", 1.0)] == [True, True]
+    assert limiter.allow("alice", 2.0) is False
+    # A report from another window is counted from its own time.
+    assert limiter.allow("alice", 61.5) is True
+
+
+def test_a_full_table_refuses_a_new_viewer_but_not_a_tracked_one() -> None:
+    limiter = ReportRateLimiter(max_reports=2, window_s=60, max_viewers=2)
+
+    assert limiter.allow("alice", 0.0) is True
+    assert limiter.allow("bob", 0.0) is True
+    # Both are busy within the window, so a third viewer is refused, however often.
+    assert limiter.allow("carol", 1.0) is False
+    assert limiter.allow("carol", 2.0) is False
+    # The tracked viewers keep their own limit.
+    assert limiter.allow("alice", 3.0) is True
+    assert limiter.allow("alice", 4.0) is False
+
+
+def test_a_full_table_admits_a_new_viewer_once_the_others_are_idle() -> None:
+    limiter = ReportRateLimiter(max_reports=1, window_s=60, max_viewers=2)
+
+    assert limiter.allow("alice", 0.0) is True
+    assert limiter.allow("bob", 0.0) is True
+    # Both reports are older than the window, so their viewers are forgotten.
+    assert limiter.allow("carol", 120.0) is True

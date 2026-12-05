@@ -48,21 +48,18 @@ export function isFrameErrorReportFor(
   );
 }
 
-/**
- * Sends the reports of one frame mount that pass: validated, at most one per category and detail
- * each throttle window, and at most `FRAME_ERROR_MAX_PER_MOUNT` in all.
- */
-/** What `createFrameErrorReporter` returns: one mount's reports. */
+/** One frame mount's reporter. */
 export type FrameErrorReporter = ReturnType<typeof createFrameErrorReporter>;
 
+/** Validates and throttles reports for one frame mount. */
 export function createFrameErrorReporter({
   send,
+  // Read at each call, so a clock stubbed after the reporter is made still applies.
   now = () => Date.now(),
 }: {
   send: (report: SpaceFrameErrorReport) => void;
   now?: () => number;
 }) {
-  // Read at each call, so a test or a clock change of `Date.now` applies.
   const lastSentAt = new Map<string, number>();
   let sent = 0;
   return {

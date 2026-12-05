@@ -1723,6 +1723,21 @@ describe("frame error reports and open timing", () => {
     expect(reported()).toHaveBeenCalledTimes(1);
   });
 
+  it("sends no report from a template preview's frame", () => {
+    const view = render(
+      <CapabilitiesProvider info="loading">
+        <MemoryRouter>
+          <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} preview />
+        </MemoryRouter>
+      </CapabilitiesProvider>,
+    );
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+
+    report(frame, { category: "script_error", detail: "TypeError" });
+
+    expect(reported()).not.toHaveBeenCalled();
+  });
+
   it("completes the open of the space when its frame connects, labelled by entry and cache", () => {
     const events: OmnigentAnalyticsEvent[] = [];
     setOmnigentHostConfig({ analytics: (event) => events.push(event) });

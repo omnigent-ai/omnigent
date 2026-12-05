@@ -24,6 +24,13 @@ interface PendingOpen {
 
 const pendingOpens = new Map<string, PendingOpen>();
 
+// Forgets opens that outlived their timeout, so an open whose frame never connects does not stay.
+function forgetStaleOpens(now: number): void {
+  for (const [appId, pending] of pendingOpens) {
+    if (now - pending.startedAt > OPEN_TIMEOUT_MS) pendingOpens.delete(appId);
+  }
+}
+
 function newInteractionId(): string {
   return `iid-${randomUUID()}`;
 }
@@ -49,6 +56,7 @@ function finish(
 export function beginOpenSpace(appId: string, entry: SpaceOpenEntry): void {
   const interactionId = newInteractionId();
   const startedAt = Date.now();
+  forgetStaleOpens(startedAt);
   pendingOpens.set(appId, { interactionId, entry, startedAt, cache: "miss" });
   emitInteractionPhase({
     interactionId,
@@ -110,20 +118,10 @@ export function failBuildSpace(spaceId: string): void {
   const pending = pendingBuilds.get(spaceId);
   if (pending === undefined) return;
   pendingBuilds.delete(spaceId);
-  emitInteractionPhase({
-    interactionId: pending.interactionId,
-    interactionKind: "build_space",
-    phase: "complete",
-    status: "failure",
-    durationMs: Date.now() - pending.startedAt,
-  });
+  finish("build_space", pending.interactionId, pending.startedAt, undefined, "failure");
 }
 
-/**
- * Starts timing an action request the frame made. The returned function reports its outcome:
- * `delivered` when the request reached the viewer's space session, `refused` when it did not.
- */
-export function startSpaceActionTiming(): (outcome: "delivered" | "refused") => void {
+function startSpaceActionTiming(): (outcome: "delivered" | "refused") => void {
   const interactionId = newInteractionId();
   const startedAt = Date.now();
   emitInteractionPhase({ interactionId, interactionKind: "space_action", phase: "start" });
@@ -131,15 +129,35 @@ export function startSpaceActionTiming(): (outcome: "delivered" | "refused") => 
   return (outcome) => {
     if (settled) return;
     settled = true;
-    emitInteractionPhase({
+    finish(
+      "space_action",
       interactionId,
-      interactionKind: "space_action",
-      phase: "complete",
-      status: outcome === "delivered" ? "success" : "failure",
-      name: outcome,
-      durationMs: Date.now() - startedAt,
-    });
+      startedAt,
+      outcome,
+      outcome === "delivered" ? "success" : "failure",
+    );
   };
+}
+
+/**
+ * Times one action request the frame made, from its acceptance to its outcome. `send` gets the
+ * callback to call when a request left in New session reaches a session. It is `delivered` once
+ * the request reached a session (immediately, or through that callback), `refused` if the request
+ * failed. A request still waiting in New session stays open.
+ */
+export async function timeSpaceAction<T extends { delivery?: unknown }>(
+  send: (onDelivered: () => void) => Promise<T>,
+): Promise<T> {
+  const settle = startSpaceActionTiming();
+  let outcome: T;
+  try {
+    outcome = await send(() => settle("delivered"));
+  } catch (error) {
+    settle("refused");
+    throw error;
+  }
+  if (outcome.delivery !== "starting") settle("delivered");
+  return outcome;
 }
 
 /** Forgets every pending timing; for tests. */

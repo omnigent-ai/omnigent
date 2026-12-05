@@ -5,7 +5,6 @@
 
 import { SpaceApiError } from "../api/spaceApi";
 import type { SpaceWatchCache, SpaceWatchCacheContext } from "./spaceWatchCache";
-import { startSpaceActionTiming } from "./spaceTelemetry";
 import type {
   SpaceCapability,
   SpaceErrorCode,
@@ -856,16 +855,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         if (!requestAction) {
           throw new BridgeError("UNSUPPORTED", "This host cannot run space actions.");
         }
-        // Timed from the accepted request to its outcome; names only the outcome, never the action.
-        const settleTiming = startSpaceActionTiming();
-        let outcome: Record<string, unknown>;
-        try {
-          outcome = await requestAction(actionRequest, controller.signal);
-        } catch (error) {
-          settleTiming("refused");
-          throw error;
-        }
-        settleTiming("delivered");
+        const outcome = await requestAction(actionRequest, controller.signal);
         if (stillCurrent()) {
           respond({
             v: SPACE_PROTOCOL_VERSION,

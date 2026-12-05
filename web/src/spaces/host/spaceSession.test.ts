@@ -1,5 +1,6 @@
 import { waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { type OmnigentAnalyticsEvent, setOmnigentHostConfig } from "@/lib/host";
 import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
 import { landingDrafts } from "@/shell/landingDrafts";
 import type { LandingDraft } from "@/shell/NewChatDialog";
@@ -8,6 +9,7 @@ import type * as IdentityModule from "@/lib/identity";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 
 import { BridgeError } from "./spaceBridge";
+import { forgetSpaceTelemetry } from "./spaceTelemetry";
 import {
   acknowledgeStartedSpaceInput,
   recordSpaceDeliveries,
@@ -286,6 +288,30 @@ describe("space session", () => {
     expect(opened.searchParams.get("space_start")).toBe("app-1");
     expect(opened.searchParams.has("prompt")).toBe(false);
     expect(setSpaceNewSessionTabMaximized).toHaveBeenCalledWith(true);
+  });
+
+  it("times the open of a space a viewer cannot edit, though it opens beside New session", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    onTestFinished(() => {
+      setOmnigentHostConfig({});
+      forgetSpaceTelemetry();
+    });
+    const viewer = {
+      ...EDITOR,
+      permissions: { read: true, write_data: false, publish: false, manage: false },
+    };
+
+    await openSpaceFullScreen(viewer, navigate);
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "interaction_phase",
+        interactionKind: "open_space",
+        phase: "start",
+        name: "link",
+      }),
+    );
   });
 
   it("leaves full screen when a quote goes to the composer of the session beside it", async () => {

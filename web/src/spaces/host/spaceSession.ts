@@ -146,11 +146,12 @@ export async function openSpaceFullScreen(
     entry = keepSidebar ? "sidebar" : "link",
   }: { keepSidebar?: boolean; entry?: SpaceOpenEntry } = {},
 ): Promise<void> {
+  // Timed from the open, whichever page shows the space: its session's, or New session's.
+  beginOpenSpace(app.id, entry);
   const sessionId = app.permissions.publish
     ? await getSpaceSession(app.id).catch(() => null)
     : null;
   if (sessionId !== null) {
-    beginOpenSpace(app.id, entry);
     try {
       await showSpaceInSession(app.id, sessionId);
       requestSpaceRailTab(sessionId, spaceRailKey(app.id), {
@@ -160,8 +161,9 @@ export async function openSpaceFullScreen(
       navigate(spaceSessionUrl(sessionId));
       return;
     } catch (error) {
-      cancelOpenSpace(app.id);
       if (!sessionGone(error)) {
+        // The open is abandoned, so it is not timed.
+        cancelOpenSpace(app.id);
         throw error;
       }
     }
@@ -540,6 +542,8 @@ export async function requestSpaceAction(
   navigate: SpaceNavigate,
   railSessionId?: string,
   signal?: AbortSignal,
+  /** Called once a request left in New session reaches a session. */
+  onDelivered?: () => void,
 ): Promise<Record<string, unknown>> {
   if (!app.permissions.publish) {
     throw new BridgeError(
@@ -582,6 +586,7 @@ export async function requestSpaceAction(
     reveal: false,
     railSessionId,
     signal,
+    onDelivered: onDelivered ? () => onDelivered() : undefined,
   });
   return { actionId: entry.id, delivery };
 }

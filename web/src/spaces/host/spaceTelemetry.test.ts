@@ -11,7 +11,7 @@ import {
   failBuildSpace,
   forgetSpaceTelemetry,
   noteOpenSpaceCache,
-  startSpaceActionTiming,
+  timeSpaceAction,
 } from "./spaceTelemetry";
 
 let events: OmnigentAnalyticsEvent[];
@@ -34,6 +34,16 @@ function interactions(kind: string) {
 }
 
 describe("open_space", () => {
+  it("forgets an open that outlived its timeout, when a later open begins", () => {
+    vi.useFakeTimers();
+    beginOpenSpace("app-1", "link");
+    vi.advanceTimersByTime(61_000);
+    beginOpenSpace("app-2", "list");
+    completeOpenSpace("app-1");
+
+    expect(interactions("open_space")).toHaveLength(2);
+  });
+
   it("completes at the frame's hello, named by entry and cache state", () => {
     beginOpenSpace("app-1", "link");
     noteOpenSpaceCache("app-1", "hit");
@@ -121,13 +131,48 @@ describe("build_space", () => {
 });
 
 describe("space_action", () => {
-  it("names a delivered action by its outcome, with its duration", () => {
-    const settle = startSpaceActionTiming();
-    settle("delivered");
-    settle("refused");
+  it("is delivered at once when the request reached a session", async () => {
+    const outcome = await timeSpaceAction(async () => ({ actionId: "a1", delivery: "sent" }));
 
-    const complete = interactions("space_action").filter((event) => event.phase === "complete");
-    expect(complete).toHaveLength(1);
-    expect(complete[0]).toMatchObject({ status: "success", name: "delivered" });
+    expect(outcome.delivery).toBe("sent");
+    expect(interactions("space_action")).toMatchObject([
+      { phase: "start" },
+      { phase: "complete", status: "success", name: "delivered" },
+    ]);
+  });
+
+  it("is not delivered while the request waits in New session, and is once a session takes it", async () => {
+    let onDelivered: () => void = () => {};
+    const pending = timeSpaceAction(async (callback) => {
+      onDelivered = callback;
+      return { actionId: "a1", delivery: "starting" };
+    });
+    await pending;
+
+    expect(interactions("space_action")).toHaveLength(1);
+    onDelivered();
+    expect(interactions("space_action").at(-1)).toMatchObject({
+      phase: "complete",
+      status: "success",
+      name: "delivered",
+    });
+  });
+
+  it("stays open for a request that never reaches a session", async () => {
+    await timeSpaceAction(async () => ({ actionId: "a1", delivery: "starting" }));
+
+    expect(interactions("space_action")).toHaveLength(1);
+  });
+
+  it("is refused when the request fails, and rethrows the failure", async () => {
+    const failure = new Error("Needs edit access.");
+
+    await expect(timeSpaceAction(() => Promise.reject(failure))).rejects.toBe(failure);
+
+    expect(interactions("space_action").at(-1)).toMatchObject({
+      phase: "complete",
+      status: "failure",
+      name: "refused",
+    });
   });
 });
