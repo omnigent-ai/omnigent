@@ -52,6 +52,7 @@ class PreparedManagerSession:
     session_id: str
     discard: Callable[[], None]
     guard: Callable[[ScheduledTask], None]
+    host_id: str | None = None
 
 
 class ManagerHostUnavailableError(OmnigentError):
@@ -61,3 +62,18 @@ class ManagerHostUnavailableError(OmnigentError):
         super().__init__(
             "Connect a host, then Repair, then Resume from Automations.", code=ErrorCode.CONFLICT
         )
+
+
+class FactoryManagerDisabledError(OmnigentError):
+    """Refuse a manager transition that cannot prepare its private continuation."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Factory is disabled; enable it before resetting or resuming "
+            "a sessionless Slack manager.",
+            code="factory_disabled",
+        )
+
+    @property
+    def http_status(self) -> int:
+        return 409

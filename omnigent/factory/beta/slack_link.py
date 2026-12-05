@@ -350,6 +350,29 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "Could not restore Slack manager before binding commit (%s)", type(error).__name__
             )
 
+    async def check_manager_host(
+        request: Request, caller: BetaCaller, binding: dict[str, Any] | None
+    ) -> None:
+        factory = request.app.state.factory
+        check = factory.slack_manager_check_host
+        if check is None:
+            raise OmnigentError(
+                "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
+            )
+        task_id = binding.get("manager_task_id") if binding else None
+        tasks = factory.slack_manager_tasks()
+        task = await asyncio.to_thread(tasks.get, task_id) if task_id and tasks else None
+        if task is not None and task.user_id != caller.project.user_id:
+            raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+        host_id = task.host_id if task is not None else None
+        if task is not None and task.session_id is not None:
+            from omnigent.factory.beta.slack_manager import _usable_manager_session
+
+            if await asyncio.to_thread(_usable_manager_session, factory, task) is None:
+                # Repair discards stale placement together with an unusable continuation.
+                host_id = None
+        await check(caller.user_id, host_id)
+
     async def manager_agent(request: Request, caller: BetaCaller) -> str:
         from omnigent.server.bundles import agent_for_user
         from omnigent.server.proactive_agent import reject_proactive_agent_id
@@ -436,6 +459,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         channel_id, team_id, channel_name = _cleaned(body)
         from omnigent.factory.beta.slack_manager import ensure_manager, manager_state
 
+        previous = await asyncio.to_thread(_link_for, beta(request), caller.project.id, channel_id)
+        await check_manager_host(request, caller, previous)
         agent_id = await manager_agent(request, caller)
         found = await asyncio.to_thread(
             link,
@@ -542,6 +567,16 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         key = parse_id(binding_id)
         if key is None:
             raise _invalid("Give a binding id")
+        previous = await asyncio.to_thread(
+            beta(request).get_doc, caller.project.id, BINDING_KIND, key
+        )
+        # Never interpret fields of a binding version this release does not understand.
+        binding = (
+            _link_json(key, previous.payload)
+            if previous is not None and previous.payload.get("v") == 1
+            else None
+        )
+        await check_manager_host(request, caller, binding)
         agent_id = await manager_agent(request, caller)
         found = await request.app.state.factory.slack_manager_executor.run(
             ensure_manager, request.app.state.factory, caller.project, key, agent_id

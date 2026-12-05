@@ -3066,28 +3066,40 @@ def create_app(
         from omnigent.entities import ScheduledTask
         from omnigent.factory.slack_trigger import PreparedManagerSession
 
-        def create_manager_session(
-            task: ScheduledTask, labels: dict[str, str]
-        ) -> PreparedManagerSession:
-            from omnigent.server.scheduled.fire import (
-                FireDeps,
-                _discard_session,
-                prepare_private_manager_session,
-            )
+        def manager_session_deps() -> Any:
+            from omnigent.server.scheduled.fire import FireDeps
 
-            deps = FireDeps(
+            return FireDeps(
                 scheduled_task_store=app.state.scheduled_task_store,
                 agent_store=agent_store,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
                 host_store=app.state.host_store,
                 host_registry=app.state.host_registry,
+                runner_router=app.state.runner_router,
                 agent_cache=agent_cache,
                 artifact_store=artifact_store,
                 file_store=file_store,
                 app_state=app.state,
                 project_store=project_store,
             )
+
+        async def check_manager_host(owner: str | None, host_id: str | None) -> None:
+            from omnigent.server.scheduled.fire import check_private_manager_host
+
+            await check_private_manager_host(manager_session_deps(), owner, host_id)
+
+        app.state.factory.slack_manager_check_host = check_manager_host
+
+        def create_manager_session(
+            task: ScheduledTask, labels: dict[str, str]
+        ) -> PreparedManagerSession:
+            from omnigent.server.scheduled.fire import (
+                _discard_session,
+                prepare_private_manager_session,
+            )
+
+            deps = manager_session_deps()
             loop = app.state.factory.slack_manager_loop
             try:
                 caller_loop = asyncio.get_running_loop()
@@ -3103,7 +3115,9 @@ def create_app(
             def discard() -> None:
                 asyncio.run_coroutine_threadsafe(_discard_session(deps, conv), loop).result()
 
-            return PreparedManagerSession(conv.id, discard, lambda _current: None)
+            return PreparedManagerSession(
+                conv.id, discard, lambda _current: None, host_id=conv.host_id
+            )
 
         app.state.factory.slack_manager_create_session = create_manager_session
     # Saved inputs are delivered with the session access projects confer, as requests are.

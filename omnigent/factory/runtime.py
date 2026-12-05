@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
@@ -285,6 +285,9 @@ class FactoryRuntime:
             max_workers=4, thread_name_prefix="factory-slack-manager"
         )
         self.slack_manager_loop: asyncio.AbstractEventLoop | None = None
+        self.slack_manager_check_host: (
+            Callable[[str | None, str | None], Awaitable[None]] | None
+        ) = None
         self.slack_manager_create_session: (
             Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
         ) = None

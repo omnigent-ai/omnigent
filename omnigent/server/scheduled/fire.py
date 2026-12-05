@@ -85,7 +85,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -2260,6 +2260,41 @@ def _session_labels(
     if not task.notifications:
         labels.update(muted_labels(task.user_id))
     return labels
+
+
+async def check_private_manager_host(
+    deps: FireDeps, owner: str | None, host_id: str | None = None
+) -> None:
+    """Classify manager setup routing before its route writes any resource.
+
+    Use shared host liveness to distinguish another replica from an offline
+    host. Workspace validation and its RPCs still run on the owning replica.
+    """
+    from omnigent.db.account_authority import account_generation
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if deps.host_store is not None and deps.host_registry is not None:
+        hosts = await asyncio.to_thread(deps.host_store.list_hosts, owner or RESERVED_USER_LOCAL)
+        eligible = [
+            host
+            for host in hosts
+            if (owner is None or host.account_generation == account_generation(owner))
+            and host.sandbox_provider is None
+            and (host_id is None or host.host_id == host_id)
+        ]
+        if any(deps.host_registry.get(host.host_id) is not None for host in eligible):
+            return
+        if _deployment_is_sharded() and deps.runner_router is not None:
+            for host in eligible:
+                if await asyncio.to_thread(
+                    deps.runner_router.host_is_on_another_replica, host.host_id
+                ):
+                    raise WrongReplicaError(
+                        "Your host is connected to another replica", host_id=host.host_id
+                    )
+    raise OmnigentError(
+        "Your host is offline; reconnect it and try again.", code=ErrorCode.CONFLICT
+    )
 
 
 async def prepare_private_manager_session(

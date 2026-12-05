@@ -278,8 +278,12 @@ def prepare_manager_reset(
 ) -> PreparedManagerSession | None:
     """Prepare a private replacement before Automations swaps a continuation."""
     target = factory_target(desired.prompt)
-    if target is None or not factory.enabled_for(previous.user_id):
+    if target is None:
         return None
+    if not factory.may_be_enabled() or not factory.enabled_for(previous.user_id):
+        from omnigent.factory.slack_trigger import FactoryManagerDisabledError
+
+        raise FactoryManagerDisabledError()
     project_id, binding_id = target
     project = factory.project(project_id)
     if project is None or project.user_id != previous.user_id or not factory.beta_open(project_id):
@@ -695,7 +699,7 @@ def _ensure_manager(
             state=state,
             session_mode=configuration["session_mode"],
             session_id=session_id,
-            host_id=None if discard_routing else snapshot.host_id,
+            host_id=prepared.host_id if prepared is not None else snapshot.host_id,
             workspace=None if discard_routing else snapshot.workspace,
             base_branch=None if discard_routing else snapshot.base_branch,
             project_id=None,

@@ -154,67 +154,6 @@ async def test_early_gates_run_no_factory_query(manager: Any, condition: str) ->
     assert not any("project_identities" in s for s in statements)
     if condition == "off":
         assert not any("FROM scheduled_tasks" in s for s in statements)
-        from omnigent.server.scheduled import fire
-        from tests.server.scheduled.test_fire import (
-            FakeAgentStore,
-            FakeHostRegistry,
-            FakeHostStore,
-            FakeScheduledTaskStore,
-            _deps,
-            _drain,
-            _FakeAgent,
-            _FakeHost,
-            _task,
-        )
-
-        saved = env.tasks.get(env.task_id)
-        for targeted, enabled, ready in (
-            (False, False, True),
-            (True, False, True),
-            (False, True, True),
-            (True, True, True),
-            (True, True, False),
-        ):
-            env.app.state.factory._may_be_enabled = lambda enabled=enabled: enabled
-            env.app.state.factory._beta_ready = lambda ready=ready: ready
-            task = _task(
-                id=env.task_id,
-                user_id=ALICE,
-                agent_id=saved.agent_id,
-                prompt=saved.prompt if targeted else "Ordinary scheduled work",
-                host_id="fire-host",
-                workspace="/workspace",
-            )
-            fired = FakeScheduledTaskStore(rows={task.id: task})
-            deps = _deps(
-                fired,
-                app_state=env.app.state,
-                agent_store=FakeAgentStore({task.agent_id: _FakeAgent(task.agent_id)}),
-                host_store=FakeHostStore({"fire-host": _FakeHost("fire-host", ALICE)}),
-                host_registry=FakeHostRegistry({"fire-host"}),
-            )
-            launched: list[str] = []
-
-            async def launch(conv: Any, current: Any, launched: list[str] = launched) -> None:
-                launched.append(current.id)
-
-            with recorded_statements(
-                engines=[get_or_create_engine(env.db_uri), env.app.state.factory.beta._engine]
-            ) as fire_reads:
-                await fire.build_on_fire(deps, launch_dispatch=launch)(0, task.id)
-                await _drain()
-            if not ready or (targeted and not enabled):
-                assert launched == []
-                if not ready:
-                    assert not fired.updates
-                assert not _beta_reads(fire_reads)
-            else:
-                assert launched == [task.id]
-            if targeted and enabled and ready:
-                assert len(_beta_reads(fire_reads)) == 1
-                assert "doc_key =" in _beta_reads(fire_reads)[0]
-            elif ready:
-                assert fire_reads == []
 
 
 @pytest.mark.asyncio
@@ -816,14 +755,6 @@ async def test_server_created_manager_associates_on_first_forward(
 
 
 @pytest.mark.asyncio
-async def test_manual_manager_unlink_pauses_instead_of_deleting(manager: Any) -> None:
-    env = manager
-    result = await env.client.delete(f"/v1/projects/{env.project}/slack/links/{env.binding}")
-    assert result.status_code == 200
-    assert env.tasks.get(env.task_id).state == "paused"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "replacement",
     [
@@ -1275,6 +1206,39 @@ async def test_disabled_factory_skips_only_managers_and_can_be_reenabled(
     on_fire = fire.build_on_fire(deps, launch_dispatch=launch)
     gate = "_may_be_enabled" if scope == "deployment" else "_enabled_for"
     setattr(env.app.state.factory, gate, lambda *args: False)
+    # Generic create and clone keep their core API behavior while Factory is off.
+    from tests.server.test_factory_beta_slack_link import _mount_automations
+
+    _mount_automations(env.app)
+    env.app.state.scheduled_task_dispatch_enabled = True
+    with recorded_statements(
+        engines=[get_or_create_engine(env.db_uri), env.app.state.factory.beta._engine]
+    ) as creation_statements:
+        created = await env.client.post(
+            "/v1/scheduled-tasks",
+            json={
+                "name": "Manual manager created while Factory is off",
+                "prompt": original.prompt,
+                "agent_id": original.agent_id,
+                "rrule": "FREQ=HOURLY",
+                "session_mode": "continue",
+            },
+        )
+        assert created.status_code == 200, created.text
+        cloned = await env.client.post(f"/v1/scheduled-tasks/{created.json()['id']}/clone")
+        assert cloned.status_code == 200, cloned.text
+    assert not any("factory_" in sql for sql in creation_statements)
+    for saved_id in (created.json()["id"], cloned.json()["id"]):
+        saved = env.tasks.get(saved_id)
+        assert saved.state == "active" and saved.session_id is None
+        tasks._rows[saved_id] = replace(task, id=saved_id)
+        with recorded_statements(
+            engines=[get_or_create_engine(env.db_uri), env.app.state.factory.beta._engine]
+        ) as off_fire_statements:
+            await on_fire(task.workspace_id, saved_id)
+            await _drain()
+        assert launched == [] and off_fire_statements == []
+        assert tasks.runs[-1]["status"] == "skipped"
     with recorded_statements(
         engines=[get_or_create_engine(env.db_uri), env.app.state.factory.beta._engine]
     ) as statements:
@@ -1300,3 +1264,53 @@ async def test_disabled_factory_skips_only_managers_and_can_be_reenabled(
         await _drain()
     assert launched == [task.id, task.id]
     assert statements == []
+
+    if scope == "deployment":
+        saved = env.tasks.get(env.task_id)
+        for targeted, enabled, ready in (
+            (False, False, True),
+            (True, False, True),
+            (False, True, True),
+            (True, True, True),
+            (True, True, False),
+        ):
+            env.app.state.factory._may_be_enabled = lambda enabled=enabled: enabled
+            env.app.state.factory._beta_ready = lambda ready=ready: ready
+            task = _task(
+                id=env.task_id,
+                user_id=ALICE,
+                agent_id=saved.agent_id,
+                prompt=saved.prompt if targeted else "Ordinary scheduled work",
+                host_id="fire-host",
+                workspace="/workspace",
+            )
+            fired = FakeScheduledTaskStore(rows={task.id: task})
+            deps = _deps(
+                fired,
+                app_state=env.app.state,
+                agent_store=FakeAgentStore({task.agent_id: _FakeAgent(task.agent_id)}),
+                host_store=FakeHostStore({"fire-host": _FakeHost("fire-host", ALICE)}),
+                host_registry=FakeHostRegistry({"fire-host"}),
+            )
+            launched: list[str] = []
+
+            async def launch(conv: Any, current: Any, launched: list[str] = launched) -> None:
+                launched.append(current.id)
+
+            with recorded_statements(
+                engines=[get_or_create_engine(env.db_uri), env.app.state.factory.beta._engine]
+            ) as fire_reads:
+                await fire.build_on_fire(deps, launch_dispatch=launch)(0, task.id)
+                await _drain()
+            if not ready or (targeted and not enabled):
+                assert launched == []
+                if not ready:
+                    assert not fired.updates
+                assert not _beta_reads(fire_reads)
+            else:
+                assert launched == [task.id]
+            if targeted and enabled and ready:
+                assert len(_beta_reads(fire_reads)) == 1
+                assert "doc_key =" in _beta_reads(fire_reads)[0]
+            elif ready:
+                assert fire_reads == []

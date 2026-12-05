@@ -77,6 +77,9 @@ def _connect_manager_host(app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyP
     app.state.host_store = HostStore(db_uri)
     _register_host(app, host_id, ALICE)
     app.state.host_registry = FakeHostRegistry({host_id})
+    # Keep the real routing classifier pointed at this test host registry and store.
+    app.state.runner_router._host_registry = app.state.host_registry
+    app.state.runner_router._host_store = app.state.host_store
 
     import asyncio
 
@@ -472,7 +475,12 @@ async def test_link_changes_are_audited_oldest_first(make: Any) -> None:
         ("manager_removed", binding),
     ]
     assert {event["actor"] for event in events} == {ALICE}
-    assert {event["channel_id"] for event in events} == {CHANNEL, None}
+    assert [(event["action"], event["channel_id"]) for event in events] == [
+        ("linked", CHANNEL),
+        ("manager_created", None),
+        ("unlinked", CHANNEL),
+        ("manager_removed", None),
+    ]
     assert pages[1]["next_cursor"] is None
 
 
@@ -518,6 +526,7 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
     )
     scheduled, removed = [], []
     app.state.scheduled_task_dispatch_enabled = durable
+    app.state.scheduled_task_store.configure_dispatch(durable)
     app.state.scheduled_task_scheduler = SimpleNamespace(
         update=lambda task: scheduled.append(task.id), remove=removed.append
     )
@@ -535,6 +544,29 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
     assert _usable_manager_session(app.state.factory, task) == task.session_id
     source = app.state.factory.conversation_store.get_conversation(task.session_id)
     assert source.labels[MANAGER_TARGET_LABEL] == f"{project}:{binding['id']}"
+    assert task.host_id == source.host_id
+    if durable:
+        from unittest.mock import AsyncMock
+
+        from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
+
+        tasks.configure_dispatch(True)
+        due = tasks.get(task.id)
+        owned = AsyncMock(side_effect=lambda keys: [str(task.workspace_id)])
+        fire = AsyncMock()
+        scheduler = PersistentTaskScheduler(
+            tasks, fire, AsyncMock(), owned_hosts=owned, now=lambda: due.next_run_at
+        )
+        try:
+            await scheduler.poll_once()
+            if scheduler._recovery is not None:
+                await scheduler._recovery
+            assert owned.called
+            assert any(source.host_id in call.args[0] for call in owned.call_args_list)
+            assert tasks.list_runs(task.id)[0] == []
+            fire.assert_not_called()
+        finally:
+            await scheduler.stop()
     assert task.rrule == f"FREQ=MINUTELY;INTERVAL={SLACK_MANAGER_INTERVAL_MINUTES}"
     assert factory_target(task.prompt) == (project, binding["id"])
     config = trigger_config(task.prompt)
@@ -634,7 +666,11 @@ async def test_manager_drift_is_visible_and_repairable(
             labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: task_id},
         ).id
         app.state.permission_store.grant(ALICE, source_id, LEVEL_OWNER)
+        from tests.server.integration.test_scheduled_tasks_routes import _register_host
+
         kept_host = uuid.uuid4().hex
+        _register_host(app, kept_host, ALICE)
+        app.state.host_registry.online.add(kept_host)
         tasks.update(
             task_id,
             state="paused",
@@ -720,7 +756,9 @@ async def test_manager_drift_is_visible_and_repairable(
             _FakeHost,
         )
 
-        assert (task.host_id, task.workspace, task.base_branch) == (None, None, None)
+        prepared_source = app.state.factory.conversation_store.get_conversation(task.session_id)
+        assert task.host_id == prepared_source.host_id
+        assert (task.workspace, task.base_branch) == (None, None)
         fired = FakeScheduledTaskStore(rows={task.id: task})
         launched: list[Any] = []
 
@@ -1295,6 +1333,9 @@ async def test_automation_reset_prepares_private_session_before_swap(
     tasks = app.state.scheduled_task_store
     original = tasks.get(binding["manager_task_id"])
     assert original.session_id is not None
+    # A row saved before host pinning must gain the pin in the same session swap.
+    tasks.update(original.id, host_id=None)
+    original = tasks.get(original.id)
     update = tasks.update
     writes = []
 
@@ -1304,6 +1345,8 @@ async def test_automation_reset_prepares_private_session_before_swap(
             before = tasks.get(key)
             assert _usable_manager_session(app.state.factory, before) == before.session_id
             assert fields["session_id"] is not None
+            prepared = app.state.factory.conversation_store.get_conversation(fields["session_id"])
+            assert fields["host_id"] == prepared.host_id
             writes.append(fields["session_id"])
             if race == "pause":
                 update(key, state="paused")
@@ -1332,7 +1375,19 @@ async def test_automation_reset_prepares_private_session_before_swap(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["create", "reset", "repair"])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "create",
+        "reset",
+        "repair",
+        "deployment-off-reset",
+        "owner-off-reset",
+        "resume",
+        "deployment-off-resume",
+        "owner-off-resume",
+    ],
+)
 async def test_old_executor_reuses_provisioned_private_manager(
     make: Any, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
@@ -1353,6 +1408,24 @@ async def test_old_executor_reuses_provisioned_private_manager(
     elif operation == "repair":
         tasks.update(task_id, session_id=uuid.uuid4().hex)
         response = await client.post(f"{_links(project)}/{binding['id']}/repair")
+        assert response.status_code == 200, response.text
+    if "resume" in operation:
+        tasks.update(task_id, state="paused", session_id=None)
+    if "-off-" in operation:
+        gate = "_may_be_enabled" if operation.startswith("deployment") else "_enabled_for"
+        original_gate = getattr(app.state.factory, gate)
+        setattr(app.state.factory, gate, lambda *args: False)
+        before = tasks.get(task_id)
+        response = await client.patch(
+            f"/v1/scheduled-tasks/{task_id}",
+            json={"state": "active"} if "resume" in operation else {"session_id": None},
+        )
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == "factory_disabled"
+        assert tasks.get(task_id) == before
+        setattr(app.state.factory, gate, original_gate)
+    if "resume" in operation:
+        response = await client.patch(f"/v1/scheduled-tasks/{task_id}", json={"state": "active"})
         assert response.status_code == 200, response.text
     task = tasks.get(task_id)
     assert task.session_id is not None
@@ -1429,8 +1502,9 @@ async def test_failed_manager_preparation_leaves_paused_task_and_no_session(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bypass", ["flag-off", "ordinary"])
+@pytest.mark.parametrize("reset", [{"session_id": None}, {"session_mode": "new"}])
 async def test_automation_reset_skips_manager_hook_without_beta_reads(
-    make: Any, db_uri: str, bypass: str
+    make: Any, db_uri: str, bypass: str, reset: dict[str, Any]
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     _mount_automations(app)
@@ -1446,77 +1520,128 @@ async def test_automation_reset_skips_manager_hook_without_beta_reads(
         pytest.fail("Manager preparation must not run")
 
     app.state.factory.slack_manager_prepare_reset = unexpected
+    before = tasks.get(task_id)
     with _statements([get_or_create_engine(db_uri)]) as statements:
-        response = await client.patch(f"/v1/scheduled-tasks/{task_id}", json={"session_id": None})
-    assert response.status_code == 200, response.text
-    assert tasks.get(task_id).session_id is None
+        response = await client.patch(f"/v1/scheduled-tasks/{task_id}", json=reset)
+    if bypass == "flag-off":
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == "factory_disabled"
+        assert tasks.get(task_id) == before
+    else:
+        assert response.status_code == 200, response.text
+        assert tasks.get(task_id).session_id is None
     assert not [statement for statement in statements if "beta_factory" in statement]
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["offline", "another-replica"])
 async def test_link_without_host_waits_for_repair_and_explicit_resume(
-    make: Any, monkeypatch: pytest.MonkeyPatch
+    make: Any, monkeypatch: pytest.MonkeyPatch, db_uri: str, location: str
 ) -> None:
     from omnigent.factory.beta.slack_manager import _usable_manager_session
+    from omnigent.server.routes import _host_launch
+    from tests.server.integration.test_scheduled_tasks_routes import _register_host
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     _mount_automations(app)
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
     registry = app.state.host_registry
     host_id = next(iter(registry.online))
     registry.online.clear()
-    conversations = app.state.factory.conversation_store
-    create = conversations.create_conversation
-    grant = app.state.permission_store.grant
-    created, granted = [], []
-
-    def remember_creation(**fields: Any) -> Any:
-        source = create(**fields)
-        created.append(source.id)
-        return source
-
-    def remember_grant(*args: Any, **fields: Any) -> Any:
-        granted.append(args)
-        return grant(*args, **fields)
-
-    monkeypatch.setattr(conversations, "create_conversation", remember_creation)
-    monkeypatch.setattr(app.state.permission_store, "grant", remember_grant)
-    response = await _link(client, project)
-    assert created == [] and granted == []
-    assert response.status_code == 200, response.text
-    binding = response.json()
+    if location == "offline":
+        app.state.host_store.set_offline(host_id)
     tasks = app.state.scheduled_task_store
-    task = tasks.get(binding["manager_task_id"])
-    assert task.state == "paused" and task.session_id is None
-    assert binding["manager_state"] == "needs_repair"
-    audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
-    assert audit[-1]["reason"] == "Connect a host, then Repair, then Resume from Automations."
+    with _statements([get_or_create_engine(db_uri)]) as statements:
+        response = await _link(client, project)
+    assert not [
+        sql
+        for sql in statements
+        if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+    ]
+    assert tasks.list(owner_user_id=ALICE) == []
+    assert (await client.get(_links(project))).json()["data"] == []
+    assert (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"] == []
+    if location == "another-replica":
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "wrong_replica"
+        assert response.json()["error"]["slice_key"] == host_id
+    else:
+        assert response.status_code == 409, response.text
+        assert "Your host is offline" in response.text
     registry.online.add(host_id)
-    repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
-    assert repaired.status_code == 200, repaired.text
-    saved = tasks.get(task.id)
-    assert saved.state == "paused"
-    assert _usable_manager_session(app.state.factory, saved) == saved.session_id
-    source = app.state.factory.conversation_store.get_conversation(saved.session_id)
-    assert created == [source.id]
-    assert len(granted) == 1
-    assert (source.host_id, source.workspace) == (host_id, "/home/owner")
-    resumed = await client.patch(f"/v1/scheduled-tasks/{task.id}", json={"state": "active"})
-    assert resumed.status_code == 200, resumed.text
-    assert tasks.get(task.id).state == "active"
+    _register_host(app, host_id, ALICE)
+    linked = await _link(client, project)
+    assert linked.status_code == 200, linked.text
+    binding = linked.json()
+    task = tasks.get(binding["manager_task_id"])
+    assert task.state == "active" and task.host_id == host_id
+    assert _usable_manager_session(app.state.factory, task) == task.session_id
+    # Repair must perform the same read-only check before any pause or marker write.
+    registry.online.clear()
+    if location == "offline":
+        app.state.host_store.set_offline(host_id)
+    with _statements([get_or_create_engine(db_uri)]) as statements:
+        repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert repaired.status_code == response.status_code, repaired.text
+    assert repaired.json()["error"]["code"] == response.json()["error"]["code"]
+    assert not [
+        sql
+        for sql in statements
+        if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+    ]
+    assert tasks.get(task.id) == task
 
 
 @pytest.mark.asyncio
-async def test_reset_without_host_preserves_the_private_continuation(make: Any) -> None:
+@pytest.mark.parametrize("location", ["offline", "another-replica"])
+async def test_reset_without_host_preserves_the_private_continuation(
+    make: Any, location: str, monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> None:
+    from omnigent.server.routes import _host_launch
+
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     _mount_automations(app)
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
     binding = (await _link(client, project)).json()
     tasks = app.state.scheduled_task_store
     previous = tasks.get(binding["manager_task_id"])
     app.state.host_registry.online.clear()
-    response = await client.patch(f"/v1/scheduled-tasks/{previous.id}", json={"session_id": None})
-    assert response.status_code == 409, response.text
-    assert "Connect a host" in response.text
+    if location == "offline":
+        app.state.host_store.set_offline(
+            next(iter(app.state.host_store.list_hosts(ALICE))).host_id
+        )
+    with _statements([get_or_create_engine(db_uri)]) as statements:
+        response = await client.patch(
+            f"/v1/scheduled-tasks/{previous.id}", json={"session_id": None}
+        )
+    assert not [
+        sql
+        for sql in statements
+        if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+    ]
+    if location == "another-replica":
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "wrong_replica"
+        assert response.json()["error"]["slice_key"] == previous.host_id
+    else:
+        assert response.status_code == 409, response.text
+        assert "Your host is offline" in response.text
     assert tasks.get(previous.id) == previous
+
+    # This release also refuses activation of an older paused, sessionless row.
+    paused = tasks.update(previous.id, state="paused", session_id=None)
+    with _statements([get_or_create_engine(db_uri)]) as statements:
+        resumed = await client.patch(
+            f"/v1/scheduled-tasks/{previous.id}", json={"state": "active"}
+        )
+    assert resumed.status_code == response.status_code, resumed.text
+    assert resumed.json()["error"]["code"] == response.json()["error"]["code"]
+    assert not [
+        sql
+        for sql in statements
+        if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+    ]
+    assert tasks.get(previous.id) == paused
 
 
 @pytest.mark.asyncio

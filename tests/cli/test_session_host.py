@@ -285,3 +285,49 @@ def test_sync_client_resends_only_a_wrong_replica_miss_once(
         assert client.get(f"{mount}/v1/sessions/conv_unknown").status_code == status
 
     assert keys == expected_keys
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path,method",
+    [
+        ("/v1/projects/project/slack/links", "POST"),
+        ("/v1/projects/project/slack/links/link/repair", "POST"),
+        ("/v1/scheduled-tasks/task", "PATCH"),
+    ],
+)
+@pytest.mark.parametrize("moved_again", [False, True])
+async def test_manager_setup_retries_a_named_host_only_once(
+    path: str,
+    method: str,
+    moved_again: bool,
+) -> None:
+    from omnigent.session_host import SessionRoutingTransport
+
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append((request.headers.get(OMNIGENT_SLICE_KEY_HEADER), request.content))
+        if len(requests) == 1 or moved_again:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "wrong_replica",
+                        "slice_key": "host-owner",
+                        "message": "Wrong replica",
+                    }
+                },
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(
+        transport=SessionRoutingTransport(transport=httpx.MockTransport(respond)),
+        base_url="http://localhost",
+    ) as client:
+        response = await client.request(method, path, json={"session_id": None})
+    assert len(requests) == 2
+    assert requests[1] == ("host-owner", requests[0][1])
+    assert response.status_code == (400 if moved_again else 200)
+    if moved_again:
+        assert response.json()["error"]["message"] == "Your host just moved; try again."

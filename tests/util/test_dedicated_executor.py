@@ -72,3 +72,29 @@ async def test_close_releases_the_pool_without_starting_unused_workers() -> None
     assert executor._executor is not first
     executor.close(wait=True)
     assert _pool_threads("dedicated-close-test") == []
+
+    entered, release = threading.Event(), threading.Event()
+
+    def blocking() -> None:
+        entered.set()
+        assert release.wait(budget(10)), "Running call was not released"
+
+    running = asyncio.create_task(executor.run(blocking))
+    queued = None
+    try:
+        assert await asyncio.to_thread(entered.wait, budget(2))
+        queued = asyncio.create_task(executor.run(lambda: pytest.fail("Queued call ran")))
+        # The queue is populated before close, and the worker cannot finish yet.
+        await asyncio.sleep(0)
+        assert not queued.done()
+        await asyncio.wait_for(asyncio.to_thread(executor.close), timeout=budget(2))
+        assert not release.is_set() and not running.done()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        assert executor._executor is None
+    finally:
+        release.set()
+        await running
+        if queued is not None and not queued.done():
+            queued.cancel()
+            await asyncio.gather(queued, return_exceptions=True)

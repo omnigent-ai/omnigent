@@ -1,6 +1,7 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
 import { authenticatedFetch } from "./identity";
+import { managerSetupFetch } from "./managerRouting";
 import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
@@ -308,18 +309,25 @@ function query(
   return text ? `?${text}` : "";
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await authenticatedFetch(path, init);
+async function request<T>(path: string, init?: RequestInit, managerSetup = false): Promise<T> {
+  const res =
+    managerSetup && init
+      ? await managerSetupFetch(path, init)
+      : await authenticatedFetch(path, init);
   if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as T;
 }
 
-function send<T>(path: string, method: string, body: unknown): Promise<T> {
-  return request<T>(path, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+function send<T>(path: string, method: string, body: unknown, managerSetup = false): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    managerSetup,
+  );
 }
 
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
@@ -354,7 +362,7 @@ export function listSlackLinks(
 
 /** Link a Slack channel to a Factory project (owner only). */
 export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
-  return send(projectPath(projectId, "/slack/links"), "POST", link);
+  return send(projectPath(projectId, "/slack/links"), "POST", link, true);
 }
 
 /** Repair the owner's automation for a linked Slack channel. */
@@ -363,6 +371,7 @@ export function repairSlackManager(projectId: string, linkId: string): Promise<S
     projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/repair`),
     "POST",
     {},
+    true,
   );
 }
 

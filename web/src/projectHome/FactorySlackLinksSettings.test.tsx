@@ -19,6 +19,7 @@ interface Recorded {
   method: string;
   path: string;
   body: unknown;
+  sliceKey: string | null;
 }
 
 interface Link {
@@ -54,6 +55,7 @@ function serve({
   unlinkMissing = false,
   unlinkFails = false,
   repairFails = false,
+  routingRefusals = 0,
   settingsFails = false,
   pages,
   holdLink,
@@ -69,6 +71,7 @@ function serve({
   unlinkMissing?: boolean;
   unlinkFails?: boolean;
   repairFails?: boolean;
+  routingRefusals?: number;
   settingsFails?: boolean;
   pages?: Link[][];
   holdLink?: Promise<void>;
@@ -77,13 +80,21 @@ function serve({
   let links = [...initial];
   let linkReads = 0;
   let factoryEnabled = enabled;
+  let remainingRefusals = routingRefusals;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "http://localhost");
       const method = init?.method ?? "GET";
       const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
-      recorded.push({ method, path: `${url.pathname}${url.search}`, body });
+      recorded.push({
+        method,
+        path: `${url.pathname}${url.search}`,
+        body,
+        sliceKey: new Headers(init?.headers).get("x-databricks-omnigent-slice-key"),
+      });
+      if (method === "POST" && url.pathname.startsWith(LINKS) && remainingRefusals-- > 0)
+        return json({ error: { code: "wrong_replica", slice_key: "owner-host" } }, 400);
       if (url.pathname === FACTORY && settingsFails)
         return json(
           { error: { code: "internal_error", message: "Factory settings unavailable" } },
@@ -531,7 +542,7 @@ describe("Slack manager states", () => {
       );
       expect(await screen.findByText("Lead not started")).toBeInTheDocument();
       expect(requests.filter((r) => r.method === "POST")).toEqual([
-        { method: "POST", path: `${LINKS}/link_state/repair`, body: {} },
+        { method: "POST", path: `${LINKS}/link_state/repair`, body: {}, sliceKey: null },
       ]);
     } else {
       expect(screen.queryByRole("button", { name: "Repair #demo" })).not.toBeInTheDocument();
@@ -568,4 +579,41 @@ it("shows a failed repair and preserves the linked row", async () => {
   expect(screen.getByText("Needs repair")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Repair #repair-failed" })).toBeEnabled();
   expect(requests.filter((request) => request.method === "DELETE")).toHaveLength(0);
+});
+
+describe("Slack manager replica routing", () => {
+  it.each(["link", "repair"])("retries %s once on its owner's host", async (action) => {
+    const recorded = serve({
+      routingRefusals: 1,
+      initial:
+        action === "repair"
+          ? [{ ...slackLink("one", "C0FIRST", null), manager_state: "needs_repair" }]
+          : [],
+    });
+    renderSettings();
+    if (action === "repair")
+      fireEvent.click(await screen.findByRole("button", { name: "Repair C0FIRST" }));
+    else {
+      fireEvent.change(await screen.findByRole("textbox", { name: "Channel ID" }), {
+        target: { value: "C0FIRST" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Link channel" }));
+    }
+    await waitFor(() => expect(recorded.filter((call) => call.method === "POST")).toHaveLength(2));
+    const posts = recorded.filter((call) => call.method === "POST");
+    expect(posts[1].sliceKey).toBe("owner-host");
+    expect(posts[1].body).toEqual(posts[0].body);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("shows a moved-host message after the second refusal without a loop", async () => {
+    const recorded = serve({ routingRefusals: 3 });
+    renderSettings();
+    fireEvent.change(await screen.findByRole("textbox", { name: "Channel ID" }), {
+      target: { value: "C0FIRST" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Link channel" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Your host just moved; try again.");
+    expect(recorded.filter((call) => call.method === "POST")).toHaveLength(2);
+  });
 });

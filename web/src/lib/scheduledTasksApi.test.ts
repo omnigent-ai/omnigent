@@ -516,6 +516,28 @@ describe("createScheduledTask", () => {
 });
 
 describe("updateScheduledTask", () => {
+  it.each([false, true])(
+    "retries a manager reset once (host moves again: %s)",
+    async (movedAgain) => {
+      const refusal = () =>
+        new Response(
+          JSON.stringify({ error: { code: "wrong_replica", slice_key: "owner-host" } }),
+          { status: 400 },
+        );
+      fetchMock
+        .mockResolvedValueOnce(refusal())
+        .mockResolvedValueOnce(movedAgain ? refusal() : mockResponse(TASK_WIRE));
+      const resetting = updateScheduledTask("st_1", { sessionId: null });
+      if (movedAgain) await expect(resetting).rejects.toThrow("Your host just moved; try again.");
+      else await expect(resetting).resolves.toMatchObject({ id: "st_1" });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(
+        new Headers(fetchMock.mock.calls[1][1].headers).get("x-databricks-omnigent-slice-key"),
+      ).toBe("owner-host");
+      expect(fetchMock.mock.calls[1][1].body).toBe(fetchMock.mock.calls[0][1].body);
+    },
+  );
+
   it("stops running a saved workflow with an explicit null, and leaves it when omitted", async () => {
     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
     await updateScheduledTask("st_1", { workflowId: null, prompt: "Summarize" });
