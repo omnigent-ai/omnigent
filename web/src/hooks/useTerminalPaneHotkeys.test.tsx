@@ -153,6 +153,47 @@ describe("useTerminalPaneHotkeys", () => {
     ).toEqual({ claimed: false });
   });
 
+  it("splits a lone chat with focus on nothing, as after a click on its text", () => {
+    const chatPane = { key: "a", sessionId: "session-a" };
+    const { actions } = setup({ lone: true, chatPane });
+    expect(press(document.body, SPLIT_RIGHT).claimed).toBe(true);
+    expect(actions.splitPane).toHaveBeenLastCalledWith("a", "columns");
+    expect(press(document.body, { ...SPLIT_RIGHT, shiftKey: true, key: "D" }).claimed).toBe(true);
+    expect(actions.splitPane).toHaveBeenLastCalledWith("a", "rows");
+    // The keys that move between panes have nowhere to go from a lone chat.
+    expect(press(document.body, { metaKey: true, altKey: true, key: "ArrowRight" }).claimed).toBe(
+      false,
+    );
+    expect(actions.splitPane).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves a lone chat's split chords to a fullscreen view open over it", () => {
+    const { actions } = setup({ lone: true, chatPane: { key: "a", sessionId: "session-a" } });
+    // A fullscreen table manages no focus, so focus stays on nothing behind it.
+    const fullscreen = document.createElement("div");
+    fullscreen.setAttribute("data-fullscreen-overlay", "");
+    document.body.append(fullscreen);
+    expect(press(document.body, SPLIT_RIGHT).claimed).toBe(false);
+    expect(press(document.body, { ...SPLIT_RIGHT, shiftKey: true, key: "D" }).claimed).toBe(false);
+    expect(actions.splitPane).not.toHaveBeenCalled();
+    fullscreen.remove();
+    expect(press(document.body, SPLIT_RIGHT).claimed).toBe(true);
+  });
+
+  it("leaves a split's chords alone with focus on nothing, and a lone pane's outside Chat", () => {
+    const chatPane = { key: "a", sessionId: "session-a" };
+    // Beside a split, nothing says which pane the chord is for.
+    const split = setup({ chatPane });
+    expect(press(document.body, SPLIT_RIGHT).claimed).toBe(false);
+    expect(split.actions.splitPane).not.toHaveBeenCalled();
+    split.hook.unmount();
+    document.body.replaceChildren();
+    // In the Terminal view, the lone terminal splits from its own keyboard focus.
+    const terminalView = setup({ lone: true });
+    expect(press(document.body, SPLIT_RIGHT).claimed).toBe(false);
+    expect(terminalView.actions.splitPane).not.toHaveBeenCalled();
+  });
+
   it("leaves ⇧⌘↩ to the composer where it steers the queue, as it does once ⌘↩ sends", () => {
     const { byTestId, target } = setup({ chatPane: { key: "a", sessionId: "session-a" } });
     expect(press(byTestId("composer"), MAXIMIZE).claimed).toBe(true);

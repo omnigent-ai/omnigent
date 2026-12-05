@@ -81,7 +81,9 @@ with their own terminal retain the switcher.
   ⌘⌥ plus an arrow key moves between panes, ⌘K lists the pane commands, and each
   pane's title strip has a menu with Close Pane. While a split shows, Chat keeps
   the panes on screen with the web chat as the agent's pane, and ⌘D from its
-  composer splits again. With the flag off, the classic Terminal view above stays.
+  composer splits again. Before any split, ⌘D and ⇧⌘D in Chat split the lone chat
+  too, from its composer or after a click on its transcript, unless a fullscreen
+  view is open over it. With the flag off, the classic Terminal view above stays.
 - With `floating_panes` on as well (off by default), a split's panes float as cards. Drag a
   pane by the band around its title strip's handle; a double-click elsewhere on the strip
   maximizes it, and a strip too narrow for both zones moves and maximizes from anywhere. A
