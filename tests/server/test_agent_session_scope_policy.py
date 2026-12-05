@@ -16,12 +16,14 @@ from omnigent.server.agent_session_scope import _MAX_LINEAGE, AgentSessionScope
 from omnigent.server.assistant_ownership import with_assistant_label
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
+from omnigent.server.session_credentials import SESSION_CREDENTIAL_LABEL_KEYS
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     ASSISTANT_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SessionCredentialState,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 
@@ -68,8 +70,10 @@ def policy():
 
     def get(value, *, label_keys=None):
         # An access decision's load also reads the Otto label, in the same query. A load
-        # without a projection reads every label, as the real store does.
+        # without a projection reads every label, as the real store does. The credential
+        # check reads only the identity labels.
         assert label_keys is None or label_keys in {
+            SESSION_CREDENTIAL_LABEL_KEYS,
             *projections,
             *map(with_assistant_label, projections),
         }
@@ -87,7 +91,13 @@ def policy():
         assert label_keys == ()
         return [row for row in sessions.values() if row.runner_id == runner][:limit]
 
+    def credential_state(value):
+        # No session here is marked or on a runner that holds credentials.
+        row = next((row for row in sessions.values() if row.id == value), None)
+        return None if row is None else SessionCredentialState(row.runner_id, 0, False)
+
     store.get_conversation.side_effect = get
+    store.session_credential_state.side_effect = credential_state
     store.list_conversations_by_runner_id.side_effect = listed
     scope = AgentSessionScope(store, permission_store=None, auth_provider=None)
     app = SimpleNamespace(
