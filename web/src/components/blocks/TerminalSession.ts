@@ -19,7 +19,7 @@ import { withBasePath } from "@/lib/basePath";
 import type { DraftTerminal, TerminalScreen } from "@/lib/claudeTerminalDraft";
 import { type CodeFont, codeFontFamilyForEditor, readCodeFont } from "@/lib/codeFontPreferences";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
-import { terminalSurfaceColors } from "@/lib/terminalPalette";
+import { fixedTerminalSurfaceColors, type TerminalSurfaceColors } from "@/lib/terminalPalette";
 import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-security";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { CodexTerminalPalette, codexTerminalTheme } from "./CodexTerminalPalette";
@@ -44,10 +44,16 @@ function terminalFontOptions({ sizePx, family, weight }: CodeFont) {
 export const WS_CLOSE_WRONG_REPLICA = 4400;
 
 /**
- * Return an xterm `ITheme` object matched to the app's light or dark palette.
+ * Return an xterm `ITheme` in the given appearance, drawn in `colors`: the fixed terminal
+ * colors unless the caller passes the theme's.
  */
-export function terminalTheme(isDark: boolean): ITheme {
-  const { background: bg, foreground, selection } = terminalSurfaceColors(isDark);
+export function terminalTheme(
+  isDark: boolean,
+  colors: TerminalSurfaceColors = fixedTerminalSurfaceColors(isDark),
+): ITheme {
+  const { background: bg, foreground, selection, selectionForeground } = colors;
+  // Without a selected-text color, xterm keeps each selected cell's own color.
+  const selectedText = selectionForeground === undefined ? {} : { selectionForeground };
   return isDark
     ? {
         background: bg,
@@ -55,6 +61,7 @@ export function terminalTheme(isDark: boolean): ITheme {
         cursor: "#22d3ee",
         cursorAccent: bg,
         selectionBackground: selection,
+        ...selectedText,
         black: "#09090b",
         brightBlack: "#71717a",
       }
@@ -64,6 +71,7 @@ export function terminalTheme(isDark: boolean): ITheme {
         cursor: "#0891b2",
         cursorAccent: bg,
         selectionBackground: selection,
+        ...selectedText,
         black: "#18181b",
         brightBlack: "#e4e4e7",
         // CLIs that assume a dark terminal paint primary text with ANSI
@@ -716,6 +724,7 @@ export class TerminalSession implements DraftTerminal {
    * :param onClipboardRequest: Authorizes browser selections and validated tmux copies.
    * :param focusOnConnect: Whether to grab keyboard focus on WS-open.
    * :param onFileLink: Handles OSC 8 local-file links inside the app.
+   * :param surfaceColors: The colors to draw in; omitted, the fixed terminal colors.
    */
   constructor(
     container: HTMLElement,
@@ -729,6 +738,7 @@ export class TerminalSession implements DraftTerminal {
     focusOnConnect = true,
     adaptCodexPalette = false,
     onFileLink?: TerminalFileLinkListener,
+    surfaceColors?: TerminalSurfaceColors,
   ) {
     this.container = container;
     this.codexPalette = adaptCodexPalette ? new CodexTerminalPalette() : null;
@@ -745,7 +755,7 @@ export class TerminalSession implements DraftTerminal {
       ...terminalFontOptions(readCodeFont()),
       scrollback: 20000,
       cursorBlink: true,
-      theme: this.theme(isDark),
+      theme: this.theme(isDark, surfaceColors),
       // Keep fixed-color CLI text readable against each cell's background
       // without replacing its syntax palette.
       minimumContrastRatio: 4.5,
@@ -994,12 +1004,12 @@ export class TerminalSession implements DraftTerminal {
    * Update the terminal's color theme without reconnecting the WebSocket.
    * Safe to call at any point after construction.
    */
-  setTheme(isDark: boolean): void {
-    this.term.options.theme = this.theme(isDark);
+  setTheme(isDark: boolean, surfaceColors?: TerminalSurfaceColors): void {
+    this.term.options.theme = this.theme(isDark, surfaceColors);
   }
 
-  private theme(isDark: boolean): ITheme {
-    const theme = terminalTheme(isDark);
+  private theme(isDark: boolean, surfaceColors?: TerminalSurfaceColors): ITheme {
+    const theme = terminalTheme(isDark, surfaceColors);
     return this.codexPalette ? codexTerminalTheme(theme, isDark) : theme;
   }
 
