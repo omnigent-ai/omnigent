@@ -295,6 +295,18 @@ describe("a workspace sidebar without a session", () => {
     expect(store.findTab(reopened!)?.place).toEqual(pull(1));
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
   });
+
+  it("moves a focused tab with ⌥⇧→ and from its menu", async () => {
+    const store = makeStore();
+    render(<Host store={store} />);
+    await act(() => store.open({ place: pull(1) }, { opener: "link" }));
+    await act(() => store.open({ place: pull(2) }, { opener: "link" }));
+    fireEvent.keyDown(stripTab(1), { key: "ArrowRight", altKey: true, shiftKey: true });
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["t2", "t1"]);
+    fireEvent.contextMenu(stripTab(1));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Move left/ }));
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["t1", "t2"]);
+  });
 });
 
 /** A `prefers-reduced-motion` the test can turn on and off, telling its listeners like a browser. */
