@@ -932,8 +932,12 @@ export function ApprovalCard({
       >
         <AlertTitle className="flex items-center gap-2 text-ui">
           {icon}
-          {label}
-          {policyLabel && <span className="text-muted-foreground text-sm">· {policyLabel}</span>}
+          <span className="min-w-0 shrink-[1000] truncate" title={label}>
+            {label}
+          </span>
+          {policyLabel && (
+            <span className="min-w-0 text-muted-foreground text-sm">· {policyLabel}</span>
+          )}
         </AlertTitle>
         {hasBody && (
           <AlertDescription className="flex flex-col gap-1 text-sm">
@@ -1004,6 +1008,17 @@ export function ApprovalCard({
   }
 
   // Pending state.
+  // The heading can carry a long workflow question, so it truncates to keep
+  // the tag and phase chips inside the card; the full text stays in the title.
+  const pendingHeading = isCodexCommandApproval
+    ? "Command approval"
+    : isExitPlanMode
+      ? "Plan review"
+      : isAskUserQuestion
+        ? askUserQuestionTitle
+        : isMultiChoice
+          ? "Choose an option"
+          : "Approval required";
   return (
     <Alert
       data-testid="approval-card"
@@ -1018,20 +1033,14 @@ export function ApprovalCard({
         ) : (
           <MessageCircleQuestionMark className="size-4 text-yellow-600 dark:text-yellow-400" />
         )}
-        {isCodexCommandApproval
-          ? "Command approval"
-          : isExitPlanMode
-            ? "Plan review"
-            : isAskUserQuestion
-              ? askUserQuestionTitle
-              : isMultiChoice
-                ? "Choose an option"
-                : "Approval required"}
+        <span className="min-w-0 shrink-[1000] truncate" title={pendingHeading}>
+          {pendingHeading}
+        </span>
         {policyLabel && !isAskUserQuestion && !isExitPlanMode && (
-          <span className="text-muted-foreground text-sm">· {policyLabel}</span>
+          <span className="min-w-0 text-muted-foreground text-sm">· {policyLabel}</span>
         )}
         {showPhase && !isMultiChoice && !isAskUserQuestion && !isExitPlanMode && (
-          <span className="text-muted-foreground text-sm">({phase})</span>
+          <span className="min-w-0 text-muted-foreground text-sm">({phase})</span>
         )}
       </AlertTitle>
       <AlertDescription className="flex flex-col gap-2">
