@@ -49,7 +49,6 @@ import {
   shouldShowTerminalSurface,
   updateWarmTerminalSurfaces,
   type WarmTerminalEntry,
-  browserTabTitle,
   isBackgroundTasksOnly,
   stripGatedSubagentRoutingChips,
   stripPendingElicitations,
@@ -2368,21 +2367,5 @@ describe("initialPromptAgentId", () => {
     expect(
       initialPromptAgentId({ urlConvId: "conv_1", boundAgentId: null, agentId: "agent_selected" }),
     ).toBe("agent_selected");
-  });
-});
-
-describe("browserTabTitle", () => {
-  it("names the session alone when no space's panel tab is selected", () => {
-    expect(browserTabTitle("Fix the parser", null)).toBe("Fix the parser");
-  });
-
-  it("names the selected space ahead of the session", () => {
-    expect(browserTabTitle("Fix the parser", "Reading list")).toBe("Reading list · Fix the parser");
-  });
-
-  it("shortens a long space name so the session still shows", () => {
-    const title = browserTabTitle("Fix the parser", "A space name that goes on and on past forty");
-    expect(title.endsWith(" · Fix the parser")).toBe(true);
-    expect(title.split(" · ")[0].length).toBeLessThanOrEqual(41);
   });
 });

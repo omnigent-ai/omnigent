@@ -108,8 +108,6 @@ function Rail({
   onShow = showTab,
   onReveal,
   mobile = false,
-  open = true,
-  panelShowsSpace,
 }: {
   conversationId: string;
   readOnly?: boolean;
@@ -117,9 +115,6 @@ function Rail({
   onShow?: () => boolean | void;
   onReveal?: () => void;
   mobile?: boolean;
-  open?: boolean;
-  /** Overrides whether the panel shows its space tabs, as when a file or terminal is on top. */
-  panelShowsSpace?: boolean;
 }) {
   const [showing, setShowing] = useState(false);
   const [maximized, setMaximized] = useState(false);
@@ -127,8 +122,7 @@ function Rail({
   const [toolbar, setToolbar] = useState<HTMLElement | null>(null);
   const state = useSpaceRailTabState(conversationId, {
     readOnly,
-    showing: panelShowsSpace ?? showing,
-    open,
+    showing,
     onShow: () => {
       if (onShow() !== false) setShowing(true);
     },
@@ -544,20 +538,6 @@ describe("space tabs in a session's side panel", () => {
       expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Report"),
     );
     expect(screen.getByLabelText("full screen")).toHaveTextContent("no");
-  });
-
-  it("names the selected space in the browser title only while the panel shows its tabs", async () => {
-    const view = renderWithSpaces(<Rail conversationId="conv_1" />);
-    fireEvent.click(await screen.findByRole("tab", { name: "Report" }));
-    expect(useSpaceRailRequest.getState().selectedSpaceName).toBe("Report");
-
-    // A file or terminal on top of the panel, then a closed panel: neither names a space.
-    view.rerender(<Rail conversationId="conv_1" panelShowsSpace={false} />);
-    expect(useSpaceRailRequest.getState().selectedSpaceName).toBeNull();
-    view.rerender(<Rail conversationId="conv_1" />);
-    expect(useSpaceRailRequest.getState().selectedSpaceName).toBe("Report");
-    view.rerender(<Rail conversationId="conv_1" open={false} />);
-    expect(useSpaceRailRequest.getState().selectedSpaceName).toBeNull();
   });
 
   it("keeps the tab order when a space is shown again", async () => {

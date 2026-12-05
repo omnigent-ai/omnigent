@@ -1283,7 +1283,6 @@ function WorkspacePanelImpl({
     // Phones have no rail: a requested space covers the session in its own drawer.
     mobile: isMobile,
     routed: !contained,
-    open,
   });
   const floatingPanes = useFloatingPanesShown();
   const activeView = resolveWorkspaceActiveView(
