@@ -29,7 +29,17 @@ from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta import cost, hooks, kinds, kpi_values, kpis, routes, tools, workers
+from omnigent.factory.beta import (
+    attribution_snapshot,
+    cost,
+    hooks,
+    kinds,
+    kpi_values,
+    kpis,
+    routes,
+    tools,
+    workers,
+)
 from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.memory import (
@@ -2099,6 +2109,11 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
 ) -> None:
     frozen = int(time.time() // 86_400) * 86_400 + 43_200
     monkeypatch.setattr(kpi_values, "time", SimpleNamespace(time=lambda: frozen))
+    monkeypatch.setattr(
+        attribution_snapshot,
+        "time",
+        SimpleNamespace(time=lambda: frozen, monotonic=time.monotonic),
+    )
     monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: frozen)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     paths = [
@@ -2122,6 +2137,30 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
         )
     ).status_code == 200
     attribution_args = {"dimension": "ticket"}
+    refresh_path = f"/v1/projects/{project}/factory/beta/kpis/attribution/refresh"
+    missing = await client.get(paths[1], params=attribution_args)
+    assert missing.status_code == 409
+    assert missing.json() == {
+        "error": {
+            "code": "conflict",
+            "message": "This hasn't been calculated yet; an Editor can refresh it",
+        }
+    }
+
+    async def refresh(days: int = 30) -> dict[str, Any]:
+        for _ in range(100):
+            response = await client.post(refresh_path, params={"days": days})
+            assert response.status_code == 200, response.text
+            progress = response.json()
+            if progress["complete"]:
+                assert progress["generation"] is not None
+                assert progress["building_generation"] is None
+                return progress
+            assert progress["building"] is True
+            assert progress["progress"] is not None
+        pytest.fail("The attribution refresh did not finish")
+
+    await refresh()
     for path in paths:
         assert (await client.get(path, params=attribution_args)).status_code == 200
         for days in (0, 401):
@@ -2137,6 +2176,10 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
     runtime = app.state.factory
     entity = runtime.project(project)
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    assert (await client.post(refresh_path, headers={"X-Forwarded-Email": BOB})).status_code in {
+        403,
+        404,
+    }
     for path in paths:
         response = await client.get(
             path, params=attribution_args, headers={"X-Forwarded-Email": BOB}
@@ -2174,6 +2217,10 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
             project, "cost_day", {total_key(frozen // 86_400, root.id): amount}, field="micros"
         )
     assert (await client.get(paths[1])).status_code == 422
+    await refresh(1)
+    # Build a second window too, so a mismatched continuation must
+    # refuse even when both windows have a complete readable head.
+    await refresh(2)
     for dimension, field, expected in (
         ("role", "identity_id", ["1" * 32, "orchestrator"]),
         ("ticket", "ticket_id", sorted(ticket_ids)),
@@ -2181,6 +2228,10 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
         args = {"dimension": dimension, "days": 1, "limit": 1}
         first = (await client.get(paths[1], params=args)).json()
         assert first["next_cursor"]
+        canonical = await client.get(
+            f"/v1/projects/{project}/factory/beta/kpis/attribution", params=args
+        )
+        assert canonical.status_code == 200 and canonical.json() == first
         continuation = {**args, "after": first["next_cursor"]}
         second = (await client.get(paths[1], params=continuation)).json()
         assert second["next_cursor"] is None
@@ -2206,6 +2257,10 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
                 await provider.call(conversation, "spend_attribution_get", bad, {"run_as": BOB})
             )["isError"]
 
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_EDIT, actor=ALICE)
+    assert (await client.post(refresh_path, headers={"X-Forwarded-Email": BOB})).status_code == 200
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
+
     # A newer definition head is neither an empty configuration nor writable.
     runtime.beta.put_doc(project, "kpi_head", "project", {"v": 2, "revision": 1})
     unreadable = {
@@ -2222,7 +2277,8 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
     SqlProjectShareProvider(db_uri).revoke(entity, BOB, actor=ALICE)
     assert (await provider.call(conversation, "kpi_values_get", {}, {"run_as": BOB}))["isError"]
 
-    # Use the same server and sources to check the two history-limit envelopes.
+    # KPI values keep the lifetime-history refusal; attribution pages use
+    # stored generations and remain readable without scanning that history.
     assert (
         await client.put(f"/v1/projects/{project}/kpis", json={"kpis": [KPI_DEFINITION]})
     ).status_code == 200
@@ -2233,15 +2289,17 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
         field="micros",
     )
     monkeypatch.setattr(kpi_values, "EVENT_MAX", 1)
-    for path in paths:
-        response = await client.get(path, params={**attribution_args, "days": 1})
-        assert response.status_code == 409
-        assert response.json() == {
-            "error": {
-                "code": "kpi_history_limit",
-                "message": "This project's full history is too large for KPI values yet.",
-            }
+    response = await client.get(paths[0], params={"days": 1})
+    assert response.status_code == 409
+    assert response.json() == {
+        "error": {
+            "code": "kpi_history_limit",
+            "message": "This project's full history is too large for KPI values yet.",
         }
+    }
+    cached = await client.get(paths[1], params={**attribution_args, "days": 1})
+    assert cached.status_code == 200
+    assert cached.json()["total_micros"] == 8
     monkeypatch.setattr(kpi_values, "EVENT_MAX", 10_000)
     monkeypatch.setattr(kpi_values, "SOURCE_MAX", 1)
     response = await client.get(paths[0])

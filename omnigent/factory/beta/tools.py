@@ -116,7 +116,8 @@ TOOLS: dict[str, BetaTool] = {
     "spend_attribution_get": BetaTool(
         "Read one page of approximate spend; dimension=role|ticket is required. "
         "Use limit (default 50, maximum 100) and pass next_cursor as after. "
-        "Every page includes complete totals and unattributed amounts. "
+        "Every page includes the finished generation's complete totals and unattributed amounts. "
+        "An Editor refresh builds the snapshot; no finished snapshot is an error. "
         "Uses daily activity and links; no per-turn costs are recorded. Needs Viewer access.",
         AttributionOptions.model_json_schema(),
         attribution_tool,

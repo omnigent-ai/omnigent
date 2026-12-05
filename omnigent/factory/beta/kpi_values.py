@@ -6,14 +6,13 @@ is split by its ticket activity that day, then by links overlapping that day.
 Current session role labels attribute whole root trees; historical role changes,
 helper creators and side-chat ancestry are not reconstructed.
 Unreadable or unsupported beta records are skipped and counted. Source caps and
-cipher outages still fail the read. Ticket calculations and nonempty attribution
-read lifetime histories, capped at 10,000 events across the project even for a
-one-day window. Exceeding that cap refuses the whole request without partial totals.
+cipher outages still fail the read. KPI values read lifetime histories, capped
+at 10,000 events across the project
+even for a one-day window. Exceeding that cap refuses the whole values request.
+Attribution reads completed snapshots built by separate bounded refresh steps.
 """
 
 import asyncio
-import base64
-import binascii
 import itertools
 import json
 import math
@@ -29,15 +28,15 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.factory.assignees import assigned_identity
-from omnigent.factory.beta import kpis, pr_metrics
+from omnigent.factory.beta import attribution_snapshot, kpis, pr_metrics
 from omnigent.factory.beta.cost import SPEND_DAYS_MAX, total_key
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.kpi_models import ProjectKpi
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, _refusal
 from omnigent.factory.beta.store import PAGE_MAX, BetaCapError, BetaStoreError, day_of
-from omnigent.factory.identity_store import api_identity_id
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import project_stages
+from omnigent.server.auth import LEVEL_EDIT
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 if TYPE_CHECKING:
@@ -454,6 +453,7 @@ def values(
                 skipped=skipped,
                 project_id=project,
                 kind="merged_prs",
+                prefix=refresh["generation"] + ":",
                 require_enabled=True,
             )
             latest = _refresh_marker(runtime, project, skipped)
@@ -590,8 +590,7 @@ def values(
     }
 
 
-class AttributionPageError(BetaStoreError):
-    """An attribution page or cursor is invalid."""
+AttributionPageError = attribution_snapshot.SnapshotCursorError
 
 
 def attribution(
@@ -600,130 +599,18 @@ def attribution(
     *,
     dimension: str,
     days: int = 30,
-    now: float | None = None,
     after: str | None = None,
     limit: int = 50,
 ) -> dict[str, Any]:
-    """Page one dimension while preserving complete scalar totals on every page.
+    """Page one completed generation without scanning its sources.
 
-    Each page recomputes the bounded sources. Amounts can change between requests;
-    for a stable set of keys, ascending keyset paging neither repeats nor skips keys.
-    If UTC midnight changes the window, a continuation returns 400. Discard the
-    cursor and restart at page 1 without after.
+    Refresh fixes the generation's window. A new generation invalidates old
+    cursors; the client discards them and restarts at page 1. Midnight alone
+    does not change a finished generation.
     """
-    skipped: Counter[str] = Counter()
-    first, last = _days(days, now)
-    if dimension not in {"role", "ticket"} or type(limit) is not int or not 1 <= limit <= PAGE_MAX:
-        raise AttributionPageError("Invalid attribution dimension or limit")
-    last_key = ""
-    if after is not None:
-        try:
-            if not isinstance(after, str) or not 1 <= len(after) <= 2048:
-                raise ValueError()
-            decoded = json.loads(base64.b64decode(after, altchars=b"-_", validate=True))
-            if (
-                not isinstance(decoded, list)
-                or len(decoded) != 6
-                or [type(value) for value in decoded] != [int, str, str, int, int, str]
-                or decoded[:5] != [1, project, dimension, first, last]
-                or not isinstance(decoded[5], str)
-                or not decoded[5]
-            ):
-                raise ValueError()
-            last_key = decoded[5]
-        except (ValueError, TypeError, UnicodeError, binascii.Error) as exc:
-            raise AttributionPageError(
-                "Invalid attribution cursor for this dimension or window"
-            ) from exc
-    rows = _spend_rows(runtime, project, first, last, skipped)
-    tickets, events, links = _tickets(runtime, project, skipped) if rows else ([], {}, [])
-    ids = {root for root, _, _ in rows}
-    ids.update(link.session_id for link in links)
-    ids.update(
-        event.actor.session_id
-        for history in events.values()
-        for event in history
-        if event.actor.session_id
+    return attribution_snapshot.read_snapshot(
+        runtime, project, dimension=dimension, days=days, after=after, limit=limit
     )
-    sessions = _sessions(runtime, project, ids)
-    root_of = {key: session.root_conversation_id for key, session in sessions.items()}
-    missing = {root for root in root_of.values() if root not in sessions}
-    sessions.update(_sessions(runtime, project, missing))
-    activity: dict[tuple[str, int], Counter[str]] = defaultdict(Counter)
-    for ticket, history in events.items():
-        for event in history:
-            if (
-                event.kind in {"created", "updated", "comment"}
-                and event.actor.session_id in sessions
-            ):
-                root = root_of.get(event.actor.session_id, event.actor.session_id)
-                activity[(root, day_of(event.created_at))][ticket] += 1
-    linked: dict[str, list[Any]] = defaultdict(list)
-    for link in links:
-        if link.session_id in sessions:
-            linked[root_of.get(link.session_id, link.session_id)].append(link)
-    completed = {}
-    for ticket in tickets:
-        history = [event for event in events[ticket.id] if _stage(event.payload) is not None]
-        if history and history[-1].payload["stage"].get("is_complete"):
-            completed[ticket.id] = history[-1].created_at
-    by_role: Counter[str] = Counter()
-    by_ticket: Counter[str] = Counter()
-    unknown_role = unknown_ticket = 0
-    for root, day, amount in rows:
-        session = sessions.get(root)
-        role = session.labels.get(PROJECT_IDENTITY_LABEL_KEY) if session else None
-        if role:
-            by_role[api_identity_id(role)] += amount
-        else:
-            unknown_role += amount
-        weights = activity.get((root, day)) or Counter(
-            {
-                link.ticket_id: 1
-                for link in linked.get(root, [])
-                if link.created_at < (day + 1) * DAY
-                and completed.get(link.ticket_id, (day + 1) * DAY) >= day * DAY
-            }
-        )
-        if not weights:
-            unknown_ticket += amount
-            continue
-        total = sum(weights.values())
-        shares = {ticket: amount * weight // total for ticket, weight in weights.items()}
-        shares[max(weights, key=lambda key: (weights[key], key))] += amount - sum(shares.values())
-        by_ticket.update(shares)
-    counts = by_role if dimension == "role" else by_ticket
-    key_field = "identity_id" if dimension == "role" else "ticket_id"
-    page = [(key, amount) for key, amount in sorted(counts.items()) if key > last_key][: limit + 1]
-    next_cursor = (
-        base64.urlsafe_b64encode(
-            json.dumps([1, project, dimension, first, last, page[limit - 1][0]]).encode()
-        ).decode()
-        if len(page) > limit
-        else None
-    )
-    return {
-        **_partial(skipped),
-        "unit": "micro_usd",
-        "first_day": first,
-        "last_day": last,
-        "total_micros": sum(amount for _, _, amount in rows),
-        "items": [{key_field: key, "micros": amount} for key, amount in page[:limit]],
-        "next_cursor": next_cursor,
-        "unattributed_role_micros": unknown_role,
-        "unattributed_ticket_micros": unknown_ticket,
-        "approximate": True,
-        "approximation_reasons": [
-            "lossy_collection",
-            "daily_activity_or_link_weights",
-            "current_root_role_labels",
-        ],
-        "limitations": (
-            "Daily totals have no per-turn ticket costs. Role history, helper creators "
-            "and side-chat ancestry are not reconstructed. Unlinked or missing sessions "
-            "remain unattributed."
-        ),
-    }
 
 
 def read_tool(call: "BetaToolCall") -> str:
@@ -765,6 +652,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         except KpiHistoryLimitError as exc:
             return _refusal(409, "kpi_history_limit", str(exc))
 
+    @router.get("/v1/projects/{project_id}/factory/beta/kpis/attribution", response_model=None)
     @router.get("/v1/projects/{project_id}/factory/beta/spend/attribution", response_model=None)
     async def read_attribution(
         request: Request,
@@ -786,5 +674,28 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             )
         except AttributionPageError as exc:
             return _refusal(400, "invalid_input", str(exc))
-        except KpiHistoryLimitError as exc:
-            return _refusal(409, "kpi_history_limit", str(exc))
+        except attribution_snapshot.SnapshotUnavailable as exc:
+            return _refusal(409, "conflict", str(exc))
+
+    @router.post(
+        "/v1/projects/{project_id}/factory/beta/kpis/attribution/refresh", response_model=None
+    )
+    async def refresh_attribution(
+        request: Request,
+        caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_EDIT))],
+        days: int = Query(30, ge=1, le=SPEND_DAYS_MAX),
+    ) -> dict[str, Any] | JSONResponse:
+        try:
+            return await asyncio.to_thread(
+                attribution_snapshot.refresh_snapshot,
+                request.app.state.factory,
+                caller.project.id,
+                days=days,
+            )
+        except attribution_snapshot.SnapshotCursorError as exc:
+            return _refusal(400, "invalid_input", str(exc))
+        except (
+            attribution_snapshot.SnapshotRefreshConflict,
+            attribution_snapshot.SnapshotUnavailable,
+        ) as exc:
+            return _refusal(409, "conflict", str(exc))
