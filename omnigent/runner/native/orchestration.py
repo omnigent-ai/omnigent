@@ -453,7 +453,6 @@ async def _refresh_claude_permission_hook_auth(
     bridge_dir: Path,
     server_url: str,
     auth_token_factory: Callable[[], str | None],
-    session_id: str | None = None,
     refresh_interval_s: float = _PERMISSION_HOOK_AUTH_REFRESH_INTERVAL_S,
 ) -> None:
     """Keep the Claude permission hook's header snapshot on a live bearer.
@@ -467,22 +466,18 @@ async def _refresh_claude_permission_hook_auth(
     :param auth_token_factory: Refresh-capable runner bearer factory.
     :param refresh_interval_s: Delay between snapshot refreshes.
     """
+    from omnigent.cli_auth import databricks_request_headers
     from omnigent.harnesses.claude_native.bridge import update_permission_hook_auth_headers
-    from omnigent.runner.session_credentials import harness_server_headers, session_credential
 
-    last_written: tuple[str | None, str | None] | None = None
+    last_token: str | None = None
     while True:
         await asyncio.sleep(refresh_interval_s)
         try:
             token = await asyncio.to_thread(auth_token_factory)
-            # A re-initialized session may carry a new credential under the same bearer.
-            current = (token, session_credential(session_id) if session_id else None)
-            if token and current != last_written:
-                headers = harness_server_headers(
-                    server_url, bearer_token=token, session_id=session_id
-                )
+            if token and token != last_token:
+                headers = databricks_request_headers(server_url, bearer_token=token)
                 if update_permission_hook_auth_headers(bridge_dir, headers):
-                    last_written = current
+                    last_token = token
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -2114,16 +2109,11 @@ async def _auto_create_opencode_terminal(
         _policy_token = (
             await asyncio.to_thread(_policy_factory) if _policy_factory is not None else None
         )
-        from omnigent.runner.session_credentials import (
-            harness_server_headers,
-            session_credential,
-        )
+        if _policy_token:
+            from omnigent.cli_auth import databricks_request_headers
 
-        if _policy_token or session_credential(session_id):
             policy_env["OMNIGENT_POLICY_HEADERS"] = json.dumps(
-                harness_server_headers(
-                    runner_server_url, bearer_token=_policy_token, session_id=session_id
-                )
+                databricks_request_headers(runner_server_url, bearer_token=_policy_token)
             )
 
     # opencode 2.0 ignores config ``instructions``; the per-session global AGENTS.md is read.
@@ -3026,6 +3016,8 @@ async def _auto_create_pi_terminal(
         harness_server_headers,
     )
 
+    # Pi's extension sends the runner's markers, so it carries its own session's
+    # credential, kept current below.
     auth_headers = harness_server_headers(
         launch_config.server_url, bearer_token=auth_token, session_id=session_id
     )
@@ -3080,6 +3072,19 @@ async def _auto_create_pi_terminal(
         auth_headers=auth_headers,
         tools=pi_tools,
         usage_baseline=launch_config.native_usage_baseline,
+    )
+    from omnigent.harnesses.pi_native.bridge import refresh_config_auth_headers
+    from omnigent.runner.identity import SESSION_CREDENTIAL_HEADER
+    from omnigent.runner.session_credentials import watch_session_credential
+
+    # Pi re-reads its config on every request, so a new credential (after a server
+    # restart or a rebind) reaches the running extension without a relaunch.
+    watch_session_credential(
+        session_id,
+        "pi-config",
+        lambda credential: refresh_config_auth_headers(
+            bridge_dir, {SESSION_CREDENTIAL_HEADER: credential}
+        ),
     )
     pi_command = resolve_pi_executable()
     # One ``pi --version`` probe feeds both the floor gate and the --approve
@@ -5107,11 +5112,9 @@ async def _auto_create_kimi_terminal(
     # The hook subprocess replays these static headers from its config (no
     # refresh-capable httpx.Auth of its own); the helper pairs the bearer with
     # the workspace-routing header so neither is dropped.
-    from omnigent.runner.session_credentials import harness_server_headers
+    from omnigent.cli_auth import databricks_request_headers
 
-    _runner_headers = harness_server_headers(
-        server_url, bearer_token=_auth_token, session_id=session_id
-    )
+    _runner_headers = databricks_request_headers(server_url, bearer_token=_auth_token)
     write_hook_config(
         bridge_dir,
         server_url=server_url,
@@ -6136,10 +6139,10 @@ async def _auto_create_codex_terminal(
     # The codex policy hook subprocess replays these static headers from its
     # config (no refresh-capable auth of its own); the helper pairs the bearer
     # with the workspace-routing header so neither is dropped.
-    from omnigent.runner.session_credentials import harness_server_headers
+    from omnigent.cli_auth import databricks_request_headers
 
-    policy_headers = harness_server_headers(
-        launch_config.policy_server_url, bearer_token=_policy_auth_token, session_id=session_id
+    policy_headers = databricks_request_headers(
+        launch_config.policy_server_url, bearer_token=_policy_auth_token
     )
 
     # Symmetric with the claude-native arm: an auto-harness session landing on
@@ -9890,11 +9893,9 @@ async def _auto_create_claude_terminal(
     # The hook subprocess replays these static headers from its config (no
     # refresh-capable auth of its own); the helper pairs the bearer with the
     # workspace-routing header so neither is dropped.
-    from omnigent.runner.session_credentials import harness_server_headers
+    from omnigent.cli_auth import databricks_request_headers
 
-    _runner_headers = harness_server_headers(
-        server_url, bearer_token=_auth_token, session_id=session_id
-    )
+    _runner_headers = databricks_request_headers(server_url, bearer_token=_auth_token)
     _runner_auth = _RunnerDatabricksAuth(_auth_factory)
 
     from omnigent.harnesses.claude_native.main import (
@@ -10806,7 +10807,6 @@ async def _auto_create_claude_terminal(
                     bridge_dir=bridge_dir,
                     server_url=server_url,
                     auth_token_factory=_auth_factory,
-                    session_id=session_id,
                 ),
                 name=f"claude-hook-auth-{session_id}",
             )

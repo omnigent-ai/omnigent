@@ -2,12 +2,14 @@
 
 A tool call for one session that targets another session must not pick up the other's
 credential, so the credential follows the work the runner is doing, never a request's path.
-Each harness gets only its own session's credential, in a config only the user can read.
+Only Pi's extension, which sends the runner's markers, gets a copy, kept current.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
 import stat
 from collections.abc import Iterator
 from pathlib import Path
@@ -20,10 +22,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from omnigent.harnesses.claude_native import bridge as claude_bridge
-from omnigent.harnesses.codex_native.bridge import write_policy_hook_config
-from omnigent.harnesses.kimi_native.bridge import write_hook_config
-from omnigent.harnesses.pi_native.bridge import write_extension_files
+from omnigent.harnesses.pi_native.bridge import refresh_config_auth_headers, write_extension_files
 from omnigent.runner.identity import SESSION_CREDENTIAL_HEADER
 from omnigent.runner.native import orchestration
 from omnigent.runner.session_credentials import (
@@ -37,8 +36,12 @@ from omnigent.runner.session_credentials import (
     harness_server_headers,
     remember_session_credential,
     session_credential,
+    watch_session_credential,
 )
-from omnigent.runner.session_init_protocol import RunnerSessionInitEnvelope
+from omnigent.runner.session_init_protocol import (
+    SESSION_INIT_PAYLOAD_KEY,
+    RunnerSessionInitEnvelope,
+)
 
 _OWN = "a" * 64
 _OTHER = "b" * 64
@@ -145,77 +148,119 @@ def test_pi_keeps_the_binding_token_only_where_it_is_still_needed(
     assert harness_needs_binding_token(bearer_token=bearer, session_id=session_id) is needed
 
 
-async def test_the_claude_hook_refresh_follows_a_new_credential(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
-    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "root")
-    bridge_dir = claude_bridge.prepare_bridge_dir(
-        "own", bridge_id="bridge_credential", workspace=tmp_path
-    )
-    claude_bridge.build_hook_settings(
-        bridge_dir,
-        ap_server_url="http://127.0.0.1:8787",
-        ap_auth_headers={"Authorization": "Bearer launch"},
-    )
-
-    def snapshot() -> dict[str, str]:
-        return claude_bridge.read_permission_hook_config(bridge_dir)["ap_auth_headers"]
-
-    task = asyncio.create_task(
-        orchestration._refresh_claude_permission_hook_auth(
-            bridge_dir=bridge_dir,
-            server_url="http://127.0.0.1:8787",
-            auth_token_factory=lambda: "same-bearer",
-            session_id="own",
-            refresh_interval_s=0.01,
-        )
-    )
-    try:
-        for _ in range(200):
-            if snapshot().get(SESSION_CREDENTIAL_HEADER) == _OWN:
-                break
-            await asyncio.sleep(0.01)
-        # The session is initialized again with a new credential; the bearer is unchanged.
-        remember_session_credential("own", "d" * 64)
-        for _ in range(200):
-            if snapshot().get(SESSION_CREDENTIAL_HEADER) == "d" * 64:
-                break
-            await asyncio.sleep(0.01)
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-    assert snapshot()[SESSION_CREDENTIAL_HEADER] == "d" * 64
-    assert snapshot()["Authorization"] == "Bearer same-bearer"
-
-
 def _owner_only(path: Path) -> bool:
     return stat.S_IMODE(path.stat().st_mode) & 0o077 == 0
 
 
-def test_every_hook_config_holding_a_credential_is_owner_only(tmp_path: Path) -> None:
+def test_pis_config_holding_a_credential_is_owner_only(tmp_path: Path) -> None:
     headers = {SESSION_CREDENTIAL_HEADER: _OWN}
-    written: dict[str, Path] = {}
 
-    codex = tmp_path / "codex"
-    write_policy_hook_config(codex, ap_server_url="http://s", ap_auth_headers=headers)
-    written["codex"] = next(codex.glob("*.json"))
-
-    kimi = tmp_path / "kimi"
-    kimi.mkdir(mode=0o700)
-    write_hook_config(kimi, server_url="http://s", headers=headers, session_id="own")
-    written["kimi"] = next(kimi.glob("*.json"))
-
-    pi = tmp_path / "pi"
-    _extension, written["pi"] = write_extension_files(
-        pi,
+    _extension, config = write_extension_files(
+        tmp_path / "pi",
         session_id="own",
         server_url="http://s",
         conversation_url="http://s/c",
         auth_headers=headers,
     )
 
-    for harness, path in written.items():
-        assert _OWN in path.read_text(), harness
-        assert _owner_only(path), (harness, oct(path.stat().st_mode))
+    assert _OWN in config.read_text()
+    assert _owner_only(config), oct(config.stat().st_mode)
+
+
+def test_pis_config_follows_a_new_credential_without_a_relaunch(tmp_path: Path) -> None:
+    """After a server restart or a rebind, the running extension reads the new credential."""
+    bridge = tmp_path / "pi"
+    _extension, config = write_extension_files(
+        bridge,
+        session_id="own",
+        server_url="http://s",
+        conversation_url="http://s/c",
+        auth_headers={"Authorization": "Bearer person", SESSION_CREDENTIAL_HEADER: _OWN},
+    )
+    watch_session_credential(
+        "own",
+        "pi-config",
+        lambda credential: refresh_config_auth_headers(
+            bridge, {SESSION_CREDENTIAL_HEADER: credential}
+        ),
+    )
+
+    remember_session_credential("own", "e" * 64)
+
+    headers = json.loads(config.read_text())["authHeaders"]
+    assert headers[SESSION_CREDENTIAL_HEADER] == "e" * 64
+    assert headers["Authorization"] == "Bearer person"
+
+
+def test_a_failing_copy_never_fails_the_runner_holding_the_credential() -> None:
+    def broken(credential: str) -> None:
+        raise OSError("config gone")
+
+    watch_session_credential("own", "gone", broken)
+    remember_session_credential("own", "f" * 64)
+
+    assert session_credential("own") == "f" * 64
+
+
+def test_only_pis_launch_carries_a_credential_and_keeps_it_current() -> None:
+    """The other native hooks send no runner marker, so the server takes them as the person.
+
+    A credential in their configs would only go stale after a server restart or a rebind,
+    and then fail their tool calls closed; OpenCode's copy would sit in a process env.
+    """
+    sources = {
+        name: inspect.getsource(getattr(orchestration, name))
+        for name in (
+            "_auto_create_claude_terminal",
+            "_auto_create_codex_terminal",
+            "_auto_create_kimi_terminal",
+            "_auto_create_opencode_terminal",
+            "_refresh_claude_permission_hook_auth",
+        )
+    }
+    pi = inspect.getsource(orchestration._auto_create_pi_terminal)
+
+    for name, source in sources.items():
+        assert "harness_server_headers" not in source, name
+        assert "SESSION_CREDENTIAL_HEADER" not in source, name
+    assert "harness_server_headers" in pi
+    assert "watch_session_credential" in pi
+
+
+async def test_session_init_from_the_server_acts_for_its_session() -> None:
+    """Calls the runner makes while it initializes a session carry that session's credential.
+
+    The server names the session in the body of ``POST /v1/sessions``, not its path, so the
+    init itself, including a native launch's memory read or bridge-id write, must act for it.
+    """
+    from tests.runner.test_suppress_recovery_turn import (
+        SESSION_ID,
+        _build_sdk_app,
+        _HistoryServerClient,
+        _session_init_payload,
+    )
+
+    async def init_from(client: tuple[str, int]) -> list[str | None]:
+        seen: list[str | None] = []
+
+        class _Recording(_HistoryServerClient):
+            async def get(self, url: str, **kwargs: Any) -> Any:
+                acting = acting_session()
+                seen.append(session_credential(acting) if acting else None)
+                return await super().get(url, **kwargs)
+
+        app, _manager, _harness = _build_sdk_app(_Recording())
+        payload = _session_init_payload(suppress_recovery_turn=False)
+        payload[SESSION_INIT_PAYLOAD_KEY]["session_credential"] = "9" * 64
+        transport = httpx.ASGITransport(app=app, client=client)
+        async with httpx.AsyncClient(transport=transport, base_url="http://runner") as http:
+            assert (await http.post("/v1/sessions", json=payload)).status_code == 201
+        forget_session_credential(SESSION_ID)
+        return seen
+
+    over_tunnel = await init_from(("tunnel", 0))
+    local = await init_from(("127.0.0.1", 50000))
+
+    assert over_tunnel and set(over_tunnel) == {"9" * 64}
+    # A local caller of the runner's API can't make init act for a session.
+    assert local and set(local) == {None}

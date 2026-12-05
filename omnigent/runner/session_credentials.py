@@ -12,6 +12,7 @@ so one session's tool call that targets another session can't pick up the other'
 from __future__ import annotations
 
 import functools
+import logging
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -27,21 +28,42 @@ _Result = TypeVar("_Result")
 
 _latest: dict[str, str] = {}
 _acting_session: ContextVar[str | None] = ContextVar("omnigent_acting_session", default=None)
+# Copies of a session's credential outside the runner, by session and copy name.
+_watchers: dict[str, dict[str, Callable[[str], object]]] = {}
+
+_logger = logging.getLogger(__name__)
 
 
 def remember_session_credential(session_id: str, credential: str | None) -> None:
     """Save *credential* from the session's latest init envelope.
 
     ``None`` means the envelope had none, from a server or tunnel without credentials,
-    and leaves the saved one as it is.
+    and leaves the saved one as it is. A new value (after a server restart or a rebind)
+    also rewrites every copy watched with :func:`watch_session_credential`.
     """
-    if credential:
-        _latest[session_id] = credential
+    if not credential or _latest.get(session_id) == credential:
+        return
+    _latest[session_id] = credential
+    for name, rewrite in list(_watchers.get(session_id, {}).items()):
+        try:
+            rewrite(credential)
+        except Exception:  # noqa: BLE001 — a stale copy must not fail session-init
+            _logger.warning("Could not refresh %s's credential copy %s", session_id, name)
+
+
+def watch_session_credential(session_id: str, name: str, rewrite: Callable[[str], object]) -> None:
+    """Keep a copy of the session's credential, such as a harness config, current.
+
+    *rewrite* receives each new credential. A second watch under the same *name*
+    replaces the first, as a relaunch does.
+    """
+    _watchers.setdefault(session_id, {})[name] = rewrite
 
 
 def forget_session_credential(session_id: str) -> None:
-    """Drop a deleted session's credential."""
+    """Drop a deleted session's credential and the copies kept from it."""
     _latest.pop(session_id, None)
+    _watchers.pop(session_id, None)
 
 
 def session_credential(session_id: str) -> str | None:
@@ -52,10 +74,12 @@ def session_credential(session_id: str) -> str | None:
 def harness_server_headers(
     server_url: str, *, bearer_token: str | None, session_id: str | None
 ) -> dict[str, str]:
-    """Headers a session's harness sends the server: routing, bearer and its credential.
+    """Headers for a harness whose own calls carry the runner's markers: routing, bearer
+    and its session's credential.
 
-    Harness hooks run as separate processes and replay these from their config, so each
-    gets only its own session's credential.
+    Only Pi's extension sends such markers; watch its copy with
+    :func:`watch_session_credential` so it follows a new credential. Markerless hooks
+    reach the server as the person and use plain request headers.
     """
     from omnigent.cli_auth import databricks_request_headers
 
@@ -132,13 +156,11 @@ class ActingSessionMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        client = scope.get("client")
         parts = scope.get("path", "").split("/")
         session_id = (
             parts[3]
             if scope["type"] in {"http", "websocket"}
-            and client is not None
-            and client[0] == "tunnel"
+            and sent_over_tunnel(scope)
             and len(parts) > 3
             and parts[1:3] == ["v1", "sessions"]
             and parts[3]
@@ -146,3 +168,9 @@ class ActingSessionMiddleware:
         )
         with acting_for_session(session_id):
             await self.app(scope, receive, send)
+
+
+def sent_over_tunnel(scope: Scope) -> bool:
+    """Whether the server sent this request over the runner's tunnel."""
+    client = scope.get("client")
+    return client is not None and client[0] == "tunnel"

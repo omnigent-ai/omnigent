@@ -179,8 +179,10 @@ from omnigent.runner.resource_registry import (
 )
 from omnigent.runner.resource_routes import register_resource_routes
 from omnigent.runner.session_credentials import (
+    acting_for_session,
     forget_session_credential,
     remember_session_credential,
+    sent_over_tunnel,
 )
 from omnigent.runner.session_history import build_session_history, is_cancellation_marker
 from omnigent.runner.session_init_protocol import (
@@ -4094,12 +4096,16 @@ def create_runner_app(
         agent_id = body.get("agent_id")
         if not isinstance(session_id, str) or not isinstance(agent_id, str):
             return await _initialize_session(body)
+        # The server sent this init for the session it names, so the launch and every
+        # call init makes are that session's work and carry its credential.
+        acting = session_id if sent_over_tunnel(request.scope) else None
         raw_sub_agent_name = body.get("sub_agent_name")
         sub_agent_name = raw_sub_agent_name if isinstance(raw_sub_agent_name, str) else None
         try:
             envelope = parse_runner_session_init_envelope(body)
         except ValueError:
-            return await _initialize_session(body)
+            with acting_for_session(acting):
+                return await _initialize_session(body)
         key = (
             session_id,
             agent_id,
@@ -4109,10 +4115,12 @@ def create_runner_app(
         task = _session_init_tasks.get(key)
         joined_in_flight_init = task is not None
         if task is None:
-            task = asyncio.create_task(
-                _initialize_session(body),
-                name=f"session-init-{session_id}",
-            )
+            # The task copies the context here, so it acts for the session throughout.
+            with acting_for_session(acting):
+                task = asyncio.create_task(
+                    _initialize_session(body),
+                    name=f"session-init-{session_id}",
+                )
             _session_init_tasks[key] = task
 
             def _drop_completed_init(done: asyncio.Task[JSONResponse]) -> None:

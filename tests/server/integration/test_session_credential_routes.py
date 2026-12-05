@@ -8,9 +8,11 @@ nothing else changes on them.
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from fastapi import FastAPI
 
@@ -23,18 +25,28 @@ from omnigent.runner.identity import (
     SESSION_CREDENTIALS_CAPABILITY_HEADER,
     token_bound_runner_id,
 )
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.app import create_app
+from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.session_credentials import (
     derive_session_credential,
     session_credential_secret,
 )
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.assistant_mail_store import AssistantMailStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.integration.test_assistant_diversion import (
     _AGENT_WRITES,
     _INJECTED,
     _Assistants,
     _texts,
 )
-from tests.server.integration.test_assistant_diversion import auth_app as auth_app
 from tests.server.integration.test_assistant_diversion import (
     orchestration_environment as orchestration_environment,
 )
@@ -44,6 +56,32 @@ from tests.server.integration.test_managed_startup_inputs import (
 from tests.server.integration.test_sessions_permissions import _create_session_as
 
 _TOKEN = "shared-runner-token"
+
+
+@pytest.fixture
+def auth_app(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    startup_permissions: SqlAlchemyPermissionStore,
+) -> FastAPI:
+    """The 0.6 diversion app, with memory on so a launch's memory read is real."""
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    return create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        permission_store=startup_permissions,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        assistant_mail_store=AssistantMailStore(db_uri),
+        scheduled_task_store=SqlAlchemyScheduledTaskStore(db_uri),
+        memory_store=SqlAlchemyMemoryStore(db_uri),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "assistant,memory"}),
+    )
+
+
 _BRIDGE_ID = "omnigent.claude_native.bridge_id"
 
 
@@ -207,3 +245,103 @@ async def test_an_older_runner_cannot_load_a_session_that_needs_a_credential(
     assert "prove which session" in older.text
     assert current.status_code == 200, current.text
     assert ordinary.status_code == 200, ordinary.text
+
+
+@pytest.fixture
+def runner_server_client(auth_app: FastAPI) -> Any:
+    """The runner's own client for this server: its token, and the credential hook."""
+    from omnigent.cli_auth import open_server_client
+
+    return open_server_client(
+        "http://server.example.com",
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN, "X-Forwarded-Email": "alice"},
+        transport=httpx.ASGITransport(app=auth_app),
+    )
+
+
+async def test_a_launch_during_init_reads_memory_and_writes_its_bridge_id(
+    db_uri: str, shared: SimpleNamespace, runner_server_client: Any
+) -> None:
+    """The memory-guidance race: a native launch inside session-init, on a marked session.
+
+    The runner acts for the session it's initializing, so its launch-time calls carry the
+    session's credential. Outside that, the same calls are refused.
+    """
+    from omnigent.runner.memory_guidance import memory_startup_guidance
+    from omnigent.runner.session_credentials import (
+        acting_for_session,
+        forget_session_credential,
+        remember_session_credential,
+    )
+    from omnigent.spec import AgentSpec
+    from omnigent.spec.types import ToolGroupsConfig
+
+    SqlAlchemyConversationStore(db_uri).mark_requires_session_credential(shared.worker)
+    remember_session_credential(shared.worker, shared.credentials["worker"])
+    spec = AgentSpec(spec_version=1, name="worker", tool_groups=ToolGroupsConfig(memory=True))
+    bridge = {"labels": {_BRIDGE_ID: "bridge-rekeyed"}}
+
+    async def launch() -> tuple[str | None, int]:
+        guidance = await memory_startup_guidance(runner_server_client, shared.worker, spec)
+        patched = await runner_server_client.patch(f"/v1/sessions/{shared.worker}", json=bridge)
+        return guidance, patched.status_code
+
+    try:
+        async with runner_server_client:
+            outside = await launch()
+            with acting_for_session(shared.worker):
+                during_init = await launch()
+    finally:
+        forget_session_credential(shared.worker)
+
+    assert outside == (None, 403)
+    guidance, status = during_init
+    assert guidance, "a launch during init lost its memory guidance"
+    assert status == 200
+
+
+_TOOL_CALL = {"event": {"type": "PHASE_TOOL_CALL", "data": {"name": "echo", "arguments": {}}}}
+
+
+async def test_a_markerless_hook_keeps_working_across_a_restart_and_a_rebind(
+    auth_client: Any,
+    db_uri: str,
+    shared: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claude, Codex, Kimi and OpenCode hooks send the person's headers and no runner marker.
+
+    They hold no credential, so nothing in them goes stale. Pi's extension does send a
+    marker, and its copy must follow the runner's: an old one is refused.
+    """
+    from omnigent.server import session_credentials
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    path = f"/v1/sessions/{shared.otto}/policies/evaluate"
+    before_restart = shared.credentials["otto"]
+
+    async def hook_status() -> int:
+        return (await auth_client.post(path, json=_TOOL_CALL)).status_code
+
+    assert await hook_status() == 200
+    monkeypatch.setattr(session_credentials, "_process_secret", None)  # a server restart
+    assert await hook_status() == 200
+    conversations.replace_runner_id(shared.otto, token_bound_runner_id("another-runner-token"))
+    conversations.replace_runner_id(shared.otto, token_bound_runner_id(_TOKEN))  # a rebind
+    assert await hook_status() == 200
+
+    stale = await auth_client.post(
+        path,
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN, SESSION_CREDENTIAL_HEADER: before_restart},
+        json=_TOOL_CALL,
+    )
+    current = await auth_client.post(
+        path,
+        headers={
+            RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN,
+            SESSION_CREDENTIAL_HEADER: _credential(conversations, shared.otto),
+        },
+        json=_TOOL_CALL,
+    )
+    assert stale.status_code == 403
+    assert current.status_code == 200, current.text
