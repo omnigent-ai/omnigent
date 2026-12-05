@@ -26,6 +26,7 @@ from omnigent.factory.beta.store import (
 )
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import DONE, project_stages
+from omnigent.git_providers import EnvInstances, providers
 from omnigent.server.session_pull_requests import open_store
 from omnigent.stores.session_pull_request_store import (
     UnreadablePullRequestsError,
@@ -59,6 +60,7 @@ class BuildState(BaseModel):
     generation: str = Field(pattern=r"^[0-9a-f]{32}$")
     started_at: int = Field(ge=0)
     done_stages: list[str]
+    normalization: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     count_after: str | None = None
     finished_count: int = Field(default=0, ge=0)
     served_at_start: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
@@ -124,6 +126,16 @@ class BuildState(BaseModel):
             ):
                 raise ValueError("Invalid saved ticket progress")
         return self
+
+
+def _normalization_fingerprint() -> str:
+    """Identify the provider host assumptions used to derive saved URL identities."""
+    instances = EnvInstances()
+    configuration = [
+        (descriptor.id, descriptor.default_hosts, sorted(instances.hosts_for(descriptor.id)))
+        for descriptor in providers()
+    ]
+    return hashlib.sha256(json.dumps(configuration, separators=(",", ":")).encode()).hexdigest()
 
 
 def _public_head(head: dict[str, Any]) -> dict[str, Any] | None:
@@ -589,6 +601,7 @@ def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
     if not runtime.beta_open(project.id):
         raise BetaStoreError("Factory is off for this project")
     store, name, holder = runtime.beta, metrics._writer_name(project.id), uuid.uuid4().hex
+    normalization = _normalization_fingerprint()
     with workspace_scope(DEFAULT_WORKSPACE_ID):
         saved = store.acquire_lease(name, holder, 60)
     if saved is None:
@@ -602,6 +615,8 @@ def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
         has_served = served is not None and served["complete"] is True
         try:
             state = BuildState.model_validate(saved)
+            if state.normalization != normalization:
+                raise ValueError("The PR normalization configuration changed")
             if has_served and head.get("generation") not in (
                 state.served_at_start,
                 state.generation,
@@ -632,6 +647,7 @@ def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
                 generation=uuid.uuid4().hex,
                 phase="sessions" if has_served else "reset_prs",
                 started_at=int(metrics.time.time()),
+                normalization=normalization,
                 done_stages=[
                     stage.id
                     for stage in project_stages(factory_settings(project.config)).end_stages

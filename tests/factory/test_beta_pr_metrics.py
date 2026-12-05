@@ -624,6 +624,8 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
         "checkpoint",
         "damaged_state",
         "legacy_partial",
+        "provider_apply",
+        "provider_count",
     ],
 )
 def test_refresh_refuses_gate_interruptions_and_retries(
@@ -634,7 +636,11 @@ def test_refresh_refuses_gate_interruptions_and_retries(
     db_uri: str,
 ) -> None:
     entity = _project(runtime, project)
-    retained_ticket = _ticket(runtime, project)
+    provider_change = gate_phase.startswith("provider_")
+    retained_url = "https://forge.example.test/Team/Repo/pull/7" if provider_change else URL
+    if provider_change:
+        monkeypatch.delenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", raising=False)
+    retained_ticket = _ticket(runtime, project, retained_url)
     replacement = _ticket(runtime, project, URL + "9")
     assert refresh(runtime, entity)["count"] == 2
     # Use settings and a fresh project read to reproduce another request updating the gate.
@@ -681,11 +687,24 @@ def test_refresh_refuses_gate_interruptions_and_retries(
         "checkpoint": "checkpoint_lease",
         "damaged_state": "put_doc",
         "legacy_partial": "put_doc",
+        "provider_apply": "checkpoint_lease",
+        "provider_count": "checkpoint_lease",
     }[gate_phase]
     original = getattr(store, method)
     interrupted: list[bool] = []
 
     def interrupt(*args: Any, **kwargs: Any) -> Any:
+        if provider_change:
+            result = original(*args, **kwargs)
+            if not interrupted and kwargs.get("state", {}).get("phase") == gate_phase.removeprefix(
+                "provider_"
+            ):
+                interrupted.append(True)
+                monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", "forge.example.test")
+                raise BetaRateLimitError(
+                    "Interrupted step after provider change", retry_after_seconds=1
+                )
+            return result
         if gate_phase in {"inventory", "deletion"}:
             interrupted.append(True)
             runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
@@ -749,13 +768,16 @@ def test_refresh_refuses_gate_interruptions_and_retries(
     assert len(snapshot_page(store, project).items) == 2
     completed = refresh(runtime, entity)
     assert completed["count"] == 1 + len(extra_urls) and completed["skipped_invalid_urls"] == 1
-    if gate_phase in {"damaged_state", "legacy_partial"}:
+    if gate_phase in {"damaged_state", "legacy_partial"} or provider_change:
         abandoned = marker.payload["building_generation"]
         assert all(
             not key.startswith((abandoned + ":").encode()) for key in _docs(db_uri, project, 103)
         )
     rows = snapshot_page(store, project).items
-    assert {doc.payload["item"]["url"] for doc in rows} == {URL, *extra_urls}
+    assert {doc.payload["item"]["url"] for doc in rows} == {
+        canonical_pr_url(retained_url),
+        *extra_urls,
+    }
     assert all(doc.payload["item"]["ticket_ids"] == [retained_ticket] for doc in rows)
     assert all(doc.payload["item"]["ticket_count"] == 1 for doc in rows)
     assert store.list_docs(project, "merged_prs_staging").raw_keys == ()
@@ -2240,6 +2262,145 @@ def test_merged_pr_cursor_races_and_rate_preserve_positions(
         assert read(limit=50)["next_cursor"] is None
         with pytest.raises(BetaRateLimitError):
             read(user="new@example.com")
+
+
+@pytest.mark.parametrize("finish_after_page", [False, True])
+def test_merged_pr_page_keeps_publication_and_gate_boundaries(
+    runtime: FactoryRuntime,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+    finish_after_page: bool,
+) -> None:
+    store, entity = runtime.beta, _project(runtime, project)
+    monkeypatch.setattr(store, "_gate", runtime.beta_open)
+    monkeypatch.setattr(pr_metrics, "time", SimpleNamespace(time=clock))
+    initial = refresh(runtime, entity)
+    _session(runtime, project, URL)
+    _session(runtime, project, URL + "8")
+    original_get, original_list, original_put = store.get_doc, store.list_docs, store.put_doc
+    paused, writes, finished = False, 0, False
+
+    def read(after: str | None = None, *, limit: int = 50) -> dict[str, Any]:
+        return pr_metrics.merged_pr_page(
+            store, project, None, lambda ids: ids, after=after, limit=limit
+        )
+
+    def get_doc(*args: Any, **kwargs: Any) -> Any:
+        nonlocal paused
+        doc = original_get(*args, **kwargs)
+        if args[1] == "merged_prs_refresh" and not paused:
+            paused = True
+            with pytest.raises(BetaRateLimitError, match="Interrupted refresh"):
+                refresh(runtime, entity)
+        return doc
+
+    def put_doc(*args: Any, **kwargs: Any) -> Any:
+        nonlocal writes
+        if args[1] == "merged_prs":
+            writes += 1
+            if writes == 2:
+                raise BetaRateLimitError("Interrupted refresh", retry_after_seconds=1)
+        return original_put(*args, **kwargs)
+
+    def list_docs(*args: Any, **kwargs: Any) -> Any:
+        nonlocal finished
+        page = original_list(*args, **kwargs)
+        if (
+            args[1] == "merged_prs"
+            and kwargs.get("prefix") == initial["generation"] + ":"
+            and paused
+            and finish_after_page
+            and not finished
+        ):
+            finished = True
+            completed = refresh(runtime, entity)
+            assert completed["complete"] is True
+            assert completed["refreshed_at"] == initial["refreshed_at"]
+        return page
+
+    # Publish after the captured marker, and optionally finish after its page.
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "get_doc", get_doc)
+        patch.setattr(store, "put_doc", put_doc)
+        patch.setattr(store, "list_docs", list_docs)
+        if finish_after_page:
+            with pytest.raises(BetaStoreError, match="Restart merged PR pagination"):
+                read()
+        else:
+            body = read()
+            assert body["items"] == [] and body["refresh"]["count"] == 0
+            assert body["refresh"]["generation"] == initial["generation"]
+            assert body["refresh"]["complete"] is True and body["refresh"]["building"] is True
+    assert paused
+    if finish_after_page:
+        assert finished
+        return
+    # The remaining continuation and gate scenarios run once, after recovery.
+    assert refresh(runtime, entity)["count"] == 2
+    first = read(limit=1)
+    assert len(first["items"]) == 1 and first["next_cursor"]
+    generation_a = first["refresh"]["generation"]
+    _session(runtime, project, URL + "9")
+    interrupted_scans: list[bool] = []
+
+    def rebuild_during_continuation(*args: Any, **kwargs: Any) -> Any:
+        page = original_list(*args, **kwargs)
+        if (
+            args[1] == "merged_prs"
+            and kwargs.get("prefix") == generation_a + ":"
+            and not interrupted_scans
+        ):
+            interrupted_scans.append(True)
+            for _ in range(10):
+                pr_metrics.refresh(runtime, entity)
+                pending = original_get(project, "merged_prs_refresh", "refresh")
+                if pending.payload.get("building"):
+                    break
+            assert (
+                pending.payload["complete"] is True
+                and pending.payload["generation"] == generation_a
+            )
+            assert pending.payload["building_generation"] != generation_a
+        return page
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "list_docs", rebuild_during_continuation)
+        continued = read(first["next_cursor"], limit=1)
+    assert interrupted_scans == [True]
+    assert continued["refresh"]["generation"] == generation_a
+    assert continued["refresh"]["complete"] is True and continued["refresh"]["building"] is True
+    assert len(continued["items"]) == 1 and continued["next_cursor"] is None
+    completed = refresh(runtime, entity)
+    assert completed["complete"] is True and completed["generation"] != generation_a
+    with pytest.raises(BetaStoreError, match="Restart merged PR pagination"):
+        read(first["next_cursor"], limit=1)
+    current = read()
+    assert len(current["items"]) == 3 and current["refresh"]["count"] == 3
+    assert current["refresh"]["generation"] == completed["generation"]
+    scans: list[bool] = []
+
+    def gate_off_during_scan(*args: Any, **kwargs: Any) -> Any:
+        scans.append(True)
+        runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
+        assert runtime.project(project) is not None and runtime.beta_open(project) is False
+        try:
+            with recorded_statements(engines=[store._engine]) as closed_statements:
+                try:
+                    return original_list(*args, **kwargs)
+                finally:
+                    assert closed_statements == []
+        finally:
+            runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
+            assert runtime.project(project) is not None and runtime.beta_open(project) is True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "list_docs", gate_off_during_scan)
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            read()
+    assert scans == [True]
+    recovered = read()
+    assert len(recovered["items"]) == 3 and recovered["refresh"] == current["refresh"]
 
 
 def test_refresh_reads_more_than_500_sessions_in_strict_batches(
