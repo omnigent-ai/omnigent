@@ -41,6 +41,7 @@ describe("isPathologicalText", () => {
     ["a link inside link text", `[[a](https://example.com)](${longUrl})`],
     ["link syntax that an entity breaks", `&#91;a](${longUrl})`],
     ["an unfinished long link", `[x](${longUrl}`],
+    ["a long link with empty text", `[](${longUrl})`],
     ["a link inside $$ math", `$$[a](${longUrl})$$`],
     ["a link inside \\( \\) math", `\\([a](${longUrl})\\)`],
     ["link syntax after \\[, which opens math", `\\[a](${longUrl})`],
