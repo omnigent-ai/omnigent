@@ -7,6 +7,7 @@ import {
   terminalSurfaceColors,
   terminalSurfaceStyle,
 } from "./terminalPalette";
+import { setEmbedRoot, setEmbedScopeRoot } from "./host";
 import { applyThemePalette, PALETTES } from "./themePalette";
 
 const NORD = PALETTES.find((palette) => palette.id === "nord")!;
@@ -91,6 +92,72 @@ describe("subscribeTerminalSurfaceColors", () => {
     applyThemePalette("dracula");
     await Promise.resolve();
     expect(listener).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("an observed palette", () => {
+  it("is read once between the theme's changes, and again after one", async () => {
+    const unsubscribe = subscribeTerminalSurfaceColors(() => {});
+    const reads = vi.spyOn(CSSStyleDeclaration.prototype, "getPropertyValue");
+    try {
+      applyCustomTheme(WARM);
+      applyThemePalette("custom");
+      await Promise.resolve();
+      const first = readTerminalSurfacePalette();
+      reads.mockClear();
+      expect(readTerminalSurfacePalette()).toBe(first);
+      expect(reads).not.toHaveBeenCalled();
+
+      applyCustomTheme({ ...WARM, tint: "#cfe3d4" });
+      await vi.waitFor(() => expect(readTerminalSurfacePalette()).not.toBe(first));
+    } finally {
+      reads.mockRestore();
+      unsubscribe();
+    }
+  });
+});
+
+describe("an embedded app's theme roots", () => {
+  afterEach(() => {
+    setEmbedRoot(null);
+    setEmbedScopeRoot(null);
+    document.body.replaceChildren();
+  });
+
+  it("follows the palette and custom colors on the scope root, until unsubscribed", async () => {
+    const scope = document.createElement("div");
+    const inner = document.createElement("div");
+    scope.append(inner);
+    document.body.append(scope);
+    setEmbedScopeRoot(scope);
+    setEmbedRoot(inner);
+    const listener = vi.fn();
+    const unsubscribe = subscribeTerminalSurfaceColors(listener);
+
+    applyThemePalette("nord");
+    await vi.waitFor(() => expect(listener).toHaveBeenCalled());
+    expect(scope).toHaveAttribute("data-theme", "nord");
+    expect(document.documentElement).not.toHaveAttribute("data-theme");
+    expect(readTerminalSurfacePalette().dark.background).toBe(NORD.tokens.dark.background);
+
+    const calls = listener.mock.calls.length;
+    applyCustomTheme(WARM);
+    applyThemePalette("custom");
+    await vi.waitFor(() => expect(listener.mock.calls.length).toBeGreaterThan(calls));
+    expect(scope.style.getPropertyValue("--custom-light-background")).not.toBe("");
+    expect(readTerminalSurfacePalette().light.background).toBe(
+      deriveCustomTheme(WARM).light.background,
+    );
+
+    unsubscribe();
+    const settled = listener.mock.calls.length;
+    applyThemePalette("dracula");
+    await Promise.resolve();
+    expect(listener).toHaveBeenCalledTimes(settled);
+    // Unobserved again, a read still sees the change.
+    expect(readTerminalSurfacePalette().dark.background).toBe(
+      PALETTES.find((palette) => palette.id === "dracula")!.tokens.dark.background,
+    );
   });
 });
 
