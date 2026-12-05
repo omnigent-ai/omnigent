@@ -256,6 +256,10 @@ export function FoldingSectionTabs<Id extends string>({
       onKeyDown={(event) => {
         if (movesFocus(event)) markFocusOrigin(false);
       }}
+      // A press on the control that already has focus moves none, so no focus event marks it.
+      onPointerDown={() => {
+        if (containerRef.current?.contains(document.activeElement)) markFocusOrigin(true);
+      }}
     >
       <SectionTabs
         tabs={tabs}

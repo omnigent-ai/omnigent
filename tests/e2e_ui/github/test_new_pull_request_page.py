@@ -363,6 +363,8 @@ def test_a_clicked_section_tab_draws_no_focus_ring_until_a_key_moves_focus(
     # Out of full screen and back, the narrower header may swap the tabs for a picker and back.
     page.keyboard.press("ControlOrMeta+Shift+F")
     expect(full_screen).to_have_attribute("aria-pressed", "false")
+    # The sidebar's own width folds the tabs into the picker, and focus moves with them.
+    expect(sidebar.get_by_role("combobox", name="Pull request section")).to_be_focused()
     page.keyboard.press("ControlOrMeta+Shift+F")
     expect(full_screen).to_have_attribute("aria-pressed", "true")
     expect(changes).to_be_focused()
@@ -379,6 +381,12 @@ def test_a_clicked_section_tab_draws_no_focus_ring_until_a_key_moves_focus(
     drawn = page.evaluate(_FOCUS_DRAWN)
     assert drawn["name"].startswith("tab Commits"), drawn
     assert (drawn["outline"], drawn["ring"]) == (True, True), drawn
+    # A click on the tab the keyboard focused moves no focus, yet makes it the pointer's.
+    sidebar.get_by_role("tab", name=re.compile(r"^Commits")).click()
+    page.keyboard.press("Escape")
+    page.wait_for_function("() => document.activeElement.getAnimations().length === 0")
+    drawn = page.evaluate(_FOCUS_DRAWN)
+    assert (drawn["outline"], drawn["ring"]) == (False, False), drawn
 
     # After a click elsewhere, focus ⌘K sends to a section is the keyboard's, and shows a ring.
     sidebar.get_by_text("1 commit", exact=True).click()

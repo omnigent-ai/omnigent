@@ -122,6 +122,18 @@ describe("FoldingSectionTabs' focus ring", () => {
     expect(pointerFocused(navigation)).toBe(true);
   });
 
+  it("draws none once the tab the keyboard focused is clicked, through Escape", () => {
+    const { navigation } = renderNavigation(false);
+    const changes = screen.getByRole("tab", { name: "Changes 30+" });
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    act(() => changes.focus());
+    expect(pointerFocused(navigation)).toBe(false);
+    // A click on the focused tab moves no focus, so no focus event can mark it.
+    fireEvent.pointerDown(changes);
+    fireEvent.keyDown(changes, { key: "Escape" });
+    expect(pointerFocused(navigation)).toBe(true);
+  });
+
   it("forgets the pointer once focus leaves the sections", () => {
     const { navigation } = renderNavigation(false);
     clickFocus(screen.getByRole("tab", { name: "Overview" }));
