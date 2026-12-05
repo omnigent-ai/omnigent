@@ -407,6 +407,18 @@ struct OmnigentWebView: UIViewRepresentable {
             method: "openServerSetup",
           });
         },
+        clearWidgetSnapshot() {
+          window.webkit.messageHandlers.omnigentNative.postMessage({
+            method: "clearWidgetSnapshot",
+          });
+        },
+        setWidgetSnapshot(snapshotJson) {
+          if (typeof snapshotJson !== "string") return;
+          window.webkit.messageHandlers.omnigentNative.postMessage({
+            method: "setWidgetSnapshot",
+            snapshot: snapshotJson,
+          });
+        },
       });
       window.webkit.messageHandlers.omnigentNative.postMessage({
         method: "requestKeyboardViewport",
@@ -468,6 +480,9 @@ struct OmnigentWebView: UIViewRepresentable {
     private var activationObserver: NSObjectProtocol?
     private var activationTask: Task<Void, Never>?
     private var reportedWorkspaceReady = false
+    /// Set once this document signs out: it may still hold the account's data, so its
+    /// later summaries are refused until the next page load.
+    private var widgetSnapshotsBlocked = false
 
     init(
       _ parent: OmnigentWebView, context: DatabricksWebContext? = nil,
@@ -1305,6 +1320,8 @@ struct OmnigentWebView: UIViewRepresentable {
         guard let enabled = body["enabled"] as? Bool else { return }
         webView?.scrollView.isScrollEnabled = enabled
       case "signOut":
+        widgetSnapshotsBlocked = true
+        WidgetSnapshotStore.shared.clear()
         requestSignOut()
       case "signOutOfServer":
         // The same sign-out as the native menu, for workspaces and native-OIDC servers.
@@ -1313,6 +1330,8 @@ struct OmnigentWebView: UIViewRepresentable {
           return
         }
         parent.model.emitSignOutResult(true)
+        widgetSnapshotsBlocked = true
+        WidgetSnapshotStore.shared.clear()
         signOut()
       case "setColorScheme":
         guard let scheme = body["scheme"] as? String,
@@ -1345,6 +1364,19 @@ struct OmnigentWebView: UIViewRepresentable {
         parent.requestSwitchServer(urlString)
       case "openServerSetup":
         parent.openServerSetup()
+      case "setWidgetSnapshot":
+        // Stamped with the pinned origin, never one the page names, so a widget
+        // only ever links back to the server that produced its summary. Only the
+        // saved server's page may write: a page still open after a sign-out or a
+        // switch to another server must not put its account back on the widgets.
+        guard !widgetSnapshotsBlocked, let snapshot = body["snapshot"] as? String,
+          let pinnedOrigin,
+          parent.settings.serverURL.flatMap(URL.init(string:))?.omnigentOrigin == pinnedOrigin
+        else { return }
+        WidgetSnapshotStore.shared.accept(json: snapshot, origin: pinnedOrigin)
+      case "clearWidgetSnapshot":
+        widgetSnapshotsBlocked = true
+        WidgetSnapshotStore.shared.clear()
       case "setViewMode":
         markWorkspaceReady()
         let mode: WebViewMode = (body["mode"] as? String) == "terminal" ? .terminal : .chat
@@ -1416,6 +1448,7 @@ struct OmnigentWebView: UIViewRepresentable {
       guard isCurrent(webView) else { return }
       // Failed or cancelled provisional loads leave the old document's lock intact.
       webView.scrollView.isScrollEnabled = true
+      widgetSnapshotsBlocked = false
       guard webStore == nil || workspaceSession != nil else { return }
       if let url = webView.url, !acceptWorkspaceNavigation(url, in: webView) { return }
       if let session = workspaceSession, let url = webView.url,
