@@ -47,6 +47,7 @@ from websockets.frames import Close
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.transports.ws_tunnel.frames import (
+    WS_CHANNEL_QUEUE_MAXSIZE,
     WSCloseFrame,
     WSFrame,
     WSOpenFrame,
@@ -97,14 +98,18 @@ class RunnerRuntimeSupportWSError(RuntimeError):
         self.code = code
 
 
-# Match the runner-side WS attach path that
-# ``attach_terminal_by_resource_id`` constructs:
+# Match the runner-side WS attach paths that the server routes
+# construct:
 #   ``/v1/sessions/{conv}/resources/terminals/{terminal_id}/attach``
+#   ``/v1/sessions/{conv}/resources/ports/{port}/connect``
 #
 # ``session_id`` and ``conversation_id`` are the same identifier by
 # construction, so the captured value feeds
 # ``router.client_for_existing_conversation()``.
-_RUNNER_PATH_RE = re.compile(r"^/v1/sessions/(?P<conv>[^/?]+)/resources/terminals/[^/?]+/attach")
+_RUNNER_PATH_RE = re.compile(
+    r"^/v1/sessions/(?P<conv>[^/?]+)/resources/"
+    r"(?:terminals/[^/?]+/attach|ports/[^/?]+/connect)"
+)
 
 
 @dataclass(frozen=True)
@@ -204,10 +209,15 @@ def make_tunnel_ws_factory(
             raise RunnerUnavailableWSError(
                 f"runner {routed.runner_id!r} is offline for conversation {conversation_id!r}"
             )
+        # Port-forward channels get a bounded inbound queue so a
+        # page load cannot fill server memory; terminal attach
+        # keeps its historical unbounded queue.
+        queue_maxsize = WS_CHANNEL_QUEUE_MAXSIZE if "/resources/ports/" in runner_path else None
         return _TunneledWSConn(
             registry=registry,
             session=session,
             runner_path=runner_path,
+            queue_maxsize=queue_maxsize,
         )
 
     return factory
@@ -230,10 +240,12 @@ class _TunneledWSConn:
         registry: TunnelRegistry,
         session: RunnerSession,
         runner_path: str,
+        queue_maxsize: int | None = None,
     ) -> None:
         self._registry = registry
         self._session = session
         self._runner_path = runner_path
+        self._queue_maxsize = queue_maxsize
         self._ch_id: str = ""
         self._state: WSChannelState | None = None
         self._closed_locally = False
@@ -250,6 +262,7 @@ class _TunneledWSConn:
                 self._session.runner_id,
                 self._ch_id,
                 session=self._session,
+                max_queue_size=self._queue_maxsize,
             )
         except KeyError as exc:
             raise ConnectionError(
@@ -313,6 +326,10 @@ class _TunneledWSConn:
             tunnel itself aborts.
         """
         assert self._state is not None, "recv() called before __aenter__"
+        # A bounded channel that overflowed closes once its queued
+        # items are drained, so no delivered bytes are dropped.
+        if self._state.overflowed and self._state.inbound_queue.empty():
+            raise _connection_closed(1013, "channel queue full")
         item = await self._state.inbound_queue.get()
         if item is None:
             raise _connection_closed(1006, "tunnel aborted")

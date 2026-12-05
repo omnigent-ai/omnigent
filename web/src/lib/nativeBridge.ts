@@ -269,6 +269,25 @@ interface ElectronDesktopApi extends NativeShellApi, CodeHostDesktopApi {
     serverUrl: string,
     hostId: string,
   ) => Promise<TrustedRemoteHostsResult>;
+  /**
+   * Forward a session sandbox's loopback port to this machine; absent on
+   * older shells. The main process binds the local listener and dials the
+   * server relay — the renderer only names the session, port, host, and
+   * relay URL, which the main process re-validates.
+   */
+  portForward?: {
+    start: (args: PortForwardStartArgs) => Promise<PortForwardResult>;
+    stop: (id: string) => Promise<PortForwardResult>;
+    list: () => Promise<PortForwardListResult>;
+    stopForSession: (sessionId: string) => Promise<PortForwardResult>;
+    onChanged: (callback: (forwards: PortForwardState[]) => void) => () => void;
+    /**
+     * List the loopback ports listening in a session's sandbox; absent
+     * on older shells. Callers must optional-chain: a missing method
+     * means no discovery in this shell, not no forwarding.
+     */
+    listListeningPorts?: (sessionId: string) => Promise<PortForwardListeningPortsResult>;
+  };
   /** Connect the user's Arca instance to the window's server as a host. */
   connectArcaHost?: () => Promise<ArcaConnectResult>;
   /** Connect a machine the user reaches over SSH; absent on Windows and older shells. */
@@ -652,6 +671,8 @@ export interface DesktopFeatures extends CodeHostDesktopFeatures {
   sshLocalhostPreview?: boolean;
   /** Shell can ask to trust a remote host for localhost previews. */
   trustedRemoteLocalhostPreview?: boolean;
+  /** Shell can forward a session sandbox's loopback port to this machine. */
+  portForwarding?: boolean;
   /** This shell can show the floating New Agent panel (macOS). */
   floatingComposer?: boolean;
   /** This shell's shortcut calls take the "floatingComposer" id (macOS). */
@@ -690,6 +711,57 @@ export interface TrustedRemoteHostsResult {
   hosts?: TrustedRemoteHost[];
   added?: boolean;
   removed?: boolean;
+}
+
+/** One desktop-side port forward: a sandbox loopback port on this machine. */
+export interface PortForwardState {
+  id: string;
+  sessionId: string;
+  hostId: string;
+  /** The port on the sandbox loopback. */
+  remotePort: number;
+  /** The port bound on this machine; may differ when the requested one was busy. */
+  localPort: number;
+  status: "starting" | "active" | "error";
+  /** Whether a dev server answered the last relay dial. */
+  listening: boolean;
+  error?: string | null;
+  /** Relay WebSockets open right now (one per connected local client). */
+  connections: number;
+  startedAt: number;
+}
+
+/** Arguments the renderer passes the shell to start a forward. */
+export interface PortForwardStartArgs {
+  sessionId: string;
+  hostId: string;
+  remotePort: number;
+  /** Fully-qualified relay URL; the main process re-validates it. */
+  relayUrl: string;
+}
+
+/** Result of a port-forward start / stop call. */
+export interface PortForwardResult {
+  ok: boolean;
+  error?: string;
+  /** The session's host isn't trusted yet — offer the trust action. */
+  needsTrust?: boolean;
+  forward?: PortForwardState;
+  stopped?: boolean;
+}
+
+/** Result of listing port forwards. */
+export interface PortForwardListResult {
+  ok: boolean;
+  error?: string;
+  forwards?: PortForwardState[];
+}
+
+/** Result of listing a session's listening loopback ports. */
+export interface PortForwardListeningPortsResult {
+  ok: boolean;
+  error?: string;
+  ports?: number[];
 }
 
 /** This machine's identity, read from local config (fast — no subprocess). */
@@ -1791,6 +1863,49 @@ export function trustedRemoteHostsBridge(): {
     add: (serverUrl, hostId) => electron.addTrustedRemoteHost!(serverUrl, hostId),
     remove: (serverUrl, hostId) => electron.removeTrustedRemoteHost!(serverUrl, hostId),
   };
+}
+
+/**
+ * The port-forward bridge, or null outside the shell / on shells too old
+ * to offer it. Callers must optional-chain and gate on the `portForwarding`
+ * desktop feature; a missing bridge means no forwarding in this shell.
+ * `listListeningPorts` is optional: shells that predate discovery still
+ * forward ports, they just cannot list listening ones.
+ */
+export function portForwardBridge(): {
+  start: (args: PortForwardStartArgs) => Promise<PortForwardResult>;
+  stop: (id: string) => Promise<PortForwardResult>;
+  list: () => Promise<PortForwardListResult>;
+  stopForSession: (sessionId: string) => Promise<PortForwardResult>;
+  onChanged: (callback: (forwards: PortForwardState[]) => void) => () => void;
+  listListeningPorts?: (sessionId: string) => Promise<PortForwardListeningPortsResult>;
+} | null {
+  const electron = electronApi();
+  if (
+    !electron?.portForward?.start ||
+    !electron?.portForward?.stop ||
+    !electron?.portForward?.list ||
+    !electron?.portForward?.stopForSession ||
+    !electron?.portForward?.onChanged
+  ) {
+    return null;
+  }
+  const bridge = electron.portForward;
+  return {
+    start: (args) => bridge.start(args),
+    stop: (id) => bridge.stop(id),
+    list: () => bridge.list(),
+    stopForSession: (sessionId) => bridge.stopForSession(sessionId),
+    onChanged: (callback) => bridge.onChanged(callback),
+    ...(bridge.listListeningPorts
+      ? { listListeningPorts: (sessionId) => bridge.listListeningPorts!(sessionId) }
+      : {}),
+  };
+}
+
+/** True when the desktop shell can forward a session's sandbox ports. */
+export function supportsPortForward(): boolean {
+  return portForwardBridge() !== null;
 }
 
 /** Whether this desktop shell can connect the user's Arca instance as a host. */

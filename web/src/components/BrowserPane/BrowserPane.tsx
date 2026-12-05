@@ -19,6 +19,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   CookieIcon,
+  PlugIcon,
   RotateCwIcon,
   SquareDashedMousePointerIcon,
   WrenchIcon,
@@ -54,6 +55,7 @@ import {
   getDesktopFeatures,
   supportsBrowser,
   supportsDesktopCommands,
+  supportsPortForward,
   type BrowserHostOptions,
   type ChromeCookieImportResult,
   type ChromeCookiePreviewResult,
@@ -67,6 +69,7 @@ import { previewHostOptions, withPreviewHostRetry } from "@/lib/previewHostOptio
 import { cn } from "@/lib/utils";
 // Say when the tab's page is open in another desktop window.
 import { OpenElsewhereHint } from "@/components/BrowserPane/agentTools/OpenElsewhereHint";
+import { PortForwardPanel } from "@/components/BrowserPane/agentTools/PortForwardPanel";
 import {
   DesktopDesignTools,
   useHasDesktopDesignTools,
@@ -402,42 +405,56 @@ export function BrowserPane({
 
   // ── Toolbar handlers ─────────────────────────────────────────────────────
 
-  // Submit the URL bar. Normalize the typed value (add scheme) and reuse the
-  // relay's own navigate path with force:true so it reloads even if the typed
-  // URL matches the current one (explicit "go there" intent).
+  // Navigate the embedded view to an explicit URL (address bar or a
+  // forwarded port's Open button). The relay's own navigate path with
+  // force:true reloads even if the URL matches the current one (explicit
+  // "go there" intent).
+  const navigateToUrl = useCallback(
+    (navUrl: string) => {
+      const bridge = getBridge();
+      if (!bridge?.browserOpenOrNavigate) return;
+      setNavigationError(null);
+      const sequence = ++submitSequenceRef.current;
+      void fetchSessionHostId(browserViewOwnerId(conversationId))
+        .then(async (hostId) => {
+          const options = await previewHostOptions(hostId, navUrl);
+          return withPreviewHostRetry(
+            browserViewOwnerId(conversationId),
+            hostId,
+            async (retryOptions) => {
+              if (sequence !== submitSequenceRef.current) return null;
+              return bridge.browserOpenOrNavigate!(conversationId, navUrl, undefined, {
+                force: true,
+                ...options,
+                ...retryOptions,
+              });
+            },
+          );
+        })
+        .then((result) => {
+          if (!result || sequence !== submitSequenceRef.current) return;
+          if (result.ok) setCurrentUrl(navUrl);
+          else setNavigationError(result.error ?? "Unable to open this page.");
+        })
+        .catch(() => {
+          if (sequence === submitSequenceRef.current)
+            setNavigationError("Unable to open this page.");
+        });
+    },
+    [conversationId],
+  );
+
+  // Submit the URL bar. Normalize the typed value (add scheme) and reuse
+  // navigateToUrl.
   const submitUrl = useCallback(() => {
-    const bridge = getBridge();
-    if (!bridge?.browserOpenOrNavigate) return;
     const raw = currentUrl.trim();
     if (!raw) return;
-    const navUrl = normalizeTypedUrl(raw);
-    setNavigationError(null);
-    const sequence = ++submitSequenceRef.current;
-    void fetchSessionHostId(browserViewOwnerId(conversationId))
-      .then(async (hostId) => {
-        const options = await previewHostOptions(hostId, navUrl);
-        return withPreviewHostRetry(
-          browserViewOwnerId(conversationId),
-          hostId,
-          async (retryOptions) => {
-            if (sequence !== submitSequenceRef.current) return null;
-            return bridge.browserOpenOrNavigate!(conversationId, navUrl, undefined, {
-              force: true,
-              ...options,
-              ...retryOptions,
-            });
-          },
-        );
-      })
-      .then((result) => {
-        if (!result || sequence !== submitSequenceRef.current) return;
-        if (result.ok) setCurrentUrl(navUrl);
-        else setNavigationError(result.error ?? "Unable to open this page.");
-      })
-      .catch(() => {
-        if (sequence === submitSequenceRef.current) setNavigationError("Unable to open this page.");
-      });
-  }, [conversationId, currentUrl]);
+    navigateToUrl(normalizeTypedUrl(raw));
+  }, [currentUrl, navigateToUrl]);
+
+  // Forwarded-ports panel toggle; the shell gates the button itself.
+  const [showPorts, setShowPorts] = useState(false);
+  const portForwardSupported = supportsPortForward();
 
   const handleBack = useCallback(() => {
     const bridge = getBridge();
@@ -863,6 +880,21 @@ export function BrowserPane({
         >
           <WrenchIcon className="size-4" />
         </button>
+        {portForwardSupported && (
+          <button
+            type="button"
+            onClick={() => setShowPorts((shown) => !shown)}
+            aria-label={showPorts ? "Hide forwarded ports" : "Show forwarded ports"}
+            aria-pressed={showPorts}
+            title="Forward a port from this session's sandbox to this computer"
+            className={cn(
+              "flex size-6 items-center justify-center rounded text-foreground hover:bg-muted disabled:pointer-events-none disabled:opacity-40",
+              showPorts && "bg-primary/15 text-primary hover:bg-primary/20",
+            )}
+          >
+            <PlugIcon className="size-4" />
+          </button>
+        )}
         {cookieImportSupported && (
           <button
             type="button"
@@ -902,6 +934,9 @@ export function BrowserPane({
           <SquareDashedMousePointerIcon className="size-4" />
         </button>
       </div>
+      {showPorts && portForwardSupported && (
+        <PortForwardPanel conversationId={conversationId} onOpenUrl={navigateToUrl} />
+      )}
       {navigationError && (
         <div role="alert" className="px-2 py-1 text-destructive text-xs">
           {navigationError}

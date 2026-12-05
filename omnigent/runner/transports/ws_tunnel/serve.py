@@ -51,6 +51,7 @@ from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispa
 from omnigent.runner.transports.ws_tunnel.frames import (
     EVENT_INGEST_CAPABILITY,
     RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
+    WS_CHANNEL_QUEUE_MAXSIZE,
     EventAckFrame,
     EventReadyFrame,
     HelloFrame,
@@ -1790,7 +1791,15 @@ async def _handle_tunnel_frame(
     elif isinstance(frame, WSOpenFrame):
         if on_activity is not None:
             on_activity()
-        opened_channel = _RunnerWSChannel(ch_id=frame.ch_id, send_text=send_text)
+        # Port-forward channels get a bounded inbound queue so a
+        # page load cannot fill runner memory; terminal attach
+        # keeps its historical unbounded queue.
+        max_queue_size = WS_CHANNEL_QUEUE_MAXSIZE if _is_port_forward_path(frame.path) else None
+        opened_channel = _RunnerWSChannel(
+            ch_id=frame.ch_id,
+            send_text=send_text,
+            max_queue_size=max_queue_size,
+        )
         ws_channels[frame.ch_id] = opened_channel
         opened_channel.task = asyncio.create_task(
             _dispatch_ws_via_asgi(app, frame, opened_channel),
@@ -1809,7 +1818,7 @@ async def _handle_tunnel_frame(
             )
             return
         if frame.encoding == "utf-8":
-            active_channel.inbound.put_nowait(("text", frame.data))
+            _enqueue_ws_inbound(active_channel, ("text", frame.data))
         elif frame.encoding == "base64":
             try:
                 decoded = base64.b64decode(frame.data, validate=True)
@@ -1820,7 +1829,7 @@ async def _handle_tunnel_frame(
                     extra={"session_id": runner_primary_session_id()},
                 )
                 return
-            active_channel.inbound.put_nowait(("bytes", decoded))
+            _enqueue_ws_inbound(active_channel, ("bytes", decoded))
         else:
             _logger.warning(
                 "runner: dropping ws.frame with unknown encoding %r",
@@ -1833,7 +1842,45 @@ async def _handle_tunnel_frame(
         closing_channel = ws_channels.get(frame.ch_id)
         if closing_channel is None:
             return
-        closing_channel.inbound.put_nowait(("close", (frame.code, frame.reason)))
+        _enqueue_ws_inbound(closing_channel, ("close", (frame.code, frame.reason)))
+
+
+def _is_port_forward_path(path: str) -> bool:
+    """Whether a tunneled WS path is the loopback port-forward route."""
+    parts = path.split("?", 1)[0].split("/")
+    return (
+        len(parts) == 8
+        and parts[1] == "v1"
+        and parts[2] == "sessions"
+        and bool(parts[3])
+        and parts[4] == "resources"
+        and parts[5] == "ports"
+        and bool(parts[6])
+        and parts[7] == "connect"
+    )
+
+
+def _enqueue_ws_inbound(
+    channel: _RunnerWSChannel,
+    item: tuple[str, object],
+) -> None:
+    """Push one item onto a runner-side channel, closing it when full.
+
+    A full bounded queue (port-forward channels only) cancels the
+    channel's dispatch task, which surfaces a close to the peer,
+    instead of silently dropping bytes or growing without bound.
+    Unbounded channels never hit the full branch.
+    """
+    try:
+        channel.inbound.put_nowait(item)
+    except asyncio.QueueFull:
+        _logger.warning(
+            "runner ws-channel %s inbound queue full; closing forward",
+            channel.ch_id,
+            extra={"session_id": runner_primary_session_id()},
+        )
+        if channel.task is not None:
+            channel.task.cancel()
 
 
 def _keep_warm_for_pong(report_keep_warm: Callable[[], bool] | None) -> bool | None:
@@ -1878,6 +1925,7 @@ class _RunnerWSChannel:
         *,
         ch_id: str,
         send_text: Callable[[str], Awaitable[None]],
+        max_queue_size: int | None = None,
     ) -> None:
         self.ch_id = ch_id
         self.send_text = send_text
@@ -1885,7 +1933,10 @@ class _RunnerWSChannel:
         #   ("text", str)             — server-to-runner text frame
         #   ("bytes", bytes)          — server-to-runner binary frame
         #   ("close", (code, reason)) — server-to-runner ws.close
-        self.inbound: asyncio.Queue[tuple[str, object]] = asyncio.Queue()
+        self.inbound: asyncio.Queue[tuple[str, object]] = asyncio.Queue(
+            maxsize=max_queue_size or 0
+        )
+        self.max_queue_size = max_queue_size
         self.task: asyncio.Task[None] | None = None
         # Set once the runner-side ASGI app has accepted the WS
         # handshake. Used to know whether we still need to surface
