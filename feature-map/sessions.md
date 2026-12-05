@@ -176,8 +176,9 @@ the header menu), and each place is a separate entry point.
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
   tickets. **Edit title**, **Edit description** and **Add description** enter the
-  chosen field; **Save** keeps refused input for retry, and **Cancel** leaves the
-  comment draft alone. Inline edits resume after closing/reopening the ticket,
+  chosen field; **Save** keeps refused input for retry. Press **Escape** or choose
+  **Cancel** to discard inline edits and keep the comment draft. Inline edits
+  resume after closing/reopening the ticket,
   and a pending save stays disabled through a remount. Expansion preserves input
   and focus. Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
@@ -351,6 +352,9 @@ the header menu), and each place is a separate entry point.
   Closing the dialog mid-clone keeps the clone running: a toast reports it
   (with **Open** on success), and reopening the dialog shows it again.
   Dismissing that toast stops tracking the clone, so a new one can start.
+  A fork bound to another host or directory than its source tells its native
+  agent at launch that the source's uncommitted and local-only files stayed
+  behind, so it doesn't debug their absence.
 - `fork-custom-agent`: switch to one of your custom agents (installed, imported,
   or discovered from an existing session), as well as to a built-in agent; the
   fork uses the chosen agent.

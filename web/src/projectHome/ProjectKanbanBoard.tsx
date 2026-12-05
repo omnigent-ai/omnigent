@@ -37,7 +37,6 @@ import {
   SendHorizontalIcon,
   type LucideIcon,
 } from "lucide-react";
-import { RunningDot } from "@/components/RunningDot";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -68,7 +67,7 @@ import {
 import { useViewerId } from "@/hooks/useViewerId";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { fetchLastAssistantMessage, leadingSentences } from "@/lib/lastAssistantText";
+import { fetchPreviousAssistantMessage, leadingSentences } from "@/lib/lastAssistantText";
 import { Link } from "@/lib/routing";
 import { hasSessionDraft, useSessionDraftIds } from "@/lib/sessionDrafts";
 import { isSessionStoppable } from "@/lib/sessionStop";
@@ -632,14 +631,25 @@ function KanbanCardMenu({
  * per finished turn; a running turn keeps showing the previous response.
  */
 function useLastResponsePreview(conversation: Conversation): string | undefined {
+  // Keep the reply already shown when a refetch fails or finds none.
+  const lastShownRef = useRef<string | null>(null);
+  // Completion can leave updated_at untouched (whole-second timestamps), so
+  // the running flag keys the refetch that picks up the turn's final reply.
+  const running = conversation.status === "running";
   const { data } = useQuery({
-    queryKey: ["kanban-last-response", conversation.id, conversation.updated_at],
-    queryFn: async () => (await fetchLastAssistantMessage(conversation.id)) ?? null,
-    enabled: conversation.status !== "running",
+    queryKey: ["kanban-last-response", conversation.id, conversation.updated_at, running],
+    queryFn: async () => (await fetchPreviousAssistantMessage(conversation.id)) ?? null,
     staleTime: Infinity,
     placeholderData: keepPreviousData,
   });
-  return data ? leadingSentences(data, RESPONSE_PREVIEW_SENTENCES) : undefined;
+  // Retain only what this card observed: a late response for a superseded key
+  // reaches the cache but never this observer's data, so it can neither be
+  // displayed nor kept as the fallback.
+  useEffect(() => {
+    if (data !== undefined && data !== null) lastShownRef.current = data;
+  }, [data]);
+  const retained = data ?? lastShownRef.current;
+  return retained ? leadingSentences(retained, RESPONSE_PREVIEW_SENTENCES) : undefined;
 }
 
 export function KanbanCardBody({
@@ -664,8 +674,6 @@ export function KanbanCardBody({
     getSessionState(conversation),
     showsUnreadFor(conversation, isUnseen(conversation)),
   );
-  // Background work alone keeps the badge and the last reply, not the working spinner.
-  const working = state?.kind === "running" && !state.background;
   const nestedCount = members.length - 1;
   const responsePreview = useLastResponsePreview(conversation);
   const show = useOptionalSidebarShow();
@@ -738,7 +746,7 @@ export function KanbanCardBody({
         <span className="min-w-0 flex-1 truncate font-medium">
           {conversationDisplayLabel(conversation)}
         </span>
-        {state && !working && !(hideAwaitingTag && state.kind === "awaiting") && (
+        {state && !(hideAwaitingTag && state.kind === "awaiting") && (
           <span
             className={cn(
               "flex shrink-0",
@@ -752,21 +760,10 @@ export function KanbanCardBody({
       </div>
       {/* Always two lines tall, so every card keeps one shape. */}
       <div className="h-[2lh] text-sm text-muted-foreground">
-        {working ? (
-          <span
-            role="status"
-            aria-label="Working"
-            data-testid="kanban-card-working"
-            className="flex h-full items-center"
-          >
-            <RunningDot className="size-4" />
-          </span>
-        ) : (
-          responsePreview && (
-            <p data-testid="kanban-card-response" className="line-clamp-2">
-              {responsePreview}
-            </p>
-          )
+        {responsePreview && (
+          <p data-testid="kanban-card-response" className="line-clamp-2">
+            {responsePreview}
+          </p>
         )}
       </div>
       <div

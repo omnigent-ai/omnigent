@@ -42,7 +42,9 @@ describe("inline ticket edit presentation", () => {
     const options = { ...props(), value: "Draft title" };
     const view = render(<FactoryTicketTitle {...options} />);
     expect(screen.getByRole("heading", { name: options.title })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Edit title" }));
+    const entry = screen.getByRole("button", { name: `Edit title: ${options.title}` });
+    expect(entry).toHaveTextContent(options.title);
+    fireEvent.click(entry);
     expect(options.onStart).toHaveBeenCalledWith("title");
     view.rerender(<FactoryTicketTitle {...options} canEdit={false} editing />);
     expect(screen.getByRole("heading", { name: options.title })).toBeVisible();

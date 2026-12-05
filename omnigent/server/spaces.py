@@ -15,6 +15,7 @@ Errors use the space error shape the web app and the sandboxed frame read:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -24,7 +25,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse, Response
 
+from omnigent.debug_logging import add_audit_attrs, mark_request_audit_suppressed
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access
@@ -44,8 +47,10 @@ from omnigent.spaces.access import (
 )
 from omnigent.spaces.actions import ACTION_STATES
 from omnigent.spaces.constraints import ConstraintViolation
+from omnigent.spaces.documents import WriteOutcome
 from omnigent.spaces.progress import SessionStateReader
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer, canonical_bytes
+from omnigent.spaces.telemetry import note
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore, space_sharing_unsupported
 from omnigent.stores.space_store import (
@@ -56,6 +61,18 @@ from omnigent.stores.space_store import (
     NotFound,
     SpaceStore,
 )
+from omnigent.telemetry import emit as _tel_emit
+from omnigent.telemetry.anon import current_anon_user_id as _tel_current_anon_user_id
+from omnigent.telemetry.events import (
+    SpaceActionRequestedEvent as _TelSpaceActionRequestedEvent,
+)
+from omnigent.telemetry.events import (
+    SpaceCreatedEvent as _TelSpaceCreatedEvent,
+)
+from omnigent.telemetry.events import (
+    SpaceRevisionPublishedEvent as _TelSpaceRevisionPublishedEvent,
+)
+from omnigent.telemetry.installation_id import get_installation_id as _get_installation_id
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
@@ -163,6 +180,8 @@ def space_failure(error: Exception, request_id: str | None = None) -> JSONRespon
         )
     else:
         code, message, status = "INVALID_ARGUMENT", "The request is invalid", 400
+    reason = details.get("reason") if details else None
+    note(space_error_code=code, space_error_reason=reason if isinstance(reason, str) else None)
     payload: dict[str, Any] = {"code": code, "message": message, "request_id": request_id}
     if details:
         payload["details"] = details
@@ -197,6 +216,10 @@ class _SpaceRoute(APIRoute):
         async def guarded(request: Request) -> Response:
             if not spaces_enabled(request.app.state):
                 return space_failure(SpaceError("NOT_FOUND", "Not found", 404))
+            note(
+                space_caller=_caller(request),
+                space_id=request.path_params.get("app_id") or request.path_params.get("space_id"),
+            )
             try:
                 response = await original(request)
             except _SPACE_ERRORS as exc:
@@ -244,6 +267,30 @@ def viewer_can_read_session(
         )
     except (OmnigentError, ValueError):
         return False
+
+
+def _caller(request: Request) -> str:
+    """``agent`` for a call from an agent's runner, else ``viewer``."""
+    return "agent" if ORCHESTRATION_SOURCE_HEADER in request.headers else "viewer"
+
+
+def _emit_space_event(make_event: Callable[[str | None, str | None], Any]) -> None:
+    """Emit an anonymous Space event; telemetry never fails the request."""
+    with contextlib.suppress(Exception):  # Telemetry must never fail a request.
+        _tel_emit(make_event(_get_installation_id(), _tel_current_anon_user_id()))
+
+
+def _bind_agent_source_session(request: Request) -> None:
+    """Make an agent call's source session the audit row's session."""
+    raw = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+    if raw is None:
+        return
+    # Only a UUID is recorded: the header is untrusted text in single-user mode.
+    try:
+        session_id = uuid_to_bytes(raw.strip()).hex()
+    except InvalidUuidError:
+        return
+    add_audit_attrs(session_id=session_id)
 
 
 def _limit(request: Request, default: int) -> int:
@@ -357,6 +404,7 @@ def create_spaces_router(
                 conversation_store,
                 permission_store,
             )
+            _bind_agent_source_session(request)
             service = SpaceService(
                 space_store,
                 space_access,
@@ -404,6 +452,15 @@ def create_spaces_router(
             request,
             lambda service: service.create(body.get("name"), body.get("description")),
         )
+        draft = result.get("draft")
+        note(space_id=result.get("id"), space_draft=draft is not None)
+        # Every unbuilt space is a draft; only one given a build description counts as drafted.
+        source = "draft" if draft and draft.get("description") else "blank"
+        _emit_space_event(
+            lambda installation_id, anon: _TelSpaceCreatedEvent(
+                installation_id=installation_id, anon_user_id=anon, source=source
+            )
+        )
         return _json(result, 201)
 
     # Before ``/spaces/{app_id}``, which would otherwise match these.
@@ -443,6 +500,12 @@ def create_spaces_router(
         _require_template_sharing(request)
         body = await _body(request)
         result = await run(request, lambda service: service.use_template(template_id, body))
+        note(space_id=result.get("id"))
+        _emit_space_event(
+            lambda installation_id, anon: _TelSpaceCreatedEvent(
+                installation_id=installation_id, anon_user_id=anon, source="template"
+            )
+        )
         return _json(result, 201)
 
     _SHELF_PARAMETERS = [
@@ -544,6 +607,12 @@ def create_spaces_router(
         records. Answers the copy with 201."""
         body = await _body(request)
         result = await run(request, lambda service: service.copy(app_id, body))
+        note(space_id=result.get("id"))
+        _emit_space_event(
+            lambda installation_id, anon: _TelSpaceCreatedEvent(
+                installation_id=installation_id, anon_user_id=anon, source="copy"
+            )
+        )
         return _json(result, 201)
 
     @router.put(
@@ -591,7 +660,18 @@ def create_spaces_router(
     async def publish(app_id: str, request: Request) -> Response:
         """Publish ``{"revision_id", "if_version"}``; answers the space."""
         body = await _body(request)
-        return _json(await run(request, lambda service: service.publish(app_id, body)))
+        outcome = WriteOutcome()
+        result = await run(request, lambda service: service.publish(app_id, body, outcome=outcome))
+        # A replay of an earlier identical publish publishes nothing new.
+        if outcome.created:
+            kind = "first" if body.get("if_version") is None else "republish"
+            note(space_publish_kind=kind)
+            _emit_space_event(
+                lambda installation_id, anon: _TelSpaceRevisionPublishedEvent(
+                    installation_id=installation_id, anon_user_id=anon, kind=kind
+                )
+            )
+        return _json(result)
 
     @router.get(
         "/spaces/{app_id}/comments",
@@ -629,6 +709,7 @@ def create_spaces_router(
     async def update_comment(app_id: str, comment_id: str, request: Request) -> Response:
         """Change a comment's ``body`` (its author) or ``status``."""
         body = await _body(request)
+        note(space_comment_status=body.get("status"))
         return _json(
             await run(request, lambda service: service.update_comment(app_id, comment_id, body))
         )
@@ -688,7 +769,24 @@ def create_spaces_router(
         """Queue ``{"action", "params", "operation_id"}``; 201, or 200 when it joined an
         open request for the same action (``"merged": true``)."""
         body = await _body(request, MAX_RPC_BYTES)
-        result = await run(request, lambda service: service.request_action(app_id, body))
+        outcome = WriteOutcome()
+        result = await run(
+            request, lambda service: service.request_action(app_id, body, outcome=outcome)
+        )
+        note(
+            space_action_id=result.get("id"),
+            space_merged=bool(result.get("merged")),
+            space_delivered=bool(result.get("delivered")),
+            space_action_created=outcome.created,
+        )
+        # A retry or a join of an open action does not count as a new request.
+        if outcome.created:
+            caller = _caller(request)
+            _emit_space_event(
+                lambda installation_id, anon: _TelSpaceActionRequestedEvent(
+                    installation_id=installation_id, anon_user_id=anon, caller=caller
+                )
+            )
         return _json(result, 200 if result.get("merged") else 201)
 
     # Before ``/spaces/{app_id}/actions/{action_id}/...``.
@@ -696,7 +794,10 @@ def create_spaces_router(
     async def action_progress(app_id: str, request: Request) -> Response:
         """Progress of ``?ids=a,b``, or of the caller's open actions without ids."""
         ids = [value for value in request.query_params.get("ids", "").split(",") if value]
-        return _json(await run(request, lambda service: service.action_progress(app_id, ids)))
+        result = await run(request, lambda service: service.action_progress(app_id, ids))
+        # A successful poll adds no row; a failed one still logs (its end row is kept).
+        mark_request_audit_suppressed()
+        return _json(result)
 
     @router.patch(
         "/spaces/{app_id}/actions/{action_id}",
@@ -717,6 +818,7 @@ def create_spaces_router(
         """Record ``state``, ``summary`` or ``session_id`` with ``if_version`` and
         ``operation_id``."""
         body = await _body(request, MAX_RPC_BYTES)
+        note(space_action_id=action_id)
         return _json(
             await run(
                 request, lambda service: service.update_action(app_id, {**body, "id": action_id})
@@ -730,6 +832,7 @@ def create_spaces_router(
     async def record_delivery(app_id: str, action_id: str, request: Request) -> Response:
         """Record that the web app posted the action into ``{"session_id"}``."""
         body = await _body(request, MAX_RPC_BYTES)
+        note(space_action_id=action_id)
         return _json(
             await run(request, lambda service: service.record_delivery(app_id, action_id, body))
         )
@@ -753,13 +856,23 @@ def create_spaces_router(
         method = body.get("method")
         if not isinstance(method, str):
             raise InvalidInput("RPC method must be a string")
+        note(space_rpc_method=method)
         params = body.get("params", {})
-        result = await run(
-            request, lambda service: service.rpc(app_id, body.get("revision_id"), method, params)
-        )
-        encoded = canonical_bytes({"result": result})
-        if len(encoded) > MAX_RPC_BYTES:
-            raise CapacityExceeded("RPC response exceeds its message limit")
+        try:
+            result = await run(
+                request,
+                lambda service: service.rpc(app_id, body.get("revision_id"), method, params),
+            )
+            encoded = canonical_bytes({"result": result})
+            if len(encoded) > MAX_RPC_BYTES:
+                raise CapacityExceeded("RPC response exceeds its message limit")
+        except Exception:
+            note(space_rpc_result="error")
+            raise
+        note(space_rpc_result="ok")
+        # A successful change poll adds no row; the frame polls it every few seconds.
+        if method == "data.v1.changes":
+            mark_request_audit_suppressed()
         return Response(encoded, media_type="application/json", headers=_NO_STORE)
 
     register_space_permissions_routes(

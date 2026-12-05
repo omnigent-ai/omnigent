@@ -27,6 +27,7 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime import pending_inputs
+from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
 from omnigent.server.scheduled.telemetry import (
@@ -43,6 +44,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
     ConversationNotFoundError,
     ConversationStore,
+    runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
 
@@ -216,19 +218,39 @@ async def deliver_turn(
 ) -> bool | None:
     """Save *text* as the session's next user turn and start delivering it.
 
-    Nothing is saved unless this server can deliver it now. A retry with the same
-    *stable_id*, 32 lowercase hex characters, finds the turn saved before rather than
-    adding another.
+    A turn can also be saved for another live replica while Factory and host
+    sharding are enabled. A retry with the same *stable_id*, 32 lowercase hex
+    characters, finds the saved turn instead of adding another.
 
-    :returns: Whether the turn will be delivered, or ``None`` to retry on its owning replica.
+    :returns: True for delivered or saved, False to drop, or None to retry later.
     """
-    if not inputs.drains_here(app, conv):
+    local = inputs.drains_here(app, conv)
+    if not local:
         if conv.archived or conv.agent_id is None:
             return False
         saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
         if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
             return True
-        return None
+        flags = getattr(app.state, "feature_flags", None)
+        if not (
+            getattr(app.state, "host_sharded", False)
+            and flags is not None
+            and factory_may_be_enabled(flags)
+        ):
+            return None
+        host_store = getattr(app.state, "host_store", None)
+        remote = False
+        if conv.host_id and inputs.hosts.get(conv.host_id) is None and host_store is not None:
+            remote = await asyncio.to_thread(host_store.is_online, conv.host_id)
+        if not remote and conv.runner_id:
+            liveness = await asyncio.to_thread(inputs.conversations.get_runner_liveness, conv.id)
+            remote = (
+                liveness is not None
+                and liveness[0] == conv.runner_id
+                and runner_seen_is_fresh(liveness[1])
+            )
+        if not remote:
+            return None
     event = SessionEventInput(
         type="message",
         data={
@@ -248,7 +270,7 @@ async def deliver_turn(
         saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
         if saved is None:
             return None
-    return True if await inputs.deliver_pending(app, conv.id) else None
+    return True if not local or await inputs.deliver_pending(app, conv.id) else None
 
 
 class ManagedStartupInputs:

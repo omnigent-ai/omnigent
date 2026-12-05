@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+import time
 import traceback
 import uuid
 from collections.abc import Iterator, Sequence
@@ -18,6 +19,7 @@ import pytest
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.permissions import project_session_levels
 from omnigent.server.schemas import SessionEventInput
@@ -29,7 +31,9 @@ from omnigent.server.startup_inputs import (
 )
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.test_factory_lifecycle import client_for as client_for
@@ -116,6 +120,70 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
     )
     assert conversations.list_pending_inputs(session.id) == []
     try:
+        if recovery == "reconnect":
+            hosts = HostStore(db_uri)
+            elsewhere.state.host_store = hosts
+            elsewhere.state.host_sharded = True
+            elsewhere.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+            # Nothing live still leaves the turn with its caller.
+            assert (
+                await deliver_turn(
+                    elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
+                )
+                is None
+            )
+            if host_id is not None:
+                hosts.upsert_on_connect(host_id, "Remote host", "owner@example.com")
+            else:
+                conversations.touch_runner_liveness([RUNNER], int(time.time()))
+            elsewhere.state.host_sharded = False
+            with recorded_statements(db_uri) as single_server_statements:
+                assert (
+                    await deliver_turn(
+                        elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
+                    )
+                    is None
+                )
+            assert not any(
+                "runner_last_seen" in sql or "hosts" in sql for sql in single_server_statements
+            )
+            elsewhere.state.host_sharded = True
+            elsewhere.state.feature_flags = FeatureFlags()
+            with recorded_statements(db_uri) as off_statements:
+                assert (
+                    await deliver_turn(
+                        elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
+                    )
+                    is None
+                )
+            # Flag off keeps the existing saved-input lookup, without liveness reads.
+            assert not any("runner_last_seen" in sql or "hosts" in sql for sql in off_statements)
+            assert conversations.get_item(session.id, "9" * 32) is None
+            elsewhere.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+            for _ in range(2):
+                assert await deliver_turn(
+                    elsewhere,
+                    inputs,
+                    session,
+                    "Remote",
+                    user_id=None,
+                    stable_id="9" * 32,
+                    automatic="ticket_update",
+                )
+            [saved] = conversations.list_pending_inputs(session.id)
+            assert saved.id == "9" * 32
+            assert saved.data.startup_options.automatic == "ticket_update"
+            # A different service instance on the tunnel owner recovers the saved input.
+            receiver = ManagedStartupInputs(conversations, HostRegistry())
+            receiver.dispatch = dispatch
+            try:
+                receiver.runner_changed(here, RUNNER)
+                await poll_until_async(lambda: sent == ["Remote"], timeout_s=5)
+                await _settled(receiver, session.id, sent)
+                assert conversations.list_pending_inputs(session.id) == []
+            finally:
+                await receiver.shutdown()
+            sent.clear()
         for text, stable_id in (("One", first), ("One, retried", first), ("Two", second)):
             assert await deliver_turn(
                 here, inputs, session, text, user_id=None, stable_id=stable_id
