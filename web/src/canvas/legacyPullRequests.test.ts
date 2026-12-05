@@ -17,7 +17,7 @@ import {
   useLivePullRequests,
 } from "./legacyPullRequests";
 
-vi.mock("@/hooks/usePullRequests", () => ({ fetchPullRequestInfo: vi.fn() }));
+vi.mock("@/hooks/usePullRequests", () => ({ fetchSessionPullRequestInfo: vi.fn() }));
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -108,7 +108,7 @@ describe("PullRequestQueue", () => {
 
 describe("useLivePullRequests", () => {
   beforeEach(() => {
-    vi.mocked(pullRequestHooks.fetchPullRequestInfo).mockReset();
+    vi.mocked(pullRequestHooks.fetchSessionPullRequestInfo).mockReset();
   });
 
   function wrapper({ children }: { children: ReactNode }) {
@@ -118,7 +118,7 @@ describe("useLivePullRequests", () => {
 
   it("looks up only branch-bearing sessions, bounded by the concurrency limit", async () => {
     const gates = new Map<string, ReturnType<typeof deferred<PullRequestInfo>>>();
-    vi.mocked(pullRequestHooks.fetchPullRequestInfo).mockImplementation((id) => {
+    vi.mocked(pullRequestHooks.fetchSessionPullRequestInfo).mockImplementation((id) => {
       const gate = deferred<PullRequestInfo>();
       gates.set(id, gate);
       return gate.promise;
@@ -133,9 +133,13 @@ describe("useLivePullRequests", () => {
     const { result } = renderHook(() => useLivePullRequests(sessions), { wrapper });
 
     await waitFor(() =>
-      expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(PULL_REQUEST_CONCURRENCY),
+      expect(pullRequestHooks.fetchSessionPullRequestInfo).toHaveBeenCalledTimes(
+        PULL_REQUEST_CONCURRENCY,
+      ),
     );
-    expect(pullRequestHooks.fetchPullRequestInfo).not.toHaveBeenCalledWith("plain");
+    expect(
+      vi.mocked(pullRequestHooks.fetchSessionPullRequestInfo).mock.calls.map(([id]) => id),
+    ).not.toContain("plain");
 
     gates.get("branch_0")!.resolve(
       info({
@@ -160,7 +164,7 @@ describe("useLivePullRequests", () => {
     );
     // Freeing one slot starts the next queued lookup.
     await waitFor(() =>
-      expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(
+      expect(pullRequestHooks.fetchSessionPullRequestInfo).toHaveBeenCalledTimes(
         PULL_REQUEST_CONCURRENCY + 1,
       ),
     );
@@ -171,7 +175,7 @@ describe("useLivePullRequests", () => {
 
   it("retries a failed lookup after the retry window, not the full refresh window", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    vi.mocked(pullRequestHooks.fetchPullRequestInfo)
+    vi.mocked(pullRequestHooks.fetchSessionPullRequestInfo)
       .mockRejectedValueOnce(new Error("runner offline"))
       .mockResolvedValue(
         info({
@@ -188,28 +192,34 @@ describe("useLivePullRequests", () => {
       );
     const sessions = [session("s", "main")];
     const { result } = renderHook(() => useLivePullRequests(sessions), { wrapper });
-    await waitFor(() => expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(pullRequestHooks.fetchSessionPullRequestInfo).toHaveBeenCalledTimes(1),
+    );
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(PULL_REQUEST_RETRY_MS + 50);
     });
-    await waitFor(() => expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(pullRequestHooks.fetchSessionPullRequestInfo).toHaveBeenCalledTimes(2),
+    );
     await waitFor(() => expect(result.current.s).toMatchObject({ number: 3 }));
 
     // A successful lookup is not repeated until the full refresh window elapses.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(PULL_REQUEST_RETRY_MS + 50);
     });
-    expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(2);
+    expect(pullRequestHooks.fetchSessionPullRequestInfo).toHaveBeenCalledTimes(2);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(PULL_REQUEST_REFRESH_MS);
     });
-    await waitFor(() => expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(3));
+    await waitFor(() =>
+      expect(pullRequestHooks.fetchSessionPullRequestInfo).toHaveBeenCalledTimes(3),
+    );
     vi.useRealTimers();
   });
 
   it("ignores pull requests without an https URL", async () => {
-    vi.mocked(pullRequestHooks.fetchPullRequestInfo).mockResolvedValue(
+    vi.mocked(pullRequestHooks.fetchSessionPullRequestInfo).mockResolvedValue(
       info({
         number: 1,
         title: "Local",
@@ -266,7 +276,7 @@ describe("useLivePullRequests", () => {
   ])(
     "carries the provider through: $name",
     async ({ prs, provider, provider_display, expected }) => {
-      vi.mocked(pullRequestHooks.fetchPullRequestInfo).mockResolvedValue(
+      vi.mocked(pullRequestHooks.fetchSessionPullRequestInfo).mockResolvedValue(
         info(openPr(FORGE_URL), { prs, provider, provider_display }),
       );
       const { result } = renderHook(() => useLivePullRequests([session("s", "main")]), { wrapper });
@@ -277,7 +287,7 @@ describe("useLivePullRequests", () => {
 
   it("updates the card when a refresh changes only the provider", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    vi.mocked(pullRequestHooks.fetchPullRequestInfo)
+    vi.mocked(pullRequestHooks.fetchSessionPullRequestInfo)
       .mockResolvedValueOnce(info(openPr(FORGE_URL), { provider: "github" }))
       .mockResolvedValue(info(openPr(FORGE_URL), { provider: "example_forge" }));
     const { result } = renderHook(() => useLivePullRequests([session("s", "main")]), { wrapper });
@@ -307,7 +317,7 @@ describe("useLivePullRequests", () => {
       await vi.advanceTimersByTimeAsync(3 * PULL_REQUEST_RETRY_MS);
     });
     expect(renders).toBe(settled);
-    expect(pullRequestHooks.fetchPullRequestInfo).not.toHaveBeenCalled();
+    expect(pullRequestHooks.fetchSessionPullRequestInfo).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
 });

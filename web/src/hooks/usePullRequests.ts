@@ -40,6 +40,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 
 import {
   type Query,
+  type QueryFunctionContext,
   queryOptions,
   skipToken,
   useMutation,
@@ -57,6 +58,11 @@ import {
 } from "@/lib/pullRequestReviewThreads";
 import type { GitProviderDisplay } from "@/lib/gitProviders";
 import { authenticatedFetch } from "@/lib/identity";
+import {
+  consecutiveReadFailures,
+  failureBackoff,
+  MAX_FAILED_READ_POLL_MS,
+} from "@/lib/pullRequestPolling";
 import { isTempConvId } from "@/lib/tempConversationId";
 import {
   isRunnerUnavailable503,
@@ -690,6 +696,42 @@ class PullRequestReadQueue {
 
 const pullRequestReads = new PullRequestReadQueue();
 
+interface SessionInfoRead {
+  pending?: Promise<PullRequestInfo>;
+  durationMs: number;
+}
+
+const sessionInfoReads = new WeakMap<object, SessionInfoRead>();
+
+/** A replacement summary read waits for the host to finish the old one, even if its query was cancelled. */
+export async function fetchSessionPullRequestInfo(
+  conversationId: string,
+  context: QueryFunctionContext,
+  allowPollCache = false,
+): Promise<PullRequestInfo> {
+  const query = context.client
+    .getQueryCache()
+    .find<PullRequestInfo>({ queryKey: context.queryKey, exact: true })!;
+  const read = sessionInfoReads.get(query) ?? { durationMs: 0 };
+  sessionInfoReads.set(query, read);
+  const allowCached = allowPollCache && !read.pending && pollAcceptsCachedAnswer(query);
+  if (read.pending) {
+    // Only the latest invalidation still needs a fresh answer when the host finishes.
+    const signal = context.signal;
+    await read.pending.catch(() => undefined);
+    signal.throwIfAborted();
+  }
+  const started = Date.now();
+  const pending = fetchPullRequestInfo(conversationId, undefined, undefined, allowCached);
+  read.pending = pending;
+  try {
+    return await pending;
+  } finally {
+    read.durationMs = Date.now() - started;
+    read.pending = undefined;
+  }
+}
+
 function pullRequestReadKey(conversationId: string, prUrl: string): string {
   return JSON.stringify([conversationId, prUrl]);
 }
@@ -716,14 +758,14 @@ function pullRequestInfoQueryOptions(
   const prUrl = options?.prUrl;
   return queryOptions({
     queryKey: pullRequestInfoQueryKey(conversationId, prUrl),
-    queryFn: ({ client, queryKey, signal }) => {
+    queryFn: (context) => {
+      if (!prUrl) return fetchSessionPullRequestInfo(conversationId!, context, true);
+      const { client, queryKey, signal } = context;
       const query = client.getQueryCache().find<PullRequestInfo>({ queryKey, exact: true });
       const allowCached = pollAcceptsCachedAnswer(query);
-      return prUrl
-        ? pullRequestReads.run(pullRequestReadKey(conversationId!, prUrl), signal, () =>
-            fetchPullRequestInfo(conversationId!, prUrl, signal, allowCached),
-          )
-        : fetchPullRequestInfo(conversationId!, undefined, undefined, allowCached);
+      return pullRequestReads.run(pullRequestReadKey(conversationId!, prUrl), signal, () =>
+        fetchPullRequestInfo(conversationId!, prUrl, signal, allowCached),
+      );
     },
     enabled,
     retry,
@@ -733,9 +775,19 @@ function pullRequestInfoQueryOptions(
     refetchInterval: options?.poll
       ? (query) => {
           const info = query.state.data;
-          if (options.poll === "linked") return computeLinkedPullRequestPollInterval(info);
-          if (options.poll === "list") return computePullRequestPollInterval(info, true);
-          return info?.tracking_available ? 10_000 : computePullRequestPollInterval(info);
+          const interval =
+            options.poll === "linked"
+              ? computeLinkedPullRequestPollInterval(info)
+              : options.poll === "list"
+                ? computePullRequestPollInterval(info, true)
+                : info?.tracking_available
+                  ? 10_000
+                  : computePullRequestPollInterval(info);
+          if (prUrl) return interval;
+          const failures = consecutiveReadFailures(query);
+          if (query.state.error && (interval !== false || !info)) return failureBackoff(failures);
+          const lastDuration = sessionInfoReads.get(query)?.durationMs ?? 0;
+          return interval && Math.max(interval, Math.min(lastDuration, MAX_FAILED_READ_POLL_MS));
         }
       : false,
     refetchIntervalInBackground: false,
