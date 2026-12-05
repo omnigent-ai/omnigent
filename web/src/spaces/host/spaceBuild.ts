@@ -43,17 +43,16 @@ export function spaceNameFrom(description: string): string {
     .replace(TRAILING_PUNCTUATION, "")
     .trim();
   if (name.length > MAX_DERIVED_NAME) {
-    // Stop at the last whole word that fits.
+    // Stop at the last whole word that fits, without a dangling word.
     const cut = name.slice(0, MAX_DERIVED_NAME + 1);
     const lastSpace = cut.lastIndexOf(" ");
     name = lastSpace > 0 ? cut.slice(0, lastSpace) : cut.slice(0, MAX_DERIVED_NAME);
+    let previous: string;
+    do {
+      previous = name;
+      name = name.replace(TRAILING_STOP_WORDS, "").replace(TRAILING_PUNCTUATION, "");
+    } while (name !== previous);
   }
-  // Drop dangling words, whether the name was cut or read whole.
-  let previous: string;
-  do {
-    previous = name;
-    name = name.replace(TRAILING_STOP_WORDS, "").replace(TRAILING_PUNCTUATION, "");
-  } while (name !== previous);
   if (!/[\p{L}\p{N}]/u.test(name)) {
     return "New space";
   }
