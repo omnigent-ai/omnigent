@@ -60,61 +60,13 @@ jobs:
             echo "Using Omnigent native provider discovery"
           fi
 
-      - name: Start Interactive Session
+      - name: Start Interactive Session (SSH)
         if: ${{ inputs.enable_ssh }}
-        shell: bash
-        run: |
-          # Install upterm
-          curl -sL https://github.com/owenthereal/upterm/releases/download/v0.41.1/upterm_linux_amd64.tar.gz | sudo tar xzf - -C /usr/local/bin
-          
-          # Generate SSH key for upterm
-          mkdir -p ~/.ssh
-          ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N "" -q
-          
-          # Start upterm with SSH server (not websocket) for simple SSH access
-          tmux new-session -d -s main
-          upterm host --accept --skip-host-key-check --server ssh://uptermd.upterm.dev:22 -- tmux attach -t main &
-          UPTERM_PID=$!
-          
-          # Wait for session
-          echo "Waiting for upterm to connect..."
-          sleep 15
-          
-          # Get session info
-          SESSION_INFO=$(upterm session current 2>&1 || echo "Session not ready")
-          
-          # Extract the simple SSH command
-          SSH_LINE=$(echo "$SESSION_INFO" | grep -E "^ssh " | head -1 || echo "")
-          
-          echo ""
-          echo "============================================================"
-          echo "   INTERACTIVE TERMINAL READY"
-          echo "============================================================"
-          echo ""
-          if [ -n "$SSH_LINE" ]; then
-            # Parse: ssh USER@HOST
-            SSH_USER=$(echo "$SSH_LINE" | sed 's/ssh \([^@]*\)@.*/\1/')
-            SSH_HOST=$(echo "$SSH_LINE" | sed 's/ssh [^@]*@//')
-            echo "   FOR TERMINUS APP:"
-            echo "   Host:     $SSH_HOST"
-            echo "   Port:     22"
-            echo "   Username: $SSH_USER"
-            echo "   Password: (leave empty)"
-            echo ""
-            echo "   OR COMMAND LINE:"
-            echo "   $SSH_LINE"
-          else
-            echo "   Session info:"
-            echo "$SESSION_INFO"
-          fi
-          echo ""
-          echo "============================================================"
-          echo "   Once connected, run: omnigent setup"
-          echo "============================================================"
-          echo ""
-          
-          # Keep alive for 55 minutes
-          wait $UPTERM_PID || sleep 3300
+        uses: owenthereal/action-upterm@v1
+        with:
+          limit-access-to-actor: false
+          limit-access-to-users: ""
+          wait-timeout-minutes: 55
 
       - name: Run agent
         if: ${{ !inputs.enable_ssh }}
