@@ -534,7 +534,9 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
             and all(pr.state == "MERGED" for pr in linked.entries)
         )
     orphan = "e" * 32
-    for index in range(2_000):
+    # Three reset pages suffice; the rebuilt inventory still reaches the full output cap.
+    orphan_count = 2 * pr_metrics_build.BATCH + 1
+    for index in range(orphan_count):
         clock.now += 1
         runtime.beta.put_doc(
             project, "merged_prs", f"{orphan}:{index:032x}", {"v": 1, "url": "unused"}
@@ -557,7 +559,7 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
             .where(
                 SqlBetaFactoryDoc.project_id == project,
                 SqlBetaFactoryDoc.kind == 103,
-                SqlBetaFactoryDoc.doc_key == f"{orphan}:{1_999:032x}".encode(),
+                SqlBetaFactoryDoc.doc_key == f"{orphan}:{orphan_count - 1:032x}".encode(),
             )
             .values(doc_key=b"\xff" * 17)
         )
