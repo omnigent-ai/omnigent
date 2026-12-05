@@ -358,7 +358,7 @@ export function TerminalView({
   const showExtraKeys = useTerminalExtraKeysVisibility(readOnly);
   const extraKeysTransformRef = useRef<((data: string) => string) | null>(null);
   const [extraKeysTarget] = useState<ExtraKeysTarget>(() => ({
-    send: (data) => sessionRef.current?.sendInput(data),
+    send: (data) => sessionRef.current?.sendUserInput(data),
     focus: () => sessionRef.current?.focus(),
     applicationCursor: () => sessionRef.current?.applicationCursorKeys() ?? false,
     setTransform: (fn) => {

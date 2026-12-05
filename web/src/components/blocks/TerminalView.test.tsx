@@ -98,7 +98,7 @@ const terminalSessionMock = vi.hoisted(() => ({
     setTheme: ReturnType<typeof vi.fn>;
     setClipboardEnabled: ReturnType<typeof vi.fn>;
     focus: ReturnType<typeof vi.fn>;
-    sendInput: ReturnType<typeof vi.fn>;
+    sendUserInput: ReturnType<typeof vi.fn>;
     setInputTransform: ReturnType<typeof vi.fn>;
     pasteCommand: ReturnType<typeof vi.fn>;
     find: ReturnType<typeof vi.fn>;
@@ -116,7 +116,7 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
     setTheme = vi.fn();
     setClipboardEnabled = vi.fn();
     focus = vi.fn();
-    sendInput = vi.fn();
+    sendUserInput = vi.fn();
     setInputTransform = vi.fn();
     applicationCursorKeys = () => false;
     pasteCommand = vi.fn((_text: string, onResult: (error: string | null) => void) => {
@@ -161,7 +161,7 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
         setTheme: this.setTheme,
         setClipboardEnabled: this.setClipboardEnabled,
         focus: this.focus,
-        sendInput: this.sendInput,
+        sendUserInput: this.sendUserInput,
         setInputTransform: this.setInputTransform,
         pasteCommand: this.pasteCommand,
         find: this.find,
@@ -223,18 +223,18 @@ function stubCoarsePointer(initial: boolean) {
 }
 
 describe("extra-keys row", () => {
-  it("renders the row on a coarse pointer, wired to the live session's sendInput", async () => {
+  it("renders the row on a coarse pointer, wired to the live session's sendUserInput", async () => {
     stubCoarsePointer(true);
     render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
     await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
     const row = screen.getByTestId("terminal-extra-keys");
     expect(within(row).getAllByRole("button")).toHaveLength(14);
 
-    // A tapped key goes out through sendInput (one frame), never term.input.
+    // A tapped key goes out through sendUserInput (one frame), never term.input.
     const esc = within(row).getByRole("button", { name: "Escape" });
     fireEvent.pointerDown(esc, { pointerId: 1, button: 0, isPrimary: true });
     fireEvent.pointerUp(esc, { pointerId: 1, button: 0, isPrimary: true });
-    expect(terminalSessionMock.instances[0].sendInput).toHaveBeenCalledWith("\x1b");
+    expect(terminalSessionMock.instances[0].sendUserInput).toHaveBeenCalledWith("\x1b");
   });
 
   it("does not render the row on a fine pointer (desktop DOM unchanged)", async () => {
