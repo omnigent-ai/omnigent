@@ -274,11 +274,14 @@ function WorkspacePathInlineCode({
 // (which stops a link-only table column collapsing to ~2ch) on the attribute.
 const STREAMDOWN_LINK_CLASS = "wrap-anywhere font-medium text-link underline";
 
+// A GitHub-shaped pull request URL on any HTTPS host, so GitHub Enterprise
+// servers get the same short `repo#number` label as github.com.
 function githubPullRequest(href: string | undefined): string | null {
   if (!href) return null;
   try {
     const url = new URL(href);
-    if (url.protocol !== "https:" || url.hostname !== "github.com") return null;
+    // Credentials can dress up another host: `https://github.com@other.example/...`.
+    if (url.protocol !== "https:" || url.username || url.password) return null;
     const match = url.pathname.match(/^\/[^/]+\/([^/]+)\/pull\/(\d+)\/?$/);
     return match ? `${match[1]}#${match[2]}` : null;
   } catch {

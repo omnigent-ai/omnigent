@@ -11,11 +11,12 @@
 // Both should instead open the FileViewer, exactly as an inline-code path does.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactNode } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { mentionPillMarkdown } from "@/lib/mentionPills";
-import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+import { FilePathAwareMessageResponse, ProseMarkdown } from "./ChatMarkdown";
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
 import { showToast } from "@/components/ui/toast";
@@ -101,6 +102,7 @@ function renderMarkdown(
   markdown: string,
   changed: string[] = [],
   viewer: typeof FILE_VIEWER = FILE_VIEWER,
+  Markdown: (props: { children: string }) => ReactNode = FilePathAwareMessageResponse,
 ): void {
   changedPaths = changed;
   openFile.mockClear();
@@ -110,7 +112,7 @@ function renderMarkdown(
   render(
     <QueryClientProvider client={client}>
       <FileViewerContext.Provider value={viewer}>
-        <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
+        <Markdown>{markdown}</Markdown>
       </FileViewerContext.Provider>
     </QueryClientProvider>,
   );
@@ -208,12 +210,26 @@ describe("markdown links to workspace files", () => {
     expect(link.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
   });
 
-  it("shortens an autolinked PR URL without changing its destination", () => {
-    const href = "https://github.com/acme/app/pull/42";
-    renderMarkdown(href);
-
-    expect(screen.getByRole("link", { name: "app#42" })).toHaveAttribute("href", href);
-  });
+  // Chat messages and ticket text (ProseMarkdown) share the link component.
+  it.each([
+    ["github.com", "https://github.com/acme/app/pull/42", "app#42"],
+    [
+      "a numbered GitHub Enterprise host",
+      "https://2.git.example.com/acme/universe/pull/10023707",
+      "universe#10023707",
+    ],
+  ])(
+    "shortens an autolinked PR URL on %s without changing its destination",
+    (_host, href, label) => {
+      for (const Markdown of [FilePathAwareMessageResponse, ProseMarkdown]) {
+        renderMarkdown(href, [], FILE_VIEWER, Markdown);
+        const link = screen.getByRole("link", { name: label });
+        expect(link).toHaveAttribute("href", href);
+        expect(link).toHaveAttribute("title", href);
+        cleanup();
+      }
+    },
+  );
 
   it("preserves formatting and surrounding prose in a descriptive PR link", () => {
     const href = "https://github.com/acme/app/pull/42";
@@ -229,8 +245,10 @@ describe("markdown links to workspace files", () => {
 
   it.each([
     "https://github.com/acme/app/pull/42/files",
-    "https://github.com.example.com/acme/app/pull/42",
-    "https://example.com/acme/app/pull/42",
+    "https://2.git.example.com/acme/universe/pull/10023707/files",
+    "https://2.git.example.com/acme/universe/blob/main/README.md",
+    "http://git.example.com/acme/app/pull/42",
+    "https://github.com@git.example.com/acme/app/pull/42",
   ])("preserves ordinary URL labels for %s", (href) => {
     renderMarkdown(href);
 
