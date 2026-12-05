@@ -1,7 +1,9 @@
 """Critical ticket privacy grids and database properties that review cannot establish."""
 
 import contextlib
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -197,7 +199,7 @@ def test_service_permissions(db_uri: str) -> None:
 def test_scanner_failure_redacts(
     field: str, limit: int, monkeypatch: pytest.MonkeyPatch, caplog: Any
 ) -> None:
-    """Guards the critical fail-closed privacy grid when an external scanner fails."""
+    """Guards the critical fail-closed privacy grid when the scanner fails."""
 
     def unavailable(_text: str) -> Any:
         raise RuntimeError("private scanner details")
@@ -488,7 +490,7 @@ def test_removed_filter_projections(store: Any, project: str, ticket: Any, assig
 def test_card_summary_redaction(
     early: bool, failed: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Guards the critical summary privacy grid across clipping and external scanner failures."""
+    """Guards the critical summary privacy grid across clipping and scanner failures."""
     scan = tickets.redaction.redact_log_text_with_hits
 
     def scan_summary(text: str, **kwargs: Any) -> Any:
@@ -523,7 +525,7 @@ def test_card_summary_redaction(
 def test_outbox_pages_and_state_guards(
     store: Any, project: str, ticket: Any, workspace: int, expected: str, allowed: bool | None
 ) -> None:
-    """Guards critical outbox scope/state cells and the empty-read budget reviewers missed."""
+    """Guards critical outbox scope/state cells; empty outbox pages must not issue SQL."""
     pending, queued = ticket_store.NOTIFICATION_PENDING, ticket_store.NOTIFICATION_QUEUED
     event = store.list_events(project, ticket.id).items[0]
     with workspace_scope(99):
@@ -592,7 +594,7 @@ def test_pull_request_link_path(url: str) -> None:
 def test_ticket_cipher_failure_is_atomic(
     store: Any, project: str, monkeypatch: pytest.MonkeyPatch, caplog: Any
 ) -> None:
-    """Guards private decode logs; blind review missed the decoder text escaping into logs."""
+    """Decoder failures must not expose private text in logs, a critical privacy property."""
     from omnigent.db import envelope
     from tests.db.test_envelope import _BatchCipher
 
@@ -898,3 +900,250 @@ def test_cleanup_sees_committed_children(store: Any, project: str, db_uri: str) 
                 == 0
             )
     assert progress == {"deleted": 1, "removed_rows": 4, "remaining": 0}
+
+
+def _interleave_at_commit(store: Any, first: Any, second: Any, *, child_gap: bool = False) -> Any:
+    """Hold the first operation after its commit until its contender has finished."""
+    from sqlalchemy.orm import Session
+
+    committed, entered, finished = (threading.Event() for _ in range(3))
+    local = threading.local()
+
+    def begin(session: Any) -> None:
+        if (
+            not child_gap
+            and session.get_bind().engine is store._engine
+            and getattr(local, "first", False)
+            and not getattr(local, "started", False)
+        ):
+            local.started = True
+            committed.set()
+            assert entered.wait(20), "The contender did not enter its transaction"
+
+    def observe(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if getattr(local, "second", False):
+            entered.set()
+        if getattr(local, "first", False) and "FROM project_ticket_sessions" in sql:
+            local.children = True
+
+    def hold(session: Any) -> None:
+        if (
+            session.get_bind().engine is store._engine
+            and getattr(local, "first", False)
+            and not getattr(local, "held", False)
+            and (not child_gap or getattr(local, "children", False))
+        ):
+            local.held = True
+            committed.set()
+            assert finished.wait(20), "The competing write did not finish"
+
+    def run_first() -> Any:
+        local.first = True
+        with workspace_scope(0):
+            return first()
+
+    def run_second() -> Any:
+        local.second = True
+        try:
+            assert committed.wait(20), "The first operation did not reach its commit"
+            with workspace_scope(0):
+                return second()
+        finally:
+            finished.set()
+
+    sa.event.listen(Session, "before_commit", begin)
+    sa.event.listen(Session, "after_commit", hold)
+    sa.event.listen(store._engine, "before_cursor_execute", observe)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.submit(run_first), pool.submit(run_second)
+            return a.result(timeout=30), b.result(timeout=30)
+    finally:
+        sa.event.remove(Session, "before_commit", begin)
+        sa.event.remove(Session, "after_commit", hold)
+        sa.event.remove(store._engine, "before_cursor_execute", observe)
+
+
+@pytest.mark.parametrize("operation", ["claim", "append", "link"])
+def test_overlapping_ticket_writes(store: Any, project: str, ticket: Any, operation: str) -> None:
+    """Guards critical atomic writes across overlapping transactions and method returns."""
+    if operation == "claim":
+        events = [_digest_event(store, project, ticket) for _ in range(3)]
+
+        def write(index: int) -> Any:
+            return store.reserve_notification_batch(
+                events[index : index + 2], session_id="recipient", text=str(index)
+            )
+    elif operation == "append":
+
+        def write(index: int) -> Any:
+            return store.append_event(
+                project, ticket.id, kind="comment", actor=ACTOR, payload={"writer": index}
+            )
+    else:
+        session_id = uuid.uuid4().hex
+
+        def write(index: int) -> Any:
+            return store.link_session(project, ticket.id, session_id, involvement=str(index))
+
+    results = _interleave_at_commit(store, lambda: write(0), lambda: write(1))
+    if operation == "claim":
+        assert sum(result is not None for result in results) == 1
+        states = [store.notification_event(event).notification_state for event in events]
+        assert states.count(ticket_store.NOTIFICATION_BATCH_PENDING) == 2
+        assert states.count(ticket_store.NOTIFICATION_DIGEST_PENDING) == 1
+    elif operation == "append":
+        assert sorted(event.position for event in results) == [1, 2]
+        current = store.get_ticket(project, ticket.id)
+        assert (current.comment_count, current.next_event_position) == (2, 3)
+        assert [event.position for event in store.list_events(project, ticket.id).items] == [
+            0,
+            1,
+            2,
+        ]
+    else:
+        assert all(result is not None for result in results)
+        assert len(store.ticket_sessions(project, ticket.id).items) == 1
+
+
+@pytest.mark.parametrize("operation", ["append", "link"])
+def test_delete_cleans_a_write_between_child_and_parent_passes(
+    store: Any, project: str, ticket: Any, operation: str
+) -> None:
+    """Guards critical orphan safety with a writer committed between the delete's passes."""
+
+    def write() -> Any:
+        if operation == "append":
+            return store.append_event(project, ticket.id, kind="comment", actor=ACTOR, payload={})
+        return store.link_session(project, ticket.id, uuid.uuid4().hex)
+
+    assert store.link_session(project, ticket.id, uuid.uuid4().hex) is not None
+    deleted, written = _interleave_at_commit(
+        store, lambda: store.delete_ticket(project, ticket.id), write, child_gap=True
+    )
+    assert deleted and written is not None
+    assert store.get_ticket(project, ticket.id) is None
+    assert store.list_events(project, ticket.id).items == []
+    assert store.ticket_sessions(project, ticket.id).items == []
+    assert write() is None
+
+
+@pytest.mark.parametrize("gate", ["fence", "settlement", "scope"])
+def test_notification_rollback_cleanup(store: Any, project: str, gate: str) -> None:
+    """Guards critical rollback safety across writer fencing, settlement and cleanup scope."""
+    reserved = []
+    for workspace, scope in ((0, project), (0, uuid.uuid4().hex), (99, project)):
+        with workspace_scope(workspace):
+            filed = _create(store, scope)
+            event = _digest_event(store, scope, filed)
+            batch = store.reserve_notification_batch(
+                [event], session_id="recipient", text="Frozen"
+            )
+            assert batch is not None
+            if gate != "settlement" or len(reserved) > 0:
+                assert store.settle_notification_batch(batch, ticket_store.NOTIFICATION_QUEUED)
+            reserved.append((event, batch))
+    before = store.notification_event(reserved[0][0])
+    if gate != "scope":
+        with pytest.raises(TicketStoreError, match="fenced" if gate == "fence" else "settle"):
+            store.cleanup_notification_batches(project, writers_fenced=gate != "fence")
+        assert store.notification_event(reserved[0][0]) == before
+    else:
+        progress = store.cleanup_notification_batches(project, writers_fenced=True)
+        assert progress.manifests == 1
+        cleaned = store.notification_event(reserved[0][0])
+        assert cleaned.payload == reserved[0][0].payload
+        assert cleaned.notification_state == ticket_store.NOTIFICATION_QUEUED
+        for event, batch in reserved[1:]:
+            with workspace_scope(event.workspace_id):
+                assert ticket_store.notification_batch(store.notification_event(event)) == batch
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "batch"])
+def test_failed_seals_leave_no_partial_writes(
+    store: Any, project: str, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """Guards critical rollback of all fields, events and batch members when the cipher fails."""
+    from omnigent.db import envelope
+    from omnigent.db.compression import decode
+    from tests.db.test_envelope import _BatchCipher
+
+    class FaultCipher(_BatchCipher):
+        armed = False
+
+        def encrypt_many(self, workspace_id: int, plaintexts: Any) -> Any:
+            if self.armed and any("fail_seal" in decode(value) for value in plaintexts):
+                raise RuntimeError("key service unavailable")
+            return super().encrypt_many(workspace_id, plaintexts)
+
+    cipher = FaultCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    filed = _create(store, project)
+    events = sorted(
+        [_digest_event(store, project, filed) for _ in range(2)], key=lambda event: event.id
+    )
+    # Put the failure in the final member, so an incremental seal must roll back earlier ones.
+    with store._session_immediate("prepare_cipher_fault") as session:
+        row = ticket_store.get_envelope_row(
+            session, SqlProjectTicketEvent, (0, project, filed.id, events[-1].id)
+        )
+        row.payload = {"fail_seal": True}
+        ticket_store.flush_envelope_rows(session)
+    events = [store.notification_event(event) for event in events]
+    before = store.get_ticket(project, filed.id)
+    history = store.list_events(project, filed.id)
+    cipher.armed = True
+    with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+        if operation == "create":
+            _create(store, project, payload={"fail_seal": True})
+        elif operation == "update":
+            store.update_ticket(
+                project,
+                filed.id,
+                actor=ACTOR,
+                title="New title",
+                description="New description",
+                stage_id="done",
+                labels=[{"key": "changed", "value": "yes"}],
+                payload={"fail_seal": True},
+            )
+        else:
+            store.reserve_notification_batch(events, session_id="recipient", text="Frozen")
+    cipher.armed = False
+    assert store.get_ticket(project, filed.id) == before
+    assert store.list_events(project, filed.id) == history
+    assert store.list_tickets(project).items == [before]
+    with store._session("check_failed_create") as session:
+        assert session.scalar(
+            sa.select(sa.func.count())
+            .select_from(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == 0,
+                SqlProjectTicketEvent.project_id == project,
+            )
+        ) == len(history.items)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed", [False, True], ids=["activity", "removal"])
+async def test_unsent_watch_frames_are_retried(service: Any, removed: bool) -> None:
+    """Unsent activity and removal frames survive retry on the same watcher."""
+    from omnigent.factory.ticket_updates import SocketTickets
+
+    factory, caller = service
+    filed = _create(factory.tickets, caller.project.id)
+    watcher = SocketTickets(factory, ALICE)
+    try:
+        watcher.watch({"tickets": [{"project_id": caller.project.id, "ticket_id": filed.id}]})
+        if removed:
+            factory.tickets.delete_ticket(caller.project.id, filed.id)
+        frames = watcher.frames()
+        expected = await anext(frames)
+        # The transport fails before resuming the generator after its yield.
+        with pytest.raises(ConnectionError, match="send failed"):
+            await frames.athrow(ConnectionError("send failed"))
+        retry = [frame async for frame in watcher.frames()]
+        assert retry == [expected]
+        assert [frame async for frame in watcher.frames()] == []
+    finally:
+        watcher.close()
