@@ -5,10 +5,11 @@ import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { useScrollRestore } from "@/shell/useScrollRestore";
 
 const TWO_COLUMN_MIN_WIDTH_PX = 900;
 
-/** Keeps the main content mounted while properties move into a separate scroll area. */
+/** Keeps ticket content and property forms mounted across column changes. */
 export function FactoryTicketLayout({
   title,
   titleContent,
@@ -17,6 +18,8 @@ export function FactoryTicketLayout({
   onExpandedChange,
   onClose,
   properties,
+  scrollKey,
+  restoreScroll = true,
   actions,
   children,
 }: {
@@ -29,13 +32,19 @@ export function FactoryTicketLayout({
   onExpandedChange: (expanded: boolean) => void;
   onClose: () => void;
   properties?: ReactNode;
+  /** Stable ticket identity for restoring its reading position after closing. */
+  scrollKey?: string;
+  /** Explicit activity navigation takes precedence over a saved reading position. */
+  restoreScroll?: boolean;
   children: (twoColumns: boolean) => ReactNode;
 }) {
   const panelRef = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLDivElement>(null);
+  const onScroll = useScrollRestore(mainRef, scrollKey ?? null, true, restoreScroll);
   const phone = useIsMobileViewport();
   const width = useElementWidth(panelRef);
-  const twoColumns =
-    !phone && expanded && properties !== undefined && width >= TWO_COLUMN_MIN_WIDTH_PX;
+  const hasProperties = properties !== undefined;
+  const twoColumns = !phone && expanded && hasProperties && width >= TWO_COLUMN_MIN_WIDTH_PX;
   useLayoutEffect(() => {
     const active = document.activeElement;
     if (
@@ -61,6 +70,7 @@ export function FactoryTicketLayout({
         <div hidden={!phone && !expanded} className={cn((phone || expanded) && "contents")}>
           <Link
             to={boardHref}
+            replace={phone}
             className={cn(
               "shrink-0 text-sm text-muted-foreground hover:underline",
               phone && "flex min-h-10 items-center gap-2",
@@ -113,28 +123,49 @@ export function FactoryTicketLayout({
           <XIcon />
         </Button>
       </header>
-      <div className="flex min-h-0 flex-1">
+      <div className="flex min-h-0 flex-1 [container-type:size]">
         <div
+          ref={mainRef}
+          onScroll={onScroll}
           data-testid="factory-ticket-main"
           className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
         >
           <div
             className={cn(
-              "mx-auto flex w-full flex-col gap-5 p-4",
-              twoColumns ? "max-w-[80ch]" : "max-w-[72ch]",
+              "mx-auto grid w-full items-start",
+              twoColumns
+                ? "grid-cols-[minmax(0,1fr)_20rem]"
+                : "max-w-[72ch] grid-cols-1 gap-y-5 p-4",
             )}
           >
-            {children(twoColumns)}
+            <div
+              hidden={!hasProperties}
+              role={twoColumns ? "complementary" : undefined}
+              aria-label={twoColumns ? "Ticket properties" : undefined}
+              className={cn(
+                "min-w-0 space-y-5",
+                twoColumns
+                  ? "sticky top-0 col-start-2 row-start-1 max-h-[100cqh] self-start overflow-y-auto overscroll-contain p-4"
+                  : "col-start-1 row-start-1",
+              )}
+            >
+              {properties}
+            </div>
+            <div
+              data-testid="factory-ticket-content"
+              className={cn(
+                "mx-auto flex w-full min-w-0 flex-col gap-5",
+                twoColumns
+                  ? "col-start-1 row-start-1 max-w-[80ch] p-4"
+                  : hasProperties
+                    ? "col-start-1 row-start-2 max-w-[72ch]"
+                    : "col-start-1 row-start-1 max-w-[72ch]",
+              )}
+            >
+              {children(twoColumns)}
+            </div>
           </div>
         </div>
-        {twoColumns && (
-          <aside
-            aria-label="Ticket properties"
-            className="w-80 shrink-0 space-y-5 overflow-y-auto overscroll-contain p-4"
-          >
-            {properties}
-          </aside>
-        )}
       </div>
     </section>
   );
