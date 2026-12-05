@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,6 +52,7 @@ from omnigent.session_host import SessionRoutingTransport, get_session_host
 from omnigent.spec import load as load_spec
 from omnigent.spec import validate as validate_spec
 from omnigent.telemetry.request_headers import client_user_agent
+from tests.budgets import budget
 
 # ── _is_url ──────────────────────────────────────────
 
@@ -4226,6 +4228,112 @@ def test_databricks_token_auth_sets_org_header(monkeypatch: pytest.MonkeyPatch) 
     flow.close()
 
     assert request.headers["X-Databricks-Org-Id"] == "2850744067564480"
+
+
+@pytest.mark.parametrize("credential_step", ["sdk", "oidc", "routing"])
+async def test_async_client_keeps_loop_responsive_during_credentials(
+    monkeypatch: pytest.MonkeyPatch, credential_step: str
+) -> None:
+    """Disk and SDK credential lookups cannot stall other client work."""
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    started = asyncio.Event()
+    release = threading.Event()
+    sent: list[httpx.Request] = []
+    monkeypatch.delenv(chat_module._REMOTE_AUTH_TOKEN_ENV, raising=False)
+    monkeypatch.setattr("omnigent.cli_auth.load_token", lambda _url: None)
+    monkeypatch.setattr(
+        "omnigent.cli_auth.databricks_request_headers",
+        lambda _url: {"X-Databricks-Org-Id": "123"},
+    )
+    monkeypatch.setattr(chat_module._DatabricksTokenAuth, "_sdk_token", lambda _self: "token")
+
+    def lookup(*_args: object) -> object:
+        loop.call_soon_threadsafe(started.set)
+        assert threading.get_ident() != loop_thread, "credential lookup blocked the event loop"
+        assert release.wait(timeout=budget(5)), "test did not release the credential lookup"
+        return {"X-Databricks-Org-Id": "123"} if credential_step == "routing" else "token"
+
+    if credential_step == "sdk":
+        monkeypatch.setattr(chat_module._DatabricksTokenAuth, "_sdk_token", lookup)
+    else:
+        monkeypatch.setattr(
+            "omnigent.cli_auth."
+            + ("load_token" if credential_step == "oidc" else "databricks_request_headers"),
+            lookup,
+        )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(
+        auth=chat_module._DatabricksTokenAuth(server_url="https://workspace.example.test"),
+        transport=httpx.MockTransport(handle),
+    ) as client:
+        request = asyncio.create_task(client.get("https://workspace.example.test/v1/sessions"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=budget(5))
+            if request.done():
+                await request
+            assert not sent
+            release.set()
+            assert (await asyncio.wait_for(request, timeout=budget(5))).status_code == 200
+        finally:
+            release.set()
+            await asyncio.gather(request, return_exceptions=True)
+    assert len(sent) == 1
+    assert sent[0].headers["Authorization"] == "Bearer token"
+    assert sent[0].headers["X-Databricks-Org-Id"] == "123"
+
+
+async def test_async_client_cancelled_during_credentials_never_sends_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A token arriving after cancellation cannot send the abandoned request."""
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    release = threading.Event()
+    sent: list[httpx.Request] = []
+    monkeypatch.delenv(chat_module._REMOTE_AUTH_TOKEN_ENV, raising=False)
+    monkeypatch.setattr("omnigent.cli_auth.load_token", lambda _url: None)
+    monkeypatch.setattr("omnigent.cli_auth.databricks_request_headers", lambda _url: {})
+
+    def token(_self: object) -> str:
+        loop.call_soon_threadsafe(started.set)
+        assert threading.get_ident() != loop_thread, "credential lookup blocked the event loop"
+        try:
+            assert release.wait(timeout=budget(5))
+            return "late-token"
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(chat_module._DatabricksTokenAuth, "_sdk_token", token)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(
+        auth=chat_module._DatabricksTokenAuth(server_url="https://workspace.example.test"),
+        transport=httpx.MockTransport(handle),
+    ) as client:
+        request = asyncio.create_task(client.get("https://workspace.example.test/v1/sessions"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=budget(5))
+            if request.done():
+                await request
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(request, timeout=budget(5))
+        finally:
+            release.set()
+            await asyncio.gather(request, return_exceptions=True)
+            if not request.done() or request.cancelled():
+                await asyncio.wait_for(finished.wait(), timeout=budget(5))
+    assert not sent
 
 
 # ── _spec_used_families (startup-header creds line) ──────
