@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import itertools
 import json
 import math
 import re
@@ -19,6 +20,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import cachetools
 import httpx
 from fastapi import (
     HTTPException,
@@ -2669,6 +2671,10 @@ async def _persist_external_session_usage(
         session_id,
         label_updates,
     )
+    context_report: int | None = None
+    if raw_tokens is not None or raw_window is not None:
+        context_report = next(_context_report_ids)
+        _latest_context_reports[session_id] = context_report
     if not has_cumulative:
         # A context-only report persists no usage, so no subtree total moved:
         # publish its context fields and let every badge keep its cost.
@@ -2702,10 +2708,13 @@ async def _persist_external_session_usage(
             "type": "session.usage",
             "conversation_id": session_id,
         }
-        if raw_tokens is not None:
-            event_payload["context_tokens"] = raw_tokens
-        if raw_window is not None:
-            event_payload["context_window"] = raw_window
+        # A newer report from this session may have published its context
+        # while this one read the tree; don't overwrite it with older fields.
+        if _latest_context_reports.get(session_id) == context_report:
+            if raw_tokens is not None:
+                event_payload["context_tokens"] = raw_tokens
+            if raw_window is not None:
+                event_payload["context_window"] = raw_window
         if subtree_cost is not None:
             event_payload["total_cost_usd"] = subtree_cost
         if cost_display_hidden():
@@ -2775,6 +2784,13 @@ def _publish_session_context(
 # tree whose roll-up takes longer waits ten times as long before the next.
 _SUBTREE_USAGE_ROLLUPS = TrailingBatchThrottle(
     min_interval_s=1.0, duration_multiple=10.0, max_interval_s=30.0
+)
+
+# Each session's newest report carrying context fields, so an inline roll-up
+# that finishes after a newer report published context leaves that context be.
+_context_report_ids = itertools.count(1)
+_latest_context_reports: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=4096)
 )
 
 

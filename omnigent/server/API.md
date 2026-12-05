@@ -1131,7 +1131,13 @@ Request body matches `SessionEventInput`:
                                   published `session.usage` event additionally
                                   carries `total_cost_usd` (cumulative session
                                   spend, USD) when the session is priced; it is
-                                  omitted when unpriced. The same value is seeded
+                                  omitted when unpriced. A context-only report
+                                  publishes the event without cost fields, and
+                                  so does a cost report that lands while its
+                                  spawn tree's roll-up is busy; that tree's next
+                                  roll-up publishes the cost. Clients keep their
+                                  cached cost while the fields are absent. The
+                                  same value is seeded
                                   on the session snapshot as `total_cost_usd`
                                   (`null` when unpriced). With
                                   `OMNIGENT_HIDE_COST=1` both omit the cost and

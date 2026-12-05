@@ -1153,6 +1153,58 @@ async def test_a_deferred_rollup_whose_first_reporter_was_deleted_settles_the_re
 
 
 @pytest.mark.asyncio
+async def test_an_inline_rollup_never_overwrites_a_newer_reports_context(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A report that lands while the same session's roll-up reads the tree keeps its context.
+
+    The newer report publishes its context at once; the older report's roll-up,
+    finishing later, publishes only cost, so the context ring stays on the newest
+    value. The deferred roll-up then settles the cost on the newer report.
+    """
+    import threading
+
+    from omnigent.server.routes._sessions import orchestration
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    clock = _frozen_rollups(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    tree = _seed_usage_tree(store)
+    entered, release = threading.Event(), threading.Event()
+    load_tree = orchestration.load_session_usage_and_tree
+
+    def gated_load(*args: Any, **kwargs: Any) -> Any:
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(budget(10))
+        return load_tree(*args, **kwargs)
+
+    monkeypatch.setattr(orchestration, "load_session_usage_and_tree", gated_load)
+
+    older = asyncio.create_task(
+        _flush(store, tree.leaf, {"cumulative_cost_usd": 4.5, "context_tokens": 11})
+    )
+    await poll_until_async(entered.is_set, timeout_s=budget(10))
+    await _flush(store, tree.leaf, {"cumulative_cost_usd": 5.0, "context_tokens": 22})
+    release.set()
+    await older
+    clock.now = 30.0
+    # leaf 5 + grandchild 16; mid adds 2; root adds 1 + sibling 8.
+    settled = {tree.leaf: 21.0, tree.mid: 23.0, tree.root: 32.0}
+    await poll_until_async(lambda: _latest_costs(usage_events) == settled, timeout_s=budget(10))
+
+    leaf_contexts = [
+        e["context_tokens"]
+        for e in usage_events
+        if e["conversation_id"] == tree.leaf and "context_tokens" in e
+    ]
+    assert leaf_contexts == [22]
+
+
+@pytest.mark.asyncio
 async def test_flush_telemetry_reports_the_callers_installation_id(db_uri: str) -> None:
     """The usage event names the posting machine from its request header only.
 
