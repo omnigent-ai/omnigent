@@ -72,7 +72,7 @@ jobs:
           
           # Start upterm with tmux
           tmux new-session -d -s main
-          upterm host --server wss://uptermd.upterm.dev -- tmux attach -t main &
+          upterm host --accept --server wss://uptermd.upterm.dev -- tmux attach -t main &
           UPTERM_PID=$!
           
           # Wait for session and get info
