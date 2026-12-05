@@ -111,9 +111,11 @@ from omnigent.host.session_env import session_env_handoff
 from omnigent.onboarding import harness_install
 from omnigent.onboarding.harness_install import READINESS_CLI_PROBE_TIMEOUT_S
 from omnigent.onboarding.harness_login import CodexDeviceLogin
+from omnigent.runner.handoff import RunnerHandoff
 from omnigent.runner.identity import (
     RUNNER_CONNECT_MARKER_ENV_VAR,
     RUNNER_DELEGATED_AUTH_ENV_VAR,
+    RUNNER_HANDOFF_FD_ENV_VAR,
     RUNNER_HOST_OWNS_GLOBAL_CLEANUP_ENV_VAR,
     RUNNER_ID_ENV_VAR,
     RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
@@ -131,6 +133,20 @@ from tests._helpers.providers import isolate_provider_resolution
 pytestmark = pytest.mark.asyncio
 
 _REAL_PREWARM_MODEL_OPTIONS = HostProcess._prewarm_model_options
+
+
+def _read_pipe_to_eof(fd: int) -> dict[str, object]:
+    """Read a handoff pipe's payload without closing the fd the launcher owns.
+
+    :param fd: Read end passed to the spawned runner.
+    :returns: The decoded JSON payload.
+    """
+    chunks = bytearray()
+    while chunk := os.read(fd, 65536):
+        chunks.extend(chunk)
+    decoded = json.loads(bytes(chunks))
+    assert isinstance(decoded, dict)
+    return decoded
 
 
 @pytest.fixture(autouse=True)
@@ -1053,6 +1069,7 @@ async def test_handle_launch_spawns_subprocess(
 
     spawned_env: dict[str, str] = {}
     spawned_kwargs: dict[str, object] = {}
+    handoff_payloads: list[dict[str, object]] = []
 
     original_popen = subprocess.Popen
 
@@ -1066,6 +1083,8 @@ async def test_handle_launch_spawns_subprocess(
         env = kwargs.get("env", {})
         spawned_env.update(env)
         spawned_kwargs.update(kwargs)
+        # The launcher closes its copy after the spawn, so read the payload now.
+        handoff_payloads.append(_read_pipe_to_eof(kwargs["pass_fds"][0]))
         # Spawn a real process that sleeps briefly so poll() returns None.
         return original_popen(
             ["sleep", "10"],
@@ -1088,11 +1107,16 @@ async def test_handle_launch_spawns_subprocess(
         "runner_id should be token_bound_runner_id(binding_token)"
     )
 
-    # Verify env vars passed to the subprocess.
+    # Verify env vars passed to the subprocess. The secrets never enter the
+    # environment; they arrive on the handoff pipe the runner inherits.
     assert spawned_env.get("RUNNER_SERVER_URL") == "http://localhost:8000"
-    assert spawned_env.get("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN") == "test_token_abc"
-    assert spawned_env.get(RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR) == "host-bootstrap-bearer"
+    assert "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN" not in spawned_env
+    assert RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR not in spawned_env
     assert spawned_env.get("OMNIGENT_RUNNER_WORKSPACE") == str(workspace)
+    assert int(spawned_env[RUNNER_HANDOFF_FD_ENV_VAR]) in spawned_kwargs["pass_fds"]
+    assert handoff_payloads == [
+        {"binding_token": "test_token_abc", "initial_auth_token": "host-bootstrap-bearer"}
+    ]
 
     # Runners must get a clean /dev/null stdin, not the daemon's inherited fd:
     # a long-lived (e.g. nohup'd) daemon can end up with a closed/recycled
@@ -9603,7 +9627,14 @@ class _FakeZygote:
         if self._fail_at == "start":
             raise ZygoteUnavailable("scripted start failure")
 
-    def fork_runner(self, env: dict[str, str], log_path: str, workspace: str) -> object:
+    def fork_runner(
+        self,
+        env: dict[str, str],
+        log_path: str,
+        workspace: str,
+        *,
+        handoff_fd: int | None = None,
+    ) -> object:
         """Always raise — the fork channel is scripted broken."""
         del env, log_path, workspace
         raise ZygoteUnavailable("scripted fork failure")
@@ -9661,7 +9692,7 @@ def _spawn_with_fake_zygote(
 
     monkeypatch.setattr("omnigent.host.connect.open_process_log_file", _fake_open_log)
     monkeypatch.setattr("omnigent.host.connect.subprocess.Popen", _fake_popen)
-    host._spawn_runner_proc({}, "slug", tmp_path)
+    host._spawn_runner_proc({}, "slug", tmp_path, RunnerHandoff())
     return host, popen_argvs
 
 

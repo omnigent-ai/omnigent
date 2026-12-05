@@ -62,7 +62,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from omnigent.process_logging import LOG_TTY_FD_ENV_VAR, env_truthy
-from omnigent.runner.identity import RUNNER_WORKSPACE_ENV_VAR
+from omnigent.runner.identity import RUNNER_HANDOFF_FD_ENV_VAR, RUNNER_WORKSPACE_ENV_VAR
 
 # Env var the daemon sets to the inherited control-socket fd number.
 ZYGOTE_CONTROL_FD_ENV_VAR = "OMNIGENT_RUNNER_ZYGOTE_CONTROL_FD"
@@ -74,6 +74,8 @@ ZYGOTE_ENABLED_ENV_VAR = "OMNIGENT_RUNNER_ZYGOTE"
 # zygote to fork its harness children (which then share the harness import
 # graph copy-on-write), instead of exec'ing a fresh interpreter per harness.
 ZYGOTE_HARNESS_FD_ENV_VAR = "OMNIGENT_RUNNER_ZYGOTE_HARNESS_FD"
+# Most fds one control-socket read accepts. A fork carries at most one handoff fd.
+_MAX_RECEIVED_FDS = 4
 # Env var the zygote sets on each forked HARNESS child so its parent-death
 # watchdog probes the runner pid explicitly rather than trusting os.getppid()
 # (which is the zygote, not the runner, for a zygote-forked harness).
@@ -273,6 +275,16 @@ def _wire_child_stdio(log_path: str | None) -> None:
             os.close(logfd)
 
 
+def _close_fd(fd: int | None) -> None:
+    """Close *fd* if it is set, ignoring an fd that is already closed.
+
+    :param fd: Descriptor to close, or ``None``.
+    """
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 def _apply_child_env(request: dict[str, Any]) -> None:
     """Replace ``os.environ`` with the fork request's env (clean, not merged).
 
@@ -298,17 +310,18 @@ def _apply_child_env(request: dict[str, Any]) -> None:
         os.environ.pop(LOG_TTY_FD_ENV_VAR, None)
 
 
-def _run_child(request: dict[str, Any], harness_fd: int) -> None:
+def _run_child(request: dict[str, Any], harness_fd: int, handoff_fd: int | None) -> None:
     """Execute the runner in the freshly forked child. Never returns.
 
     The fork handler has already closed every inherited zygote control socket;
     this wires stdio, applies the request env, tells the runner which fd is its
-    own zygote channel (for forking harness children), and hands off to the
-    normal runner entrypoint.
+    own zygote channel (for forking harness children) and which fd carries its
+    handoff, and hands off to the normal runner entrypoint.
 
     :param request: The ``fork`` request: ``env`` + optional ``log_path``.
     :param harness_fd: fd of this runner's own control socket back to the
         zygote, exported so the runner can request harness forks.
+    :param handoff_fd: fd of the runner's secrets pipe in this process, or ``None``.
     """
     # Wire stdio first so a failure in the setup below lands in the runner's
     # own log, which the host's exit report reads, not in the zygote's.
@@ -321,6 +334,8 @@ def _run_child(request: dict[str, Any], harness_fd: int) -> None:
     # Tell the runner its harness-fork channel fd (set after the env replace so
     # it survives the clear).
     os.environ[ZYGOTE_HARNESS_FD_ENV_VAR] = str(harness_fd)
+    if handoff_fd is not None:
+        os.environ[RUNNER_HANDOFF_FD_ENV_VAR] = str(handoff_fd)
 
     # Test seam: exercise fork/reap/poll without booting a real runner. Honored
     # only when set in the fork payload's env (never in production launches).
@@ -480,6 +495,9 @@ class _ZygoteServer:
         # close (the daemon socket + all runner sockets).
         self._control_socks: set[socket.socket] = {control_sock}
         self._buffers: dict[int, bytearray] = {}
+        # File descriptors that arrived over SCM_RIGHTS on each socket, in order.
+        # A fork request that names a handoff fd takes the next one.
+        self._received_fds: dict[int, list[int]] = {}
         self._deferred_imported = False
         self._forking_disabled = False
         self._sel.register(control_sock, selectors.EVENT_READ, "daemon")
@@ -581,10 +599,12 @@ class _ZygoteServer:
             ``True`` otherwise.
         """
         try:
-            chunk = conn.recv(65536)
+            chunk, received, _flags, _address = socket.recv_fds(conn, 65536, _MAX_RECEIVED_FDS)
         except OSError:
-            chunk = b""
+            chunk, received = b"", []
+        self._received_fds.setdefault(conn.fileno(), []).extend(received)
         if not chunk:
+            self._discard_received_fds(conn)
             if role == "daemon":
                 return False  # daemon gone -> exit; children reparent + self-die
             self._drop_runner(conn)
@@ -603,7 +623,26 @@ class _ZygoteServer:
                 self._dispatch(conn, bytes(line))
             except Exception as exc:  # noqa: BLE001 — must not kill the server
                 _send(conn, {"error": f"request failed: {exc}"})
+            # A request consumes only the fd it asked for; anything else is closed.
+            self._discard_received_fds(conn)
         return True
+
+    def _take_received_fd(self, conn: socket.socket) -> int | None:
+        """Pop the oldest fd that arrived with a request on *conn*.
+
+        :param conn: The socket the request arrived on.
+        :returns: The fd, or ``None`` when none is waiting.
+        """
+        queue = self._received_fds.get(conn.fileno())
+        return queue.pop(0) if queue else None
+
+    def _discard_received_fds(self, conn: socket.socket) -> None:
+        """Close every fd received on *conn* that no request claimed.
+
+        :param conn: The socket whose received fds to drop.
+        """
+        for fd in self._received_fds.pop(conn.fileno(), []):
+            _close_fd(fd)
 
     def _dispatch(self, conn: socket.socket, line: bytes) -> None:
         """Handle one request line on *conn*.
@@ -636,7 +675,12 @@ class _ZygoteServer:
             code = self._take_exit_code(pid)
             _send(conn, {"returncode": code})
         elif cmd == "fork":
-            self._handle_fork(conn, request)
+            wants_handoff = request.get("handoff") is True
+            handoff_fd = self._take_received_fd(conn) if wants_handoff else None
+            if wants_handoff and handoff_fd is None:
+                _send(conn, {"error": "fork asked for a handoff fd but none was received"})
+                return
+            self._handle_fork(conn, request, handoff_fd)
         elif cmd == "fork_harness":
             self._handle_fork_harness(conn, request)
         else:
@@ -647,9 +691,10 @@ class _ZygoteServer:
 
         A fork inherits the entire zygote fd table — the daemon socket and every
         runner socket. A child must not hold any of them (it would wedge those
-        peers' EOF detection and could reply on another connection). *keep* is
-        the child's own newly minted runner socket (a runner fork), which is a
-        separate fd and is never in the control set anyway.
+        peers' EOF detection and could reply on another connection). Received but
+        unclaimed fds are closed too, so a runner never inherits another's handoff.
+        *keep* is the child's own newly minted runner socket (a runner fork), which
+        is a separate fd and is never in the control set anyway.
 
         :param keep: An fd to leave open (unused by the control set; documented
             for intent), else ``None``.
@@ -659,6 +704,9 @@ class _ZygoteServer:
                 continue
             with contextlib.suppress(OSError):
                 sock.close()
+        for queue in self._received_fds.values():
+            for fd in queue:
+                _close_fd(fd)
 
     def _refuse_if_upgraded(self, conn: socket.socket, kind: str) -> bool:
         """Answer with an error when the package changed under this zygote.
@@ -692,20 +740,28 @@ class _ZygoteServer:
         )
         return True
 
-    def _handle_fork(self, conn: socket.socket, request: dict[str, Any]) -> None:
+    def _handle_fork(
+        self, conn: socket.socket, request: dict[str, Any], handoff_fd: int | None = None
+    ) -> None:
         """Fork a runner, giving it its own control socket back to the zygote.
 
         :param conn: The daemon socket to answer on.
         :param request: The ``fork`` request (``env`` + optional ``log_path``).
+        :param handoff_fd: The runner's secrets-pipe fd, or ``None``. Ownership
+            passes here: the zygote closes it on every path, and on success only
+            the forked runner keeps a copy.
         """
         if self._forking_disabled:
+            _close_fd(handoff_fd)
             _send(conn, {"error": "zygote is not single-threaded; refusing to fork a runner"})
             return
         if self._refuse_if_upgraded(conn, "runner"):
+            _close_fd(handoff_fd)
             return
         try:
             z_end, r_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         except OSError as exc:
+            _close_fd(handoff_fd)
             _send(conn, {"error": f"socketpair failed: {exc}"})
             return
         try:
@@ -713,19 +769,22 @@ class _ZygoteServer:
         except OSError as exc:
             z_end.close()
             r_end.close()
+            _close_fd(handoff_fd)
             _send(conn, {"error": f"fork failed: {exc}"})
             return
         if pid == 0:
-            # Runner child: keep r_end (its harness channel), close every
-            # inherited zygote-side socket including the just-made z_end.
+            # Runner child: keep r_end (its harness channel) and the handoff fd,
+            # close every inherited zygote-side socket including the just-made z_end.
             with contextlib.suppress(OSError):
                 z_end.close()
             self._close_inherited_in_child()
-            self._exit_child(lambda: _run_child(request, r_end.fileno()))
+            self._exit_child(lambda: _run_child(request, r_end.fileno(), handoff_fd))
         # Zygote parent: keep z_end (watch for this runner's harness forks),
-        # drop r_end (the child owns it).
+        # drop r_end (the child owns it). The handoff fd goes too, so the next
+        # fork cannot inherit this runner's secrets.
         with contextlib.suppress(OSError):
             r_end.close()
+        _close_fd(handoff_fd)
         self._live.add(pid)
         self._control_socks.add(z_end)
         self._buffers[z_end.fileno()] = bytearray()

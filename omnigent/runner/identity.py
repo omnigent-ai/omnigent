@@ -35,6 +35,11 @@ RUNNER_ADOPT_SIGNAL: signal.Signals | None = getattr(signal, "SIGUSR1", None)
 RUNNER_FINISH_WORK_SIGNAL: signal.Signals | None = getattr(signal, "SIGUSR2", None)
 RUNNER_WORKSPACE_ENV_VAR = "OMNIGENT_RUNNER_WORKSPACE"
 RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR = "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN"
+# Read-end fd of the launcher's handoff pipe carrying the runner's secrets. Absent
+# for a manual run, which falls back to the environment variables above.
+RUNNER_HANDOFF_FD_ENV_VAR = "OMNIGENT_RUNNER_HANDOFF_FD"
+# "1" leaves the runner dumpable for debugging (py-spy, gdb). Logged when set.
+RUNNER_DUMPABLE_OPT_OUT_ENV_VAR = "OMNIGENT_RUNNER_ALLOW_DUMPABLE"
 # Exit code of a runner whose tunnel the server refused on credentials before
 # it ever connected, so the launching host reports a sign-in problem rather
 # than a crash. 77 is ``EX_NOPERM`` from sysexits.h.

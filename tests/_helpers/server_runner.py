@@ -14,7 +14,8 @@ from pathlib import Path
 import httpx
 
 from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
-from omnigent.runner.identity import token_bound_runner_id
+from omnigent.runner.handoff import RunnerHandoff, open_handoff_pipe
+from omnigent.runner.identity import RUNNER_HANDOFF_FD_ENV_VAR, token_bound_runner_id
 from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
 from tests._helpers.compat import (
     compat_runner_cwd,
@@ -79,6 +80,7 @@ class ServerRunner:
         env: Mapping[str, str | None],
         *,
         cwd: Path | None = None,
+        pass_fds: tuple[int, ...] = (),
     ) -> subprocess.Popen[bytes]:
         log = self._resources.enter_context(self.log_path(name).open("ab"))
         pinned_python = compat_server_python() if name == "server" else compat_runner_python()
@@ -94,6 +96,7 @@ class ServerRunner:
             cwd=cwd,
             stdout=log,
             stderr=subprocess.STDOUT,
+            pass_fds=pass_fds,
         )
         self._resources.callback(terminate_process, proc)
         return proc
@@ -241,20 +244,26 @@ class ServerRunner:
         """Start the runner; callers may observe startup themselves with wait_ready=False."""
         assert self.runner is None, "runner already started"
         args = ["-c", bootstrap] if bootstrap else ["-m", "omnigent.runner._entry"]
-        self.runner = self._spawn(
-            "runner",
-            [*python_args, *args],
-            self.runner_home,
-            {
-                "OMNIGENT_RUNNER_ID": self.runner_id,
-                "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN": self._token,
-                "OMNIGENT_RUNNER_PARENT_PID": str(os.getpid()),
-                "RUNNER_SERVER_URL": self.base_url,
-                "OMNIGENT_RUNNER_WORKSPACE": str(self.workspace),
-                **(env or {}),
-            },
-            cwd=cwd,
-        )
+        # The binding token travels in a pipe, as the production launchers pass it.
+        handoff_fd = open_handoff_pipe(RunnerHandoff(binding_token=self._token))
+        try:
+            self.runner = self._spawn(
+                "runner",
+                [*python_args, *args],
+                self.runner_home,
+                {
+                    "OMNIGENT_RUNNER_ID": self.runner_id,
+                    RUNNER_HANDOFF_FD_ENV_VAR: str(handoff_fd),
+                    "OMNIGENT_RUNNER_PARENT_PID": str(os.getpid()),
+                    "RUNNER_SERVER_URL": self.base_url,
+                    "OMNIGENT_RUNNER_WORKSPACE": str(self.workspace),
+                    **(env or {}),
+                },
+                cwd=cwd,
+                pass_fds=(handoff_fd,),
+            )
+        finally:
+            os.close(handoff_fd)
         if wait_ready:
             self._wait_ready(runner=True)
 

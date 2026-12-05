@@ -4554,8 +4554,15 @@ def _start_cli_runner_process(
         child_logging_popen_kwargs,
         open_process_log_file,
     )
+    from omnigent.runner.handoff import (
+        RunnerHandoff,
+        inherit_handoff_fd,
+        open_handoff_pipe,
+    )
     from omnigent.runner.identity import (
+        RUNNER_HANDOFF_FD_ENV_VAR,
         RUNNER_ID_ENV_VAR,
+        RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
         RUNNER_ISOLATE_SESSION_ENV_VAR,
         RUNNER_PARENT_PID_ENV_VAR,
         RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
@@ -4584,7 +4591,9 @@ def _start_cli_runner_process(
         RUNNER_ID_ENV_VAR: resolved_runner_id,
         RUNNER_PARENT_PID_ENV_VAR: str(os.getpid()),
     }
-    env[RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR] = binding_token
+    # An inherited copy would reach the runner through its environment.
+    env.pop(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, None)
+    env.pop(RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR, None)
     if workspace_cwd is not None:
         env[RUNNER_WORKSPACE_ENV_VAR] = str(Path(workspace_cwd).expanduser().resolve())
     if isolate_session:
@@ -4601,8 +4610,21 @@ def _start_cli_runner_process(
     if capture_logs:
         log_path, log_fh = open_process_log_file("runner", root=log_dir)
         env[PROCESS_LOG_FILE_ENV_VAR] = str(log_path)
+    handoff_fd: int | None = None
     try:
+        # POSIX hands the binding token over a pipe, never the environment.
+        # Windows has no pass_fds, so it keeps the environment variable.
+        if os.name == "posix":
+            handoff_fd = open_handoff_pipe(RunnerHandoff(binding_token=binding_token))
+            env[RUNNER_HANDOFF_FD_ENV_VAR] = str(handoff_fd)
+        else:
+            env[RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR] = binding_token
         with child_logging_popen_kwargs(env) as logging_kwargs:
+            spawn_kwargs = (
+                inherit_handoff_fd(logging_kwargs, handoff_fd)
+                if handoff_fd is not None
+                else logging_kwargs
+            )
             runner_proc: subprocess.Popen[bytes] = subprocess.Popen(
                 # This runner inherits the CLI's cwd, so -P is what stops a
                 # checkout you launched from shadowing the installed omnigent
@@ -4613,11 +4635,13 @@ def _start_cli_runner_process(
                 stdout=log_fh,
                 stderr=log_fh,
                 **_proc.spawn_kwargs(),
-                **logging_kwargs,
+                **spawn_kwargs,
             )
     finally:
         if log_fh is not None:
             log_fh.close()
+        if handoff_fd is not None:
+            os.close(handoff_fd)
     if runner_proc.poll() is not None:
         from omnigent._runner_startup import format_runner_log_tail
 

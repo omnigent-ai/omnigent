@@ -299,7 +299,14 @@ class ZygoteManager:
                 **_proc.spawn_kwargs(),
             )
 
-    def fork_runner(self, env: dict[str, str], log_path: str, workspace: str) -> ZygoteRunnerProc:
+    def fork_runner(
+        self,
+        env: dict[str, str],
+        log_path: str,
+        workspace: str,
+        *,
+        handoff_fd: int | None = None,
+    ) -> ZygoteRunnerProc:
         """Ask the zygote to fork a runner with *env*, returning its handle.
 
         :param env: Full runner environment (the child replaces ``os.environ``
@@ -310,18 +317,24 @@ class ZygoteManager:
             Required: a daemon may outlive the checkout it started from, so
             inheriting its cwd would make every ``Path.cwd()`` in the runner
             raise ``FileNotFoundError``.
+        :param handoff_fd: Read end of the runner's secrets pipe. Sent to the
+            zygote as an fd, never in the JSON request; the zygote closes its copy
+            after forking, so only the new runner holds it.
         :returns: A :class:`ZygoteRunnerProc` for the forked runner.
         :raises ZygoteUnavailable: If the zygote is down or reports a fork error.
         """
         generation = self._generation
+        request: dict[str, object] = {
+            "cmd": "fork",
+            "env": env,
+            "log_path": log_path,
+            "cwd": workspace,
+            "handoff": handoff_fd is not None,
+        }
         reply = self._exchange(
-            {
-                "cmd": "fork",
-                "env": env,
-                "log_path": log_path,
-                "cwd": workspace,
-            },
+            request,
             zygote_generation=generation,
+            fds=() if handoff_fd is None else (handoff_fd,),
         )
         if "error" in reply:
             raise ZygoteUnavailable(f"zygote fork failed: {reply['error']}")
@@ -374,12 +387,18 @@ class ZygoteManager:
                 self._proc = None
 
     def _exchange(
-        self, request: dict[str, object], *, zygote_generation: int | None = None
+        self,
+        request: dict[str, object],
+        *,
+        zygote_generation: int | None = None,
+        fds: tuple[int, ...] = (),
     ) -> dict[str, object]:
         """Send one request and read one JSON reply under the control lock.
 
         :param request: The protocol request (``ping`` / ``fork`` / ``poll``).
         :param zygote_generation: Refuse exchanges with a replacement forkserver.
+        :param fds: File descriptors to pass with the request over ``SCM_RIGHTS``.
+            The first send carries them; the rest of the line follows as plain bytes.
         :returns: The decoded reply.
         :raises ZygoteUnavailable: On any socket error or if the zygote closed.
         """
@@ -392,7 +411,11 @@ class ZygoteManager:
             if sock is None:
                 raise ZygoteUnavailable("runner zygote is not running")
             try:
-                sock.sendall(json.dumps(request).encode("utf-8") + b"\n")
+                data = json.dumps(request).encode("utf-8") + b"\n"
+                if fds:
+                    sent = socket.send_fds(sock, [data], list(fds))
+                    data = data[sent:]
+                sock.sendall(data)
                 return self._read_reply(sock)
             except (OSError, ValueError, ZygoteUnavailable) as exc:
                 # A late or partial reply cannot be assigned to the next request.

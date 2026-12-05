@@ -1842,3 +1842,50 @@ def test_child_telemetry_flush_swallows_interrupts(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(dl, "close_debug_log_sink", _interrupted_close)
     _zygote._flush_child_telemetry()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc fd tables")
+def test_fork_runner_hands_the_pipe_to_the_runner_and_keeps_it_from_the_zygote(
+    manager: ZygoteManager, tmp_path
+) -> None:
+    """The secrets pipe reaches only the forked runner, never the zygote's table.
+
+    :param manager: The started manager fixture.
+    :param tmp_path: Temp dir for the child's log.
+    """
+    from omnigent.runner.handoff import RunnerHandoff, open_handoff_pipe
+
+    handoff_read_fd = open_handoff_pipe(RunnerHandoff(binding_token="zygote-canary-token"))
+    pipe_target = f"pipe:[{os.fstat(handoff_read_fd).st_ino}]"
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        # Keep the child alive so its fd table can be inspected.
+        "OMNIGENT_RUNNER_ZYGOTE_TEST_CHILD_SLEEP": "30",
+    }
+    try:
+        proc = manager.fork_runner(
+            env, str(tmp_path / "runner.log"), str(tmp_path), handoff_fd=handoff_read_fd
+        )
+    finally:
+        os.close(handoff_read_fd)
+    try:
+        # A forked child's /proc environ is the zygote's exec-time block, so the
+        # handoff is checked through the fd tables instead.
+        assert pipe_target in _fd_targets(proc.pid).values()
+        assert pipe_target not in _fd_targets(manager.pid).values()
+    finally:
+        proc.stop()
+
+
+def _fd_targets(pid: int) -> dict[int, str]:
+    """Map each open fd of *pid* to what it points at.
+
+    :param pid: Process whose fd table to read.
+    :returns: ``{fd: target}``, e.g. ``{5: "pipe:[1234]"}``.
+    """
+    fd_dir = Path(f"/proc/{pid}/fd")
+    targets: dict[int, str] = {}
+    for entry in fd_dir.iterdir():
+        with contextlib.suppress(OSError):
+            targets[int(entry.name)] = os.readlink(entry)
+    return targets

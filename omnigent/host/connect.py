@@ -206,11 +206,18 @@ from omnigent.process_logging import (
     should_log_to_stderr,
 )
 from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
+from omnigent.runner.handoff import (
+    RunnerHandoff,
+    inherit_handoff_fd,
+    open_handoff_pipe,
+    split_runner_handoff,
+)
 from omnigent.runner.identity import (
     RUNNER_AUTH_REJECTED_EXIT_CODE,
     RUNNER_CONNECT_MARKER_ENV_VAR,
     RUNNER_DELEGATED_AUTH_ENV_VAR,
     RUNNER_FINISH_WORK_SIGNAL,
+    RUNNER_HANDOFF_FD_ENV_VAR,
     RUNNER_HOST_OWNS_GLOBAL_CLEANUP_ENV_VAR,
     RUNNER_ID_ENV_VAR,
     RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
@@ -2297,9 +2304,14 @@ class HostProcess:
         # abandoned fork would never be watched, stopped, or reaped, and the
         # zygote would retain its exit status forever. On cancellation we let
         # the spawn land and then tear that runner down.
+        # The secrets leave the spawn environment here and reach the runner only
+        # through the handoff pipe that _spawn_runner_proc opens.
+        env, runner_handoff = split_runner_handoff(env)
         with self._host_subprocess_op():
             spawn = asyncio.ensure_future(
-                asyncio.to_thread(self._spawn_runner_proc, env, _session_slug, workspace)
+                asyncio.to_thread(
+                    self._spawn_runner_proc, env, _session_slug, workspace, runner_handoff
+                )
             )
             try:
                 proc, log_path = await asyncio.shield(spawn)
@@ -2445,6 +2457,7 @@ class HostProcess:
         env: dict[str, str],
         session_slug: str,
         workspace: Path,
+        handoff: RunnerHandoff,
     ) -> tuple[subprocess.Popen[bytes] | ZygoteRunnerProc, Path]:
         """Open the session log and spawn the runner, via zygote or direct Popen.
 
@@ -2461,11 +2474,15 @@ class HostProcess:
             ``RUNNER_PARENT_PID`` is the daemon pid; overridden on the zygote path).
         :param session_slug: Sanitized session id fragment for the log filename.
         :param workspace: Existing session workspace to use as the runner's cwd.
+        :param handoff: The runner's secrets, written to a pipe the runner inherits.
         :returns: ``(process_handle, log_path)`` — the handle quacks like Popen.
-        :raises OSError: If the log file or a direct Popen spawn fails.
+        :raises OSError: If the log file, the handoff pipe or a direct Popen spawn fails.
         """
         log_path, log_fh = open_process_log_file("runner", prefix=f"runner-{session_slug}")
+        handoff_fd: int | None = None
         try:
+            handoff_fd = open_handoff_pipe(handoff)
+            env[RUNNER_HANDOFF_FD_ENV_VAR] = str(handoff_fd)
             env[PROCESS_LOG_FILE_ENV_VAR] = str(log_path)
             # The runner and host watchdog share this per-launch marker.
             env[RUNNER_CONNECT_MARKER_ENV_VAR] = str(_connect_marker_path(log_path))
@@ -2477,7 +2494,9 @@ class HostProcess:
                     # getppid()-based orphan check must watch the zygote pid.
                     zygote_env = dict(env)
                     zygote_env[RUNNER_PARENT_PID_ENV_VAR] = str(zygote.pid)
-                    proc = zygote.fork_runner(zygote_env, str(log_path), str(workspace))
+                    proc = zygote.fork_runner(
+                        zygote_env, str(log_path), str(workspace), handoff_fd=handoff_fd
+                    )
                     _logger.info(
                         "Forked runner via zygote (zygote pid=%s, runner pid=%s)",
                         zygote.pid,
@@ -2515,7 +2534,7 @@ class HostProcess:
                             zygote.stop()
 
             with child_logging_popen_kwargs(env) as logging_kwargs:
-                proc = subprocess.Popen(
+                direct_proc: subprocess.Popen[bytes] = subprocess.Popen(
                     # -P keeps cwd off sys.path: a workspace that is itself an
                     # omnigent checkout would otherwise shadow the installed
                     # package. _entry re-adds it for spec-declared local tools.
@@ -2536,10 +2555,12 @@ class HostProcess:
                     # Own session: a hangup of the daemon's terminal reaches only
                     # the daemon, which asks its runners to finish in-flight work.
                     **_proc.spawn_kwargs(),
-                    **logging_kwargs,
+                    **inherit_handoff_fd(logging_kwargs, handoff_fd),
                 )
-            return proc, log_path
+            return direct_proc, log_path
         finally:
+            if handoff_fd is not None:
+                os.close(handoff_fd)
             log_fh.close()
 
     async def _stop_abandoned_spawn(

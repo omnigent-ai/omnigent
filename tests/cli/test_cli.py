@@ -78,6 +78,7 @@ from omnigent.process_logging import (
     DEFAULT_LOG_FORMAT,
     DEFAULT_LOG_PREFIX_FORMAT,
 )
+from omnigent.runner.handoff import RunnerHandoff, read_handoff_fd
 from omnigent.runner.identity import (
     RUNNER_ID_ENV_VAR,
     RUNNER_PARENT_PID_ENV_VAR,
@@ -2130,6 +2131,18 @@ def test_bundled_agent_brain_reroute_config_error_degrades_to_launch(
     assert dispatch.call_args.kwargs["harness"] is None
 
 
+def _handoff_fd(kwargs: dict[str, object]) -> int:
+    """Return the handoff fd a launcher passed to the runner it spawned.
+
+    :param kwargs: ``Popen`` keyword arguments the launcher used.
+    :returns: The one fd in ``pass_fds``.
+    """
+    pass_fds = kwargs["pass_fds"]
+    assert isinstance(pass_fds, tuple)
+    assert len(pass_fds) == 1
+    return int(pass_fds[0])
+
+
 def test_start_cli_runner_process_uses_token_bound_runner_id(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2155,9 +2168,10 @@ def test_start_cli_runner_process_uses_token_bound_runner_id(
 
         returncode: int | None = None
 
-        def __init__(self, args: list[str], *, env: dict[str, str], **_kwargs: object) -> None:
+        def __init__(self, args: list[str], *, env: dict[str, str], **kwargs: object) -> None:
             captured["args"] = args
             captured["env"] = env
+            captured["handoff"] = read_handoff_fd(os.dup(_handoff_fd(kwargs)))
 
         def poll(self) -> None:
             """Report the runner process as still alive.
@@ -2182,7 +2196,9 @@ def test_start_cli_runner_process_uses_token_bound_runner_id(
     assert isinstance(env, dict)
     assert env[RUNNER_ID_ENV_VAR] == expected_runner_id
     assert "OMNIGENT_RUNNER_TUNNEL_TOKEN" not in env
-    assert env[RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR] == "bind-token"
+    # The binding token travels over the handoff pipe, never the environment.
+    assert RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR not in env
+    assert captured["handoff"] == RunnerHandoff(binding_token="bind-token")
     assert env[RUNNER_PARENT_PID_ENV_VAR] == str(os.getpid())
     assert env[RUNNER_WORKSPACE_ENV_VAR] == str(workspace.resolve())
     # -P: this runner inherits the CLI's cwd, so launching from inside an
@@ -2216,9 +2232,10 @@ def test_start_cli_runner_process_binds_stable_local_runner_to_generated_token(
 
         returncode: int | None = None
 
-        def __init__(self, args: list[str], *, env: dict[str, str], **_kwargs: object) -> None:
+        def __init__(self, args: list[str], *, env: dict[str, str], **kwargs: object) -> None:
             captured["args"] = args
             captured["env"] = env
+            captured["handoff"] = read_handoff_fd(os.dup(_handoff_fd(kwargs)))
 
         def poll(self) -> None:
             """Report the runner process as still alive.
@@ -2240,7 +2257,8 @@ def test_start_cli_runner_process_binds_stable_local_runner_to_generated_token(
     assert isinstance(env, dict)
     assert env["RUNNER_SERVER_URL"] == "http://127.0.0.1:8000"
     assert env[RUNNER_ID_ENV_VAR] == "runner_local_stable"
-    assert env[RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR] == "local-bind-token"
+    assert RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR not in env
+    assert captured["handoff"] == RunnerHandoff(binding_token="local-bind-token")
     assert env[RUNNER_PARENT_PID_ENV_VAR] == str(os.getpid())
     assert "OMNIGENT_RUNNER_TUNNEL_TOKEN" not in env
 

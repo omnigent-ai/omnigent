@@ -800,8 +800,6 @@ def _make_auth_token_factory(
     # inherit it even if a spawn path bypasses the standard secret scrubber.
     from omnigent.runner.identity import (
         RUNNER_DELEGATED_AUTH_ENV_VAR,
-        RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
-        RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
     )
 
     # Behind the Databricks Apps proxy (header auth) the server cannot mint a
@@ -818,14 +816,10 @@ def _make_auth_token_factory(
         and resolved_server_url
         and proxy_bearer_allowed_for(resolved_server_url)
     ):
-        os.environ.pop(RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR, None)
+        _take_initial_auth_token()
         return lambda: read_proxy_bearer(resolved_server_url)
 
-    initial_token = (
-        os.environ.pop(RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR, "").strip()
-        if _allow_initial_token
-        else ""
-    )
+    initial_token = (_take_initial_auth_token() or "") if _allow_initial_token else ""
     if initial_token and resolved_server_url:
         _logger.info(
             "using host-provided bearer for runner bootstrap",
@@ -836,7 +830,10 @@ def _make_auth_token_factory(
     # Prefer the host-launched runner's owner-bound capability so user
     # credentials stay out of the runner and credential discovery is skipped.
     delegated_auth = os.environ.get(RUNNER_DELEGATED_AUTH_ENV_VAR, "").strip() == "1"
-    binding_token = os.environ.get(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, "").strip()
+    try:
+        binding_token = _runner_tunnel_binding_token_from_env() or ""
+    except RuntimeError:
+        binding_token = ""
     # A binding token the server just refused to mint for (bare request), so
     # the managed fallback below doesn't resend the identical probe.
     refused_binding_token: str | None = None
@@ -1234,16 +1231,43 @@ def _mint_managed_owner_token(
     return payload["token"], float(payload["expires_at"])
 
 
+def _take_initial_auth_token() -> str | None:
+    """Return the host bearer for the runner's first connection, once.
+
+    A launched runner gets it from the handoff pipe. A manual run keeps the
+    environment variable, which is removed on read.
+
+    :returns: The bearer, or ``None`` when there is none or it was already taken.
+    """
+    from omnigent.runner.handoff import current_runner_handoff, take_initial_auth_token
+    from omnigent.runner.identity import RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR
+
+    if current_runner_handoff() is not None:
+        return take_initial_auth_token()
+    return os.environ.pop(RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR, "").strip() or None
+
+
 def _runner_tunnel_binding_token_from_env() -> str | None:
-    """Return the optional tunnel binding token from the environment.
+    """Return the optional tunnel binding token the runner was launched with.
+
+    A launched runner reads it from memory, where the launcher's handoff put it.
+    A manual run falls back to the environment variable.
 
     :returns: Secret token used to bind the WebSocket tunnel to its
         runner id, or ``None`` when the runner was started without
         per-tunnel binding.
-    :raises RuntimeError: If the token env var is set but empty.
+    :raises RuntimeError: If the token is set but empty.
     """
+    from omnigent.runner.handoff import current_runner_handoff
     from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
 
+    handoff = current_runner_handoff()
+    if handoff is not None:
+        if handoff.binding_token is None:
+            return None
+        if not handoff.binding_token.strip():
+            raise RuntimeError(f"{RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR} must not be empty")
+        return handoff.binding_token.strip()
     token = os.environ.get(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR)
     if token is None:
         return None
@@ -2666,6 +2690,39 @@ def _ignore_finish_work_signal_until_handled() -> None:
         signal.signal(RUNNER_FINISH_WORK_SIGNAL, signal.SIG_IGN)
 
 
+def _load_runner_handoff_or_exit() -> None:
+    """Read the launcher's handoff pipe into memory, then harden the process.
+
+    A handoff fd that is present but unreadable is fatal with its own exit code,
+    so the launcher reports a startup fault. The secrets are removed from the
+    environment when they came through the pipe.
+
+    :raises SystemExit: With :data:`RUNNER_HANDOFF_FAILED_EXIT_CODE` when the
+        handoff pipe is malformed or not closed before its deadline.
+    """
+    from omnigent.runner.handoff import (
+        RUNNER_HANDOFF_FAILED_EXIT_CODE,
+        RunnerHandoffError,
+        load_runner_handoff_from_env,
+    )
+    from omnigent.runner.identity import (
+        RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
+        RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+    )
+    from omnigent.runner.process_hardening import harden_runner_process
+
+    try:
+        loaded = load_runner_handoff_from_env(os.environ)
+    except RunnerHandoffError as exc:
+        _logger.error("runner exiting: %s", exc, extra={"session_id": runner_primary_session_id()})
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(RUNNER_HANDOFF_FAILED_EXIT_CODE) from None
+    if loaded:
+        os.environ.pop(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, None)
+        os.environ.pop(RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR, None)
+    harden_runner_process()
+
+
 def main() -> None:
     """Console entry point for the runner tunnel process.
 
@@ -2681,6 +2738,7 @@ def main() -> None:
 
     configure_process_logging("runner", force=True)
     _install_crash_logging()
+    _load_runner_handoff_or_exit()
     _maybe_prewarm_ambient_detection()
     try:
         asyncio.run(_run_tunnel_from_env())
