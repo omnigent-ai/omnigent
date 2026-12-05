@@ -62,8 +62,24 @@ _FIXED_VARIABLES = {
     "LC_ALL": "C",
 }
 # The only variables a repository may add: a working-copy snapshot store's private index,
-# and the checkout's objects, which the store reads but never writes.
-_STORE_VARIABLES = frozenset({"GIT_INDEX_FILE", "GIT_ALTERNATE_OBJECT_DIRECTORIES"})
+# the checkout's objects, which the store reads but never writes, and the fixed identity its
+# snapshot commits are made with.
+_STORE_VARIABLES = frozenset(
+    {
+        "GIT_INDEX_FILE",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    }
+)
+SNAPSHOT_IDENTITY = {
+    "GIT_AUTHOR_NAME": "Omnigent Snapshot",
+    "GIT_AUTHOR_EMAIL": "snapshot@omnigent.invalid",
+    "GIT_COMMITTER_NAME": "Omnigent Snapshot",
+    "GIT_COMMITTER_EMAIL": "snapshot@omnigent.invalid",
+}
 # No fsmonitor hook, index or untracked-cache writes, hooks, credential
 # helpers, external diff, pager or transports.
 _FIXED_CONFIGURATION = (
@@ -793,6 +809,7 @@ class GitRepository:
             store_environment={
                 "GIT_INDEX_FILE": str(index),
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(checkout.common_directory / "objects"),
+                **SNAPSHOT_IDENTITY,
             },
         )
         repository._slots = _repository_semaphore(store)
