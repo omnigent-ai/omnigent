@@ -178,6 +178,10 @@ def write_catalog(harness: str, fingerprint: str, rows: list[dict[str, Any]]) ->
 #: instead of each spawning CLI processes.
 _inflight: dict[tuple[str, str], asyncio.Task[list[dict[str, Any]] | None]] = {}
 
+#: Monotonic expiry of a recently failed miss probe, keyed (harness, fingerprint),
+#: for callers that opt in via ``failure_ttl_s``.
+_failed_until: dict[tuple[str, str], float] = {}
+
 
 async def shutdown_catalog_probes() -> None:
     """Cancel shared probes after consumers stop, before event-loop shutdown.
@@ -196,6 +200,8 @@ async def ensure_catalog(
     harness: str,
     fingerprint: str,
     resolve: Callable[[], Awaitable[list[dict[str, Any]] | None]],
+    *,
+    failure_ttl_s: float = 0.0,
 ) -> list[dict[str, Any]] | None:
     """Store-first catalog access with a single probe in flight per key.
 
@@ -208,6 +214,9 @@ async def ensure_catalog(
     :param harness: Canonical harness name.
     :param fingerprint: The launch-config fingerprint.
     :param resolve: Probe coroutine factory producing verbatim rows.
+    :param failure_ttl_s: When positive, a miss probe that answers ``None`` is
+        remembered for this many seconds, and misses in that window answer
+        ``None`` at once instead of re-running a probe that just failed.
     :returns: Catalog rows, or ``None`` when no catalog could be obtained.
     """
     cached = read_catalog(harness, fingerprint)
@@ -218,6 +227,8 @@ async def ensure_catalog(
     key = (harness, fingerprint)
     task = _inflight.get(key)
     if task is None or task.done():
+        if failure_ttl_s > 0 and _failed_until.get(key, 0.0) > time.monotonic():
+            return None
 
         async def _run() -> list[dict[str, Any]] | None:
             try:
@@ -225,7 +236,10 @@ async def ensure_catalog(
             finally:
                 _inflight.pop(key, None)
             if rows is not None:
+                _failed_until.pop(key, None)
                 write_catalog(harness, fingerprint, rows)
+            elif failure_ttl_s > 0:
+                _failed_until[key] = time.monotonic() + failure_ttl_s
             return rows
 
         task = asyncio.create_task(_run(), name=f"model-catalog-{harness}")
