@@ -823,6 +823,11 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
     # (header↔accounts changes the owner). Deployed multi-user servers never
     # set this, preserving the W2-class host-hijack boundary.
     child_env["OMNIGENT_LOCAL_SINGLE_USER"] = "1"
+    # Manual runners on this single-user loopback server may connect without a
+    # binding token. Deployed servers never set this.
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKENLESS_OPT_IN_ENV_VAR
+
+    child_env[RUNNER_TUNNEL_TOKENLESS_OPT_IN_ENV_VAR] = "1"
     _accounts_mode = resolve_auth_source() == "accounts"
     if _accounts_mode:
         if "OMNIGENT_ACCOUNTS_COOKIE_SECRET" not in os.environ:

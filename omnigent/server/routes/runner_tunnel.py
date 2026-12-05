@@ -30,7 +30,17 @@ from starlette.websockets import WebSocketState
 
 from omnigent.debug_logging import add_audit_attrs, debug_event, set_current_user_id
 from omnigent.errors import ErrorCategory, ErrorCode, ErrorImpact, ErrorPhase, OmnigentError
-from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runner.identity import (
+    RUNNER_ID_MISMATCH_REASON,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    TOKEN_NOT_AUTHORIZED_REASON,
+    TOKENLESS_DISABLED_REASON,
+    TOKENLESS_LIVE_TOKEN_TUNNEL_REASON,
+    TOKENLESS_NOT_LOOPBACK_REASON,
+    TOKENLESS_PROXIED_REASON,
+    TOKENLESS_TOKEN_BOUND_ID_REASON,
+    token_bound_runner_id,
+)
 from omnigent.runner.transports.ws_tunnel.diagnostics import (
     TunnelDiagnosticAttrs,
     silence_source,
@@ -65,6 +75,9 @@ SUPPORTED_FRAME_PROTOCOL_MAJOR = 1
 PING_INTERVAL_S = 30.0
 PING_MISS_THRESHOLD = 3
 RUNNER_ID_MISMATCH_CLOSE_CODE = 4004
+# Headers a reverse proxy adds mark a request as proxied. Detection is by header
+# only: a proxy that adds none of them is not caught.
+_FORWARDING_HEADER_NAMES = frozenset({"forwarded", "via", "x-real-ip"})
 _RUNNER_RECOVERY_SLOW_SEC = 30.0
 # WebSocket close codes a runner sends on purpose: 1000 normal, 1001 going away.
 _CLEAN_CLOSE_CODES = frozenset({1000, 1001})
@@ -191,6 +204,52 @@ def _resolve_tunnel_owner(
     return owner
 
 
+def _is_proxied_request(headers: Mapping[str, str]) -> bool:
+    """Whether the handshake carries a proxy's forwarding headers.
+
+    :param headers: WebSocket handshake headers.
+    :returns: ``True`` when a forwarding header is present.
+    """
+    names = {name.lower() for name in headers}
+    return any(
+        name in _FORWARDING_HEADER_NAMES or name.startswith("x-forwarded-") for name in names
+    )
+
+
+def _tokenless_tunnel_refusal(
+    ws: WebSocket,
+    runner_id: str,
+    *,
+    is_loopback: bool,
+    allow_tokenless: bool,
+    live_session: RunnerSession | None,
+) -> str | None:
+    """Return why a tunnel without a binding token must be refused, or ``None`` to allow it.
+
+    A tokenless tunnel is accepted only on a server that opted in, from a loopback
+    peer, without proxy headers, for a runner id the token would not derive, and
+    never over a live tunnel that presented a token.
+
+    :param ws: The WebSocket handshake.
+    :param runner_id: The runner id in the path.
+    :param is_loopback: Whether the peer is loopback.
+    :param allow_tokenless: The server's opt-in.
+    :param live_session: The runner's live tunnel, if any.
+    :returns: The close reason, or ``None``.
+    """
+    if not allow_tokenless:
+        return TOKENLESS_DISABLED_REASON
+    if not is_loopback:
+        return TOKENLESS_NOT_LOOPBACK_REASON
+    if runner_id.startswith("runner_token_"):
+        return TOKENLESS_TOKEN_BOUND_ID_REASON
+    if _is_proxied_request(ws.headers):
+        return TOKENLESS_PROXIED_REASON
+    if live_session is not None and live_session.token_authenticated:
+        return TOKENLESS_LIVE_TOKEN_TUNNEL_REASON
+    return None
+
+
 def _expected_runner_id_from_headers(
     headers: Mapping[str, str],
     *,
@@ -204,10 +263,10 @@ def _expected_runner_id_from_headers(
     may omit the token for legacy local development flows.
 
     :param headers: WebSocket handshake headers.
-    :param allowed_tunnel_runner_ids: Optional set of accepted binding
-        tokens, e.g. ``frozenset({"uA6Zz..."})``.
-    :returns: Expected token-bound runner id, or ``None`` when the
-        token directly authorizes the path runner id.
+    :param allowed_tunnel_runner_ids: Optional set of token-derived runner ids
+        the server accepts, e.g. ``frozenset({"runner_token_..."})``.
+    :returns: The runner id the token binds, e.g. ``"runner_token_..."``. The
+        path runner id must equal it.
     :raises ValueError: If the tunnel token header is missing when
         required, present but empty, or not authorized.
     """
@@ -219,11 +278,10 @@ def _expected_runner_id_from_headers(
     stripped = token.strip()
     if not stripped:
         raise ValueError("runner tunnel token must not be empty")
-    if allowed_tunnel_runner_ids is not None:
-        if token_bound_runner_id(stripped) not in allowed_tunnel_runner_ids:
-            raise ValueError("runner tunnel token is not authorized")
-        return None
-    return token_bound_runner_id(stripped)
+    bound_runner_id = token_bound_runner_id(stripped)
+    if allowed_tunnel_runner_ids is not None and bound_runner_id not in allowed_tunnel_runner_ids:
+        raise ValueError(TOKEN_NOT_AUTHORIZED_REASON)
+    return bound_runner_id
 
 
 def create_runner_tunnel_router(
@@ -237,6 +295,7 @@ def create_runner_tunnel_router(
     resolve_managed_runner_owner: Callable[[str], str | None] | None = None,
     admit_managed_runner: Callable[[str], bool] | None = None,
     mint_managed_runner_token: Callable[[str, int], str | None] | None = None,
+    allow_tokenless_runner_tunnel: bool = False,
 ) -> APIRouter:
     """Build the router hosting the ``/runners/{id}/tunnel`` WS endpoint.
 
@@ -279,6 +338,8 @@ def create_runner_tunnel_router(
         peer is then rejected, the prior behavior).
     :param mint_managed_runner_token: Accounts-mode issuer that validates the
         saved runner authority and mints under the account lock.
+    :param allow_tokenless_runner_tunnel: Opt-in for single-user loopback servers.
+        When ``False`` (the default) every tunnel must present its binding token.
     :returns: A FastAPI router with the tunnel endpoint.
     """
     router = APIRouter()
@@ -445,39 +506,47 @@ def create_runner_tunnel_router(
         8. On disconnect: deregister, abort in-flight.
         """
         is_loopback = _is_loopback_websocket_client(ws)
-        try:
-            expected_runner_id = _expected_runner_id_from_headers(
-                ws.headers,
-                allowed_tunnel_runner_ids=allowed_tunnel_runner_ids,
+        token_presented = RUNNER_TUNNEL_TOKEN_HEADER in ws.headers
+        if not token_presented:
+            refusal = _tokenless_tunnel_refusal(
+                ws,
+                runner_id,
+                is_loopback=is_loopback,
+                allow_tokenless=allow_tokenless_runner_tunnel,
+                live_session=registry.get(runner_id),
             )
-        except ValueError as exc:
-            if not is_loopback:
+            if refusal is not None:
                 await ws.accept()
-                await ws.close(
-                    code=RUNNER_ID_MISMATCH_CLOSE_CODE,
-                    reason=str(exc),
-                )
+                await ws.close(code=RUNNER_ID_MISMATCH_CLOSE_CODE, reason=refusal)
                 return
-            # Loopback fallback: the token wasn't in the server's
-            # allow-list (external ``run --server`` runner). Retry
-            # without the allow-list so token-bound ID derivation
-            # kicks in instead of rejecting.
-            expected_runner_id = _expected_runner_id_from_headers(
-                ws.headers,
-                allowed_tunnel_runner_ids=None,
-            )
-        if expected_runner_id is None and allowed_tunnel_runner_ids is None and not is_loopback:
-            await ws.accept()
-            await ws.close(
-                code=RUNNER_ID_MISMATCH_CLOSE_CODE,
-                reason="runner tunnel token is required",
-            )
-            return
+            expected_runner_id = None
+        else:
+            try:
+                expected_runner_id = _expected_runner_id_from_headers(
+                    ws.headers,
+                    allowed_tunnel_runner_ids=allowed_tunnel_runner_ids,
+                )
+            except ValueError as exc:
+                if not is_loopback:
+                    await ws.accept()
+                    await ws.close(
+                        code=RUNNER_ID_MISMATCH_CLOSE_CODE,
+                        reason=str(exc),
+                    )
+                    return
+                # Loopback fallback: the token wasn't in the server's
+                # allow-list (external ``run --server`` runner). Retry
+                # without the allow-list so token-bound ID derivation
+                # kicks in instead of rejecting.
+                expected_runner_id = _expected_runner_id_from_headers(
+                    ws.headers,
+                    allowed_tunnel_runner_ids=None,
+                )
         if expected_runner_id is not None and runner_id != expected_runner_id:
             await ws.accept()
             await ws.close(
                 code=RUNNER_ID_MISMATCH_CLOSE_CODE,
-                reason="runner_id does not match tunnel token",
+                reason=RUNNER_ID_MISMATCH_REASON,
             )
             return
 
@@ -606,7 +675,13 @@ def create_runner_tunnel_router(
             # Durable before the tunnel takes work, so another replica cannot settle
             # this runner's running sessions as orphaned once it is accepted here.
             await session_live_state.stamp_runner_liveness(runner_id)
-            session = registry.register(runner_id, ws, frame, owner=tunnel_owner)
+            session = registry.register(
+                runner_id,
+                ws,
+                frame,
+                owner=tunnel_owner,
+                token_authenticated=token_presented,
+            )
             session.diagnostics.settings.update(
                 tunnel_side="server",
                 app_ping_interval_s=PING_INTERVAL_S,
@@ -1000,6 +1075,7 @@ async def _receive_loop(
                 task.add_done_callback(finished)
                 continue
             if isinstance(resp_frame, PongFrame):
+                session.last_pong_ts = resp_frame.ts
                 session.diagnostics.app_pong_received(resp_frame.ts)
                 # Any frame (including pong) renews the tunnel's liveness.
                 _logger.debug(

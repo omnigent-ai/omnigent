@@ -71,6 +71,18 @@ RUNNER_INTERACTIVE_SHELLS_ENV_VAR = "OMNIGENT_RUNNER_INTERACTIVE_SHELLS"
 # runner, so env filters further down admit them to harness processes.
 RUNNER_SESSION_ENV_NAMES_ENV_VAR = "OMNIGENT_RUNNER_SESSION_ENV_NAMES"
 RUNNER_TUNNEL_TOKEN_HEADER = "X-Omnigent-Runner-Tunnel-Token"
+# Close reasons the server sends with a 4004 refusal. Each is its own message on the
+# runner, so a launcher that skipped the opt-in is not told it is a protocol mismatch.
+TOKENLESS_DISABLED_REASON = "tokenless tunnels disabled; send the binding token"
+TOKENLESS_NOT_LOOPBACK_REASON = "tokenless tunnel refused: not a loopback peer"
+TOKENLESS_TOKEN_BOUND_ID_REASON = "tokenless tunnel refused: token-bound runner id"
+TOKENLESS_PROXIED_REASON = "tokenless tunnel refused: forwarded request"
+TOKENLESS_LIVE_TOKEN_TUNNEL_REASON = "tokenless tunnel refused: live token tunnel"
+RUNNER_ID_MISMATCH_REASON = "runner_id does not match tunnel token"
+TOKEN_NOT_AUTHORIZED_REASON = "runner tunnel token is not authorized"
+# Set to "1" on a single-user loopback server to accept tokenless runner tunnels, e.g.
+# a manual runner started with no binding token. Off by default.
+RUNNER_TUNNEL_TOKENLESS_OPT_IN_ENV_VAR = "OMNIGENT_ALLOW_TOKENLESS_RUNNER_TUNNEL"
 # Server-side allow-list: the token-derived runner id of the one local runner the
 # server accepts. Carries the derived id, never the binding token.
 RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR = "OMNIGENT_RUNNER_TUNNEL_ALLOWED_RUNNER_ID"

@@ -44,7 +44,10 @@ from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
 from omnigent.server import tunnel_handshake
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.disconnect_evidence import DisconnectEvidence
-from omnigent.server.routes.runner_tunnel import create_runner_tunnel_router
+from omnigent.server.routes.runner_tunnel import (
+    TOKENLESS_NOT_LOOPBACK_REASON,
+    create_runner_tunnel_router,
+)
 from tests.budgets import budget
 from tests.runner.helpers import NullServerClient
 from tests.server.helpers import wait_for_tunnel_registration
@@ -143,6 +146,7 @@ def _tunnel_route_app(
     auth_provider: AuthProvider | None = None,
     resolve_managed_runner_owner: Callable[[str], str | None] | None = None,
     admit_managed_runner: Callable[[str], bool] | None = None,
+    allow_tokenless_runner_tunnel: bool = True,
 ) -> TunnelRouteApp:
     """Create a minimal app containing only the runner tunnel route.
 
@@ -166,6 +170,7 @@ def _tunnel_route_app(
             auth_provider=auth_provider,
             resolve_managed_runner_owner=resolve_managed_runner_owner,
             admit_managed_runner=admit_managed_runner,
+            allow_tokenless_runner_tunnel=allow_tokenless_runner_tunnel,
         ),
         prefix="/v1",
     )
@@ -614,7 +619,10 @@ async def test_drop_evidence_survives_the_routes_registry_cleanup(
 
     app = FastAPI()
     app.include_router(
-        create_runner_tunnel_router(registry, on_runner_disconnect=on_disconnect), prefix="/v1"
+        create_runner_tunnel_router(
+            registry, allow_tokenless_runner_tunnel=True, on_runner_disconnect=on_disconnect
+        ),
+        prefix="/v1",
     )
     communicator = await _connect_route(app, _TUNNEL_PATH)
     try:
@@ -647,7 +655,9 @@ async def test_simultaneous_retirement_and_peer_disconnect_logs_once(
 
     app = FastAPI()
     app.include_router(
-        create_runner_tunnel_router(registry, on_runner_connect=on_connect),
+        create_runner_tunnel_router(
+            registry, allow_tokenless_runner_tunnel=True, on_runner_connect=on_connect
+        ),
         prefix="/v1",
     )
     communicator = await _connect_route(app, _TUNNEL_PATH)
@@ -690,7 +700,10 @@ async def test_slow_recovery_continues_without_closing_healthy_tunnel(
 
     app = FastAPI()
     app.include_router(
-        create_runner_tunnel_router(registry, on_runner_connect=recover), prefix="/v1"
+        create_runner_tunnel_router(
+            registry, allow_tokenless_runner_tunnel=True, on_runner_connect=recover
+        ),
+        prefix="/v1",
     )
     communicator = await _connect_route(app, _TUNNEL_PATH)
     try:
@@ -751,7 +764,10 @@ async def test_tunnel_end_cancels_and_joins_only_its_recovery(
     app = FastAPI()
     app.include_router(
         create_runner_tunnel_router(
-            registry, on_runner_connect=recover, on_runner_disconnect=disconnect
+            registry,
+            allow_tokenless_runner_tunnel=True,
+            on_runner_connect=recover,
+            on_runner_disconnect=disconnect,
         ),
         prefix="/v1",
     )
@@ -960,7 +976,7 @@ async def test_ws_tunnel_requires_token_for_non_loopback_client(
     assert closed == {
         "type": "websocket.close",
         "code": 4004,
-        "reason": "runner tunnel token is required",
+        "reason": TOKENLESS_NOT_LOOPBACK_REASON,
     }
     assert registry.online_runner_ids() == []
 
@@ -990,7 +1006,7 @@ async def test_ws_tunnel_allowlist_requires_token_for_remote_client() -> None:
     assert closed == {
         "type": "websocket.close",
         "code": 4004,
-        "reason": "runner tunnel token is required",
+        "reason": TOKENLESS_NOT_LOOPBACK_REASON,
     }
     assert route_app.registry.online_runner_ids() == []
 
@@ -1037,15 +1053,17 @@ async def test_ws_tunnel_allowlist_rejects_stale_remote_token() -> None:
 
 
 async def test_ws_tunnel_allowlist_accepts_current_server_token() -> None:
-    """A stable local runner id with the current server token can register.
+    """An allow-listed token registers the runner id it binds.
 
     Uses a non-loopback client to prove the allow-list path works
-    independently of the loopback bypass.
+    independently of the loopback bypass. The path id must be the one the token
+    derives: a stable id on the allow-list is refused, see
+    ``test_ws_tunnel_allowlist_refuses_a_stable_id_with_a_listed_token``.
 
     :returns: None.
     """
     token = "current-token"
-    runner_id = "runner_local_stable"
+    runner_id = token_bound_runner_id(token)
     route_app = _tunnel_route_app(
         allowed_tunnel_runner_ids=frozenset({token_bound_runner_id(token)})
     )
@@ -1069,6 +1087,31 @@ async def test_ws_tunnel_allowlist_accepts_current_server_token() -> None:
         await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
         with contextlib.suppress(asyncio.TimeoutError):
             await communicator.wait(timeout=budget(1.0))
+
+
+async def test_ws_tunnel_allowlist_refuses_a_stable_id_with_a_listed_token() -> None:
+    """A stable runner id is not the one the allow-listed token binds, so it is refused.
+
+    :returns: None.
+    """
+    token = "current-token"
+    route_app = _tunnel_route_app(
+        allowed_tunnel_runner_ids=frozenset({token_bound_runner_id(token)})
+    )
+    communicator = await _connect_route(
+        route_app.app,
+        "/v1/runners/runner_local_stable/tunnel",
+        headers=[(RUNNER_TUNNEL_TOKEN_HEADER.lower().encode("ascii"), token.encode("ascii"))],
+        client_host="10.0.0.1",
+    )
+
+    message = await communicator.receive_output(timeout=5)
+    assert message == {
+        "type": "websocket.close",
+        "code": 4004,
+        "reason": "runner_id does not match tunnel token",
+    }
+    assert route_app.registry.online_runner_ids() == []
 
 
 async def test_ws_tunnel_loopback_bypasses_allowlist() -> None:
@@ -1286,7 +1329,10 @@ async def test_second_connection_ending_before_hello_preserves_healthy_tunnel(en
 
     app = FastAPI()
     app.include_router(
-        create_runner_tunnel_router(registry, on_runner_disconnect=on_disconnect), prefix="/v1"
+        create_runner_tunnel_router(
+            registry, allow_tokenless_runner_tunnel=True, on_runner_disconnect=on_disconnect
+        ),
+        prefix="/v1",
     )
     first = await _connect_route(app, _TUNNEL_PATH)
     second = None
@@ -2717,7 +2763,9 @@ async def _peer_close_racing_a_send(close_reason: str, connection_id: str) -> li
 
     app = FastAPI()
     app.include_router(
-        create_runner_tunnel_router(registry, on_runner_disconnect=on_disconnect),
+        create_runner_tunnel_router(
+            registry, allow_tokenless_runner_tunnel=True, on_runner_disconnect=on_disconnect
+        ),
         prefix="/v1",
     )
     peer_closed = False

@@ -40,9 +40,16 @@ from omnigent.cli_invocation import cli_invocation
 from omnigent.debug_logging import debug_event, runner_primary_session_id
 from omnigent.runner.identity import (
     OMNIGENT_INTERNAL_WS_ORIGIN,
+    RUNNER_ID_MISMATCH_REASON,
     RUNNER_SIGN_IN_PENDING_WAIT_S,
     RUNNER_SLICE_KEY_ENV_VAR,
     RUNNER_TUNNEL_TOKEN_HEADER,
+    TOKEN_NOT_AUTHORIZED_REASON,
+    TOKENLESS_DISABLED_REASON,
+    TOKENLESS_LIVE_TOKEN_TUNNEL_REASON,
+    TOKENLESS_NOT_LOOPBACK_REASON,
+    TOKENLESS_PROXIED_REASON,
+    TOKENLESS_TOKEN_BOUND_ID_REASON,
     mark_sign_in_pending,
     touch_connect_marker,
 )
@@ -776,7 +783,7 @@ async def serve_tunnel(
                     if close_code in _FATAL_SERVER_CLOSE_CODES:
                         raise RuntimeError(
                             f"{RUNNER_TUNNEL_REJECTION_PREFIX}"
-                            f"(close code {close_code}); check frame protocol compatibility"
+                            f"{_fatal_close_detail(close_code, _websocket_close_reason(exc))}"
                         ) from exc
                     if (
                         close_code in _TUNNEL_RECYCLE_CLOSE_CODES
@@ -2101,6 +2108,53 @@ def _tunnel_url(server_url: str, runner_id: str) -> str:
     base_path = parsed.path.rstrip("/")
     path = f"{base_path}/v1/runners/{quote(runner_id, safe='')}/tunnel"
     return urlunsplit((scheme, parsed.netloc, path, "", ""))
+
+
+def _websocket_close_reason(exc: WebSocketException) -> str | None:
+    """Return the close reason the peer sent with its close frame, if any.
+
+    :param exc: Exception raised by the ``websockets`` package.
+    :returns: The reason text, e.g. ``"tokenless tunnels disabled; ..."``, or ``None``.
+    """
+    reason = getattr(getattr(exc, "rcvd", None), "reason", None)
+    return reason if isinstance(reason, str) and reason else None
+
+
+# Server refusal reasons with their own fatal message. None of them point at a
+# sign-in: the runner exits with a plain error, not the sign-in exit code.
+_TUNNEL_REFUSAL_HINTS: dict[str, str] = {
+    TOKENLESS_DISABLED_REASON: (
+        "this server does not accept tokenless runner tunnels; the runner was started "
+        "without its binding token"
+    ),
+    TOKENLESS_NOT_LOOPBACK_REASON: (
+        "this server accepts tokenless runner tunnels only from loopback"
+    ),
+    TOKENLESS_TOKEN_BOUND_ID_REASON: (
+        "a tokenless runner tunnel may not use the id a binding token derives"
+    ),
+    TOKENLESS_PROXIED_REASON: (
+        "this server refuses tokenless runner tunnels that arrive through a proxy"
+    ),
+    TOKENLESS_LIVE_TOKEN_TUNNEL_REASON: (
+        "a token-authenticated tunnel already holds this runner id"
+    ),
+    RUNNER_ID_MISMATCH_REASON: "the runner id is not the one its binding token derives",
+    TOKEN_NOT_AUTHORIZED_REASON: "this server does not authorize the binding token",
+}
+
+
+def _fatal_close_detail(close_code: int | None, reason: str | None) -> str:
+    """Describe a fatal server close so the runner's error names the refusal.
+
+    :param close_code: The received close code, e.g. ``4004``.
+    :param reason: The received close reason, or ``None``.
+    :returns: e.g. ``"(close code 4004: this server does not accept ...)"``.
+    """
+    hint = _TUNNEL_REFUSAL_HINTS.get(reason or "")
+    if hint is not None:
+        return f"(close code {close_code}: {hint})"
+    return f"(close code {close_code}); check frame protocol compatibility"
 
 
 def _websocket_close_code(exc: WebSocketException) -> int | None:

@@ -661,6 +661,8 @@ def app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
             cache_dir=tmp_path / "cache",
         ),
         comment_store=SqlAlchemyCommentStore(db_uri),
+        # Single-user loopback server: local runners may connect without a token.
+        allow_tokenless_runner_tunnel=True,
     )
 
 

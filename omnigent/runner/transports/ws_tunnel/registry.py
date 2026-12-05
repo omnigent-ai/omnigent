@@ -141,6 +141,10 @@ class RunnerSession:
     last_frame_at: float
     owner: str | None
     last_frame_monotonic: float = field(default_factory=time.monotonic, kw_only=True)
+    # Whether the handshake presented a binding token the server checked.
+    token_authenticated: bool = field(default=False, kw_only=True)
+    # Ping timestamp of the most recent pong, for the takeover liveness probe.
+    last_pong_ts: int | None = field(default=None, kw_only=True)
     generation: int = field(default_factory=lambda: next(_connection_generations))
     superseded: bool = field(default=False, init=False)
     in_flight: dict[str, RequestState] = field(default_factory=dict)
@@ -316,6 +320,7 @@ class TunnelRegistry:
         hello: HelloFrame,
         *,
         owner: str | None = None,
+        token_authenticated: bool = False,
     ) -> RunnerSession:
         """Add a new session.
 
@@ -346,6 +351,7 @@ class TunnelRegistry:
             last_frame_at=now,
             owner=owner,
             last_frame_monotonic=time.monotonic(),
+            token_authenticated=token_authenticated,
         )
         with self._lock:
             previous = self._latest_sessions.get(runner_id)

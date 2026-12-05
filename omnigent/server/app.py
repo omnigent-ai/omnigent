@@ -2085,6 +2085,7 @@ def create_app(
     artifact_store: ArtifactStore,
     agent_cache: AgentCache,
     runner_tunnel_runner_ids: frozenset[str] | None = None,
+    allow_tokenless_runner_tunnel: bool = False,
     comment_store: CommentStore | None = None,
     policy_store: PolicyStore | None = None,
     permission_store: PermissionStore | None = None,
@@ -6800,6 +6801,7 @@ def create_app(
             mint_managed_runner_token=(
                 _mint_managed_runner_token if runner_account_store is not None else None
             ),
+            allow_tokenless_runner_tunnel=allow_tokenless_runner_tunnel,
         ),
         prefix="/v1",
         tags=["runners"],

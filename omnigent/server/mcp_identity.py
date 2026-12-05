@@ -10,7 +10,7 @@ from omnigent.server.session_credentials import CredentialCheck, cached_credenti
 
 
 def runner_authorized(request: Request, conversation: Conversation) -> bool:
-    """Whether the caller is the session's own runner, or one the server authorized.
+    """Whether the caller is the session's own runner, bound by its token or credential.
 
     The session's own credential, checked earlier in the request, proves its runner;
     a refused one never passes.
@@ -21,11 +21,7 @@ def runner_authorized(request: Request, conversation: Conversation) -> bool:
     if credential is CredentialCheck.PROVEN:
         return True
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
-    allowed = getattr(request.app.state, "runner_tunnel_runner_ids", None)
-    return bool(token) and (
-        token_bound_runner_id(token) == conversation.runner_id
-        or (allowed is not None and token_bound_runner_id(token) in allowed)
-    )
+    return bool(token) and token_bound_runner_id(token) == conversation.runner_id
 
 
 def mcp_policy_actor(

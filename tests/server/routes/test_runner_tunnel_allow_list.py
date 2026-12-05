@@ -12,16 +12,13 @@ _TOKEN = "allow-list-canary-token"
 
 
 def test_a_derived_runner_id_on_the_allow_list_admits_its_token() -> None:
-    """The token is accepted when the id it derives to is on the allow-list."""
+    """The token is accepted, and binds the id it derives to; the path must match that id."""
     headers = {RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
 
-    assert (
-        _expected_runner_id_from_headers(
-            headers,
-            allowed_tunnel_runner_ids=frozenset({token_bound_runner_id(_TOKEN)}),
-        )
-        is None
-    )
+    assert _expected_runner_id_from_headers(
+        headers,
+        allowed_tunnel_runner_ids=frozenset({token_bound_runner_id(_TOKEN)}),
+    ) == token_bound_runner_id(_TOKEN)
 
 
 def test_a_token_string_on_the_allow_list_is_not_a_member() -> None:

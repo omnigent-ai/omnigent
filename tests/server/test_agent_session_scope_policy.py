@@ -157,7 +157,8 @@ def policy():
         ("mixed", "source", (200, 200, 200)),
         ("allowed", "source", (200, 200, 200)),
         ("allowed", "single", (404, 404, 404)),
-        ("allowed", "started_foreign", (404, 404, 404)),
+        # An allow-listed token binds its runner like any token, so it matches "mixed".
+        ("allowed", "started_foreign", (200, 403, 403)),
         ("mixed", "hosted_foreign", (200, 200, 200)),
         ("mixed", "hosted_unfiled", (200, 200, 200)),
         ("single", "peer", (200, 200, 403)),

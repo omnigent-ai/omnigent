@@ -393,11 +393,9 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
     source = conversations.create_conversation()
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.grant("alice@example.com", source.id, 1 if mode == "unowned-source" else 4)
-    runner_id = (
-        "stable-runner"
-        if mode in {"allow-listed", "loopback", "invalid-allow-listed-token"}
-        else token_bound_runner_id(token)
-    )
+    # An allow-listed token binds its own runner id. A stable id on the allow-list is
+    # refused (see the tunnel route tests), so the source is bound to the derived id.
+    runner_id = "stable-runner" if mode == "loopback" else token_bound_runner_id(token)
     if mode != "unbound-source":
         conversations.set_runner_id(source.id, runner_id)
     headers = {

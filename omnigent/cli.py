@@ -5158,7 +5158,10 @@ def server(
 
     telemetry.init("omni-server")
 
-    from omnigent.runner.identity import RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR
+    from omnigent.runner.identity import (
+        RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR,
+        RUNNER_TUNNEL_TOKENLESS_OPT_IN_ENV_VAR,
+    )
 
     # Read the token-derived runner id of the one local runner the caller spawns,
     # so the server accepts exactly that runner's tunnel. The id is not the
@@ -5314,6 +5317,9 @@ def server(
         default_agents_seeded=bool(agent_dirs),
         suppressed_agent_names=suppressed_agent_names,
         runner_tunnel_runner_ids=_runner_tunnel_runner_ids,
+        allow_tokenless_runner_tunnel=(
+            os.environ.get(RUNNER_TUNNEL_TOKENLESS_OPT_IN_ENV_VAR) == "1"
+        ),
         permission_store=permission_store,
         scheduled_task_store=scheduled_task_store,
         project_store=project_store,
