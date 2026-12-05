@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { type OmnigentAnalyticsEvent, setOmnigentHostConfig } from "@/lib/host";
 import {
   exitSpaceRailFullScreen,
   noteSpaceFrameConnected,
@@ -583,6 +584,30 @@ describe("space tabs in a session's side panel", () => {
 
     fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
     expect(drawer).toHaveAttribute("data-state", "closed");
+  });
+
+  it("reports a space page view once per opening of the phone drawer, and none while it is closed", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    const spaceViews = () =>
+      events.filter((event) => event.type === "page_view" && event.pageId === "spaces.panel")
+        .length;
+    try {
+      renderWithSpaces(<Rail conversationId="conv_1" mobile />);
+      await screen.findByRole("tab", { name: "Board" });
+      expect(spaceViews()).toBe(0);
+
+      act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+      const drawer = await screen.findByTestId("space-panel-drawer");
+      await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+      expect(spaceViews()).toBe(1);
+
+      fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
+      expect(drawer).toHaveAttribute("data-state", "closed");
+      expect(spaceViews()).toBe(1);
+    } finally {
+      setOmnigentHostConfig({});
+    }
   });
 
   it("keeps a full screen space full screen when the viewport narrows to a phone and widens back", async () => {

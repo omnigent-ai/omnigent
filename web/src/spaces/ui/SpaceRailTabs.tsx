@@ -713,8 +713,10 @@ export function useSpaceRailTabState(
     () => new Map((spaces ?? []).map((space) => [spaceRailKey(space.id), space])),
     [spaces],
   );
-  // A space tab the panel shows is a page view, once each time it becomes the shown tab.
-  const spaceTabShown = showing && selected !== null && spaceIdFromRailKey(selected) !== null;
+  // A space tab the panel shows is a page view, once each time it becomes the shown tab. On a phone
+  // the tab shows in the drawer, which is open only while the space is full screen.
+  const spaceTabShown =
+    (mobile ? mobileOpen : showing) && selected !== null && spaceIdFromRailKey(selected) !== null;
   useEffect(() => {
     if (spaceTabShown) emitOmnigentAnalytics({ type: "page_view", pageId: "spaces.panel" });
   }, [conversationId, selected, spaceTabShown]);
