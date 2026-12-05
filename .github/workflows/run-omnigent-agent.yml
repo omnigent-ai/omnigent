@@ -1,0 +1,112 @@
+name: Run Omnigent Agent
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: 'Prompt for the agent'
+        required: true
+        type: string
+      agent:
+        description: 'Agent to run (path to agent YAML or built-in name)'
+        required: false
+        default: 'claude-native-ui'
+        type: string
+      model:
+        description: 'Model to use'
+        required: false
+        default: 'claude-sonnet-4-20250514'
+        type: choice
+        options:
+          - claude-sonnet-4-20250514
+          - claude-opus-4-20250514
+          - gpt-4o
+          - gpt-4o-mini
+
+jobs:
+  run-agent:
+    name: Run Omnigent Agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Omnigent
+        run: |
+          pip install --upgrade pip
+          pip install omnigent
+
+      - name: Install Claude Code CLI
+        run: |
+          curl -fsSL https://claude.ai/install.sh | sh
+          echo "$HOME/.claude/bin" >> $GITHUB_PATH
+
+      - name: Configure Omnigent
+        run: |
+          mkdir -p ~/.omnigent
+          cat > ~/.omnigent/config.yaml << 'EOF'
+          providers:
+            anthropic:
+              api_key_ref: env:ANTHROPIC_API_KEY
+              models:
+                default: ${{ inputs.model }}
+            openai:
+              api_key_ref: env:OPENAI_API_KEY
+              models:
+                default: ${{ inputs.model }}
+          EOF
+
+      - name: Run agent
+        id: run-agent
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          echo "Running agent: ${{ inputs.agent }}"
+          echo "Model: ${{ inputs.model }}"
+          echo "Prompt: ${{ inputs.prompt }}"
+          echo "---"
+          
+          # Create output directory
+          mkdir -p output
+          
+          # Run the agent
+          omnigent run "${{ inputs.agent }}" \
+            -p "${{ inputs.prompt }}" \
+            --no-session \
+            2>&1 | tee output/agent-output.txt
+          
+          echo "---"
+          echo "Agent run complete"
+
+      - name: Upload output
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agent-output
+          path: output/
+          retention-days: 7
+
+      - name: Post summary
+        if: always()
+        run: |
+          echo "## Omnigent Agent Run Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Agent:** \`${{ inputs.agent }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Model:** \`${{ inputs.model }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Prompt:**" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "${{ inputs.prompt }}" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Output" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          head -100 output/agent-output.txt >> $GITHUB_STEP_SUMMARY || echo "No output captured" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
