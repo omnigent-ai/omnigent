@@ -60,11 +60,21 @@ _OS_READ_SCHEMA: dict[str, Any] = {
         },
         "offset": {
             "type": "integer",
-            "description": "1-indexed line offset to start reading from.",
+            "description": (
+                "1-indexed line offset to start reading from. For .docx, .xlsx and "
+                ".pptx files: the paragraph, sheet row number or slide to start at."
+            ),
         },
         "limit": {
             "type": "integer",
-            "description": "Maximum number of lines to return.",
+            "description": (
+                "Maximum number of lines to return (paragraphs, rows or slides "
+                "for .docx, .xlsx and .pptx files)."
+            ),
+        },
+        "sheet": {
+            "type": "string",
+            "description": "Sheet to read in an .xlsx file. Defaults to the first sheet.",
         },
     },
     "required": ["path"],
@@ -208,7 +218,11 @@ class SysOsReadTool(_OSEnvBackedTool):
     @classmethod
     def description(cls) -> str:
         """:returns: Description shown to the LLM."""
-        return "Read a text file from the OS environment."
+        return (
+            "Read a text file from the OS environment. Word (.docx), Excel (.xlsx) "
+            "and PowerPoint (.pptx) files are returned as text, one window at a "
+            "time, with their total size and the offset to continue from."
+        )
 
     @classmethod
     def get_schema(cls) -> dict[str, Any]:
@@ -242,6 +256,8 @@ class SysOsReadTool(_OSEnvBackedTool):
                 # forwarded to os_env.read for validation rather than silently
                 # replaced with the default.
                 limit=(lv if (lv := kwargs.get("limit")) is not None else _DEFAULT_READ_LIMIT),
+                documents=True,
+                sheet=kwargs.get("sheet"),
             )
         )
 
