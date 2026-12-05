@@ -321,10 +321,9 @@ def _expected_runner_id_from_headers(
 ) -> str | None:
     """Return the runner id authorized by WebSocket tunnel headers.
 
-    Servers with an allow-list require the token to be present in that
-    allow-list and may use stable runner ids. Servers without an
-    allow-list accept token-bound runner ids, while loopback clients
-    may omit the token for legacy local development flows.
+    The token must derive an id on the allow-list when one is configured.
+    Otherwise the token binds its own id. Tokenless tunnels are decided by
+    :func:`_tokenless_tunnel_refusal`, not here.
 
     :param headers: WebSocket handshake headers.
     :param allowed_tunnel_runner_ids: Optional set of token-derived runner ids
@@ -369,10 +368,9 @@ def create_runner_tunnel_router(
     :param registry: The server's :class:`TunnelRegistry` instance.
         Shared with the :class:`WSTunnelTransport` that routes
         requests through registered runners.
-    :param allowed_tunnel_runner_ids: Optional set of accepted binding
-        tokens, e.g. ``frozenset({"uA6Zz..."})``. ``None`` keeps
-        shared remote-server behavior by accepting any token-bound
-        runner id.
+    :param allowed_tunnel_runner_ids: Optional set of token-derived runner
+        ids the server accepts, e.g. ``frozenset({"runner_token_..."})``. ``None``
+        keeps shared remote-server behavior by accepting any token-bound runner id.
     :param on_runner_disconnect: Optional async callback fired when
         a runner's tunnel closes. Receives the ``runner_id`` and connection. Used
         by the sessions module to mark sessions ``runner_offline``.

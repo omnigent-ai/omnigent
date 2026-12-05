@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from importlib import import_module, resources
 from pathlib import Path
@@ -4487,6 +4487,47 @@ class _CliRunnerProcess:
     log_path: Path | None = None
 
 
+# The server's allow-list used to be read from this variable, which held the binding
+# token. It is still honoured, as a token-derived id, for launchers not yet updated.
+LEGACY_RUNNER_TUNNEL_TOKEN_ENV_VAR = "OMNIGENT_RUNNER_TUNNEL_TOKEN"
+LEGACY_RUNNER_TUNNEL_TOKEN_REMOVAL_RELEASE = "0.26.0"
+
+
+def _runner_tunnel_runner_ids_from_env(
+    environ: MutableMapping[str, str],
+) -> frozenset[str] | None:
+    """Read the server's runner-tunnel allow-list from the environment.
+
+    The current variable holds a token-derived runner id. The legacy variable held the
+    binding token itself: it is converted to its derived id, unioned with the current
+    one, logged as deprecated, and removed from *environ* so the server does not keep it.
+
+    :param environ: The server's environment; the legacy variable is popped from it.
+    :returns: The allowed runner ids, or ``None`` when neither variable is set.
+    """
+    from omnigent.runner.identity import (
+        RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR,
+        token_bound_runner_id,
+    )
+
+    runner_ids: set[str] = set()
+    current_id = (environ.get(RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR) or "").strip()
+    if current_id:
+        runner_ids.add(current_id)
+    legacy_token = environ.pop(LEGACY_RUNNER_TUNNEL_TOKEN_ENV_VAR, None)
+    if legacy_token is not None:
+        logging.getLogger(__name__).warning(
+            "%s is deprecated and will be removed in %s; set %s to the runner id its binding "
+            "token derives instead",
+            LEGACY_RUNNER_TUNNEL_TOKEN_ENV_VAR,
+            LEGACY_RUNNER_TUNNEL_TOKEN_REMOVAL_RELEASE,
+            RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR,
+        )
+        if legacy_token.strip():
+            runner_ids.add(token_bound_runner_id(legacy_token.strip()))
+    return frozenset(runner_ids) or None
+
+
 def _start_cli_runner_process(
     *,
     server_url: str,
@@ -5159,7 +5200,6 @@ def server(
     telemetry.init("omni-server")
 
     from omnigent.runner.identity import (
-        RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR,
         RUNNER_TUNNEL_TOKENLESS_OPT_IN_ENV_VAR,
     )
 
@@ -5169,10 +5209,7 @@ def server(
     # When unset the server accepts any token-bound runner
     # (runner_tunnel_runner_ids=None) — the standard posture for deployed
     # servers where runners authenticate via Databricks OAuth.
-    _allowed_runner_id = os.environ.get(RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR)
-    _runner_tunnel_runner_ids: frozenset[str] | None = (
-        frozenset({_allowed_runner_id}) if _allowed_runner_id else None
-    )
+    _runner_tunnel_runner_ids = _runner_tunnel_runner_ids_from_env(os.environ)
 
     # Refresh built-ins first so explicit --agent bundles take precedence.
     suppressed_agent_names: frozenset[str] = frozenset()
