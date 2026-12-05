@@ -236,15 +236,15 @@ describe("useTerminalPaneHotkeys", () => {
     const { actions } = setup();
     const [group] = paneRows();
     const row = (label: string) => group!.commands.find((command) => command.label === label);
-    expect(row("Split Right")?.nativeShortcut).toEqual(
+    expect(row("Split right")?.nativeShortcut).toEqual(
       paneShortcutChords("terminal.splitRight")[0],
     );
     // a is focused and is the agent's, which can't close.
-    expect(row("Close Pane")?.availability).toEqual({ available: false });
-    act(() => row("Split Right")!.run());
+    expect(row("Close pane")?.availability).toEqual({ available: false });
+    act(() => row("Split right")!.run());
     expect(actions.splitPane).toHaveBeenCalledWith("a", "columns");
-    expect(row("Swap with Pane Right")?.availability).toEqual({ available: true });
-    expect(row("Move Pane…")).toBeDefined();
+    expect(row("Swap with pane right")?.availability).toEqual({ available: true });
+    expect(row("Move pane…")).toBeDefined();
   });
 
   it("lists only the commands of the view whose panes last had the keyboard", () => {
@@ -258,10 +258,10 @@ describe("useTerminalPaneHotkeys", () => {
     expect(main.target.id).not.toBe(sidebar.target.id);
   });
 
-  it("gives each pane's row its swaps, Move Pane and Close, through the same actions", () => {
+  it("gives each pane's row its swaps, Move pane and Close, through the same actions", () => {
     const { hook, actions, read } = setup();
     const menu = hook.result.current("b");
-    expect(menu?.swaps?.map((choice) => choice.label)).toEqual(["Swap with Pane Left"]);
+    expect(menu?.swaps?.map((choice) => choice.label)).toEqual(["Swap with pane left"]);
     expect(menu?.moveOptions?.().length).toBeGreaterThan(0);
     act(() => menu!.close!());
     expect(actions.closePane).toHaveBeenCalledWith("b");

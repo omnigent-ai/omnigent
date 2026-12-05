@@ -382,8 +382,9 @@ async def test_superseded_terminal_edge_keeps_completion_once(
 
 
 @pytest.mark.asyncio
-async def test_recovered_duplicate_idle_keeps_applied_intake(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("newer_status", ["idle", "running"])
+async def test_recovered_idle_preserves_newer_status(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, newer_status: str
 ) -> None:
     from omnigent.server.schemas import ErrorDetail
 
@@ -402,6 +403,8 @@ async def test_recovered_duplicate_idle_keeps_applied_intake(
         return conversation
 
     monkeypatch.setattr(store, "get_conversation", paused_read)
+    published = Mock()
+    monkeypatch.setattr(session_stream, "publish", published)
     task = asyncio.create_task(
         orchestration._publish_runner_recovered_status_impl(
             session_id, store, require_disconnect_code=True
@@ -409,11 +412,13 @@ async def test_recovered_duplicate_idle_keeps_applied_intake(
     )
     try:
         assert await asyncio.to_thread(reached.wait, 5)
-        helpers._publish_status(session_id, "idle", turn_completed=True)
+        helpers._publish_status(session_id, newer_status, turn_completed=True)
         applied_intake = common._session_last_applied_intake[session_id]
         release.set()
         await asyncio.wait_for(task, 5)
         assert common._session_last_applied_intake[session_id] == applied_intake
+        assert common._session_status_cache[session_id] == newer_status
+        assert [call.args[1]["status"] for call in published.call_args_list] == [newer_status]
     finally:
         release.set()
         if not task.done():
@@ -423,8 +428,10 @@ async def test_recovered_duplicate_idle_keeps_applied_intake(
         session_stream.close(session_id)
 
 
-def test_turn_end_history_is_bounded_and_latest_turn_stays_deduplicated(
+@pytest.mark.parametrize("retained_offset", [0, 1], ids=["latest", "earlier-retained"])
+def test_turn_end_history_is_bounded_and_retained_turns_stay_deduplicated(
     monkeypatch: pytest.MonkeyPatch,
+    retained_offset: int,
 ) -> None:
     session_id = "bounded_turn_end_history"
     notified, titled = Mock(), Mock()
@@ -438,9 +445,9 @@ def test_turn_end_history_is_bounded_and_latest_turn_stays_deduplicated(
         _, remembered = common._session_turn_end_notifications[session_id]
         assert len(remembered) == limit
         assert "completed-turn-0" not in remembered
-        latest = f"completed-turn-{turn_count - 1}"
-        assert latest in remembered
-        helpers._notify_status_turn_end(session_id, response_id=latest)
+        retained_id = f"completed-turn-{turn_count - 1 - retained_offset}"
+        assert retained_id in remembered
+        helpers._notify_status_turn_end(session_id, response_id=retained_id)
         assert notified.call_count == turn_count
         assert titled.call_count == turn_count
         assert len(common._session_turn_end_notifications[session_id][1]) == limit

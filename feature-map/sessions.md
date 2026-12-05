@@ -64,11 +64,8 @@ the header menu), and each place is a separate entry point.
   marked, so a just-archived session leads the list; Find a session by name
   (⌘⌥S / Ctrl+Alt+S) lists active sessions only. Results show project and parent
   session breadcrumbs when available, including when the parent did not match
-  the search. Desktop and mobile search use the same context. With the tabs
-  sidebar on a desktop window, ⌘K's **Search in Sessions…** opens Go to File on
-  its **Sessions** tab, with or without an open session: the same search, with a
-  preview of the matching message beside the list; a failed search or page
-  shows with Retry. Ctrl-N and Ctrl-P step the palette's rows as the arrows do,
+  the search. Desktop and mobile search use the same context. Ctrl-N and Ctrl-P
+  step the palette's rows as the arrows do,
   in the Windows and Linux desktop app too: its menu's New Session accelerator
   yields Ctrl+N while the palette has focus (see `composer.md`'s new-session
   hotkey).
@@ -156,6 +153,17 @@ the header menu), and each place is a separate entry point.
   hands the chord over.
   The classic layout, a phone and a grid route don't offer them
   (`web/src/shell/AppShell.workspaceSidebarV2.test.tsx`,
+  `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
+- `workspace-tab-switch-app`: with the tabs sidebar (`workspace_sidebar_v2`), a
+  tab's right-click menu offers **Switch app**, and ⌘K offers **Switch app in
+  workspace tab** for the selected tab. It closes the tab as Close does and shows
+  a New tab in its spot; **Reopen closed tab** brings the tab back at its old
+  index, as after any close, with the New tab beside it. Pinned tabs, tabs bound
+  to a shell, web page, side chat or agent, New tabs, and every tab of a sidebar
+  that holds as many tabs as it can have no menu row; ⌘K shows them disabled with
+  why (`web/src/shell/workspaceCommands/model.test.ts`,
+  `web/src/shell/workspaceTabs/workspaceTabsStore.test.ts`,
+  `web/src/shell/workspaceSidebar/WorkspaceSidebarFrame.test.tsx`,
   `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
 - `palette-project-commands`: with `quick_pick_palette` on, ⌘K lists the project
   in view's folder actions under **Project**, each naming it: New session in it,

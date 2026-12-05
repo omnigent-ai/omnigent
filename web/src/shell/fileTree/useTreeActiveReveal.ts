@@ -1,4 +1,4 @@
-// Reveal Active File for a Files tree that browses a remembered folder: takes up the
+// Reveal active file for a Files tree that browses a remembered folder: takes up the
 // requests ⌘K and the tree's header post, roots the tree back at the workspace when
 // the browsed folder doesn't hold the file, and hands the tree one reveal at a time.
 

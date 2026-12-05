@@ -8,7 +8,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Button } from "@/components/ui/button";
 import { CommentsPanel } from "@/shell/CommentsPanel";
-import { type Space, type SpaceContent, getSpaceContent } from "@/spaces/api/spaceApi";
+import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
 import { SpaceFrame } from "@/spaces/host/SpaceFrame";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
@@ -16,23 +16,8 @@ import { SpaceBuildingState } from "./SpaceBuildingState";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SpaceCommentsButton } from "./SpaceToolbar";
 import { spaceErrorMessage, useSpaceNavigate } from "./spaceNavigation";
-import { SPACES_KEY } from "./spaceQueries";
+import { SPACES_KEY, permissionsKey, spaceContentKey, spaceContentQuery } from "./spaceQueries";
 import { useSpaceComments } from "./useSpaceComments";
-
-// A space's frame is recreated when the viewer leaves and returns, so its published content
-// stays cached well past the default 5 minutes. It is keyed by revision, and a publish loads again.
-const SPACE_CONTENT_GC_TIME_MS = 30 * 60 * 1000;
-
-function permissionsKey({ permissions }: Space): string {
-  return [permissions.read, permissions.write_data, permissions.publish, permissions.manage]
-    .map(Number)
-    .join("");
-}
-
-// The content's capabilities are the viewer's, so access that changes loads it again.
-function spaceContentKey(space: Space, revision: string) {
-  return [...SPACES_KEY, "content", space.id, revision, permissionsKey(space)] as const;
-}
 
 /**
  * While a newly published revision loads, the page keeps running the one before it, so a
@@ -75,10 +60,7 @@ function PublishedSpace({
   const [usedContent, setUsedContent] = useState<SpaceContent>();
   const pageUsed = usedContent !== undefined;
   const content = useQuery<SpaceContent, Error, SpaceContent, readonly unknown[]>({
-    queryKey: spaceContentKey(space, usedContent?.revision_id ?? revision),
-    queryFn: ({ signal }) => getSpaceContent(space.id, signal),
-    staleTime: Infinity,
-    gcTime: SPACE_CONTENT_GC_TIME_MS,
+    ...spaceContentQuery(space, usedContent?.revision_id ?? revision),
     placeholderData: previousRevisionOfSameSpace(space),
   });
   const [revisionChanged, setRevisionChanged] = useState(false);

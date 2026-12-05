@@ -1535,7 +1535,7 @@ describe("file headers", () => {
       {
         id: "copy-path",
         label: "Copy path",
-        paletteLabel: "Copy Path of Active File",
+        paletteLabel: "Copy path of active file",
         icon: CopyIcon,
         run: () => copied.push(file.path),
       },
@@ -1589,7 +1589,7 @@ describe("file headers", () => {
       .flatMap(([, group]) => group.commands);
     expect(commands.map((command) => [command.id, command.label])).toEqual([
       ["file.open-on-code-host", "Open in GitHub"],
-      ["file.copy-path", "Copy Path of Active File"],
+      ["file.copy-path", "Copy path of active file"],
       ["file.reveal", "Show in Finder"],
     ]);
     expect(commands[2]!.availability).toEqual({ available: false, reason: "Not on this Mac." });

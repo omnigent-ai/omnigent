@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import select
 import socket
 import subprocess
 import sys
@@ -20,6 +19,7 @@ from tests._helpers.mock_llm import (
     mock_llm_url,
     tool_result_text,
 )
+from tests._helpers.polling import poll_until
 
 
 def _messages_result(content: object, call_id: str = "call-1", is_error: object = None) -> dict:
@@ -170,38 +170,21 @@ def test_mock_llm_url_waits_for_a_complete_announcement(tmp_path: Path, announce
 
 def test_mock_llm_server_avoids_a_port_claimed_before_startup(tmp_path: Path) -> None:
     server_script = Path(__file__).resolve().parents[1] / "server/integration/mock_llm_server.py"
+    log_path = tmp_path / "mock.log"
     # Another process has taken the port selected before the child starts.
-    with reserve_port() as competitor:
+    with reserve_port() as competitor, log_path.open("w") as log:
         competitor.listen()
         claimed_port = competitor.getsockname()[1]
-        old = subprocess.run(
-            [sys.executable, str(server_script), str(claimed_port)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert old.returncode != 0
-        assert "address already in use" in old.stderr.lower()
-
         proc = subprocess.Popen(
             [sys.executable, str(server_script), "0"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            stdout=log,
+            stderr=subprocess.STDOUT,
         )
         try:
-            assert proc.stdout is not None
-            assert select.select([proc.stdout], [], [], 10)[0], "No startup announcement"
-            announcement = proc.stdout.readline()
-            log_path = tmp_path / "mock.log"
-            log_path.write_text(announcement)
+            poll_until(lambda: mock_llm_url(log_path), timeout_s=10, interval_s=0.1)
             base_url = mock_llm_url(log_path)
-            assert base_url is not None, announcement
+            assert base_url is not None, log_path.read_text()
             assert base_url != f"http://127.0.0.1:{claimed_port}"
             assert mock_llm_answers(base_url)
         finally:
             terminate_process(proc)
-            if proc.stdout is not None:
-                proc.stdout.close()
-            if proc.stderr is not None:
-                proc.stderr.close()

@@ -2,7 +2,7 @@
 
 With ``workspace_sidebar_v2`` on, a file opened far down a large folder stays selected in
 the tree beside it. After the reader scrolls away or closes its folders, the tree
-header's Reveal Active File brings it back, and so does ⌘K's Reveal Active File in Files
+header's Reveal active file brings it back, and so does ⌘K's Reveal active file in Files
 Tree. From a folder that doesn't hold the file, the tree returns to the workspace to show
 it, and on a narrow page ⌘K opens the hidden tree to reveal it. Seeded through the
 environment's shell endpoint (no agent run); when a reveal is offered is in the unit
@@ -140,7 +140,7 @@ def test_the_viewed_file_is_revealed_from_the_tree_header_and_the_palette(
     # A full-screen workspace docks the tree beside the file.
     page.get_by_role("button", name="Full screen", exact=True).click()
     expect(_row(sidebar, "packages")).to_be_visible(timeout=30_000)
-    reveal = sidebar.get_by_role("button", name="Reveal Active File", exact=True)
+    reveal = sidebar.get_by_role("button", name="Reveal active file", exact=True)
     expect(reveal).to_have_attribute("aria-disabled", "true")
 
     # The file opened from the tree stays selected and in view beside it.
@@ -148,7 +148,7 @@ def test_the_viewed_file_is_revealed_from_the_tree_header_and_the_palette(
     _open_owners(place)
     expect(place.get_by_text("owner-sentinel")).to_be_visible(timeout=30_000)
     _expect_row_in_view(place, "OWNERS")
-    reveal = place.get_by_role("button", name="Reveal Active File", exact=True)
+    reveal = place.get_by_role("button", name="Reveal active file", exact=True)
     expect(reveal).not_to_have_attribute("aria-disabled", "true")
 
     # Scrolled back to the top, the header's button brings the file back into view.
@@ -161,7 +161,7 @@ def test_the_viewed_file_is_revealed_from_the_tree_header_and_the_palette(
     # A click on the folder's row toggles it.
     _row(place, "packages").click()
     expect(_row(place, "packages")).to_have_attribute("aria-expanded", "false")
-    run_palette(page, "Reveal Active File in Files Tree")
+    run_palette(page, "Reveal active file in Files tree")
     _expect_row_in_view(place, "OWNERS")
 
     # From a folder that doesn't hold the file, the tree returns to the workspace to show it.
@@ -188,7 +188,7 @@ def test_the_palette_opens_a_hidden_tree_to_reveal_the_file_on_a_narrow_page(
     expect(place.get_by_text("owner-sentinel")).to_be_visible(timeout=30_000)
     expect(page.get_by_role("dialog", name="Workspace files")).to_have_count(0)
 
-    run_palette(page, "Reveal Active File in Files Tree")
+    run_palette(page, "Reveal active file in Files tree")
     tree = page.get_by_role("dialog", name="Workspace files")
     expect(tree).to_be_visible(timeout=30_000)
     _expect_row_in_view(tree, "OWNERS")

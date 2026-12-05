@@ -82,7 +82,7 @@ with their own terminal retain the switcher.
   on, sessions keep the classic sidebar), a session owner's Terminal view is
   the panes view: the agent's terminal is one pane, ⌘D splits it with a shell,
   ⌘⌥ plus an arrow key moves between panes, ⌘K lists the pane commands, and each
-  pane's title strip has a menu with Close Pane. While a split shows, Chat keeps
+  pane's title strip has a menu with Close pane. While a split shows, Chat keeps
   the panes on screen with the web chat as the agent's pane, and ⌘D from its
   composer splits again. Before any split, ⌘D and ⇧⌘D in Chat split the lone chat
   too, from its composer or after a click on its transcript, unless a fullscreen
@@ -137,15 +137,15 @@ with their own terminal retain the switcher.
   The split shows as one strip entry named for its focused shell, such as "zsh +1", and
   focusing a pane selects its shell's tab. Closing the entry, from its ×, its menu's **Close
   split** or Close tab's chord (⌥⌘W), asks once ("Close 2 shells?") and ends every shell in it;
-  a pane's own **Close Pane** ends just that pane's shell. Move Tab Left and Right move the
+  a pane's own **Close pane** ends just that pane's shell. Move Tab Left and Right move the
   entry whole. Its panes take the panes view's keys and ⌘K commands: ⌘⌥ plus an arrow key
-  moves between them, and ⌘K lists Maximize Pane (Restore Panes while one fills the split),
-  Equalize Panes, Move Pane…, the Swap and Focus commands, and Close Pane. A close that
+  moves between them, and ⌘K lists Maximize pane (Restore panes while one fills the split),
+  Equalize panes, Move pane…, the Swap and Focus commands, and Close pane. A close that
   can't end its shells keeps their tabs and says so once, naming each, such as "Couldn't
   close zsh and bash. They're still running."
 - Tabs as panes: in a terminal-first session's panes view, a session owner can show a
   workspace sidebar tab as a pane beside the chat and the agent's terminal. Right-click the tab
-  and choose **Open as Pane**, or run ⌘K's **Open workspace tab as pane** for the selected tab;
+  and choose **Open as pane**, or run ⌘K's **Open workspace tab as pane** for the selected tab;
   an ended shell or a split with no room left says why it can't. Or drag the tab out of the
   strip onto the panes: a preview marks the spot under the pointer, the release opens it there,
   and Escape puts it back. A shell opens as the same running shell. While a tab is a pane it
