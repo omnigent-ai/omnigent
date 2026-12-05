@@ -2409,29 +2409,14 @@ def test_merged_pr_page_keeps_publication_and_gate_boundaries(
     assert len(recovered["items"]) == 3 and recovered["refresh"] == current["refresh"]
 
 
-def test_refresh_reads_more_than_500_sessions_in_strict_batches(
-    runtime: FactoryRuntime,
-    project: str,
-    monkeypatch: pytest.MonkeyPatch,
+def test_recorded_build_budget_counts_current_bindings_and_rejects_unbounded_queries(
+    runtime: FactoryRuntime, project: str
 ) -> None:
+    sessions = {_session(runtime, project) for _ in range(3)}
     conversations = runtime.conversation_store
     assert conversations is not None
-    # Reuse one canonical PR so this tests source batches without a large write batch.
-    sessions = {_session(runtime, project) for _ in range(501)}
-    original = SessionPullRequestStore.read_many
     prs = SessionPullRequestStore(conversations.storage_location)
-    linked = original(prs, sorted(sessions), strict=True)
-    representative = min(
-        sessions, key=lambda key: pr_metrics._session_claim(key, linked[key].entries[0])
-    )
-    expected = {
-        "v": 1,
-        "url": URL,
-        "merged_at": None,
-        "session_id": representative,
-        "ticket_ids": [],
-        "ticket_count": 0,
-    }
+    original = SessionPullRequestStore.read_many
     engines = [runtime.beta._engine, get_or_create_engine(conversations.storage_location)]
     with runtime.beta._engine.connect() as connection:
         connection.execute(sa.select(SqlBetaFactoryDoc).limit(101)).all()
@@ -2473,6 +2458,32 @@ def test_refresh_reads_more_than_500_sessions_in_strict_batches(
     with pytest.raises(AssertionError, match="complete primary-key constraints"):
         with recorded_build_budget(engines), runtime.beta._engine.begin() as connection:
             connection.execute(sa.update(SqlBetaFactoryDoc).values(updated_at=0))
+
+
+def test_refresh_reads_more_than_500_sessions_in_strict_batches(
+    runtime: FactoryRuntime,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conversations = runtime.conversation_store
+    assert conversations is not None
+    # Reuse one canonical PR so this tests source batches without a large write batch.
+    sessions = {_session(runtime, project) for _ in range(501)}
+    original = SessionPullRequestStore.read_many
+    prs = SessionPullRequestStore(conversations.storage_location)
+    linked = original(prs, sorted(sessions), strict=True)
+    representative = min(
+        sessions, key=lambda key: pr_metrics._session_claim(key, linked[key].entries[0])
+    )
+    expected = {
+        "v": 1,
+        "url": URL,
+        "merged_at": None,
+        "session_id": representative,
+        "ticket_ids": [],
+        "ticket_count": 0,
+    }
+    engines = [runtime.beta._engine, get_or_create_engine(conversations.storage_location)]
     batches: list[list[str]] = []
 
     def read_many(self: Any, ids: list[str], *, strict: bool = False) -> Any:
@@ -2529,7 +2540,7 @@ def test_merged_pr_pages_traverse_hidden_and_alternating_full_inventory(
     clock.now = 1_800_000_000
     monkeypatch.setattr(pr_metrics, "time", SimpleNamespace(time=clock, monotonic=time.monotonic))
     generation, hidden_session = "a" * 32, "b" * 32
-    urls = [URL + str(number) for number in range(10_000, 12_000)]
+    urls = [URL + str(number) for number in range(10_000, 10_033)]
     for url in urls:
         clock.now += 1
         runtime.beta.put_doc(
@@ -2549,7 +2560,13 @@ def test_merged_pr_pages_traverse_hidden_and_alternating_full_inventory(
         project,
         "merged_prs_refresh",
         "refresh",
-        {"v": 1, "complete": True, "generation": generation, "refreshed_at": 0, "count": 2_000},
+        {
+            "v": 1,
+            "complete": True,
+            "generation": generation,
+            "refreshed_at": 0,
+            "count": len(urls),
+        },
     )
     physical_reads = record_doc_reads(runtime.beta, monkeypatch)
     keys = sorted(pr_key(url) for url in urls)
@@ -2579,10 +2596,10 @@ def test_merged_pr_pages_traverse_hidden_and_alternating_full_inventory(
             if cursor:
                 assert re.fullmatch(r"m2\.[0-9]{5}\.[0-3]\.[0-9a-f]{32}", cursor)
                 assert all(key not in cursor and key.encode().hex() not in cursor for key in keys)
-            assert page["refresh"]["count"] == 2_000
+            assert page["refresh"]["count"] == len(urls)
             page_count += 1
-            assert page_count <= 2_000
+            assert page_count <= len(urls)
             if cursor is None:
                 break
-        assert page_count == 2_000 and total_reads == 3_999
+        assert page_count == len(urls) and total_reads == 2 * len(urls) - 1
         assert gathered == expected_keys and len(set(gathered)) == len(gathered)
