@@ -424,6 +424,10 @@ class Builder:
             self.project.id, ticket["id"], after=self.state.event_after, limit=BATCH
         )
         for event in page.items:
+            # Reserve time for the fenced checkpoint instead of replaying a slow page.
+            if time.monotonic() >= self.deadline - 2:
+                return
+            self.state.event_after = f"{event.position}:{event.id}"
             self.state.events_scanned += 1
             if event.created_at > self.state.started_at:
                 continue

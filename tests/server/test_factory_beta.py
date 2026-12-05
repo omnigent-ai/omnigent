@@ -1277,31 +1277,7 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
         permissions.revoke(BOB, root.id)
         redacted_retry = await client.get(base, headers=bob, params={"after": token, "limit": 1})
         assert redacted_retry.json() == second.json()
-    # Keep representative HTTP conflict and rate-limit mappings at this boundary.
-    from dataclasses import replace
-
-    with monkeypatch.context() as patch:
-        patch.setitem(
-            kinds.DOC_KINDS,
-            "merged_prs_cursor",
-            replace(kinds.DOC_KINDS["merged_prs_cursor"], cap=0),
-        )
-        refused = await client.get(base, params={"limit": 1})
-        assert refused.status_code == 409 and "items" not in refused.json()
-
-    # A spent cursor rate refuses without consuming the continuation.
     current = second.json()["next_cursor"]
-
-    def rate_refusal(*args: Any, **kwargs: Any) -> Any:
-        raise BetaRateLimitError("cursor rate", retry_after_seconds=1)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(runtime.beta, "update_doc", rate_refusal)
-        refused = await client.get(base, headers=bob, params={"after": current, "limit": 1})
-    assert refused.status_code == 429 and refused.headers["Retry-After"] == "1"
-    assert (
-        await client.get(base, headers=bob, params={"after": current, "limit": 1})
-    ).status_code == 200
     # Project access is checked again after the scan, including on a replay.
     read_docs = runtime.beta.list_docs
 
@@ -1357,7 +1333,9 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
 
 
 @pytest.mark.asyncio
-async def test_pr_metrics_reads_filter_damaged_payloads(make: Any) -> None:
+async def test_pr_metrics_reads_filter_damaged_payloads(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from omnigent.factory.beta.pr_metrics import pr_key
     from tests.factory._beta_helpers import URL, _session
 
@@ -1377,9 +1355,35 @@ async def test_pr_metrics_reads_filter_damaged_payloads(make: Any) -> None:
         )
     result = (await client.get(base + "/merged-prs")).json()
     assert result["items"] == [good] and result["unreadable"] == 2
+    # Keep representative HTTP conflict and rate-limit mappings at this boundary.
+    from dataclasses import replace
+
+    with monkeypatch.context() as patch:
+        patch.setitem(
+            kinds.DOC_KINDS,
+            "merged_prs_cursor",
+            replace(kinds.DOC_KINDS["merged_prs_cursor"], cap=0),
+        )
+        refused = await client.get(base + "/merged-prs", params={"limit": 1})
+        assert refused.status_code == 409 and "items" not in refused.json()
+
     first_page = await client.get(base + "/merged-prs", params={"limit": 1})
     assert first_page.status_code == 200 and first_page.json()["next_cursor"]
     continuation = first_page.json()["next_cursor"]
+    # A spent cursor rate refuses without consuming the continuation.
+
+    def rate_refusal(*args: Any, **kwargs: Any) -> Any:
+        raise BetaRateLimitError("cursor rate", retry_after_seconds=1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.state.factory.beta, "update_doc", rate_refusal)
+        refused = await client.get(
+            base + "/merged-prs", params={"after": continuation, "limit": 1}
+        )
+    assert refused.status_code == 429 and refused.headers["Retry-After"] == "1"
+    assert (
+        await client.get(base + "/merged-prs", params={"after": continuation, "limit": 1})
+    ).status_code == 200
     marker = app.state.factory.beta.get_doc(project, "merged_prs_refresh", "refresh").payload
     app.state.factory.beta.put_doc(project, "merged_prs_refresh", "refresh", {**marker, "v": 2})
     damaged = await client.get(base + "/merged-prs")
