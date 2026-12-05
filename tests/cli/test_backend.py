@@ -567,8 +567,9 @@ def test_ensure_host_daemon_local_daemon_serves_requested_url_is_noop(
     assert "args" not in captured  # reused, not respawned
 
 
+@pytest.mark.parametrize("server_record", ["all", "legacy", "missing"])
 def test_ensure_host_daemon_reuses_healthy_background_daemon(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, server_record: str
 ) -> None:
     """A live background daemon with matching config + online host is reused.
 
@@ -577,6 +578,20 @@ def test_ensure_host_daemon_reuses_healthy_background_daemon(
     """
     captured: dict[str, object] = {}
     _patch_daemon_spawn(monkeypatch, tmp_path, captured)
+    from omnigent.host import local_server
+
+    monkeypatch.setenv("OMNIGENT_PLANE", "all")
+    pid_file = tmp_path / "local_server.pid"
+    if server_record != "missing":
+        pid_file.write_text("4243\n8123\n" + ("all\n" if server_record == "all" else ""))
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
+    probes = []
+
+    def health_probe():
+        probes.append("health")
+        return
+
+    monkeypatch.setattr(local_server, "local_server_url_if_healthy", health_probe)
     sig = cli.server_config_signature()
     _write_daemon_registry_record(
         tmp_path,
@@ -603,6 +618,8 @@ def test_ensure_host_daemon_reuses_healthy_background_daemon(
 
     assert "args" not in captured  # reused, not respawned
     assert torn_down == []  # healthy daemon not torn down
+
+    assert probes == []
 
 
 def test_ensure_host_daemon_respawns_on_host_identity_change(

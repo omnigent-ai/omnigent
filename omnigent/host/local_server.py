@@ -631,15 +631,14 @@ def require_local_server_plane(plane: str) -> None:
     :raises click.ClickException: If the recorded plane differs. The running
         server is neither stopped nor replaced.
     """
-    if local_server_url_if_healthy() is None:
-        return  # Ignore dead or unhealthy records, as on the ordinary recovery path.
     try:
         lines = _LOCAL_SERVER_PID_PATH.read_text().splitlines()
     except FileNotFoundError:
         return
     # Servers predating plane selection ran in the default all mode.
     running_plane = lines[2] if len(lines) > 2 else "all"
-    if running_plane != plane:
+    # Matching records keep the default path free of additional health probes.
+    if running_plane != plane and local_server_url_if_healthy() is not None:
         raise click.ClickException(
             f"Running server plane is {running_plane!r}, requested {plane!r}. "
             "Stop the server before changing OMNIGENT_PLANE."
