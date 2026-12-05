@@ -170,7 +170,7 @@ def _split_from(page: Page, panes: Locator, keyboard: Locator) -> Locator:
     before = panes.get_by_test_id("terminal-view").count()
     keyboard.focus()
     # ⌘D splits once the pane has the keyboard and its agent's shells have loaded; its row's
-    # Split Right shows then.
+    # Split right shows then.
     expect(keyboard).to_be_focused()
     expect(panes.get_by_test_id("pane-strip-split-right").first).to_be_attached(timeout=60_000)
     page.keyboard.press("Meta+d")
@@ -200,10 +200,10 @@ def test_split_move_between_list_and_close_panes_in_the_terminal_view(
     page.keyboard.press("Meta+k")
     palette = page.get_by_test_id("command-palette-input")
     expect(palette).to_be_focused(timeout=10_000)
-    # Stands in for "Move Pane…", which a real split doesn't list yet; check for it once it does.
-    palette.fill("Swap with Pane Right")
+    # Stands in for "Move pane…", which a real split doesn't list yet; check for it once it does.
+    palette.fill("Swap with pane right")
     # Escape waits for the search to settle on the row, as a person reading it would.
-    swap = page.get_by_role("option", name=re.compile("Swap with Pane Right"))
+    swap = page.get_by_role("option", name=re.compile("Swap with pane right"))
     expect(swap).to_have_attribute("aria-selected", "true")
     page.keyboard.press("Escape")
     expect(palette).to_have_count(0)
@@ -213,9 +213,9 @@ def test_split_move_between_list_and_close_panes_in_the_terminal_view(
     expect(shell).to_be_focused()
     shell_strip = panes.get_by_role("toolbar", name=re.compile(r"^zsh · .* pane$"))
     shell_strip.click(button="right")
-    # Once the runner reads the shell idle at its prompt, Close Pane ends it without asking.
+    # Once the runner reads the shell idle at its prompt, Close pane ends it without asking.
     wait_until_shells_read(base_url, session_id, ["idle"])
-    page.get_by_role("menuitem", name="Close Pane").click()
+    page.get_by_role("menuitem", name="Close pane").click()
     expect(panes.get_by_test_id("terminal-view")).to_have_count(1, timeout=30_000)
     expect(panes.locator(_AGENT_PANE)).to_be_visible()
 
@@ -522,7 +522,7 @@ def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
     # Alone, the agent's pane row is the card's one toolbar: its split buttons and the switch.
     lone_row = panes.locator("[data-pane-strip]")
-    expect(lone_row.get_by_role("button", name=re.compile("^Split Right"))).to_be_visible()
+    expect(lone_row.get_by_role("button", name=re.compile("^Split right"))).to_be_visible()
     expect(lone_row.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
     expect(page.get_by_role("group", name="Chat pane")).to_be_hidden()
     _split_from(page, panes, agent)
@@ -579,14 +579,14 @@ def test_a_lone_floating_pane_keeps_one_toolbar_row_once_its_split_closes(
     _split_from(page, panes, agent)
     shell_strip = panes.get_by_role("toolbar", name=re.compile(r"^zsh · .* pane$"))
     shell_strip.click(button="right")
-    # Once the runner reads the shell idle at its prompt, Close Pane ends it without asking.
+    # Once the runner reads the shell idle at its prompt, Close pane ends it without asking.
     wait_until_shells_read(base_url, session_id, ["idle"])
-    page.get_by_role("menuitem", name="Close Pane").click()
+    page.get_by_role("menuitem", name="Close pane").click()
     expect(panes.get_by_test_id("terminal-view")).to_have_count(1, timeout=30_000)
 
     lone_row = panes.locator("[data-pane-strip]")
     expect(lone_row).to_have_count(1)
-    expect(lone_row.get_by_role("button", name=re.compile("^Split Right"))).to_be_visible()
+    expect(lone_row.get_by_role("button", name=re.compile("^Split right"))).to_be_visible()
     expect(lone_row.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
     expect(page.get_by_role("group", name="Chat pane")).to_be_hidden()
 

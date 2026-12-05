@@ -1364,7 +1364,7 @@ function WorkspaceTabsPanelImpl({
         : dropTabAsPane(conversationId, tabId, drop, paneAgentKey);
     },
   };
-  // A pane's Close and Move to Sidebar act on its tab as the strip would.
+  // A pane's Close and Move to sidebar act on its tab as the strip would.
   const paneTabActions = useRef({ closeTab, onReveal });
   paneTabActions.current = { closeTab, onReveal };
   useEffect(() => {

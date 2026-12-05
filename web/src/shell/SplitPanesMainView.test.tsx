@@ -198,7 +198,7 @@ describe("SplitPanesMainView", () => {
     act(() => surfaces.get(SHELL_ID)!.onStateChange?.({ kind: "connected" }));
     const closePane = Object.values(usePaletteCommandsStore.getState().groups)
       .flatMap((group) => group.commands)
-      .find((candidate) => candidate.label === "Close Pane");
+      .find((candidate) => candidate.label === "Close pane");
     act(() => closePane!.run());
     expect(await screen.findByRole("dialog", { name: "Close shell?" })).toBeInTheDocument();
     expect(screen.getByTestId(`terminal-${SHELL_ID}`)).toBeInTheDocument();
@@ -637,7 +637,7 @@ describe("SplitPanesMainView", () => {
     act(() => settleTerminalFocus(conversationId, "main"));
   });
 
-  it("lists Move Pane to Sidebar for a focused shell, which moves it without ending it", async () => {
+  it("lists Move pane to sidebar for a focused shell, which moves it without ending it", async () => {
     const conversationId = nextConversation();
     const opened = vi.fn();
     updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
@@ -654,15 +654,15 @@ describe("SplitPanesMainView", () => {
     await screen.findByTestId(`terminal-${SHELL_ID}`);
     const command = Object.values(usePaletteCommandsStore.getState().groups)
       .flatMap((group) => group.commands)
-      .find((candidate) => candidate.label === "Move Pane to Sidebar");
+      .find((candidate) => candidate.label === "Move pane to sidebar");
     act(() => command!.run());
     expect(readPaneSplit(conversationId)).toBeUndefined();
     expect(opened).toHaveBeenCalledExactlyOnceWith({ key: SHELL, focus: true });
     // The agent's own pane can't move, so the command leaves with the split.
-    expect(paneCommandLabels()).not.toContain("Move Pane to Sidebar");
+    expect(paneCommandLabels()).not.toContain("Move pane to sidebar");
   });
 
-  it("lists Move Pane to Sidebar only while its panes last had the keyboard", async () => {
+  it("lists Move pane to sidebar only while its panes last had the keyboard", async () => {
     const conversationId = nextConversation();
     listed.terminals = [...TERMINALS, { id: OTHER_ID, name: "zsh", session: "s2", running: true }];
     updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
@@ -680,11 +680,11 @@ describe("SplitPanesMainView", () => {
       </>,
     );
     await screen.findByTestId(`terminal-${OTHER_ID}`);
-    expect(paneCommandLabels()).toContain("Move Pane to Sidebar");
+    expect(paneCommandLabels()).toContain("Move pane to sidebar");
     act(() => screen.getByLabelText(`${OTHER_ID} terminal`).focus());
-    expect(paneCommandLabels()).not.toContain("Move Pane to Sidebar");
+    expect(paneCommandLabels()).not.toContain("Move pane to sidebar");
     act(() => screen.getByLabelText(`${SHELL_ID} terminal`).focus());
-    expect(paneCommandLabels()).toContain("Move Pane to Sidebar");
+    expect(paneCommandLabels()).toContain("Move pane to sidebar");
   });
 
   it("offers the terminal's own Resume while the runner is offline", async () => {

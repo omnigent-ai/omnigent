@@ -2876,7 +2876,7 @@ describe("a tab shown as a pane", () => {
     });
     const tabId = session.store.snapshot().selectedTabId!;
     openMenuOf(/^Diffs/);
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Open as Pane" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Open as pane" }));
     expect(readPaneSplit(conversationId)).toEqual({
       layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, `app:${tabId}`] },
       focusedKey: `app:${tabId}`,
@@ -3176,7 +3176,7 @@ describe("a tab shown as a pane", () => {
   it.each([
     ["the session's view can't split", { panes: false, agentKey: AGENT_KEY }],
     ["the panes can split but the session has no agent's pane", { panes: true, agentKey: null }],
-  ] as const)("offers no Open as Pane where %s", async (_case, { panes, agentKey }) => {
+  ] as const)("offers no Open as pane where %s", async (_case, { panes, agentKey }) => {
     panesGate.shown = panes;
     const conversationId = `s-no-open-as-pane-${String(panes)}`;
     renderPanels([{ conversationId, appPaneAgentKey: agentKey, permissionLevel: LEVEL_OWNER }]);
@@ -3186,7 +3186,7 @@ describe("a tab shown as a pane", () => {
     });
     openMenuOf(/^Diffs/);
     expect((await screen.findAllByRole("menuitem", { name: /^Close/ })).length).toBeGreaterThan(0);
-    expect(screen.queryByRole("menuitem", { name: "Open as Pane" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Open as pane" })).toBeNull();
     expect(
       registeredPaletteCommands().some((each) => each.id.endsWith("tab-action:open-as-pane")),
     ).toBe(false);
@@ -3210,7 +3210,7 @@ describe("a tab shown as a pane", () => {
       await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
     });
     openMenuOf(/zsh/);
-    const open = await screen.findByRole("menuitem", { name: "Open as Pane" });
+    const open = await screen.findByRole("menuitem", { name: "Open as pane" });
     expect(open).not.toHaveAttribute("data-disabled");
     fireEvent.click(open);
     expect(readPaneSplit(conversationId)).toEqual({
@@ -3220,7 +3220,7 @@ describe("a tab shown as a pane", () => {
     expect(endShell).not.toHaveBeenCalled();
   });
 
-  it("offers Open as Pane, disabled, for a shell tab whose shell has ended", async () => {
+  it("offers Open as pane, disabled, for a shell tab whose shell has ended", async () => {
     const conversationId = "s-ended-shell-open-as-pane";
     await listRunningShells([]);
     renderPanels([
@@ -3236,14 +3236,14 @@ describe("a tab shown as a pane", () => {
       await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
     });
     fireEvent.contextMenu(screen.getAllByRole("tab")[0]!.closest("[data-tab-strip-entry]")!);
-    const item = await screen.findByRole("menuitem", { name: "Open as Pane" });
+    const item = await screen.findByRole("menuitem", { name: "Open as pane" });
     expect(item).toHaveAttribute("data-disabled");
     // The menu says why, as ⌘K does.
     expect(item).toHaveAccessibleDescription("This shell has ended.");
     expect(readPaneSplit(conversationId)).toBeUndefined();
   });
 
-  it("offers Open as Pane, disabled and saying why, where the split has no room left", async () => {
+  it("offers Open as pane, disabled and saying why, where the split has no room left", async () => {
     const conversationId = "s-no-room-open-as-pane";
     renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
     // The split holds two panes, and its size rule has room for no more.
@@ -3266,7 +3266,7 @@ describe("a tab shown as a pane", () => {
       await store.open({ place: { kind: "changes" } }, { opener: "user" });
     });
     openMenuOf(/^Diffs/);
-    const item = await screen.findByRole("menuitem", { name: "Open as Pane" });
+    const item = await screen.findByRole("menuitem", { name: "Open as pane" });
     expect(item).toHaveAttribute("data-disabled");
     expect(item).toHaveAccessibleDescription("No room for another column.");
     expect(readPaneSplit(conversationId)?.layout).toEqual(split);
@@ -3319,7 +3319,7 @@ describe("a tab shown as a pane", () => {
       return entry!;
     });
     fireEvent.contextMenu(splitEntry);
-    const item = await screen.findByRole("menuitem", { name: "Open as Pane" });
+    const item = await screen.findByRole("menuitem", { name: "Open as pane" });
     expect(item).toHaveAttribute("data-disabled");
     expect(item).toHaveAccessibleDescription("No room for another column.");
     expect(readPaneSplit(conversationId)?.layout).toEqual(mainLayout);
@@ -3353,7 +3353,7 @@ describe("a tab shown as a pane", () => {
     await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
     openMenuOf(/\+1/);
     expect(await screen.findByRole("menuitem", { name: "Close split" })).toBeVisible();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Open as Pane" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open as pane" }));
     expect(readPaneSplit(conversationId)?.layout).toEqual({
       axis: "columns",
       ratio: 0.5,
