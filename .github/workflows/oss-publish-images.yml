@@ -210,6 +210,10 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.tags.outputs.host_tags }}
+          # claude / codex / pi are baked in by the Dockerfile; cursor-agent
+          # is added through the optional harness-CLI installer.
+          build-args: |
+            EXTRA_HARNESS_CLIS=cursor
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false

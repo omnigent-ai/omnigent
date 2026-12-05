@@ -519,7 +519,9 @@ docker build -t omnigent-host:latest --target host \
 Supported names (`opencode`, `qwen`, `goose`, `agy`, `jcode`, `cursor`,
 `kimi`), the install method behind each, and the `npm:<pkg-spec>` escape
 hatch live in [`install-harness-cli.sh`](./install-harness-cli.sh). Empty by
-default — the shipped CLI set is unchanged.
+default for local builds — the published `omnigent-host` image is built with
+`EXTRA_HARNESS_CLIS=cursor`, so it carries `cursor-agent` alongside claude,
+codex and pi.
 
 Supply-chain note: the `agy` row is pinned to an immutable per-arch release
 asset with a sha256 check (the same control kiro-cli gets in the default
