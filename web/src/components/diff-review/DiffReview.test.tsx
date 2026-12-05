@@ -1612,17 +1612,17 @@ describe("file headers", () => {
 
   it("folds a viewed file and remembers it for the review, until it's cleared", () => {
     const ring = () => screen.getByRole("progressbar", { name: /files viewed$/ });
-    const viewedText = () => screen.getByTestId("diff-review-viewed-progress");
+    const viewedText = () => screen.getByTestId("diff-review-file-count");
     const first = render(<DiffReview {...review()} />);
     expect(itemFor(SECOND).collapsed).toBe(false);
     expect(ring()).toHaveAccessibleName("0 of 2 files viewed");
-    expect(viewedText()).toHaveTextContent("0 / 2 viewed");
+    expect(viewedText()).toHaveTextContent(/^0 \/ 2 viewed$/);
     clickViewed(SECOND);
     expect(itemFor(SECOND).collapsed).toBe(true);
     expect(viewedToggle(SECOND)).toHaveAttribute("aria-pressed", "true");
     expect(ring()).toHaveAccessibleName("1 of 2 files viewed");
     expect(ring()).toHaveAttribute("aria-valuenow", "1");
-    expect(viewedText()).toHaveTextContent("1 / 2 viewed");
+    expect(viewedText()).toHaveTextContent(/^1 \/ 2 viewed$/);
 
     // Opening the review again keeps the mark.
     first.unmount();
@@ -1729,7 +1729,9 @@ describe("file headers", () => {
     const kept = window.localStorage.getItem("omnigent.diffReview.viewedFiles");
     render(<DiffReview {...review({ commandHeading: "Changes", viewedMarks: false })} />);
     expect(header(SECOND).queryByRole("button", { name: `Viewed ${SECOND}` })).toBeNull();
-    expect(screen.queryByTestId("diff-review-viewed-progress")).toBeNull();
+    // The toolbar keeps the plain count of files.
+    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent(/^2 files$/);
+    expect(screen.queryByRole("progressbar")).toBeNull();
     // A mark made in the review's scope elsewhere doesn't fold the file here.
     expect(itemFor(SECOND).collapsed).toBe(false);
     for (const id of ["toggle-viewed", "mark-all-viewed", "mark-all-not-viewed"]) {
@@ -2292,7 +2294,10 @@ describe("the toolbar's changes by language", () => {
         await user.click(row("TypeScript"));
       }
       expect(listed()).toEqual([TS_A, TS_B]);
-      expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent("2 files");
+      // The count stays over every file, and notes the two the filters leave listed.
+      expect(screen.getByTestId("diff-review-viewed-progress")).toHaveTextContent(
+        /^1 \/ 3 viewed · 2 shown$/,
+      );
       expect(ring()).toHaveAccessibleName("1 of 3 files viewed");
     },
   );
@@ -2302,7 +2307,7 @@ describe("the toolbar's changes by language", () => {
     render(<DiffReview {...review({ files: [files[2]!] })} />);
     await user.click(screen.getByRole("button", { name: "Skip test files" }));
     // The code view isn't drawn for an empty list, so the toolbar's count says so.
-    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent("0 files");
+    expect(screen.getByTestId("diff-review-viewed-progress")).toHaveTextContent(/· 0 shown$/);
     expect(lineCounts()).toBeDisabled();
     expect(isCommandAvailable(breakdownCommand()!.availability)).toBe(false);
   });
@@ -2506,7 +2511,9 @@ describe("find's highlights, requests and hidden matches", () => {
     );
     // Skipping test files leaves nothing listed.
     fireEvent.click(screen.getByRole("button", { name: "Skip test files" }));
-    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent("0 files");
+    expect(screen.getByTestId("diff-review-viewed-progress")).toHaveTextContent(
+      /^0 \/ 1 viewed · 0 shown$/,
+    );
     query("line 150");
     await settle();
     expect(screen.getByText("1 match is in hidden files.")).toBeVisible();
@@ -2516,7 +2523,7 @@ describe("find's highlights, requests and hidden matches", () => {
         .find((command) => command.label === "Show hidden matches");
     expect(isCommandAvailable(show()!.availability)).toBe(true);
     act(() => show()!.run());
-    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent("1 file");
+    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent(/^0 \/ 1 viewed$/);
     expect(screen.queryByText(/in hidden files/)).toBeNull();
     // Typing carries on in the find field.
     expect(screen.getByTestId("diff-review-find-input")).toHaveFocus();

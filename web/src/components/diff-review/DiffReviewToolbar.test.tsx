@@ -2,7 +2,7 @@
 // after the line counts at the left, so the counts and every control keep their place as it
 // comes and goes.
 
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
@@ -22,11 +22,10 @@ function breakdownOf(additions: number, deletions: number): LineBreakdown {
   };
 }
 
-function toolbar(active: boolean, viewed?: ViewedProgress) {
+function toolbar(active: boolean) {
   return (
     <TooltipProvider>
       <DiffReviewToolbar
-        {...(viewed ? { viewed } : {})}
         commands={[]}
         fileCount={2}
         breakdown={breakdownOf(126, 125)}
@@ -194,34 +193,65 @@ describe("DiffReviewToolbar's line counts in a narrow review", () => {
   });
 });
 
-describe("DiffReviewToolbar's viewed count", () => {
-  it("leads the controls at the right with a ring and the count, after the status", () => {
-    render(toolbar(true, { viewed: 3, total: 6 }));
-    const viewed = screen.getByTestId("diff-review-viewed-progress");
-    expect(viewed).toHaveTextContent("3 / 6 viewed");
-    const ring = screen.getByRole("progressbar", { name: "3 of 6 files viewed" });
+describe("DiffReviewToolbar's file count", () => {
+  const toolbarWith = (
+    counts: { fileCount: number; allFileCount?: number },
+    viewed?: ViewedProgress,
+  ) => (
+    <TooltipProvider>
+      <DiffReviewToolbar
+        {...counts}
+        {...(viewed ? { viewed } : {})}
+        commands={[]}
+        breakdown={breakdownOf(1, 0)}
+        languagesOpen={false}
+        setLanguagesOpen={() => {}}
+        filters={DEFAULT_DIFF_REVIEW_FILTERS}
+        dispatchFilter={() => {}}
+        languages={[]}
+        testCount={0}
+        generatedCount={0}
+        filtersOpen={false}
+        setFiltersOpen={() => {}}
+      />
+    </TooltipProvider>
+  );
+
+  it("is the ring and the viewed count, first in the toolbar, where files can be marked", () => {
+    render(toolbarWith({ fileCount: 6, allFileCount: 6 }, { viewed: 3, total: 6 }));
+    const count = screen.getByTestId("diff-review-file-count");
+    expect(screen.getByRole("toolbar").firstElementChild).toBe(count);
+    expect(count).toHaveTextContent(/^3 \/ 6 viewed$/);
+    const ring = within(count).getByRole("progressbar", { name: "3 of 6 files viewed" });
     expect(ring).toHaveAttribute("aria-valuenow", "3");
     expect(ring).toHaveAttribute("aria-valuemax", "6");
     expect(ring).toHaveAttribute("aria-valuetext", "3 of 6");
-    const status = screen.getByRole("status");
-    const find = screen.getByRole("button", { name: "Find in changes" });
-    expect(status.compareDocumentPosition(viewed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(viewed.compareDocumentPosition(find) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // One count of files: no second ring elsewhere in the toolbar.
+    expect(screen.getAllByRole("progressbar")).toHaveLength(1);
+    cleanup();
+  });
+
+  it("notes how many files the filters leave listed, out of all the review's files", () => {
+    render(toolbarWith({ fileCount: 4, allFileCount: 6 }, { viewed: 1, total: 6 }));
+    const count = screen.getByTestId("diff-review-file-count");
+    expect(count).toHaveTextContent("1 / 6 viewed · 4 shown");
+    expect(within(count).getByText("4 files shown")).toHaveClass("sr-only");
     cleanup();
   });
 
   it("names one file in the singular", () => {
-    render(toolbar(false, { viewed: 0, total: 1 }));
+    render(toolbarWith({ fileCount: 1 }, { viewed: 0, total: 1 }));
     expect(screen.getByRole("progressbar", { name: "0 of 1 file viewed" })).toBeInTheDocument();
     cleanup();
   });
 
-  it("shows nothing for a review that can't keep marks, or has no file to mark", () => {
-    render(toolbar(false));
-    expect(screen.queryByTestId("diff-review-viewed-progress")).toBeNull();
-    cleanup();
-    render(toolbar(false, { viewed: 0, total: 0 }));
-    expect(screen.queryByTestId("diff-review-viewed-progress")).toBeNull();
+  it.each([
+    ["can't keep marks", undefined],
+    ["has no file to mark", { viewed: 0, total: 0 }],
+  ])("is the plain count in a review that %s", (_label, viewed) => {
+    render(toolbarWith({ fileCount: 2, allFileCount: 3 }, viewed));
+    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent(/^2 files$/);
+    expect(screen.queryByRole("progressbar")).toBeNull();
     cleanup();
   });
 });

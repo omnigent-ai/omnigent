@@ -316,8 +316,8 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
     tmp_path: Path,
 ) -> None:
-    """A file header copies its path, marks the file viewed across reloads, as the toolbar's
-    ring counts, and its collapsed context opens in place."""
+    """A file header copies its path, marks the file viewed across reloads, as the ring that
+    leads the toolbar counts, and its collapsed context opens in place."""
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), _MODULES)
     page.context.grant_permissions(["clipboard-read", "clipboard-write"])
@@ -328,9 +328,14 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
     expect(page.get_by_text("Copied path")).to_be_visible()
     assert page.evaluate("navigator.clipboard.readText()").endswith("src/mod1.py")
 
-    # The toolbar's ring counts the files marked viewed out of the review's.
-    viewed_count = review.get_by_role("progressbar", name=re.compile(r"files? viewed$"))
+    # The toolbar's first item, its file count, is a ring of the files marked viewed.
+    toolbar = review.get_by_role("toolbar", name="Diff review")
+    expect(toolbar.locator(":scope > :first-child")).to_have_attribute(
+        "data-testid", "diff-review-file-count"
+    )
+    viewed_count = toolbar.get_by_test_id("diff-review-file-count").get_by_role("progressbar")
     expect(viewed_count).to_have_accessible_name(f"0 of {len(_MODULES)} files viewed")
+    expect(toolbar.get_by_role("progressbar")).to_have_count(1)
     viewed = review.get_by_role("button", name="Viewed src/mod1.py")
     viewed.click()
     expect(viewed).to_have_attribute("aria-pressed", "true")

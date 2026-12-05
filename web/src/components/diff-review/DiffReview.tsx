@@ -2372,7 +2372,7 @@ export function DiffReview<A = undefined>({
     status: source?.toolbarStatus,
     compact: reviewToolbarIsCompact(width),
     treePopover: !wide,
-    ...(viewedCount ? { viewed: viewedCount } : {}),
+    ...(viewedCount ? { viewed: viewedCount, allFileCount: files.length } : {}),
   };
 
   const codeView = (
