@@ -1085,6 +1085,42 @@ describe("kpi keeper band and chart", () => {
     expect(document.body.textContent).not.toContain("Latest is outside the band");
   });
 
+  it("keeps integer readings beyond the zero-width band's float slack outside it", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: 3e15,
+          tolerance: 2,
+          points: [{ at: "2026-12-01T10:00:00Z", value: 3e15 + 3 }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    expect(document.body.textContent).toContain("Latest is outside the band");
+  });
+
+  it("keeps an integer exactly on an integer band edge inside", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: 3e15,
+          tolerance: 2,
+          points: [{ at: "2026-12-01T10:00:00Z", value: 3e15 + 2 }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    expect(document.body.textContent).not.toContain("Latest is outside the band");
+  });
+
   it("keeps a zero-width integer band exact below 2^52", async () => {
     const { load, ready } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));

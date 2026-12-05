@@ -826,13 +826,13 @@ const PAGE_SCRIPT = `
     return null;
   }
   const planWaiting = (w) => !!w && w.value.stage === "planned" && !workingAction() && !busy.has("go") && !busy.has("rev") && unresolved.size === 0;
-  // Both edges count as inside. The operands are halved before subtracting, so the difference cannot
-  // overflow. A decimal edge (1.5 ± 0.3) is a few ulps off in binary, so the allowance is a few ulps
-  // of the largest operand; integer readings below 2^52 keep their exact difference.
+  // Both edges count as inside. Safe integers are exact in binary, so they are compared as they are.
+  // Fractions such as 1.5 ± 0.3 are a few ulps off, so they get an allowance of a few ulps of the
+  // largest operand; operands near overflow are halved first, so the difference cannot overflow.
   const withinBand = (value, center, half) => {
+    if ([value, center, half].every(Number.isSafeInteger)) return Math.abs(value - center) <= half;
     const largest = Math.max(Math.abs(value), Math.abs(center), Math.abs(half));
     const slack = 2 * Number.EPSILON * largest;
-    // Subtract directly unless the difference could overflow: halving would round subnormal operands.
     return largest < Number.MAX_VALUE / 4
       ? Math.abs(value - center) <= half + slack
       : Math.abs(value / 2 - center / 2) <= half / 2 + slack / 2;
@@ -1416,7 +1416,7 @@ const PAGE_SCRIPT = `
       const p = pts[i];
       xh.setAttribute("x1", x(i)); xh.setAttribute("x2", x(i)); xh.setAttribute("visibility", "visible");
       const ch = p.change_id && store.changes.get(p.change_id);
-      // replaceChildren, unlike append, turns null into the text "null", so empty parts are dropped here.
+      // replaceChildren stringifies null, so empty parts are dropped here.
       tip.replaceChildren(...[
         h("div", { class: "muted" }, "Pass #" + (i + 1) + (p.at ? " · " + when(p.at) : "") + (p.env ? " · " + p.env : "")),
         h("div", { class: "tv" }, fmt(p.value, st.unit)),
