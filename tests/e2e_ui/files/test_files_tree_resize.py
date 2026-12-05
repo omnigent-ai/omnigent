@@ -4,7 +4,7 @@ The Diffs review's tree, docked at its right, keeps its share in full screen the
 
 With ``workspace_sidebar_v2`` on, the docked tree's edge drags or steps with the arrow
 keys, keeps its width across a reload, and returns to its default on a double-click.
-⇧⌘E (Ctrl+Shift+E elsewhere), ⌘K's Show Files Tree / Hide Files Tree and the toolbar
+⇧⌘E (Ctrl+Shift+E elsewhere), ⌘K's Show Files tree / Hide Files tree and the toolbar
 toggle all run the same toggle; on a narrow page they open the tree's popover. Seeded via
 the filesystem PUT endpoint (no agent run); the width rules are in the unit tests
 (``useRememberedPaneWidth``).
@@ -214,12 +214,12 @@ def test_the_tree_shows_and_hides_from_the_chord_the_palette_and_the_toolbar(
 
     page.keyboard.press(_toggle_tree_chord(page))
     expect(header).to_have_count(0)
-    expect(place.get_by_role("button", name="Show Files Tree")).to_be_visible()
-    run_palette(page, "Show Files Tree")
+    expect(place.get_by_role("button", name="Show Files tree")).to_be_visible()
+    run_palette(page, "Show Files tree")
     expect(header).to_be_visible()
-    place.get_by_role("button", name="Hide Files Tree").click()
+    place.get_by_role("button", name="Hide Files tree").click()
     expect(header).to_have_count(0)
-    run_palette(page, "Show Files Tree")
+    run_palette(page, "Show Files tree")
     expect(header).to_be_visible()
 
 
@@ -239,7 +239,7 @@ def test_a_narrow_page_opens_the_tree_popover_from_the_chord(
 
     page.keyboard.press(_toggle_tree_chord(page))
     expect(popover).to_have_count(0)
-    run_palette(page, "Show Files Tree")
+    run_palette(page, "Show Files tree")
     expect(popover).to_be_visible()
 
 
@@ -267,7 +267,7 @@ def test_the_default_layout_docks_no_files_tree_until_the_rail_is_widened(
     handle = page.get_by_role("separator", name=_HANDLE)
     expect(handle).to_have_count(0)
     # The toolbar's toggle opens the tree as a popover beside the file.
-    place.get_by_role("button", name="Show Files Tree").click()
+    place.get_by_role("button", name="Show Files tree").click()
     popover = page.get_by_role("dialog", name="Workspace files")
     expect(popover).to_be_visible(timeout=10_000)
     page.keyboard.press("Escape")
@@ -315,15 +315,15 @@ def test_hiding_and_showing_the_tree_leaves_the_toolbar_in_place(
     actions = place.get_by_role("button", name="File actions")
 
     def edges() -> tuple[int, int]:
-        toggle = place.get_by_role("button", name=re.compile(r"^(Hide|Show) Files Tree$"))
+        toggle = place.get_by_role("button", name=re.compile(r"^(Hide|Show) Files tree$"))
         toggle_box, actions_box = toggle.bounding_box(), actions.bounding_box()
         assert toggle_box is not None and actions_box is not None
         return (round(toggle_box["x"]), round(actions_box["x"] + actions_box["width"]))
 
     before = edges()
-    place.get_by_role("button", name="Hide Files Tree").click()
+    place.get_by_role("button", name="Hide Files tree").click()
     expect(header).to_have_count(0)
     assert edges() == before
-    place.get_by_role("button", name="Show Files Tree").click()
+    place.get_by_role("button", name="Show Files tree").click()
     expect(header).to_be_visible()
     assert edges() == before

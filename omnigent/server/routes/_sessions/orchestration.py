@@ -244,6 +244,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _model_options_stale,
     _native_mirror_locks,
     _native_popup_forward_tasks,
+    _next_status_intake,
     _pending_policy_ask_writes,
     _PendingPolicyAskWrites,
     _policy_evaluation_locks,
@@ -260,10 +261,12 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_background_task_count_cache,
     _session_background_tasks_cache,
     _session_blocked_on_cache,
+    _session_last_applied_intake,
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
     _session_terminal_pending_cache,
+    _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
     get_caps,
     get_server_runner_router,
@@ -1392,6 +1395,7 @@ def _build_session_list_item(
     pull_request: SessionPullRequestSummary | None = None,
     pull_requests_synced: bool | None = None,
     project_level: int | None = None,
+    pending_revision: int = 0,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -1423,6 +1427,10 @@ def _build_session_list_item(
         wired; gates owner/level population to mirror ``list_sessions``.
     :param pending_count: Number of outstanding elicitations for this
         conversation, from ``pending_elicitations.counts_for()``.
+    :param pending_revision: The conversation's pending revision, from
+        ``pending_elicitations.revisions_for()``. It changes on every park
+        and resolve, so a client can tell a re-asked prompt from the one it
+        already has even when the count reads the same.
     :param child_session_ids: Direct sub-agent children for this
         conversation, as returned by
         ``conversation_store.list_child_conversation_ids_by_parent()``.
@@ -1497,6 +1505,7 @@ def _build_session_list_item(
             if conv.runner_id is not None
             else pending_count
         ),
+        pending_elicitations_revision=pending_revision,
         background_work_running=conv.background_work_running is True,
         blocked_on=_blocked_on_for(conv.id, conv.blocked_on),
         workspace=conv.workspace,
@@ -4914,6 +4923,7 @@ async def _publish_runner_recovered_status_impl(
         cleared in both cases.
     :returns: None.
     """
+    status_intake = _next_status_intake()
     if _session_status_cache.get(session_id) != "failed":
         return
     # A passive reconnect must distinguish a benign runner disconnect
@@ -4927,7 +4937,21 @@ async def _publish_runner_recovered_status_impl(
         last_error = _last_task_error_from_labels(conv.labels) if conv is not None else None
         if last_error is None or last_error.get("code") != "runner_disconnected":
             return
+    if _session_last_applied_intake.get(session_id, 0) > status_intake:
+        _logger.debug(
+            "Dropping stale recovered idle for session=%s: current=%s intake=%s last_applied=%s",
+            session_id,
+            _session_status_cache.get(session_id),
+            status_intake,
+            _session_last_applied_intake.get(session_id, 0),
+        )
+        return
+    previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = "idle"
+    if previous_status != "idle":
+        _session_last_applied_intake[session_id] = max(
+            _session_last_applied_intake.get(session_id, 0), status_intake
+        )
     session_live_state.persist_live_status(session_id, "idle")
     event = SessionStatusEvent(
         type="session.status",
@@ -7993,7 +8017,9 @@ async def _forward_native_terminal_message(
         )
 
         try:
-            event["content"] = _resolve_message_content(
+            # Store and artifact reads are synchronous; keep them off the event loop.
+            event["content"] = await asyncio.to_thread(
+                _resolve_message_content,
                 event["content"],
                 file_store,
                 artifact_store,
@@ -8653,7 +8679,9 @@ async def _forward_event_to_runner(
         ]
         if _unresolved:
             try:
-                forwarded_data["content"] = _resolve_message_content(
+                # Store and artifact reads are synchronous; keep them off the event loop.
+                forwarded_data["content"] = await asyncio.to_thread(
+                    _resolve_message_content,
                     forwarded_data["content"],
                     file_store,
                     artifact_store,
@@ -10131,6 +10159,8 @@ class _RelayTransportLost(Exception):
 def _relinquish_session_live_state(session_id: str) -> None:
     """Drop local live state for a session now owned by another replica."""
     _session_status_cache.pop(session_id, None)
+    _session_last_applied_intake.pop(session_id, None)
+    _session_turn_end_notifications.pop(session_id, None)
     _session_active_response_cache.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
@@ -10842,6 +10872,8 @@ async def _relay_runner_stream_once(
                     except json.JSONDecodeError:
                         continue
                     evt_type = event.get("type", "")
+                    status_intake = _next_status_intake() if evt_type == "session.status" else None
+                    status_at_intake = _session_status_cache.get(session_id)
                     # The runner emits session.status events
                     # directly.
                     # Re-publish via _publish_status so the event
@@ -10893,6 +10925,7 @@ async def _relay_runner_stream_once(
                             _publish_status(
                                 session_id,
                                 "running",
+                                status_intake=status_intake,
                                 blocked_on=(
                                     inferred_blocked_on
                                     if isinstance(inferred_blocked_on, str) and inferred_blocked_on
@@ -11066,6 +11099,9 @@ async def _relay_runner_stream_once(
                                     if isinstance(raw_response_id, str) and raw_response_id
                                     else None
                                 ),
+                                status_intake=status_intake,
+                                status_at_intake=status_at_intake,
+                                turn_completed=event.get("turn_completed") is True,
                                 failure_origin="relayed_runner_status",
                                 failure_intake=(
                                     failed_status_intake_attributes(

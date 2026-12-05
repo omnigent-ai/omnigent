@@ -129,6 +129,7 @@ from omnigent.server.feature_flags import (
     harness_install_enabled,
     resolve_feature_flags,
 )
+from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.server.mcp_gateway import McpGatewayBackend
@@ -488,6 +489,9 @@ class ServerInfoResponse(BaseModel):
     # holds the spaces the viewer has opened. Absent on older servers (clients treat it as
     # listing).
     space_shared_listing: bool = True
+    # The server keeps a space's build description and reports unbuilt spaces as drafts
+    # (``draft`` on a space). Absent on older servers, where a client keeps its old cleanup.
+    space_drafts: bool = False
     # The server can have spaces shared with the caller at all (Shared with you); absent on
     # older servers, where space_sharing says it.
     space_shared_list: bool = False
@@ -838,6 +842,10 @@ _DEBBY_AGENT_NAME = "debby"
 _POLLY_AGENT_NAME = "polly"
 _UNMATCHED_ROUTE_TEMPLATE = "<unmatched>"
 _SESSION_PATH_RE = re.compile(r"/v1/sessions/([^/]+)")
+# Start rows are skipped for Space RPC calls and action progress polls; failures still log.
+_POLLED_ROUTE_TEMPLATES = frozenset(
+    {"/v1/spaces/{app_id}/rpc", "/v1/spaces/{app_id}/actions/progress"}
+)
 
 # The exact message Starlette's BaseHTTPMiddleware.call_next raises when the
 # downstream app sent nothing and raised no Exception — which only a bare
@@ -2083,7 +2091,8 @@ def create_app(
         Either is capped by the sharing mode (``factory_sharing_mode`` on
         ``app.state`` when set, else ``sharing_mode``). Read-only modes cap project
         levels too, unless a deployment sets ``factory_cap_project_levels`` on
-        ``app.state`` to ``False``, read on each call.
+        ``app.state`` to ``False``, read on each call. Project deletion also uses
+        the provider's grant cleanup, even while Factory access is off.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -2719,6 +2728,10 @@ def create_app(
 
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
+        # Reads only for forks, so other sessions' inits need no worker thread.
+        unregister_fork_environment_instructions = register_session_instructions_provider(
+            ForkEnvironmentInstructionsProvider(conversation_store)
+        )
         # Gated per project inside the provider; it reads nothing with the flag off.
         unregister_factory_instructions = (
             register_session_instructions_provider(FactoryInstructionsProvider(app.state.factory))
@@ -2734,7 +2747,13 @@ def create_app(
         # Recover pending events across replicas, with every scan gated on Factory.
         factory_notifications = (
             FactoryNotifications(
-                app.state.factory, deliver_factory_turn, owner_scope=factory_owner_scope
+                app.state.factory,
+                deliver_factory_turn,
+                owner_scope=factory_owner_scope,
+                batch_writes_enabled=lambda: deployment_gate_enabled(
+                    lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+                    "factory_digest_writes",
+                ),
             )
             if app.state.factory is not None
             else None
@@ -2749,6 +2768,7 @@ def create_app(
                 await factory_notifications.stop()
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
+            unregister_fork_environment_instructions()
             if unregister_factory_tools is not None:
                 unregister_factory_tools()
             install_background_title_coordinator(None)
@@ -2839,7 +2859,11 @@ def create_app(
     app.state.runner_session_initializer = runner_session_initializer
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
-    from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
+    app.state.host_sharded = host_sharded
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
+    from omnigent.planes.inprocess import InProcessTurnDelivery
+    from omnigent.server.startup_inputs import ManagedStartupInputs
 
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
@@ -2858,6 +2882,8 @@ def create_app(
     )
 
     app.state.session_inputs = factory_inputs
+    # Deployments can replace this session-side boundary before workers start.
+    app.state.turn_delivery = InProcessTurnDelivery(app, factory_inputs)
 
     async def deliver_factory_turn(
         session: "Conversation",
@@ -2868,20 +2894,23 @@ def create_app(
         automatic: str | None,
     ) -> bool | None:
         """Save a Factory turn that acts as *actor*; the tools read their level at each call."""
-        if factory_inputs is None:
+        if factory_inputs is None or session.project_id is None:
             return False
         if actor.level_cap is not None:
             # A saved turn records only its user, whose own level the tools then use.
             _logger.warning("Not delivering a capped Factory turn to session %s", session.id)
             return False
-        return await deliver_turn(
-            app,
-            factory_inputs,
-            session,
-            text,
-            user_id=actor.user_id,
-            stable_id=stable_id,
-            automatic=automatic,
+        delivery: TurnDelivery = app.state.turn_delivery
+        return await delivery.deliver(
+            session.id,
+            TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                text=text,
+                user_id=actor.user_id,
+                stable_id=stable_id,
+                automatic=automatic,
+                project_id=session.project_id,
+            ),
         )
 
     def factory_owner_scope(owner_id: str | None) -> AbstractContextManager[None]:
@@ -2956,6 +2985,8 @@ def create_app(
         # A deployment setting, read on each call so it can be set after create_app.
         cap_project_levels=lambda: getattr(app.state, "factory_cap_project_levels", True),
     )
+    if project_store is not None:
+        project_store.set_access_provider(app.state.project_access_provider)
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
@@ -3029,16 +3060,24 @@ def create_app(
             project_store.storage_location,
             enabled_for=factory_enabled_for,
             may_be_enabled=lambda: app.state.feature_flags.may_be_enabled(Feature.FACTORY),
+            background_enabled=lambda: deployment_gate_enabled(
+                app.state.factory_background_gate, "factory_background_gate"
+            ),
             access_provider=app.state.project_access_provider,
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
+            authenticated=auth_provider is not None,
             project_store=project_store,
             session_ids=lambda: (
                 getattr(app.state, "factory_session_ids", None) or UUID_SESSION_IDS
             ),
+            factory_tables_ready=project_store.factory_tables_ready,
+            sql_grants_ready=project_store.sql_grants_ready,
             agent_store=agent_store,
             agent_cache=agent_cache,
             artifact_store=artifact_store,
+            file_store=file_store,
+            comment_store=comment_store,
             beta_ready=lambda: deployment_gate_enabled(
                 app.state.factory_beta_ready, "factory_beta_ready"
             ),
@@ -3467,8 +3506,9 @@ def create_app(
         # ``post_event`` is hit per streamed chunk (the harness echoes its own
         # output back), so a per-call ``start`` row is pure noise — emit only the
         # end row for it (and the handler suppresses even that for transient
-        # types). Every other operation keeps its real-time ``start``.
-        if operation != "post_event":
+        # types). The Space routes in ``_POLLED_ROUTE_TEMPLATES`` skip it too. Every
+        # other operation keeps its real-time ``start``.
+        if operation != "post_event" and audit_route not in _POLLED_ROUTE_TEMPLATES:
             _emit_audit_event(
                 operation,
                 "start",
@@ -4549,6 +4589,7 @@ def create_app(
                 ),
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,
+                "space_drafts": bool(app.state.spaces_available()),
                 # Something can reach the viewer as shared: grants in the permission store, or
                 # a deployment's own access rules.
                 "space_shared_list": app.state.spaces_available()

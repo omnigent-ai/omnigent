@@ -13,12 +13,19 @@ import {
   sessionFamilyGroups,
 } from "@/lib/sessionFamilies";
 import { filterSessionScope } from "@/lib/sessionVisibility";
+import {
+  forkSourceRegistrations,
+  hasPendingForkSources,
+  subscribeForkSources,
+  takeListedForkSources,
+} from "@/lib/forkSources";
 import { useGridSessions } from "@/grid/GridSessionsContext";
 import { GridSidebar } from "@/grid/GridWorkspace";
 import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDropTargets";
 import { gridSessionIds, splitGrid } from "@/grid/gridLayout";
 import { getCurrentUserId } from "@/lib/identity";
 import { withBasePath } from "@/lib/basePath";
+import { attachBrowserView, detachBrowserViews } from "@/lib/browserViewAttachment";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
 import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
 import { PinCapacityContext, SidebarConfigContext } from "@/lib/sidebarConfig";
@@ -345,7 +352,6 @@ import {
 import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigation";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
-import { useViewerId } from "@/hooks/useViewerId";
 import { useExtensions } from "@/extensions/ExtensionProvider";
 import { extensionPathParts, resolveExtensionPageFromPath } from "@/extensions/catalog";
 import { NewProjectButton } from "./NewProjectButton";
@@ -365,6 +371,7 @@ import {
   groupConversations,
   MAX_STORED_COLLAPSED_SESSION_FAMILIES,
   moveCustomOrder,
+  placeForksBelowSources,
   orderByPinnedTimestamp,
   appendPinWrites,
   pinOrderWrites,
@@ -513,6 +520,8 @@ const EnclosingProjectFolderContext = createContext<{ id: string | null; name: s
 // `useViewerId` (an identity-resolve effect) per instance.
 const IsMobileContext = createContext<boolean>(false);
 const ViewerIdContext = createContext<string | null>(null);
+// The viewer /v1/me resolved. Leave revokes this id, never one inferred from rows.
+const ResolvedViewerIdContext = createContext<string | null>(null);
 const ServerInfoContext = createContext<ReturnType<typeof useServerInfo>>("loading");
 const RowActivationContext = createContext<
   (id: string, event: MouseEvent<HTMLAnchorElement>, href: string) => void
@@ -572,6 +581,7 @@ function SidebarRowDataProvider({
   show,
   isMobile,
   viewerId,
+  resolvedViewerId,
   serverInfo,
   onActivate,
   onReorder,
@@ -584,6 +594,7 @@ function SidebarRowDataProvider({
   show: readonly SidebarShowField[];
   isMobile: boolean;
   viewerId: string | null;
+  resolvedViewerId: string | null;
   serverInfo: ReturnType<typeof useServerInfo>;
   onActivate: ContextType<typeof RowActivationContext>;
   onReorder: (fromId: string, toId: string) => void;
@@ -602,7 +613,11 @@ function SidebarRowDataProvider({
                     <SessionReorderContext.Provider value={onReorder}>
                       <NestMoveContext.Provider value={nestMoves}>
                         <ScopedStableNavigation>
-                          <SessionActionsProvider>{children}</SessionActionsProvider>
+                          <SessionActionsProvider>
+                            <ResolvedViewerIdContext.Provider value={resolvedViewerId}>
+                              {children}
+                            </ResolvedViewerIdContext.Provider>
+                          </SessionActionsProvider>
                         </ScopedStableNavigation>
                       </NestMoveContext.Provider>
                     </SessionReorderContext.Provider>
@@ -1017,10 +1032,10 @@ function SidebarImpl({
     availableTab === "archived"
       ? archivedQuery
       : availableTab === "mine"
-        ? sidebarData.mine
+        ? sidebarData.sessionList.mine
         : availableTab === "shared"
           ? sidebarData.shared
-          : sidebarData.all;
+          : sidebarData.sessionList.all;
   const { conversationId: activeConversationId } = useParams<{ conversationId: string }>();
   // Unread sessions as the Inbox lists them; like its row dot, the open session
   // counts only when marked unread.
@@ -1098,11 +1113,11 @@ function SidebarImpl({
     const bridge = window as unknown as {
       omnigentDesktop?: { browserSetActive?: (id: string | null) => Promise<unknown> };
     };
-    const setActive = bridge.omnigentDesktop?.browserSetActive;
+    const canSetActive = bridge.omnigentDesktop?.browserSetActive !== undefined;
     const viewId = document
       .querySelector("[data-native-browser-view]")
       ?.getAttribute("data-native-browser-view");
-    if (!setActive || !viewId) return;
+    if (!canSetActive || !viewId) return;
     const replay = new window.MouseEvent("click", event.nativeEvent);
     event.preventDefault();
     event.stopPropagation();
@@ -1125,7 +1140,7 @@ function SidebarImpl({
                 .querySelector("[data-native-browser-view]")
                 ?.getAttribute("data-native-browser-view") === viewId
             )
-              return setActive(viewId);
+              return attachBrowserView(viewId);
             return undefined;
           })
           .catch((error) => console.warn("[Sidebar] native browser restore failed:", error));
@@ -1140,7 +1155,7 @@ function SidebarImpl({
         resolve();
       };
       void Promise.resolve()
-        .then(() => setActive(null))
+        .then(() => detachBrowserViews())
         .then(finish, (error) => {
           console.warn("[Sidebar] native browser detach failed:", error);
           finish();
@@ -1283,11 +1298,17 @@ function SidebarImpl({
   // clear the legacy key so this runs at most once.
   useMigrateLocalPinsToServer(serverPinnedIdSet, pinnedLoaded, pinnedFilterHonored, ownedPinIds);
 
-  // Desktop-only drag-to-resize, mirroring the right rail. The width is
-  // exposed as a CSS variable consumed by the ``md:w-[var(--sidebar-width)]``
-  // class so it only applies on desktop — on mobile the sidebar is a
-  // full-screen overlay (``fixed inset-0``) and the variable is ignored.
-  const { width: sidebarWidth, resizing, handleProps: resizeHandleProps } = useResizableSidebar();
+  // A wide phone (unfolded foldable, landscape) docks the open sidebar beside
+  // the chat instead of over it.
+  const sideBySide = useIsSideBySideSidebarViewport();
+  // Drag-to-resize, mirroring the right rail. The width is exposed as a CSS
+  // variable for the desktop and docked mobile widths; the phone overlay drawer
+  // (``fixed inset-0``) ignores it. Docked, dragging past the floor closes it.
+  const {
+    width: sidebarWidth,
+    resizing,
+    handleProps: resizeHandleProps,
+  } = useResizableSidebar({ onCollapse: sideBySide ? onClose : undefined });
   const floatingPanes = useFloatingPanes();
 
   // On the mobile layout, a leftward swipe on the open drawer slides it shut and
@@ -1298,9 +1319,6 @@ function SidebarImpl({
   const [closeSwipeProgress, setCloseSwipeProgress] = useState<number | null>(null);
   const [openSwipeProgress, setOpenSwipeProgress] = useState<number | null>(null);
   const mobileLayout = useIsMobileViewport();
-  // A wide phone (unfolded foldable, landscape) docks the open sidebar beside
-  // the chat instead of over it.
-  const sideBySide = useIsSideBySideSidebarViewport();
   const closeSwipeEnabled = open && mobileLayout && dragProgress == null;
   const openSwipeEnabled = !open && !peek && mobileLayout && dragProgress == null;
   useSidebarSwipeToOpen({
@@ -1461,6 +1479,21 @@ function SidebarImpl({
           style={dragging ? { opacity: liveDragProgress, transition: "none" } : undefined}
         />
       )}
+      {/* Docked beside the chat, a pointer-only band runs along the divider over
+        the chat. Fingers aim at or just inside the divider, so for touch it also
+        reaches 16px back over the sidebar, short of its buttons; a mouse keeps
+        the session list's scrollbar there. The separator inside the aside stays
+        the keyboard and screen-reader handle. */}
+      {sideBySide && effectiveOpen && (
+        <div
+          aria-hidden
+          data-sidebar-resize-handle=""
+          data-testid="sidebar-resize-gutter"
+          onPointerDown={resizeHandleProps.onPointerDown}
+          className="absolute inset-y-0 z-40 w-[18px] cursor-col-resize touch-none md:hidden pointer-coarse:-ml-4 pointer-coarse:w-[34px]"
+          style={{ left: sidebarWidth }}
+        />
+      )}
       <aside
         ref={sidebarInertRef}
         aria-label="Conversations"
@@ -1489,6 +1522,9 @@ function SidebarImpl({
           // shell, where it pushes the card below the traffic lights
           // (see the [data-electron-mac] rules in index.css).
           "conversations-sidebar flex flex-col md:bg-card md:select-none",
+          // Lets a palette brighten sidebar text when its muted text can't get any dimmer,
+          // so muted session titles still look muted.
+          "text-foreground [--foreground:var(--sidebar-foreground)]",
           "[&_[data-browser-pending]]:bg-[var(--sidebar-active)] [&_[data-browser-pending]]:text-[var(--sidebar-active-foreground)]",
           nativeSidebarSurface ? "omnigent-native-sidebar-surface" : "omnigent-sidebar-panel",
           !isElectronShell() && !nativeSidebarSurface && (open || peek) && "md:pl-1",
@@ -1511,8 +1547,10 @@ function SidebarImpl({
           // and collapsing by width like the desktop sidebar.
           sideBySide && [
             "max-md:relative max-md:inset-auto max-md:z-auto max-md:shrink-0 max-md:translate-x-0 max-md:overflow-hidden",
-            "max-md:transition-[width,opacity] max-md:duration-200 max-md:ease-in-out",
-            effectiveOpen ? "max-md:w-80" : "max-md:w-0 max-md:border-0 max-md:opacity-0",
+            !resizing && "max-md:transition-[width,opacity] max-md:duration-200 max-md:ease-in-out",
+            effectiveOpen
+              ? "max-md:w-[var(--sidebar-width)]"
+              : "max-md:w-0 max-md:border-0 max-md:opacity-0",
           ],
           // Desktop: a full-height panel flush to the window edge, carrying
           // the brand gradient canvas (see html:not(.dark) .conversations-sidebar
@@ -1567,17 +1605,19 @@ function SidebarImpl({
             className="sidebar-glass-surface -z-10"
           />
         )}
-        {/* Right-edge resize handle (desktop only), mirroring the right rail's
-          left-edge handle. Hidden on mobile, where the sidebar is a
-          full-screen overlay with no resize affordance; the parent's ``inert``
-          when closed also keeps it from being draggable while collapsed.
-          Hidden while peeking too — the peek card is a fixed-width flyout, not
-          a resizable panel. */}
+        {/* Right-edge resize handle, mirroring the right rail's left-edge
+          handle. Shown on desktop and beside a docked mobile sidebar, where a
+          wider strip takes a finger; hidden on the phone overlay drawer. The
+          parent's ``inert`` when closed keeps it from being draggable while
+          collapsed. Hidden while peeking too — the peek card is a fixed-width
+          flyout, not a resizable panel. */}
         {!peek && (
           <div
             {...resizeHandleProps}
+            data-sidebar-resize-handle=""
             className={cn(
-              "absolute inset-y-0 right-0 z-10 hidden w-1 cursor-col-resize transition-colors hover:bg-primary/30 active:bg-primary/50 md:block",
+              "absolute inset-y-0 right-0 z-10 hidden w-1 cursor-col-resize touch-none transition-colors hover:bg-primary/30 active:bg-primary/50 md:block",
+              sideBySide && "max-md:block",
               // Where the panes float, 48rem and wider, the cursor band spans the gap with no bar.
               floatingPanes &&
                 "min-[48rem]:w-[calc(var(--pane-gap)+5px)] min-[48rem]:hover:bg-transparent min-[48rem]:active:bg-transparent",
@@ -2032,8 +2072,7 @@ function ProjectFolder({
     visibleCount: number,
   ) => void;
 }) {
-  const { registerFolder, sortBy, customOrder, applyLocalResolutions } = useSidebarData();
-  const viewerId = useViewerId();
+  const { registerFolder, sortBy, customOrder, applyLocalResolutions, viewerId } = useSidebarData();
   const query = useProjectSessions(name, expanded && !placeholder, sortBy, archived);
   const watchedRows = useMemo(
     () => query.data?.pages.flatMap((page) => page.data) ?? [],
@@ -2235,6 +2274,22 @@ function ProjectFolder({
         </p>
       </div>
     );
+  } else if (query.isError) {
+    footer = (
+      <div className="pl-6">
+        <p className={cn(SIDEBAR_ROW, "flex w-full items-center gap-1 text-left text-destructive")}>
+          Couldn't load sessions.
+          <button
+            type="button"
+            className="font-medium underline-offset-4 hover:underline disabled:opacity-50"
+            disabled={query.isFetching}
+            onClick={() => void query.refetch()}
+          >
+            Retry
+          </button>
+        </p>
+      </div>
+    );
   } else if (pageSize === undefined) {
     footer = (
       <InfiniteScrollSentinel
@@ -2337,7 +2392,7 @@ function ProjectFolder({
           onProjectAssigned={onProjectAssigned}
           reorderGroup={reorderable ? `project:${name}` : undefined}
           emptyMessage={
-            loadingFirstPage ? undefined : archived ? (
+            loadingFirstPage || query.isError ? undefined : archived ? (
               "No archived sessions"
             ) : placeholder ? (
               "No sessions"
@@ -2566,7 +2621,6 @@ function ConversationList({
   }, []);
   // Row-invariant values resolved once here and shared with rows via context
   // (see IsMobileContext etc.), so each row doesn't run its own copy.
-  const viewerId = useViewerId();
   const isMobile = useIsMobileViewport();
   const serverInfo = useServerInfo();
   // Host metadata is shared by every row tooltip. Resolve it once at the list
@@ -2590,6 +2644,8 @@ function ConversationList({
     loadedRows,
     sharedActive,
     splitShared,
+    viewerId,
+    resolvedViewerId,
   } = useSidebarData();
   const updateView = useStableCallback((patch: Partial<SidebarViewPreferences>) => {
     // Regrouping swaps which sections (and selection scopes) exist, so leave
@@ -3570,6 +3626,39 @@ function ConversationList({
     },
     [folderConversations],
   );
+  // Custom saves a fork made in this tab right below its source once a list
+  // shows it; a folder lists its window members and its own loaded rows. A
+  // list can show the fork before the fork request returns, so registering
+  // its source checks again.
+  const forkRegistrations = useSyncExternalStore(subscribeForkSources, forkSourceRegistrations);
+  const placeListedForks = useStableCallback(() => {
+    if (!hasPendingForkSources()) return;
+    const lists = [
+      loadedSections.sessions,
+      ...loadedSections.projectGroups.map((group) => [
+        ...group.conversations,
+        ...(folderConversations.get(group.name)?.conversations ?? []),
+      ]),
+    ];
+    const forkSources = takeListedForkSources((forkId) =>
+      lists.some((list) => list.some((row) => row.id === forkId)),
+    );
+    if (forkSources.size === 0 || view.ordering !== "custom" || !view.custom) return;
+    const custom = placeForksBelowSources(
+      view.custom,
+      orderingRows(),
+      lists,
+      loadedSections.groupTitles,
+      forkSources,
+      activeOverride,
+      frozenKeys,
+    );
+    if (custom) saveView({ custom });
+  });
+  useLayoutEffect(
+    () => placeListedForks(),
+    [loadedSections, folderConversations, forkRegistrations, placeListedForks],
+  );
 
   // The projects-scope selection pool: the folders' own rendered rows (the
   // authoritative, possibly-out-of-window set) unioned with the global-derived
@@ -4012,6 +4101,7 @@ function ConversationList({
       show={view.show}
       isMobile={isMobile}
       viewerId={viewerId}
+      resolvedViewerId={resolvedViewerId}
       serverInfo={serverInfo}
       onActivate={activateRow}
       onReorder={reorderSessions}
@@ -6596,10 +6686,8 @@ function ConversationRowImpl({
   // effective-permission level, so rename/share/move/drag are owner-only and
   // non-owners get a read-only row. (Finer-grained edit/manage affordances
   // live on the open-session view, which fetches the caller's real level.)
-  // Also the id Leave revokes: leaving is a self-revoke, so it needs the
-  // viewer's own id — resolved by the time a non-owned row renders, since
-  // `isOwner` below is derived from it. From context (ViewerIdContext).
   const viewerId = useContext(ViewerIdContext);
+  const resolvedViewerId = useContext(ResolvedViewerIdContext);
   const isOwner = isOwnedByViewer(conversation, viewerId);
   // Server-wide sharing kill switch (OMNIGENT_SHARING_MODE=off) reported by
   // /v1/info — disables the row's Share item even for managers. Fail open
@@ -6681,7 +6769,7 @@ function ConversationRowImpl({
   } = useSessionActions({
     conversation,
     label,
-    viewerId,
+    viewerId: resolvedViewerId,
     serverInfo,
     // Leaving the open session leaves its view, as ⌘K's actions do.
     onLeave: isActive
@@ -8479,7 +8567,7 @@ function BulkActionBar({
   const bulkDelete = useBulkDeleteConversations();
   const bulkMove = useBulkMoveToProject();
   const { data: projects = [] } = useProjects();
-  const viewerId = useViewerId();
+  const { viewerId } = useSidebarData();
 
   const selectedConversations = useMemo(
     () => allConversations.filter((c) => selectedIds.has(c.id)),

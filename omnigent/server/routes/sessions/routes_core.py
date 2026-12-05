@@ -474,12 +474,20 @@ def _list_page_without_side_chats(
     """
     page = read_page(limit)
     visible = _without_side_chats(page.data)
+    read_limit = limit
     for _ in range(_SIDE_CHAT_PAGE_REREADS if allow_reread else 0):
         if not page.has_more or len(visible) >= limit:
             break
         # Room for exactly the side chats seen so far, so the wider read holds at
         # most ``limit`` visible rows unless rows changed in between.
-        wider = read_page(limit + len(page.data) - len(visible))
+        wider_limit = limit + len(page.data) - len(visible)
+        if wider_limit <= read_limit:
+            # A short page with ``has_more`` is not always side chats — a budgeted
+            # search can stop early — and a read at the same range only repeats
+            # the last one.
+            break
+        wider = read_page(wider_limit)
+        read_limit = wider_limit
         wider_visible = _without_side_chats(wider.data)
         if len(wider_visible) > limit:
             break
@@ -3378,7 +3386,9 @@ def register_core_routes(
             )
             # In-memory lookup — no I/O, so batching avoids re-acquiring
             # the index's lock per row but otherwise has no DB cost.
-            pending_counts = pending_elicitations.counts_for(conv_ids)
+            pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
+                conv_ids
+            )
             pull_requests = _pull_requests_from_summaries(batch.pull_request_summaries)
             # Settle orphaned running/waiting rows only after stale heartbeats
             # and a missing local cache entry justify a cross-replica probe.
@@ -3411,6 +3421,7 @@ def register_core_routes(
                         user_is_admin=user_is_admin,
                         permissions_enabled=permission_store is not None,
                         pending_count=pending_counts.get(conv.id, 0),
+                        pending_revision=pending_revisions.get(conv.id, 0),
                         child_session_ids=child_ids_by_parent[conv.id],
                         comments_fingerprint=comments_fingerprints.get(conv.id),
                         pull_request=pull_requests.get(conv.id, (None, None))[0],
@@ -3644,7 +3655,7 @@ def register_core_routes(
             _pull_requests_for(conv_ids),
         )
         agent_names_by_id, harnesses_by_id = agent_metadata
-        pending_counts = pending_elicitations.counts_for(conv_ids)
+        pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(conv_ids)
         items = [
             _build_session_list_item(
                 conv,
@@ -3656,6 +3667,7 @@ def register_core_routes(
                 permissions_enabled=permission_store is not None,
                 project_level=project_levels.get(conv.id),
                 pending_count=pending_counts.get(conv.id, 0),
+                pending_revision=pending_revisions.get(conv.id, 0),
                 child_session_ids=child_ids_by_parent[conv.id],
                 comments_fingerprint=comments_fingerprints.get(conv.id),
                 pull_request=pull_requests.get(conv.id, (None, None))[0],

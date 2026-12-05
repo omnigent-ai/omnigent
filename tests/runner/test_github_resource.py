@@ -140,6 +140,18 @@ def test_gh_keeps_a_callers_timeout_and_starts_nothing_past_its_deadline(
     ]
 
 
+def test_a_gh_invocation_never_shows_its_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: False)
+    # The environment it copies is synthetic, so a failure can't print real credentials.
+    monkeypatch.setattr(os, "environ", dict(SYNTHETIC_ENVIRONMENT))
+    invocation = github_resource._gh_invocation(["api", "user"], token="gho_secret", host=None)
+
+    assert invocation.env is not None and invocation.env["GH_TOKEN"] == "gho_secret"
+    shown = repr(invocation)
+    assert [value for value in invocation.env.values() if value in shown] == []
+    assert "api" in shown
+
+
 def test_concurrent_steps_keep_their_own_target_host(
     monkeypatch: pytest.MonkeyPatch, gh_starts: list[dict[str, object]]
 ) -> None:
@@ -438,6 +450,8 @@ def test_github_info_pr_via_commit_fork_fallback(
     assert info["pr"]["number"] == 77
     assert info["pr"]["head_ref"] == "daniellok-db/feature"
     assert info["base_ref"] == "main"
+    # With no default set yet, gh's default becomes the PR's base, passed after `--`.
+    assert ("repo", "set-default", "--", "acme/repo") in calls
     # Resolved via the FORK's commits/{sha}/pulls, never a base-repo branch list.
     assert any(c[0] == "api" and "daniellok-db/repo/commits/" in c[1] for c in calls)
 
@@ -1630,8 +1644,9 @@ def test_account_token_for_none_without_preference(monkeypatch: pytest.MonkeyPat
     assert github_resource._account_token_for("/root") is None
 
 
+@pytest.mark.parametrize("remote", ["fork", "-fork"])
 def test_set_github_preference_sets_default_and_account(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path, monkeypatch: pytest.MonkeyPatch, remote: str
 ) -> None:
     """A selection runs ``gh repo set-default`` (remote) and stores the account pref
     keyed by the workspace, not the base repo."""
@@ -1652,8 +1667,9 @@ def test_set_github_preference_sets_default_and_account(
         return (0, "", "")
 
     monkeypatch.setattr(github_resource, "_gh", fake_gh)
-    out = github_resource.set_github_preference(str(repo), account="bob", remote="fork")
-    assert ("repo", "set-default", "fork") in calls
+    out = github_resource.set_github_preference(str(repo), account="bob", remote=remote)
+    # After `--`, a remote named like a flag still reaches gh as the remote.
+    assert ("repo", "set-default", "--", remote) in calls
     assert saved == {"key": "/ws/omnigent", "login": "bob"}
     assert out == {"stub": True}
 

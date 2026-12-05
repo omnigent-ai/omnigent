@@ -1,6 +1,6 @@
 // A pane's strip row: its icon and title, and on the active or hovered pane the actions that fit,
 // with the rest in its menu and ⌘K. A click runs the pane's own command and leaves the keyboard in
-// its terminal; ⌘K's Show Pane Toolbar moves the keyboard into the row.
+// its terminal; ⌘K's Show pane toolbar moves the keyboard into the row.
 
 import {
   type MouseEvent as ReactMouseEvent,
@@ -61,16 +61,16 @@ export interface PaneStripCommands {
   close?: () => void;
   /** Put the pane back in the workspace sidebar: an app pane's tab, or a shell, still running. */
   moveToSidebar?: () => void;
-  /** Swap with Pane toward each direction that has a pane, as ⌘K lists them: menu only. */
+  /** Swap with pane toward each direction that has a pane, as ⌘K lists them: menu only. */
   swaps?: readonly PaneMenuChoice[];
-  /** Move Pane's spots, as ⌘K's Move Pane… lists them, read as the menu's submenu opens. */
+  /** Move pane's spots, as ⌘K's Move pane… lists them, read as the menu's submenu opens. */
   moveOptions?: () => readonly PaneMenuChoice[];
 }
 
 /** What a pane kind shows in its row. */
 export interface PaneStripPane {
   name: string;
-  /** What Close says it closes, such as an app pane's tab; Close Pane by default. */
+  /** What Close says it closes, such as an app pane's tab; Close pane by default. */
   closeLabel?: string;
   /** The row's icon, such as an app pane's tab icon; a terminal's by default. */
   icon?: ReactNode;
@@ -100,10 +100,10 @@ export const PANE_STRIP_LABELS = Object.freeze({
   maximize: PANE_ZOOM_LABELS.maximize,
   restore: PANE_ZOOM_LABELS.restore,
   close: paneCommandLabel("close"),
-  moveToSidebar: "Move to Sidebar",
+  moveToSidebar: "Move to sidebar",
   // A submenu, so no ellipsis: its spots show beside it.
   movePane: MOVE_PANE_LABEL.replace(/…$/, ""),
-  showChat: "Show Chat",
+  showChat: "Show chat",
 });
 
 /** The width a status takes in the row: its dot and a one-word label. */
@@ -459,7 +459,7 @@ function PaneStripMenu({
   const keyboardAfterClose = useRef<(() => void) | undefined>(undefined);
   // Opened from another pane's menu: where the keyboard was before is that menu's, now gone.
   const openedFromAMenu = useRef(false);
-  // Move Pane's spots render apart from the menu, so a choice there leaves the keyboard in it.
+  // Move pane's spots render apart from the menu, so a choice there leaves the keyboard in it.
   const moveSubmenu = useRef<HTMLDivElement>(null);
   const actions = availableActions(commands, zoomed);
   const restore = zoomed && commands?.toggleZoom;
@@ -586,7 +586,7 @@ function PaneStripMenu({
   );
 }
 
-/** Move Pane's spots, read as its submenu opens; greyed with why when no spot has room. */
+/** Move pane's spots, read as its submenu opens; greyed with why when no spot has room. */
 function PaneMoveMenuItems({
   options,
   choose,
@@ -606,7 +606,7 @@ function PaneMoveMenuItems({
 
 /**
  * A pane's action buttons: Restore while maximized, then on the active or hovered pane its Split
- * Right, Split Down, Maximize and Close as the row has room.
+ * Right, Split down, Maximize and Close as the row has room.
  */
 function PaneStripActions({
   pane,

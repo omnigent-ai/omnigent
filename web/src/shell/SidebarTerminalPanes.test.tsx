@@ -523,7 +523,7 @@ describe("SidebarTerminalPanes", () => {
       expect(paneOf("b").style.width).toBe("100%");
       expect(paneOf("a").dataset.paneHidden).toBe("");
       expect(paneOf("a").style.width).toBe("50%");
-      expect(screen.getByRole("button", { name: "Restore Panes" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Restore panes" })).toBeInTheDocument();
       expect(lifecycle.unmounted).toEqual([]);
     });
 
@@ -533,11 +533,11 @@ describe("SidebarTerminalPanes", () => {
       render(<Sidebar conversationId={id} shownKey="terminal:b" />);
       await screen.findByTestId("terminal-a");
       zoomFrom("b");
-      const restore = screen.getByRole("button", { name: "Restore Panes" });
+      const restore = screen.getByRole("button", { name: "Restore panes" });
       act(() => restore.focus());
       fireEvent.click(restore);
 
-      expect(screen.queryByRole("button", { name: "Restore Panes" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Restore panes" })).toBeNull();
       expect(paneOf("a").dataset.paneHidden).toBeUndefined();
       expect(screen.getByTestId("terminal-b").dataset.focusRequest).not.toBe("");
       act(() => settleTerminalFocus(id, "rail"));

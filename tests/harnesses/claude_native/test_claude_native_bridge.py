@@ -5501,10 +5501,12 @@ def test_augment_claude_args_keeps_permission_hook_without_launch_session_id(
     assert "context_raw.json" in settings["statusLine"]["command"]
 
 
+@pytest.mark.parametrize("diagnostics_enabled", [False, True], ids=["disabled", "enabled"])
 def test_mcp_server_initialize_omits_blocked_channel_capability(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     subprocess_bridge_root: Path,
+    diagnostics_enabled: bool,
 ) -> None:
     """
     The MCP server does not advertise the org-blocked Channels capability.
@@ -5521,11 +5523,35 @@ def test_mcp_server_initialize_omits_blocked_channel_capability(
         "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", subprocess_bridge_root
     )
     bridge_dir = prepare_bridge_dir("conv_abc", workspace=tmp_path)
+    data_dir = tmp_path / "data"
+    log_dir = data_dir / "logs" / "mcp-bridge"
+    import_guard = textwrap.dedent("""\
+        import os
+        import runpy
+        import sys
+        from pathlib import Path
+
+        def check_import(event, args):
+            if event == "import" and args[0] == "omnigent.harnesses.claude_native.bridge":
+                paths = list(Path(os.environ["OMNIGENT_DATA_DIR"]).glob("logs/mcp-bridge/*.log"))
+                if os.environ["OMNIGENT_HARNESS_STDERR_ENABLED"] == "1":
+                    assert len(paths) == 1
+                    phases = [
+                        line.split("phase=")[1] for line in paths[0].read_text().splitlines()
+                    ]
+                    assert phases == ["process_start"], phases
+                else:
+                    assert not paths
+
+        sys.addaudithook(check_import)
+        runpy.run_module("omnigent.harnesses.codex_native.mcp_bridge", run_name="__main__")
+        """)
     proc = subprocess.Popen(
         [
             sys.executable,
-            "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "-P",
+            "-c",
+            import_guard,
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),
@@ -5534,23 +5560,22 @@ def test_mcp_server_initialize_omits_blocked_channel_capability(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
+            "OMNIGENT_DATA_DIR": str(data_dir),
+            "OMNIGENT_HARNESS_STDERR_ENABLED": str(int(diagnostics_enabled)),
+        },
     )
     try:
         assert proc.stdin is not None
         assert proc.stdout is not None
-        proc.stdin.write(
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {},
-                }
-            )
-            + "\n"
+        write_json_line(
+            proc.stdin,
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
         )
-        proc.stdin.flush()
         initialize = read_json_line(proc.stdout, timeout_s=5.0)
+        assert initialize["jsonrpc"] == "2.0"
         assert initialize["id"] == 1
         capabilities = initialize["result"]["capabilities"]
         # Tools/list_changed is still needed for the active-turn relay.
@@ -5560,6 +5585,39 @@ def test_mcp_server_initialize_omits_blocked_channel_capability(
         assert "experimental" not in capabilities or "claude/channel" not in capabilities.get(
             "experimental", {}
         )
+        write_json_line(proc.stdin, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        write_json_line(proc.stdin, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tools = read_json_line(proc.stdout, timeout_s=5.0)
+        assert tools == {"jsonrpc": "2.0", "id": 2, "result": {"tools": []}}
+        proc.stdin.close()
+        with pytest.raises(EOFError):
+            read_json_line(proc.stdout, timeout_s=5.0)
+        assert proc.wait(timeout=5.0) == 0
+        assert proc.stderr is not None
+        stderr = proc.stderr.read()
+        paths = list(log_dir.glob("*.log"))
+        if diagnostics_enabled:
+            assert len(paths) == 1
+            trace_text = paths[0].read_text()
+            assert stderr == trace_text
+            phases = [line.split("phase=")[1] for line in trace_text.splitlines()]
+            assert phases[:4] == [
+                "process_start",
+                "imports_done",
+                "configuration_read",
+                "initialize_received",
+            ]
+            assert phases[-1] == "process_exit"
+            assert len(phases) == len(set(phases)) == 9
+            assert phases.index("initialize_received") < phases.index("initialize_answered")
+            assert (
+                phases.index("tools_list_received")
+                < phases.index("tools_list_handler_returned")
+                < phases.index("tools_list_served")
+            )
+        else:
+            assert not paths
+            assert stderr == ""
     finally:
         terminate_process(proc, timeout_s=5)
 
@@ -8941,7 +8999,7 @@ def test_serve_mcp_rejects_when_request_thread_cannot_start(
 
     monkeypatch.setattr(claude_native_bridge, "_MAX_CONCURRENT_MCP_REQUESTS", 1)
     monkeypatch.setattr(claude_native_bridge.sys, "stdin", _QueuedStdin())
-    monkeypatch.setattr(claude_native_bridge.threading, "Thread", _FailingThread)
+    monkeypatch.setattr(claude_native_bridge, "_McpRequestThread", _FailingThread)
     monkeypatch.setattr(
         claude_native_bridge,
         "_write_jsonrpc",
@@ -13624,6 +13682,10 @@ def test_unavailable_composer_capture_never_submits_the_leftover_draft(
 _TALL_DRAFT = "\n".join(f"STALE {idx}" for idx in range(30))
 
 
+@pytest.mark.parametrize("after_preflight", [False, True], ids=["visible", "after-preflight"])
+@pytest.mark.parametrize(
+    "geometry", [{"pane_rows": 10}, {"box_rows": 3}], ids=["pane-clipped", "height-capped"]
+)
 @pytest.mark.parametrize("cursor", [0, len(_TALL_DRAFT)], ids=["cursor-at-start", "cursor-at-end"])
 @pytest.mark.parametrize(
     ("inject", "expected"),
@@ -13647,9 +13709,11 @@ def test_a_draft_taller_than_the_pane_is_cleared_before_delivery(
     cursor: int,
     inject: Callable[[Path], None],
     expected: str,
+    geometry: dict[str, int],
+    after_preflight: bool,
 ) -> None:
     """
-    A draft too tall for the pane is cleared, not waited on as an overlay.
+    Clear a tall draft even when it first appears after the preflight capture.
 
     Claude Code keeps the bottom of its screen in view, so the draft scrolls
     the box's opening rule and ``❯`` row off the top. Read as "no input box",
@@ -13657,8 +13721,25 @@ def test_a_draft_taller_than_the_pane_is_cleared_before_delivery(
     terminal that never became ready.
     """
     bridge_dir = _picker_bridge_dir(tmp_path)
-    composer = _EditableComposer(_TALL_DRAFT, cursor=cursor, pane_rows=10)
+    composer = _EditableComposer(_TALL_DRAFT, cursor=cursor, **geometry)
     composer.install(monkeypatch)
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_claude_pane_state",
+        lambda *_args: claude_native_bridge._ClaudePaneState(alive=True),
+    )
+    if after_preflight:
+        capture = composer._capture_pane
+        first_capture = True
+
+        def capture_after_boot(socket_path: str, tmux_target: str) -> str:
+            nonlocal first_capture
+            if first_capture:
+                first_capture = False
+                return ""
+            return capture(socket_path, tmux_target)
+
+        monkeypatch.setattr(claude_native_bridge, "_capture_pane", capture_after_boot)
 
     inject(bridge_dir)
 

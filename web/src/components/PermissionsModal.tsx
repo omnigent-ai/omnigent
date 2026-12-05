@@ -12,6 +12,7 @@
 import {
   type FormEvent,
   type KeyboardEvent,
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -173,7 +174,7 @@ function shareTarget(props: PermissionsModalProps): ShareTarget {
   return { kind: "session", id: props.sessionId };
 }
 
-export function PermissionsModal(props: PermissionsModalProps) {
+export const PermissionsModal = memo(function PermissionsModal(props: PermissionsModalProps) {
   const { workspace, filePath, open, onOpenChange } = props;
   const enablesWorkspaceSharing =
     props.sessionId !== undefined ? (props.enablesWorkspaceSharing ?? true) : true;
@@ -935,12 +936,14 @@ export function PermissionsModal(props: PermissionsModalProps) {
       )}
     </Dialog>
   );
-}
+});
 
 interface AddUserFieldProps {
   value: string;
   onChange: (value: string) => void;
   disabled?: boolean;
+  /** The input's id, for its label; defaults to this modal's field. */
+  id?: string;
 }
 
 /**
@@ -949,14 +952,14 @@ interface AddUserFieldProps {
  * a free-text suggestion combobox. Free typing is always allowed; suggestions
  * are an aid, not a constraint.
  */
-function AddUserField({ value, onChange, disabled }: AddUserFieldProps) {
+export function AddUserField({ value, onChange, disabled, id = "perm-user" }: AddUserFieldProps) {
   // Read once: the host installs config eagerly before first render, so the
   // branch is stable for the lifetime of the modal.
   const searchUsers = getOmnigentUserSearch();
   if (!searchUsers) {
     return (
       <Input
-        id="perm-user"
+        id={id}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder="alice@example.com"
@@ -965,7 +968,7 @@ function AddUserField({ value, onChange, disabled }: AddUserFieldProps) {
       />
     );
   }
-  return <AddUserCombobox value={value} onChange={onChange} disabled={disabled} />;
+  return <AddUserCombobox value={value} onChange={onChange} disabled={disabled} id={id} />;
 }
 
 // Hand-rolled accessible combobox/listbox rendered INLINE (no Radix Popover).
@@ -981,7 +984,7 @@ function AddUserField({ value, onChange, disabled }: AddUserFieldProps) {
 // Rendering the list as an absolutely-positioned descendant of the dialog keeps
 // it inside the scroll-lock's allow-list (wheel works) and lets us own the
 // combobox a11y roles + keyboard handling directly.
-function AddUserCombobox({ value, onChange, disabled }: AddUserFieldProps) {
+function AddUserCombobox({ value, onChange, disabled, id }: AddUserFieldProps) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const { suggestions, isLoading } = useUserSearch(value);
@@ -1049,7 +1052,7 @@ function AddUserCombobox({ value, onChange, disabled }: AddUserFieldProps) {
   return (
     <div className="relative">
       <Input
-        id="perm-user"
+        id={id}
         role="combobox"
         aria-expanded={isOpen}
         aria-controls={listId}

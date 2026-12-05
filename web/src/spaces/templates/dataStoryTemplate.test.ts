@@ -190,6 +190,12 @@ function startStory({
 
 const byId = (elementId: string) => document.getElementById(elementId) as HTMLElement;
 
+/** jsdom does no layout: gives one element the width the page would measure for it. */
+function measureAs(element: HTMLElement | null, width: number) {
+  expect(element).not.toBeNull();
+  Object.defineProperty(element, "clientWidth", { configurable: true, value: width });
+}
+
 afterEach(() => {
   document.body.replaceChildren();
 });
@@ -385,6 +391,23 @@ describe("data story template", () => {
       series: { weekly: WEEKLY, constructor: { ...WEEKLY, title: "Referrals" } },
     });
     await waitFor(() => expect(view.querySelector("#section-where svg.chart")).not.toBeNull());
+  });
+
+  it.each([
+    ["a wide page", 720, 690],
+    ["a narrow panel", 400, 370],
+  ])("sizes a chart to the story column in %s, not to the page", async (_name, column, drawn) => {
+    const { load, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    // The page is wider than the column. The chart box's padding and border take 30px.
+    measureAs(byId("view"), 1004);
+    measureAs(byId("column"), column);
+    load({ ideas: IDEAS, story: STORY, series: { weekly: WEEKLY } });
+    await waitFor(() =>
+      expect(byId("view").querySelector("#section-trend svg.chart")).not.toBeNull(),
+    );
+    const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
+    expect(chart.getAttribute("viewBox")?.split(" ")[2]).toBe(String(drawn));
   });
 
   it.each([

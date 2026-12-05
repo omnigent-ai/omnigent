@@ -940,7 +940,7 @@ def test_a_sidebar_shell_split_floats_as_pane_cards_on_the_backdrop(
 
     keyboard = panes.first.locator("textarea.xterm-helper-textarea")
     keyboard.focus()
-    # ⌘D splits once the pane has the keyboard and its shells have loaded; Split Right shows then.
+    # ⌘D splits once the pane has the keyboard and its shells have loaded; Split right shows then.
     expect(keyboard).to_be_focused()
     workspace = page.get_by_role("complementary", name="Workspace")
     expect(workspace.get_by_test_id("pane-strip-split-right").first).to_be_attached(timeout=60_000)

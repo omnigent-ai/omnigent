@@ -15,6 +15,7 @@ from omnigent.server.feature_flags import (
     FeatureFlags,
     FeatureIntent,
     factory_enabled,
+    factory_may_be_enabled,
     harness_install_enabled,
     resolve_effective_features,
     resolve_feature_flags,
@@ -40,6 +41,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.SIBLING_SESSIONS,
             Feature.SIDEBAR_GROUPING_UI,
             Feature.USER_INBOX,
+            Feature.WORKFLOWS,
             Feature.WORKSPACE_CONTENT_SEARCH,
         }
     )
@@ -57,7 +59,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": False,
         "chat_composer_codemirror": False,
-        "workflows": False,
+        "workflows": True,
         "session_overview": False,
         "project_kanban": True,
         "vega_lite_charts": False,
@@ -76,6 +78,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
         "factory": False,
+        "terminal_theme_colors": False,
     }
 
 
@@ -100,6 +103,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "sidebar_grouping_ui",
         "usage_page",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -127,6 +131,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     ],
 )
@@ -149,6 +154,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "sidebar_grouping_ui",
         "usage_page",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     } - {feature}
 
@@ -171,6 +177,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -232,6 +239,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -271,6 +279,16 @@ def test_pull_requests_v2_is_opt_in_and_does_not_follow_workspace_sidebar_v2() -
 
     assert flags.enabled(Feature.PULL_REQUESTS_V2)
     assert flags.frontend_dict()["pull_requests_v2"] is True
+
+
+def test_terminal_theme_colors_is_an_opt_in_frontend_feature() -> None:
+    assert not resolve_feature_flags({}).enabled(Feature.TERMINAL_THEME_COLORS)
+    assert resolve_feature_flags({}).frontend_dict()["terminal_theme_colors"] is False
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "terminal_theme_colors"})
+
+    assert flags.enabled(Feature.TERMINAL_THEME_COLORS)
+    assert flags.frontend_dict()["terminal_theme_colors"] is True
 
 
 def test_shared_session_updates_socket_is_an_opt_in_frontend_feature() -> None:
@@ -495,6 +513,7 @@ def test_factory_is_off_by_default_and_frontend_visible() -> None:
 
     assert not flags.enabled(Feature.FACTORY)
     assert not factory_enabled(flags)
+    assert not factory_may_be_enabled(flags)
     assert flags.frontend_dict()["factory"] is False
 
 
@@ -507,6 +526,7 @@ def test_factory_resolves_from_the_environment(override: str, enabled: bool) -> 
 
     assert flags.enabled(Feature.FACTORY) is enabled
     assert factory_enabled(flags) is enabled
+    assert factory_may_be_enabled(flags) is enabled
     assert flags.frontend_dict()["factory"] is enabled
 
 
@@ -515,6 +535,10 @@ def test_factory_gate_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
         def enabled(self, feature: Feature) -> bool:
             raise RuntimeError("rollout service unavailable")
 
+        def may_be_enabled(self, feature: Feature) -> bool:
+            raise RuntimeError("rollout service unavailable")
+
     with caplog.at_level(logging.WARNING):
         assert not factory_enabled(Failing())
+        assert not factory_may_be_enabled(Failing())
     assert "factory gate failed" in caplog.text

@@ -399,7 +399,7 @@ export const TAB_NOT_CLOSABLE_REASON = "You need edit access to close this shell
 export const NO_TABS_REASON = "No workspace tabs are open.";
 export const SEARCH_TABS_LABEL = "Search tabs…";
 export const PINNED_EDGE_REASON = "Pinned tabs stay before the other tabs.";
-export const OPEN_AS_PANE_LABEL = "Open as Pane";
+export const OPEN_AS_PANE_LABEL = "Open as pane";
 /** Swaps a tab for a New tab in its spot, from its menu; ⌘K names the tab it acts on. */
 export const SWITCH_APP_LABEL = "Switch app";
 export const SWITCH_APP_COMMAND_LABEL = `${SWITCH_APP_LABEL} in workspace tab`;

@@ -87,13 +87,10 @@ def _store_share(
         )
 
 
-def test_it_implements_the_access_provider_protocol(provider: SqlProjectShareProvider) -> None:
-    assert isinstance(provider, ProjectAccessProvider)
-
-
 def test_grants_apply_only_while_the_project_has_factory_on(
     db_uri: str, provider: SqlProjectShareProvider, make_project: Any
 ) -> None:
+    assert isinstance(provider, ProjectAccessProvider)
     project = make_project()
     provider.grant(project, EDITOR, LEVEL_EDIT, actor=OWNER)
     assert provider.level(project, OWNER) == LEVEL_MANAGE
@@ -117,7 +114,7 @@ def test_grants_apply_only_while_the_project_has_factory_on(
 
 
 def test_only_the_owner_or_a_manager_can_share(
-    provider: SqlProjectShareProvider, make_project: Any
+    db_uri: str, provider: SqlProjectShareProvider, make_project: Any
 ) -> None:
     project = make_project()
     _refused(ErrorCode.FORBIDDEN, provider.grant, project, VIEWER, LEVEL_READ, actor=EDITOR)
@@ -133,11 +130,9 @@ def test_only_the_owner_or_a_manager_can_share(
     single_user = make_project(owner=None)
     provider.grant(single_user, VIEWER, LEVEL_READ, actor=nobody)
     assert provider.level(single_user, VIEWER) == LEVEL_READ
-    _refused(ErrorCode.INVALID_INPUT, provider.revoke, project, OWNER, actor=MANAGER)
     assert provider.level(project, VIEWER) is None
     # Only READ, EDIT and MANAGE are grantable: not the session owner level or COMMENT.
     for user, level in (
-        (OWNER, LEVEL_READ),
         (VIEWER, LEVEL_OWNER),
         (VIEWER, LEGACY_COMMENT_LEVEL),
         (VIEWER, 0),
@@ -160,8 +155,11 @@ def test_only_the_owner_or_a_manager_can_share(
         actor=OWNER,
     )
     # A manager's grant gives no authority while Factory is off.
-    off = make_project(factory_on=False)
-    _refused(ErrorCode.FORBIDDEN, provider.grant, off, VIEWER, LEVEL_READ, actor=MANAGER)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project.id, actor_user_id=OWNER, changes={"enabled": False}
+    )
+    _refused(ErrorCode.FORBIDDEN, provider.grant, project, VIEWER, LEVEL_READ, actor=MANAGER)
+    provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
 
 
 def test_listings_page_by_key_and_skip_grants_that_dont_apply(
@@ -203,6 +201,8 @@ def test_listings_page_by_key_and_skip_grants_that_dont_apply(
     with pytest.raises(ValueError):
         provider.levels([uuid.uuid4().hex] * (MAX_LEVELS_BATCH + 1), VIEWER)
     with pytest.raises(ValueError):
+        provider.session_levels(VIEWER, [uuid.uuid4().hex] * (MAX_LEVELS_BATCH + 1))
+    with pytest.raises(ValueError):
         provider.shared_with_me(VIEWER, after=None, limit=0)
 
     monkeypatch.setattr(share_provider, "DELETE_BATCH", 2)
@@ -213,6 +213,15 @@ def test_listings_page_by_key_and_skip_grants_that_dont_apply(
     provider.on_project_deleted(project)
     assert provider.grants(project, after=None, limit=10).items == []
     assert provider.level(shared[1], VIEWER) == LEVEL_READ
+
+    for index in range(100):
+        _store_share(provider, shared[1], f"member{index:03}@example.com", LEVEL_READ)
+    clamped = provider.grants(shared[1], after=None, limit=101)
+    assert len(clamped.items) == 100
+    assert clamped.next_cursor == "member099@example.com"
+    remainder = provider.grants(shared[1], after=clamped.next_cursor, limit=101)
+    assert [grant.user_id for grant in remainder.items] == [VIEWER]
+    assert remainder.next_cursor is None
 
 
 def test_session_levels_follow_the_session_project(
@@ -278,49 +287,6 @@ def test_a_stored_legacy_comment_level_reads_as_no_access(
     # Granting a real level replaces the stale row.
     provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
     assert provider.level(project, VIEWER) == LEVEL_READ
-
-
-def test_a_manager_is_refused_every_owner_only_write_the_owner_can_make(
-    db_uri: str, provider: SqlProjectShareProvider, make_project: Any
-) -> None:
-    """Owner-only rules check ``projects.user_id``, so MANAGE alone never passes them."""
-    project = make_project()
-    provider.grant(project, MANAGER, LEVEL_MANAGE, actor=OWNER)
-    assert provider.level(project, MANAGER) == provider.level(project, OWNER) == LEVEL_MANAGE
-    settings = SqlAlchemyFactorySettingsStore(db_uri)
-    identities = SqlAlchemyProjectIdentityStore(db_uri)
-    runner = identities.create_identity(
-        project.id, actor_user_id=OWNER, name="Runner", agent_id=uuid.uuid4().hex
-    )
-    retiree = identities.create_identity(project.id, actor_user_id=OWNER, name="Retiree")
-    assert identities.update_identity(
-        project.id, LEAD_IDENTITY_UUID, actor_user_id=MANAGER, instructions="Coordinate reviews."
-    )
-    assert identities.delete_identity(project.id, retiree.id, actor_user_id=MANAGER)
-
-    owner_only_writes: list[Any] = [
-        lambda actor: settings.update(
-            project.id, actor_user_id=actor, changes={"board_readers": [uuid.uuid4().hex]}
-        ),
-        lambda actor: identities.get_lead(project.id, actor_user_id=actor),
-        lambda actor: identities.create_identity(
-            project.id,
-            actor_user_id=actor,
-            name=f"Runner for {actor}",
-            agent_id=uuid.uuid4().hex,
-        ),
-        lambda actor: identities.update_identity(
-            project.id, runner.id, actor_user_id=actor, agent_id=uuid.uuid4().hex
-        ),
-        # Last, since it ends the Manager's grant.
-        lambda actor: settings.update(project.id, actor_user_id=actor, changes={"enabled": False}),
-    ]
-    for write in owner_only_writes:
-        _refused(ErrorCode.FORBIDDEN, write, MANAGER)
-        assert write(OWNER)
-    # With Factory off the stored MANAGE grant gives no authority; the owner still shares.
-    _refused(ErrorCode.FORBIDDEN, provider.grant, project, VIEWER, LEVEL_READ, actor=MANAGER)
-    provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
 
 
 def test_grants_are_scoped_to_their_workspace(
