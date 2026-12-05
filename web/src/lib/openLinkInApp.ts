@@ -187,7 +187,7 @@ export function canOpenLinkInSidebar(conversationId: string | undefined, href: s
 
 /**
  * Open an http(s) `href` in a matching or new in-app browser tab in the session's sidebar,
- * whatever the link-opening preference, as a link menu's Open in Sidebar asks. False when it can't.
+ * whatever the link-opening preference, as a link menu's Open in sidebar asks. False when it can't.
  */
 export function openLinkInSidebar(conversationId: string | undefined, href: string): boolean {
   const url = parseHttpUrl(href);

@@ -191,7 +191,7 @@ describe("the comment form on the new pull request page", () => {
       expect(onCancel).toHaveBeenCalledOnce();
     });
 
-    it("offers Cancel Comment in ⌘K for the box worked in last, and it closes that box", () => {
+    it("offers Cancel comment in ⌘K for the box worked in last, and it closes that box", () => {
       stubFetch();
       const first = vi.fn();
       const second = vi.fn();
@@ -205,7 +205,7 @@ describe("the comment form on the new pull request page", () => {
       const [firstBox, secondBox] = screen.getAllByRole("textbox", { name: "New review comment" });
       act(() => firstBox!.focus());
       act(() => secondBox!.focus());
-      const cancels = paletteRows().filter((row) => row.label === "Cancel Comment");
+      const cancels = paletteRows().filter((row) => row.label === "Cancel comment");
       expect(cancels).toHaveLength(1);
       act(() => cancels[0]!.run());
       expect(second).toHaveBeenCalledOnce();
@@ -368,30 +368,30 @@ describe("the folded comment box on the new page", () => {
     expect(screen.queryByText(/^Comment as /, { selector: "p" })).toBeNull();
   });
 
-  it("offers Add a Comment in ⌘K for the shown panel only, and Cancel Comment while open", () => {
+  it("offers Add a comment in ⌘K for the shown panel only, and Cancel comment while open", () => {
     stubFetch();
     const { unmount } = renderBox();
-    expect(paletteLabels()).toEqual(["Add a Comment"]);
+    expect(paletteLabels()).toEqual(["Add a comment"]);
     act(() => usePaletteCommandsStore.getState().groups && undefined);
     const add = () =>
       Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
-        .find((command) => command.label === "Add a Comment")!;
+        .find((command) => command.label === "Add a comment")!;
     act(() => add().run());
     expect(screen.getByRole("textbox", { name: "New PR comment" })).toHaveFocus();
-    expect(paletteLabels()).toContain("Cancel Comment");
+    expect(paletteLabels()).toContain("Cancel comment");
     const cancel = Object.values(usePaletteCommandsStore.getState().groups)
       .flatMap((group) => group.commands)
-      .find((command) => command.label === "Cancel Comment")!;
+      .find((command) => command.label === "Cancel comment")!;
     act(() => cancel.run());
     expect(folded()).toBeInTheDocument();
-    expect(paletteLabels()).toEqual(["Add a Comment"]);
+    expect(paletteLabels()).toEqual(["Add a comment"]);
     unmount();
     expect(paletteLabels()).toEqual([]);
   });
 
   it.each(["reply", "main box"] as const)(
-    "offers one Cancel Comment with a reply open beside it, for the %s focused last",
+    "offers one Cancel comment with a reply open beside it, for the %s focused last",
     async (focusedLast) => {
       stubFetch();
       function Page() {
@@ -412,7 +412,7 @@ describe("the folded comment box on the new page", () => {
       act(() => second.focus());
       const cancels = Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
-        .filter((command) => command.label === "Cancel Comment");
+        .filter((command) => command.label === "Cancel comment");
       expect(cancels).toHaveLength(1);
       act(() => cancels[0]!.run());
       if (focusedLast === "reply") {
@@ -432,14 +432,14 @@ describe("the folded comment box on the new page", () => {
     },
   );
 
-  it("runs Add a Comment from Preview by going back to Write with the caret", async () => {
+  it("runs Add a comment from Preview by going back to Write with the caret", async () => {
     stubFetch();
     renderBox();
     fireEvent.change(textboxNamed("New PR comment"), { target: { value: "Draft" } });
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Preview" }));
     const add = Object.values(usePaletteCommandsStore.getState().groups)
       .flatMap((group) => group.commands)
-      .find((command) => command.label === "Add a Comment")!;
+      .find((command) => command.label === "Add a comment")!;
     act(() => add.run());
     await waitFor(() =>
       expect(screen.getByRole("tab", { name: "Write" })).toHaveAttribute("aria-selected", "true"),
@@ -449,7 +449,7 @@ describe("the folded comment box on the new page", () => {
     );
   });
 
-  it("withdraws Add a Comment and Cancel Comment while the page hides the box", () => {
+  it("withdraws Add a comment and Cancel comment while the page hides the box", () => {
     stubFetch();
     // The description editor hides the box with CSS; the box reads it as not displayed.
     // jsdom has neither API, so the test supplies both for this render.
@@ -473,8 +473,8 @@ describe("the folded comment box on the new page", () => {
     renderBox();
     fireEvent.click(folded());
     // Hidden by the page: neither of the box's rows is offered.
-    expect(paletteLabels()).not.toContain("Add a Comment");
-    expect(paletteLabels()).not.toContain("Cancel Comment");
+    expect(paletteLabels()).not.toContain("Add a comment");
+    expect(paletteLabels()).not.toContain("Cancel comment");
   });
 
   it("registers nothing from a panel that isn't shown, so two panels never duplicate rows", () => {
@@ -482,11 +482,11 @@ describe("the folded comment box on the new page", () => {
     renderBox({ active: false });
     expect(paletteLabels()).toEqual([]);
     renderBox({ active: true });
-    expect(paletteLabels()).toEqual(["Add a Comment"]);
+    expect(paletteLabels()).toEqual(["Add a comment"]);
   });
 });
 
-describe("Close and Reopen Pull Request in the box", () => {
+describe("Close and reopen pull request in the box", () => {
   type Action = NonNullable<Parameters<typeof PullRequestCommentForm>[0]["stateAction"]>;
   function action(overrides: Partial<Action> = {}): Action {
     return {
@@ -546,12 +546,12 @@ describe("Close and Reopen Pull Request in the box", () => {
     expect(paletteRow("Close Pull Request")).toBeUndefined();
   });
 
-  it("reads Close with Comment while the box has text, and posts it first", () => {
+  it("reads Close with comment while the box has text, and posts it first", () => {
     const stateAction = action();
     renderForm(stateAction, "Superseded by #12");
-    fireEvent.click(screen.getByRole("button", { name: "Close with Comment" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close with comment" }));
     expect(stateAction.run).toHaveBeenCalledExactlyOnceWith(true);
-    expect(paletteRow("Close with Comment")).toBeDefined();
+    expect(paletteRow("Close with comment")).toBeDefined();
   });
 
   it("reads Reopen for a closed PR, and links to GitHub where this Mac can't change it", () => {
@@ -583,7 +583,7 @@ describe("Close and Reopen Pull Request in the box", () => {
     expect(screen.getByRole("textbox", { name: "New PR comment" })).toBeDisabled();
     fireEvent.keyDown(screen.getByRole("textbox", { name: "New PR comment" }), { key: "Escape" });
     expect(screen.getByRole("textbox", { name: "New PR comment" })).toBeInTheDocument();
-    expect(paletteRow("Add a Comment")).toBeUndefined();
+    expect(paletteRow("Add a comment")).toBeUndefined();
   });
 
   it("leaves a Close's notice and its ⌘K rows to the page, which shows them on every tab", () => {
@@ -601,16 +601,16 @@ describe("Close and Reopen Pull Request in the box", () => {
     });
     renderForm(refused);
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Try Again" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
     expect(paletteRow("Try Closing Again")).toBeUndefined();
     expect(paletteRow("Dismiss Close Notice")).toBeUndefined();
   });
 
   it("holds Close while an earlier one's outcome is unknown, but leaves Comment alone", () => {
     renderForm(action({ held: true }), "Why");
-    expect(screen.getByRole("button", { name: "Close with Comment" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Close with comment" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Comment" })).toBeEnabled();
-    expect(paletteRow("Close with Comment")).toBeUndefined();
+    expect(paletteRow("Close with comment")).toBeUndefined();
   });
 
   it("runs the newest draft's action from ⌘K after the draft and action change", () => {
@@ -628,13 +628,13 @@ describe("Close and Reopen Pull Request in the box", () => {
         paletteActive
       />,
     );
-    act(() => paletteRow("Close with Comment")!.run());
+    act(() => paletteRow("Close with comment")!.run());
     expect(second.run).toHaveBeenCalledExactlyOnceWith(true);
     expect(first.run).not.toHaveBeenCalled();
   });
 });
 
-describe("Quote Reply's request to open the classic page's box", () => {
+describe("Quote reply's request to open the classic page's box", () => {
   const formFor = (identity: string) => ({
     draft: { body: "Kept", pending: false, error: null },
     setBody: () => {},

@@ -3442,7 +3442,7 @@ export function usePullRequestCommentComposer(
     draft,
     /** The draft's key, which a pending review add clears only as it was sent. */
     draftKey: key,
-    /** The name Quote Reply asks this draft's box to open by. */
+    /** The name Quote reply asks this draft's box to open by. */
     boxName: commentBoxName(key),
     markdown: commentMarkdownBinding(queryClient, key, draft, conversationId, prUrl),
     setBody: (body: string) => updateDraft({ body, error: null, sentId: undefined }),
@@ -3459,7 +3459,7 @@ export function usePullRequestCommentComposer(
 }
 
 /**
- * Where Quote Reply puts a quote: the draft of the conversation's box, or of a thread's reply
+ * Where Quote reply puts a quote: the draft of the conversation's box, or of a thread's reply
  * box. The quote follows what's written, read as the click happens, and opens that box.
  */
 export function usePullRequestCommentQuote(
