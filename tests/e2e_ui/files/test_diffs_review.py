@@ -339,13 +339,6 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
     expect(review.get_by_test_id("diff-review-viewed-progress")).to_have_text(
         f"1 / {len(_MODULES)} viewed"
     )
-    toolbar = review.get_by_role("toolbar", name="Diff review")
-    for scheme in ("light", "dark"):
-        page.emulate_media(color_scheme=scheme)
-        toolbar.screenshot(
-            path=str(tmp_path / f"diffs-viewed-{scheme}.png"), animations="disabled"
-        )
-    page.emulate_media(color_scheme="light")
     # The mark is remembered for this session's changes.
     page.reload()
     open_right_rail(page)
