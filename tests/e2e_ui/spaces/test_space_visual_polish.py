@@ -105,6 +105,12 @@ def test_hill_climber_header_stays_on_one_line_on_a_phone(page: Page, spaces_ser
     # One line of the heading's 18 px type, and a pill that doesn't wrap onto three lines.
     assert heading["height"] < 30, heading
     assert _box(pill)["height"] < 30, _box(pill)
+    # The header's row, with its breadcrumb, stays inside the phone's width.
+    topbar = frame.locator(".topbar").evaluate(
+        "(element) => ({scroll: element.scrollWidth, client: element.clientWidth})"
+    )
+    assert topbar["scroll"] <= topbar["client"] + 0.5, topbar
+    assert _box(frame.locator(".topbar #crumb")).get("right", 0) <= _PHONE["width"] + 0.5
 
 
 def test_hill_climber_plan_headings_share_one_style(page: Page, spaces_server: str) -> None:

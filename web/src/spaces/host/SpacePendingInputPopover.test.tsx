@@ -350,7 +350,7 @@ describe("SpacePendingInputPopover", () => {
     const popover = screen.getByTestId("space-pending-input-popover");
     expect(popover.className).toContain("fixed");
     expect(popover.className).toContain("bottom-0");
-    expect(popover.className).toContain("pb-[env(safe-area-inset-bottom)]");
+    expect(popover.className).toContain("pb-[var(--omnigent-safe-bottom)]");
     expect(popover.style.left).toBe("");
   });
 });

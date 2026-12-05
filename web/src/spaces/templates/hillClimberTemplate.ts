@@ -319,9 +319,8 @@ main { padding: 16px 18px 40px; max-width: 1180px; margin: 0 auto; }
 .kv dt { color: var(--muted); } .kv dd { margin: 0; }
 .md > *:last-child { margin-bottom: 0; }
 .md ul, .md ol { margin: 0 0 8px; padding-left: 20px; }
-.md h4 { text-transform: none; letter-spacing: 0; font-size: 14px; color: var(--text); }
-/* The plan's headings, from its markdown and its labels alike, share the markdown heading style. */
-.plan-card h4 { text-transform: none; letter-spacing: 0; font-size: 14px; color: var(--text); }
+/* Plan headings, from markdown and from labels, share the markdown heading style. */
+.md h4, .plan-card h4 { text-transform: none; letter-spacing: 0; font-size: 14px; color: var(--text); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 14px; }
 .tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
 .tile .label { font-size: 12px; color: var(--muted); }

@@ -212,7 +212,7 @@ export function SpacePendingInputPopover({
       className={cn(
         "z-30 flex flex-col overflow-y-auto rounded-xl border border-border bg-background shadow-lg outline-none",
         isMobile
-          ? "fixed inset-x-0 bottom-0 max-h-[80vh] rounded-b-none border-x-0 border-b-0 pb-[env(safe-area-inset-bottom)]"
+          ? "fixed inset-x-0 bottom-0 max-h-[80vh] rounded-b-none border-x-0 border-b-0 pb-[var(--omnigent-safe-bottom)]"
           : "absolute",
       )}
     >
