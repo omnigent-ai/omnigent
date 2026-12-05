@@ -75,7 +75,9 @@ def test_entry_point_traces_only_enabled_phases_without_payloads(
         )
         with monkeypatch.context() as dispatch_patch:
             dispatch_patch.setattr(bridge.sys, "stdin", Mock(buffer=io.BytesIO(requests.encode())))
-            dispatch_patch.setattr(bridge.threading, "Thread", request_thread)
+            original_thread = threading.Thread
+            dispatch_patch.setattr(bridge, "_McpRequestThread", request_thread)
+            assert threading.Thread is original_thread
             stdio_loop(stdout_lock, path)
 
     monkeypatch.setattr(bridge, "_stdio_jsonrpc_loop", serve_requests)
