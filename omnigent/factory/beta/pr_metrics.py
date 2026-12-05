@@ -376,8 +376,9 @@ def _writer(
     try:
         yield check, WorkerLease(name, holder)
     finally:
-        with workspace_scope(DEFAULT_WORKSPACE_ID):
-            store.release_lease(name, holder, completed=not saved_state)
+        if runtime.beta_open(project_id):
+            with workspace_scope(DEFAULT_WORKSPACE_ID):
+                store.release_lease(name, holder, completed=not saved_state)
 
 
 def refresh(runtime: "FactoryRuntime", project: "Project") -> dict[str, Any]:
