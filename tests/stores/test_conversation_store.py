@@ -3759,7 +3759,6 @@ def test_list_child_conversation_ids_by_parent_groups_direct_subagents(
 
 def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
     conversation_store: SqlAlchemyConversationStore,
-    db_uri: str,
 ) -> None:
     from omnigent.db.db_models import workspace_scope
 
@@ -3779,7 +3778,14 @@ def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
     with workspace_scope(424242):
         foreign = conversation_store.create_conversation(project_id=project)
     expected = sorted([root.id, child.id, side.id])
-    with recorded_statements(db_uri) as statements:
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    event.listen(conversation_store._engine, "before_cursor_execute", capture)
+    try:
         assert (
             conversation_store.list_project_conversation_ids_page(project, limit=1) == expected[:1]
         )
@@ -3795,9 +3801,22 @@ def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
             )
             == expected[1:]
         )
-    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
-    assert len(reads) == 3
-    assert all("conversation_metadata" in sql and "LIMIT" in sql for sql in reads)
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", capture)
+    assert len(queries) == 3
+    assert all("conversation_metadata" in sql and "LIMIT" in sql for sql, _ in queries)
+    if conversation_store._engine.dialect.name == "sqlite":
+        with conversation_store._engine.connect() as connection:
+            plans = [
+                str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters).all())
+                for sql, parameters in queries
+            ]
+        for plan in plans:
+            assert "SEARCH" in plan and "ix_conversation_metadata_project_id" in plan, plan
+            assert "TEMP B-TREE" not in plan, plan
+            assert "workspace_id=? AND project_id=?" in plan, plan
+        for plan in plans[1:]:
+            assert "id>?" in "".join(plan.split()), plan
     assert conversation_store.set_conversation_project(expected[0], None)
     assert (
         conversation_store.list_project_conversation_ids_page(
