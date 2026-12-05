@@ -78,7 +78,11 @@ from omnigent.harnesses.claude_native import (
     PEER_MESSAGE_WAKE_TEXT,
     delivery_diagnostics,
 )
-from omnigent.harnesses.claude_native.failure_telemetry import claude_failure_context
+from omnigent.harnesses.claude_native.failure_telemetry import (
+    claude_failure_context,
+    claude_hook_prompt_provenance,
+    claude_transcript_candidate_provenance,
+)
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
 from omnigent.harnesses.claude_native.status import CONTEXT_RAW_FILE
 from omnigent.harnesses.claude_native.submit_verification import (
@@ -1153,6 +1157,10 @@ class ClaudeHookRecord:
     :param failure_context: Structured evidence supplied by this hook record.
     :param completion_output: Authoritative ``Stop`` reply, including an empty
         reply. ``None`` when absent or malformed; never truncated here.
+    :param prompt_id: Supplied native hook prompt UUID, in a different namespace
+        from transcript user UUIDs and framework response IDs.
+    :param prompt_id_state: Whether the hook supplied a valid UUID, omitted it,
+        or supplied an invalid value.
     """
 
     event_cursor: int
@@ -1179,6 +1187,8 @@ class ClaudeHookRecord:
     failure_message: str | None = None
     failure_context: FailureContext | None = None
     completion_output: str | None = None
+    prompt_id: str | None = None
+    prompt_id_state: str = "absent"
 
 
 @dataclass(frozen=True)
@@ -3849,19 +3859,23 @@ def _sample_transcript_edges(lines: list[str], limit: int) -> list[str]:
     return [*lines[:limit], *lines[-limit:]]
 
 
-def _transcript_timestamp(value: object) -> float | None:
+def _transcript_timestamp(value: object, *, require_timezone: bool = False) -> float | None:
     """
     Parse a Claude transcript timestamp.
 
     :param value: Timestamp string, e.g.
         ``"2026-05-27T22:53:13.245Z"``.
+    :param require_timezone: Reject timestamps whose timezone would be inferred.
     :returns: Unix timestamp, e.g. ``1779922393.245``, or ``None``
         when parsing fails.
     """
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if require_timezone and (parsed.tzinfo is None or parsed.utcoffset() is None):
+            return None
+        return parsed.timestamp()
     except ValueError:
         return None
 
@@ -4743,6 +4757,9 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
     except json.JSONDecodeError:
         envelope = None
     payload = envelope.get("payload") if isinstance(envelope, dict) else None
+    prompt_provenance = claude_hook_prompt_provenance(payload if isinstance(payload, dict) else {})
+    prompt_id = prompt_provenance.get("native_hook_prompt_id")
+    prompt_id_state = prompt_provenance.get("native_hook_prompt_id_state")
     raw_event_name = payload.get("hook_event_name") if isinstance(payload, dict) else None
     if isinstance(raw_event_name, str) and raw_event_name:
         event_name = raw_event_name
@@ -4859,6 +4876,8 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
         event_cursor=record.line_number,
         byte_offset=record.next_byte_offset,
         event_name=event_name,
+        prompt_id=prompt_id if isinstance(prompt_id, str) else None,
+        prompt_id_state=prompt_id_state if isinstance(prompt_id_state, str) else "absent",
         recorded_at=raw_recorded_at
         if isinstance(raw_recorded_at, (int, float)) and not isinstance(raw_recorded_at, bool)
         else None,
@@ -11819,6 +11838,15 @@ def _assistant_transcript_items_from_entry(
     )
     items: list[ClaudeTranscriptItem] = []
     is_api_error = _is_api_error_entry(entry)
+    candidate_provenance = (
+        claude_transcript_candidate_provenance(
+            entry,
+            framework_response_id=response_id,
+            origin_at=_transcript_timestamp(entry.get("timestamp"), require_timezone=True),
+        )
+        if is_api_error
+        else {}
+    )
 
     if isinstance(content, str):
         if content:
@@ -11831,7 +11859,12 @@ def _assistant_transcript_items_from_entry(
                     text=content,
                     is_api_error=is_api_error,
                     failure_context=(
-                        claude_failure_context(entry, error_text=content) if is_api_error else None
+                        {
+                            **claude_failure_context(entry, error_text=content),
+                            **candidate_provenance,
+                        }
+                        if is_api_error
+                        else None
                     ),
                 )
             )
@@ -11862,7 +11895,10 @@ def _assistant_transcript_items_from_entry(
                         text=text,
                         is_api_error=is_api_error,
                         failure_context=(
-                            claude_failure_context(entry, error_text=text)
+                            {
+                                **claude_failure_context(entry, error_text=text),
+                                **candidate_provenance,
+                            }
                             if is_api_error
                             else None
                         ),

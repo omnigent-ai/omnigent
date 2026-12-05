@@ -12,6 +12,42 @@ from omnigent.native.failure_telemetry import (
     provider_error_fields,
 )
 
+
+def claude_hook_prompt_provenance(payload: dict[str, object]) -> FailureContext:
+    """Retain the hook's own prompt namespace without guessing its response."""
+    context = normalize_failure_context(
+        {"native_provenance_schema": 1, "native_hook_prompt_id": payload.get("prompt_id")}
+    )
+    context["native_hook_prompt_id_state"] = (
+        "supplied_valid"
+        if "native_hook_prompt_id" in context
+        else "invalid"
+        if "prompt_id" in payload
+        else "absent"
+    )
+    context["native_hook_response_ownership"] = "unattested"
+    return normalize_failure_context(context)
+
+
+def claude_transcript_candidate_provenance(
+    entry: dict[str, object], *, framework_response_id: str, origin_at: float | None
+) -> FailureContext:
+    """Name native error-record facts separately from hook and response ownership."""
+    message = entry.get("message")
+    message = message if isinstance(message, dict) else {}
+    return normalize_failure_context(
+        {
+            "native_provenance_schema": 1,
+            "transcript_candidate_record_id": entry.get("uuid"),
+            "transcript_candidate_request_id": entry.get("requestId"),
+            "transcript_candidate_message_id": message.get("id"),
+            "transcript_candidate_framework_response_id": framework_response_id,
+            "transcript_candidate_origin_at": origin_at,
+            "transcript_candidate_origin_source": "native_record_timestamp",
+        }
+    )
+
+
 _API_ERROR = re.compile(r"^\s*API Error:\s*([1-5][0-9]{2})\b")
 _API_ERROR_BODY_MAX_CHARS = 16384
 

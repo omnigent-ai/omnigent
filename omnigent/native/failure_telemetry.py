@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import uuid
 
 from omnigent.process_logging import redact_log_text
@@ -91,6 +92,70 @@ _AVAILABILITY_FIELDS = (
     "gateway_request_id",
     "provider_request_id",
 )
+_PROVENANCE_IDENTIFIERS = frozenset(
+    {
+        "native_hook_prompt_id",
+        "transcript_candidate_record_id",
+        "transcript_candidate_request_id",
+        "transcript_candidate_message_id",
+        "transcript_candidate_framework_response_id",
+    }
+)
+_PROVENANCE_FIELDS = _PROVENANCE_IDENTIFIERS | {
+    "native_provenance_schema",
+    "native_hook_prompt_id_state",
+    "native_hook_response_ownership",
+    "transcript_candidate_origin_at",
+    "transcript_candidate_origin_source",
+    "transcript_candidate_hook_ownership",
+}
+_PROVENANCE_IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}\Z")
+
+
+def _provenance_context(value: dict[str, object]) -> FailureContext:
+    """Keep supplied provenance exact, without granting it lifecycle authority."""
+    if (
+        type(value.get("native_provenance_schema")) is not int
+        or value["native_provenance_schema"] != 1
+    ):
+        return {}
+    result: FailureContext = {"native_provenance_schema": 1}
+    for key in _PROVENANCE_IDENTIFIERS:
+        raw = value.get(key)
+        if (
+            isinstance(raw, str)
+            and _PROVENANCE_IDENTIFIER.fullmatch(raw)
+            and redact_log_text(raw, include_whitespace_credentials=True) == raw
+        ):
+            result[key] = raw
+    prompt_id = result.get("native_hook_prompt_id")
+    if isinstance(prompt_id, str):
+        try:
+            if str(uuid.UUID(prompt_id)).lower() != prompt_id.lower():
+                result.pop("native_hook_prompt_id")
+        except ValueError:
+            result.pop("native_hook_prompt_id")
+    state = value.get("native_hook_prompt_id_state")
+    if isinstance(state, str) and (
+        (state == "supplied_valid" and "native_hook_prompt_id" in result)
+        or (state == "invalid" and "native_hook_prompt_id" not in result)
+        or (state == "absent" and "native_hook_prompt_id" not in value)
+    ):
+        result["native_hook_prompt_id_state"] = state
+    for key in ("native_hook_response_ownership", "transcript_candidate_hook_ownership"):
+        if value.get(key) == "unattested":
+            result[key] = "unattested"
+    origin = value.get("transcript_candidate_origin_at")
+    if (
+        value.get("transcript_candidate_origin_source") == "native_record_timestamp"
+        and isinstance(origin, (int, float))
+        and not isinstance(origin, bool)
+        and 0 < origin <= 1e12
+        and math.isfinite(origin)
+    ):
+        result["transcript_candidate_origin_at"] = origin
+        result["transcript_candidate_origin_source"] = "native_record_timestamp"
+    return result
 
 
 def normalize_failure_context(value: object) -> FailureContext:
@@ -125,13 +190,14 @@ def normalize_failure_context(value: object) -> FailureContext:
             and math.isfinite(raw)
         ):
             result[key] = raw
+    result.update(_provenance_context(value))
     return result
 
 
 def failure_log_attributes(value: object) -> dict[str, str]:
     """Flatten evidence for the log sink and make unavailable source fields explicit."""
     result = normalize_failure_context(value)
-    if result:
+    if any(key not in _PROVENANCE_FIELDS for key in result):
         result["failure_context_version"] = 1
         result["failure_context_missing_fields"] = ",".join(
             field for field in _AVAILABILITY_FIELDS if field not in result
