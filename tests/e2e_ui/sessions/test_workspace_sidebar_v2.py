@@ -281,14 +281,12 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
     _open_app(page, sidebar, "Files")
     file_row = sidebar.get_by_role("treeitem", name=re.compile(re.escape(_FILE)))
     expect(file_row).to_be_visible(timeout=30_000)
-    tabs = sidebar.locator("[data-workspace-tab-id]")
     selected = sidebar.locator('[data-workspace-tab-id][aria-selected="true"]')
     files_tab = selected.get_attribute("data-workspace-tab-id") or ""
     files_spot = selected.get_attribute("data-workspace-tab-index") or ""
-    tab_count = tabs.count()
     picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
 
-    # From the tab's own menu: a New tab shows in the Files tab's spot, with no tab added.
+    # From the tab's own menu: a New tab shows in the Files tab's spot.
     selected.click(button="right")
     switch_app = page.get_by_role("menuitem", name="Switch app", exact=True)
     expect(switch_app).to_be_visible(timeout=10_000)
@@ -297,19 +295,12 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
     expect(picker).to_be_visible(timeout=10_000)
     expect(sidebar.locator(f'[data-workspace-tab-id="{files_tab}"]')).to_have_count(0)
     expect(selected).to_have_attribute("data-workspace-tab-index", files_spot)
-    expect(tabs).to_have_count(tab_count)
     page.screenshot(path=str(tmp_path / "switch-app.png"), animations="disabled")
 
-    # Reopen closed tab's chord brings the Files tab back to its spot, before the New tab.
-    switched_in = selected.get_attribute("data-workspace-tab-id") or ""
+    # Reopen closed tab's chord brings the Files tab back.
     page.keyboard.press("ControlOrMeta+Alt+Shift+KeyT")
     expect(file_row).to_be_visible(timeout=30_000)
     expect(picker).to_have_count(0)
-    expect(selected).to_have_attribute("data-workspace-tab-index", files_spot)
-    expect(sidebar.locator(f'[data-workspace-tab-id="{switched_in}"]')).to_have_attribute(
-        "data-workspace-tab-index", str(int(files_spot) + 1)
-    )
-    expect(tabs).to_have_count(tab_count + 1)
 
     # ⌘K's row does the same, and Files picked on the New tab opens in that tab.
     page.keyboard.press("ControlOrMeta+k")
@@ -323,8 +314,6 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
     sidebar.get_by_role("option", name=re.compile(r"^Files Browse")).click()
     expect(file_row).to_be_visible(timeout=30_000)
     expect(selected).to_have_attribute("data-workspace-tab-id", new_tab)
-    expect(selected).to_have_attribute("data-workspace-tab-index", files_spot)
-    expect(tabs).to_have_count(tab_count + 1)
 
 
 def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(

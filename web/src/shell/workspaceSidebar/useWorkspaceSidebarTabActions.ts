@@ -11,6 +11,7 @@ import { type CommandAvailability, isCommandAvailable } from "@/store/paletteCom
 import {
   FULL_STRIP_SWITCH_APP_REASON,
   PINNED_SWITCH_APP_REASON,
+  UNSUPPORTED_SWITCH_APP_REASON,
   tabActionCommandFor,
   type WorkspaceTabAction,
   type WorkspaceTabActionCommand,
@@ -219,6 +220,14 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     (isPinnedTab(tab) ? PINNED_SWITCH_APP_REASON : undefined) ??
     (snapshot.tabs.length >= MAX_WORKSPACE_TABS ? FULL_STRIP_SWITCH_APP_REASON : undefined) ??
     closeRefusalFor?.(tab.id);
+  // The same for a tab by ID; a tab saved by a newer app has a record but isn't one it can switch.
+  const switchAppRefusalForId = (tabId: TabId): string | undefined => {
+    const tab = store.findTab(tabId);
+    if (tab) return switchAppRefusalFor(tab);
+    return snapshot.tabs.some((record) => record.id === tabId)
+      ? UNSUPPORTED_SWITCH_APP_REASON
+      : undefined;
+  };
   // Closes the tab as Close does, so Reopen closed tab brings it back, with a New tab in its spot.
   const switchApp = (tabId: TabId) => {
     const tab = store.findTab(tabId);
@@ -276,7 +285,8 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       : {}),
     selectedPaneRefusal:
       selectedTabId === null ? undefined : offers.openAsPane?.refusalFor(selectedTabId),
-    selectedSwitchAppRefusal: selectedTab ? switchAppRefusalFor(selectedTab) : undefined,
+    selectedSwitchAppRefusal:
+      selectedTabId === null ? undefined : switchAppRefusalForId(selectedTabId),
   };
   const commands = workspaceTabActionCommands(facts).filter(
     (command) =>
@@ -371,7 +381,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       selectedPinned: rowTab !== undefined && isPinnedTab(rowTab),
       selectedPinRefusal: pinning?.refusalFor?.(tabId),
       selectedPaneRefusal: offers.openAsPane?.refusalFor(tabId),
-      selectedSwitchAppRefusal: rowTab ? switchAppRefusalFor(rowTab) : undefined,
+      selectedSwitchAppRefusal: switchAppRefusalForId(tabId),
     });
     const rowCommand = (action: WorkspaceTabAction) => tabActionCommandFor(rowCommands, action);
     const menuLabel = (action: WorkspaceTabAction) =>

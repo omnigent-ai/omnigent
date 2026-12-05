@@ -15,6 +15,7 @@ import {
   FULL_STRIP_SWITCH_APP_REASON,
   SWITCH_APP_LABEL,
   tabActionCommandFor,
+  UNSUPPORTED_SWITCH_APP_REASON,
 } from "../workspaceCommands/model";
 import { useTabStripWidth } from "../workspaceTabs/useTabStripWidth";
 import { StripTab, StripTabMenu } from "../workspaceTabs/WorkspaceStripTab";
@@ -22,7 +23,11 @@ import type { WorkspacePlace } from "../workspaceTabs/workspacePlace";
 import { reorderStripEntries } from "../workspaceTabs/stripReorder";
 import { isPinnedTab } from "../workspaceTabs/pinnedTabs";
 import { isUnknownTab, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
-import { MAX_WORKSPACE_TABS } from "../workspaceTabs/workspaceTabsPersistence";
+import {
+  MAX_WORKSPACE_TABS,
+  parseSessionState,
+  type WorkspaceTabsSessionState,
+} from "../workspaceTabs/workspaceTabsPersistence";
 import {
   createWorkspaceTabsStore,
   type WorkspaceTabsStore,
@@ -47,8 +52,8 @@ const pull = (number: number): WorkspacePlace => ({
   view: "summary",
 });
 
-/** A store with `pullCount` pull request tabs open, the first selected. */
-function makeStore(pullCount = 0): WorkspaceTabsStore {
+/** A store with `pullCount` pull request tabs open, the first selected, or the `initial` state. */
+function makeStore(pullCount = 0, initial?: WorkspaceTabsSessionState): WorkspaceTabsStore {
   let next = 0;
   const tabs: WorkspaceTab[] = Array.from({ length: pullCount }, (_, index) => ({
     id: `p${index + 1}`,
@@ -58,7 +63,7 @@ function makeStore(pullCount = 0): WorkspaceTabsStore {
   return createWorkspaceTabsStore({
     scopeId: "test-page",
     resting: "empty",
-    initial: {
+    initial: initial ?? {
       tabs,
       selectedTabId: tabs[0]?.id ?? null,
       timeline: [],
@@ -270,9 +275,36 @@ describe("a workspace sidebar without a session", () => {
     fireEvent.contextMenu(stripTab(1));
     await screen.findByRole("menuitem", { name: /Move right/ });
     expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
-    act(() => actions!.switchApp("p1"));
+    await act(async () => actions!.switchApp("p1"));
     expect(store.findTab("p1")?.place).toEqual(pull(1));
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+  });
+
+  it("disables Switch app when the selected tab is unsupported", async () => {
+    const saved = parseSessionState({
+      tabs: [
+        { id: "p1", place: pull(1), openedBy: "restore" },
+        { id: "U", place: { kind: "from-a-newer-app" }, openedBy: "user" },
+      ],
+      selectedTabId: "U",
+      timeline: [],
+      cursor: 0,
+      closed: [],
+    })!;
+    const store = makeStore(0, saved);
+    let actions: WorkspaceSidebarTabActions | undefined;
+    render(<Host store={store} onActions={(each) => (actions = each)} />);
+    expect(store.selectedTabId()).toBe("U");
+    expect(tabActionCommandFor(actions!.commands, "switch-app").availability).toEqual({
+      available: false,
+      reason: UNSUPPORTED_SWITCH_APP_REASON,
+    });
+    // Its own menu leaves the row out, as for any tab that can't switch.
+    fireEvent.contextMenu(screen.getAllByRole("tab")[1]!);
+    await screen.findByRole("menuitem", { name: /Move left/ });
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+    await act(async () => actions!.switchApp("U"));
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["p1", "U"]);
   });
 
   it("offers Switch app one tab short of a full sidebar, and Reopen then fills it", async () => {
