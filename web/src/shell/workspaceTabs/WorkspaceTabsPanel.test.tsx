@@ -57,6 +57,7 @@ import { resetTerminalGroupsCache, updateTerminalGroups } from "../terminalGroup
 import { requestTerminalOpen, resetTerminalOpenRequestsForTests } from "../terminalOpenRequest";
 import { resetTerminalPlacement, usePublishMainTerminalKeys } from "../terminalPlacement";
 import { MOUNTED_SHELL_TAB_LIMIT } from "./shellTabBudget";
+import { SWITCH_APP_LABEL } from "../workspaceCommands/model";
 import { LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
 import { terminalsQueryKey } from "@/lib/terminals";
 import { readRecentWorkspaceFiles } from "@/lib/recentWorkspaceFiles";
@@ -866,6 +867,81 @@ describe("pinning a tab from its menu", () => {
     };
     await chooseFromItsMenu(/^Pin tab/);
     await chooseFromItsMenu(/^Unpin tab/);
+  });
+});
+
+describe("Switch app from a tab's menu", () => {
+  const menuOf = (tabId: string) =>
+    fireEvent.contextMenu(
+      document
+        .querySelector(`[data-workspace-tab-id="${tabId}"]`)!
+        .closest("[data-tab-strip-entry]")!,
+    );
+
+  it("closes the tab and shows a New tab in its spot, and Reopen brings the tab back", async () => {
+    renderPanels([{ conversationId: "s-switch-app" }]);
+    const { store } = workspaceTabsSession("s-switch-app");
+    const ids: Record<string, string> = {};
+    await act(async () => {
+      for (const kind of ["changes", "files"] as const) {
+        // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+        const opened = await store.open(
+          { place: { kind } },
+          { opener: "user", disposition: "new" },
+        );
+        if (opened.ok) ids[kind] = opened.tabId;
+      }
+    });
+    const order = () => store.tabs().map((each) => each.id);
+    const changesAt = order().indexOf(ids.changes);
+    expect(store.selectedTabId()).toBe(ids.files);
+
+    menuOf(ids.changes);
+    fireEvent.click(await screen.findByRole("menuitem", { name: SWITCH_APP_LABEL }));
+    await waitFor(() => expect(store.findTab(ids.changes)).toBeUndefined());
+    const newTab = order()[changesAt];
+    expect(store.findTab(newTab)?.place).toEqual({ kind: "new" });
+    expect(store.selectedTabId()).toBe(newTab);
+    expect(order()).toHaveLength(2);
+
+    // A New tab has no Switch app of its own.
+    menuOf(newTab);
+    expect(await screen.findByRole("menuitem", { name: /^Close other tabs/ })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+    let reopened: string | null = null;
+    act(() => {
+      reopened = store.reopenClosed();
+    });
+    expect(store.findTab(reopened!)?.place).toEqual({ kind: "changes" });
+    expect(order()[changesAt]).toBe(reopened);
+  });
+
+  it("offers no Switch app on a pinned tab", async () => {
+    renderPanels([{ conversationId: "s-switch-app-pinned" }]);
+    const { store } = workspaceTabsSession("s-switch-app-pinned");
+    let pinnedTab = "";
+    await act(async () => {
+      const opened = await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      if (opened.ok) pinnedTab = opened.tabId;
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    act(() => store.setPinned([pinnedTab], true));
+    menuOf(pinnedTab);
+    expect(await screen.findByRole("menuitem", { name: /^Unpin tab/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+  });
+
+  it("offers no Switch app on a shell's tab, which can't show another app", async () => {
+    renderPanels([{ conversationId: "s-switch-app-shell", terminalKeys: ["terminal:term_1"] }]);
+    const { store } = workspaceTabsSession("s-switch-app-shell");
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:term_1" } }, { opener: "user" });
+    });
+    menuOf(store.selectedTabId()!);
+    expect(await screen.findByRole("menuitem", { name: /^Close other tabs/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
   });
 });
 
