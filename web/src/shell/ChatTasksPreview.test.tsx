@@ -109,4 +109,17 @@ describe("ChatTasksPreview", () => {
     const { container } = render(<ChatTasksPreview conversationId="c" tasks={view(TODOS)} />);
     expect(container.firstElementChild).toHaveClass("chat-tasks-preview");
   });
+
+  it("in the chat card's toolbar, previews the same tasks without the banner's row", () => {
+    const { container } = render(
+      <ChatTasksPreview conversationId="c" tasks={view(TODOS)} inToolbar />,
+    );
+    const preview = screen.getByTestId("tasks-preview");
+    expect(preview).toHaveAttribute("data-in-toolbar", "");
+    expect(preview.textContent).toBe("Tasks1/3·Documenting it");
+    // The safe-area hook positions the banner below the header; the toolbar sits in its row.
+    expect(container.firstElementChild).not.toHaveClass("chat-tasks-preview");
+    fireEvent.click(preview);
+    expect(useSessionTasksActions.getState().tasksTabToOpen).toBe("c");
+  });
 });

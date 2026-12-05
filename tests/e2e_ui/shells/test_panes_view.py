@@ -34,6 +34,7 @@ from playwright.sync_api import Locator, Page, Route, expect
 from tests._helpers.polling import poll_until
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 from tests.e2e_ui._shell_states import wait_until_shells_read
+from tests.e2e_ui.chat.test_tasks_preview import _PLAN, _publish_until
 from tests.e2e_ui.conftest import _ensure_runner_online, _server_state, open_right_rail
 
 _AGENT_NAME = "panes_demo"
@@ -589,6 +590,44 @@ def test_a_lone_floating_pane_keeps_one_toolbar_row_once_its_split_closes(
     expect(lone_row.get_by_role("button", name=re.compile("^Split Right"))).to_be_visible()
     expect(lone_row.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
     expect(page.get_by_role("group", name="Chat pane")).to_be_hidden()
+
+
+def test_a_lone_chat_card_shows_its_tasks_in_its_own_toolbar_row(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """With tasks, the lone chat card's row stops floating over the chat and shows the task
+    preview at its start, level with the Chat/Terminal switch at its end; without them it
+    floats again."""
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, floating=True)
+    # The agent's terminal is up, so the Chat/Terminal switch is live.
+    _select_view(page, "terminal")
+    _connected(_main_panes(page).locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    _select_view(page, "chat")
+    chat_row = page.get_by_role("group", name="Chat pane")
+    expect(chat_row).to_be_visible(timeout=30_000)
+    expect(chat_row).to_have_css("position", "absolute")
+
+    preview = page.get_by_test_id("tasks-preview")
+    _publish_until(base_url, session_id, _PLAN, lambda: expect(preview).to_be_visible())
+    # One preview, in the row, not a second bar above the thread.
+    expect(preview).to_have_count(1)
+    expect(chat_row.get_by_test_id("tasks-preview")).to_have_text(re.compile(r"^Tasks1/3·"))
+    expect(chat_row).to_have_css("position", "relative")
+    switch = chat_row.get_by_role("group", name="Switch between chat and terminal")
+    preview_box, switch_box = preview.bounding_box(), switch.bounding_box()
+    assert preview_box is not None and switch_box is not None
+    assert preview_box["x"] + preview_box["width"] <= switch_box["x"], (preview_box, switch_box)
+    preview_middle = preview_box["y"] + preview_box["height"] / 2
+    switch_middle = switch_box["y"] + switch_box["height"] / 2
+    assert abs(preview_middle - switch_middle) <= 2, (preview_box, switch_box)
+    _capture_both_schemes(page, "tasks-in-chat-row")
+
+    preview.click()
+    expect(page.get_by_test_id("tasks-panel")).to_be_visible(timeout=30_000)
+
+    _publish_until(base_url, session_id, [], lambda: expect(preview).to_have_count(0))
+    expect(chat_row).to_have_css("position", "absolute")
 
 
 # Records the page's pointer releases and each pointer capture it loses, in order.

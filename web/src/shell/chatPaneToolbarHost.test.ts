@@ -2,7 +2,10 @@ import { renderHook } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import {
+  claimChatPaneTasksHost,
   claimChatPaneViewToggleHost,
+  releaseChatPaneTasksHost,
+  useChatPaneTasksHost,
   releaseChatPaneViewToggleHost,
   useChatPaneViewToggleHost,
   useChatPaneViewToggleHostRef,
@@ -62,5 +65,28 @@ describe("the chat pane's Chat/Terminal switch host", () => {
     expect(hostOf("session-c")).toBe(chatStrip);
     chatRef.current(null);
     expect(hostOf("session-c")).toBeNull();
+  });
+});
+
+describe("the chat card's task preview host", () => {
+  const tasksHostOf = (conversationId: string) =>
+    renderHook(() => useChatPaneTasksHost(conversationId)).result.current;
+
+  it("keeps a newer row's spot when an older row lets go after it", () => {
+    const older = document.createElement("span");
+    const newer = document.createElement("span");
+    claimChatPaneTasksHost("session-t", older);
+    claimChatPaneTasksHost("session-t", newer);
+    releaseChatPaneTasksHost("session-t", older);
+    expect(tasksHostOf("session-t")).toBe(newer);
+    releaseChatPaneTasksHost("session-t", newer);
+    expect(tasksHostOf("session-t")).toBeNull();
+  });
+
+  it("is per session", () => {
+    const row = document.createElement("span");
+    claimChatPaneTasksHost("session-u", row);
+    expect(tasksHostOf("session-v")).toBeNull();
+    releaseChatPaneTasksHost("session-u", row);
   });
 });

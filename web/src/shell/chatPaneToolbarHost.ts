@@ -1,9 +1,9 @@
-// Portal slots that place the chat and its Chat/Terminal switch inside panes; absent slots leave
-// them in the column and the header.
+// Portal slots that place the chat, its Chat/Terminal switch and its task preview inside panes;
+// absent slots leave them in the column and the header.
 
 import { useCallback, useRef, useSyncExternalStore } from "react";
 
-type SlotKind = "body" | "viewToggle";
+type SlotKind = "body" | "viewToggle" | "tasks";
 
 const hosts = new Map<string, HTMLElement>();
 const listeners = new Set<() => void>();
@@ -108,6 +108,20 @@ export function useChatPaneViewToggleHostRef(
 /** Where the header's Chat/Terminal switch renders, in the chat pane's strip, or null. */
 export const useChatPaneViewToggleHost = (conversationId: string | null | undefined) =>
   useHost("viewToggle", conversationId);
+
+/** Make `element` the spot in the chat card's own row where its task preview renders. */
+export const claimChatPaneTasksHost = (conversationId: string, element: HTMLElement) =>
+  setHost("tasks", conversationId, element);
+
+/** Let go of `element` as that spot; a spot another row claimed since stays. */
+export function releaseChatPaneTasksHost(conversationId: string, element: HTMLElement): void {
+  if (hosts.get(slotKey("tasks", conversationId)) === element)
+    setHost("tasks", conversationId, null);
+}
+
+/** Where `conversationId`'s task preview renders in the chat card's row, or null for the thread. */
+export const useChatPaneTasksHost = (conversationId: string | null | undefined) =>
+  useHost("tasks", conversationId);
 
 const besideSplit = new Set<string>();
 
