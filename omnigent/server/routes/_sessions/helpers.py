@@ -5454,7 +5454,9 @@ def _publish_status(
     while the chat itself shows "Working…".
 
     :param expected_revision: Revision captured before awaiting status preparation.
-        A newer publication supersedes this edge, without undoing label writes.
+        A newer status change supersedes this edge, without undoing label writes.
+        A superseded edge skips publication and its turn-end notifications and
+        scheduled-run completion.
     :param session_id: Session/conversation identifier.
     :param status: New session status value.
     :param error: Failure detail to forward on a ``"failed"``
@@ -5522,7 +5524,8 @@ def _publish_status(
         return
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
-    _session_status_revisions[session_id] = _session_status_revisions.get(session_id, 0) + 1
+    if previous_status != status:
+        _session_status_revisions[session_id] = _session_status_revisions.get(session_id, 0) + 1
     if status not in ("running", "waiting"):
         session_live_state.record_child_status(
             session_id, None, status, handoffs=session_live_state.handoff_count(session_id)

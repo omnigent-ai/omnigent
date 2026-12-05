@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -58,6 +60,8 @@ async def status_driver(
 
         async def __aiter__(self) -> AsyncIterator[bytes]:
             event = {"type": "session.status", "status": self.status}
+            if self.status == "idle":
+                event["turn_completed"] = True
             if self.status == "failed":
                 event["error"] = {"code": "runner_error", "message": "The turn failed."}
             yield f"data: {json.dumps(event)}\n\n".encode()
@@ -78,6 +82,8 @@ async def status_driver(
                     await orchestration._relay_runner_stream_once(session_id, runner, store)
             else:
                 data = {"status": status}
+                if status == "idle":
+                    data["turn_completed"] = True
                 if status == "failed":
                     data["output"] = "The turn failed."
                 response = await client.post(
@@ -152,6 +158,42 @@ async def test_new_running_edge_after_idle_is_published(status_driver: _StatusDr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("previous_status,status", [("idle", "running"), ("running", "idle")])
+async def test_duplicate_status_does_not_supersede_pending_transition(
+    monkeypatch: pytest.MonkeyPatch, previous_status: str, status: str
+) -> None:
+    session_id = "duplicate_status_transition"
+    published = Mock()
+    completed = Mock()
+    notified = Mock()
+    monkeypatch.setattr(session_stream, "publish", published)
+    monkeypatch.setattr(helpers.session_live_state, "persist_scheduled_run_completion", completed)
+    monkeypatch.setattr(helpers.session_pull_requests, "notify_turn_end", notified)
+    try:
+        helpers._publish_status(session_id, previous_status)
+        revision = common._session_status_revisions[session_id]
+        completed.reset_mock()
+        notified.reset_mock()
+        # Another status path repeats the current edge while this transition waits.
+        helpers._publish_status(session_id, previous_status)
+        helpers._publish_status(
+            session_id, status, expected_revision=revision, turn_completed=True
+        )
+        assert common._session_status_cache[session_id] == status
+        assert [call.args[1]["status"] for call in published.call_args_list] == [
+            previous_status,
+            previous_status,
+            status,
+        ]
+        if status == "idle":
+            completed.assert_called_once_with(session_id, "succeeded", turn_completed=True)
+            notified.assert_called_once_with(session_id)
+    finally:
+        orchestration._relinquish_session_live_state(session_id)
+        session_stream.close(session_id)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status_driver", ["relay"], indirect=True)
 async def test_recovered_idle_supersedes_running_waiting_for_labels(
     status_driver: _StatusDriver, monkeypatch: pytest.MonkeyPatch
@@ -190,3 +232,61 @@ async def test_recovered_idle_supersedes_running_waiting_for_labels(
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@asynccontextmanager
+async def _status_waiting(
+    driver: _StatusDriver, status: str, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[None]:
+    reached = threading.Event()
+    release = threading.Event()
+    with monkeypatch.context() as patch:
+        if status == "idle" and driver.module is orchestration:
+            original_record = orchestration.session_live_state.record_recovery_turn
+
+            def paused_record(*args: Any, **kwargs: Any) -> None:
+                reached.set()
+                assert release.wait(5)
+                original_record(*args, **kwargs)
+
+            patch.setattr(orchestration.session_live_state, "record_recovery_turn", paused_record)
+        else:
+            name = (
+                "_enrich_terminal_status_with_subagent_output"
+                if status == "idle"
+                else "_persist_session_status_error_labels"
+            )
+            original = getattr(driver.module, name)
+
+            async def paused(*args: Any, **kwargs: Any) -> Any:
+                reached.set()
+                assert await asyncio.to_thread(release.wait, 5)
+                return await original(*args, **kwargs)
+
+            patch.setattr(driver.module, name, paused)
+        task = asyncio.create_task(driver.publish(status))
+        try:
+            assert await asyncio.to_thread(reached.wait, 5)
+            yield
+            release.set()
+            await asyncio.wait_for(task, 5)
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending_status", ["running", "idle"])
+async def test_duplicate_status_does_not_discard_pending_change(
+    status_driver: _StatusDriver, monkeypatch: pytest.MonkeyPatch, pending_status: str
+) -> None:
+    driver = status_driver
+    initial_status = "idle" if pending_status == "running" else "running"
+    helpers._publish_status(driver.session_id, initial_status)
+    driver.published.reset_mock()
+    async with _status_waiting(driver, pending_status, monkeypatch):
+        helpers._publish_status(driver.session_id, initial_status)
+    assert common._session_status_cache[driver.session_id] == pending_status
+    assert driver.statuses() == [initial_status, pending_status]
