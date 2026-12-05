@@ -4,6 +4,7 @@ with the session access projects confer."""
 from __future__ import annotations
 
 import asyncio
+import linecache
 import sys
 import threading
 import time
@@ -48,13 +49,58 @@ def _input_wait(
     try:
         yield
     except (AssertionError, TimeoutError) as error:
-        details: list[str] = []
+        details = [f"wait_timed_out_monotonic={time.monotonic():.6f}"]
         try:
+            trace = error.__traceback__
+            while trace is not None:
+                if trace.tb_frame.f_code is poll_until_async.__code__:
+                    timing = trace.tb_frame.f_locals
+                    started = timing["deadline"] - timing["timeout_s"]
+                    details.append(f"wait_started_monotonic={started:.6f}")
+                trace = trace.tb_next
             state = {
                 name: list(getattr(inputs, name))
                 for name in ("_drains", "_deliveries", "_receipt_watches", "_runner_workers")
             }
             details.extend([f"{state=}", f"{sent=}"])
+            # Show what each remaining drain is awaiting when delivery times out.
+            for task, _wake in inputs._drains.values():
+                awaiting: list[Any] = [task]
+                seen: set[int] = set()
+                frames_seen: set[int] = set()
+                while awaiting and len(frames_seen) < 20:
+                    current = awaiting.pop()
+                    if current is None or id(current) in seen:
+                        continue
+                    seen.add(id(current))
+                    if isinstance(current, asyncio.Task):
+                        details.append(f"Drain task: {current!r}")
+                        frames = current.get_stack(limit=20 - len(frames_seen))
+                        awaiting.extend(
+                            [getattr(current, "_fut_waiter", None), current.get_coro()]
+                        )
+                    else:
+                        frame = getattr(current, "cr_frame", None) or getattr(
+                            current, "gi_frame", None
+                        )
+                        frames = [frame] if frame is not None else []
+                        awaiting.append(
+                            getattr(current, "cr_await", None)
+                            or getattr(current, "gi_yieldfrom", None)
+                        )
+                    for frame in frames:
+                        if id(frame) in frames_seen:
+                            continue
+                        frames_seen.add(id(frame))
+                        if frame.f_code.co_name == "_drain":
+                            statement = linecache.getline(
+                                frame.f_code.co_filename, frame.f_lineno
+                            ).strip()
+                            details.append(
+                                f"Drain backoff={frame.f_locals.get('delay')!r}; "
+                                f"current_statement={statement}"
+                            )
+                        details.extend(traceback.format_stack(frame, limit=1))
             pending = [
                 (item.status, item.id)
                 for item in inputs.conversations.list_pending_inputs(session_id)
