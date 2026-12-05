@@ -189,7 +189,7 @@ def test_split_move_between_list_and_close_panes_in_the_terminal_view(
     _select_view(page, "terminal")
     panes = _main_panes(page)
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
-    expect(panes.get_by_test_id("pane-strip-split-right").first).to_be_attached(timeout=60_000)
+    expect(page.get_by_test_id("pane-strip-split-right")).to_have_count(1, timeout=60_000)
     expect(_header_splits(page)).to_have_count(0)
 
     shell = _split_from(page, panes, agent)
