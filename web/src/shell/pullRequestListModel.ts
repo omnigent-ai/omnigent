@@ -716,11 +716,16 @@ export function checkResult(checks: PullRequestChecks, incomplete = false): Chec
   };
 }
 
-/** The signed-in account the provider CLI acts as, when the host reports it. */
+/**
+ * The signed-in account the provider CLI acts as, when the host reports it. None while the
+ * chosen account is signed out: the host acts as nobody then, so gh's active account isn't it.
+ */
 export function viewerLogin(auth: {
   selected_account: string | null;
+  selected_account_signed_in?: boolean;
   accounts: { login: string; active: boolean }[] | null;
 }): string | null {
+  if (auth.selected_account_signed_in === false) return null;
   return auth.selected_account ?? auth.accounts?.find((account) => account.active)?.login ?? null;
 }
 

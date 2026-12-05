@@ -126,6 +126,7 @@ import {
   type PullRequestInfo,
   type PullRequestTimelineEvent,
 } from "@/hooks/usePullRequests";
+import { shownLogin } from "@/pullRequestPage/pullRequestAccountScope";
 import {
   PULL_REQUEST_MARKDOWN_COMPONENTS,
   PULL_REQUEST_MARKDOWN_REMARK_PLUGINS,
@@ -212,13 +213,16 @@ function codeSpans(text: string): React.ReactNode {
 function GithubAccountSelector({
   conversationId,
   info,
+  recovering = false,
 }: {
   conversationId: string;
   info: NormalizedPullRequestInfo;
+  /** The chosen account is signed out, so even gh's only account is a choice. */
+  recovering?: boolean;
 }) {
   const setPref = useSetPullRequestPreference(conversationId);
   const accounts = info.auth.accounts ?? [];
-  if (!info.capabilities.account_switching || accounts.length <= 1) return null;
+  if (!info.capabilities.account_switching || accounts.length <= (recovering ? 0 : 1)) return null;
 
   const selectedAccount = info.auth.selected_account ?? undefined;
 
@@ -273,6 +277,8 @@ export type PullRequestPanelState =
   | { kind: "unsupported-remote"; remoteHost: string | undefined }
   | { kind: "no-cli"; cli: string }
   | { kind: "repo-unresolved" }
+  /** The account chosen for the PR isn't signed in on the host, so nothing is read as another. */
+  | { kind: "account-signed-out"; login: string | null }
   | { kind: "no-pr"; branch: string | undefined }
   | { kind: "ready" };
 
@@ -311,6 +317,10 @@ export function derivePullRequestPanelState(info: {
   // A provider can authenticate with a token without installing its CLI.
   if (auth.cli?.available === false && !auth.authenticated) {
     return { kind: "no-cli", cli: auth.cli.name };
+  }
+  // The host refused to read as another account; saying "no PR" would hide why.
+  if (auth.selected_account_signed_in === false) {
+    return { kind: "account-signed-out", login: shownLogin(auth.unavailable_account) };
   }
   // Not signed in, or signed in but the upstream repo can't be resolved —
   // both point the user at the provider's sign-in check.
@@ -1959,6 +1969,25 @@ export function PullRequestPanelDetails({
         >
           {normalized && (
             <GithubAccountSelector conversationId={conversationId} info={normalized} />
+          )}
+          {emptyStateAction}
+        </PullRequestEmptyState>
+      );
+    case "account-signed-out":
+      return (
+        <PullRequestEmptyState
+          icon={KeyRoundIcon}
+          title={
+            panelState.login
+              ? `@${panelState.login} isn’t signed in on this host`
+              : "The chosen GitHub account isn’t signed in on this host"
+          }
+          hint={codeSpans(
+            "Nothing is read or changed as another account. Sign in to it on the host with `gh auth login`, or choose another account.",
+          )}
+        >
+          {normalized && (
+            <GithubAccountSelector conversationId={conversationId} info={normalized} recovering />
           )}
           {emptyStateAction}
         </PullRequestEmptyState>

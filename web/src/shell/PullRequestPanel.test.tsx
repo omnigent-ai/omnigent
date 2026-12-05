@@ -1850,6 +1850,23 @@ describe("PullRequestPanel", () => {
     expect(screen.queryByTestId("diff")).toBeNull();
   });
 
+  it("says a signed-out chosen account isn't signed in, never that the branch has no PR", () => {
+    // What the host answers once gh signs out of the repository's chosen account.
+    const info = state.info!.data!;
+    info.pr = null;
+    info.authenticated = true;
+    info.repo = { name_with_owner: "acme/app" };
+    info.selected_account = "gone";
+    info.selected_account_signed_in = false;
+    // The chosen account isn't listed, so gh's one remaining account is still a choice.
+    info.accounts = [{ login: "work", active: true, state: "success", host: "github.com" }];
+    renderPanel();
+    const emptyState = screen.getByText("@gone isn’t signed in on this host").parentElement;
+    expect(emptyState).toHaveTextContent("Nothing is read or changed as another account.");
+    expect(emptyState).toContainElement(screen.getByRole("combobox", { name: "GitHub account" }));
+    expect(screen.queryByText(/No open PR for/)).toBeNull();
+  });
+
   it.each([1, 2])("offers the stored PR in the empty state with %i GitHub accounts", (count) => {
     const url = "https://github.com/acme/app/pull/6000";
     const info = state.info!.data!;
@@ -2850,6 +2867,19 @@ describe("derivePullRequestPanelState", () => {
     error: null as unknown,
     data: undefined as PullRequestInfo | undefined,
     ...over,
+  });
+
+  it("says a chosen account the host can't sign in as is signed out, ahead of having no PR", () => {
+    const signedOut = {
+      ...ready,
+      pr: null,
+      selected_account: "gone",
+      selected_account_signed_in: false,
+    } as PullRequestInfo;
+    expect(derivePullRequestPanelState(q({ data: signedOut }))).toEqual({
+      kind: "account-signed-out",
+      login: "gone",
+    });
   });
 
   it("orders transient states ahead of data", () => {

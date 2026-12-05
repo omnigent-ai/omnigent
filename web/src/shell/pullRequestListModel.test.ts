@@ -683,6 +683,14 @@ describe("viewerLogin", () => {
     expect(viewerLogin({ selected_account: null, accounts })).toBe("bo");
     expect(viewerLogin({ selected_account: null, accounts: null })).toBeNull();
   });
+
+  it("names no viewer while the chosen account is signed out, not gh's active one", () => {
+    // The normalizer has taken the signed-out login out of selected_account by now.
+    const accounts = [{ login: "bo", active: true }];
+    expect(
+      viewerLogin({ selected_account: null, selected_account_signed_in: false, accounts }),
+    ).toBeNull();
+  });
 });
 
 describe("storedPullRequestHint", () => {

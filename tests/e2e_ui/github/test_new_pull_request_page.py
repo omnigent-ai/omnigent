@@ -540,6 +540,37 @@ def test_a_signed_out_account_refuses_the_pr_and_offers_another(
     expect(refused).to_have_count(0)
 
 
+def test_a_signed_out_account_is_named_on_the_classic_page_too(
+    page: Page, two_account_pull_request_session: PullRequestSession
+) -> None:
+    """With pull_requests_v2 off, a signed-out choice says so, with the account to choose,
+    rather than that the branch has no PR."""
+    session = two_account_pull_request_session
+    sidebar = _open_linked_pull_request(page, session)
+    sidebar.get_by_role("button", name="Changes as @work. Change").click()
+    page.get_by_role("menuitemradio", name=re.compile(r"@personal\b")).click()
+    expect(sidebar.get_by_role("button", name="Changes as @personal. Change")).to_be_visible(
+        timeout=60_000
+    )
+
+    def without_pull_requests_v2(route: Route) -> None:
+        response = route.fetch()
+        info = response.json()
+        info["features"] = {**(info.get("features") or {}), "pull_requests_v2": False}
+        route.fulfill(response=response, json=info)
+
+    page.route("**/v1/info", without_pull_requests_v2)
+    sign_out(session.gh_binary, "personal")
+    page.reload()
+    expect(sidebar.get_by_text("@personal isn’t signed in on this host")).to_be_visible(
+        timeout=60_000
+    )
+    expect(sidebar.get_by_text(re.compile(r"^No open PR for"))).to_have_count(0)
+    # The classic page, not the new one, and gh's one remaining account is offered.
+    expect(sidebar.locator(".pr-page-header[data-sections]")).to_have_count(0)
+    expect(sidebar.get_by_role("combobox", name="GitHub account")).to_be_visible()
+
+
 def test_the_classic_page_shows_with_pull_requests_v2_off(
     page: Page, pull_request_session: PullRequestSession
 ) -> None:
