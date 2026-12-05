@@ -325,6 +325,72 @@ def test_the_list_shows_and_sorts_by_the_hosts_diff_sizes_and_update_times(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+# The focused element's drawn focus: an outline, or a box-shadow ring with a spread.
+_FOCUS_DRAWN = """() => {
+  const focused = document.activeElement;
+  const style = getComputedStyle(focused);
+  return {
+    name: focused.getAttribute("role") + " " + (focused.textContent || "").trim(),
+    outline: style.outlineStyle !== "none" && style.outlineWidth !== "0px",
+    ring: /\\b0px 0px 0px [1-9]/.test(style.boxShadow),
+  };
+}"""
+
+
+def test_a_clicked_section_tab_draws_no_focus_ring_until_a_key_moves_focus(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """A clicked section keeps no ring through full screen and Escape; keyboard focus shows one."""
+    sidebar = _open_pull_request_list(page, pull_request_session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    # Full screen gives the header room for its tabs, so they don't fold into a picker mid-click.
+    full_screen = sidebar.get_by_role("button", name=re.compile(r"full screen$", re.IGNORECASE))
+    full_screen.click()
+    expect(full_screen).to_have_attribute("aria-pressed", "true")
+    row.get_by_text(_TITLE, exact=True).click()
+    changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
+    changes.click()
+    expect(changes).to_have_attribute("aria-selected", "true")
+    # The full-screen shortcut and Escape are key presses, which browsers count as keyboard focus.
+    # Out of full screen and back, the narrower header may swap the tabs for a picker and back.
+    page.keyboard.press("ControlOrMeta+Shift+F")
+    expect(full_screen).to_have_attribute("aria-pressed", "false")
+    page.keyboard.press("ControlOrMeta+Shift+F")
+    expect(full_screen).to_have_attribute("aria-pressed", "true")
+    expect(changes).to_be_focused()
+    page.keyboard.press("Escape")
+    # Once the tab's focus transition ends, so a ring on its way in would show.
+    page.wait_for_function("() => document.activeElement.getAnimations().length === 0")
+    drawn = page.evaluate(_FOCUS_DRAWN)
+    assert drawn["name"].startswith("tab Changes"), drawn
+    assert (drawn["outline"], drawn["ring"]) == (False, False), drawn
+
+    page.keyboard.press("ArrowLeft")
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^Commits"))).to_be_focused()
+    page.wait_for_function(f"() => ({_FOCUS_DRAWN})().ring", timeout=5_000)
+    drawn = page.evaluate(_FOCUS_DRAWN)
+    assert drawn["name"].startswith("tab Commits"), drawn
+    assert (drawn["outline"], drawn["ring"]) == (True, True), drawn
+
+    # After a click elsewhere, focus ⌘K sends to a section is the keyboard's, and shows a ring.
+    sidebar.get_by_text("1 commit", exact=True).click()
+    page.keyboard.press("ControlOrMeta+k")
+    palette = page.get_by_test_id("command-palette-input")
+    expect(palette).to_be_focused(timeout=10_000)
+    palette.fill("Show the pull request’s overview")
+    option = page.get_by_role("option", name=re.compile("overview"))
+    expect(option).to_have_attribute("aria-selected", "true")
+    palette.press("Enter")
+    overview = sidebar.get_by_role("tab", name=re.compile(r"^Overview"))
+    expect(overview).to_have_attribute("aria-selected", "true")
+    expect(overview).to_be_focused()
+    page.wait_for_function(f"() => ({_FOCUS_DRAWN})().ring", timeout=5_000)
+    drawn = page.evaluate(_FOCUS_DRAWN)
+    assert (drawn["outline"], drawn["ring"]) == (True, True), drawn
+    _assert_no_gh_call_failed(pull_request_session.gh_binary)
+
+
 def test_link_a_pr_and_the_command_palette_open_the_link_picker(
     page: Page, unlinked_pull_request_session: PullRequestSession
 ) -> None:

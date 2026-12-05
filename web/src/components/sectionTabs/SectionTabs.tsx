@@ -3,7 +3,7 @@
 // live row and its passive measuring copy share one face, class and stylesheet scope.
 
 import type { LucideIcon } from "lucide-react";
-import { type ComponentProps, useLayoutEffect, useRef } from "react";
+import { type ComponentProps, useEffect, useLayoutEffect, useRef } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import {
@@ -19,6 +19,7 @@ import {
   tabsListVariants,
   tabsTriggerClassName,
 } from "@/components/ui/tabs";
+import { focusFromPointer, movesFocus, trackFocusOrigin } from "@/lib/focusOrigin";
 import { cn } from "@/lib/utils";
 
 import { useSlidingTabIndicator } from "./useSlidingTabIndicator";
@@ -61,6 +62,20 @@ const SECTION_TAB_CLASS = cn(
   "data-active:font-semibold data-active:text-foreground dark:data-active:text-foreground",
   "after:bg-brand-accent",
 );
+
+/**
+ * A live tab's focus: for keyboard focus, a full-strength 1px line inside a soft halo, so it
+ * stands out in every theme; none where a pointer put focus on the sections, as
+ * {@link FoldingSectionTabs} marks it.
+ */
+const SECTION_TAB_FOCUS_CLASS = cn(
+  "focus-visible:border-transparent focus-visible:outline-1 focus-visible:outline-offset-0 focus-visible:outline-ring focus-visible:ring-[3px] focus-visible:ring-ring/50",
+  "group-data-pointer-focus/section-navigation:focus-visible:outline-none group-data-pointer-focus/section-navigation:focus-visible:ring-0",
+);
+
+/** The picker's focus, which shows the same way. */
+const SECTION_PICKER_FOCUS_CLASS =
+  "group-data-pointer-focus/section-navigation:focus-visible:border-input group-data-pointer-focus/section-navigation:focus-visible:ring-0";
 
 /** A section's tab face: its icon, label and count, the same in the tab and its measure. */
 function SectionTabFace({ tab }: { tab: SectionTab }) {
@@ -111,7 +126,7 @@ export function SectionTabs({
             disabled={disabled}
             // Where a narrow pane leaves only the icon, its label still shows on hover.
             title={narrow === "drop-labels" ? tab.label : undefined}
-            className={SECTION_TAB_CLASS}
+            className={cn(SECTION_TAB_CLASS, SECTION_TAB_FOCUS_CLASS)}
           >
             <SectionTabFace tab={tab} />
           </TabsTrigger>
@@ -203,6 +218,14 @@ export function FoldingSectionTabs<Id extends string>({
   pickerProps?: Record<`data-${string}`, string>;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
+  useEffect(trackFocusOrigin, []);
+  // Marks focus a pointer put here, kept through the swap below, until a key moves it.
+  const markFocusOrigin = (fromPointer: boolean) => {
+    const container = containerRef.current;
+    if (!container) return;
+    if (fromPointer) container.dataset.pointerFocus = "";
+    else delete container.dataset.pointerFocus;
+  };
   // Whether focus, or the picker's open list, belongs to the navigation: a swap keeps it there.
   const ownsFocus = useRef(false);
   const pickerOpen = useRef(false);
@@ -217,13 +240,22 @@ export function FoldingSectionTabs<Id extends string>({
   return (
     <div
       ref={containerRef}
-      className={className}
+      className={cn("group/section-navigation", className)}
       onFocus={() => {
+        // Focus coming in is the pointer's only after a press with no key since. Moving within,
+        // as the swap does after a shortcut, keeps a pointer's mark; a click here adds one.
+        const entering = !ownsFocus.current;
         ownsFocus.current = true;
+        const marked = !!containerRef.current && "pointerFocus" in containerRef.current.dataset;
+        markFocusOrigin(entering ? focusFromPointer() : marked || focusFromPointer());
       }}
       onBlur={(event) => {
         const next = event.relatedTarget;
         ownsFocus.current = next instanceof Node && !!containerRef.current?.contains(next);
+        if (!ownsFocus.current) markFocusOrigin(false);
+      }}
+      onKeyDown={(event) => {
+        if (movesFocus(event)) markFocusOrigin(false);
       }}
     >
       <SectionTabs
@@ -248,7 +280,7 @@ export function FoldingSectionTabs<Id extends string>({
             aria-label={pickerLabel}
             {...{ [SECTION_PICKER]: "" }}
             {...pickerProps}
-            className="max-w-full font-medium"
+            className={cn("max-w-full font-medium", SECTION_PICKER_FOCUS_CLASS)}
           >
             <SelectValue />
           </SelectTrigger>
