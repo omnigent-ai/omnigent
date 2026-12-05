@@ -473,6 +473,11 @@ class SchemaOptions(TypedDict, total=False):
     schema_policy: SchemaPolicy
 
 
+def schema_options(schema_policy: SchemaPolicy) -> SchemaOptions:
+    """Forward only verification; keep default calls free of the new keyword."""
+    return {"schema_policy": "verify"} if schema_policy == "verify" else {}
+
+
 def get_or_create_engine(db_uri: str, *, schema_policy: SchemaPolicy = "create") -> Engine:
     """
     Return a cached engine for the given URI, creating one if needed.
@@ -492,7 +497,7 @@ def get_or_create_engine(db_uri: str, *, schema_policy: SchemaPolicy = "create")
         with _engine_lock:
             if db_uri not in _engine_cache:
                 engine = _create_engine(db_uri)
-                _initialize_or_verify_schema(engine, db_uri, schema_policy=schema_policy)
+                _initialize_or_verify_schema(engine, db_uri, **schema_options(schema_policy))
                 from omnigent.runtime.telemetry import instrument_sqlalchemy_engine
 
                 instrument_sqlalchemy_engine(engine)
@@ -541,7 +546,7 @@ def get_or_create_conversation_engine(
         with _engine_lock:
             if conv_uri not in _engine_cache:
                 engine = _create_engine(conv_uri)
-                _ensure_conversation_tables(engine, schema_policy=schema_policy)
+                _ensure_conversation_tables(engine, **schema_options(schema_policy))
                 from omnigent.runtime.telemetry import instrument_sqlalchemy_engine
 
                 instrument_sqlalchemy_engine(engine)
@@ -714,7 +719,7 @@ def run_migrations_with_retry(
         engine = engine_factory(db_uri)
         try:
             if schema_policy == "verify":
-                _initialize_or_verify_schema(engine, db_uri, schema_policy=schema_policy)
+                _initialize_or_verify_schema(engine, db_uri, **schema_options(schema_policy))
             else:
                 _run_migrations(engine, db_uri)
             return
@@ -868,6 +873,7 @@ def _initialize_or_verify_schema(
     if schema_policy == "verify":
         current = _get_current_db_revision(engine)
         head = _get_head_db_revision(db_uri)
+        _verify_db_revision_is_supported(db_uri, current, head)
         if current != head:
             raise RuntimeError(
                 "This server requires a ready database prepared by an all server; "

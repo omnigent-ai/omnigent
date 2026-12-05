@@ -86,6 +86,7 @@ def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, 
         )
         assert result.exit_code == 0, result.output
         run.assert_called_once()
+        assert len(apps) == 1
         if plane in (None, "all"):
             lookup.assert_called_once()
             register.assert_called_once()

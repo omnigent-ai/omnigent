@@ -85,6 +85,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
     shared_read_scope,
     strip_nul_bytes,
 )
@@ -1061,7 +1062,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Omnigent DB: agents, hosts, policies, files, user_daily_costs,
         # session_permissions, comments, omnigent_conversation_metadata,
         # session_journal_entries, session_journal_heads.
-        self._engine = get_or_create_engine(storage_location, schema_policy=schema_policy)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.conversation_store",
@@ -1085,7 +1086,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         self._conv_engine = (
             self._engine
             if conv_uri == storage_location
-            else get_or_create_conversation_engine(conv_uri, schema_policy=schema_policy)
+            else get_or_create_conversation_engine(conv_uri, **schema_options(schema_policy))
         )
         self._conv_session = make_named_managed_session_maker(
             self._conv_engine,
@@ -1114,7 +1115,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             if self._conv_engine.dialect.name == "sqlite"
             else cast(ColumnElement[Any], SqlConversation.id)
         )
-        ensure_fts_table(self._conv_engine, schema_policy=schema_policy)
+        ensure_fts_table(self._conv_engine, **schema_options(schema_policy))
 
     def _get_meta(self, conversation_id: str) -> SqlConversationMetadata | None:
         """

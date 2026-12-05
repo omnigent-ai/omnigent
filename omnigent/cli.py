@@ -1594,9 +1594,10 @@ def _create_memory_store(
     config = memory_config if isinstance(memory_config, dict) else {}
     chosen = backend or config.get("backend") or "sqlalchemy"
     if chosen == "sqlalchemy":
+        from omnigent.db.utils import schema_options
         from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 
-        return SqlAlchemyMemoryStore(db_uri, schema_policy=schema_policy)
+        return SqlAlchemyMemoryStore(db_uri, **schema_options(schema_policy))
     if chosen != "hindsight":
         raise click.ClickException(
             f"Unknown memory backend {chosen!r}; expected 'sqlalchemy' or 'hindsight'."
@@ -4710,19 +4711,7 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
         yield listener
 
 
-class _ServerGroup(click.Group):
-    """Validate foreground-only plane selection before server dispatch."""
-
-    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
-        remaining = super().parse_args(ctx, args)
-        if ctx.params.get("plane", "all") != "all" and (
-            ctx.params.get("background") or ctx._protected_args
-        ):
-            raise click.UsageError("A non-all --plane is supported only for a foreground server.")
-        return remaining
-
-
-@cli.group("server", cls=_ServerGroup, invoke_without_command=True)
+@cli.group("server", invoke_without_command=True)
 @click.option(
     "--plane",
     type=click.Choice(["all", "session", "project"]),
@@ -4895,6 +4884,9 @@ def server(
         var that ``create_app`` reads; ``None`` leaves the env var untouched.
     :returns: None.
     """
+    if plane != "all" and (background or ctx.invoked_subcommand is not None):
+        raise click.UsageError("A non-all --plane is supported only for a foreground server.")
+
     if ctx.invoked_subcommand is not None:
         # A subcommand (stop/status) handles this invocation; the body
         # below is the server path for the bare ``server`` group.

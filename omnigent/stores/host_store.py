@@ -42,6 +42,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
@@ -308,7 +309,9 @@ class HostStore:
         :param storage_location: SQLAlchemy database URI, e.g.
             ``"sqlite:///hosts.db"``.
         """
-        self._engine: Engine = get_or_create_engine(storage_location, schema_policy=schema_policy)
+        self._engine: Engine = get_or_create_engine(
+            storage_location, **schema_options(schema_policy)
+        )
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.host_store",

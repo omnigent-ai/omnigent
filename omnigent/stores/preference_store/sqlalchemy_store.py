@@ -26,6 +26,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.preference_sync import (
@@ -110,7 +111,7 @@ class SqlAlchemyPreferenceStore:
         self, storage_location: str, *, schema_policy: SchemaPolicy = "create", authority_id: str
     ) -> None:
         self._authority = _Metadata(authority_id=authority_id).authority_id
-        self._engine = get_or_create_engine(storage_location, schema_policy=schema_policy)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.preference_store"
         )

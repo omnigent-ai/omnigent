@@ -16,6 +16,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     now_epoch_us,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import Comment, CommentsFingerprint
 from omnigent.entities.comment import PullRequestCommentAnchor
@@ -120,7 +121,7 @@ class SqlAlchemyCommentStore(CommentStore):
             e.g. ``"sqlite:///omnigent.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location, schema_policy=schema_policy)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.comment_store",

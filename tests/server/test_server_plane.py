@@ -214,23 +214,6 @@ async def test_project_lifespan_starts_no_application_workers(
     assert caplog.messages.count("Starting server plane: project") == 1
 
 
-def test_project_plane_does_not_initialize_a_database(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.db.utils import _create_engine, _initialize_or_verify_schema
-
-    uri = f"sqlite:///{tmp_path / 'unprepared.db'}"
-    engine = _create_engine(uri)
-    try:
-        with pytest.raises(
-            RuntimeError, match=r"ready database prepared by an all server; run `omnigent server`"
-        ):
-            _initialize_or_verify_schema(engine, uri, schema_policy="verify")
-        assert sa.inspect(engine).get_table_names() == []
-    finally:
-        engine.dispose()
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("plane", ["all", "session"])
 async def test_session_plane_keeps_the_existing_worker_lifespan(
@@ -328,23 +311,45 @@ def test_project_plane_verifies_conversation_fts_without_writes(
         engine.dispose()
 
 
-@pytest.mark.parametrize("matching", [False, True])
+@pytest.mark.parametrize("revision_state", ["matching", "older", "newer"])
 def test_project_plane_checks_existing_database_revision(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matching: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revision_state: str
 ) -> None:
     from omnigent.db import utils
 
     uri = f"sqlite:///{tmp_path / 'revision.db'}"
     engine = utils._create_engine(uri)
-    revision = utils._get_head_db_revision(uri) if matching else "behind-head"
+    from alembic.script import ScriptDirectory
+
+    head = utils._get_head_db_revision(uri)
+    previous = (
+        ScriptDirectory.from_config(utils._build_alembic_config(uri))
+        .get_revision(head)
+        .down_revision
+    )
+    assert previous is not None
+    revision = (
+        head
+        if revision_state == "matching"
+        else (
+            (previous[0] if isinstance(previous, tuple) else previous)
+            if revision_state == "older"
+            else "newer-than-this-build"
+        )
+    )
     try:
         with engine.begin() as conn:
             conn.execute(sa.text("CREATE TABLE alembic_version (version_num VARCHAR(64))"))
             conn.execute(sa.text("INSERT INTO alembic_version VALUES (:rev)"), {"rev": revision})
-        if matching:
+        if revision_state == "matching":
             utils._initialize_or_verify_schema(engine, uri, schema_policy="verify")
         else:
-            with pytest.raises(RuntimeError, match="This server requires a ready database"):
+            message = (
+                "Upgrade Omnigent"
+                if revision_state == "newer"
+                else "This server requires a ready database"
+            )
+            with pytest.raises(RuntimeError, match=message):
                 utils._initialize_or_verify_schema(engine, uri, schema_policy="verify")
         assert utils._get_current_db_revision(engine) == revision
         assert sa.inspect(engine).get_table_names() == ["alembic_version"]

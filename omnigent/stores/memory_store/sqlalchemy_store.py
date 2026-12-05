@@ -16,6 +16,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.stores.memory_store import (
     DEFAULT_PAGE_SIZE,
@@ -58,7 +59,7 @@ class SqlAlchemyMemoryStore(MemoryStore):
         :param storage_location: SQLAlchemy database URI, e.g.
             ``"sqlite:///chat.db"``.
         """
-        self._engine = get_or_create_engine(storage_location, schema_policy=schema_policy)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.memory_store"
         )

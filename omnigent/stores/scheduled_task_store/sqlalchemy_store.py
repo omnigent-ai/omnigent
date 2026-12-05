@@ -69,6 +69,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.errors import ErrorCode, OmnigentError
@@ -657,7 +658,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         super().__init__(storage_location)
         self._dispatch_enabled = False
         self._trigger_poll_seconds: int | None = None
-        self._engine = get_or_create_engine(storage_location, schema_policy=schema_policy)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.scheduled_task_store",

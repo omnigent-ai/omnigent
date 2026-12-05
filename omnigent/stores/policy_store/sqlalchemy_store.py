@@ -27,6 +27,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import Policy
 from omnigent.stores.policy_store import PolicyStore
@@ -75,7 +76,7 @@ class SqlAlchemyPolicyStore(PolicyStore):
             e.g. ``"sqlite:///chat.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location, schema_policy=schema_policy)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.policy_store",
