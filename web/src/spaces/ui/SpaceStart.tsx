@@ -13,7 +13,7 @@ import { type Space, createSpace, deleteSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt, spaceNameFrom } from "@/spaces/host/spaceBuild";
 import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePages";
 import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
-import { beginBuildSpace } from "@/spaces/host/spaceTelemetry";
+import { beginBuildSpace, failBuildSpace } from "@/spaces/host/spaceTelemetry";
 import type { SpaceTemplate } from "@/spaces/templates/spaceTemplates";
 import { SpaceDescribeForm } from "./SpaceDescribeForm";
 import { SpaceTemplatesSection } from "./SpaceTemplateGallery";
@@ -73,14 +73,17 @@ function SpaceStartContent({
   const build = async (description: string) => {
     const startedAt = Date.now();
     const space = await createSpace(spaceNameFrom(description), description);
+    beginBuildSpace(space.id, startedAt);
     if (dismissed.current) {
       // Cancelled meanwhile: the list refreshes once the space is gone, never showing it.
       void deleteSpace(space.id)
-        .catch(() => undefined)
+        .then(
+          () => failBuildSpace(space.id),
+          () => undefined,
+        )
         .finally(() => invalidateSpaces(queryClient));
       return;
     }
-    beginBuildSpace(space.id, startedAt);
     openNewSession(space, composeSpaceBuildPrompt(space, description));
   };
   const onTemplateCreated = (space: Space, template: SpaceTemplate) => {

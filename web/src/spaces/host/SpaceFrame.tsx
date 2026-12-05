@@ -579,25 +579,25 @@ export function SpaceFrame({
   );
 
   const requestAction = useCallback(
-    async (request: SpaceActionRequest, signal: AbortSignal) => {
-      if (!claimGesture()) {
-        throw new BridgeError(
-          "PERMISSION_DENIED",
-          "Omnigent runs an action only right after a click in the space.",
-        );
-      }
-      // Timed from the accepted request to its delivery; the timing names only the outcome.
-      return timeSpaceAction((onDelivered) =>
-        requestSpaceAction(
+    async (request: SpaceActionRequest, signal: AbortSignal) =>
+      // Timed from the accepted request to its delivery or refusal, the refusal for want of a
+      // click included; the timing names only the outcome.
+      timeSpaceAction((onDelivered) => {
+        if (!claimGesture()) {
+          throw new BridgeError(
+            "PERMISSION_DENIED",
+            "Omnigent runs an action only right after a click in the space.",
+          );
+        }
+        return requestSpaceAction(
           latestRef.current.app,
           request,
           goTo,
           latestRef.current.sessionId,
           signal,
           onDelivered,
-        ),
-      );
-    },
+        );
+      }),
     [claimGesture, goTo],
   );
 

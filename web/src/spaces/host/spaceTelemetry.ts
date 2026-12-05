@@ -71,6 +71,12 @@ export function cancelOpenSpace(appId: string): void {
   pendingOpens.delete(appId);
 }
 
+/** Starts timing an open of the space, unless one is already in progress, such as a link's. */
+export function ensureOpenSpace(appId: string, entry: SpaceOpenEntry): void {
+  forgetStaleOpens(Date.now());
+  if (!pendingOpens.has(appId)) beginOpenSpace(appId, entry);
+}
+
 /** Records whether the space's content was already loaded when its frame mounted. */
 export function noteOpenSpaceCache(appId: string, cache: SpaceCacheState): void {
   const pending = pendingOpens.get(appId);

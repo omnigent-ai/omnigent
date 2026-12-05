@@ -540,6 +540,29 @@ describe("SpaceFrame", () => {
       expect(await requestAction("r1")).toContain("only right after a click in the space");
     });
 
+    it("times an action refused for want of a click as refused", async () => {
+      const events: OmnigentAnalyticsEvent[] = [];
+      setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+      try {
+        const { requestAction, getByText } = connectFrame();
+        render(<button type="button">Composer</button>);
+        fireEvent.pointerDown(getByText("Composer"));
+
+        await requestAction("r1");
+
+        expect(
+          events.filter(
+            (event) =>
+              event.type === "interaction_phase" &&
+              event.interactionKind === "space_action" &&
+              event.phase === "complete",
+          ),
+        ).toMatchObject([{ status: "failure", name: "refused" }]);
+      } finally {
+        setOmnigentHostConfig({});
+      }
+    });
+
     it("takes one action per click inside the space", async () => {
       const { requestAction, frame } = connectFrame();
 

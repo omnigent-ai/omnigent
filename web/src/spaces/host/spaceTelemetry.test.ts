@@ -6,6 +6,7 @@ import {
   beginBuildSpace,
   beginOpenSpace,
   cancelOpenSpace,
+  ensureOpenSpace,
   completeBuildSpace,
   completeOpenSpace,
   failBuildSpace,
@@ -73,6 +74,14 @@ describe("open_space", () => {
     completeOpenSpace("app-1");
 
     expect(interactions("open_space")).toHaveLength(2);
+  });
+
+  it("keeps an open already in progress, rather than restarting it from the panel", () => {
+    beginOpenSpace("app-1", "link");
+    ensureOpenSpace("app-1", "session_panel");
+    completeOpenSpace("app-1");
+
+    expect(interactions("open_space").map((event) => event.name)).toEqual(["link", "link.miss"]);
   });
 
   it("completes nothing for an open cancelled before its frame", () => {

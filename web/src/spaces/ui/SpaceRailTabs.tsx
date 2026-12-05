@@ -33,7 +33,7 @@ import { scrollTabIntoView } from "@/shell/WorkspaceTabsScroller";
 import { type Space, type SpaceContent, createSpace, deleteSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt, spaceNameFrom } from "@/spaces/host/spaceBuild";
 import { SPACE_START_PARAM, sessionIdFromPath } from "@/spaces/host/spacePages";
-import { beginBuildSpace, failBuildSpace } from "@/spaces/host/spaceTelemetry";
+import { beginBuildSpace, ensureOpenSpace, failBuildSpace } from "@/spaces/host/spaceTelemetry";
 import {
   mayHaveBeenDelivered,
   openSpaceSession,
@@ -231,13 +231,16 @@ function SpaceDraftPane({ sessionId, view }: { sessionId: string; view: SpaceTab
       // The description changed since the failed try: its space is not this one.
       dropUnfinished();
       const created = await createSpace(spaceNameFrom(description));
+      beginBuildSpace(created.id, startedAt);
       if (cancelled()) {
-        void deleteSpace(created.id).catch(() => undefined);
+        void deleteSpace(created.id).then(
+          () => failBuildSpace(created.id),
+          () => undefined,
+        );
         return;
       }
       space = created;
       unfinished.current = { description, space };
-      beginBuildSpace(space.id, startedAt);
     }
     await show(space);
     // Cancel already deleted the unfinished space.
@@ -719,15 +722,16 @@ export function useSpaceRailTabState(
     () => new Map((spaces ?? []).map((space) => [spaceRailKey(space.id), space])),
     [spaces],
   );
-  // A space tab the panel shows is a page view, once each time it becomes the shown tab. On a phone
-  // the tab shows in the drawer, which is open only while the space is full screen.
-  const spaceTabShown =
-    (mobile ? mobileOpen : showing && panelOpen) &&
-    selected !== null &&
-    spaceIdFromRailKey(selected) !== null;
+  // A space tab the panel shows is a page view, once each time it becomes the shown tab, and its
+  // open is timed unless a link or list already started it. On a phone the tab shows in the
+  // drawer, which is open only while the space is full screen.
+  const railSpaceId = selected === null ? null : spaceIdFromRailKey(selected);
+  const spaceTabShown = (mobile ? mobileOpen : showing && panelOpen) && railSpaceId !== null;
   useEffect(() => {
-    if (spaceTabShown) emitOmnigentAnalytics({ type: "page_view", pageId: "spaces.panel" });
-  }, [conversationId, selected, spaceTabShown]);
+    if (!spaceTabShown || railSpaceId === null) return;
+    emitOmnigentAnalytics({ type: "page_view", pageId: "spaces.panel" });
+    ensureOpenSpace(railSpaceId, "session_panel");
+  }, [conversationId, railSpaceId, spaceTabShown]);
   const newItems = useMemo<SpaceRailNewItem[]>(() => {
     const create: SpaceRailNewItem[] =
       readOnly || spaces === undefined
