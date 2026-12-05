@@ -93,7 +93,14 @@ _TOKEN_REFUSED = "an authorized runner token"
 _BOUND = "the source session's bound runner"
 CASES = [
     Case("bound-token"),
-    Case("allow-listed-token", bound="stable", allowed=frozenset({token_bound_runner_id(_TOKEN)})),
+    # An allow-listed token proves only the runner it derives, as the tunnel does.
+    Case("allow-listed-token", allowed=frozenset({token_bound_runner_id(_TOKEN)})),
+    _refused(
+        "allow-listed-token-for-a-stable-runner",
+        _BOUND,
+        bound="stable",
+        allowed=frozenset({token_bound_runner_id(_TOKEN)}),
+    ),
     Case("loopback-without-token", bound="stable", token=None, loopback=True),
     Case(
         "loopback-without-token-despite-allow-list",
@@ -178,8 +185,12 @@ CASES = [
         required="a source session",
     ),
     _unverified_token("token-only-without-owned-sessions", bound="other"),
-    _unverified_token(
-        "token-only-allow-listed", allowed=frozenset({token_bound_runner_id(_TOKEN)})
+    Case(
+        "token-only-allow-listed",
+        source=None,
+        allowed=frozenset({token_bound_runner_id(_TOKEN)}),
+        optional=None,
+        required="a source session",
     ),
     _unverified_token(
         "token-only-off-allow-list", allowed=frozenset({token_bound_runner_id(_OTHER_TOKEN)})
