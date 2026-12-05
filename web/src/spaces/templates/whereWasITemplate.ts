@@ -1786,7 +1786,8 @@ ${SPACE_KIT_HELPERS}
     radarLoaded = true;
     if (preview && !radarDoc && !previewSeeded && snapshot.status === 'live') seedPreview();
     var value = radar();
-    if (value && !$('window').dataset.touched) $('window').value = String([1, 3, 7, 14].indexOf(value.window_days) !== -1 ? value.window_days : 3);
+    // Show the radar's own range when the select offers it; otherwise fall back to the default.
+    if (value && !$('window').dataset.touched) { var days = String(value.window_days); $('window').value = Array.prototype.some.call($('window').options, function (option) { return option.value === days; }) ? days : '3'; }
     schedule();
   }
   function onLayout(snapshot) {
@@ -1931,6 +1932,7 @@ const KIT_BODY = `
           <option value="3" selected>3 days</option>
           <option value="7">7 days</option>
           <option value="14">14 days</option>
+          <option value="30">30 days</option>
         </select>
       </label>
       <button type="button" id="scan" class="primary" data-omnigent-requires="action" hidden>Rescan</button>

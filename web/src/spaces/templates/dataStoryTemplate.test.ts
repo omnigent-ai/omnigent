@@ -410,6 +410,27 @@ describe("data story template", () => {
     expect(chart.getAttribute("viewBox")?.split(" ")[2]).toBe(String(drawn));
   });
 
+  it("labels a chart's axes with its x_label, y_label and unit", async () => {
+    const { load, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    load({
+      ideas: IDEAS,
+      story: STORY,
+      series: {
+        weekly: { ...WEEKLY, x_label: "Week", y_label: "Signups", unit: "users" },
+      },
+    });
+    await waitFor(() =>
+      expect(byId("view").querySelector("#section-trend svg.chart")).not.toBeNull(),
+    );
+    const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
+    expect(chart.textContent).toContain("Week");
+    expect(chart.textContent).toContain("Signups");
+    // Every value axis tick carries the unit.
+    const ticks = [...chart.querySelectorAll("text.axis-label")].map((node) => node.textContent);
+    expect(ticks.filter((tick) => /\d users$/.test(tick ?? ""))).not.toHaveLength(0);
+  });
+
   it.each([
     ["negative", [-40, -10, -25]],
     ["equal negative", [-20, -20, -20]],

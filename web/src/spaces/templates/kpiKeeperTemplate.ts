@@ -643,6 +643,15 @@ const PAGE_SCRIPT = `
   function samePreStartBinding(key, binding, w) {
     return sameRecordBinding(binding, w, key === "eval" ? null : w && w.value.plan ? w.value.plan.revision ?? null : null);
   }
+  // A pre-start request's error applies only while the watch is still at a stage that request acts on.
+  // An unresolved request keeps its error, because its retry may still be needed.
+  const PRE_START_STAGES = { eval: ["new", "not_feasible", "evaluating"], rev: ["planned"], go: ["planned"] };
+  function clearStalePreStartErrors(w) {
+    const stage = w ? w.value.stage : null;
+    for (const key of Object.keys(PRE_START_STAGES)) {
+      if (errs.has(key) && !unresolved.has(key) && !PRE_START_STAGES[key].includes(stage)) errs.delete(key);
+    }
+  }
   function invalidatePreStartRetries(watches) {
     const current = newestWatch(watches);
     for (const key of ["eval", "rev", "go"]) {
@@ -732,6 +741,7 @@ const PAGE_SCRIPT = `
   function errLine(key) {
     const e = errs.get(key);
     if (!e) return null;
+    if (e.neutral) return h("p", { class: "sub small-text", role: "status" }, e.message);
     const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key) : "";
     return h("p", { class: "error", role: "alert" }, e.message + " ",
       e.retry ? h("button", { type: "button", class: "link", disabled: !!blocked, onclick: () => e.retry() }, "Retry") : null,
@@ -816,6 +826,10 @@ const PAGE_SCRIPT = `
     return null;
   }
   const planWaiting = (w) => !!w && w.value.stage === "planned" && !workingAction() && !busy.has("go") && !busy.has("rev") && unresolved.size === 0;
+  // Both edges count as inside. Binary floats make 1.5 - 0.3 or 1.5 + 0.3 differ from the decimal
+  // edge by a few ulps, so both sides are rounded to 12 significant digits before comparing.
+  const decimal = (value) => Number(value.toPrecision(12));
+  const withinBand = (value, center, half) => Math.abs(decimal(value - center)) <= decimal(half);
   function stats(w) {
     const s = primaryOf(w);
     const metric = (w && w.value.metric) || {};
@@ -828,7 +842,7 @@ const PAGE_SCRIPT = `
     const latest = pts.length ? pts[pts.length - 1].value : null;
     const previous = pts.length > 1 ? pts[pts.length - 2].value : null;
     let inBand = null;
-    if (isNum(latest) && isNum(target)) inBand = !isNum(tolerance) || Math.abs(latest - target) <= tolerance;
+    if (isNum(latest) && isNum(target)) inBand = !isNum(tolerance) || withinBand(latest, target, tolerance);
     return { series: s, dir, unit, pts, target, tolerance, latest, previous, inBand, name: v.name || metric.name || "Metric" };
   }
   function openChanges(w) {
@@ -872,6 +886,7 @@ const PAGE_SCRIPT = `
     if (!ui.demo && !loaded.__first) content = [h("p", { class: "muted" }, h("span", { class: "spinner" }), " Loading…")];
     else {
       const w = theWatch();
+      if (!ui.demo) clearStalePreStartErrors(w);
       content = [ui.demo ? demoBanner() : null, w ? renderWatch(w) : renderPick()];
     }
     main.replaceChildren();
@@ -1331,8 +1346,9 @@ const PAGE_SCRIPT = `
     const m = { l: 56, r: 74, t: 12, b: 26 };
     const pw = W - m.l - m.r, ph = H - m.t - m.b;
     const target = st.target;
-    const bandEdge = isNum(target) && isNum(st.tolerance) ? (st.dir === "higher" ? target - st.tolerance : target + st.tolerance) : null;
-    const vals = pts.map((p) => p.value).concat([target, bandEdge].filter(isNum));
+    // The plan's band is two-sided: target ± tolerance, so both edges are drawn.
+    const bandEdges = isNum(target) && isNum(st.tolerance) ? [target - st.tolerance, target + st.tolerance] : [];
+    const vals = pts.map((p) => p.value).concat([target].concat(bandEdges).filter(isNum));
     const { lo, hi, scale } = chartHelpers.metricChartBounds(vals);
     const ticks = chartHelpers.niceTicks(lo, hi, 5).filter((t) => t >= lo && t <= hi && isNum(t * scale));
     const x = (i) => (pts.length <= 1 ? m.l + pw / 2 : m.l + (i * pw) / (pts.length - 1));
@@ -1344,9 +1360,17 @@ const PAGE_SCRIPT = `
       svg += '<text x="' + (m.l - 8) + '" y="' + (yScaled(t) + 4) + '" text-anchor="end" font-size="11" fill="var(--text-2)">' + esc(fmt(t * scale)) + "</text>";
     }
     svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (H - m.b) + '" y2="' + (H - m.b) + '" stroke="var(--border)" stroke-width="1"/>';
-    const refs = chartHelpers.metricChartReferences({ target: target, threshold: bandEdge });
+    const refs = chartHelpers.metricChartReferences({ target: target });
+    for (const edge of bandEdges) refs.push({ v: edge, label: "Threshold", dash: "1 3" });
     const ly = refs.map((r) => y(r.v));
-    if (ly.length === 2 && Math.abs(ly[0] - ly[1]) < 26) { const mid = (ly[0] + ly[1]) / 2; const up = ly[0] <= ly[1] ? 0 : 1; ly[up] = mid - 13; ly[1 - up] = mid + 13; }
+    // Labels of references closer than 26 px are spread apart, each pair around its midpoint.
+    const byHeight = refs.map((_, i) => i).sort((a, b) => ly[a] - ly[b]);
+    for (let k = 1; k < byHeight.length; k++) {
+      const upper = byHeight[k - 1], lower = byHeight[k];
+      if (ly[lower] - ly[upper] >= 26) continue;
+      const mid = (ly[upper] + ly[lower]) / 2;
+      ly[upper] = mid - 13; ly[lower] = mid + 13;
+    }
     refs.forEach((r, i) => {
       svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y(r.v) + '" y2="' + y(r.v) + '" stroke="var(--ref)" stroke-width="1.5" stroke-dasharray="' + r.dash + '"/>';
       svg += '<text x="' + (W - m.r + 6) + '" y="' + (ly[i] - 1) + '" font-size="11" fill="var(--text-2)">' + r.label + "</text>";
@@ -1376,12 +1400,14 @@ const PAGE_SCRIPT = `
       const p = pts[i];
       xh.setAttribute("x1", x(i)); xh.setAttribute("x2", x(i)); xh.setAttribute("visibility", "visible");
       const ch = p.change_id && store.changes.get(p.change_id);
-      tip.replaceChildren(
+      // replaceChildren, unlike append, turns null into the text "null", so empty parts are dropped here.
+      tip.replaceChildren(...[
         h("div", { class: "muted" }, "Pass #" + (i + 1) + (p.at ? " · " + when(p.at) : "") + (p.env ? " · " + p.env : "")),
         h("div", { class: "tv" }, fmt(p.value, st.unit)),
         isNum(target) ? h("div", { class: "sub" }, "Objective " + fmt(target, st.unit)) : null,
         ch ? h("div", { style: "margin-top:4px" }, ch.value.title) : p.label ? h("div", { style: "margin-top:4px" }, p.label) : null,
-        p.note ? h("div", { class: "muted" }, p.note) : null);
+        p.note ? h("div", { class: "muted" }, p.note) : null,
+      ].filter(Boolean));
       tip.style.display = "block";
       const tw = tip.offsetWidth;
       let left = x(i) + 12;

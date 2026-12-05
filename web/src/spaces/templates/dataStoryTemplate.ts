@@ -594,7 +594,7 @@ ${SPACE_KIT_HELPERS}
     if (!data) return el('p', { class: 'muted', text: 'No data for this chart yet.' });
     var width = chartWidth(options);
     var height = (options && options.height) || Math.round(Math.max(180, Math.min(300, width * 0.42)));
-    var pad = { l: 46, r: 16, t: 16, b: 28 };
+    var unit = data.unit || '';
     var visible = data.series.filter(function (entry) { return !hiddenSeries[chartId + '/' + entry.name]; });
     var xs = [];
     data.series.forEach(function (entry) { entry.points.forEach(function (point) { if (xs.indexOf(point.x) === -1) xs.push(point.x); }); });
@@ -607,21 +607,30 @@ ${SPACE_KIT_HELPERS}
     if (bars || (lo > 0 && lo < hi * 0.35)) lo = Math.min(0, lo);
     if (bars) hi = Math.max(0, hi);
     if (hi === lo) hi = lo + 1;
+    // The axes carry the unit on every value tick, and the chart's own axis labels when it has them.
+    var ticks = [0, 0.5, 1].map(function (step) { return lo + (hi - lo) * step; });
+    var widest = Math.max.apply(null, ticks.map(function (value) { return format(value, unit).length; }));
+    var pad = { l: Math.max(40, Math.ceil(widest * 6.5) + 8) + (data.y_label ? 24 : 6), r: 16, t: 16, b: data.x_label ? 42 : 28 };
     var y = scale(lo, hi, height - pad.b, pad.t);
     var band = (width - pad.l - pad.r) / Math.max(1, xs.length);
     var x = function (key) { return pad.l + band * xs.indexOf(key) + band / 2; };
     var node = svg('svg', { class: 'chart', viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': data.title || 'Chart' });
-    [0, 0.5, 1].forEach(function (step) {
-      var value = lo + (hi - lo) * step;
+    ticks.forEach(function (value) {
       node.appendChild(svg('line', { class: 'grid', x1: pad.l, x2: width - pad.r, y1: y(value), y2: y(value) }));
-      node.appendChild(svg('text', { class: 'axis-label', x: pad.l - 6, y: y(value) + 4, 'text-anchor': 'end', text: format(value) }));
+      node.appendChild(svg('text', { class: 'axis-label', x: pad.l - 6, y: y(value) + 4, 'text-anchor': 'end', text: format(value, unit) }));
     });
+    if (data.y_label) {
+      node.appendChild(svg('text', { class: 'axis-label', transform: 'translate(12 ' + ((pad.t + height - pad.b) / 2) + ') rotate(-90)', 'text-anchor': 'middle', text: String(data.y_label).slice(0, 60) }));
+    }
     var every = Math.max(1, Math.ceil(xs.length / Math.max(2, Math.floor(width / 90))));
+    var keyY = height - (data.x_label ? 22 : 8);
     xs.forEach(function (key, index) {
       if (index % every) return;
-      node.appendChild(svg('text', { class: 'axis-label', x: x(key), y: height - 8, 'text-anchor': 'middle', text: String(key).slice(0, 12) }));
+      node.appendChild(svg('text', { class: 'axis-label', x: x(key), y: keyY, 'text-anchor': 'middle', text: String(key).slice(0, 12) }));
     });
-    var unit = data.unit || '';
+    if (data.x_label) {
+      node.appendChild(svg('text', { class: 'axis-label', x: (pad.l + width - pad.r) / 2, y: height - 4, 'text-anchor': 'middle', text: String(data.x_label).slice(0, 60) }));
+    }
     visible.forEach(function (entry) {
       var stroke = color(data.series.indexOf(entry));
       if (bars) {

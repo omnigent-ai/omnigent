@@ -971,6 +971,87 @@ describe("kpi keeper template", () => {
   });
 });
 
+describe("kpi keeper band and chart", () => {
+  // A reading on either edge of the normal band is inside it. 1.5 ± 0.3 has edges that binary
+  // floating point cannot represent exactly, so the check must not depend on that rounding.
+  it.each([
+    [1.2, false],
+    [1.8, false],
+    [1.85, true],
+    [1.15, true],
+  ])(
+    "treats a latest pass of %s against 1.5 ± 0.3 as outside the band: %s",
+    async (value, outside) => {
+      const { load, ready } = startKeeper();
+      await waitFor(() => expect(ready()).toBe(true));
+      await load({
+        watches: { w1: WATCHING },
+        series: {
+          s1: {
+            ...SERIES,
+            points: [
+              { at: "2026-11-30T10:00:00Z", value: 1.4 },
+              { at: "2026-12-01T10:00:00Z", value },
+            ],
+          },
+        },
+      });
+      await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+      expect(document.body.textContent?.includes("Latest is outside the band")).toBe(outside);
+    },
+  );
+
+  it("draws both edges of a two-sided band, not only the upper one", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ watches: { w1: WATCHING }, series: { s1: SERIES } });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    const svg = document.querySelector("[data-chart] svg") as SVGSVGElement;
+    // The objective and both band edges are dashed reference lines.
+    const references = [...svg.querySelectorAll('line[stroke-dasharray="1 3"]')];
+    expect(references).toHaveLength(3);
+    const labels = [...svg.querySelectorAll("text")].map((node) => node.textContent);
+    expect(labels.filter((label) => label === "Threshold")).toHaveLength(2);
+  });
+
+  it("does not print null in the tooltip for a pass without a note", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ watches: { w1: WATCHING }, series: { s1: SERIES } });
+    await waitFor(() => expect(document.querySelector("[data-chart] .hit")).not.toBeNull());
+    const hit = document.querySelector("[data-chart] .hit") as SVGRectElement;
+    hit.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 0, clientY: 0 }));
+    const tip = document.querySelector("[data-chart] .tooltip");
+    expect(tip?.textContent).toContain("1.4");
+    expect(tip?.textContent).not.toContain("null");
+  });
+});
+
+describe("kpi keeper stale request messages", () => {
+  it("clears a pre-start request error once the watch has moved past that step", async () => {
+    const page = startKeeper({ refuseRequests: true });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: PLANNED } });
+    await waitFor(() => expect(button("Go: start watching")).toBeDefined());
+    button("Go: start watching")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "That needs a fresh click. Press the button again.",
+      ),
+    );
+
+    // The watch starts running; the Go error no longer applies to it.
+    const doc = await page.collection("watches").get("w1");
+    page.listeners.watches?.({
+      status: "live",
+      items: [{ ...doc!, version: "v2", value: WATCHING }],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(button("Pause")).toBeDefined());
+    expect(document.body.textContent).not.toContain("That needs a fresh click");
+  });
+});
+
 describe("kpi keeper failed checks", () => {
   const CHECKING = { ...PLANNED, stage: "evaluating" };
   const FAILED_CHECK = {
