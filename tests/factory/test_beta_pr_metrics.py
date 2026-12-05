@@ -52,6 +52,7 @@ from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.session_pull_request_store import (
     FetchedState,
+    PullRequestReport,
     SessionPullRequests,
     SessionPullRequestStore,
     StoredPullRequest,
@@ -439,6 +440,15 @@ def test_equal_rank_session_claims_use_time_then_id_in_either_order(
         )
     sessions = [_session(runtime, project) for _ in range(3)]
     assert refreshed_items(runtime, project)[pr_key(URL)]["session_id"] == min(sessions)
+    assert runtime.conversation_store is not None
+    prs = SessionPullRequestStore(runtime.conversation_store.storage_location)
+    older = max(sessions)
+    saved = prs.apply_report(
+        older,
+        [PullRequestReport(URL, "github", "example.com", "team/repo", 7, "created", 0, 2)],
+    )
+    assert saved is not None and saved.entries[0].first_seen_at == 0
+    assert refreshed_items(runtime, project)[pr_key(URL)]["session_id"] == older
 
 
 def test_undated_session_prs_stay_undated_and_other_projects_and_workspaces_do_not_count(
@@ -1997,7 +2007,12 @@ def test_expired_writers_are_fenced_at_each_mutation(
             found = original_get(*args, **kwargs)
             if args[1:] == ("line_stats", [SHA]) and not interrupted:
                 interrupted = True
-                clock.now += 301
+                clock.now += 64
+                assert (
+                    runtime.beta.acquire_lease(pr_metrics._writer_name(project), "contender", 65)
+                    is None
+                )
+                clock.now += 1
                 successor_running = True
                 assert record(runtime, project, {"stats": [winner]}) == 1
                 successor_running = False

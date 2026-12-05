@@ -362,7 +362,7 @@ def _writer(
     if not runtime.beta_open(project_id):
         raise BetaStoreError("Factory is off for this project")
     with workspace_scope(DEFAULT_WORKSPACE_ID):
-        saved_state = store.acquire_lease(name, holder, 300)
+        saved_state = store.acquire_lease(name, holder, 65)
         if saved_state is None:
             raise BetaRateLimitError(
                 "A PR metrics write is already running", retry_after_seconds=5

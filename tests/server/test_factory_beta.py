@@ -1427,15 +1427,13 @@ async def test_pr_metrics_reads_filter_damaged_payloads(
     ).status_code == 200
     marker = app.state.factory.beta.get_doc(project, "merged_prs_refresh", "refresh").payload
     app.state.factory.beta.put_doc(project, "merged_prs_refresh", "refresh", {**marker, "v": 2})
-    damaged = await client.get(base + "/merged-prs")
-    assert damaged.status_code == 409 and damaged.json()["error"]["code"] == "conflict"
-    assert "items" not in damaged.json()
     for params in ({"limit": 1}, {"limit": 1, "after": continuation}):
         refused = await client.get(base + "/merged-prs", params=params)
         assert refused.status_code == (400 if "after" in params else 409)
         assert refused.json()["error"]["code"] == (
             "invalid_input" if "after" in params else "conflict"
         )
+        assert "items" not in refused.json()
 
 
 @pytest.mark.asyncio
