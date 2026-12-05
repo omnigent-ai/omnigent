@@ -36,6 +36,11 @@ class _Recorder:
         return await asyncio.wait_for(self.batches.get(), timeout=budget(5))
 
 
+# A run's interval counts from just before its inline work records its start, so a
+# batch that wakes right at the deadline can measure a few microseconds short.
+_SLACK_S = 0.001
+
+
 def _throttle(min_interval_s: float = 0.2, multiple: float = 10.0, max_interval_s: float = 5.0):
     return TrailingBatchThrottle(
         min_interval_s=min_interval_s, duration_multiple=multiple, max_interval_s=max_interval_s
@@ -64,7 +69,7 @@ async def test_calls_during_a_run_share_one_batch_after_the_interval() -> None:
 
     assert await rec.next_batch() == ["b", "c", "a"]
     (_, _, inline_at), (_, _, batch_at) = rec.runs
-    assert batch_at - inline_at >= 0.2
+    assert batch_at - inline_at >= 0.2 - _SLACK_S
 
 
 async def test_calls_soon_after_a_run_are_deferred_until_the_interval() -> None:
@@ -74,7 +79,7 @@ async def test_calls_soon_after_a_run_are_deferred_until_the_interval() -> None:
     assert await throttle.run_or_defer("tree", "b", rec.inline("b"), rec.batch) is False
     assert await rec.next_batch() == ["b"]
     (_, _, inline_at), (_, _, batch_at) = rec.runs
-    assert batch_at - inline_at >= 0.2
+    assert batch_at - inline_at >= 0.2 - _SLACK_S
 
 
 async def test_the_interval_grows_with_the_last_runs_duration() -> None:
@@ -89,7 +94,7 @@ async def test_the_interval_grows_with_the_last_runs_duration() -> None:
     await rec.next_batch()
     (_, _, inline_at), (_, _, batch_at) = rec.runs
     # Ten times the 0.05 s run, far past the 0.01 s floor.
-    assert batch_at - inline_at >= 0.5
+    assert batch_at - inline_at >= 0.5 - _SLACK_S
 
 
 async def test_the_interval_is_capped() -> None:
@@ -106,7 +111,7 @@ async def test_the_interval_is_capped() -> None:
     await throttle.run_or_defer("tree", "b", rec.inline("b"), rec.batch)
     await rec.next_batch()
     (_, _, inline_at), (_, _, batch_at) = rec.runs
-    assert 0.2 <= batch_at - inline_at < 2.0
+    assert 0.2 - _SLACK_S <= batch_at - inline_at < 2.0
 
 
 async def test_members_queued_during_a_batch_get_another_batch() -> None:
