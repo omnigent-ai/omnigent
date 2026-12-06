@@ -256,7 +256,13 @@ export function childSessionInfoFromWire(row: ChildSessionWire): ChildSessionInf
 
 interface UseChildSessionsResult {
   children: ChildSessionInfo[];
+  /** No data yet (first load). */
   isLoading: boolean;
+  /**
+   * A fetch is in flight, including a background refetch of cached data.
+   * Optional so existing hook mocks stay valid; absent reads as false.
+   */
+  isFetching?: boolean;
   error: Error | null;
 }
 
@@ -296,7 +302,7 @@ export function useChildSessions(
   pollMs?: number | null,
 ): UseChildSessionsResult {
   const sessionId = isTempConvId(conversationId) ? null : conversationId;
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, isFetching, error } = useQuery({
     queryKey:
       sessionId === null
         ? ["conversation", null, "child_sessions"]
@@ -311,6 +317,7 @@ export function useChildSessions(
   return {
     children: data ?? [],
     isLoading,
+    isFetching,
     error: (error as Error | null) ?? null,
   };
 }
