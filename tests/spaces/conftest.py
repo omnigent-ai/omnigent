@@ -58,9 +58,6 @@ class GrantedAccess(SpaceAccess):
     def forget(self, space_id: str) -> None:
         self.grants = {key: value for key, value in self.grants.items() if key[1] != space_id}
 
-    def has_grants(self, space_id: str) -> bool:
-        return any(app == space_id for _, app in self.grants)
-
     def can_use_template(self, viewer_id, template_id, owner_id, owner_registration=None):  # type: ignore[no-untyped-def]
         # This store's template IDs are its space IDs.
         found = self.grants.get((viewer_id, template_id), NO_ACCESS)

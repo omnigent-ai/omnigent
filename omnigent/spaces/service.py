@@ -1003,16 +1003,20 @@ class SpaceService:
 
     # -- spaces ---------------------------------------------------------------
 
-    def create(self, name: Any, description: Any = None) -> dict:
+    def create(self, name: Any, description: Any = None, as_template: Any = False) -> dict:
         """A new private space. With a *description*, it is the build the viewer means to
-        start: kept with the space while nothing builds it, so it can be resumed."""
+        start: kept with the space while nothing builds it, so it can be resumed. With
+        *as_template*, it is a template from the start: its share mode is set here and
+        never changes (see :meth:`set_share_mode`)."""
         text = _draft_description(description)
+        if not isinstance(as_template, bool):
+            raise InvalidInput("as_template must be a boolean")
         space = self.store.create(
             self.viewer.user_id, _space_name(name), owner_registration=self.viewer.registration
         )
         self._after_owned_write()
         # The name, mode and owner a template reads from code/ alone.
-        self._save_settings(space, mode="space", name=space.name)
+        self._save_settings(space, mode="template" if as_template else "space", name=space.name)
         if text:
             try:
                 with self._writing_own_files():
@@ -1219,40 +1223,23 @@ class SpaceService:
         return self._app(space, permissions)
 
     def set_share_mode(self, app_id: str, body: dict) -> dict:
-        """Switch how the space is shared, ``{"mode": "space" | "template"}``; needs manage.
+        """Answer the space for ``{"mode": "space" | "template"}``, which must be its own mode:
+        a space is shared as a space or as a template only from its creation, so any change
+        is refused. Needs manage.
 
-        :raises Conflict: ``grants_exist`` while it is shared with anyone: the grants of one
-            mode mean something else in the other, so they are removed first.
+        :raises Conflict: ``mode_fixed`` for a change of mode.
         """
         space, permissions = self._resolve(app_id)
         self._require(permissions, "manage")
         mode = body.get("mode")
         if mode not in SHARE_MODES:
             raise InvalidInput("mode must be space or template")
-        # Under the lock every grant takes, so no grant of the old mode lands meanwhile.
-        with self._lifecycle(space):
-            previous = self._settings(space)["mode"]
-            if mode != previous:
-                if self.access.has_grants(space.id):
-                    raise Conflict(
-                        "Remove everyone it is shared with before changing how it is shared",
-                        reason="grants_exist",
-                    )
-                self._save_settings(space, mode=mode)
-                # A store whose grants don't take this lock (one backed by folder permissions)
-                # can land a grant of the old mode between the check and the save: checked
-                # again once saved, and the switch undone if one did or the check failed.
-                try:
-                    mismatched = self.access.has_grants_outside_mode(space.id, mode)
-                except BaseException:
-                    self._save_settings(space, mode=previous)
-                    raise
-                if mismatched:
-                    self._save_settings(space, mode=previous)
-                    raise Conflict(
-                        "Someone was given access while the share mode was changing; try again",
-                        reason="busy",
-                    )
+        if mode != self._settings(space)["mode"]:
+            raise Conflict(
+                "A space is shared as a space or a template from its creation; "
+                "its mode cannot change",
+                reason="mode_fixed",
+            )
         return self._app(space, permissions)
 
     @contextlib.contextmanager
@@ -1514,14 +1501,34 @@ class SpaceService:
         self._shelve_template(found[0], found[1])
         return self._template_item(*found)
 
+    def _owned_templates(self) -> list[dict]:
+        """The viewer's own published templates, each as :meth:`template` answers it with
+        ``shared_via`` ``"owner"``. Unpublished ones are left out: they have nothing to use."""
+        owned: list[dict] = []
+        for space in self.store.iter_owned(
+            self.viewer.user_id, owner_registration=self.viewer.registration
+        ):
+            if self._settings(space)["mode"] != "template":
+                continue
+            try:
+                found = self._template(self.store.template_id(space.id))
+            except (NotFound, Conflict, CorruptData):
+                continue
+            owned.append({**self._template_item(*found), "shared_via": "owner"})
+        return owned
+
     def templates(self, limit: Any = MAX_SHARED_SPACES, cursor: Any = None) -> dict:
         """One page of the templates shared with the viewer, for New space, each as
         :meth:`template` answers it with ``shared_via``. From their grants where shares can be
         listed, else from the template links they opened, each checked again (ones they can no
-        longer use are forgotten). A page can be short and continue."""
+        longer use are forgotten). A page can be short and continue.
+
+        The viewer's own published templates (``shared_via`` ``"owner"``) come first, on the
+        first page, whatever *limit* is; they are not counted in it."""
         if cursor is not None and not isinstance(cursor, str):
             raise InvalidInput("Invalid cursor")
         limit = _page_limit(limit, MAX_SHARED_SPACES)
+        owned = self._owned_templates() if cursor is None else []
         items: list[dict] = []
         if self.access.lists_shared:
             page = self.access.shared_with(self.viewer.user_id, limit=limit, cursor=cursor)
@@ -1533,7 +1540,7 @@ class SpaceService:
                 except (NotFound, Conflict, CorruptData):
                     continue
                 items.append({**self._template_item(*found), "shared_via": item.shared_via})
-            return {"items": items, "next_cursor": page.next_cursor}
+            return {"items": owned + items, "next_cursor": page.next_cursor}
         current = self._shelf.get("templates", "all")
         listed = current.value.get("items") if current is not None else None
         entries = [
@@ -1585,28 +1592,35 @@ class SpaceService:
         for item in items:
             item.pop("_position", None)
         return {
-            "items": items,
+            "items": owned + items,
             "next_cursor": _encode_template_cursor(last) if more and last is not None else None,
         }
 
     def use_template(self, template_id: str, body: dict) -> dict:
         """Make a space the viewer owns from a template: its published revision, published
-        again, with the revision's ``collection_defaults`` as its records. The template's own
-        records are never read. The new space keeps ``{"template_id", "revision_id"}`` as its
-        source; revoking or deleting the template leaves it as it is.
+        again, with the revision's ``collection_defaults`` as its records unless
+        ``sample_data`` is false. The template's own records are never read. The new space
+        keeps ``{"template_id", "revision_id"}`` as its source; revoking or deleting the
+        template leaves it as it is.
 
-        :param body: ``{"name"?}``; the name defaults to the template's.
+        :param body: ``{"name"?, "sample_data"?}``; the name defaults to the template's, and
+            ``sample_data`` to true.
         :returns: The new space, as :meth:`get` answers it.
         """
         found_id, settings, revision = self._template(template_id)
         name = body.get("name")
         default_name = settings.get("name") if isinstance(settings.get("name"), str) else "Space"
         name = _space_name(name) if name is not None else default_name[:MAX_SPACE_NAME_CHARS]
-        records = [
-            (collection, record["id"], record["value"])
-            for collection, entries in sorted(revision.get("collection_defaults", {}).items())
-            for record in entries
-        ]
+        sample_data = body.get("sample_data", True)
+        if not isinstance(sample_data, bool):
+            raise InvalidInput("sample_data must be a boolean")
+        records = []
+        if sample_data:
+            records = [
+                (collection, record["id"], record["value"])
+                for collection, entries in sorted(revision.get("collection_defaults", {}).items())
+                for record in entries
+            ]
         source = {"template_id": found_id, "revision_id": revision["id"]}
         return self._create_copy(name, revision, records, source)
 
@@ -2075,11 +2089,25 @@ class SpaceService:
             "collection_defaults": {name: len(records) for name, records in defaults.items()},
         }
 
-    def publish(self, app_id: str, body: dict, *, outcome: WriteOutcome | None = None) -> dict:
+    def publish(
+        self,
+        app_id: str,
+        body: dict,
+        *,
+        outcome: WriteOutcome | None = None,
+        from_agent: bool = False,
+    ) -> dict:
         """Publish a revision. With *outcome*, its ``created`` says whether this call published
-        it; a replay of an earlier identical publish does not."""
+        it; a replay of an earlier identical publish does not. With *from_agent*, an agent's
+        call: a template is published only by its owner, so that is refused for one."""
         space, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
+        if from_agent and self._settings(space)["mode"] == "template":
+            raise SpaceError(
+                "PERMISSION_DENIED",
+                "An agent cannot publish a template; its owner publishes it",
+                403,
+            )
         with self._lifecycle(space):
             return self._publish(space, permissions, body, outcome=outcome)
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.spaces.access import TEMPLATE_ONLY
-from omnigent.spaces.service import SpaceService
+from omnigent.spaces.service import SpaceError, SpaceService
 from omnigent.stores.space_store import CapacityExceeded, Conflict, InvalidInput, NotFound
 from tests.spaces.conftest import READ, Fixture, person
 
@@ -56,10 +56,9 @@ def revision(service: SpaceService, app: dict, defaults=None, html="<main>v1</ma
 
 def publish_template(spaces: Fixture) -> dict:
     owner = spaces.service(1)
-    app = owner.create("Synthetic course")
+    app = owner.create("Synthetic course", as_template=True)
     created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    owner.set_share_mode(app["id"], {"mode": "template"})
     # Live records the template's users must never get.
     for collection, record_id, value in (
         ("courses", "live", {}),
@@ -173,18 +172,77 @@ def test_revoking_or_deleting_the_template_leaves_spaces_made_from_it(spaces: Fi
     assert ids(user, user.get(made["id"]), "lessons") == ["l1"]
 
 
-def test_share_modes_switch_only_while_unshared(spaces: Fixture) -> None:
+def test_the_share_mode_is_fixed_at_creation(spaces: Fixture) -> None:
     owner = spaces.service(1)
     app = owner.create("Synthetic board")
     assert app["share_mode"] == "space"
+    assert owner.create("Synthetic course", as_template=True)["share_mode"] == "template"
+    # Refused whether or not it is shared; naming the mode it already has changes nothing.
+    with pytest.raises(Conflict) as refused:
+        owner.set_share_mode(app["id"], {"mode": "template"})
+    assert refused.value.reason == "mode_fixed"
     spaces.access.share(app, 2, READ)
     with pytest.raises(Conflict) as refused:
         owner.set_share_mode(app["id"], {"mode": "template"})
-    assert refused.value.reason == "grants_exist"
-    spaces.access.forget(app["id"])
-    assert owner.set_share_mode(app["id"], {"mode": "template"})["share_mode"] == "template"
+    assert refused.value.reason == "mode_fixed"
+    assert owner.set_share_mode(app["id"], {"mode": "space"})["share_mode"] == "space"
     with pytest.raises(InvalidInput):
         owner.set_share_mode(app["id"], {"mode": "public"})
+
+
+def test_as_template_must_be_a_boolean(spaces: Fixture) -> None:
+    with pytest.raises(InvalidInput):
+        spaces.service(1).create("Synthetic course", as_template="yes")
+
+
+def test_an_agent_cannot_publish_a_template_but_its_owner_can(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    created = revision(owner, app)
+    body = {"revision_id": created["id"], "if_version": None}
+    with pytest.raises(SpaceError) as refused:
+        owner.publish(app["id"], body, from_agent=True)
+    assert refused.value.status == 403 and refused.value.code == "PERMISSION_DENIED"
+    assert owner.get(app["id"])["published_revision"] is None
+
+    published = owner.publish(app["id"], body)
+    assert published["published_revision"] == created["id"]
+
+
+def test_an_agent_still_publishes_a_space(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = owner.create("Synthetic board")
+    created = revision(owner, app)
+    published = owner.publish(
+        app["id"], {"revision_id": created["id"], "if_version": None}, from_agent=True
+    )
+    assert published["published_revision"] == created["id"]
+
+
+def test_using_a_template_without_sample_data_starts_with_no_records(spaces: Fixture) -> None:
+    app = publish_template(spaces)
+    user = spaces.service(2)
+    with_samples = user.use_template(app["template_id"], {"name": "Samples"})
+    bare = user.use_template(app["template_id"], {"name": "Bare", "sample_data": False})
+
+    assert ids(user, with_samples, "courses") == ["c1"]
+    assert ids(user, bare, "courses") == [] and ids(user, bare, "lessons") == []
+    assert bare["published_revision"]
+    with pytest.raises(InvalidInput):
+        user.use_template(app["template_id"], {"sample_data": "no"})
+
+
+def test_owners_list_their_own_published_templates(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = publish_template(spaces)
+    owner.create("Unpublished course", as_template=True)
+    owner.create("Synthetic board")
+
+    listed = owner.templates()["items"]
+    assert [(item["template_id"], item["shared_via"]) for item in listed] == [
+        (app["template_id"], "owner")
+    ]
+    assert listed[0]["name"] == "Synthetic course" and listed[0]["owner_id"] == person(1)
 
 
 def test_a_space_mode_space_is_no_template(spaces: Fixture) -> None:
@@ -219,10 +277,9 @@ def test_drafts_stay_in_the_uploaders_own_folder_until_published(spaces: Fixture
 
 def test_the_name_lives_in_the_settings_from_create(spaces: Fixture) -> None:
     owner = spaces.service(1)
-    app = owner.create("First name")
+    app = owner.create("First name", as_template=True)
     created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    owner.set_share_mode(app["id"], {"mode": "template"})
     assert owner.template(app["template_id"])["name"] == "First name"
     owner.rename(app["id"], {"name": "Second name"})
     assert owner.template(app["template_id"])["name"] == "Second name"
@@ -443,10 +500,9 @@ def test_a_rename_that_stops_between_its_writes_is_repaired_on_the_next_read(
     from omnigent.spaces import service as service_module
 
     owner = spaces.service(1)
-    app = owner.create("First name")
+    app = owner.create("First name", as_template=True)
     created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    owner.set_share_mode(app["id"], {"mode": "template"})
     real = service_module.SpaceService._save_settings
 
     def fail_name(self, space, **changes):  # type: ignore[no-untyped-def]
@@ -506,10 +562,9 @@ def test_template_reads_lock_what_full_scope_writers_lock(spaces: Fixture) -> No
 
 def test_a_stale_read_never_undoes_a_finished_rename(spaces: Fixture) -> None:
     owner = spaces.service(1)
-    app = owner.create("First name")
+    app = owner.create("First name", as_template=True)
     created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    owner.set_share_mode(app["id"], {"mode": "template"})
     stale = spaces.store.get(app["id"])  # Read with the first name.
     owner.rename(app["id"], {"name": "Second name"})
 

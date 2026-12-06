@@ -29956,13 +29956,16 @@
         ]
       },
       "post": {
-        "description": "Create a private space from `{\"name\", \"description\"?}`; answers the space with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space).",
+        "description": "Create a private space from `{\"name\", \"description\"?, \"as_template\"?}`; answers the\nspace with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space). With\n`as_template` true, the space is a template from the start, and stays one.",
         "operationId": "create_space_v1_spaces_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "properties": {
+                  "as_template": {
+                    "type": "boolean"
+                  },
                   "description": {
                     "type": "string"
                   },
@@ -30261,7 +30264,7 @@
     },
     "/v1/spaces/templates/{template_id}/use": {
       "post": {
-        "description": "Make a space the caller owns from a template, from `{\"name\"?}`: its published\ncode, with the revision's defaults as records. Answers the new space with 201.",
+        "description": "Make a space the caller owns from a template, from `{\"name\"?, \"sample_data\"?}`: its\npublished code, with the revision's defaults as records unless `sample_data` is\nfalse. Answers the new space with 201.",
         "operationId": "use_space_template_v1_spaces_templates__template_id__use_post",
         "parameters": [
           {
@@ -30281,6 +30284,9 @@
                 "properties": {
                   "name": {
                     "type": "string"
+                  },
+                  "sample_data": {
+                    "type": "boolean"
                   }
                 },
                 "required": [],
@@ -31193,7 +31199,7 @@
     },
     "/v1/spaces/{app_id}/publish": {
       "post": {
-        "description": "Publish `{\"revision_id\", \"if_version\"}`; answers the space.",
+        "description": "Publish `{\"revision_id\", \"if_version\"}`; answers the space. An agent cannot publish\na template (403): its owner does.",
         "operationId": "publish_v1_spaces__app_id__publish_post",
         "parameters": [
           {
@@ -31579,7 +31585,7 @@
     },
     "/v1/spaces/{app_id}/share-mode": {
       "put": {
-        "description": "Share the space as a space or as a template (`{\"mode\"}`); needs manage, and is\nrefused (409) while it is shared with anyone. Answers the space.",
+        "description": "Answer the space's share mode (`{\"mode\"}`), which is fixed at creation: naming\nanother mode is refused (409 `mode_fixed`). Needs manage. Answers the space.",
         "operationId": "set_share_mode_v1_spaces__app_id__share_mode_put",
         "parameters": [
           {

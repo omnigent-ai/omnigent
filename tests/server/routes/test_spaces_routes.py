@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -111,8 +110,11 @@ def _as(user: str, **extra: str) -> dict[str, str]:
     return {"X-Forwarded-Email": user, **extra}
 
 
-async def _published(client: httpx.AsyncClient, *, actions: list | None = None) -> dict:
-    created = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+async def _published(
+    client: httpx.AsyncClient, *, actions: list | None = None, as_template: bool = False
+) -> dict:
+    body = {"name": "Board", **({"as_template": True} if as_template else {})}
+    created = await client.post("/v1/spaces", json=body, headers=_as(ALICE))
     assert created.status_code == 201, created.text
     space = created.json()
     revision = await client.post(
@@ -1084,17 +1086,17 @@ async def test_a_viewer_copies_a_shared_space_with_its_data(client: httpx.AsyncC
 async def test_a_template_grantee_creates_their_own_space_without_opening_it(
     client: httpx.AsyncClient, events: list[object]
 ) -> None:
-    space = await _published(client)
-    base = f"/v1/spaces/{space['id']}"
     # A space-mode space takes no template grants, and a template-mode one only those.
+    plain = await _published(client)
     wrong = await client.put(
-        f"{base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
+        f"/v1/spaces/{plain['id']}/permissions",
+        json={"user_id": BOB, "level": 0},
+        headers=_as(ALICE),
     )
     assert wrong.status_code == 400, wrong.text
-    switched = await client.put(
-        f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
-    )
-    assert switched.status_code == 200 and switched.json()["share_mode"] == "template"
+    space = await _published(client, as_template=True)
+    base = f"/v1/spaces/{space['id']}"
+    assert space["share_mode"] == "template"
     viewer = await client.put(
         f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
     )
@@ -1105,8 +1107,9 @@ async def test_a_template_grantee_creates_their_own_space_without_opening_it(
     assert granted.status_code == 200, granted.text
     back = await client.put(f"{base}/share-mode", json={"mode": "space"}, headers=_as(ALICE))
     assert back.status_code == 409, back.text
+    assert back.json()["error"]["details"]["reason"] == "mode_fixed"
 
-    template_id = switched.json()["template_id"]
+    template_id = space["template_id"]
     assert (await client.get(base, headers=_as(BOB))).status_code == 404
     assert (await client.get("/v1/spaces/shared", headers=_as(BOB))).json()["items"] == []
     summary = await client.get(f"/v1/spaces/templates/{template_id}", headers=_as(BOB))
@@ -1119,9 +1122,124 @@ async def test_a_template_grantee_creates_their_own_space_without_opening_it(
     assert made.status_code == 201, made.text
     assert made.json()["owner_id"] == BOB and made.json()["published_revision"]
     assert (await client.post(use, json={}, headers=_as("carol@example.com"))).status_code == 404
-    # The owner's blank space from the setup, then the template use; the denied use adds none.
+    # The owner's two blank spaces from the setup, then the template use; the denied use adds none.
     created_events = [event for event in events if type(event).__name__ == "SpaceCreatedEvent"]
-    assert [event.source for event in created_events] == ["blank", "template"]
+    assert [event.source for event in created_events] == ["blank", "blank", "template"]
+
+
+async def test_a_space_is_created_as_a_template_only_when_asked(
+    client: httpx.AsyncClient,
+) -> None:
+    created = await client.post(
+        "/v1/spaces", json={"name": "Course", "as_template": True}, headers=_as(ALICE)
+    )
+    assert created.status_code == 201 and created.json()["share_mode"] == "template"
+    assert created.json()["template_id"]
+    plain = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+    assert plain.json()["share_mode"] == "space"
+    invalid = await client.post(
+        "/v1/spaces", json={"name": "Course", "as_template": "yes"}, headers=_as(ALICE)
+    )
+    assert invalid.status_code == 400, invalid.text
+
+
+async def test_the_share_mode_is_fixed_at_creation(client: httpx.AsyncClient) -> None:
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+    same = await client.put(f"{base}/share-mode", json={"mode": "space"}, headers=_as(ALICE))
+    assert same.status_code == 200 and same.json()["share_mode"] == "space", same.text
+    switched = await client.put(
+        f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
+    )
+    assert switched.status_code == 409, switched.text
+    assert switched.json()["error"]["code"] == "CONFLICT"
+    assert switched.json()["error"]["details"]["reason"] == "mode_fixed"
+    assert (await client.get(base, headers=_as(ALICE))).json()["share_mode"] == "space"
+
+
+async def test_an_agent_cannot_publish_a_template_but_its_owner_can(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    template = await client.post(
+        "/v1/spaces", json={"name": "Course", "as_template": True}, headers=_as(ALICE)
+    )
+    space = template.json()
+    base = f"/v1/spaces/{space['id']}"
+    revision = await client.post(
+        f"{base}/revisions",
+        json={"html": "<main>Course</main>", "sdk_version": 1, "capabilities": []},
+        headers=_as(ALICE),
+    )
+    body = {"revision_id": revision.json()["id"], "if_version": None}
+
+    refused = await client.post(f"{base}/publish", json=body, headers=agent)
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["error"]["code"] == "PERMISSION_DENIED"
+    assert (await client.get(base, headers=_as(ALICE))).json()["published_revision"] is None
+
+    published = await client.post(f"{base}/publish", json=body, headers=_as(ALICE))
+    assert published.status_code == 200, published.text
+    assert published.json()["published_revision"] == revision.json()["id"]
+
+
+async def test_an_agent_still_publishes_a_space(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    space = (await client.post("/v1/spaces", json={"name": "Board"}, headers=agent)).json()
+    revision = await client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        json={"html": "<main>Board</main>", "sdk_version": 1, "capabilities": []},
+        headers=agent,
+    )
+    published = await client.post(
+        f"/v1/spaces/{space['id']}/publish",
+        json={"revision_id": revision.json()["id"], "if_version": None},
+        headers=agent,
+    )
+    assert published.status_code == 200, published.text
+
+
+async def test_a_template_is_used_with_or_without_its_sample_data(
+    client: httpx.AsyncClient,
+) -> None:
+    space = await _published(client, as_template=True)
+    use = f"/v1/spaces/templates/{space['template_id']}/use"
+    bare = await client.post(use, json={"sample_data": False}, headers=_as(ALICE))
+    assert bare.status_code == 201, bare.text
+    assert bare.json()["published_revision"]
+    listed = await client.post(
+        f"/v1/spaces/{bare.json()['id']}/rpc", json=_rpc(bare.json(), "list"), headers=_as(ALICE)
+    )
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["result"]["items"] == []
+    invalid = await client.post(use, json={"sample_data": "no"}, headers=_as(ALICE))
+    assert invalid.status_code == 400, invalid.text
+
+
+async def test_owners_see_their_own_published_templates_first(
+    client: httpx.AsyncClient,
+) -> None:
+    await _published(client)  # A space, not a template.
+    unpublished = await client.post(
+        "/v1/spaces", json={"name": "Draft", "as_template": True}, headers=_as(ALICE)
+    )
+    assert unpublished.status_code == 201
+    template = await _published(client, as_template=True)
+
+    listed = (await client.get("/v1/spaces/templates", headers=_as(ALICE))).json()["items"]
+    assert [(item["template_id"], item["shared_via"]) for item in listed] == [
+        (template["template_id"], "owner")
+    ]
 
 
 async def test_template_routes_are_off_where_spaces_cant_be_shared(
@@ -1144,49 +1262,13 @@ async def test_template_routes_are_off_where_spaces_cant_be_shared(
             f"/v1/spaces/templates/{space['template_id']}/use", json={}, headers=_as(ALICE)
         )
         assert listed.status_code == 403 and made.status_code == 403, (listed.text, made.text)
-
-
-async def test_a_grant_and_a_share_mode_change_never_cross(
-    client: httpx.AsyncClient, stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A grant takes the lock a mode change holds while it checks for grants and saves, and
-    reads the mode under it: a Can view grant can't land just after the space became a
-    template, where it would reach the space's data."""
-    import threading
-
-    from omnigent.spaces import access as access_module
-
-    space = await _published(client)
-    base = f"/v1/spaces/{space['id']}"
-    checking, release = threading.Event(), threading.Event()
-    real = access_module.PermissionStoreSpaceAccess.has_grants
-
-    def has_grants(self, space_id: str) -> bool:  # type: ignore[no-untyped-def]
-        # The switch has seen no grants and holds the lock until released.
-        found = real(self, space_id)
-        checking.set()
-        release.wait(timeout=10)
-        return found
-
-    monkeypatch.setattr(access_module.PermissionStoreSpaceAccess, "has_grants", has_grants)
-    switch = asyncio.create_task(
-        client.put(f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE))
-    )
-    await asyncio.to_thread(checking.wait, 10)
-    racing = await client.put(
-        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
-    )
-    release.set()
-    switched = await switch
-
-    assert switched.status_code == 200 and switched.json()["share_mode"] == "template"
-    # Refused while the switch held the lock, never granted in the old mode.
-    assert racing.status_code in (400, 409), racing.text
-    assert stores.permissions.list_for_space(space["id"])[0] == []
-    after = await client.put(
-        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
-    )
-    assert after.status_code == 400, after.text
+        # Nor can a template be made where it could never be shared.
+        template = await client.post(
+            "/v1/spaces", json={"name": "Course", "as_template": True}, headers=_as(ALICE)
+        )
+        assert template.status_code == 403, template.text
+        owned = (await client.get("/v1/spaces", headers=_as(ALICE))).json()["items"]
+        assert [item["id"] for item in owned] == [space["id"]]
 
 
 async def test_template_links_work_through_a_deployments_own_access_rules(
@@ -1232,12 +1314,8 @@ async def test_template_links_work_through_a_deployments_own_access_rules(
     async for client in _client(_app(custom, tmp_path, space_access=FolderAccess())):
         info = (await client.get("/v1/info")).json()
         assert info["space_sharing"] is False and info["space_template_links"] is True
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}"
-        switched = await client.put(
-            f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
-        )
-        template_id = switched.json()["template_id"]
+        space = await _published(client, as_template=True)
+        template_id = space["template_id"]
         assert template_id != space["id"]
         summary = await client.get(f"/v1/spaces/templates/{template_id}", headers=_as(BOB))
         assert summary.status_code == 200, summary.text
@@ -1266,12 +1344,11 @@ async def test_read_only_sharing_takes_template_and_view_grants_only(
         )
         assert viewer.status_code == 200, viewer.text
         await client.delete(f"{base}/permissions/{BOB}", headers=_as(ALICE))
-        switched = await client.put(
-            f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
-        )
-        assert switched.status_code == 200, switched.text
+        template = await _published(client, as_template=True)
         granted = await client.put(
-            f"{base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
+            f"/v1/spaces/{template['id']}/permissions",
+            json={"user_id": BOB, "level": 0},
+            headers=_as(ALICE),
         )
         assert granted.status_code == 200, granted.text
 

@@ -187,7 +187,21 @@ async def _run(
         query = {"limit": args.get("limit"), "cursor": args.get("cursor")}
         return await server.call("GET", "", params=query)
     if tool_name == "sys_space_create":
-        created = await server.call("POST", "", body={"name": args.get("name")})
+        as_template = args.get("as_template")
+        if as_template is not None and not isinstance(as_template, bool):
+            raise _ToolError("invalid_input: as_template must be a boolean")
+        created = await server.call(
+            "POST", "", body={"name": args.get("name"), "as_template": as_template is True}
+        )
+        # Checked after the create, as a scope check is: an older server makes a space.
+        if as_template is True and not (
+            isinstance(created, dict) and created.get("share_mode") == "template"
+        ):
+            raise _ToolError(
+                "this Omnigent server doesn't support template spaces; the space "
+                f"{created.get('id') if isinstance(created, dict) else None} was made as a "
+                "space, so don't use it as a template"
+            )
         session_id = args.get("session_id", conversation_id)
         if session_id is None:
             return created

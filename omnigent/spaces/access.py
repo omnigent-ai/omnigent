@@ -30,15 +30,13 @@ from typing import Literal
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
-from omnigent.server.session_sharing import LEVEL_SPACE_TEMPLATE, SPACE_GRANT_LEVELS_BY_MODE
+from omnigent.server.session_sharing import LEVEL_SPACE_TEMPLATE
 from omnigent.stores.permission_store import MAX_SHARED_SPACES_PAGE_SIZE, PermissionStore
 from omnigent.stores.space_store import Space, SpaceStore
 
 SharedVia = Literal["user", "group"]
 # The most shared spaces one page of a viewer's list holds.
 MAX_SHARED_SPACES = MAX_SHARED_SPACES_PAGE_SIZE
-# Pages of a space's grants the check after a share-mode change reads.
-_MODE_CHECK_PAGES = 4
 
 
 @dataclass(frozen=True)
@@ -148,23 +146,6 @@ class SharedPage:
 class SpaceAccess(ABC):
     """A deployment's access rules for spaces. Blocking; called off the event loop."""
 
-    def has_grants(self, space_id: str) -> bool:
-        """Whether the space is shared with anyone, which a change of share mode refuses."""
-        del space_id
-        return False
-
-    def has_grants_outside_mode(self, space_id: str, mode: str) -> bool:
-        """Whether a grant on the space is one share mode *mode* doesn't take (in
-        :data:`SPACE_GRANT_LEVELS_BY_MODE`), checked right after a mode change is saved.
-
-        A store whose grants don't take the space's lifecycle lock (one backed by folder
-        permissions) can land a grant of the old mode between a mode change's check and its
-        save; the change is undone when this finds one. The default counts any grant, which
-        undoes a change that raced a grant of the new mode too, never one that raced none.
-        """
-        del mode
-        return self.has_grants(space_id)
-
     def can_use_template(
         self,
         viewer_id: str,
@@ -251,26 +232,6 @@ class PermissionStoreSpaceAccess(SpaceAccess):
     def lists_shared(self) -> bool:
         """Grants in the permission store are listed by grantee, when it keeps any."""
         return self._grants() is not None
-
-    def has_grants(self, space_id: str) -> bool:
-        grants = self._grants()
-        return grants is not None and bool(grants.list_for_space(space_id, limit=1)[0])
-
-    def has_grants_outside_mode(self, space_id: str, mode: str) -> bool:
-        """Reads at most :data:`_MODE_CHECK_PAGES` pages of the space's grants; more than that
-        count as a mismatch. Grants here take the lifecycle lock, so none is expected."""
-        grants = self._grants()
-        if grants is None:
-            return False
-        allowed = SPACE_GRANT_LEVELS_BY_MODE[mode]
-        cursor: str | None = None
-        for _ in range(_MODE_CHECK_PAGES):
-            page, cursor = grants.list_for_space(space_id, after_user_id=cursor)
-            if any(grant.level not in allowed for grant in page):
-                return True
-            if cursor is None:
-                return False
-        return True
 
     def can_use_template(
         self,

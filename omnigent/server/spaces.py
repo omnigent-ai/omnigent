@@ -36,7 +36,10 @@ from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._origin import require_trusted_origin
-from omnigent.server.routes.scheduled_task_permissions import display_names_or_ids
+from omnigent.server.routes.scheduled_task_permissions import (
+    display_names_or_ids,
+    request_from_agent,
+)
 from omnigent.server.routes.space_permissions import register_space_permissions_routes
 from omnigent.server.session_orchestration import (
     require_named_source_private,
@@ -449,18 +452,27 @@ def create_spaces_router(
     @router.post(
         "/spaces",
         status_code=201,
-        openapi_extra=_json_body({"name": _STRING, "description": _STRING}, ["name"]),
+        openapi_extra=_json_body(
+            {"name": _STRING, "description": _STRING, "as_template": {"type": "boolean"}},
+            ["name"],
+        ),
     )
     async def create_space(request: Request) -> Response:
-        """Create a private space from ``{"name", "description"?}``; answers the space with 201.
+        """Create a private space from ``{"name", "description"?, "as_template"?}``; answers the
+        space with 201.
 
         A ``description`` is the build the viewer means to start: the space is an unbuilt
-        draft, listed as one until a session builds it (see ``draft`` on the space).
+        draft, listed as one until a session builds it (see ``draft`` on the space). With
+        ``as_template`` true, the space is a template from the start, and stays one.
         """
         body = await _body(request)
+        if body.get("as_template") is True:
+            _require_template_sharing(request)
         result = await run(
             request,
-            lambda service: service.create(body.get("name"), body.get("description")),
+            lambda service: service.create(
+                body.get("name"), body.get("description"), body.get("as_template", False)
+            ),
         )
         draft = result.get("draft")
         note(space_id=result.get("id"), space_draft=draft is not None)
@@ -502,11 +514,12 @@ def create_spaces_router(
     @router.post(
         "/spaces/templates/{template_id}/use",
         status_code=201,
-        openapi_extra=_json_body({"name": _STRING}, []),
+        openapi_extra=_json_body({"name": _STRING, "sample_data": {"type": "boolean"}}, []),
     )
     async def use_space_template(template_id: str, request: Request) -> Response:
-        """Make a space the caller owns from a template, from ``{"name"?}``: its published
-        code, with the revision's defaults as records. Answers the new space with 201."""
+        """Make a space the caller owns from a template, from ``{"name"?, "sample_data"?}``: its
+        published code, with the revision's defaults as records unless ``sample_data`` is
+        false. Answers the new space with 201."""
         _require_template_sharing(request)
         body = await _body(request)
         result = await run(request, lambda service: service.use_template(template_id, body))
@@ -632,8 +645,8 @@ def create_spaces_router(
         ),
     )
     async def set_share_mode(app_id: str, request: Request) -> Response:
-        """Share the space as a space or as a template (``{"mode"}``); needs manage, and is
-        refused (409) while it is shared with anyone. Answers the space."""
+        """Answer the space's share mode (``{"mode"}``), which is fixed at creation: naming
+        another mode is refused (409 ``mode_fixed``). Needs manage. Answers the space."""
         body = await _body(request)
         return _json(await run(request, lambda service: service.set_share_mode(app_id, body)))
 
@@ -668,10 +681,15 @@ def create_spaces_router(
         ),
     )
     async def publish(app_id: str, request: Request) -> Response:
-        """Publish ``{"revision_id", "if_version"}``; answers the space."""
+        """Publish ``{"revision_id", "if_version"}``; answers the space. An agent cannot publish
+        a template (403): its owner does."""
         body = await _body(request)
         outcome = WriteOutcome()
-        result = await run(request, lambda service: service.publish(app_id, body, outcome=outcome))
+        from_agent = request_from_agent(request)
+        result = await run(
+            request,
+            lambda service: service.publish(app_id, body, outcome=outcome, from_agent=from_agent),
+        )
         # A replay of an earlier identical publish publishes nothing new.
         if outcome.created:
             kind = "first" if body.get("if_version") is None else "republish"

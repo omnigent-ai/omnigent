@@ -404,8 +404,11 @@ replicas or a rollback across this change aren't supported for space storage unt
 production release. (Uploaded revisions moving to each uploader's own folder is one such
 change.)
 
-A space is shared one of two ways, chosen at the top of its share dialog and kept in its
-settings (`code/state/settings/current`, `{"mode", "name", "owner_id"}`):
+A space is shared one of two ways. The mode is chosen when the space is created (`POST
+/v1/spaces` or `sys_space_create` with `as_template`) and kept in its settings
+(`code/state/settings/current`, `{"mode", "name", "owner_id"}`). It never changes: a change is
+refused with 409 `mode_fixed`, so a space is never switched into a template or back. To make a
+template from a space, the agent creates a new template and writes its revision there.
 
 - **Space** (the default): Can view, Can edit or Can manage, as in
   [Permissions](#permissions). Recipients open the space and its shared data.
@@ -414,13 +417,9 @@ settings (`code/state/settings/current`, `{"mode", "name", "owner_id"}`):
   its defaults.
 
 Grants must match the mode: a template-mode space takes only level `0`, a space-mode one
-only `1`–`3`, and changing the mode is refused while any grant exists (remove them first).
-The owner and managers keep full access in either mode. A store whose grants don't take the
-space's lifecycle lock (one backed by folder permissions) can land a grant of the old mode
-between a mode change's check and its save, so the change checks again once saved
-(`SpaceAccess.has_grants_outside_mode`) and is undone, answering a retryable conflict, if
-one landed or the check fails. It catches the grants visible at that check, not one a grant
-writer commits after it; closing that needs grant writers to check the mode again too.
+only `1`–`3`. Since the mode never changes, no grant can be left in the wrong mode. The owner
+and managers keep full access in either mode. Only a person publishes a template: an agent's
+publish of a template-mode space is refused (403), so its owner reviews each revision first.
 
 Under the `read_only` and `restricted_read_only` sharing modes a space takes Can view and
 "Can use as template" grants, since template use gives less than Can view, so both share modes
@@ -458,9 +457,10 @@ outside `code/` is read for a template.
   revision is created and published against the collection schemas, the record limits, the
   rules (unique, record counts, and references, which must resolve within the defaults),
   and the revision's size limit. Live records are never copied to a template user.
-- **Create from template** (`POST /v1/spaces/templates/<template id>/use`, `{"name"?}`) makes
-  a space the caller owns with the template's published revision, published again, and its
-  defaults as records; it never reads the template's `data/`. The new space records its
+- **Create from template** (`POST /v1/spaces/templates/<template id>/use`, `{"name"?,
+  "sample_data"?}`) makes a space the caller owns with the template's published revision,
+  published again, and its defaults as records (none when `sample_data` is false); it never
+  reads the template's `data/`. The new space records its
   source, `{"template_id", "revision_id"}` (`code/state/template/source`), for a later
   "newer version available"; nothing reads it yet. Revoking the grant or deleting the
   template leaves it as it is.
@@ -468,7 +468,8 @@ outside `code/` is read for a template.
   (`shelf/templates/all`, newest first, at most 50). New space's "Shared with you" lists the
   templates shared with the viewer (`GET /v1/spaces/templates`): where shares can be listed,
   from their grants; otherwise (`space_shared_listing` false), from that shelf, each
-  checked again for access.
+  checked again for access. On the first page, the viewer's own published templates come
+  first, with `shared_via` `"owner"`, whatever the page size.
 
 ## Not in scope
 
