@@ -23,7 +23,7 @@ from pathlib import Path
 from omnigent.host.workspace_git import snapshot_store
 from omnigent.host.workspace_git.runner import Deadline, GitError, GitProblem, GitRepository
 from omnigent.host.workspace_git.snapshot_store import SnapshotStores, StoreUnavailable
-from omnigent.runner.environment_filesystem import _lstat_beneath
+from omnigent.runner.environment_filesystem import lstat_beneath
 
 _logger = logging.getLogger(__name__)
 
@@ -92,7 +92,7 @@ def capture_paths(status_output: bytes, top_level: Path) -> CapturePaths:
             kept.append(path.rstrip(b"/"))
             continue
         relative = os.fsdecode(path)
-        found = _lstat_beneath(top_level, relative)
+        found = lstat_beneath(top_level, relative)
         if found is None:
             if os.path.lexists(top_level / relative):
                 skipped += 1  # reached through a symlinked directory

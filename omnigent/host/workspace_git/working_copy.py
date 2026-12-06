@@ -82,7 +82,7 @@ from omnigent.host.workspace_git.runner import (
     is_object_name,
 )
 from omnigent.inner.async_utils import run_sync_on_thread
-from omnigent.runner.environment_filesystem import _lstat_beneath, _validate_path
+from omnigent.runner.environment_filesystem import _validate_path, lstat_beneath
 from omnigent.workspace_fs import guess_content_type
 
 LISTING_DEADLINE_S = 20.0
@@ -774,7 +774,7 @@ def working_metadata(working_directory: Path, path: str) -> WorkingFileMetadata 
     No directory on the way may be a symlink, so nothing outside the
     working directory is ever described.
     """
-    metadata = _lstat_beneath(working_directory, path)
+    metadata = lstat_beneath(working_directory, path)
     if metadata is None:
         return None
     return WorkingFileMetadata(
@@ -795,7 +795,7 @@ def _record_working_metadata(working_directory: Path, entries: Sequence[ChangedF
 
 
 def _untracked_entry(working_directory: Path, path: str) -> ChangedFile:
-    metadata = _lstat_beneath(working_directory, path)
+    metadata = lstat_beneath(working_directory, path)
     is_link = metadata is not None and stat.S_ISLNK(metadata.st_mode)
     return ChangedFile(
         path=path,
