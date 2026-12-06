@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from omnigent.inner import terminal
 from omnigent.inner.native_attachments import attachment_cache_dir, materialize_attachment
 from omnigent.native import native_bridge_common, owner_claim
 from tests._helpers.owner_claims import owner_claim_text
@@ -95,33 +96,57 @@ def test_prune_ignores_non_dir_entries_and_bad_markers(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("pid_ns", "boot_id", "legacy", "pruned"),
+    ("pid_ns", "boot_id", "pruned"),
     [
         # A dead owner proven dead here: the only case that is reaped.
-        (None, None, False, True),
+        (None, None, True),
         # From a sandbox with its own PID namespace every host process looks gone.
-        ("pid:[1]", None, False, False),
+        ("pid:[1]", None, False),
         # A different boot can be another live kernel sharing the filesystem.
-        (None, "another-boot", False, False),
-        # An integer-only marker can't say where its owner ran.
-        (None, None, True, False),
+        (None, "another-boot", False),
     ],
 )
 def test_prune_reaps_only_an_owner_proven_dead_in_its_own_namespace_and_boot(
-    tmp_path: Path, pid_ns: str | None, boot_id: str | None, legacy: bool, pruned: bool
+    tmp_path: Path, pid_ns: str | None, boot_id: str | None, pruned: bool
 ) -> None:
     """Live sessions' bridges survive a sweep that can't see their runners."""
     root = tmp_path / "bridge-root"
     bridge_dir = root / "session"
     bridge_dir.mkdir(parents=True)
-    pid = _dead_pid()
-    if legacy:
-        (bridge_dir / native_bridge_common.OWNER_PID_FILENAME).write_text(str(pid))
-    else:
-        _claim(bridge_dir, pid, pid_ns=pid_ns, boot_id=boot_id)
+    _claim(bridge_dir, _dead_pid(), pid_ns=pid_ns, boot_id=boot_id)
 
     assert native_bridge_common.prune_orphaned_dirs(root) == int(pruned)
     assert bridge_dir.exists() is not pruned
+
+
+@pytest.mark.parametrize(
+    ("sweeper_ns", "pruned"),
+    [
+        # The host's own namespace: the dead owner's folder goes, the live one stays.
+        (owner_claim.INITIAL_PID_NAMESPACE, ["dead"]),
+        # A sandbox can't tell, so both stay.
+        ("pid:[4026533350]", []),
+    ],
+)
+def test_prune_reaps_an_old_format_folder_only_from_the_host_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sweeper_ns: str, pruned: list[str]
+) -> None:
+    """Folders from before owner claims are cleaned up where their bare PIDs mean something."""
+    root = tmp_path / "bridge-root"
+    owners = {"dead": _dead_pid(), "live": os.getpid(), "sandboxed": 57}
+    for name, pid in owners.items():
+        (root / name).mkdir(parents=True)
+        (root / name / native_bridge_common.OWNER_PID_FILENAME).write_text(str(pid))
+    monkeypatch.setattr(owner_claim, "current_pid_namespace", lambda: sweeper_ns)
+    # A sandboxed runner, gone from the host's view, still holds 57 in its namespace.
+    monkeypatch.setattr(owner_claim, "nested_namespace_pids", lambda: frozenset({57}))
+    real_alive = terminal._process_alive
+    monkeypatch.setattr(terminal, "_process_alive", lambda pid: pid != 57 and real_alive(pid))
+
+    assert native_bridge_common.prune_orphaned_dirs(root) == len(pruned)
+    assert sorted(entry.name for entry in root.iterdir() if entry.name in owners) == sorted(
+        set(owners) - set(pruned)
+    )
 
 
 def test_prune_missing_root_returns_zero(tmp_path: Path) -> None:

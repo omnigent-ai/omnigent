@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,9 @@ from pathlib import Path
 from omnigent._platform import IS_LINUX
 
 OWNER_PID_FILENAME = "owner.pid"
+# The kernel's fixed inode for the initial PID namespace (``PROC_PID_INIT_INO``).
+INITIAL_PID_NAMESPACE = "pid:[4026531836]"
+_LEGACY_MARKER = re.compile(r"[0-9]+")
 
 
 @dataclass(frozen=True)
@@ -78,3 +82,58 @@ def owner_is_gone(claim: OwnerClaim, *, process_alive: Callable[[int], bool]) ->
     if pid_ns is None or claim.pid_ns != pid_ns:
         return False
     return not process_alive(claim.pid)
+
+
+def read_legacy_owner_pid(directory: Path, *, filename: str = OWNER_PID_FILENAME) -> int | None:
+    """The bare PID an older version wrote as its marker; ``None`` for anything else."""
+    try:
+        raw = (directory / filename).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+    if not _LEGACY_MARKER.fullmatch(raw):
+        return None
+    pid = int(raw)
+    return pid if pid > 0 else None
+
+
+def nested_namespace_pids(proc: Path = Path("/proc")) -> frozenset[int] | None:
+    """PID numbers that live processes hold inside nested PID namespaces.
+
+    Read from each process's ``NSpid`` line, which lists its PID at every namespace
+    level from this one down. ``None`` when no process lists one, so nothing can be told.
+    """
+    pids: set[int] = set()
+    listed = False
+    for status in proc.glob("[0-9]*/status"):
+        try:
+            text = status.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        for line in text.splitlines():
+            if line.startswith("NSpid:"):
+                listed = True
+                pids.update(int(f) for f in line.split()[2:] if _LEGACY_MARKER.fullmatch(f))
+                break
+    return frozenset(pids) if listed else None
+
+
+def legacy_owner_is_gone(
+    pid: int,
+    *,
+    process_alive: Callable[[int], bool],
+    nested_pids: Callable[[], frozenset[int] | None],
+) -> bool:
+    """Whether an older version's bare-PID owner is provably gone.
+
+    Hosts and runners wrote bare PIDs from the host's own namespace, so only a sweep
+    there can check one: the initial PID namespace on Linux, or anywhere without PID
+    namespaces. The PID is also kept while a process in a nested namespace holds that
+    number, in case the marker came from a runner inside a sandbox.
+    """
+    pid_ns = current_pid_namespace()
+    if pid_ns == "none":
+        return not process_alive(pid)
+    if pid_ns != INITIAL_PID_NAMESPACE or process_alive(pid):
+        return False
+    nested = nested_pids()
+    return nested is not None and pid not in nested
