@@ -3,8 +3,8 @@
 import asyncio
 from typing import Any
 
-from omnigent.db.db_models import current_workspace_id
-from omnigent.planes.api import TurnDeliveryRequest
+from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.planes.api import TurnDeliveryRequest, UserProjectsChangedRequest
 from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
 
 
@@ -30,3 +30,15 @@ class InProcessTurnDelivery:
             stable_id=request.stable_id,
             automatic=request.automatic,
         )
+
+
+class InProcessUserProjectEvents:
+    """Publish project-list refreshes on this process's session streams."""
+
+    async def projects_changed(
+        self, user_id: str | None, request: UserProjectsChangedRequest
+    ) -> None:
+        from omnigent.server.routes.sessions import announce_projects_changed
+
+        with workspace_scope(request.workspace_id):
+            announce_projects_changed(user_id)
