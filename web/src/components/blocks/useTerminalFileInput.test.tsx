@@ -640,6 +640,29 @@ describe("useTerminalFileInput sending files to another computer", () => {
     expect(toast.dismiss).toHaveBeenCalledWith("terminal-files");
   });
 
+  it("says the file may already be there when Cancel comes after its bytes went", async () => {
+    const terminal = remoteTerminal();
+    // Every byte sent, the runner's answer not back yet.
+    terminal.target.send = (file, guard) =>
+      new Promise((_resolve, reject) => {
+        guard.onUploadProgress(file.size, file.size);
+        guard.signal.addEventListener("abort", () => reject(guard.signal.reason), { once: true });
+      });
+    renderRemote(terminal);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    await act(async () => {});
+    await pressCancel();
+
+    expect(terminal.typed).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith(
+      "Cancelled",
+      expect.objectContaining({
+        description: expect.stringContaining("stay on the terminal's computer"),
+      }),
+    );
+  });
+
   it("says files already sent stay there when Cancel comes after one arrived", async () => {
     const terminal = remoteTerminal();
     renderRemote(terminal);

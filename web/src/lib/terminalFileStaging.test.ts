@@ -88,3 +88,36 @@ describe("stageTerminalFiles", () => {
     expect(outcome).toEqual({ kind: "unsafe-name" });
   });
 });
+
+describe("stageTerminalFiles cancelled mid-file", () => {
+  /** A send that reports `loaded` of the file's bytes, then waits until it's cancelled. */
+  function sendingUntilCancelled(loaded: (size: number) => number): TerminalFileSender {
+    return (sent, guard) =>
+      new Promise((_resolve, reject) => {
+        guard.onUploadProgress(loaded(sent.size), sent.size);
+        guard.signal.addEventListener("abort", () => reject(guard.signal.reason), { once: true });
+      });
+  }
+
+  it("counts a file sent in full as possibly staged when Cancel comes before the answer", async () => {
+    const controller = new AbortController();
+    const staging = stageTerminalFiles([file("a.png")], {
+      send: sendingUntilCancelled((size) => size),
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    expect(await staging).toEqual({ kind: "cancelled", staged: 1 });
+  });
+
+  it("counts nothing when Cancel comes while the bytes are still going", async () => {
+    const controller = new AbortController();
+    const staging = stageTerminalFiles([file("a.png")], {
+      send: sendingUntilCancelled((size) => size - 1),
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    expect(await staging).toEqual({ kind: "cancelled", staged: 0 });
+  });
+});

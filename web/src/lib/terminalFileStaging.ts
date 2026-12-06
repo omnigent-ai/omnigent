@@ -28,7 +28,7 @@ export type TerminalFilesOutcome =
   | { kind: "unsafe-name" }
   /** The server or runner refused one file; nothing is typed. */
   | { kind: "refused"; code: string; message: string; staged: number }
-  /** Stopped by the signal; `staged` files had already reached the host. */
+  /** Stopped by the signal; `staged` files had reached the host, or had been sent in full. */
   | { kind: "cancelled"; staged: number };
 
 /** Send `files` one at a time and answer what to type, or why nothing is typed. */
@@ -51,18 +51,24 @@ export async function stageTerminalFiles(
   for (const [index, file] of files.entries()) {
     if (signal.aborted) return { kind: "cancelled", staged: paths.length };
     onProgress?.({ index, count: files.length, sent: before, total });
+    // Once every byte is out, the host may stage the file even if its answer never comes back.
+    let sentInFull = false;
     let answer: TerminalFileSent;
     try {
       // eslint-disable-next-line no-await-in-loop -- one file in flight per session
       answer = await send(file, {
         signal,
-        onUploadProgress: (loaded) =>
-          onProgress?.({ index, count: files.length, sent: before + loaded, total }),
+        onUploadProgress: (loaded, length) => {
+          if (length !== null && loaded >= length) sentInFull = true;
+          onProgress?.({ index, count: files.length, sent: before + loaded, total });
+        },
       });
     } catch {
-      return { kind: "cancelled", staged: paths.length };
+      return { kind: "cancelled", staged: paths.length + (sentInFull ? 1 : 0) };
     }
-    if (signal.aborted) return { kind: "cancelled", staged: paths.length + (answer.ok ? 1 : 0) };
+    if (signal.aborted) {
+      return { kind: "cancelled", staged: paths.length + (answer.ok || sentInFull ? 1 : 0) };
+    }
     if (!answer.ok) {
       return { kind: "refused", code: answer.code, message: answer.message, staged: paths.length };
     }
