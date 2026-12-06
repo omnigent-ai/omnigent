@@ -69,9 +69,22 @@ import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import {
   isMessageItem,
   isTerminalCommandItem,
+  type A2uiSurfaceMutationItem,
   type ConversationItem,
   type MessageItem,
 } from "@/lib/conversationItems";
+import { A2UI_BUILT } from "@/a2ui/built";
+import {
+  a2uiSurfaceIndexFor,
+  createA2uiSessionIndex,
+  reconcileOpenSurfaces,
+  withAcceptedActions,
+  withActionAccepted,
+  withLiveMutation,
+  type A2uiActionAccepted,
+  type A2uiSessionIndex,
+  type OpenSurface,
+} from "@/lib/a2uiSurfaces";
 import { buildBubbles } from "@/lib/renderItems";
 import { emitBrowserActionRequest } from "@/lib/browserActionBus";
 import {
@@ -89,6 +102,7 @@ import {
   getSessionSlim,
   getSessionUsage,
   fetchSessionItemsPage,
+  fetchSurfaceMutations,
   HOST_OFFLINE_CODE,
   INITIAL_WINDOW_ITEMS,
   interrupt as interruptSession,
@@ -1275,6 +1289,24 @@ export interface ConversationState {
    * Not persisted across page reloads. `null` when no overlay is open.
    */
   btwSidechat: { question: string; answer: string; truncated: boolean } | null;
+  /**
+   * Live A2UI surface instances: the snapshot's `open_surfaces`, plus surfaces
+   * created live since. An instance missing here renders as historical.
+   */
+  a2uiOpenSurfaces: OpenSurface[];
+  /** Mutation items fetched for open surfaces whose anchor is outside the loaded window. */
+  a2uiFetchedMutations: A2uiSurfaceMutationItem[];
+  /** Instances whose last mutation fetch failed; their surface offers a retry. */
+  a2uiFetchFailures: string[];
+  /** Instances seen closing live. A close is final, so a creation delivered again can't reopen one. */
+  a2uiClosedInstanceIds: string[];
+  /**
+   * Accepted actions for instances not listed yet, as while the bind snapshot is in flight.
+   * The next snapshot that lists open surfaces folds them in.
+   */
+  a2uiUnlistedAccepts: A2uiActionAccepted[];
+  /** This conversation's A2UI mutation index; read it through `a2uiSurfaceIndexFor`. */
+  a2uiIndex: A2uiSessionIndex;
 
   // Internal mutable bookkeeping. NOT meant to be subscribed to.
   abortController: AbortController | null;
@@ -1594,6 +1626,8 @@ export interface ChatActions {
    * or there is no active conversation / oldest-item cursor yet.
    */
   loadMoreHistory: (sessionId?: string) => Promise<void>;
+  /** Fetch a surface's mutations into a conversation's index (default: the active one). */
+  loadA2uiSurfaceMutations: (instanceId: string, sessionId?: string) => Promise<void>;
   /** Flash a bubble briefly; rapid calls reschedule so the latest target wins. */
   flashUserMessage: (itemId: string) => void;
   /** Queue an "@"-mention chip into the active composer from outside it. */
@@ -2599,6 +2633,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   sessionReasoningEffort: null,
   sessionModelSeeded: false,
   sessionHostId: null,
+  a2uiOpenSurfaces: [],
+  a2uiFetchedMutations: [],
+  a2uiFetchFailures: [],
+  a2uiClosedInstanceIds: [],
+  a2uiUnlistedAccepts: [],
+  a2uiIndex: createA2uiSessionIndex(),
   costControlModeOverride: null,
   subagentRoutingOverride: null,
   codexPlanMode: false,
@@ -4657,6 +4697,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       pageSet({ loadingMoreHistory: false, hasMoreHistory: false });
     }
   },
+  loadA2uiSurfaceMutations: (instanceId, sessionId) => {
+    const conversationId = sessionId ?? get().conversationId;
+    if (!A2UI_BUILT || !conversationId) return Promise.resolve();
+    // The open-surfaces bar and the surface's gap check can ask at once; they share one read.
+    const key = `${conversationId}\u0000${instanceId}`;
+    const inFlight = a2uiMutationLoads.get(key);
+    if (inFlight) return inFlight;
+    const load = loadA2uiSurfaceMutationsOnce(conversationId, instanceId).finally(() => {
+      a2uiMutationLoads.delete(key);
+    });
+    a2uiMutationLoads.set(key, load);
+    return load;
+  },
 }));
 
 // ── Store-action setter ──────────────────────────────────
@@ -5566,13 +5619,113 @@ function updateMcpStartupLaunch(
     : { pending, dismissed: pending ? false : launch.dismissed };
 }
 
+/**
+ * Whether a session snapshot read now would join one already in flight, which may
+ * predate live events, so state captured now can't stand for the state it was read at.
+ */
+function joinsSessionRead(id: string): boolean {
+  return queryClient?.getQueryState(["session", id])?.fetchStatus === "fetching";
+}
+
 /** Joined requests may predate live text, so they cannot prove a new launch. */
 function mcpStartupBeforeSnapshot(
   id: string,
   state: Pick<ConversationState, "mcpStartupLaunch"> | null,
 ): ConversationState["mcpStartupLaunch"] | undefined {
-  if (queryClient?.getQueryState(["session", id])?.fetchStatus === "fetching") return undefined;
-  return state?.mcpStartupLaunch;
+  return joinsSessionRead(id) ? undefined : state?.mcpStartupLaunch;
+}
+
+/** The in-flight mutation read per conversation and instance. */
+const a2uiMutationLoads = new Map<string, Promise<void>>();
+
+/** Fetches an instance's mutations into its conversation, or records the failure for a retry. */
+async function loadA2uiSurfaceMutationsOnce(conversationId: string, instanceId: string) {
+  let items: A2uiSurfaceMutationItem[];
+  try {
+    items = await fetchSurfaceMutations(conversationId, instanceId);
+  } catch {
+    if (isConversationDisposed(conversationId)) return;
+    setterFor(conversationId)((state) =>
+      state.a2uiFetchFailures.includes(instanceId)
+        ? {}
+        : { a2uiFetchFailures: [...state.a2uiFetchFailures, instanceId] },
+    );
+    return;
+  }
+  if (isConversationDisposed(conversationId)) return;
+  setterFor(conversationId)((state) => {
+    // Refetches return the whole list again; keep one copy of each revision.
+    const known = new Set(state.a2uiFetchedMutations.map((item) => `${item.id}:${item.revision}`));
+    const fresh = items.filter((item) => {
+      const key = `${item.id}:${item.revision}`;
+      if (known.has(key)) return false;
+      known.add(key);
+      return true;
+    });
+    const a2uiFetchFailures = state.a2uiFetchFailures.filter((id) => id !== instanceId);
+    return {
+      ...(fresh.length > 0
+        ? { a2uiFetchedMutations: [...state.a2uiFetchedMutations, ...fresh] }
+        : {}),
+      ...(a2uiFetchFailures.length !== state.a2uiFetchFailures.length ? { a2uiFetchFailures } : {}),
+    };
+  });
+}
+
+/**
+ * A snapshot's open A2UI surfaces merged with the live list, with the accepted actions
+ * held for instances it didn't list yet folded in. An unknown list changes nothing.
+ */
+function snapshotOpenSurfacesPatch(
+  session: Session,
+  state: Pick<
+    ConversationState,
+    "a2uiOpenSurfaces" | "a2uiClosedInstanceIds" | "a2uiUnlistedAccepts"
+  >,
+  surfacesBeforeFetch: OpenSurface[] | undefined,
+): Pick<ConversationState, "a2uiOpenSurfaces" | "a2uiUnlistedAccepts"> {
+  if (session.openSurfaces === undefined) {
+    return {
+      a2uiOpenSurfaces: state.a2uiOpenSurfaces,
+      a2uiUnlistedAccepts: state.a2uiUnlistedAccepts,
+    };
+  }
+  const merged = reconcileOpenSurfaces(
+    session.openSurfaces,
+    surfacesBeforeFetch,
+    state.a2uiOpenSurfaces,
+    state.a2uiClosedInstanceIds,
+  );
+  return {
+    a2uiOpenSurfaces: withAcceptedActions(merged, state.a2uiUnlistedAccepts),
+    a2uiUnlistedAccepts: [],
+  };
+}
+
+/**
+ * Reads the snapshot once more when bind couldn't list its open A2UI surfaces, as when the
+ * server's registry read failed. Until a snapshot lists them every form shows historical, and
+ * a side or grid pane gets no periodic status reconcile to recover them.
+ */
+async function retryOpenSurfaces(id: string): Promise<void> {
+  const surfacesBeforeFetch = openSurfacesBeforeSnapshot(id, setterForState(id));
+  let session: Session;
+  try {
+    session = await withReadTimeout((signal) => getSessionSlim(id, { signal }));
+  } catch {
+    return;
+  }
+  if (isConversationDisposed(id)) return;
+  // Applied to the conversation it was read for, which may no longer be on screen.
+  setterFor(id)((state) => snapshotOpenSurfacesPatch(session, state, surfacesBeforeFetch));
+}
+
+/** The open A2UI surfaces when a snapshot read begins; unknown if it may join an older read. */
+function openSurfacesBeforeSnapshot(
+  id: string,
+  state: Pick<ConversationState, "a2uiOpenSurfaces"> | null,
+): OpenSurface[] | undefined {
+  return joinsSessionRead(id) ? undefined : state?.a2uiOpenSurfaces;
 }
 
 function mcpStartupSnapshotPatch(
@@ -5618,8 +5771,12 @@ function sessionBindingPatch(
     | "llmModel"
     | "sessionModelOverride"
     | "sandboxActionDismissed"
+    | "a2uiOpenSurfaces"
+    | "a2uiClosedInstanceIds"
+    | "a2uiUnlistedAccepts"
   >,
   launchBeforeFetch: ConversationState["mcpStartupLaunch"] | undefined,
+  surfacesBeforeFetch: OpenSurface[] | undefined,
 ): Pick<
   ChatState,
   | "isNativeTerminalSession"
@@ -5647,6 +5804,8 @@ function sessionBindingPatch(
   | "failedInputs"
   | "mcpStartup"
   | "mcpStartupLaunch"
+  | "a2uiOpenSurfaces"
+  | "a2uiUnlistedAccepts"
 > {
   const retainModelSeed = state.sessionModelSeeded && session.llmModel == null;
   return {
@@ -5678,6 +5837,8 @@ function sessionBindingPatch(
     contextWindow: session.contextWindow ?? null,
     gitBranch: session.gitBranch ?? null,
     codexModelOptions: session.codexModelOptions ?? [],
+    // Merged, not replaced: live A2UI events can land while the snapshot is in flight.
+    ...snapshotOpenSurfacesPatch(session, state, surfacesBeforeFetch),
     terminalPending: session.terminalPending ?? false,
     sandboxStatus: session.sandboxStatus ?? null,
     // A reload that shows the launch moved on ends the dismissal of its last warning.
@@ -5753,6 +5914,7 @@ export function withoutFailedInputs(
 async function refreshSessionBinding(id: string): Promise<void> {
   if (queryClient === null) return;
   const launchBeforeFetch = mcpStartupBeforeSnapshot(id, setterForState(id));
+  const surfacesBeforeFetch = openSurfacesBeforeSnapshot(id, setterForState(id));
   let session: Session;
   try {
     session = await queryClient.fetchQuery({
@@ -5769,7 +5931,7 @@ async function refreshSessionBinding(id: string): Promise<void> {
   // an agent switch in a backgrounded conversation must still re-derive its
   // binding (most importantly `isNativeTerminalSession`, which gates the
   // optimistic-bubble lifecycle). `setterFor` no-ops once it is evicted.
-  setterFor(id)((s) => sessionBindingPatch(session, s, launchBeforeFetch));
+  setterFor(id)((s) => sessionBindingPatch(session, s, launchBeforeFetch, surfacesBeforeFetch));
 }
 
 // The newest startup re-read per conversation. Read numbers are never reused, so
@@ -5999,6 +6161,7 @@ async function bindStream(
   }
   const stateBeforeFetch = get();
   const launchBeforeFetch = mcpStartupBeforeSnapshot(id, stateBeforeFetch);
+  const surfacesBeforeFetch = openSurfacesBeforeSnapshot(id, stateBeforeFetch);
   try {
     // One larger page, so opening a session is a single round trip that then
     // stays still — rather than a small page followed by background growth
@@ -6030,7 +6193,12 @@ async function bindStream(
     const unsentDraft = hydratePending ? unsentSendToRestore(id, items) : null;
     set((state) => {
       const currentBlocks = withoutNativePreviews(state.blocks, snapshotNativeMessageIds);
-      const bindingPatch = sessionBindingPatch(session, state, launchBeforeFetch);
+      const bindingPatch = sessionBindingPatch(
+        session,
+        state,
+        launchBeforeFetch,
+        surfacesBeforeFetch,
+      );
       const racedOptions = racedNativeModelOptions.get(id);
       const catalogWonBindRace =
         bindingPatch.codexModelOptions.length === 0 && (racedOptions?.length ?? 0) > 0;
@@ -6238,6 +6406,7 @@ async function bindStream(
     if (session.costHidden && queryClient !== null) invalidateAgentCosts(queryClient, true);
     if (session.usageIncluded === false) void hydrateSessionUsage(id);
     racedNativeModelOptions.delete(id);
+    if (A2UI_BUILT && session.openSurfaces === undefined) void retryOpenSurfaces(id);
   } catch (err) {
     if (isConversationDisposed(id)) return;
     set({
@@ -6461,7 +6630,7 @@ function launchSnapshotPatch(
 
 /**
  * Session-snapshot state every reconnect path recovers: `sessionStatus`,
- * token/context/cost counters, the MCP startup band, and — when the turn
+ * token/context/cost counters, the MCP startup band, open A2UI surfaces, and — when the turn
  * ended during the gap —
  * the terminal `activeResponse` transition the missed `session.status`
  * event would have applied, so "Working…" clears. `settleTurn: false` leaves
@@ -6479,7 +6648,7 @@ function reconnectStatusPatch(
   session: Session,
   s: ChatState,
   launchBeforeFetch: ConversationState["mcpStartupLaunch"] | undefined,
-  latchBeforeFetch: SendLatchEvidence,
+  stateBeforeFetch: SendLatchEvidence & Pick<ChatState, "a2uiOpenSurfaces">,
   settleTurn = true,
 ): Partial<ChatState> {
   const patch: Partial<ChatState> = {
@@ -6490,6 +6659,8 @@ function reconnectStatusPatch(
     ...snapshotModelPatch(session, s),
     // A launch that failed during the gap still shows what it never delivered.
     failedInputs: session.failedInputs ?? [],
+    // A2UI surfaces created, closed or submitted in the gap; live events since win.
+    ...snapshotOpenSurfacesPatch(session, s, stateBeforeFetch.a2uiOpenSurfaces),
   };
   // Recover the background-shell tally across the gap too, so the spinner
   // returns to "N background tasks still running" rather than vanishing on reconnect.
@@ -6525,7 +6696,7 @@ function reconnectStatusPatch(
       completedAt: Date.now(),
     };
     patch.status = "idle";
-  } else if (snapshotEnded && latchedTurnSeenBefore(latchBeforeFetch, s)) {
+  } else if (snapshotEnded && latchedTurnSeenBefore(stateBeforeFetch, s)) {
     patch.status = "idle";
     patch.sendLatchedAt = null;
     patch.sendLatchSeenRunning = null;
@@ -9467,6 +9638,10 @@ async function refetchRunnerBackedSessionState(
     conversationId,
     setterForState(conversationId),
   );
+  const surfacesBeforeFetch = openSurfacesBeforeSnapshot(
+    conversationId,
+    setterForState(conversationId),
+  );
   let session: Session;
   try {
     if (queryClient !== null) {
@@ -9503,7 +9678,7 @@ async function refetchRunnerBackedSessionState(
   // A delayed catalog only hydrates this session's runner-backed state.
   const statePatch: Partial<ConversationState> =
     options.applyBindingPatch === true
-      ? sessionBindingPatch(session, currentState, launchBeforeFetch)
+      ? sessionBindingPatch(session, currentState, launchBeforeFetch, surfacesBeforeFetch)
       : { codexModelOptions: session.codexModelOptions ?? [] };
   setterFor(conversationId)(statePatch);
 }
@@ -10028,6 +10203,43 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // indicator is driven by session.status, not this.
       applyToConversation({
         pendingUserMessages: [],
+      });
+      return;
+    case "a2ui_surface_mutation":
+      if (!A2UI_BUILT) return;
+      applyToConversation((s) => {
+        const instanceId = event.item.instance_id;
+        if (event.item.closed) {
+          return {
+            a2uiOpenSurfaces: withLiveMutation(s.a2uiOpenSurfaces, event.item),
+            a2uiClosedInstanceIds: s.a2uiClosedInstanceIds.includes(instanceId)
+              ? s.a2uiClosedInstanceIds
+              : [...s.a2uiClosedInstanceIds, instanceId],
+          };
+        }
+        // A close is final for an instance, whether seen live or in history: a creation
+        // delivered again doesn't reopen it.
+        if (
+          s.a2uiClosedInstanceIds.includes(instanceId) ||
+          a2uiSurfaceIndexFor(s).record(instanceId)?.closed === true
+        ) {
+          return {};
+        }
+        const a2uiOpenSurfaces = withLiveMutation(s.a2uiOpenSurfaces, event.item);
+        return a2uiOpenSurfaces === s.a2uiOpenSurfaces ? {} : { a2uiOpenSurfaces };
+      });
+      return;
+    case "a2ui_action_accepted":
+      if (!A2UI_BUILT) return;
+      applyToConversation((s) => {
+        if (!s.a2uiOpenSurfaces.some((surface) => surface.instanceId === event.instanceId)) {
+          const { instanceId, componentId, revision } = event;
+          return {
+            a2uiUnlistedAccepts: [...s.a2uiUnlistedAccepts, { instanceId, componentId, revision }],
+          };
+        }
+        const a2uiOpenSurfaces = withActionAccepted(s.a2uiOpenSurfaces, event);
+        return a2uiOpenSurfaces === s.a2uiOpenSurfaces ? {} : { a2uiOpenSurfaces };
       });
       return;
     case "ui_open_file":

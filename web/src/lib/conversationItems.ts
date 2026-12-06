@@ -206,6 +206,35 @@ export interface RoutingDecisionItem extends BaseItem {
   agent?: string;
 }
 
+/** Who produced an A2UI surface: a framework tool call or a managed MCP result. */
+export interface A2uiProducer {
+  kind: "tool" | "mcp";
+  name: string;
+}
+
+/**
+ * One accepted A2UI mutation batch for one surface instance. Display-only
+ * (server-side NON_CONTENT_ITEM_TYPES); clients fold an instance's items in
+ * `revision` order. A close is a mutation with `closed: true` and no messages.
+ */
+export interface A2uiSurfaceMutationItem extends BaseItem {
+  type: "a2ui_surface_mutation";
+  instance_id: string;
+  surface_id: string;
+  /** Starts at 1 and increments by 1 per mutation on the instance. */
+  revision: number;
+  op_id: string;
+  owner_invocation_id: string | null;
+  producer: A2uiProducer;
+  title: string | null;
+  catalog_id: string;
+  /** `false` for MCP-produced surfaces, which are display-only. */
+  interactive: boolean;
+  closed: boolean;
+  /** A2UI v1.0 messages (`createSurface` / `updateComponents` / `updateDataModel`). */
+  messages: unknown[];
+}
+
 export type ConversationItem =
   | MessageItem
   | FunctionCallItem
@@ -217,6 +246,7 @@ export type ConversationItem =
   | SlashCommandItem
   | RoutingDecisionItem
   | TerminalCommandItem
+  | A2uiSurfaceMutationItem
   | (BaseItem & Record<string, unknown>);
 
 export function isMessageItem(item: ConversationItem): item is MessageItem {
@@ -257,6 +287,48 @@ export function isRoutingDecisionItem(item: ConversationItem): item is RoutingDe
 
 export function isTerminalCommandItem(item: ConversationItem): item is TerminalCommandItem {
   return item.type === "terminal_command";
+}
+
+export function isA2uiSurfaceMutationItem(item: ConversationItem): item is A2uiSurfaceMutationItem {
+  return item.type === "a2ui_surface_mutation";
+}
+
+/**
+ * Reads an `a2ui_surface_mutation` item from wire JSON, for history pages and
+ * live `output_item.done` frames alike. Returns null when a field the fold
+ * depends on is malformed, so neither path renders a broken surface.
+ */
+export function readA2uiSurfaceMutationItem(
+  raw: Record<string, unknown>,
+): A2uiSurfaceMutationItem | null {
+  const { id, instance_id, surface_id, revision, producer, messages } = raw;
+  if (raw.type !== "a2ui_surface_mutation" || typeof id !== "string") return null;
+  if (typeof instance_id !== "string" || !instance_id || typeof surface_id !== "string") {
+    return null;
+  }
+  if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 1) return null;
+  if (!Array.isArray(messages) || producer === null || typeof producer !== "object") return null;
+  const { kind, name } = producer as Record<string, unknown>;
+  if ((kind !== "tool" && kind !== "mcp") || typeof name !== "string") return null;
+  return {
+    id,
+    type: "a2ui_surface_mutation",
+    response_id: typeof raw.response_id === "string" ? raw.response_id : "",
+    status: typeof raw.status === "string" ? raw.status : "completed",
+    ...(typeof raw.created_at === "number" ? { created_at: raw.created_at } : {}),
+    instance_id,
+    surface_id,
+    revision,
+    op_id: typeof raw.op_id === "string" ? raw.op_id : "",
+    owner_invocation_id:
+      typeof raw.owner_invocation_id === "string" ? raw.owner_invocation_id : null,
+    producer: { kind, name },
+    title: typeof raw.title === "string" ? raw.title : null,
+    catalog_id: typeof raw.catalog_id === "string" ? raw.catalog_id : "",
+    interactive: raw.interactive === true,
+    closed: raw.closed === true,
+    messages,
+  };
 }
 
 // Cursor-paginated history fetching lives in `sessionsApi.ts`

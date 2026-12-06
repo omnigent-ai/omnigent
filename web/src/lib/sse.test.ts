@@ -579,3 +579,29 @@ describe("parseEvent — response.elicitation_resolved", () => {
     } satisfies ElicitationResolved);
   });
 });
+
+describe("parseEvent — a2ui.action.accepted", () => {
+  it("parses the transient action-accepted event", () => {
+    expect(
+      parseEvent("a2ui.action.accepted", {
+        type: "a2ui.action.accepted",
+        instance_id: "inst_1",
+        action_id: "act_1",
+        component_id: "submit",
+        revision: 3,
+        action_cursor: 4,
+      }),
+    ).toEqual({
+      type: "a2ui_action_accepted",
+      instanceId: "inst_1",
+      actionId: "act_1",
+      componentId: "submit",
+      revision: 3,
+      actionCursor: 4,
+    });
+  });
+
+  it("drops a frame without an instance or cursor", () => {
+    expect(parseEvent("a2ui.action.accepted", { component_id: "submit" })).toBeNull();
+  });
+});

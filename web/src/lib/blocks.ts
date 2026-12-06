@@ -1,4 +1,8 @@
-import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
+import type {
+  A2uiSurfaceMutationItem,
+  AssistantMessagePhase,
+  TerminalCommandSubmission,
+} from "./conversationItems";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 // Mirrors sdks/python-client/omnigent_client/_blocks.py.
 //
@@ -362,6 +366,13 @@ export interface RoutingDecisionBlock {
   rationale: string;
   /** Sub-agent name when mirrored into the parent session; undefined otherwise. */
   agent?: string;
+}
+
+/** One A2UI surface mutation at its transcript position; revision 1 is the surface's anchor. */
+export interface A2uiSurfaceBlock {
+  type: "a2ui_surface";
+  ctx: BlockContext;
+  item: A2uiSurfaceMutationItem;
 }
 
 export interface TerminalCommandBlock {
@@ -773,6 +784,7 @@ export type AnyBlock =
   | SlashCommandBlock
   | RoutingDecisionBlock
   | TerminalCommandBlock
+  | A2uiSurfaceBlock
   | TextChunk
   | TextDone
   | ReasoningStartBlock
