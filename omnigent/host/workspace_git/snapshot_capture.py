@@ -27,7 +27,6 @@ from omnigent.host.workspace_git.runner import (
     GitOutput,
     GitProblem,
     GitRepository,
-    failure,
 )
 from omnigent.host.workspace_git.snapshot_store import (
     SnapshotStore,
@@ -73,61 +72,76 @@ class WorkingCopySnapshot:
 
 @dataclass(frozen=True)
 class CapturePaths:
-    """What a capture adds, and how many changed files the limits left out."""
+    """What a capture writes into its private index, decided from the disk, not from status.
 
-    pathspec: bytes
+    :param added: Paths on disk as a file, symlink or repository, NUL-separated, to record.
+    :param removed: Every other listed path, NUL-separated, whose entry HEAD may have.
+    :param skipped: Changed files the limits left out, or that couldn't be read.
+    """
+
+    added: bytes
+    removed: bytes
     skipped: int
 
 
 def capture_paths(
     status_output: bytes, top_level: Path, *, truncated: bool = False
 ) -> CapturePaths:
-    """Turn ``status --porcelain=v1 -z`` records into the NUL-separated paths to add.
+    """Sort the paths ``status --porcelain=v1 -z`` listed by what's on disk now.
 
-    A deleted tracked path, and an untracked nested repository (``dir/``), pass through, so
-    ``add -A`` records the deletion or the gitlink. An untracked path gone since status listed
-    it is dropped, since ``add`` fails on a path that matches nothing. A file over the
-    per-file limit is left out, and so is everything once the capture reaches its byte or
-    path limit, or a path reached through a symlinked directory.
+    Status only says which paths may differ from HEAD; its codes describe the checkout's own
+    index, which the capture never uses. A path that is a file, a symlink, or a repository
+    (an untracked ``dir/`` or a submodule, recorded as a gitlink) is added. Anything else,
+    whether deleted, replaced by a directory, reached through a symlinked directory, or a
+    special file, is removed, which leaves nothing if HEAD never had it. A file over the
+    per-file limit or unreadable is left out, and so is everything past the capture's byte
+    or path limit.
 
     :param truncated: The output was cut at its cap, so its last record may be partial.
     """
     max_file_bytes, max_capture_bytes = MAX_FILE_BYTES, MAX_CAPTURE_BYTES
     max_capture_paths = MAX_CAPTURE_PATHS
-    kept: list[bytes] = []
+    added: list[bytes] = []
+    removed: list[bytes] = []
     skipped = 0
     total = 0
     records = status_output.split(b"\0")
     if truncated:
         records.pop()  # cut at the cap; a complete last record ends in NUL, leaving b""
     for record in records:
-        if len(record) < 4:
+        path = record[3:].rstrip(b"/")  # an untracked repository is listed as ``dir/``
+        if len(record) < 4 or not path:
             continue
-        untracked = record[:2] == b"??"
-        path = record[3:]
-        if len(kept) >= max_capture_paths:
+        if len(added) + len(removed) >= max_capture_paths:
             skipped += 1
-            continue
-        if path.endswith(b"/"):
-            directory = path.rstrip(b"/")
-            if os.path.lexists(top_level / os.fsdecode(directory)):
-                kept.append(directory)
             continue
         relative = os.fsdecode(path)
         found = lstat_beneath(top_level, relative)
         if found is None:
-            if os.path.lexists(top_level / relative):
-                skipped += 1  # reached through a symlinked directory
-            elif not untracked:
-                kept.append(path)  # a tracked file, deleted
-            continue
-        size = found.st_size if stat.S_ISREG(found.st_mode) else 0
-        if size > max_file_bytes or total + size > max_capture_bytes:
-            skipped += 1
-            continue
-        total += size
-        kept.append(path)
-    return CapturePaths(b"".join(item + b"\0" for item in kept), skipped)
+            removed.append(path)  # gone, or beyond a symlink, where Git sees no file either
+        elif stat.S_ISLNK(found.st_mode):
+            added.append(path)  # recorded as a link; its target is never read
+        elif stat.S_ISDIR(found.st_mode):
+            if os.path.lexists(top_level / relative / ".git"):
+                added.append(path)
+            else:
+                removed.append(path)  # status lists the files inside on their own
+        elif not stat.S_ISREG(found.st_mode):
+            removed.append(path)  # a fifo, socket or device, which Git can't record
+        elif (
+            found.st_size > max_file_bytes
+            or total + found.st_size > max_capture_bytes
+            or not os.access(top_level / relative, os.R_OK)
+        ):
+            skipped += 1  # over a limit, or unreadable, which would fail the whole add
+        else:
+            total += found.st_size
+            added.append(path)
+    return CapturePaths(
+        b"".join(item + b"\0" for item in added),
+        b"".join(item + b"\0" for item in removed),
+        skipped,
+    )
 
 
 def _index_state(git_directory: Path) -> tuple[int, ...] | None:
@@ -138,32 +152,31 @@ def _index_state(git_directory: Path) -> tuple[int, ...] | None:
     return (found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns)
 
 
-# A temporary or build file can vanish between ``status`` and ``add``; ``add`` is tried this
-# many times, each with the paths that are still there.
-_ADD_ATTEMPTS = 3
-
-
-async def _add(
+async def _write_index(
     store: GitRepository, status: GitOutput, top_level: Path, deadline: Deadline
 ) -> CapturePaths:
-    """Add the paths ``status`` listed to the store's index; return what was added."""
-    attempts = 0
-    while True:
-        paths = capture_paths(status.stdout, top_level, truncated=status.overflowed)
-        if not paths.pathspec:
-            return paths
-        added = await store.run_unchecked(
-            ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+    """Record the listed paths in the store's private index, as they are on disk.
+
+    ``update-index`` takes paths, not pathspecs, so no path can fail to match: a removal
+    HEAD never had is a no-op, and a file gone between the check and the add is removed.
+    Removals go first, so a file that became a directory, or the reverse, never collides.
+    """
+    paths = capture_paths(status.stdout, top_level, truncated=status.overflowed)
+    if paths.removed:
+        await store.run(
+            ["update-index", "-z", "--force-remove", "--stdin"],
             deadline=deadline,
-            stdin=paths.pathspec,
+            stdin=paths.removed,
             background=True,
         )
-        if added.success:
-            return paths
-        # Git checks every path before it writes anything, so a failed add leaves the index.
-        attempts += 1
-        if "did not match any files" not in added.stderr or attempts == _ADD_ATTEMPTS:
-            raise failure(added, "add")
+    if paths.added:
+        await store.run(
+            ["update-index", "-z", "--add", "--remove", "--replace", "--stdin"],
+            deadline=deadline,
+            stdin=paths.added,
+            background=True,
+        )
+    return paths
 
 
 class HeadMoved(Exception):
@@ -212,7 +225,7 @@ async def capture(
     )
     if not status.success and not status.overflowed:
         raise GitError(GitProblem.FAILED, "git status failed")
-    paths = await _add(store, status, checkout.top_level, deadline)
+    paths = await _write_index(store, status, checkout.top_level, deadline)
     tree = (await store.run(["write-tree"], deadline=deadline, background=True)).decode().strip()
     head_tree = (
         (await store.run(["rev-parse", f"{head}^{{tree}}"], deadline=deadline, background=True))

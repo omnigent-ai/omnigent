@@ -305,6 +305,7 @@ def _config_text(settings: dict[str, str]) -> str:
         "\trepositoryformatversion = 0",
         "\tbare = true",
         "\tlogAllRefUpdates = false",
+        "\tsafecrlf = false",  # a global safecrlf would refuse a mixed-ending file
     ]
     lines += [f"\t{key.split('.', 1)[1]} = {value}" for key, value in sorted(settings.items())]
     lines += ["[gc]", "\tauto = 0", "[maintenance]", "\tauto = false", ""]

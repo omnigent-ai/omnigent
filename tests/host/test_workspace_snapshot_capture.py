@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
+import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -185,30 +189,48 @@ async def test_files_past_the_size_limits_are_left_out_and_counted(
     assert snapshot.skipped_files == 2  # big.bin, and the third small file past the path limit
 
 
-def test_capture_paths_keeps_deletions_and_nested_repositories_and_skips_linked_paths(
-    tmp_path: Path,
-) -> None:
+def test_capture_paths_sorts_listed_paths_by_what_is_on_disk(tmp_path: Path) -> None:
     (tmp_path / "kept.txt").write_text("k")
     (tmp_path / "real").mkdir()
     (tmp_path / "real" / "f.txt").write_text("f")
     (tmp_path / "link").symlink_to(tmp_path / "real")
-    (tmp_path / "vendor").mkdir()
+    (tmp_path / "vendor" / ".git").mkdir(parents=True)
+    (tmp_path / "plain").mkdir()
+    os.mkfifo(tmp_path / "pipe")
     status = b"\0".join(
         [
             b" M kept.txt",
             b" D deleted.txt",
             b"?? vendor/",
-            b"?? link/f.txt",
-            b"?? vanished.tmp",  # listed by status, gone before the capture reads it
-            b"?? gone-module/",
+            b"?? link/f.txt",  # beyond a symlink, where Git sees no file
+            b"AD staged-then-deleted.txt",
+            b"?? vanished.tmp",
+            b" D plain",  # a file that became a directory
+            b"?? pipe",
             b"",
         ]
     )
 
     paths = capture_paths(status, tmp_path)
 
-    assert paths.pathspec == b"kept.txt\0deleted.txt\0vendor\0"
-    assert paths.skipped == 1
+    assert paths.added == b"kept.txt\0vendor\0"
+    assert paths.removed == (
+        b"deleted.txt\0link/f.txt\0staged-then-deleted.txt\0vanished.tmp\0plain\0pipe\0"
+    )
+    assert paths.skipped == 0
+
+
+def test_capture_paths_leaves_out_an_unreadable_file(tmp_path: Path) -> None:
+    (tmp_path / "secret.txt").write_text("s")
+    (tmp_path / "secret.txt").chmod(0)
+    try:
+        if os.access(tmp_path / "secret.txt", os.R_OK):
+            pytest.skip("running as a user who can read any file")
+        paths = capture_paths(b"?? secret.txt\0", tmp_path)
+    finally:
+        (tmp_path / "secret.txt").chmod(0o600)
+
+    assert (paths.added, paths.removed, paths.skipped) == (b"", b"", 1)
 
 
 def test_capture_paths_drops_the_record_an_overflowed_status_cut_short(tmp_path: Path) -> None:
@@ -217,7 +239,7 @@ def test_capture_paths_drops_the_record_an_overflowed_status_cut_short(tmp_path:
 
     paths = capture_paths(b"?? kept.txt\0?? kep", tmp_path, truncated=True)
 
-    assert paths.pathspec == b"kept.txt\0"
+    assert (paths.added, paths.removed) == (b"kept.txt\0", b"")
 
 
 async def test_an_untracked_file_that_vanishes_before_add_leaves_the_rest_of_the_capture(
@@ -451,3 +473,247 @@ async def test_requests_during_a_capture_start_another_only_when_the_index_chang
     running.set()
     await poll_until_async(lambda: not snapshots.capturing(checkout), timeout_s=30)
     assert len(captures) == 3
+
+
+def _quiet_git(root: Path, *args: str, check: bool = True) -> None:
+    subprocess.run(
+        ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", *args],
+        check=check,
+        capture_output=True,
+    )
+
+
+def _commit_all(root: Path, message: str) -> None:
+    _quiet_git(root, "add", "-A")
+    _quiet_git(root, "commit", "-qm", message)
+
+
+def _conflict(root: Path, ours: Callable[[], object], theirs: Callable[[], object]) -> None:
+    """Merge a branch whose change to the tree conflicts with this one's, leaving it unmerged."""
+    _quiet_git(root, "checkout", "-q", "-b", "theirs")
+    theirs()
+    _commit_all(root, "theirs")
+    _quiet_git(root, "checkout", "-q", "main")
+    ours()
+    _commit_all(root, "ours")
+    _quiet_git(root, "merge", "-q", "theirs", check=False)
+
+
+def _write(root: Path, name: str, text: str) -> None:
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    (root / name).write_text(text)
+
+
+def _remove(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        path.unlink()
+
+
+# Each case leaves a repository whose `git status` lists these codes for these paths, starting
+# from HEAD with a.txt, p.txt and d/f.txt. The codes describe the checkout's own index; the
+# capture must record what's on disk whichever they are.
+_STATUS_CASES: dict[str, tuple[Callable[[Path], object], set[tuple[str, str]]]] = {
+    "modified": (lambda r: _write(r, "p.txt", "edited\n"), {(" M", "p.txt")}),
+    "deleted": (lambda r: (r / "p.txt").unlink(), {(" D", "p.txt")}),
+    "type changed": (
+        lambda r: ((r / "p.txt").unlink(), (r / "p.txt").symlink_to("a.txt")),
+        {(" T", "p.txt")},
+    ),
+    "staged": (
+        lambda r: (_write(r, "p.txt", "staged\n"), _quiet_git(r, "add", "p.txt")),
+        {("M ", "p.txt")},
+    ),
+    "staged then edited": (
+        lambda r: (
+            _write(r, "p.txt", "staged\n"),
+            _quiet_git(r, "add", "p.txt"),
+            _write(r, "p.txt", "edited\n"),
+        ),
+        {("MM", "p.txt")},
+    ),
+    "staged then deleted": (
+        lambda r: (
+            _write(r, "p.txt", "staged\n"),
+            _quiet_git(r, "add", "p.txt"),
+            (r / "p.txt").unlink(),
+        ),
+        {("MD", "p.txt")},
+    ),
+    "type change staged": (
+        lambda r: (
+            (r / "p.txt").unlink(),
+            (r / "p.txt").symlink_to("a.txt"),
+            _quiet_git(r, "add", "p.txt"),
+        ),
+        {("T ", "p.txt")},
+    ),
+    "added": (
+        lambda r: (_write(r, "n.txt", "new\n"), _quiet_git(r, "add", "n.txt")),
+        {("A ", "n.txt")},
+    ),
+    "added then edited": (
+        lambda r: (
+            _write(r, "n.txt", "new\n"),
+            _quiet_git(r, "add", "n.txt"),
+            _write(r, "n.txt", "edited\n"),
+        ),
+        {("AM", "n.txt")},
+    ),
+    "added then deleted": (
+        lambda r: (
+            _write(r, "n.txt", "new\n"),
+            _quiet_git(r, "add", "n.txt"),
+            (r / "n.txt").unlink(),
+        ),
+        {("AD", "n.txt")},
+    ),
+    "added though ignored": (
+        lambda r: (
+            _write(r, ".gitignore", "n.txt\n"),
+            _write(r, "n.txt", "new\n"),
+            _quiet_git(r, "add", "-f", "n.txt"),
+        ),
+        {("A ", "n.txt"), ("??", ".gitignore")},
+    ),
+    "removed": (lambda r: _quiet_git(r, "rm", "-q", "p.txt"), {("D ", "p.txt")}),
+    "removed but kept": (
+        lambda r: _quiet_git(r, "rm", "-q", "--cached", "p.txt"),
+        {("D ", "p.txt"), ("??", "p.txt")},
+    ),
+    "untracked": (lambda r: _write(r, "n.txt", "new\n"), {("??", "n.txt")}),
+    "untracked repository": (
+        lambda r: _repository(r / "nested"),
+        {("??", "nested/")},
+    ),
+    "file became a directory": (
+        lambda r: ((r / "p.txt").unlink(), _write(r, "p.txt/inner.txt", "inner\n")),
+        {(" D", "p.txt"), ("??", "p.txt/inner.txt")},
+    ),
+    "directory became a file": (
+        lambda r: (shutil.rmtree(r / "d"), _write(r, "d", "now a file\n")),
+        {(" D", "d/f.txt"), ("??", "d")},
+    ),
+    "both modified": (
+        lambda r: _conflict(
+            r, lambda: _write(r, "p.txt", "ours\n"), lambda: _write(r, "p.txt", "theirs\n")
+        ),
+        {("UU", "p.txt")},
+    ),
+    "both added": (
+        lambda r: _conflict(
+            r, lambda: _write(r, "n.txt", "ours\n"), lambda: _write(r, "n.txt", "theirs\n")
+        ),
+        {("AA", "n.txt")},
+    ),
+    "deleted by them": (
+        lambda r: _conflict(
+            r, lambda: _write(r, "p.txt", "ours\n"), lambda: (r / "p.txt").unlink()
+        ),
+        {("UD", "p.txt")},
+    ),
+    "deleted by us": (
+        lambda r: _conflict(
+            r, lambda: (r / "p.txt").unlink(), lambda: _write(r, "p.txt", "theirs\n")
+        ),
+        {("DU", "p.txt")},
+    ),
+    "renamed apart": (
+        lambda r: _conflict(
+            r,
+            lambda: (r / "p.txt").rename(r / "q.txt"),
+            lambda: (r / "p.txt").rename(r / "r.txt"),
+        ),
+        {("DD", "p.txt"), ("AU", "q.txt"), ("UA", "r.txt")},
+    ),
+}
+
+
+def _blob(content: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest()
+
+
+def _disk_tree(root: Path) -> dict[str, str]:
+    """Each path's mode and object as Git would record the working tree on disk."""
+    entries = {}
+    for directory, names, files in os.walk(root):
+        here = Path(directory)
+        if here == root:
+            names.remove(".git")
+        for name in list(names):
+            path = here / name
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                names.remove(name)
+                entries[relative] = f"120000 {_blob(os.readlink(path).encode())}"
+            elif (path / ".git").exists():
+                names.remove(name)
+                entries[relative] = f"160000 {_git(path, 'rev-parse', 'HEAD').strip()}"
+        for name in files:
+            path = here / name
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                entries[relative] = f"120000 {_blob(os.readlink(path).encode())}"
+            else:
+                mode = "100755" if os.access(path, os.X_OK) else "100644"
+                entries[relative] = f"{mode} {_blob(path.read_bytes())}"
+    return entries
+
+
+@pytest.mark.parametrize("missing_at_add", [False, True], ids=["on disk", "gone by add"])
+@pytest.mark.parametrize("case", list(_STATUS_CASES))
+async def test_every_status_code_is_captured_as_the_disk_is_at_add_time(
+    stores: SnapshotStores,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    missing_at_add: bool,
+) -> None:
+    root = _repository(tmp_path / "repo")
+    _write(root, "p.txt", "p\n")
+    _write(root, "d/f.txt", "f\n")
+    _commit_all(root, "base")
+    setup, expected_codes = _STATUS_CASES[case]
+    setup(root)
+    listed: set[tuple[str, str]] = set()
+    real_run = GitRepository.run_unchecked
+
+    async def then_remove(self: GitRepository, arguments: list[str], **kwargs: Any) -> Any:
+        output = await real_run(self, arguments, **kwargs)
+        if arguments[0] == "status":
+            for record in output.stdout.split(b"\0"):
+                if record:
+                    listed.add((record[:2].decode(), record[3:].decode()))
+            if missing_at_add:
+                for _code, path in expected_codes:
+                    _remove(root / path.rstrip("/"))
+        return output
+
+    monkeypatch.setattr(GitRepository, "run_unchecked", then_remove)
+    checkout = await GitRepository.discover(root, Deadline(10))
+    assert checkout is not None
+    store = await stores.store_for(checkout, root, Deadline(10))
+    repository = await GitRepository.for_store(checkout, store.path, store.index, Deadline(10))
+
+    snapshot = await capture(checkout, repository, Deadline(30))
+
+    assert expected_codes <= listed
+    assert snapshot is not None
+    captured = await _tree(repository, snapshot.commit or snapshot.head)
+    assert captured == _disk_tree(root)
+
+
+async def test_a_global_safecrlf_never_refuses_a_file_with_mixed_line_endings(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "repo")
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text("[core]\n\tautocrlf = input\n\tsafecrlf = true\n")
+    monkeypatch.setenv("HOME", str(home))
+    (root / "mixed.txt").write_bytes(b"windows\r\nunix\n")
+
+    store, commit = await _capture(stores, root)
+
+    assert commit is not None and "mixed.txt" in await _tree(store, commit)
