@@ -11,6 +11,9 @@ from __future__ import annotations
 import dataclasses
 from pathlib import Path
 
+from connectrpc.code import Code
+from connectrpc.errors import ConnectError
+
 from omnigent.api.workspace.v1alpha1.workspace_pb2 import WorkingCopySnapshot as SnapshotMessage
 from omnigent.host.workspace_git import snapshot_store, snapshots
 from omnigent.host.workspace_git.runner import Deadline, GitError, GitRepository
@@ -73,16 +76,29 @@ async def snapshot_changes(
     return changes
 
 
-async def snapshot_reader(repository: GitRepository, commit: str) -> GitRepository | None:
-    """The store to read ``commit`` from, when it's this checkout's latest snapshot."""
+async def snapshot_reader(
+    repository: GitRepository, commit: str, deadline: Deadline
+) -> GitRepository | None:
+    """The store to read ``commit`` from, when it's one of this checkout's kept snapshots.
+
+    :returns: ``None`` for a commit of the checkout itself, read from there.
+    :raises ConnectError: FAILED_PRECONDITION for a snapshot no longer kept, so the client
+        lists the comparison again, as for any comparison that changed since it was listed.
+    """
     manager = snapshots.working_copy_snapshots()
     if manager is None:
         return None
     store = await manager.store_for(repository)
-    latest = manager.published(repository)
-    if store is None or latest is None or latest.commit != commit:
+    if store is not None and commit in manager.kept(repository):
+        return _store_view(store, repository)
+    found = await repository.run_unchecked(
+        ["cat-file", "-e", f"{commit}^{{commit}}"], deadline=deadline
+    )
+    if found.success:
         return None
-    return _store_view(store, repository)
+    raise ConnectError(
+        Code.FAILED_PRECONDITION, "That snapshot of the working copy has been replaced"
+    )
 
 
 def working_copy_entry(

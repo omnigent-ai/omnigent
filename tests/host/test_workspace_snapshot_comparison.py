@@ -9,6 +9,8 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from connectrpc.code import Code
+from connectrpc.errors import ConnectError
 
 from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     CHANGE_STATUS_ADDED,
@@ -120,6 +122,46 @@ async def test_a_later_request_lists_edits_and_untracked_files_from_the_snapshot
     )
     chunks = [chunk async for chunk in read_base_file(root, request)]
     assert b"".join(chunk.data for chunk in chunks) == b"edited\n"
+
+    # A newer snapshot is published while the page still shows this listing.
+    (root / "a.txt").write_text("edited again\n")
+    await _recaptured(root)
+    chunks = [chunk async for chunk in read_base_file(root, request)]
+    assert b"".join(chunk.data for chunk in chunks) == b"edited\n"
+
+
+async def _recaptured(root: Path) -> None:
+    """Capture again now and wait for it, as a later refresh would."""
+    manager = snapshots.working_copy_snapshots()
+    assert manager is not None
+    repository = await GitRepository.discover(root, Deadline(10))
+    assert repository is not None
+    before = manager.published(repository)
+    manager.mark_stale(repository)
+    await _captured(root)
+    after = manager.published(repository)
+    assert after is not None and before is not None and after.commit != before.commit
+
+
+async def test_a_snapshot_no_longer_kept_asks_the_client_to_list_again(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(snapshot_capture, "KEPT_SNAPSHOTS", 1)
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    response = await _captured(root)
+    edited = next(file for file in response.files if file.path == "a.txt")
+    request = ReadBaseFileRequest(
+        commit=response.base.snapshot.commit, path="a.txt", object=edited.committed.object
+    )
+    (root / "a.txt").write_text("edited again\n")
+    await _recaptured(root)
+
+    with pytest.raises(ConnectError) as refused:
+        _ = [chunk async for chunk in read_base_file(root, request)]
+
+    # The code a client treats as a comparison that changed since it was listed.
+    assert refused.value.code == Code.FAILED_PRECONDITION
 
 
 async def test_the_branch_point_comparison_also_comes_from_the_snapshot(

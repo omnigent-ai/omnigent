@@ -321,16 +321,27 @@ async def capture(
     )
 
 
+# Snapshots kept readable after a newer one is published, for listings a client still shows.
+KEPT_SNAPSHOTS = 3
+_KEPT_REFS = "refs/omnigent/kept/"
+
+
 async def publish(
     store: GitRepository,
     snapshot: WorkingCopySnapshot,
     previous: WorkingCopySnapshot | None,
     deadline: Deadline,
-) -> None:
+    kept: Sequence[str] = (),
+) -> list[str]:
     """Point the store's ref at the snapshot, then prune what earlier captures left.
 
     The ref's old value is read from the store itself, so a store made again since
-    ``previous`` was published starts from no ref instead of failing every swap.
+    ``previous`` was published starts from no ref instead of failing every swap. The newest
+    :data:`KEPT_SNAPSHOTS` commits each keep a ref of their own, so pruning leaves them
+    readable for a listing that named one.
+
+    :param kept: The snapshot commits kept so far, newest first.
+    :returns: Those kept now, newest first.
     """
     current = await store.run_unchecked(
         ["rev-parse", "--verify", "-q", "--end-of-options", SNAPSHOT_REF],
@@ -349,6 +360,17 @@ async def publish(
         await store.run(
             ["update-ref", "-d", SNAPSHOT_REF, old], deadline=deadline, background=True
         )
+    newest = [snapshot.commit] if snapshot.commit is not None else []
+    kept_now = [*newest, *(commit for commit in kept if commit not in newest)]
+    for commit in newest:
+        await store.run(
+            ["update-ref", _KEPT_REFS + commit, commit], deadline=deadline, background=True
+        )
+    for commit in kept_now[KEPT_SNAPSHOTS:]:
+        await store.run(
+            ["update-ref", "-d", _KEPT_REFS + commit], deadline=deadline, background=True
+        )
+    kept_now = kept_now[:KEPT_SNAPSHOTS]
     if previous is not None:
         await store.run(
             ["prune", f"--expire={int(previous.captured_at)}"], deadline=deadline, background=True
@@ -356,6 +378,7 @@ async def publish(
     loose = await asyncio.to_thread(snapshot_store.loose_objects, store.git_directory)
     if loose > snapshot_store.LOOSE_OBJECTS_TO_PACK:
         await store.run(["repack", "-d", "-l", "-q"], deadline=deadline, background=True)
+    return kept_now
 
 
 @dataclass
@@ -372,11 +395,14 @@ class _Checkout:
     store: GitRepository | None = field(default=None, repr=False)
     # The store the snapshot lives in; when it's made again, the snapshot is gone with it.
     store_record: SnapshotStore | None = field(default=None, repr=False)
+    # Snapshot commits the store still has, newest first, for listings made from them.
+    kept: list[str] = field(default_factory=list)
 
     def drop_snapshot(self) -> None:
         self.snapshot = None
         self.store = None
         self.store_record = None
+        self.kept = []
 
 
 class WorkingCopySnapshots:
@@ -432,6 +458,11 @@ class WorkingCopySnapshots:
             return None
         return state.store
 
+    def kept(self, checkout: GitRepository) -> list[str]:
+        """The snapshot commits of ``checkout`` its store can still read, newest first."""
+        state = self._checkouts.get(checkout.top_level)
+        return list(state.kept) if state is not None else []
+
     def failing(self, checkout: GitRepository) -> bool:
         """Whether the last capture of ``checkout`` failed, e.g. its store was refused."""
         state = self._checkouts.get(checkout.top_level)
@@ -479,7 +510,9 @@ class WorkingCopySnapshots:
                 )
                 snapshot = await capture(checkout, repository, deadline)
                 if snapshot is not None:
-                    await publish(repository, snapshot, state.snapshot, deadline)
+                    state.kept = await publish(
+                        repository, snapshot, state.snapshot, deadline, state.kept
+                    )
                     state.snapshot = snapshot
                     state.store = repository
                     state.stale = False
