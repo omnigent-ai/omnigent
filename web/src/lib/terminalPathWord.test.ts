@@ -111,13 +111,13 @@ describe("escapeTerminalPath", () => {
 
   // macOS stores names decomposed (NFD); the word must still name the same file.
   it.each([
-    ["precomposed", "/tmp/caf\u00e9"],
-    ["decomposed", "/tmp/cafe\u0301"],
-    ["CJK", "/tmp/日本語"],
-    ["emoji", "/tmp/📁 files"],
-    ["a non-breaking space", "/tmp/a\u00a0b"],
-  ])("keeps %s characters unchanged", (_case, path) => {
-    expect(escapeTerminalPath(path)).toBe(path.replace(/ /g, "\\ "));
+    ["precomposed", "/tmp/caf\u00e9", "/tmp/caf\u00e9"],
+    ["decomposed", "/tmp/cafe\u0301", "/tmp/cafe\u0301"],
+    ["CJK", "/tmp/日本語", "/tmp/日本語"],
+    ["emoji", "/tmp/📁 files", "/tmp/📁\\ files"],
+    ["a non-breaking space", "/tmp/a\u00a0b", "/tmp/a\u00a0b"],
+  ])("keeps %s characters unchanged", (_case, path, expected) => {
+    expect(escapeTerminalPath(path)).toBe(expected);
   });
 
   it("refuses an empty path", () => {
