@@ -435,8 +435,8 @@ def register_hooks_routes(
             extras["allow_all_edits"] = True
         # Non-edit eligible tools → "don't ask again" (installs a
         # session-scoped allow rule via addRules). Stamped only when the
-        # affordance applies — see _allow_remember_eligible — and Claude
-        # offered an allow rule itself, as its own prompt requires.
+        # affordance applies — see _allow_remember_eligible — and Claude's
+        # own prompt would offer it: an allow suggestion, no managed-only lock.
         # ``remember_scope`` carries the gated tool and, for WebFetch, the
         # request host so the UI can label the button ("… for github.com"
         # vs "… for WebFetch"); the verdict site re-derives the same scope
@@ -446,6 +446,7 @@ def register_hooks_routes(
             and not permission_directories
             and _allow_remember_eligible(tool_name, permission_mode)
             and _claude_native_offers_allow_rule(payload.get("permission_suggestions"))
+            and payload.get("omnigent_managed_permission_rules_only") is not True
         )
         if remember_offered:
             remember_scope: dict[str, Any] = {"tool": tool_name}

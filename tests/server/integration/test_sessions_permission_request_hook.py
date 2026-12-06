@@ -1302,22 +1302,26 @@ async def test_permission_request_hook_remember_tool_wide_fallback(
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "offered_by_claude"),
+    ("tool_name", "offered_by_claude", "managed_rules_only"),
     [
-        ("Edit", True),
+        ("Edit", True, False),
         # A permissions.ask rule makes Claude omit allow-rule suggestions and
         # ignore session allow rules, so every call prompts again.
-        ("mcp__example__evaluate_script", False),
+        ("mcp__example__evaluate_script", False, False),
+        # Under a managed-only lock Claude still suggests a rule but drops
+        # session rules on the next settings reload.
+        ("mcp__example__evaluate_script", True, True),
     ],
 )
 async def test_permission_request_hook_remember_not_offered_when_rule_cannot_apply(
-    client: httpx.AsyncClient, tool_name: str, offered_by_claude: bool
+    client: httpx.AsyncClient, tool_name: str, offered_by_claude: bool, managed_rules_only: bool
 ) -> None:
     """
     The endpoint must not stamp ``remember_scope`` for an edit tool
-    (those take the ``acceptEdits``/``setMode`` path) or when Claude
-    offered no allow rule — and a forged ``content.remember`` on either
-    prompt must NOT produce an ``addRules`` decision.
+    (those take the ``acceptEdits``/``setMode`` path), when Claude
+    offered no allow rule, or under a managed-only rules lock — and a
+    forged ``content.remember`` on any such prompt must NOT produce an
+    ``addRules`` decision.
 
     Server-side guard (mirrors the ``allow_all_edits`` re-check):
     without it, a crafted approval payload could smuggle an allow rule
@@ -1328,6 +1332,8 @@ async def test_permission_request_hook_remember_not_offered_when_rule_cannot_app
     payload = await _claude_permission_payload(tool_name=tool_name)
     if offered_by_claude:
         payload["permission_suggestions"] = _allow_rule_suggestions(tool_name)
+    if managed_rules_only:
+        payload["omnigent_managed_permission_rules_only"] = True
 
     drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
     await asyncio.sleep(0.05)

@@ -755,6 +755,31 @@ def claude_code_platform_managed_settings_paths() -> tuple[Path, ...]:
     )
 
 
+def claude_code_managed_permission_rules_only() -> bool:
+    """Whether a managed settings file or drop-in sets ``allowManagedPermissionRulesOnly``.
+
+    Claude Code then offers no "don't ask again" itself and drops session allow
+    rules whenever any settings source reloads. Like Claude Code, a mistyped value
+    such as ``"yes"`` counts as set. MDM and server-delivered tiers are not read.
+    """
+    for managed in claude_code_platform_managed_settings_paths():
+        drop_ins = managed.with_name("managed-settings.d")
+        try:
+            names = sorted(name for name in os.listdir(drop_ins) if name.endswith(".json"))
+        except OSError:
+            names = []
+        for path in (managed, *(drop_ins / name for name in names)):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(payload, dict) and payload.get(
+                "allowManagedPermissionRulesOnly"
+            ) not in (None, False, "false"):
+                return True
+    return False
+
+
 def claude_code_managed_mcp_paths() -> tuple[Path, ...]:
     """Claude Code's enterprise MCP config, which sits beside its managed settings."""
     return tuple(
