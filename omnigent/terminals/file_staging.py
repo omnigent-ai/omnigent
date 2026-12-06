@@ -9,6 +9,7 @@ send a write or a removal outside the anchor.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import logging
@@ -17,11 +18,13 @@ import re
 import secrets
 import stat
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from omnigent.terminals.file_names import (
     RUNNER_STAGING_QUOTA_BYTES,
@@ -30,11 +33,15 @@ from omnigent.terminals.file_names import (
     staged_file_name,
 )
 
+if TYPE_CHECKING:
+    from omnigent.terminals.registry import TerminalRegistry
+
 logger = logging.getLogger(__name__)
 
 STAGING_DIRNAME = "omnigent-terminal-files"
 # A terminal's staging is removed this long after its last file, even while it runs.
 STALE_AFTER_S = 24 * 60 * 60
+SWEEP_INTERVAL_S = 60 * 60
 # Below the staging dir: terminal key, drop dir, file. Nothing deeper is ever written.
 _LAYOUT_DEPTH = 3
 _KEY = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
@@ -172,21 +179,30 @@ class TerminalFileStaging:
                 del self._areas[area.key]
             _remove_area(area)
 
-    def sweep(self, live: dict[str, StagingArea], data_dir: Path) -> None:
+    def sweep(
+        self,
+        live: dict[str, StagingArea],
+        data_dir: Path,
+        *,
+        is_live_elsewhere: Callable[[str], bool] = lambda _key: False,
+    ) -> None:
         """Remove staging of terminals that aren't live, and anything stale.
 
-        :param live: Each live terminal's staging area, by key.
+        :param live: Each of this runner's live terminals' staging area, by key.
         :param data_dir: The runner's data directory, where unsandboxed staging lives.
+        :param is_live_elsewhere: Whether a key belongs to a terminal another runner
+            sharing this data dir still runs; that runner removes its own staging.
         """
         cutoff = self._clock() - STALE_AFTER_S
         with self._lock:
             for key in _listed_keys(data_dir):
                 area = StagingArea(anchor=data_dir, key=key)
-                if live.get(key) != area:
+                if live.get(key) == area:
+                    continue
+                if key in live or not is_live_elsewhere(key) or _staged_before(area, cutoff):
                     _remove_area(area)
             for area in live.values():
-                last_staged = _last_staged_at(area)
-                if last_staged is not None and last_staged < cutoff:
+                if _staged_before(area, cutoff):
                     _remove_area(area)
             self._areas = {key: area for key, area in self._areas.items() if live.get(key) == area}
 
@@ -197,6 +213,58 @@ class TerminalFileStaging:
 
     def _staged_total(self) -> int:
         return sum(self._staged_bytes(area) for area in self._areas.values())
+
+
+_process_staging: TerminalFileStaging | None = None
+_process_staging_lock = threading.Lock()
+
+
+def terminal_file_staging() -> TerminalFileStaging:
+    """The runner process's staging, shared by its routes, close hooks and sweep."""
+    global _process_staging
+    with _process_staging_lock:
+        if _process_staging is None:
+            _process_staging = TerminalFileStaging()
+        return _process_staging
+
+
+def live_staging_areas(registry: TerminalRegistry) -> dict[str, StagingArea]:
+    """Each running terminal's staging area, by key; terminals that can't stage are left out."""
+    areas: dict[str, StagingArea] = {}
+    for conversation_id in registry.active_conversation_ids():
+        for entry in registry.list_for_conversation(conversation_id):
+            try:
+                area = entry.instance.staging_area()
+            except StagingRefused:
+                continue
+            areas[area.key] = area
+    return areas
+
+
+def _private_dir_exists(key: str) -> bool:
+    """Whether a terminal instance dir of this name still exists, for any runner on the host."""
+    return _valid_key(key) and os.path.isdir(os.path.join(tempfile.gettempdir(), key))
+
+
+async def run_terminal_file_sweeper(
+    registry: TerminalRegistry,
+    *,
+    data_dir: Path,
+    interval_s: float = SWEEP_INTERVAL_S,
+) -> None:
+    """Sweep at once, then every *interval_s*, until cancelled."""
+    staging = terminal_file_staging()
+    while True:
+        try:
+            await asyncio.to_thread(
+                staging.sweep,
+                live_staging_areas(registry),
+                data_dir,
+                is_live_elsewhere=_private_dir_exists,
+            )
+        except Exception:
+            logger.warning("terminal file staging sweep failed", exc_info=True)
+        await asyncio.sleep(interval_s)
 
 
 def _valid_key(key: str) -> bool:
@@ -362,9 +430,10 @@ def _listed_keys(data_dir: Path) -> list[str]:
         return [key for key in os.listdir(opened[-1]) if _valid_key(key)]
 
 
-def _last_staged_at(area: StagingArea) -> float | None:
+def _staged_before(area: StagingArea, cutoff: float) -> bool:
+    """Whether the terminal's last drop dir was made before *cutoff*."""
     with _opened_key_dir(area) as key_fd:
-        return None if key_fd is None else os.fstat(key_fd).st_mtime
+        return key_fd is not None and os.fstat(key_fd).st_mtime < cutoff
 
 
 def _remove_area(area: StagingArea) -> None:

@@ -590,3 +590,48 @@ def test_a_swap_from_inside_the_sandbox_during_removal_leaves_the_target(
     assert not (area.anchor / STAGING_DIRNAME).exists()
     assert sorted(os.listdir(outside)) == ["sentinel"]
     assert (outside / "sentinel").read_text() == "keep"
+
+
+def test_sweep_keeps_a_terminal_another_runner_still_runs_until_stale(anchor: Path) -> None:
+    now = 10 * STALE_AFTER_S
+    staging = TerminalFileStaging(clock=lambda: now)
+    elsewhere = staging.stage(_area(anchor, "elsewhere"), "a.png", b"x")
+    stale_elsewhere = staging.stage(_area(anchor, "stale-elsewhere"), "a.png", b"x")
+    os.utime(elsewhere.parent.parent, (now - 60,) * 2)
+    os.utime(stale_elsewhere.parent.parent, (now - STALE_AFTER_S - 1,) * 2)
+
+    staging.sweep({}, anchor, is_live_elsewhere=lambda key: key.endswith("elsewhere"))
+
+    assert elsewhere.read_bytes() == b"x"
+    assert not stale_elsewhere.exists()
+
+
+async def test_the_sweeper_sweeps_at_start_and_keeps_going(
+    anchor: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from omnigent.terminals import TerminalRegistry
+
+    monkeypatch.setattr(file_staging, "_process_staging", None)
+    dead = file_staging.terminal_file_staging().stage(_area(anchor, "dead"), "a.png", b"x")
+    sweeps: list[None] = []
+    real_sweep = TerminalFileStaging.sweep
+
+    def counting_sweep(self: TerminalFileStaging, *args: object, **kwargs: object) -> None:
+        sweeps.append(None)
+        real_sweep(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(TerminalFileStaging, "sweep", counting_sweep)
+    task = asyncio.create_task(
+        file_staging.run_terminal_file_sweeper(
+            TerminalRegistry(), data_dir=anchor, interval_s=0.01
+        )
+    )
+    while len(sweeps) < 2:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not dead.exists()
