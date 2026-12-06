@@ -4,7 +4,7 @@
 
 ### The open-source meta-harness for all your AI agents.
 
-Omnigent is an open-source **meta-harness** that gives you a common orchestration layer over Claude Code, Codex, Cursor, OpenCode, Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok Build, Jcode, Hermes, Pi, OpenAI Agents / Open Responses, and the agents you write yourself: swap or combine harnesses without rewriting, enforce policies and sandboxing, and collaborate in real time from any device — terminal, browser, phone, or the native desktop app.
+Omnigent is an open-source **meta-harness** that gives you a common orchestration layer over Claude Code, Codex, Cursor, OpenCode, Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok Build, Jcode, Hermes, Pi, Muse, OpenAI Agents / Open Responses, and the agents you write yourself: swap or combine harnesses without rewriting, enforce policies and sandboxing, and collaborate in real time from any device — terminal, browser, phone, or the native desktop app.
 
 [![PyPI version](https://img.shields.io/pypi/v/omnigent.svg)](https://pypi.org/project/omnigent/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/omnigent-ai/omnigent/blob/main/LICENSE)
@@ -31,7 +31,7 @@ Omnigent lets you:
 
 - **🤖 Supervise multiple agents.** Mix Claude Code, Codex, Cursor, OpenCode,
   Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok
-  Build, Jcode, Hermes, Pi, OpenAI Agents / Open Responses, and custom agents
+  Build, Jcode, Hermes, Pi, Muse, OpenAI Agents / Open Responses, and custom agents
   (defined in YAML) together in the same session. Ask one agent to review another's work, or split a task across
   agents that are each good at different things.
 
@@ -327,6 +327,7 @@ omnigent kimi                        # Kimi Code
 omnigent devin                       # Devin
 omnigent hermes                      # Hermes Agent (Nous Research)
 omnigent pi                          # Pi
+omnigent muse                        # Meta Muse Code
 omnigent copilot                     # GitHub Copilot (SDK harness, via `omnigent run`)
 ```
 
@@ -382,6 +383,28 @@ providers. See the [OpenCode harness guide](docs/opencode-native.md).
 
 Using OpenClaw? See the [OpenClaw integration guide](docs/openclaw.md) to import
 its coding agents or drive a live OpenClaw Gateway session over ACP.
+
+<details>
+<summary>Meta Muse Code</summary>
+
+Install the Muse CLI and authenticate it with its own backend; Omnigent stores
+no Muse credential:
+
+```bash
+curl -fsSL https://dev.meta.ai/install.sh | bash
+muse login                          # or: muse auth set / META_API_KEY
+
+omnigent muse                       # native Muse TUI, embedded in Omnigent
+omnigent run --harness muse         # headless MSP harness ('muse-code' also works)
+```
+
+`muse-native` is the terminal-first path used by `omnigent muse`; `muse` is the
+headless harness for `omnigent run`, the SDK, automations, and sub-agents. Muse
+reads back its own login or `META_API_KEY`. For headless API-key forwarding, add
+`META_API_KEY` to `executor.config.env_passthrough`; see
+[the agent spec](docs/AGENT_YAML_SPEC.md#meta-muse-code).
+
+</details>
 
 <details>
 <summary>Grok Build and Jcode</summary>

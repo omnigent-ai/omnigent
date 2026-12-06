@@ -74,7 +74,8 @@ export type NativeCodingAgentIconKind =
   | "antigravity"
   | "kimi"
   | "hermes"
-  | "devin";
+  | "devin"
+  | "muse";
 export type NativeCodingAgentCapability =
   | "permissionMode"
   | "approvalMode"
@@ -270,6 +271,17 @@ export const NATIVE_CODING_AGENTS = [
     displayName: "Hermes",
     iconKind: "hermes",
     sortRank: 80,
+  },
+  {
+    // muse has no custom glyph yet, so `iconKind: "muse"` falls back to the
+    // generic bot icon. Auth and approval surface in the embedded terminal.
+    key: "muse",
+    agentName: "muse-native-ui",
+    harness: "muse-native",
+    wrapperLabel: "muse-native-ui",
+    displayName: "Muse",
+    iconKind: "muse",
+    sortRank: 85,
   },
 ] as const satisfies readonly NativeCodingAgentSpec[];
 

@@ -34,6 +34,7 @@ export const HARNESS_DESCRIPTIONS: Readonly<Record<NativeHarnessId, string>> = {
   "goose-native": "An open-source local agent for coding and automation.",
   "kimi-native": "A terminal coding agent for editing code and running commands.",
   "hermes-native": "An agent that learns reusable skills from experience.",
+  "muse-native": "Meta’s terminal coding agent powered by Muse.",
 };
 
 /**

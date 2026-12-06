@@ -261,6 +261,18 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
     this matrix to drive. Its coverage is the dedicated devin-native
     bridge/forwarder/executor unit tests plus the Devin picker e2e_ui suite.
 
+    ``muse`` is excluded for the same reason as ``hermes``: it requires the
+    ``muse`` CLI and authenticates through Muse's own backend (``muse login``,
+    ``muse auth set``, or ``META_API_KEY``), not the shared gateway/profile
+    probe wiring this matrix drives. Its live path is covered by the echo MSP
+    smoke tests in ``tests/test_muse_harness.py`` and
+    ``dev/validate_muse_harness.py``.
+
+    ``muse-native`` is excluded for the union of both reasons: it is a
+    terminal-first TUI launched via ``omnigent muse`` (tmux pane + bridge dir),
+    not ``omnigent run --harness muse-native``, AND it wraps the own-auth
+    ``muse`` CLI.
+
     Builtin ACP CLI harnesses (every row of ``ACP_CLI_HARNESSES``) are excluded
     for the same reason as ``goose``: each wraps an own-auth vendor CLI, so its
     spawn env carries no gateway/profile probe vars for this matrix to drive.
@@ -287,6 +299,8 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
         "kimi-native",
         "hermes",
         "hermes-native",
+        "muse",
+        "muse-native",
         "devin-native",
         *ACP_CLI_HARNESSES,
     }

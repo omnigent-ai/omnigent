@@ -56,6 +56,7 @@ from omnigent.onboarding.harness_install import (
     HERMES_KEY,
     KIMI_KEY,
     KIRO_KEY,
+    MUSE_KEY,
     OPENCODE_KEY,
     PI_KEY,
     QWEN_KEY,
@@ -171,6 +172,10 @@ _HERMES_NATIVE_HARNESSES: frozenset[str] = frozenset({"hermes-native", "native-h
 # inside the executor.
 _DEVIN_NATIVE_HARNESSES: frozenset[str] = frozenset({"devin-native", "native-devin"})
 
+# Native Muse TUI harnesses (``omnigent muse``) and headless ``muse`` / ``muse-code``
+# both wrap the resident ``muse`` binary and own their own auth (``muse login``).
+_MUSE_NATIVE_HARNESSES: frozenset[str] = frozenset({"muse-native", "native-muse"})
+
 # CLI-wrapping qwen harnesses. ``qwen`` / ``qwen-code`` (the ACP harness) and
 # ``qwen-native`` / ``native-qwen`` (the native TUI via ``omni qwen``) all resolve
 # to the same ``qwen`` binary (canonicalize_harness folds ``qwen-code`` → ``qwen``
@@ -266,6 +271,8 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         return _installer_only_availability(HERMES_KEY)
     if canonical in _DEVIN_NATIVE_HARNESSES:
         return _installer_only_availability(DEVIN_KEY)
+    if canonical in _MUSE_NATIVE_HARNESSES or canonical == MUSE_KEY:
+        return _installer_only_availability(MUSE_KEY)
     if canonical == CURSOR_KEY:
         # Cursor runs in-process via ``cursor-sdk`` and authenticates with a
         # ``CURSOR_API_KEY`` (a ``cursor-agent login`` does not apply). So,
@@ -1096,6 +1103,7 @@ def configured_harness_map() -> dict[str, HarnessAvailability]:
     spellings.update(_KIMI_NATIVE_HARNESSES)
     spellings.update(_HERMES_NATIVE_HARNESSES)
     spellings.update(_DEVIN_NATIVE_HARNESSES)
+    spellings.update(_MUSE_NATIVE_HARNESSES)
     spellings.update(_QWEN_HARNESSES)
     spellings.add(CURSOR_KEY)
     spellings.add(KIMI_SURFACE)
