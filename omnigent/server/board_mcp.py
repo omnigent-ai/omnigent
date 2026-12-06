@@ -114,16 +114,20 @@ async def execute_board_tool(
                 "message": "save_path needs a host that relays the board tools; omit it",
             }
         }
-    headers = {
-        key: value for key, value in request.headers.items() if key.lower() not in _NOT_FORWARDED
-    }
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=request.app),
         base_url="http://omnigent.internal",
-        headers=headers,
+        headers=forwarded_headers(request),
     ) as client:
         output = await execute_ticket_tool(name, arguments, client, conversation.id)
     return {"result": {"output": output}, "isError": _is_error(output)}
+
+
+def forwarded_headers(request: Request) -> dict[str, str]:
+    """*request*'s headers that say who sent it, for a call to this server's own API."""
+    return {
+        key: value for key, value in request.headers.items() if key.lower() not in _NOT_FORWARDED
+    }
 
 
 def _is_error(output: str) -> bool:

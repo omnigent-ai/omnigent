@@ -1,0 +1,95 @@
+"""A session stuck on one tool call is labelled for the board and reported to its router once."""
+
+import json
+import time
+
+from omnigent.entities.conversation import (
+    FunctionCallData,
+    FunctionCallOutputData,
+    NewConversationItem,
+)
+from omnigent.server import stuck_tool_calls
+from omnigent.server.routes._sessions.common import _session_status_cache
+from omnigent.server.stuck_tool_calls import STUCK_AFTER_S, STUCK_LABEL_KEY, StuckToolCallCheck
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests.server.routes.test_project_intake import _project
+from tests.server.routes.test_projects_crud import ALICE
+from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
+from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
+from tests.server.routes.test_projects_crud import project_agents as project_agents
+
+
+def _call(store: SqlAlchemyConversationStore, session_id: str, name: str, arguments: dict) -> None:
+    data = FunctionCallData(
+        agent="claude", name=name, arguments=json.dumps(arguments), call_id=f"call-{session_id}"
+    )
+    store.append(
+        session_id, [NewConversationItem(type="function_call", response_id="r", data=data)]
+    )
+
+
+async def test_a_session_stuck_on_one_tool_call_is_labelled_and_its_router_told_once(
+    multi_user_app, multi_user_client, db_uri, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    project = await _project(multi_user_client, ALICE, "Stuck factory")
+    lead = project["main_session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    worker = store.create_conversation(project_id=project["id"]).id
+    delegating = store.create_conversation(project_id=project["id"]).id
+    unfiled = store.create_conversation().id
+    _call(store, worker, "Bash", {"command": "cat   -"})
+    _call(store, lead, "Bash", {"command": "sleep 99999"})
+    _call(store, delegating, "Task", {"prompt": "Review it"})
+    _call(store, unfiled, "Bash", {"command": "cat"})
+    for session_id in (worker, lead, delegating, unfiled):
+        monkeypatch.setitem(_session_status_cache, session_id, "running")
+    sent: list[tuple[str, str]] = []
+
+    async def capture(self, session_id: str, text: str, user_id: str | None) -> None:
+        sent.append((session_id, text))
+
+    monkeypatch.setattr(StuckToolCallCheck, "_send", capture)
+
+    def label(session_id: str) -> str | None:
+        return (store.get_conversation(session_id).labels or {}).get(STUCK_LABEL_KEY)
+
+    check = StuckToolCallCheck(multi_user_app)
+    started = time.time()
+    await check.check_once(now=started)
+    await check.check_once(now=started + STUCK_AFTER_S - 60)
+    assert [label(sid) for sid in (worker, lead)] == [None, None]
+
+    await check.check_once(now=started + STUCK_AFTER_S + 60)
+    assert label(worker).startswith("tool call: Bash `cat -`, ")
+    # A stuck Lead is labelled; a sub-agent's call and a session in no project aren't.
+    assert label(lead).startswith("tool call: Bash `sleep 99999`, ")
+    assert (label(delegating), label(unfiled)) == (None, None)
+    # Only the worker's router hears, once: the Lead can't act on its own alert.
+    [(router, text)] = sent
+    assert router == lead
+    assert "Bash `cat -`" in text and f'sys_session_interrupt(session_id="{worker}")' in text
+    await check.check_once(now=started + STUCK_AFTER_S + 600)
+    assert len(sent) == 1
+
+    # The call returns: the session is no longer stuck.
+    output = FunctionCallOutputData(call_id=f"call-{worker}", output="")
+    store.append(
+        worker, [NewConversationItem(type="function_call_output", response_id="r", data=output)]
+    )
+    await check.check_once(now=started + STUCK_AFTER_S + 660)
+    assert label(worker) is None
+
+    # A label set before a restart still clears once that session stops running.
+    monkeypatch.setitem(_session_status_cache, lead, "idle")
+    await StuckToolCallCheck(multi_user_app).check_once(now=started + STUCK_AFTER_S + 720)
+    assert label(lead) is None
+    assert json.loads(stuck_tool_calls._state_path().read_text()) == []
+
+
+def test_a_stuck_calls_command_shows_as_one_short_line():
+    preview = stuck_tool_calls.command_preview
+    assert preview('{"command": "grep -r foo\\n  `bar`"}') == "grep -r foo 'bar'"
+    assert preview({"cmd": ["git", "status"]}) == "git status"
+    assert preview("not json") == "not json"
+    assert len(preview({"command": "x" * 500})) == 120

@@ -1155,6 +1155,30 @@ class SysProjectLeadMessageTool(_TicketTool):
         return cls.help_text
 
 
+class InterruptSession(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(
+        min_length=1,
+        max_length=64,
+        description="The session in this project whose current turn to stop, e.g. one "
+        "reported stuck on a tool call.",
+    )
+
+
+class SysSessionInterruptTool(_TicketTool):
+    tool_name = "sys_session_interrupt"
+    help_text = (
+        "As your project's Lead, stop another session's current turn, as pressing Escape in "
+        "its chat does. Use it for a session stuck on a tool call, such as a command waiting "
+        "on input. The session keeps its context, the stuck call is cancelled, and messages "
+        "queued to it go in next; its processes aren't touched. Only the Lead can use it, and "
+        "only for sessions filed in this project. Then message the session about what to do "
+        "instead."
+    )
+    arguments = InterruptSession
+
+
 class ReadOtherBoard(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1279,6 +1303,7 @@ TICKET_TOOL_CLASSES = (
     SysProjectTelemetryGetTool,
     SysProjectLeadMessageTool,
     SysProjectBoardReadTool,
+    SysSessionInterruptTool,
     SysSlackReplyTool,
 )
 TICKET_TOOLS = {tool.name(): tool for tool in TICKET_TOOL_CLASSES}

@@ -28993,6 +28993,60 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/sessions/{session_id}/interrupt": {
+      "post": {
+        "description": "Stop another session's current turn, as Escape in its chat does.\n\nOnly the project's Lead can call it, through its own runner, for a session filed\nin that project; people stop a turn from the session's chat. The session keeps its\ncontext, the cancelled turn's tool call ends, and messages queued to the session go\nin next. Nothing touches the session's processes, and the caller still needs edit\naccess to the session, as a person stopping it would.",
+        "operationId": "interrupt_project_session_v1_projects__project_id__sessions__session_id__interrupt_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Interrupt Project Session V1 Projects  Project Id  Sessions  Session Id  Interrupt Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Interrupt Project Session",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
     "/v1/projects/{project_id}/shares": {
       "get": {
         "description": "List the users a project is shared with; any member may read it.\n\n`viewer_role` is the caller's own role: `owner`, `manager` or `member`.",

@@ -2877,6 +2877,7 @@ def create_app(
             )
         auto_rollover = None
         reliability_loop = None
+        stuck_check = None
         if project_ticket_notifications is not None:
             project_ticket_notifications.start(app_inst)
             from omnigent.server.project_orchestrator_rollover import start_auto_rollover
@@ -2885,6 +2886,9 @@ def create_app(
             from omnigent.server import project_reliability
 
             reliability_loop = project_reliability.start(app_inst)
+            from omnigent.server import stuck_tool_calls
+
+            stuck_check = stuck_tool_calls.start(app_inst)
             from omnigent.server import project_landing
 
             project_landing.start(app_inst)
@@ -2894,6 +2898,8 @@ def create_app(
         finally:
             if reliability_loop is not None:
                 await reliability_loop.stop()
+            if stuck_check is not None:
+                await stuck_check.stop()
             if auto_rollover is not None:
                 auto_rollover.cancel()
                 with suppress(asyncio.CancelledError):
@@ -5212,6 +5218,20 @@ def create_app(
 
             app.include_router(
                 create_project_lead_messages_router(
+                    conversation_store,
+                    project_store,
+                    auth_provider=auth_provider,
+                    permissions=permission_store,
+                ),
+                prefix="/v1",
+                tags=["projects"],
+            )
+            from omnigent.server.routes.project_session_interrupts import (
+                create_project_session_interrupts_router,
+            )
+
+            app.include_router(
+                create_project_session_interrupts_router(
                     conversation_store,
                     project_store,
                     auth_provider=auth_provider,

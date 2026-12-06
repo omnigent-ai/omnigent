@@ -69,6 +69,27 @@ async def _file_in_other_project(
     )
 
 
+async def _interrupt_session(
+    body: dict[str, Any],
+    project_id: str,
+    request: Callable[..., Awaitable[dict[str, Any]]],
+) -> str:
+    """Stop another of the project's sessions' current turn, as the project's Lead."""
+    try:
+        session_id = uuid_to_bytes(body["session_id"]).hex()
+    except InvalidUuidError:
+        return json.dumps({"error": "session_id must be a session ID"})
+    result = await request("POST", f"/v1/projects/{project_id}/sessions/{session_id}/interrupt")
+    return json.dumps(
+        {
+            **result,
+            "note": "Stopped its current turn. Message the session if it should do "
+            "something else next.",
+        },
+        ensure_ascii=False,
+    )
+
+
 async def _message_other_lead(
     body: dict[str, Any],
     own_project_id: str,
@@ -267,6 +288,8 @@ async def execute_ticket_tool(
             return await _file_in_other_project(body, project_id, request)
         if name == "sys_project_lead_message":
             return await _message_other_lead(body, project_id, request)
+        if name == "sys_session_interrupt":
+            return await _interrupt_session(body, project_id, request)
         if name == "sys_slack_reply":
             sent = await request("POST", f"/v1/projects/{project_id}/slack/replies", json=body)
             return json.dumps(sent, ensure_ascii=False)
