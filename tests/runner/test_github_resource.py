@@ -276,14 +276,22 @@ def repo(tmp_path: Path, repo_template: Path) -> Path:
     return tmp_path
 
 
-def test_github_info_gh_not_installed(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def remote_repo(repo: Path) -> Path:
+    """:func:`repo` with an ``origin`` remote on github.com."""
+    _run(["git", "remote", "add", "origin", "https://github.com/example/app.git"], repo)
+    return repo
+
+
+def test_github_info_gh_not_installed(remote_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Without ``gh`` there's no PR knowable, so base/pr/repo are null.
 
     ``available`` still reflects "is a git repo" and reports the branch; the tab
     is a pure PR view, so ``base_ref`` is null until a PR resolves it.
     """
     monkeypatch.setattr(github_resource.shutil, "which", lambda _name: None)
-    info = github_info(str(repo))
+    info = github_info(str(remote_repo))
+    assert "reason" not in info
     assert info["available"] is True
     assert info["gh_available"] is False
     assert info["authenticated"] is False
@@ -697,7 +705,7 @@ def test_head_commit_shas_includes_head(repo: Path) -> None:
 
 
 def test_github_info_enumerates_accounts_only_when_repo_unreachable(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    remote_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Accounts (for the selector) are enumerated only when the repo can't be
     reached — no PR resolves AND `gh repo view` fails."""
@@ -723,11 +731,74 @@ def test_github_info_enumerates_accounts_only_when_repo_unreachable(
     monkeypatch.setattr(github_resource, "_gh", fake_gh)
     monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
 
-    info = github_info(str(repo))
+    info = github_info(str(remote_repo))
     assert {a["login"] for a in info["accounts"]} == {"alice", "bob"}
     # No stored preference → the active account is selected. No `remotes` field.
     assert info["selected_account"] == "alice"
     assert "remotes" not in info and "default_remote" not in info
+    assert "reason" not in info
+
+
+def test_github_info_without_a_remote_says_so_instead_of_offering_accounts(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A checkout with no remote has no repo to reach, so no account could help."""
+    calls: list[tuple[str, ...]] = []
+
+    def fake_gh(
+        argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        calls.append(tuple(argv[:2]))
+        return (1, "", "no git remotes found")
+
+    monkeypatch.setattr(github_resource, "_gh", fake_gh)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
+
+    info = github_info(str(repo))
+
+    assert info["available"] is True
+    assert info["reason"] == "no_remote"
+    assert info["branch"] == "feature"
+    assert info["repo"] is None and info["pr"] is None
+    assert "accounts" not in info
+    # gh's sign-in check goes over the network and can't change the answer.
+    assert ("auth", "status") not in calls
+
+
+def test_github_info_without_a_remote_or_gh_says_there_is_no_remote(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Installing gh wouldn't help a checkout with no remote, so the info names the remote."""
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: None)
+
+    info = github_info(str(repo))
+
+    assert info["available"] is True
+    assert info["gh_available"] is False
+    assert info["reason"] == "no_remote"
+    assert info["branch"] == "feature"
+
+
+def test_github_info_without_a_remote_keeps_the_repo_gh_resolves(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gh can name a repo with no remote, e.g. from ``GH_REPO``; that answer stands."""
+
+    def fake_gh(
+        argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        if tuple(argv[:2]) == ("repo", "view"):
+            view = {"nameWithOwner": "example/app", "url": "https://github.com/example/app"}
+            return (0, json.dumps(view), "")
+        return (1, "", "no pull requests found")
+
+    monkeypatch.setattr(github_resource, "_gh", fake_gh)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
+
+    info = github_info(str(repo))
+
+    assert info["repo"]["name_with_owner"] == "example/app"
+    assert "reason" not in info
 
 
 def _two_accounts_unreachable_repo(monkeypatch: pytest.MonkeyPatch, *, saved: str | None) -> None:
@@ -755,25 +826,25 @@ def _two_accounts_unreachable_repo(monkeypatch: pytest.MonkeyPatch, *, saved: st
 
 
 def test_github_info_in_a_sandbox_names_only_the_account_its_writes_use(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    remote_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A sandbox writes as gh's active account whatever is saved, so the info names only it."""
     _two_accounts_unreachable_repo(monkeypatch, saved="bob")
     monkeypatch.setattr(github_resource, "_in_sandbox", lambda: True)
 
-    info = github_info(str(repo))
+    info = github_info(str(remote_repo))
 
     assert [a["login"] for a in info["accounts"]] == ["alice"]
     assert info["selected_account"] == "alice"
 
 
 def test_github_info_outside_a_sandbox_names_the_saved_account(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    remote_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _two_accounts_unreachable_repo(monkeypatch, saved="bob")
     monkeypatch.setattr(github_resource, "_in_sandbox", lambda: False)
 
-    info = github_info(str(repo))
+    info = github_info(str(remote_repo))
 
     assert {a["login"] for a in info["accounts"]} == {"alice", "bob"}
     assert info["selected_account"] == "bob"
