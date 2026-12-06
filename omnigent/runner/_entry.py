@@ -1624,9 +1624,11 @@ def _load_agent_spec_bundle(
 ) -> ResolvedSpec:
     """Extract and load a fresh bundle while the runner's worker lock is held."""
     from omnigent.automations_availability import (
+        A2UI_HEADER,
         AUTOMATIONS_HEADER,
         SPACES_HEADER,
         USER_INBOX_HEADER,
+        without_a2ui_tools,
         without_scheduled_task_tools,
         without_space_tools,
         without_user_inbox_tools,
@@ -1676,6 +1678,8 @@ def _load_agent_spec_bundle(
         # Only a server with spaces on sends "1"; older ones send nothing.
         if resp.headers.get(SPACES_HEADER) != "1":
             spec = without_space_tools(spec)
+        if resp.headers.get(A2UI_HEADER) != "1":
+            spec = without_a2ui_tools(spec)
         if resp.headers.get(MEMORY_HEADER) != "1":
             spec = without_memory_tools(spec)
         elif resp.headers.get(MEMORY_SEARCH_HEADER) != "1":

@@ -101,5 +101,10 @@
     "group": "slack",
     "paths": "integrations/slack/tests",
     "extra": "slack"
+  },
+  {
+    "group": "a2ui",
+    "paths": "integrations/a2ui/tests",
+    "extra": "a2ui"
   }
 ]

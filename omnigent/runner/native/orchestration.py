@@ -9336,13 +9336,13 @@ def _ensure_orchestrator_skills_in_bundle(
     onboarding_skills = _OMNIGENT_PACKAGE_DIR / "onboarding" / "agent" / "skills"
     sources = {"build-omnigent": onboarding_skills / "build-omnigent"}
     from omnigent.spec.skill_sources import (
-        FRAMEWORK_SKILLS_DIR,
         WORKFLOW_FRAMEWORK_SKILLS,
+        framework_skill_dir,
         framework_skill_names,
     )
 
     # Include disabled names so a reused bundle loses stale framework links.
-    sources.update({name: FRAMEWORK_SKILLS_DIR / name for name in framework_skill_names()})
+    sources.update({name: framework_skill_dir(name) for name in framework_skill_names()})
     enabled = {"build-omnigent"}
     spec = _unwrap_resolved_spec(agent_spec)
     if isinstance(spec, AgentSpec):

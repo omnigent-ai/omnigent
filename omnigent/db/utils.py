@@ -1425,6 +1425,7 @@ _ITEM_TYPES: frozenset[str] = frozenset(
         "slash_command",
         "terminal_command",
         "routing_decision",
+        "a2ui_surface_mutation",
     }
 )
 
@@ -1731,8 +1732,8 @@ def extract_search_text(item: NewConversationItem) -> str:
         ``type`` is one of ``"message"``, ``"function_call"``,
         ``"function_call_output"``, ``"reasoning"``,
         ``"compaction"``, ``"native_tool"``, ``"resource_event"``,
-        ``"slash_command"``, ``"terminal_command"``, or
-        ``"routing_decision"``.
+        ``"slash_command"``, ``"terminal_command"``,
+        ``"routing_decision"``, or ``"a2ui_surface_mutation"``.
     :returns: A single plain-text string suitable for FTS indexing.
     :raises ValueError: If *item.type* is not a recognised type.
     """
@@ -1791,6 +1792,9 @@ def extract_search_text(item: NewConversationItem) -> str:
         # Index model + rationale so FTS can find a router verdict by
         # the model it picked or its one-line explanation.
         return " ".join(part for part in (data.get("model"), data.get("rationale")) if part)
+    if item.type == "a2ui_surface_mutation":
+        # Index the surface's title and id, not its raw A2UI JSON.
+        return " ".join(part for part in (data.get("title"), data["surface_id"]) if part)
     raise ValueError(f"unknown item type: {item.type!r}")
 
 

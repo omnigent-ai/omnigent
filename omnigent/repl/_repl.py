@@ -3128,7 +3128,12 @@ class _OutputItemRenderPlan:
 # Item types rendered as inline history entries during a streaming turn.
 # A ``function_call`` / ``function_call_output`` arriving mid-stream
 # marks a content-block boundary that interrupts assistant prose.
-_RENDERABLE_OUTPUT_ITEM_TYPES = ("function_call", "function_call_output", "slash_command")
+_RENDERABLE_OUTPUT_ITEM_TYPES = (
+    "function_call",
+    "function_call_output",
+    "slash_command",
+    "a2ui_surface_mutation",
+)
 
 
 def _plan_output_item_render(
@@ -8726,6 +8731,20 @@ def _render_slash_command_history_item(
         host.output(Text(f"  {output}", style=fmt.muted))
 
 
+def _render_a2ui_surface_history_item(
+    item: dict[str, object],
+    host: TerminalHost,
+    fmt: RichBlockFormatter,
+) -> None:
+    """Point to the web UI where a surface was created; the terminal can't draw it."""
+    from rich.text import Text
+
+    if item.get("revision") != 1:
+        return
+    title = item.get("title") or item.get("surface_id") or "untitled"
+    host.output(Text(f"  [A2UI surface: {title} — open in web]", style=fmt.muted))
+
+
 def _render_history_item(
     item: dict[str, object],
     host: TerminalHost,
@@ -8791,6 +8810,8 @@ def _render_history_item(
         _render_reasoning_history_item(item, host, fmt)
     elif itype == "slash_command":
         _render_slash_command_history_item(item, host, fmt)
+    elif itype == "a2ui_surface_mutation":
+        _render_a2ui_surface_history_item(item, host, fmt)
 
 
 # ── Slash-command autocomplete ───────────────────────────
