@@ -584,6 +584,9 @@ importers:
       js-yaml:
         specifier: ^4.3.2
         version: 4.3.2
+      ws:
+        specifier: 8.22.0
+        version: 8.22.0
     devDependencies:
       electron:
         specifier: ^45.2.1

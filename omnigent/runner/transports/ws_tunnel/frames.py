@@ -50,6 +50,13 @@ class FrameKind(str, Enum):
     EVENT_ACK = "event.ack"
 
 
+# Bound on a port-forward WS channel's inbound queue: a page load
+# must not fill server or runner memory, or starve the session's
+# other traffic on the same runner tunnel. When the bound is hit
+# the channel is closed instead of silently dropping bytes.
+WS_CHANNEL_QUEUE_MAXSIZE: int = 64
+
+
 # ── Frame dataclasses ────────────────────────────────────
 
 
