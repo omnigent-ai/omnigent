@@ -375,7 +375,7 @@ import {
 import {
   DEFAULT_PALETTE,
   isThemeSelection,
-  PALETTES,
+  allPalettes,
   type ThemeSelection,
 } from "@/lib/themePalette";
 import {
@@ -972,7 +972,7 @@ function ColorThemeControl() {
   const selectedPalette =
     selection === "custom"
       ? null
-      : (PALETTES.find((palette) => palette.id === selection) ?? PALETTES[0]);
+      : (allPalettes().find((palette) => palette.id === selection) ?? allPalettes()[0]);
   const editableTheme = selectedPalette
     ? createCustomThemeFromPalette(selectedPalette)
     : customTheme;
@@ -984,7 +984,7 @@ function ColorThemeControl() {
         selection === "custom"
           ? customTheme
           : createCustomThemeFromPalette(
-              PALETTES.find((palette) => palette.id === selection) ?? PALETTES[0],
+              allPalettes().find((palette) => palette.id === selection) ?? allPalettes()[0],
             );
       const next = { ...source, ...patch };
       setCustomTheme(next);
@@ -1005,7 +1005,7 @@ function ColorThemeControl() {
       : selectedPalette!;
   const paletteDescription =
     selection === "custom"
-      ? `Based on ${PALETTES.find((palette) => palette.id === customTheme.basePalette)?.label ?? "Omnigent"}`
+      ? `Based on ${allPalettes().find((palette) => palette.id === customTheme.basePalette)?.label ?? "Omnigent"}`
       : selectedPalette?.blurb;
 
   return (
@@ -1050,7 +1050,7 @@ function ColorThemeControl() {
                 </SelectValue>
               </SelectTrigger>
               <SelectContent {...settingsOverlayProps(COLOR_THEME_ENTRY)}>
-                {PALETTES.map((palette) => (
+                {allPalettes().map((palette) => (
                   <SelectItem
                     key={palette.id}
                     value={palette.id}

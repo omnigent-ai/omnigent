@@ -9,6 +9,7 @@ for ``admins`` / ``allowed_domains``.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
@@ -785,3 +786,67 @@ def test_a_default_without_any_restriction_is_kept() -> None:
 
     assert curation.restrict_to_agent_names == ()
     assert curation.default_agent_name == "polly"
+
+
+_THEME_TOKENS = sorted(server_config_module._THEME_REQUIRED_TOKENS)
+
+
+def _theme_yaml(extra: str = "", *, omit: str | None = None, label: str = "Acme Blue") -> str:
+    tokens = ", ".join(f"{name}: '#112233'" for name in _THEME_TOKENS if name != omit)
+    return (
+        "branding:\n  theme:\n"
+        f"    label: {label}\n{extra}"
+        f"    light: {{{tokens}}}\n    dark: {{{tokens}}}\n"
+    )
+
+
+def _theme_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(text)
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+
+
+def test_branding_theme_is_validated_and_published(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _theme_config(monkeypatch, tmp_path, _theme_yaml("    default: true\n"))
+
+    theme = branding_config()["theme"]
+
+    assert theme is not None
+    assert theme["id"] == "acme-blue"
+    assert theme["default"] is True
+    assert theme["light"]["primary"] == "#112233"
+
+
+def test_theme_required_tokens_match_web_palette() -> None:
+    source = (Path(__file__).parents[2] / "web/src/lib/themePalette.ts").read_text()
+    block = source.split("REQUIRED_PALETTE_TOKENS = [", 1)[1].split("]", 1)[0]
+
+    assert set(re.findall(r'"(\w+)"', block)) == server_config_module._THEME_REQUIRED_TOKENS
+
+
+@pytest.mark.parametrize(
+    ("label", "extra", "omit", "tokens_override"),
+    [
+        pytest.param("Acme", "", None, "red; } body {x: y", id="breakout-value"),
+        pytest.param("Acme", "", None, "url(https://example.com/x)", id="url-value"),
+        pytest.param("Acme", "    id: Bad_Id\n", None, None, id="bad-id"),
+        pytest.param("GitHub", "", None, None, id="reserved-slug"),
+        pytest.param("Acme", "", "cardSolid", None, id="missing-required-token"),
+    ],
+)
+def test_branding_theme_rejects_unsafe_or_incomplete_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    label: str,
+    extra: str,
+    omit: str | None,
+    tokens_override: str | None,
+) -> None:
+    text = _theme_yaml(extra, omit=omit, label=label)
+    if tokens_override is not None:
+        text = text.replace("primary: '#112233'", f"primary: '{tokens_override}'")
+    _theme_config(monkeypatch, tmp_path, text)
+
+    assert branding_config()["theme"] is None

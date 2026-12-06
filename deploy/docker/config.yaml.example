@@ -61,3 +61,8 @@ allowed_domains:
 #     loading: loading.webp      # working indicator (falls back to main)
 #     favicon: favicon.png       # browser-tab icon
 #   powered_by: true             # "Powered by Omnigent" credit (only when branded); false to hide
+#   theme:                       # extra palette in the theme picker; tokens in deploy/README.md
+#     label: "Acme Blue"
+#     default: true              # initial palette for new visitors
+#     light: {background: "#ffffff", foreground: "#111827", primary: "#0a66c2"}  # plus the other required tokens
+#     dark: {background: "#0b1220"}  # plus the other required tokens

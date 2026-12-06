@@ -9,7 +9,7 @@ import { THEME_MODE_OPTIONS, themeModeLabel } from "@/components/theme/themeMode
 import type { QuickPickItem } from "@/components/ui/quick-pick";
 import {
   DEFAULT_PALETTE,
-  PALETTES,
+  allPalettes,
   type PaletteSwatch,
   type ThemeSelection,
 } from "@/lib/themePalette";
@@ -54,13 +54,13 @@ function swatchesFor(
   context: ThemePickerContext,
 ): { light: PaletteSwatch; dark: PaletteSwatch } {
   if (selection === "custom") return context.customSwatches;
-  return PALETTES.find((palette) => palette.id === selection) ?? PALETTES[0]!;
+  return allPalettes().find((palette) => palette.id === selection) ?? allPalettes()[0]!;
 }
 
 export function themeSelectionLabel(selection: ThemeSelection): string {
   if (selection === "custom") return CUSTOM_LABEL;
   if (selection === DEFAULT_PALETTE) return DEFAULT_THEME_LABEL;
-  return PALETTES.find((palette) => palette.id === selection)?.label ?? DEFAULT_THEME_LABEL;
+  return allPalettes().find((palette) => palette.id === selection)?.label ?? DEFAULT_THEME_LABEL;
 }
 
 function chip(selection: ThemeSelection, context: ThemePickerContext) {
@@ -73,7 +73,7 @@ function paletteItem(
   context: ThemePickerContext,
   group: string,
 ): QuickPickItem<ThemePickerValue> {
-  const palette = PALETTES.find((candidate) => candidate.id === selection);
+  const palette = allPalettes().find((candidate) => candidate.id === selection);
   return {
     id: paletteItemId(selection),
     label: themeSelectionLabel(selection),
@@ -121,7 +121,7 @@ export function themePageItems(context: ThemePickerContext): QuickPickItem<Theme
       value: { kind: "palette", selection: DEFAULT_PALETTE },
     });
   }
-  for (const palette of PALETTES) {
+  for (const palette of allPalettes()) {
     if (palette.id === DEFAULT_PALETTE) continue;
     items.push(paletteItem(palette.id, context, THEMES_GROUP));
   }

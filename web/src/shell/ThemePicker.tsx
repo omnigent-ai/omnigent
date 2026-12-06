@@ -29,6 +29,8 @@ export function ThemePicker() {
   const open = useThemePickerStore((state) => state.open);
   const replaced = useThemePickerStore((state) => state.replaced);
   const selection = useThemePaletteStore((state) => state.selection);
+  // Re-render when the operator palette registers after first paint.
+  useThemePaletteStore((state) => state.paletteRevision);
   const { theme, setTheme } = useTheme();
   const mode = normalizeThemeMode(theme);
   const isDark = useResolvedThemeMode() === "dark";

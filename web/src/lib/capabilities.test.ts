@@ -5,6 +5,7 @@
 // `vi.resetModules()` and re-imports to start from a clean slate.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { REQUIRED_PALETTE_TOKENS } from "./themePalette";
 // resolveServerInfo is imported dynamically inside each probe (below) so every
 // test starts from a fresh module cache; only the pure helpers are static.
 import {
@@ -537,7 +538,22 @@ describe("resolveServerInfo branding", () => {
       heading: "",
       logos: { main: "/logo/main", loading: "/logo/loading", favicon: "/logo/favicon" },
       powered_by: false,
+      theme: null,
     });
+  });
+
+  it("keeps a valid branding theme and drops an unsafe one", async () => {
+    const tokens = Object.fromEntries(
+      REQUIRED_PALETTE_TOKENS.map((key) => [key, "#112233"] as const),
+    );
+    const theme = { id: "acme", label: "Acme", light: tokens, dark: tokens };
+    const kept = await probe({ branding: { app_name: "Acme", theme } });
+    expect(kept.branding?.theme).toMatchObject({ id: "acme", label: "Acme", default: false });
+
+    vi.resetModules();
+    const unsafe = { ...theme, light: { ...tokens, primary: "red; } body { display: none" } };
+    const dropped = await probe({ branding: { app_name: "Acme", theme: unsafe } });
+    expect(dropped.branding?.theme).toBeNull();
   });
 
   it("normalizes an empty or malformed branding payload to null", async () => {

@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { format, resolveConfig } from "prettier";
 import { PALETTES, PALETTE_TOKEN_CSS_NAMES } from "../src/lib/themePalette.ts";
+import { cssRule as rule, paletteCssRule } from "../src/lib/themePaletteCss.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const outputPath = resolve(root, "src/themePalettes.generated.css");
@@ -11,29 +12,6 @@ const unexpectedArgs = process.argv.slice(2).filter((argument) => argument !== "
 
 if (unexpectedArgs.length > 0) {
   throw new Error(`Unknown arguments: ${unexpectedArgs.join(", ")}`);
-}
-
-function selectorFor(palette, mode) {
-  if (palette.id === "omni") {
-    return mode === "light" ? ":root:not(.dark):not([data-theme])" : ".dark:not([data-theme])";
-  }
-  return mode === "light"
-    ? `:root:not(.dark)[data-theme="${palette.id}"]`
-    : `.dark[data-theme="${palette.id}"]`;
-}
-
-function rule(selector, declarations) {
-  return `${selector} {\n${declarations.map(([name, value]) => `  ${name}: ${value};`).join("\n")}\n}`;
-}
-
-function paletteRules(palette, mode) {
-  const selector = selectorFor(palette, mode);
-  const tokens = palette.tokens[mode];
-  const declarations = Object.entries(PALETTE_TOKEN_CSS_NAMES).map(([key, cssName]) => [
-    `--${cssName}`,
-    tokens[key],
-  ]);
-  return [rule(selector, declarations)];
 }
 
 function customRules(mode) {
@@ -47,7 +25,7 @@ function customRules(mode) {
 }
 
 const rules = PALETTES.flatMap((palette) =>
-  ["light", "dark"].flatMap((mode) => paletteRules(palette, mode)),
+  ["light", "dark"].map((mode) => paletteCssRule(palette, mode)),
 );
 rules.push(...["light", "dark"].flatMap(customRules));
 
