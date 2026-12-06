@@ -449,6 +449,8 @@ def values(
         role = runtime.identities.get_identity(project, identity_id)
         if role is None:
             raise BetaStoreError("Identity not found")
+        identity_id = role.id
+    if identity_id is not None and measurable & (TICKET_METRICS | {"merged_prs"}):
         tickets = _pages(
             runtime.tickets.list_tickets,
             SOURCE_MAX,
@@ -456,12 +458,12 @@ def values(
             source="tickets",
             project_id=project,
         )
-        identity_id = role.id
         role_tickets = {
             ticket.id
             for ticket in tickets
             if any(
-                label.get("key") == "assignee" and assigned_identity(label.get("value")) == role.id
+                label.get("key") == "assignee"
+                and assigned_identity(label.get("value")) == identity_id
                 for label in ticket.labels
             )
         }
@@ -568,9 +570,8 @@ def values(
             return None, None
         if metric == "spend_per_finished_ticket_usd":
             count, _ = measure("tickets_shipped", start, end)
-            micros = sum(
-                amount or 0 for day, _, amount in series["spend_usd"] if start <= day <= end
-            )
+            spend = daily["spend_usd"].get(start, []) if start == end else series["spend_usd"]
+            micros = sum(amount or 0 for day, _, amount in spend if start <= day <= end)
             return (round(micros / (count * 1_000_000), 2) if count else None), int(count or 0)
         items = daily[metric].get(start, []) if start == end else series[metric]
         return _aggregate(metric, items, start, end)

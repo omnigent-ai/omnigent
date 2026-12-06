@@ -617,6 +617,16 @@ def test_role_values_use_assigned_tickets_and_role_roots(
     if lead:
         assert values(runtime, project, identity_id="orchestrator", now=NOW) == result
     assert [row["value"] for row in result["kpis"]] == [1, 1, 48, 48, 2, 2]
+    define(runtime, project, "spend_usd", identity_id=role.id)
+    ticket(runtime, project, monkeypatch, [((TODAY - 1) * DAY, OPEN)])
+    scans.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(kpi_values, "SOURCE_MAX", 2)
+        patch.setattr(runtime.tickets, "list_tickets", counted_tickets)
+        spend_only = values(runtime, project, identity_id=role.id, now=NOW)
+    assert scans == []
+    assert spend_only["kpis"][0]["value"] == 2
+    assert spend_only["partial"] is False
     runtime.beta.put_doc(project, "merged_prs_refresh", "refresh", REFRESH)
     runtime.beta.put_doc(
         project,
@@ -1653,6 +1663,93 @@ def _snapshot_sources(
     return future_ticket
 
 
+@pytest.mark.parametrize("dimension", ["role", "ticket"])
+@pytest.mark.parametrize("wrong", ["malformed", "dimension", "days"])
+def test_snapshot_cursor_rejects_other_shapes_and_scopes(dimension: str, wrong: str) -> None:
+    from omnigent.factory.beta import attribution_snapshot as snapshots
+
+    project, generation = "a" * 32, "b" * 32
+    key = f"{generation}:{'r' if dimension == 'role' else 't'}:{'c' * 32}".encode().hex()
+    payload = [2, project, dimension, 1, generation, key]
+    token = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+    assert snapshots._after(project, dimension, 1, token) == (generation, key)
+    if wrong == "dimension":
+        payload[2] = "ticket" if dimension == "role" else "role"
+    elif wrong == "days":
+        payload[3] = 2
+    token = (
+        "broken"
+        if wrong == "malformed"
+        else base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+    )
+    with pytest.raises(snapshots.SnapshotCursorError):
+        snapshots._after(project, dimension, 1, token)
+
+
+@pytest.mark.parametrize("workspace", [0, 7])
+@pytest.mark.parametrize(
+    "closing",
+    ["before-refresh", "first-checkpoint", "reset-checkpoint", "step-checkpoint", "release"],
+)
+def test_snapshot_refresh_stops_lease_queries_when_factory_closes(
+    runtime: FactoryRuntime,
+    project: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+    workspace: int,
+    closing: str,
+) -> None:
+    from omnigent.factory.beta import attribution_snapshot as snapshots
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    with workspace_scope(workspace):
+        if workspace:
+            SqlAlchemyProjectStore(db_uri).create(project, "Snapshot board", None)
+            runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
+        active = True
+        closed_at: list[int] = []
+
+        def enabled(_owner: Any) -> bool:
+            return active or current_workspace_id() != workspace
+
+        monkeypatch.setattr(runtime, "_enabled_for", enabled)
+        monkeypatch.setattr(runtime.beta, "_gate", runtime.beta_open)
+        assert runtime.beta_open(project)
+        with recorded_statements(engines=[runtime.beta._engine]) as statements:
+            if closing == "before-refresh":
+                active = False
+                closed_at.append(len(statements))
+            else:
+                owner, method = {
+                    "first-checkpoint": (runtime.beta, "list_docs"),
+                    "reset-checkpoint": (snapshots, "reset_step"),
+                    "step-checkpoint": (snapshots.BuildStep, "run"),
+                    "release": (snapshots, "finish_build"),
+                }[closing]
+                original = getattr(owner, method)
+
+                def close_after(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal active
+                    result = original(*args, **kwargs)
+                    if not closed_at:
+                        active = False
+                        closed_at.append(len(statements))
+                    return result
+
+                monkeypatch.setattr(owner, method, close_after)
+            if closing == "release":
+                assert build_attribution(runtime, project, days=1, now=NOW)["complete"]
+            else:
+                with pytest.raises(BetaStoreError, match="Factory is off"):
+                    build_attribution(runtime, project, days=1, now=NOW)
+        assert len(closed_at) == 1
+        assert not any("beta_factory_" in sql for sql in statements[closed_at[0] :])
+        active = True
+        clock.now += snapshots.LEASE_SECONDS + 1
+        assert build_attribution(runtime, project, days=1, now=NOW)["total_micros"] == 0
+
+
 def test_snapshot_refresh_pages_and_cleanup(
     runtime: FactoryRuntime,
     project: str,
@@ -1736,12 +1833,6 @@ def test_snapshot_refresh_pages_and_cleanup(
             cursor = page["next_cursor"]
             if cursor is None:
                 break
-            for wrong in (
-                {"dimension": "role" if dimension == "ticket" else "ticket", "days": 1},
-                {"dimension": dimension, "days": 2},
-            ):
-                with pytest.raises(snapshots.SnapshotCursorError):
-                    snapshots.read_snapshot(runtime, project, after=cursor, **wrong)
         field = "identity_id" if dimension == "role" else "ticket_id"
         assert len(items) == 2
         assert len({row[field] for row in items}) == 2
@@ -1754,14 +1845,6 @@ def test_snapshot_refresh_pages_and_cleanup(
         )["items"] == [items[1]]
         if dimension == "role":
             role_pages = pages
-        with pytest.raises(snapshots.SnapshotCursorError):
-            snapshots.read_snapshot(
-                runtime,
-                project,
-                dimension=dimension,
-                days=1,
-                after="broken",
-            )
 
     served_head = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1")
     assert served_head is not None

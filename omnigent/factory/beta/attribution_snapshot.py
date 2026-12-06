@@ -1047,10 +1047,19 @@ def refresh_snapshot(
     holder = uuid.uuid4().hex
     name = f"spend:{current_workspace_id()}:{project}"
     lease = WorkerLease(name, holder)
+    if not runtime.beta_open(project):
+        raise BetaStoreError("Factory is off for this project")
     with workspace_scope(DEFAULT_WORKSPACE_ID):
         checkpoint = runtime.beta.acquire_lease(name, holder, LEASE_SECONDS)
     if checkpoint is None:
         raise SnapshotRefreshConflict("A refresh is already running")
+
+    def save_checkpoint(state: BuildState) -> None:
+        if not runtime.beta_open(project):
+            raise BetaStoreError("Factory is off for this project")
+        with workspace_scope(DEFAULT_WORKSPACE_ID):
+            runtime.beta.checkpoint_lease(name, holder, LEASE_SECONDS, state=state.model_dump())
+
     completed = False
     try:
         try:
@@ -1198,19 +1207,13 @@ def refresh_snapshot(
                 started_at=int(now),
                 phase="events" if finished is not None and valid_target else "reset",
             )
-            with workspace_scope(DEFAULT_WORKSPACE_ID):
-                runtime.beta.checkpoint_lease(
-                    name, holder, LEASE_SECONDS, state=state.model_dump()
-                )
+            save_checkpoint(state)
             if state.phase != "reset":
                 saved = start_build(runtime, project, state, lease, saved)
                 return _progress(saved, state)
         if state.phase == "reset":
             state = reset_step(runtime, project, state, lease, protected)
-            with workspace_scope(DEFAULT_WORKSPACE_ID):
-                runtime.beta.checkpoint_lease(
-                    name, holder, LEASE_SECONDS, state=state.model_dump()
-                )
+            save_checkpoint(state)
             if state.phase != "reset":
                 saved = start_build(runtime, project, state, lease, saved)
             return _progress(saved, state)
@@ -1227,11 +1230,9 @@ def refresh_snapshot(
             _abandon(runtime, project, days, saved, lease)
             completed = True
             raise
-        with workspace_scope(DEFAULT_WORKSPACE_ID):
-            runtime.beta.checkpoint_lease(
-                name, holder, LEASE_SECONDS, state=next_state.model_dump()
-            )
+        save_checkpoint(next_state)
         return _progress(saved, next_state)
     finally:
-        with workspace_scope(DEFAULT_WORKSPACE_ID):
-            runtime.beta.release_lease(name, holder, completed=completed)
+        if runtime.beta_open(project):
+            with workspace_scope(DEFAULT_WORKSPACE_ID):
+                runtime.beta.release_lease(name, holder, completed=completed)
