@@ -3860,6 +3860,74 @@ def test_shell_command_bearer_auth_reports_failed_command(caplog):
     assert "no cached OAuth token" in caplog.text
 
 
+async def test_shell_command_bearer_auth_keeps_async_requests_responsive(tmp_path):
+    """The event loop can release a token command waiting for external input."""
+    import shlex
+
+    from omnigent.inner.openai_agents_sdk_executor import _ShellCommandBearerAuth
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    started = tmp_path / "started"
+    release = tmp_path / "release"
+    script = f"""
+from pathlib import Path
+import time
+Path({str(started)!r}).touch()
+deadline = time.monotonic() + {budget(5)!r}
+while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+print('minted-token')
+"""
+    async with httpx.AsyncClient(
+        auth=_ShellCommandBearerAuth(shlex.join([sys.executable, "-c", script])),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, text=request.headers["Authorization"])
+        ),
+    ) as client:
+        request = asyncio.create_task(client.post("https://gateway.test/v1/responses"))
+        try:
+            await poll_until_async(started.exists, timeout_s=budget(3))
+            assert not request.done()
+        finally:
+            release.touch()
+            response = await asyncio.wait_for(request, timeout=budget(3))
+    assert response.text == "Bearer minted-token"
+
+
+def test_shell_command_bearer_auth_bounds_helper_tree(tmp_path, monkeypatch):
+    """A timed-out token command cannot leave a child holding its pipes open."""
+    import shlex
+
+    import omnigent.inner.openai_agents_sdk_executor as oa_exec
+    from omnigent.inner._proc import process_alive
+    from omnigent.inner.databricks_executor import DatabricksAuthError
+    from tests.budgets import budget
+
+    child_pid = tmp_path / "child.pid"
+    script = f"""
+from pathlib import Path
+import subprocess, sys
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep({budget(3)!r})'])
+Path({str(child_pid)!r}).write_text(str(child.pid))
+child.wait()
+"""
+    monkeypatch.setattr(oa_exec, "_GATEWAY_AUTH_TIMEOUT_SECONDS", budget(1), raising=False)
+    with pytest.raises(DatabricksAuthError, match="timed out"):
+        next(_shell_auth_flow(shlex.join([sys.executable, "-c", script])))
+    assert not process_alive(int(child_pid.read_text()))
+
+
+def test_shell_command_bearer_auth_reports_spawn_failure(tmp_path, monkeypatch):
+    """A shell removed after discovery still gives an actionable auth error."""
+    import omnigent.inner.openai_agents_sdk_executor as oa_exec
+    from omnigent.inner.databricks_executor import DatabricksAuthError
+
+    monkeypatch.setattr(oa_exec.shutil, "which", lambda _: str(tmp_path / "absent-sh"))
+    with pytest.raises(DatabricksAuthError, match="could not start"):
+        next(_shell_auth_flow("printf %s minted-token"))
+
+
 # ---------------------------------------------------------------------------
 # Gemini on the Databricks gateway: MLflow routing + thought-signature relay
 # ---------------------------------------------------------------------------
