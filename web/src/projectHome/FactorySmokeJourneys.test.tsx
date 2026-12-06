@@ -113,7 +113,7 @@ const clients: QueryClient[] = [];
 let unhandled: string[] = [];
 
 /** Stateful HTTP boundary: writes change what subsequent reads and components see. */
-function serve({ enabled = true } = {}) {
+function serve({ enabled = true, betaAvailable = true } = {}) {
   const state = {
     enabled,
     ticket: newTicket(),
@@ -128,7 +128,7 @@ function serve({ enabled = true } = {}) {
   };
   const settings = () => ({
     enabled: state.enabled,
-    beta_available: true,
+    beta_available: betaAvailable,
     mandate: "",
     permission_level: LEVEL_MANAGE,
     stages: { stages: state.stages },
@@ -512,18 +512,22 @@ it("shares a project and links then unlinks its Slack channel", async () => {
   expect(server.links).toEqual([]);
 });
 
-it("mounts Slack channels only while Factory is enabled for the project", async () => {
-  // Project opt-in must gate the Slack section even when the deployment and beta storage are available.
-  const server = serve({ enabled: false });
+it.each([
+  { enabled: false, betaAvailable: true },
+  { enabled: true, betaAvailable: false },
+])("gates Slack channels with Factory=$enabled and beta=$betaAvailable", async (gates) => {
+  // Both project opt-in and beta availability must gate the section before its first Slack request.
+  const server = serve(gates);
   await resolveIdentity();
   const { client } = mount(<SettingsView />);
   const toggle = await screen.findByRole("switch", { name: "Factory" });
   await waitFor(() => expect(toggle).toBeEnabled());
   await waitFor(() => expect(client.isFetching()).toBe(0));
-  expect(toggle).not.toBeChecked();
+  expect(toggle).toHaveAttribute("aria-checked", String(gates.enabled));
   expect(screen.queryByRole("region", { name: /Slack channels/ })).toBeNull();
   expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
 
+  if (!gates.betaAvailable) return;
   fireEvent.click(toggle);
   await screen.findByRole("region", { name: /Slack channels/ });
   await screen.findByText("No Slack channels linked.");

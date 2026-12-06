@@ -226,15 +226,15 @@ the header menu), and each place is a separate entry point.
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
-  channels · Beta** in Project settings to page through current links and link
-  or unlink a channel immediately. The server remains authoritative for owner
-  access and channel uniqueness; conflicts and failures preserve the form and
-  current list. Disabled Factory or beta storage, non-owners and older servers
-  make no Slack-link requests
-  (`web/src/projectHome/FactorySmokeJourneys.test.tsx`).
+  channels · Beta** in Project settings to link or unlink a channel immediately.
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers that main flow and
+  keeps the section unmounted without Slack requests when project Factory or
+  beta storage is off. The server's ownership, channel uniqueness and route
+  gating contracts are covered by `tests/server/test_factory_beta_slack_link.py`.
   Managers, the owner included, also get **Share** to list, grant and revoke
-  Viewer, Editor and Manager access; the server refuses levels its sharing mode
-  disallows (`web/src/projectHome/FactorySmokeJourneys.test.tsx`).
+  Viewer, Editor and Manager access. The smoke journey covers an owner granting
+  and revoking Editor access. The server refuses levels its sharing mode
+  disallows (`tests/server/routes/test_factory_routes.py`).
   **Files**, immediately after **Team** (`?view=files`), opens a closable panel
   beside the board, with a loaded-file count, Upload, New folder and folder
   navigation. Narrow screens cover the board while keeping it mounted; closing
@@ -252,11 +252,11 @@ the header menu), and each place is a separate entry point.
   header, even when it is empty, enter a URL, then **Attach** or **Cancel**.
   Enter attaches the PR; comment drafts and posting stay independent. A failed
   attachment keeps its URL, including after reopening. PR activity entries open
-  readable repository/number links. Each PR stays a link and, once GitHub answers as the
-  viewer's connected account or publicly, shows Draft, Open, Closed or Merged,
-  plus merge conflicts and CI while open. Without a status the link stays
-  plain; older servers show no section
-  (`web/src/projectHome/FactorySmokeJourneys.test.tsx`).
+  readable repository/number links. `web/src/projectHome/FactorySmokeJourneys.test.tsx`
+  covers attaching a PR, reopening the ticket and rendering its links.
+  Viewer credential access is covered by `tests/factory/test_ticket_journeys.py`.
+  Server status payloads for draft, open, closed and merged PRs, merge conflicts
+  and CI reads are covered by `tests/server/test_github_pr_status.py`.
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;
