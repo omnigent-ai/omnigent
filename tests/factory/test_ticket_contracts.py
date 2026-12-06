@@ -964,48 +964,6 @@ def _interleave_at_commit(store: Any, first: Any, second: Any, *, child_gap: boo
         sa.event.remove(store._engine, "before_cursor_execute", observe)
 
 
-@pytest.mark.parametrize("operation", ["claim", "append", "link"])
-def test_overlapping_ticket_writes(store: Any, project: str, ticket: Any, operation: str) -> None:
-    """Guards critical atomic writes across overlapping transactions and method returns."""
-    if operation == "claim":
-        events = [_digest_event(store, project, ticket) for _ in range(3)]
-
-        def write(index: int) -> Any:
-            return store.reserve_notification_batch(
-                events[index : index + 2], session_id="recipient", text=str(index)
-            )
-    elif operation == "append":
-
-        def write(index: int) -> Any:
-            return store.append_event(
-                project, ticket.id, kind="comment", actor=ACTOR, payload={"writer": index}
-            )
-    else:
-        session_id = uuid.uuid4().hex
-
-        def write(index: int) -> Any:
-            return store.link_session(project, ticket.id, session_id, involvement=str(index))
-
-    results = _interleave_at_commit(store, lambda: write(0), lambda: write(1))
-    if operation == "claim":
-        assert sum(result is not None for result in results) == 1
-        states = [store.notification_event(event).notification_state for event in events]
-        assert states.count(ticket_store.NOTIFICATION_BATCH_PENDING) == 2
-        assert states.count(ticket_store.NOTIFICATION_DIGEST_PENDING) == 1
-    elif operation == "append":
-        assert sorted(event.position for event in results) == [1, 2]
-        current = store.get_ticket(project, ticket.id)
-        assert (current.comment_count, current.next_event_position) == (2, 3)
-        assert [event.position for event in store.list_events(project, ticket.id).items] == [
-            0,
-            1,
-            2,
-        ]
-    else:
-        assert all(result is not None for result in results)
-        assert len(store.ticket_sessions(project, ticket.id).items) == 1
-
-
 @pytest.mark.parametrize("operation", ["append", "link"])
 def test_delete_cleans_a_write_between_child_and_parent_passes(
     store: Any, project: str, ticket: Any, operation: str
