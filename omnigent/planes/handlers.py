@@ -22,7 +22,7 @@ from omnigent.planes.api import (
     TurnDeliveryReply,
     TurnDeliveryRequest,
 )
-from omnigent.server.feature_flags import factory_enabled, factory_may_be_enabled
+from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
 
 _logger = logging.getLogger(__name__)
@@ -56,7 +56,11 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
 
 
 def _create_internal_app(
-    owner_app: Any, *, auth: PlaneAuth, operation: str = "Turn delivery"
+    owner_app: Any,
+    *,
+    auth: PlaneAuth,
+    operation: str = "Turn delivery",
+    disabled_is_gone: bool = False,
 ) -> FastAPI:
     """Share authentication, errors and versioning between private listeners."""
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
@@ -66,6 +70,8 @@ def _create_internal_app(
         if not auth.authenticate(request.headers):
             return _error(401, "unauthorized", "Plane authentication failed")
         if not factory_may_be_enabled(owner_app.state.feature_flags):
+            if disabled_is_gone:
+                return _error(404, "gone", "Factory delivery is disabled")
             return _error(503, "retry", f"{operation} is unavailable")
         response = await call_next(request)
         response.headers[PLANE_API_HEADER] = PLANE_API_VERSION
@@ -89,13 +95,13 @@ def _create_internal_app(
 
 def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
     """Build the private app explicitly; do not mount it on the public app."""
-    app = _create_internal_app(session_app, auth=auth)
+    app = _create_internal_app(session_app, auth=auth, disabled_is_gone=True)
 
     @app.post("/internal/v1/sessions/{session_id}/turns")
     async def turn(session_id: str, body: TurnDeliveryRequest) -> Any:
         with workspace_scope(body.workspace_id):
-            if not factory_enabled(session_app.state.feature_flags):
-                return _error(503, "retry", "Turn delivery is unavailable")
+            if not factory_may_be_enabled(session_app.state.feature_flags):
+                return _error(404, "gone", "Factory delivery is disabled")
             inputs = session_inputs(session_app)
             if inputs is None:
                 return _error(503, "retry", "Turn delivery is unavailable")
@@ -108,6 +114,12 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     or conv.project_id != body.project_id
                 ):
                     return _error(404, "gone", "Session cannot accept this turn")
+                factory = getattr(session_app.state, "factory", None)
+                # The runtime resolves this project's owner, including shared-session policy.
+                if factory is None or not await asyncio.to_thread(
+                    factory.session_active, conv, None
+                ):
+                    return _error(404, "gone", "Factory delivery is disabled")
                 result = await deliver_turn_result(
                     session_app,
                     inputs,
