@@ -14,6 +14,7 @@ import {
   SearchTextResponseSchema,
   ComparisonKind,
   FileSearchMode,
+  FileSearchSource,
   SearchOrder,
   ListBranchCommitsRequestSchema,
   ListBranchCommitsResponseSchema,
@@ -848,6 +849,23 @@ const SEARCH_OPTIONS = { path: "src", include: "*.{ts,tsx}, lib/**", exclude: ""
 const SEARCH_FILES = ["SearchFiles", "search_files.substring"];
 
 describe("searchFilesViaWorkspaceApi", () => {
+  it("names Git's index as the source when the caller wants only what Git tracks", async () => {
+    enable("workspace_api_server_access");
+    const requests: { source: FileSearchSource }[] = [];
+    serveMethods({
+      GetCapabilities: () =>
+        new Response(capabilitiesBody("ReadFile", ...SEARCH_FILES), { headers: PROTO_HEADERS }),
+      SearchFiles: (body) => {
+        requests.push(fromBinary(SearchFilesRequestSchema, body));
+        return new Response(foundEntries, { headers: PROTO_HEADERS });
+      },
+    });
+
+    await searchFilesViaWorkspaceApi("s-index", "MAIN", { ...SEARCH_OPTIONS, indexedOnly: true });
+
+    expect(requests.map((request) => request.source)).toEqual([FileSearchSource.GIT_INDEX]);
+  });
+
   it("searches through the server in the REST search's shape", async () => {
     enable("workspace_api_server_access");
     const requests: unknown[] = [];
@@ -871,6 +889,8 @@ describe("searchFilesViaWorkspaceApi", () => {
         include: ["*.{ts,tsx}", "lib/**"],
         exclude: [],
         includeGitIgnored: true,
+        // Unless asked, the search covers what it always has, untracked and ignored files too.
+        source: FileSearchSource.WORKING_TREE,
       }),
     ]);
     // Paths are relative to the searched directory, as REST reports them.
@@ -1216,6 +1236,7 @@ describe("rankFilesViaWorkspaceApi", () => {
         maximumResults: 200,
         path: "",
         includeGitIgnored: false,
+        source: FileSearchSource.GIT_INDEX,
       }),
     ]);
     expect(ranked).toEqual({
@@ -1276,10 +1297,41 @@ describe("rankFilesViaWorkspaceApi", () => {
     expect(methodCalls("SearchFiles")).toHaveLength(1);
   });
 
+  it("says a search of Git's index alone is complete, though it left out untracked files", async () => {
+    enable("workspace_api_server_access");
+    const indexOnly = create(SearchFilesResponseSchema, {
+      results: [{ entry: { name: "a.ts", path: "src/a.ts", type: EntryType.FILE }, score: 9 }],
+      untrackedUnavailable: true,
+      source: FileSearchSource.GIT_INDEX,
+    });
+    serveMethods({
+      GetCapabilities: () =>
+        new Response(
+          capabilitiesBody("SearchFiles", "search_files.fuzzy", "search_files.substring"),
+          { headers: PROTO_HEADERS },
+        ),
+      SearchFiles: () =>
+        new Response(toBinary(SearchFilesResponseSchema, indexOnly), { headers: PROTO_HEADERS }),
+    });
+
+    const ranked = await rankFilesViaWorkspaceApi("s-rank-index", "a", RANKED_OPTIONS);
+    const found = await searchFilesViaWorkspaceApi("s-find-index", "a", {
+      ...SEARCH_OPTIONS,
+      indexedOnly: true,
+    });
+
+    expect(ranked?.truncated).toBe(false);
+    expect(found?.truncated).toBe(false);
+  });
+
   it.each([
     ["the walk ran out of budget", { indexIncomplete: true }],
     ["the untracked files couldn't be listed", { untrackedUnavailable: true }],
-  ])("keeps the files but says some weren't searched when %s", async (_case, status) => {
+    [
+      "the working tree's untracked files couldn't be listed",
+      { untrackedUnavailable: true, source: FileSearchSource.WORKING_TREE },
+    ],
+  ])("keeps the files but says some weren't searched when %s", async (name, status) => {
     enable("workspace_api_server_access");
     const incomplete = create(SearchFilesResponseSchema, {
       results: [{ entry: { name: "a.ts", path: "src/a.ts", type: EntryType.FILE }, score: 9 }],
@@ -1294,7 +1346,7 @@ describe("rankFilesViaWorkspaceApi", () => {
         new Response(toBinary(SearchFilesResponseSchema, incomplete), { headers: PROTO_HEADERS }),
     });
 
-    const sessionId = `s-rank-incomplete-${Object.keys(status)[0]}`;
+    const sessionId = `s-rank-incomplete-${name.replace(/\W+/g, "-")}`;
     const ranked = await rankFilesViaWorkspaceApi(sessionId, "a", RANKED_OPTIONS);
 
     expect(ranked?.files.map((file) => file.entry.path)).toEqual(["src/a.ts"]);
