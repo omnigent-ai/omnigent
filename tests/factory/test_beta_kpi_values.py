@@ -2008,7 +2008,7 @@ def test_snapshot_refresh_pages_and_cleanup(
 
 @pytest.mark.parametrize(
     ("fault", "kind"),
-    [("cap", "s"), ("cipher", "s")]
+    [("cap", "s"), ("cipher", "s"), ("abandon-release", "r")]
     + [(fault, kind) for kind in ("s", "r", "t") for fault in ("version", "envelope")]
     + [(fault, kind) for kind in ("r", "t") for fault in ("missing-matching", "missing-earlier")],
 )
@@ -2016,6 +2016,7 @@ def test_snapshot_cap_abandons_only_the_building_generation(
     runtime: FactoryRuntime,
     project: str,
     monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
     fault: str,
     kind: str,
 ) -> None:
@@ -2046,26 +2047,45 @@ def test_snapshot_cap_abandons_only_the_building_generation(
                 build_attribution(runtime, project, days=1, now=NOW)
     else:
         put = runtime.beta.put_doc
+        release = runtime.beta.release_lease
 
         def interrupt(*args: Any, **kwargs: Any) -> bool:
             nonlocal building_key, frozen_payload
             if args[1] != snapshots.ROWS_KIND or f":{kind}:" not in args[2]:
                 return put(*args, **kwargs)
             building_key, frozen_payload = args[2], dict(args[3])
+            if fault == "abandon-release":
+                raise BetaCapError(snapshots.ROWS_KIND, 1)
             with monkeypatch.context() as patch:
                 if fault == "cipher":
                     patch.setitem(envelope._ciphers, "factory", _BatchCipher())
                 put(*args, **kwargs)
             raise RuntimeError("Stopped after intermediate write")
 
+        def interrupted_release(*args: Any, **kwargs: Any) -> None:
+            if kwargs.get("completed"):
+                raise RuntimeError("Stopped after abandonment")
+            return release(*args, **kwargs)
+
         with monkeypatch.context() as patch:
             patch.setattr(runtime.beta, "put_doc", interrupt)
-            with pytest.raises(RuntimeError, match="Stopped after intermediate write"):
+            if fault == "abandon-release":
+                patch.setattr(runtime.beta, "release_lease", interrupted_release)
+            with pytest.raises(
+                RuntimeError,
+                match="Stopped after abandonment"
+                if fault == "abandon-release"
+                else "Stopped after intermediate write",
+            ):
                 build_attribution(runtime, project, days=1, now=NOW)
         assert building_key
+        if fault == "abandon-release":
+            clock.now += snapshots.LEASE_SECONDS + 1
         checkpoint = runtime.beta.acquire_lease(lease_name, "inspect", 60)
         runtime.beta.release_lease(lease_name, "inspect")
         assert checkpoint and checkpoint["generation"] == building_key.split(":", 1)[0]
+        if fault == "abandon-release":
+            assert checkpoint["phase"] == "apply"
         if fault == "version":
             put(project, snapshots.ROWS_KIND, building_key, {**frozen_payload, "v": 2})
         elif fault.startswith("missing-"):
@@ -2087,18 +2107,19 @@ def test_snapshot_cap_abandons_only_the_building_generation(
                         payload=sa.type_coerce(b"damaged intermediate envelope", sa.LargeBinary)
                     )
                 )
-        with monkeypatch.context() as patch:
-            if fault == "cipher":
-                patch.delitem(envelope._ciphers, "factory", raising=False)
-            with pytest.raises(
-                EnvelopeCipherUnavailableError
-                if fault == "cipher"
-                else snapshots.SnapshotUnavailable
-            ):
-                snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
+        if fault != "abandon-release":
+            with monkeypatch.context() as patch:
+                if fault == "cipher":
+                    patch.delitem(envelope._ciphers, "factory", raising=False)
+                with pytest.raises(
+                    EnvelopeCipherUnavailableError
+                    if fault == "cipher"
+                    else snapshots.SnapshotUnavailable
+                ):
+                    snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
         remaining = runtime.beta.acquire_lease(lease_name, "inspect", 60)
         runtime.beta.release_lease(lease_name, "inspect")
-        assert remaining == (checkpoint if fault == "cipher" else {})
+        assert remaining == (checkpoint if fault in {"cipher", "abandon-release"} else {})
 
     for dimension, previous in served.items():
         preserved = snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
@@ -2124,13 +2145,33 @@ def test_snapshot_cap_abandons_only_the_building_generation(
     with monkeypatch.context() as patch:
         if fault == "cipher":
             patch.setitem(envelope._ciphers, "factory", _BatchCipher())
-        rebuilt = build_attribution(runtime, project, days=1, now=NOW)
+        if fault == "abandon-release":
+            for _ in range(200):
+                rebuilt = snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
+                if rebuilt["complete"]:
+                    break
+                for dimension, previous in served.items():
+                    current = snapshots.read_snapshot(
+                        runtime, project, dimension=dimension, days=1
+                    )
+                    assert current["generation"] == served_generation
+                    assert current["items"] == previous["items"]
+                    assert current["total_micros"] == 33
+            else:
+                pytest.fail("Recovery after interrupted abandonment did not finish")
+        else:
+            rebuilt = build_attribution(runtime, project, days=1, now=NOW)
         assert rebuilt["total_micros"] == 33
         assert rebuilt["generation"] != served_generation
         if fault == "cipher":
             assert rebuilt["generation"] == checkpoint["generation"]
             plan = runtime.beta.get_doc(project, snapshots.ROWS_KIND, building_key)
             assert plan is not None and plan.payload == frozen_payload
+        elif fault == "abandon-release":
+            for dimension, previous in served.items():
+                recovered = snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
+                assert recovered["items"] == previous["items"]
+                assert recovered["total_micros"] == 33
     assert rebuilt["generation"] not in abandoned
     for generation in abandoned:
         assert not runtime.beta.list_docs(
@@ -2308,7 +2349,14 @@ def test_snapshot_steps_bound_auxiliary_reads_and_writes(
 
 @pytest.mark.parametrize(
     "head_loss",
-    ["missing", "damaged", "empty-manifest", "cleanup-manifest", "other-cleanup-manifest"],
+    [
+        "missing",
+        "damaged",
+        "empty-manifest",
+        "cleanup-manifest",
+        "other-cleanup-manifest",
+        "self-cleanup-manifest",
+    ],
 )
 def test_snapshot_reset_preserves_other_windows_and_replays(
     runtime: FactoryRuntime,
@@ -2325,7 +2373,7 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
     )
     runtime.beta.add_to_totals(project, "cost_day", {total_key(TODAY, root.id): 9}, field="micros")
     build_attribution(runtime, project, days=7, now=NOW)
-    if head_loss != "other-cleanup-manifest":
+    if head_loss not in {"other-cleanup-manifest", "self-cleanup-manifest"}:
         build_attribution(runtime, project, days=1, now=NOW)
     other = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "7")
     assert other is not None
@@ -2342,6 +2390,11 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
             "building": True,
             "building_generation": building,
             **({"pending_cleanup": ["damaged"]} if head_loss == "other-cleanup-manifest" else {}),
+            **(
+                {"pending_cleanup": [other.payload["generation"]]}
+                if head_loss == "self-cleanup-manifest"
+                else {}
+            ),
         },
     )
     preserved = {
@@ -2353,7 +2406,7 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
         dimension: snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
         for dimension in (("role", "ticket") if lost is not None else ())
     }
-    if head_loss in {"cleanup-manifest", "other-cleanup-manifest"}:
+    if head_loss in {"cleanup-manifest", "other-cleanup-manifest", "self-cleanup-manifest"}:
         source = lost if lost is not None else other
         orphan = uuid.uuid4().hex
         for row in runtime.beta.list_docs(
@@ -2483,6 +2536,9 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
     assert len(list_docs(project, snapshots.ROWS_KIND, prefix=building + ":").raw_keys) == (
         0 if head_loss == "other-cleanup-manifest" else 1
     )
+    if head_loss == "self-cleanup-manifest":
+        repaired = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "7")
+        assert repaired is not None and repaired.payload["pending_cleanup"] == []
     if head_loss != "other-cleanup-manifest":
         with monkeypatch.context() as patch:
             patch.setattr(

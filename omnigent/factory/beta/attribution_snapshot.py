@@ -942,10 +942,12 @@ def cleanup_step(
     """
     deadline = time.monotonic() + STEP_SECONDS
     pending = _cleanup_generations(saved)
-    prefixes = [generation + ":" for generation in pending]
     served = _generation(saved.get("generation"))
     if served in pending:
-        raise SnapshotUnavailable("The cleanup queue names the served generation")
+        payload = {**saved, "pending_cleanup": [value for value in pending if value != served]}
+        runtime.beta.put_doc(project, HEAD_KIND, str(days), payload, lease=lease)
+        return payload, 0
+    prefixes = [generation + ":" for generation in pending]
     if saved.get("staging_cleanup") is True and served is not None:
         parts = saved.get("staging_parts", ["a", "l", "c", "s"])
         if not isinstance(parts, list) or any(part not in {"a", "l", "c", "s"} for part in parts):
@@ -1075,12 +1077,14 @@ def refresh_snapshot(
                 state.phase != "reset"
                 and (
                     not valid_target
-                    or (finished is None and saved.get("building_generation") != state.generation)
+                    or (
+                        saved.get("building_generation") != state.generation
+                        and (finished is None or finished.generation != state.generation)
+                    )
                 )
             )
         ):
-            # A checkpoint cannot resume against a lost or superseded served
-            # generation. Reclaim its rows before starting a new build.
+            # Only a named build or completed publication can resume a checkpoint.
             state = None
         if state is None and saved.get("building_generation") is not None:
             saved = _abandon(runtime, project, days, saved, lease)
