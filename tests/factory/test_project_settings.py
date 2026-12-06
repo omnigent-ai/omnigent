@@ -14,23 +14,25 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import account_checks_scope
 from omnigent.db.db_models import (
     SqlProject,
+    SqlProjectIdentity,
+    current_workspace_id,
     workspace_scope,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import identity_store, project_settings, ticket_store
+from omnigent.factory import identity_store, project_settings, redaction, ticket_store
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import (
     SqlAlchemyFactorySettingsStore,
     factory_settings,
 )
-from omnigent.factory.stages import default_stages
+from omnigent.factory.stages import default_stages, project_stages
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.stores.project_store.access import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
     LEVEL_READ,
 )
-from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore, encode_config
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
@@ -414,3 +416,192 @@ def test_mandate_escaped_storage_budget() -> None:
             "漢" * (project_settings.PROJECT_MANDATE_MAX_STORED // 6 + 1)
         )
     assert refused.value.code == ErrorCode.INVALID_INPUT
+
+
+@pytest.mark.parametrize(
+    ("legacy_first", "operation"),
+    [(state, "router") for state in ("changed", "deleted", "list")]
+    + [
+        (state, operation)
+        for state in ("retired_extra", "deleted_extra")
+        for operation in ("router", "mandate", "retire", "restore", "delete")
+    ],
+)
+def test_older_scalar_writes_do_not_restore_stale_extra_reviewers(
+    db_uri: str,
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    legacy_first: str,
+    operation: str,
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    first, second, replacement = [
+        identities.create_identity(project_id, actor_user_id=OWNER, name=name).id
+        for name in ("First", "Second", "Replacement")
+    ]
+    stored: dict[str, Any] = {
+        "enabled": True,
+        "reviewer_identity": first,
+        "extra_reviewer_identities": {"first": first, "ids": [second]},
+    }
+    assert identity_store.reviewer_identities(stored) == (first, second)
+    if legacy_first == "changed":
+        stored["reviewer_identity"] = replacement
+    elif legacy_first == "deleted":
+        stored.pop("reviewer_identity")
+    elif legacy_first == "list":
+        stored["reviewer_identity"] = [first, second]
+    elif legacy_first == "retired_extra":
+        stored["retired_roles"] = {second: {"retired_at": 1, "reason": "Done"}}
+    # Older servers keep unknown keys while changing or deleting the scalar.
+    with settings._session("simulate_older_reviewer_write") as session:
+        row = session.get(SqlProject, (current_workspace_id(), project_id))
+        assert row is not None
+        row.config = encode_config({"factory": stored})
+        if legacy_first == "deleted_extra":
+            extra = session.get(SqlProjectIdentity, (current_workspace_id(), project_id, second))
+            assert extra is not None
+            session.delete(extra)
+    project = projects.get(project_id, user_id=OWNER)
+    assert project is not None
+    read = factory_settings(project.config)
+    expected = (
+        (replacement,)
+        if legacy_first == "changed"
+        else (first,)
+        if legacy_first in {"retired_extra", "deleted_extra"}
+        else ()
+    )
+    assert (
+        identity_store.reviewer_identities(
+            read, present=[entry.id for entry in identities.list_identities(project_id).items]
+        )
+        == expected
+    )
+    assert identity_store.reviewer_identity(read) == (expected[0] if expected else None)
+    if legacy_first == "list":
+        return
+    if legacy_first in {"retired_extra", "deleted_extra"}:
+        # Explicitly submitting an invalid reviewer is still refused.
+        with pytest.raises(OmnigentError) as refused:
+            settings.update(
+                project_id,
+                actor_user_id=OWNER,
+                changes={"extra_reviewer_identities": {"first": first, "ids": [second]}},
+            )
+        assert refused.value.code == (
+            ErrorCode.INVALID_INPUT if legacy_first == "retired_extra" else ErrorCode.NOT_FOUND
+        )
+    if operation in {"router", "mandate"}:
+        changes = (
+            {"router_identity": replacement} if operation == "router" else {"mandate": "Updated"}
+        )
+        settings.update(project_id, actor_user_id=OWNER, changes=changes)
+    elif operation == "delete":
+        identities.delete_identity(project_id, replacement, actor_user_id=OWNER)
+    else:
+        # Restoring the stale extra itself must not restore reviewer authority.
+        target = (
+            second if operation == "restore" and legacy_first == "retired_extra" else replacement
+        )
+        settings.set_retired(
+            project_id,
+            target,
+            actor_user_id=OWNER,
+            retirement={"retired_at": 2, "reason": "Done"} if operation == "retire" else None,
+        )
+    project = projects.get(project_id, user_id=OWNER)
+    assert project is not None
+    read = factory_settings(project.config)
+    assert "extra_reviewer_identities" not in read
+    if legacy_first == "retired_extra":
+        settings.set_retired(project_id, second, actor_user_id=OWNER, retirement=None)
+        project = projects.get(project_id, user_id=OWNER)
+        assert project is not None
+        assert identity_store.reviewer_identities(factory_settings(project.config)) == (first,)
+
+
+@pytest.mark.parametrize("by_agent", [False, True])
+@pytest.mark.parametrize("scan_fails", [False, True])
+def test_stage_text_and_moved_ticket_activity_use_the_scanned_values(
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    tickets: SqlAlchemyProjectTicketStore,
+    by_agent: bool,
+    scan_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    ticket_id = _ticket(tickets, project_id, "review")
+    secret = "gh" + "p_" + "Example0123456789abcdef"
+    caplog.set_level("INFO", logger=redaction.__name__)
+    if scan_fails:
+
+        def broken_scan(_text: str):
+            raise RuntimeError(f"scanner unavailable: {secret}")
+
+        monkeypatch.setattr(redaction, "redact_log_text_with_hits", broken_scan)
+    name, instructions = f"Stage {secret}", f"Use {secret}"
+    document = {"stages": [{"id": "open", "name": name, "instructions": instructions}]}
+    actor = EDITOR if by_agent else OWNER_ACTOR
+    changed = settings.update_stages(
+        project_id,
+        actor=actor,
+        actor_level=LEVEL_EDIT,
+        document=document,
+        moves={"review": "open"},
+    )
+    assert changed is not None
+    expected_name = "[REDACTED]" if scan_fails else "Stage [REDACTED]"
+    expected_instructions = "[REDACTED]" if scan_fails else "Use [REDACTED]"
+    assert (changed.initial.name, changed.initial.instructions) == (
+        (expected_name, expected_instructions) if by_agent else (name, instructions)
+    )
+    project = projects.get(project_id, user_id=OWNER)
+    assert project is not None and project_stages(factory_settings(project.config)) == changed
+    event = tickets.latest_event(project_id, ticket_id, "updated")
+    moved = tickets.get_ticket(project_id, ticket_id)
+    assert event is not None and moved is not None
+    assert event.payload["stage"]["name"] == changed.initial.name
+    assert moved.latest_update == f"Moved to {changed.initial.name} (stage removed)"
+    audits = [
+        record.args[1]
+        for record in caplog.records
+        if record.getMessage().startswith("Stored redacted Factory text")
+    ]
+    rule = "scan_failed" if scan_fails else "github_token"
+    assert audits == (
+        [
+            [
+                {"field": "stage:0.name", "rules": [rule]},
+                {"field": "stage:0.instructions", "rules": [rule]},
+            ]
+        ]
+        if by_agent
+        else []
+    )
+    assert secret not in caplog.text
+    if by_agent:
+        assert secret not in repr((project.config, event.payload, moved))
+        if scan_fails:
+            assert "RuntimeError" in caplog.text
+        else:
+            caplog.clear()
+            for field, value in (("name", "token=x " * 7), ("instructions", "token=x " * 60)):
+                with pytest.raises(OmnigentError) as refused:
+                    settings.update_stages(
+                        project_id,
+                        actor=actor,
+                        actor_level=LEVEL_EDIT,
+                        document={"stages": [{"id": "open", "name": "Open", field: value}]},
+                        moves={},
+                    )
+                assert refused.value.code == ErrorCode.INVALID_INPUT
+            assert projects.get(project_id, user_id=OWNER) == project
+            assert tickets.get_ticket(project_id, ticket_id) == moved
+            assert not any("Stored redacted" in record.getMessage() for record in caplog.records)
