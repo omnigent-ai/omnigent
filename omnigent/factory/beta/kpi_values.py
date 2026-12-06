@@ -214,7 +214,11 @@ def _tickets(
         missing = ticket.next_event_position - len(committed)
         # Later appends need not match the inventory count, but every known
         # committed position must be present or reported unreadable.
-        histories[ticket.id] = [] if missing > unreadable else events
+        histories[ticket.id] = (
+            []
+            if missing > unreadable
+            else [event for event in events if event.position < ticket.next_event_position]
+        )
         if (
             cached is None
             and not missing

@@ -1141,14 +1141,25 @@ def test_unreadable_rows_still_consume_the_source_budget(
     assert skipped == {"records": 3}
 
 
-@pytest.mark.parametrize("fault", ["missing", "interior", "unreadable", "concurrent"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "interior",
+        "unreadable",
+        "concurrent",
+        "concurrent-stage",
+        "concurrent-stage-outside",
+    ],
+)
 def test_incomplete_ticket_history_does_not_hide_other_tickets(
     runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
     moves = [
-        ((TODAY - 2) * DAY, OPEN),
+        ((TODAY - 4) * DAY, OPEN),
+        ((TODAY - 3) * DAY, DONE),
+        ((TODAY - 3) * DAY + 3600, OPEN),
         ((TODAY - 1) * DAY, DONE),
-        ((TODAY - 1) * DAY + 3600, OPEN),
     ]
     damaged = ticket(runtime, project, monkeypatch, moves)
     ticket(runtime, project, monkeypatch, moves)
@@ -1156,15 +1167,43 @@ def test_incomplete_ticket_history_does_not_hide_other_tickets(
         runtime.tickets.append_event(
             project, damaged, kind="comment", actor=EventActor(), payload={"text": "Activity"}
         )
-    define(runtime, project, "tickets_shipped", "rework_tickets")
+    define(
+        runtime,
+        project,
+        "tickets_shipped",
+        "rework_tickets",
+        "time_to_merged_median_hours",
+        "time_to_merged_p90_hours",
+        "spend_per_finished_ticket_usd",
+    )
+    runtime.beta.put_doc(
+        project, "cost_day", total_key(TODAY - 1, "root"), {"v": 1, "micros": 6_000_000}
+    )
     read = runtime.tickets.list_events
     damaged_reads = []
+    concurrent = fault.startswith("concurrent")
+    stage_update = fault.startswith("concurrent-stage")
 
     def missing_history(project_id: str, ticket_id: str, **kwargs: Any) -> Any:
-        if ticket_id == damaged and fault == "concurrent":
-            runtime.tickets.append_event(
-                project, damaged, kind="comment", actor=EventActor(), payload={"text": "Activity"}
-            )
+        if ticket_id == damaged:
+            if fault == "concurrent":
+                runtime.tickets.append_event(
+                    project,
+                    damaged,
+                    kind="comment",
+                    actor=EventActor(),
+                    payload={"text": "Activity"},
+                )
+            elif stage_update and not damaged_reads:
+                at = NOW if fault.endswith("outside") else (TODAY - 1) * DAY + 3600
+                monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: at)
+                runtime.tickets.update_ticket(
+                    project,
+                    damaged,
+                    actor=EventActor(),
+                    stage_id=OPEN["id"],
+                    payload={"stage": OPEN, "previous_stage": DONE},
+                )
         page = read(project_id, ticket_id, **kwargs)
         if ticket_id != damaged:
             return page
@@ -1174,21 +1213,24 @@ def test_incomplete_ticket_history_does_not_hide_other_tickets(
             return replace(page, items=[])
         if fault == "interior":
             return replace(page, items=[event for event in page.items if event.position != 1])
-        if fault == "concurrent":
+        if concurrent:
             return page
         # Drop a damaged comment while preserving the complete stage history.
         return SimpleNamespace(items=page.items[:-1], next_cursor=page.next_cursor, unreadable=1)
 
     monkeypatch.setattr(runtime.tickets, "list_events", missing_history)
-    for _ in range(2):
+    for attempt in range(2):
         result = values(runtime, project, now=NOW)
         assert [row["value"] for row in result["kpis"]] == (
-            [1, 1] if fault in {"missing", "interior"} else [2, 2]
+            [1, 1, 72, 72, 6] if fault in {"missing", "interior"} else [2, 2, 72, 72, 3]
         )
-        assert result["partial"] is (fault != "concurrent")
+        # A later read legitimately observes the reopening, without losing shipments.
+        samples = 1 if fault in {"missing", "interior"} or (stage_update and attempt) else 2
+        assert [row["sample_size"] for row in result["kpis"][2:4]] == [samples, samples]
+        assert result["partial"] is (not concurrent)
         source = "ticket_history" if fault in {"missing", "interior"} else "ticket_events"
-        assert result["skipped"] == (0 if fault == "concurrent" else 1)
-        assert result["skipped_by_source"] == ({} if fault == "concurrent" else {source: 1})
+        assert result["skipped"] == (0 if concurrent else 1)
+        assert result["skipped_by_source"] == ({} if concurrent else {source: 1})
     assert damaged_reads == [damaged, damaged]
 
 

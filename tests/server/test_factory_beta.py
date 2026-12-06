@@ -1524,6 +1524,20 @@ async def test_kpi_definitions_routes_and_numeric_history(make: Any) -> None:
     )
     assert replaced.status_code == 200 and replaced.json()["revision"] == 4
 
+    runtime = app.state.factory
+    # A newer definition head is neither an empty configuration nor writable.
+    runtime.beta.put_doc(project, "kpi_head", "project", {"v": 2, "revision": 1})
+    unreadable = {
+        "revision": None,
+        "kpis": [],
+        "readable": False,
+        "unreadable_reason": "unsupported_head",
+    }
+    assert (await client.get(f"/v1/projects/{project}/kpis")).json() == unreadable
+    response = await client.put(f"/v1/projects/{project}/kpis", json={"kpis": [KPI_DEFINITION]})
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "kpi_definitions_unreadable"
+
 
 @pytest.mark.asyncio
 async def test_kpi_size_refusal_is_clear_and_keeps_the_current_revision(
@@ -1965,19 +1979,6 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
     assert (await client.post(refresh_path, headers={"X-Forwarded-Email": BOB})).status_code == 200
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
 
-    # A newer definition head is neither an empty configuration nor writable.
-    runtime.beta.put_doc(project, "kpi_head", "project", {"v": 2, "revision": 1})
-    unreadable = {
-        "revision": None,
-        "kpis": [],
-        "readable": False,
-        "unreadable_reason": "unsupported_head",
-    }
-    assert (await client.get(f"/v1/projects/{project}/kpis")).json() == unreadable
-    response = await client.put(f"/v1/projects/{project}/kpis", json={"kpis": [KPI_DEFINITION]})
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "kpi_definitions_unreadable"
-    runtime.beta.put_doc(project, "kpi_head", "project", {"v": 1, "revision": 1})
     SqlProjectShareProvider(db_uri).revoke(entity, BOB, actor=ALICE)
     assert (await provider.call(conversation, "kpi_values_get", {}, {"run_as": BOB}))["isError"]
 
