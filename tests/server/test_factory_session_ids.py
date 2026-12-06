@@ -1,16 +1,20 @@
-"""The Factory runtime opens its stores with the session-id codec a deployment sets."""
+"""Factory keeps deployment ids across store creation and committed session deletion."""
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+
+import pytest
 
 from omnigent.factory.ticket_store import EventActor
 from tests.factory.test_project_settings import _stages
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
 
 
+@pytest.mark.parametrize("public_session_id", ["16", "42"])
 def test_the_runtime_opens_its_stores_with_the_codec_set_after_create_app(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, public_session_id: str
 ) -> None:
     from tests.server.test_factory_access import _app
 
@@ -35,5 +39,15 @@ def test_the_runtime_opens_its_stores_with_the_codec_set_after_create_app(
             project, actor_user_id=OWNER, name="Helper", created_by_session_id="42"
         )
         assert role.created_by_session_id == "42"
+
+        # The base store emits database ids; decimal ids expose rejected and double-encoded claims.
+        stored_id = DECIMAL.to_stored(public_session_id)
+        assert stored_id is not None
+        store = factory.conversation_store
+        assert store is not None
+        session = store.create_conversation(conversation_id=stored_id, project_id=project)
+        assert factory.identities.set_active_session(project, role.id, public_session_id)
+        assert asyncio.run(store.delete_conversation(session.id))
+        assert factory.identities.get_identity(project, role.id).active_session_id is None
     finally:
         app.state.factory.close()

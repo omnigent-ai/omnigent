@@ -317,7 +317,10 @@ class FactoryRuntime:
         """Release deleted claims; moves to the session-events deleted event in Phase 2."""
         if not self.may_be_enabled() or not self.tables_ready():
             return
-        bindings = self.identities.active_session_bindings(session_ids)
+        # Core emits database ids; Factory's store methods accept public ids.
+        codec = self._session_ids()
+        public_ids = [codec.to_public(session_id) for session_id in session_ids]
+        bindings = self.identities.active_session_bindings(public_ids)
         active_projects = {
             project_id
             for project_id in {project_id for project_id, _, _ in bindings}
