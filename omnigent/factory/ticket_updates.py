@@ -185,7 +185,11 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
 
         tasks = {asyncio.create_task(run()) for run in (reader, ticker, wakes)}
         try:
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
             for task in done:
                 error = task.exception()
                 if error is not None and not isinstance(error, WebSocketDisconnect):
