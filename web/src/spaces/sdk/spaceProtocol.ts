@@ -8,6 +8,10 @@ export const SPACE_SDK_VERSION = 1;
 /** Window messages exchanged before the per-mount MessagePort exists. */
 export const SPACE_HELLO_MESSAGE_TYPE = "omnigentSpace:hello";
 export const SPACE_CONNECT_MESSAGE_TYPE = "omnigentSpace:connect";
+/** Sent by the frame as its document is about to leave the page; the host stops the frame. */
+export const SPACE_LEAVING_MESSAGE_TYPE = "omnigentSpace:leaving";
+/** Sent by the frame to report an error in its own document; carries enumerated values only. */
+export const SPACE_REPORT_MESSAGE_TYPE = "omnigentSpace:report";
 
 /**
  * Budgets enforced by both sides. The server is the authorization boundary; these only
@@ -46,6 +50,7 @@ export type SpaceCapability = "data.read" | "data.write" | "sessions.read";
 export const SPACE_DATA_METHODS = [
   "data.v1.get",
   "data.v1.list",
+  "data.v1.changes",
   "data.v1.create",
   "data.v1.replace",
   "data.v1.delete",
@@ -109,6 +114,7 @@ export type SpaceMethod =
 export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null> = {
   "data.v1.get": "data.read",
   "data.v1.list": "data.read",
+  "data.v1.changes": "data.read",
   "data.v1.create": "data.write",
   "data.v1.replace": "data.write",
   "data.v1.delete": "data.write",
@@ -175,6 +181,46 @@ export const SPACE_ERROR_CODES: ReadonlySet<string> = new Set<SpaceErrorCode>([
 ]);
 
 /**
+ * In-frame errors a frame or its host reports to the server. Each category lists the details it
+ * may carry; a category with none takes no detail. The server accepts exactly these values, so
+ * a report never carries content. Keep `server` in `omnigent/spaces/frame_errors.py` in step.
+ */
+export const SPACE_FRAME_ERROR_DETAILS = {
+  /** An uncaught error or rejected promise in the frame's script, by its error name. */
+  script_error: ["Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "other"],
+  /** A Content Security Policy violation in the frame, by the directive it broke. */
+  policy_blocked: [
+    "default-src",
+    "script-src",
+    "style-src",
+    "img-src",
+    "font-src",
+    "media-src",
+    "connect-src",
+    "frame-src",
+    "child-src",
+    "worker-src",
+    "object-src",
+    "form-action",
+    "manifest-src",
+    "base-uri",
+    "other",
+  ],
+  /** A data call the server refused or failed, by its error code. */
+  rpc_failed: [...SPACE_ERROR_CODES, "other"],
+  /** The frame's revision was replaced while it ran. */
+  revision_changed: ["REVISION_CHANGED"],
+  /** The frame never said hello, so its SDK never connected. */
+  connect_timeout: [],
+  /** The viewer declined to let the space read their sessions. */
+  consent_declined: ["sessions_read"],
+  /** The host closed the frame's port after too many invalid messages. */
+  protocol_violations: ["protocol_violations"],
+} as const satisfies Record<string, readonly string[]>;
+
+export type SpaceFrameErrorCategory = keyof typeof SPACE_FRAME_ERROR_DETAILS;
+
+/**
  * Codes as they travel to the frame. A well-formed code the web app does not know yet is
  * passed through unchanged so newer servers can add codes without being misreported.
  */
@@ -191,6 +237,8 @@ export interface SpaceWireError {
   message: string;
   /** The server's request ID, for support; not part of the message a space shows. */
   requestId?: string;
+  /** Set on a failed change whose response was lost or failed on the server: it may have been applied. */
+  mayHaveApplied?: boolean;
 }
 
 /** Context the host sends once per port. Contains no credentials, URLs, or routing parameters. */
@@ -215,6 +263,14 @@ export interface SpaceInitContext {
   preview?: boolean;
   /** Watch reads an earlier frame of this app made in the same context; see `spaceWatchCache`. */
   cachedReads?: SpaceCachedRead[];
+  /** The app's look when the frame connects; a change follows as a `ui.theme` event. Older hosts omit it. */
+  theme?: SpaceTheme;
+}
+
+/** The app's look as a frame applies it: its scheme and the values of the design tokens (`--omni-*`). */
+export interface SpaceTheme {
+  colorScheme: "light" | "dark";
+  tokens: Record<string, string>;
 }
 
 /** A `data.v1.list` first page, in the SDK's shape, that a watch read before. */
@@ -307,12 +363,20 @@ export interface SpacePendingInputClosedMessage {
 }
 
 export type SpaceFrameMessage = SpaceRequestMessage | SpaceCancelMessage;
+export interface SpaceThemeMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "ui.theme";
+  theme: SpaceTheme;
+}
+
 export type SpaceHostMessage =
   | SpaceInitMessage
   | SpaceResponseMessage
   | SpaceAgentStartingMessage
   | SpacePendingInputEventMessage
-  | SpacePendingInputClosedMessage;
+  | SpacePendingInputClosedMessage
+  | SpaceThemeMessage;
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 

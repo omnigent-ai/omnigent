@@ -216,15 +216,22 @@ The frame's write and action controls follow these: the SDK disables controls ma
 
 ## What space code can send out
 
-The frame's CSP is set to block every network request a page can make on its own: `fetch`,
-XHR, WebSockets, scripts, styles, fonts, images and other subresources, and forms. The tests
-check the policy the web app sets, not a browser enforcing it, so this rests on the browser's
-CSP and sandbox support. It cannot stop the
-space's document from navigating itself (setting `location`, for example), and browsers offer
-no policy that does: that navigation's request leaves the browser before the web app can react,
-and its URL can carry anything the space had read. Peer connections are another such channel:
-the policy sets no `webrtc` directive, since browsers that support one don't enforce it
-everywhere and the rest only warn about it. So treat space code as able to send out anything it can read:
+The frame's CSP blocks every network request a page makes on its own: `fetch`, XHR,
+WebSockets, scripts, styles, fonts, images, and forms. The tests check the policy the web app
+sets, not a browser enforcing it, so this rests on the browser's CSP and sandbox support.
+
+The host document that embeds a space's frame (`buildSpaceHostDocument`) sets `frame-src 'none'`,
+so the frame cannot navigate itself to another page. That policy applies to the default frame
+only: a host-provided `HostFrame` receives the unwrapped space HTML and does not get it. It covers
+space frames only; the app's other frames are unchanged. If a frame starts to leave its page
+anyway, it sends a leave notice before its document goes, on a best-effort basis. The host also
+stops the frame when a second document loads, and says so.
+
+Two things are not enforced. A frame's script can create a nested document, which runs with its
+own window where the frame's removals of browser APIs do not apply. Browsers offer no policy that
+closes that path in every case, and the policy sets no `webrtc` directive, since browsers that
+support one don't enforce it everywhere. So treat space code as able to send out anything it can
+read:
 
 - the space's own records and comments, which everyone the space is shared with can read
   anyway;
@@ -243,8 +250,8 @@ owner can.
 
 When the frame loads a second document, the web app closes its port at once, stops the frame
 and tells the viewer, who can reload it; it does not reload it on its own. A space is written by
-an agent working for someone who can publish it, so the risk is a page that an agent was
-manipulated into writing; review a space before granting it session access.
+an agent working for someone who can publish it, so the risk is a page that an agent wrote
+in error or from untrusted input; review a space before granting it session access.
 
 ## Actions need a gesture
 

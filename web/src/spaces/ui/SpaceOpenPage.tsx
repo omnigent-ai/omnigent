@@ -4,6 +4,7 @@
  * for a link opened fresh.
  */
 import { useCallback, useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
 
 import { PageScroll } from "@/components/PageScroll";
@@ -12,13 +13,17 @@ import { withSpaceFullScreen } from "@/lib/spaceRailTabs";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SpaceUnavailable } from "./SpaceUnavailable";
 import { appPathFromUrl, spaceOpenKeepsSidebar } from "./spaceNavigation";
-import { useSpace } from "./spaceQueries";
+import { spaceContentQuery, useLinkedSpacesSync, useSpace } from "./spaceQueries";
 
 export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
   const location = useLocation();
   const keepSidebar = spaceOpenKeepsSidebar(location);
   const space = useSpace(spaceId);
+  // Showing the space here links it to the session it opens; that session's panel must list it
+  // before the page moves there, so the link's answer is kept in the cache.
+  useLinkedSpacesSync();
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const go = useCallback(
     (url: string) =>
@@ -33,6 +38,12 @@ export function SpaceOpenPage() {
   const [attempt, setAttempt] = useState(0);
 
   const data = space.data;
+  // The content loads while the viewer's session is looked up, so its frame finds it there.
+  useEffect(() => {
+    if (data?.published_revision) {
+      void queryClient.prefetchQuery(spaceContentQuery(data, data.published_revision));
+    }
+  }, [data, queryClient]);
   useEffect(() => {
     if (data === undefined) return undefined;
     let cancelled = false;

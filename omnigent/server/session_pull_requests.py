@@ -48,11 +48,20 @@ _stores: dict[tuple[str, str | None], SessionPullRequestStore] = {}
 _stores_lock = threading.Lock()
 
 
-def clear_store_cache(database_uri: str) -> None:
-    """Forget cached stores that use a database being closed."""
+def cached_database_urls() -> set[str]:
+    """Return a snapshot of cached database URLs for test cleanup."""
+    with _stores_lock:
+        return {url for key in _stores for url in key if url is not None}
+
+
+def clear_store_cache(
+    database_uri: str, *, predicate: Callable[[object], bool] | None = None
+) -> None:
+    """Forget matching stores, optionally checking each store before removing it."""
     with _stores_lock:
         for key in [key for key in _stores if database_uri in key]:
-            del _stores[key]
+            if predicate is None or predicate(_stores[key]):
+                del _stores[key]
 
 
 def open_store(conversation_store: object) -> SessionPullRequestStore | None:

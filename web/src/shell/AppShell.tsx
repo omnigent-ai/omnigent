@@ -1,4 +1,5 @@
 import { withBasePath } from "@/lib/basePath";
+import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
 import {
@@ -63,6 +64,7 @@ import {
 import { conversationDisplayLabel, UNTITLED_CONVERSATION_LABEL } from "./sidebarNav";
 import { useSessionAgent } from "@/hooks/useAgents";
 import { useOpenSessionRow } from "@/hooks/useOpenSessionRow";
+import { useStableCallback } from "@/hooks/useStableCallback";
 import type { Session, SessionStatus } from "@/lib/types";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import { useFloatingComposerSupport } from "@/hooks/useFloatingComposerSupport";
@@ -85,7 +87,10 @@ import { DesktopAppHandoffPage } from "@/components/DesktopAppHandoffPage";
 import { useDesktopAppHandoff } from "@/hooks/useDesktopAppHandoff";
 import { isDesktopLayout, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { isSessionWindow } from "@/lib/sessionWindow";
-import { useIsSideBySideSidebarViewport } from "@/hooks/useIsSideBySideSidebarViewport";
+import {
+  isSideBySideSidebarViewport,
+  useIsSideBySideSidebarViewport,
+} from "@/hooks/useIsSideBySideSidebarViewport";
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
@@ -618,6 +623,11 @@ function AppShellImpl() {
   const location = useLocation();
   const navigateTo = useNavigate();
   const rebasePath = useRebasePath();
+  // Opens a session on its own page, such as a pull request's sub-agent from a list.
+  const openSessionPage = useCallback(
+    (sessionId: string) => navigateTo(rebasePath(`/c/${encodeURIComponent(sessionId)}`)),
+    [navigateTo, rebasePath],
+  );
   const serverInfo = useServerInfo();
   const canvasMode =
     extensionId === undefined &&
@@ -643,7 +653,10 @@ function AppShellImpl() {
   const floatingPanes = useFloatingPanes();
   const floatingPanesShown = useFloatingPanesShown();
   const panesView = usePanesView();
-  const splitOnScreen = useSplitOnScreen(conversationId);
+  // The panes view shows the incoming session's panes from the store's switch, before the route
+  // commits; its column switches with them, so they never paint in the outgoing session's card.
+  const columnConversationId = panesView ? headerConversationId : conversationId;
+  const splitOnScreen = useSplitOnScreen(columnConversationId);
   const tabsModeRef = useRef(false);
   tabsModeRef.current = tabsSidebar;
   const tabsSessionRef = useRef<string | null>(null);
@@ -2388,6 +2401,9 @@ function AppShellImpl() {
   // embedded build we claim the chord ahead of any host-page ⌘K listener.
   // Bound here where the palette's open-state lives.
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  // The palette only calls these from events; one identity keeps the memoized overlays still.
+  const paletteToggleLeftSidebar = useStableCallback(toggleLeftSidebar);
+  const paletteToggleRightPanel = useStableCallback(toggleRightPanel);
   const [sessionSearch, setSessionSearch] = useState(false);
   // The palette replaces the theme and feature-flag pickers rather than stacking on them.
   useEffect(() => {
@@ -2402,6 +2418,15 @@ function AppShellImpl() {
   const handleSidebarClose = useCallback(() => {
     setSidebarOpen(false);
     setSidebarPeek(false);
+  }, [setSidebarOpen]);
+  // A pinned sidebar stays put, matching a click on its own nav rows.
+  const dismissTransientSidebar = useCallback(() => {
+    setSidebarPeek(false);
+    if (isMobileViewport() && !isSideBySideSidebarViewport()) {
+      // Leaving Settings must not restore the drawer over the destination.
+      sidebarOpenBeforeSettingsRef.current = null;
+      setSidebarOpen(false);
+    }
   }, [setSidebarOpen]);
   const handleSidebarOpen = useCallback(
     (peek = false) => {
@@ -3277,6 +3302,14 @@ function AppShellImpl() {
   // so all surfaces share one source of truth.
   const setView = useCallback(
     (view: "chat" | "terminal") => {
+      // A user shell in the main view hides the agent's input box, so the chat draft is current.
+      const agentTerminalShown =
+        panelInitialKey === PANEL_NO_TERMINAL_KEY ||
+        (panelInitialKey !== null && isAgentTerminalKey(panelInitialKey));
+      const switching = view !== (agentTerminalShown ? "terminal" : "chat");
+      if (terminalFirst && isClaudeNative && serverConversationId && switching) {
+        handOffClaudeDraft(serverConversationId, view);
+      }
       if (view === "chat") {
         setPanelInitialKey(null);
         return;
@@ -3290,7 +3323,14 @@ function AppShellImpl() {
       // rail and must never become the main Terminal view.
       setPanelInitialKey(terminalTabKey(agentTerminal));
     },
-    [terminalFirst, agentTerminal, setPanelInitialKey],
+    [
+      isClaudeNative,
+      serverConversationId,
+      panelInitialKey,
+      terminalFirst,
+      agentTerminal,
+      setPanelInitialKey,
+    ],
   );
 
   // Shells do not make the Terminal-view toggle available: that control owns
@@ -3375,11 +3415,21 @@ function AppShellImpl() {
   // card then; marking it "terminal" takes the chat card's styling off, as the Terminal view's does.
   const panesDrawCards = floatingPanesShown && panesView && splitOnScreen;
   let mainColumnView: "chat" | "terminal" | undefined;
-  if (conversationId) mainColumnView = panesDrawCards ? "terminal" : "chat";
+  if (columnConversationId) mainColumnView = panesDrawCards ? "terminal" : "chat";
+  // The column's session's own labels and view, also while a warm switch is pending.
+  const columnPending = columnConversationId !== conversationId;
+  const columnTerminalFirst = columnPending
+    ? { ...header.activeConv?.labels, ...header.activeSession?.labels }["omnigent.ui"] ===
+      "terminal"
+    : terminalFirst;
   // A terminal-first chat's card has a row of its own, which takes the Chat/Terminal switch
   // wherever the cards float. A sidebar shell in the main view has no switch to hold.
   const chatPaneStrip =
-    floatingPanesShown && !!conversationId && terminalFirst && !isShellView && !panesDrawCards;
+    floatingPanesShown &&
+    !!columnConversationId &&
+    columnTerminalFirst &&
+    !(isShellView && !columnPending) &&
+    !panesDrawCards;
   const shellViewTargetAvailable =
     isShellView && terminals.some((terminal) => terminalTabKey(terminal) === panelInitialKey);
 
@@ -3532,6 +3582,7 @@ function AppShellImpl() {
         filePath: selectedFilePath,
       }}
       fileViewer={fileViewerContextValue}
+      openSessionPage={openSessionPage}
     >
       <AppShellListObservers conversationId={conversationId} />
       {/* Covers the page until the user chooses to stay in the browser. */}
@@ -3558,13 +3609,12 @@ function AppShellImpl() {
         </Suspense>
       )}
       {/* The finder serves every window with the tabs sidebar, at any width: Go to File and Search
-        Text for its session, Sessions on any page. Its code, with the preview's editor, loads only
-        then. */}
+        Text for its session. Its code, with the preview's editor, loads only then. */}
       {tabsSidebar && (
         <Suspense fallback={null}>
           <LazyGoToFileHost
             key={serverConversationId ?? "no-session"}
-            // Files and Text only where the session's files can be browsed; Sessions always.
+            // Only where the session's files can be browsed.
             sessionId={showFilesPanel ? (serverConversationId ?? null) : null}
             openFile={openFileViewer}
             showTextSearch={() => showTabsPage("content-search")}
@@ -3728,7 +3778,9 @@ function AppShellImpl() {
                     isChildSession={header.isChildSession}
                     subAgentName={header.activeSession?.subAgentName ?? null}
                     conversationId={headerConversationId}
-                    workspaceConversationId={conversationId ?? null}
+                    workspaceConversationId={columnConversationId ?? null}
+                    // The switch reads the routed session's view, so it waits for the route.
+                    viewToggleHidden={columnPending}
                     workingDirectory={
                       header.activeSession?.workspace ?? header.activeConv?.workspace
                     }
@@ -3834,11 +3886,12 @@ function AppShellImpl() {
                   className="relative flex min-h-0 min-w-0 flex-1 flex-col"
                   data-flyout-boundary=""
                   data-shell-header={extensionOwnsHeader ? "hidden" : "visible"}
-                  data-session-id={conversationId}
+                  data-session-id={columnConversationId}
                   data-chat-pane-strip={chatPaneStrip ? "" : undefined}
+                  data-chat-pane-strip-over-chat={chatPaneStrip && !panelOpen ? "" : undefined}
                 >
-                  {chatPaneStrip && conversationId && (
-                    <ChatPaneStrip conversationId={conversationId} />
+                  {chatPaneStrip && columnConversationId && (
+                    <ChatPaneStrip conversationId={columnConversationId} overChat={!panelOpen} />
                   )}
                   <SubagentPanelOpenerContext.Provider value={openSubagentInPanel}>
                     <RenderErrorBoundary name="this page" resetKey={location.pathname}>
@@ -4185,8 +4238,9 @@ function AppShellImpl() {
             sessionSearch={sessionSearch}
             commandPaletteOpen={commandPaletteOpen}
             setCommandPaletteOpen={setCommandPaletteOpen}
-            toggleLeftSidebar={toggleLeftSidebar}
-            toggleRightPanel={toggleRightPanel}
+            toggleLeftSidebar={paletteToggleLeftSidebar}
+            toggleRightPanel={paletteToggleRightPanel}
+            dismissTransientSidebar={dismissTransientSidebar}
             goToSession={handleGoToSession}
             gridRoute={gridRoute}
             serverConversationId={serverConversationId}

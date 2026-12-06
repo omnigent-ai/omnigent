@@ -37,8 +37,9 @@ class FakeWebSocket {
     FakeWebSocket.instances.push(this);
   }
 
-  send(): void {
-    // The watch-set send is irrelevant to the watchdog; ignore it.
+  readonly sent: unknown[] = [];
+  send(message: string): void {
+    this.sent.push(JSON.parse(message));
   }
 
   close(): void {
@@ -81,6 +82,54 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     vi.useRealTimers();
+  });
+
+  it("sends atomic session and ticket changes once and re-acknowledges ticket-only force", () => {
+    const socket = new SessionUpdatesSocket();
+    socket.start();
+    const ws = latestWs();
+    ws.open();
+    const before = ws.sent.length;
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    socket.setWatched(["session"], { tickets: [ticket] });
+    expect(ws.sent).toHaveLength(before + 1);
+    expect(ws.sent.at(-1)).toEqual({ type: "watch", session_ids: ["session"], tickets: [ticket] });
+    socket.setWatched(["session"], { tickets: [ticket] });
+    expect(ws.sent).toHaveLength(before + 1);
+    socket.setWatched(["session"], { tickets: [ticket], forceTickets: true });
+    expect(ws.sent).toHaveLength(before + 2);
+    socket.stop();
+  });
+
+  it("retains ticket watches on sidebar changes and reconnect, and explicitly clears the last one", () => {
+    const socket = new SessionUpdatesSocket();
+    socket.start();
+    const first = latestWs();
+    first.open();
+    expect(first.sent.at(-1)).toEqual({ type: "watch", session_ids: [] });
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    socket.setWatchedTickets([ticket]);
+    socket.setWatched(["session"]);
+    expect(first.sent.at(-1)).toEqual({
+      type: "watch",
+      session_ids: ["session"],
+      tickets: [ticket],
+    });
+    first.close();
+    vi.advanceTimersByTime(1000);
+    latestWs().open();
+    expect(latestWs().sent.at(-1)).toEqual({
+      type: "watch",
+      session_ids: ["session"],
+      tickets: [ticket],
+    });
+    socket.setWatchedTickets([]);
+    expect(latestWs().sent.at(-1)).toEqual({
+      type: "watch",
+      session_ids: ["session"],
+      tickets: [],
+    });
+    socket.stop();
   });
 
   it("routes an OSS WebSocket by the same host key after reconnecting", async () => {

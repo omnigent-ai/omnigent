@@ -11,36 +11,54 @@ import pytest
 
 from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_KEY_MAX_BYTES
 from omnigent.factory.beta import kinds
-from omnigent.factory.beta.kinds import DocKind, KeyFormat, Scope
+from omnigent.factory.beta.kinds import DocKind, HeldBy, KeyFormat, Scope
 
 # Stored codes are imported by name and never change. Adding an entry adds a line
 # here; changing a limit edits its line on purpose; a code never changes.
 # Fields: code, cap, key, scope, writes_per_second, burst, ttl_days.
 DOC_KINDS = {
-    "kpi_rev": (100, 1000, "revision", "project", 2.0, 20, None),
-    "role_kpi_rev": (101, 5000, "id:revision", "project", 2.0, 20, None),
-    "stage_moves": (102, 20000, "id:revision", "project", 2.0, 20, None),
-    "merged_prs": (103, 2000, "hash", "project", 2.0, 20, None),
-    "line_stats": (104, 5000, "git_sha", "project", 2.0, 20, None),
-    "slack_thread": (106, 10000, "id:slack_ts", "project", 2.0, 20, 30),
-    "slack_msg": (107, 20000, "id:slack_ts", "project", 2.0, 20, 30),
-    "mandate_proposal": (108, 50, "id", "project", 2.0, 20, None),
-    "memory": (110, 1000, "hash", "project", 2.0, 20, None),
-    "cost_day": (111, 20000, "revision:session_id", "project", 2.0, 20, 400),
-    "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None),
-    "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None),
+    "kpi_rev": (100, 1000, "revision", "project", 2.0, 20, None, 50000),
+    "role_kpi_rev": (101, 5000, "id:revision", "project", 2.0, 20, None, 50000),
+    "stage_moves": (102, 20000, "id:revision", "project", 2.0, 20, None, 50000),
+    "merged_prs": (103, 4000, "id:hash", "project", 100, 200, None, 40000),
+    "line_stats": (104, 5000, "git_sha", "project", 2.0, 20, None, 50000),
+    "slack_binding": (105, 50, "id", "project", 2.0, 20, None, 50000),
+    "slack_thread": (106, 10000, "id:slack_ts", "project", 2.0, 20, 30, 50000),
+    "slack_msg": (
+        107,
+        30000,
+        "'r':reply_id | hour:slack_id:slack_ts:reply_id",
+        "project",
+        2.0,
+        20,
+        30,
+        50000,
+    ),
+    "mandate_proposal": (108, 50, "id", "project", 2.0, 20, None, 50000),
+    "memory": (110, 1000, "hash", "project", 2.0, 20, None, 50000),
+    "cost_day": (111, 20000, "day:session_id", "project", 2.0, 20, 400, 50000),
+    "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None, 50000),
+    "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None, 50000),
+    "slack_channel": (114, 10000, "slack_id", "workspace", 2.0, 20, 30, 50000),
+    "board_read_window": (115, 500, "id", "project", 2.0, 20, 2, 50000),
+    "ticket_intake_window": (116, 500, "id", "project", 2.0, 20, 2, 50000),
+    "merged_prs_cursor": (120, 2000, "hash", "project", 10, 50, 1, 50000),
+    "merged_prs_staging": (119, 2000, "id:id:hash", "project", 100, 200, None, 40000),
 }
-# Document codes that later changes bring back with their kinds, so no other kind
-# may take them.
-RESERVED_DOC_CODES = {105: "slack_binding", 109: "attention", 114: "slack_channel"}
+# Each workspace-wide claim, and the project document field that holds it.
+HELD_BY = {"slack_channel": "slack_binding.channel_id"}
+# A document code that a later change brings back with its kind, so no other kind
+# may take it.
+RESERVED_DOC_CODES = {109: "attention"}
 # Fields: code, ttl_days, day_cap, rows_per_second, burst.
 EVENT_STREAMS = {
     "usage": (100, 30, 50000, 5.0, 50),
-    "cost": (101, 30, 50000, 5.0, 50),
     "slack_audit": (102, 90, 50000, 5.0, 50),
+    "board_reads": (103, 30, 50000, 5.0, 50),
+    "ticket_intakes": (104, 30, 50000, 5.0, 50),
 }
-# Fields: code, max_attempts, lease_seconds, backoff_seconds, writes_per_second, burst.
-QUEUES = {"slack_out": (100, 5, 60, 30, 2.0, 20)}
+# Stream codes of removed streams, so no other stream may take them.
+RESERVED_STREAM_CODES = {101: "cost"}
 
 FREE_TEXT_KEYS = ("Q4 revenue goal", "https://example.com/pr/1", "docs/plan.md", "")
 
@@ -59,25 +77,33 @@ def _plain(value: Any) -> Any:
 
 def _snapshot(registry: dict[str, Any]) -> dict[str, tuple[Any, ...]]:
     return {
-        name: tuple(_plain(getattr(entry, field.name)) for field in fields(entry))
+        name: tuple(
+            _plain(getattr(entry, field.name))
+            for field in fields(entry)
+            if field.name != "held_by"
+        )
         for name, entry in registry.items()
     }
 
 
 def test_every_stored_code_and_limit_is_frozen() -> None:
     assert _snapshot(kinds.DOC_KINDS) == DOC_KINDS
+    held = {name: str(kind.held_by) for name, kind in kinds.DOC_KINDS.items() if kind.held_by}
+    assert held == HELD_BY
     assert _snapshot(kinds.EVENT_STREAMS) == EVENT_STREAMS
-    assert _snapshot(kinds.QUEUES) == QUEUES
 
 
 def test_codes_are_unique_per_table_and_clear_of_the_store_s_own() -> None:
-    for registry in (kinds.DOC_KINDS, kinds.EVENT_STREAMS, kinds.QUEUES):
+    for registry in (kinds.DOC_KINDS, kinds.EVENT_STREAMS):
         codes = [entry.code for entry in registry.values()]
         assert len(set(codes)) == len(codes)
         assert min(codes) >= kinds.FEATURE_CODE_MIN
     reserved = {kinds.COUNTER_KIND_CODE, kinds.DEAD_LETTER_KIND_CODE, kinds.LEASE_QUEUE_CODE}
     assert max(reserved) < kinds.FEATURE_CODE_MIN
     assert not {kind.code for kind in kinds.DOC_KINDS.values()} & RESERVED_DOC_CODES.keys()
+    assert not {stream.code for stream in kinds.EVENT_STREAMS.values()} & (
+        RESERVED_STREAM_CODES.keys()
+    )
 
 
 @pytest.mark.parametrize("name", list(kinds.DOC_KINDS))
@@ -99,6 +125,10 @@ def test_key_formats_combine_parts_and_alternatives() -> None:
     # A session id's public form passes as a token, whatever system issued it.
     session = kinds.key_format(kinds.SESSION_ID)
     assert all(session.matches(sid) for sid in ("conv_0e5d2c9a", "8123456789012345678"))
+    # A day always has six digits, so days of different lengths still sort in order.
+    day = kinds.key_format(kinds.DAY, kinds.SESSION_ID)
+    assert day.matches("009999:root") and day.matches("010000:root")
+    assert not any(day.matches(key) for key in ("9999:root", "1234567:root", "020790"))
 
 
 def test_a_workspace_kind_needs_a_ttl() -> None:
@@ -106,6 +136,18 @@ def test_a_workspace_kind_needs_a_ttl() -> None:
     with pytest.raises(ValueError, match="needs ttl_days"):
         DocKind(code=950, cap=1, key=key, scope=scope)
     assert DocKind(code=950, cap=1, key=key, scope=scope, ttl_days=30).ttl_days == 30
+
+
+def test_a_claim_is_workspace_wide_and_held_by_a_project_kind() -> None:
+    key, held_by = kinds.key_format(kinds.ID), HeldBy("holder", "target")
+    with pytest.raises(ValueError, match="isn't workspace-wide"):
+        DocKind(code=950, cap=1, key=key, held_by=held_by)
+    claim = DocKind(code=950, cap=1, key=key, scope=Scope.WORKSPACE, ttl_days=30, held_by=held_by)
+    with pytest.raises(ValueError, match="'holder' isn't a kind under a project"):
+        kinds.check_doc_kinds({"claim": claim})
+    with pytest.raises(ValueError, match="'holder' isn't a kind under a project"):
+        kinds.check_doc_kinds({"claim": claim, "holder": claim})
+    kinds.check_doc_kinds({"claim": claim, "holder": DocKind(code=951, cap=1, key=key)})
 
 
 @pytest.mark.parametrize("ttl", [None, 0, -1, 31, 400])
@@ -122,3 +164,41 @@ def test_user_kinds_accept_a_ttl_within_30_days(ttl: int) -> None:
         ).ttl_days
         == ttl
     )
+
+
+def test_work_queues_are_removed_and_their_codes_stay_reserved() -> None:
+    assert not hasattr(kinds, "QUEUES")
+    assert not hasattr(kinds, "WorkQueue")
+    assert frozenset({100}) == kinds.RESERVED_QUEUE_CODES
+    assert kinds.LEASE_QUEUE_CODE == 0
+    assert kinds.LEASE_QUEUE_CODE not in kinds.RESERVED_QUEUE_CODES
+    assert kinds.DEAD_LETTER_KIND_CODE == 1
+    assert all(kind.code != 1 for kind in kinds.DOC_KINDS.values())
+
+
+def test_reply_keys_hold_only_an_hour_a_channel_a_thread_timestamp_and_a_reply_id() -> None:
+    key = kinds.DOC_KINDS["slack_msg"].key
+    assert key.matches("r:" + "a" * 64)
+    assert key.matches("h0500000:C0123ABC:1700000000.000100:r-1")
+    longest = f"h9999999:{'C' * 32}:{'9' * 12}.{'9' * 8}:{'a' * 64}"
+    assert key.matches(longest)
+    assert len(longest.encode()) == BETA_FACTORY_DOC_KEY_MAX_BYTES == 128
+    for wrong in (
+        "r:Reply",
+        "r:" + "a" * 65,
+        "r:a:b",
+        "r:",
+        "h500000:C0123ABC:1700000000.000100:r1",
+        "h0500000:r1",
+        "h0500000:C0123ABC:1700000000.000100:",
+        "h:0500000:C0123ABC:1700000000.000100:r1",
+        "h0500000:1700000000.000100:r1",
+        f"h0500000:{'C' * 33}:1700000000.000100:r1",
+        "h0500000:channel:1700000000.000100:r1",
+        "h0500000:C0123ABC:1700000000:r1",
+        f"h0500000:C0123ABC:{'9' * 13}.000100:r1",
+        f"h0500000:C0123ABC:1700000000.{'9' * 9}:r1",
+        "h0500000:C0123ABC:1700000000.000100:" + "a" * 65,
+        "x:r1",
+    ):
+        assert not key.matches(wrong), wrong

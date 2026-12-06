@@ -5,11 +5,13 @@ from __future__ import annotations
 import builtins
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import zstandard
-from sqlalchemy import LargeBinary, asc, select, tuple_, type_coerce, update
+from sqlalchemy import LargeBinary, asc, delete, select, tuple_, type_coerce, update
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
@@ -17,16 +19,18 @@ from omnigent.db.compression import decode, encode
 from omnigent.db.db_models import SqlPreference, SqlProject, current_workspace_id
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
-from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
+from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
 
 # Max serialized length of a project's config blob. The value is persisted
 # verbatim and reflected back on every read, so an unbounded blob is a mild
@@ -155,7 +159,15 @@ class SqlAlchemyProjectStore(ProjectStore):
     (projects are owner-private).
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(
+        self,
+        storage_location: str,
+        *,
+        schema_policy: SchemaPolicy = "create",
+        access_provider: ProjectAccessProvider | None = None,
+        factory_tables_ready: Callable[[], bool] | None = None,
+        sql_grants_ready: Callable[[], bool] | None = None,
+    ) -> None:
         """
         Initialize the SQLAlchemy project store.
 
@@ -164,9 +176,22 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         :param storage_location: SQLAlchemy database URI,
             e.g. ``"sqlite:///chat.db"``.
+        :param access_provider: Cleans up grants during deletion; defaults to SQL shares.
+            Server registration replaces this with its registered provider.
+        :param factory_tables_ready: Whether deletion may touch Factory tables, read
+            on each delete. None always permits them.
+        :param sql_grants_ready: Whether historical SQL grants and member markers
+            may be cleaned up. None follows factory_tables_ready. A deployment
+            without SQL share tables must supply a predicate that returns False.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._access_provider = access_provider
+        self._factory_tables_ready = factory_tables_ready or (lambda: True)
+        self._sql_grants_ready = sql_grants_ready
+        self._deletion_readiness: ContextVar[tuple[bool, bool] | None] = ContextVar(
+            "project_deletion_readiness", default=None
+        )
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.project_store",
@@ -176,6 +201,36 @@ class SqlAlchemyProjectStore(ProjectStore):
             query_name_prefix="omnigent.project_store",
             immediate=True,
         )
+
+    def set_access_provider(self, provider: ProjectAccessProvider) -> None:
+        self._access_provider = provider
+
+    def factory_tables_ready(self) -> bool:
+        """Return the current readiness, or this deletion's saved decision."""
+        ready = self._deletion_readiness.get()
+        return self._factory_tables_ready() if ready is None else ready[0]
+
+    def sql_grants_ready(self) -> bool:
+        """Return SQL-grant readiness, or this deletion's saved decision."""
+        ready = self._deletion_readiness.get()
+        if ready is not None:
+            return ready[1]
+        return (
+            self.factory_tables_ready()
+            if self._sql_grants_ready is None
+            else self._sql_grants_ready()
+        )
+
+    @contextmanager
+    def project_deletion_scope(self) -> Iterator[None]:
+        """Share both readiness decisions across the route and its worker-thread calls."""
+        tables_ready = self.factory_tables_ready()
+        grants_ready = tables_ready if self._sql_grants_ready is None else self.sql_grants_ready()
+        token = self._deletion_readiness.set((tables_ready, grants_ready))
+        try:
+            yield
+        finally:
+            self._deletion_readiness.reset(token)
 
     def _name_taken(
         self,
@@ -367,24 +422,49 @@ class SqlAlchemyProjectStore(ProjectStore):
             )
             if row is None or row.user_id != user_id:
                 return False
-            if FACTORY_CONFIG_KEY in decode_config(row.config):
+            if FACTORY_CONFIG_KEY in decode_config(row.config) and self.factory_tables_ready():
                 from omnigent.factory.identity_store import delete_project_identities_batch
+                from omnigent.factory.seen import seen_key
+                from omnigent.factory.share_provider import (
+                    DELETE_BATCH as SHARE_DELETE_BATCH,
+                )
                 from omnigent.factory.share_provider import delete_project_shares_batch
-                from omnigent.factory.ticket_store import DELETE_BATCH
+                from omnigent.factory.ticket_store import DELETE_BATCH, count_project_tickets
 
+                remaining = count_project_tickets(session, project_id, limit=1)
+                if remaining:
+                    raise OmnigentError(
+                        "Delete this project's tickets first",
+                        code=ErrorCode.CONFLICT,
+                    )
                 # Factory writers hold this same parent lock until their inserts commit.
                 if delete_project_identities_batch(session, project_id) == DELETE_BATCH:
                     raise OmnigentError(
                         "Project identity cleanup is incomplete; try deleting it again",
                         code=ErrorCode.CONFLICT,
                     )
-                if delete_project_shares_batch(session, project_id) == DELETE_BATCH:
-                    # Commit this batch even when an external provider left core SQL grants.
+                # Grants may remain from before the registered provider changed.
+                if (
+                    self.sql_grants_ready()
+                    and delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH
+                ):
                     return None
+                cleanup = getattr(self._access_provider, "cleanup_project_grants", None)
+                if cleanup is not None and not cleanup(project_entity(row), session=session):
+                    # Commit this batch before asking the caller to retry deletion.
+                    return None
+                session.execute(
+                    delete(SqlPreference).where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.user_id == (user_id or RESERVED_USER_LOCAL),
+                        SqlPreference.key == seen_key(project_id),
+                    )
+                )
             session.delete(row)
             return True
 
-        deleted = run_write_transaction(self._session_immediate, "delete_project", write)
+        with self.project_deletion_scope():
+            deleted = run_write_transaction(self._session_immediate, "delete_project", write)
         if deleted is None:
             raise OmnigentError(
                 "Project share cleanup is incomplete; try deleting it again",

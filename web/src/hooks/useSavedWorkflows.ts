@@ -132,21 +132,26 @@ export function useSharedWorkflows({ enabled = true }: { enabled?: boolean } = {
     [enabled, supported, refetch],
   );
   const refresh = useCallback(() => void reload(), [reload]);
+  const { fetchNextPage, isFetchingNextPage } = query;
+  const hasMore = supported && query.hasNextPage;
+  // One object until paging changes: composers pass it to a memoized menu on every keystroke.
+  const pagination = useMemo<WorkflowPagination>(
+    () => ({
+      hasMore,
+      loadingMore: isFetchingNextPage,
+      loadMore: () => {
+        if (enabled && hasMore && !isFetchingNextPage) void fetchNextPage();
+      },
+    }),
+    [enabled, hasMore, isFetchingNextPage, fetchNextPage],
+  );
   return {
     workflows: supported ? workflows : NO_WORKFLOWS,
     isLoading: supported && query.isLoading,
     isError: supported && query.isError,
     refresh,
     reload,
-    pagination: {
-      hasMore: supported && query.hasNextPage,
-      loadingMore: query.isFetchingNextPage,
-      loadMore: () => {
-        if (enabled && supported && query.hasNextPage && !query.isFetchingNextPage) {
-          void query.fetchNextPage();
-        }
-      },
-    },
+    pagination,
   };
 }
 
@@ -223,24 +228,30 @@ export function useSavedWorkflows({
     [owned, sharedWorkflows],
   );
   const ownedHasMore = supported && query.hasNextPage;
+  const { fetchNextPage, isFetchingNextPage } = query;
+  const sharedPagination = shared.pagination;
+  const pagination = useMemo<WorkflowPagination>(
+    () => ({
+      // The user's own workflows load first, then the rest of the shared ones.
+      hasMore: ownedHasMore || (includeShared && sharedPagination.hasMore),
+      loadingMore: isFetchingNextPage || sharedPagination.loadingMore,
+      loadMore: () => {
+        if (ownedHasMore) {
+          if (enabled && !isFetchingNextPage) void fetchNextPage();
+        } else if (includeShared) {
+          sharedPagination.loadMore();
+        }
+      },
+    }),
+    [ownedHasMore, includeShared, sharedPagination, isFetchingNextPage, enabled, fetchNextPage],
+  );
   return {
     workflows: supported ? workflows : NO_WORKFLOWS,
     isLoading: query.isLoading,
     isError: query.isError,
     refresh,
     reload,
-    pagination: {
-      // The user's own workflows load first, then the rest of the shared ones.
-      hasMore: ownedHasMore || (includeShared && shared.pagination.hasMore),
-      loadingMore: query.isFetchingNextPage || shared.pagination.loadingMore,
-      loadMore: () => {
-        if (ownedHasMore) {
-          if (enabled && !query.isFetchingNextPage) void query.fetchNextPage();
-        } else if (includeShared) {
-          shared.pagination.loadMore();
-        }
-      },
-    },
+    pagination,
   };
 }
 

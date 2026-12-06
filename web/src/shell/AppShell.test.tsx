@@ -33,6 +33,7 @@ vi.mock("@/pages/CanvasPage", () => ({ CanvasPage: () => <div>canvas board</div>
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import type * as MarkAllReadPaletteCommandModule from "@/shell/markAllReadPaletteCommand";
 import type * as ResumeSandboxCommandModule from "@/shell/resumeSandboxCommand";
+import type * as ClaudeTerminalDraftModule from "@/lib/claudeTerminalDraft";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type { TerminalInfo } from "@/lib/terminals";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
@@ -358,6 +359,11 @@ vi.mock("@/lib/identity", async (importOriginal) => {
     },
   };
 });
+vi.mock("@/lib/claudeTerminalDraft", async (importOriginal) => ({
+  ...(await importOriginal<typeof ClaudeTerminalDraftModule>()),
+  handOffClaudeDraft: vi.fn(),
+}));
+
 vi.mock("./TerminalsPanel", () => ({
   TerminalsPanel: ({
     open,
@@ -419,6 +425,10 @@ import { toast } from "sonner";
 const useSessionAgentMock = vi.mocked(useSessionAgent);
 const forkSessionMock = vi.mocked(forkSession);
 const getSessionSlimMock = vi.mocked(getSessionSlim);
+
+import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
+
+const handOffClaudeDraftMock = vi.mocked(handOffClaudeDraft);
 
 import { AppShell } from "./AppShell";
 import { setSplitBesideChat, setSplitOnScreen } from "./chatPaneToolbarHost";
@@ -741,6 +751,7 @@ function renderShell(
           </>
         }
       />
+      <Route path="inbox" element={<PathDisplay />} />
       <Route path="extensions/:extensionId/*" element={<div>extension page</div>} />
     </>,
     <AppShellWithRerenderProbe enabled={options.rerenderable === true} />,
@@ -1259,6 +1270,9 @@ describe("AppShell header", () => {
         const main = document.querySelector("main[data-session-id]")!;
         expect(main).toHaveAttribute("data-chat-pane-strip", "");
         expect(main.firstElementChild).toBe(strip());
+        // Over the chat it floats with no band, so the transcript scrolls up under it.
+        expect(main).toHaveAttribute("data-chat-pane-strip-over-chat", "");
+        expect(strip()).toHaveAttribute("data-over-chat", "");
       },
     );
 
@@ -1272,6 +1286,11 @@ describe("AppShell header", () => {
         expect(screen.getByTestId("view-probe")).toHaveAttribute("data-view", "terminal");
         expect(await screen.findByRole("group", { name: "Chat pane" })).toContainElement(
           viewSwitch(),
+        );
+        // The terminal starts below the row rather than under it.
+        expect(strip()).not.toHaveAttribute("data-over-chat");
+        expect(document.querySelector("main[data-session-id]")).not.toHaveAttribute(
+          "data-chat-pane-strip-over-chat",
         );
       },
     );
@@ -3178,6 +3197,20 @@ describe("Sidebar across the md breakpoint", () => {
 
     resize(1280);
     expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+  });
+
+  it("closes the phone drawer when the command palette leaves Settings for Inbox", async () => {
+    mockViewportWidth(390);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    renderShell("/c/conv_abc");
+    fireEvent.keyDown(document, { code: "BracketLeft", ctrlKey: true, altKey: true });
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+    fireEvent.click(screen.getByTestId("nav-settings"));
+
+    fireEvent.keyDown(document, { key: "k", code: "KeyK", ctrlKey: true });
+    fireEvent.click(await screen.findByRole("option", { name: "Go to Inbox" }));
+    expect(screen.getByTestId("url-pathname")).toHaveTextContent("/inbox");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
   });
 
   it("keeps the settings menu open when the window narrows on /settings", () => {
@@ -7281,6 +7314,65 @@ describe("Terminal-first shells — opening a shell from the mobile drawer", () 
     const probe = screen.getByTestId("view-probe");
     expect(probe).toHaveAttribute("data-view", "terminal");
     expect(probe).toHaveAttribute("data-terminal-view-key", "terminal:terminal_main");
+  });
+
+  it("hands a Claude Code draft over only between Chat and the agent's terminal", () => {
+    handOffClaudeDraftMock.mockClear();
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([
+      {
+        id: "conv_native",
+        permission_level: null,
+        labels: { "omnigent.ui": "terminal", "omnigent.wrapper": "claude-code-native-ui" },
+      },
+    ]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [
+        { id: "terminal_claude_main", name: "claude", session: "main", running: true },
+        { id: "terminal_main", name: "zsh", session: "main", running: true },
+      ],
+      isLoading: false,
+      error: null,
+    });
+    useSessionAgentMock.mockReturnValue({
+      data: { id: "ag_x", name: "polly", terminals: ["zsh"] },
+    } as ReturnType<typeof useSessionAgent>);
+    renderShell("/c/conv_native");
+    const clickProbe = (name: "Chat" | "Terminal") =>
+      fireEvent.click(within(screen.getByTestId("view-probe")).getByRole("button", { name }));
+
+    clickProbe("Terminal");
+    clickProbe("Terminal");
+    clickProbe("Chat");
+    expect(handOffClaudeDraftMock.mock.calls).toEqual([
+      ["conv_native", "terminal"],
+      ["conv_native", "chat"],
+    ]);
+
+    const openUserShell = () => {
+      openSessionMenu();
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Shells/i }));
+      const drawer = screen.getByTestId("shells-panel-drawer");
+      fireEvent.click(within(drawer).getByRole("button", { name: /rail: open terminal/i }));
+      expect(screen.getByTestId("view-probe")).toHaveAttribute(
+        "data-terminal-view-key",
+        "terminal:terminal_main",
+      );
+    };
+    openUserShell();
+    clickProbe("Chat");
+    expect(handOffClaudeDraftMock).toHaveBeenCalledTimes(2);
+
+    openUserShell();
+    clickProbe("Terminal");
+    expect(screen.getByTestId("view-probe")).toHaveAttribute(
+      "data-terminal-view-key",
+      "terminal:terminal_claude_main",
+    );
+    expect(handOffClaudeDraftMock.mock.calls.slice(2)).toEqual([["conv_native", "terminal"]]);
   });
 
   it("still opens the agent pane for a bare ?view=terminal deep link", () => {

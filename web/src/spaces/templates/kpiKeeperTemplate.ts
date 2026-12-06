@@ -10,7 +10,7 @@ import {
   SPACE_CHART_HELPERS,
   SPACE_INTERACTION_HELPERS,
   SPACE_KIT_HELPERS,
-  SPACE_QUESTION_HELPERS,
+  SPACE_BINDING_HELPERS,
   SPACE_TASK_HELPERS,
   waitingOnPersonGuide,
   workingInParallelGuide,
@@ -204,19 +204,6 @@ export const KPI_KEEPER_TASK_SCHEMA = {
       "skipped",
     ),
     ask: text(4000),
-    options: list(text(200), 8),
-    asked_at: time,
-    response: {
-      type: "object",
-      required: ["decision"],
-      properties: {
-        decision: oneOf("approve", "reject", "answer"),
-        text: text(4000),
-        answer_id: id(100),
-        at: time,
-        by: text(200),
-      },
-    },
     session_id: text(100),
     result: text(4000),
     order: number,
@@ -332,7 +319,7 @@ main { padding: 16px 18px 40px; max-width: 1180px; margin: 0 auto; }
 .sugg .actions { margin-top: auto; padding-top: 6px; }
 .group-title { margin: 22px 0 10px; font-size: 13px; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.05em; }
 .stepper { display: flex; gap: 0; margin: 12px 0 16px; }
-.step { flex: 1; padding: 8px 10px; border-bottom: 3px solid var(--border); color: var(--muted); font-size: 13px; }
+.step { flex: 1; padding: 8px 10px; border-bottom: 3px solid var(--border); color: var(--text-2); font-size: 13px; }
 .step.done { border-color: var(--accent); color: var(--text-2); }
 .step.current { border-color: var(--accent); color: var(--text); font-weight: 600; }
 .step.failed { border-color: var(--crit); color: var(--crit-ink); font-weight: 600; }
@@ -401,7 +388,7 @@ const PAGE_SCRIPT = `
   const WALK_STAGGER_MS = 3000;
   // The host limits serialized action params to 8 KiB; leave 128 bytes of headroom.
   const ACTION_PARAMS_BUDGET = 8192 - 128;
-  const ACTION_TEXT_FIELDS = { scan_kpis: ["hint", 500], evaluate_watch: ["context", 4000], revise_plan: ["feedback", 4000], start_watch: ["note", 4000], respond_to_task: ["text", 4000], investigate_change: ["question", 1000] };
+  const ACTION_TEXT_FIELDS = { scan_kpis: ["hint", 500], evaluate_watch: ["context", 4000], revise_plan: ["feedback", 4000], start_watch: ["note", 4000], investigate_change: ["question", 1000] };
   const ui = { demo: false, preview: false, confirm: null, open: {} };
   const pagination = (() => {
     ${SPACE_KIT_HELPERS}
@@ -409,7 +396,7 @@ const PAGE_SCRIPT = `
   })();
 
   ${SPACE_INTERACTION_HELPERS}
-  ${SPACE_QUESTION_HELPERS}
+  ${SPACE_BINDING_HELPERS}
   ${SPACE_TASK_HELPERS}
   const chartHelpers = (() => { ${SPACE_CHART_HELPERS} return { niceTicks, metricChartBounds, metricChartReferences }; })();
 
@@ -554,7 +541,7 @@ const PAGE_SCRIPT = `
       findings, session_id: sessionId, updated_at: demoAt(10 + i), proposed_fix: fix || undefined } })),
     tasks: [
       ["t3", "Roll back the checkout deploy", "rollback", "needs_approval", "r1", { ask: "The investigation points at yesterday's checkout deploy. Roll it back while a fix is prepared?", detail: "The deploy is the strongest candidate cause: the rate rose within 5 hours of it and a replay reproduces the failures." }],
-      ["t2", "Pick the next investigation", "investigate", "needs_input", "r1", { ask: "Which change should be investigated next?", options: ["Keep digging into the 2.4% spike", "Explain the 0.9% dip in more depth", "Neither today"] }],
+      ["t2", "Pick the next investigation", "investigate", "needs_input", "r1", { ask: "Which change should be investigated next?" }],
       ["t1", "Run the daily objective query", "measure", "running", null, { detail: "Today's pass is running." }],
       ["t4", "Explain the 0.9% dip", "analysis", "done", "r2", { result: "Explained by the retries feature flag ramp." }],
     ].map(([id, title, kind, status, hid, extra], i) => ({ id, value: Object.assign({ watch_id: "x", title, kind, status, order: i + 1, updated_at: demoAt(11 - i) }, hid ? { change_id: hid } : {}, extra) })),
@@ -594,11 +581,9 @@ const PAGE_SCRIPT = `
   const unresolved = new Map();
   const unresolvedTargets = new Map();
   const unresolvedRequests = new Map();
-  const unresolvedAnswers = new Map();
   const errs = new Map();
   const drafts = {};
   const pendingCreates = {};
-  const sentAnswers = new Map(); // task id -> { question, response }
   const actions = new Map();
   const tracked = [];
   const recent = [];
@@ -616,20 +601,6 @@ const PAGE_SCRIPT = `
   function applySnapshot(name, items, complete) {
     const map = mergeSnapshot(pagination.mergeKnown, live[name], items, complete, fresh, name, Date.now());
     if (name === "watches") { for (const id of map.keys()) retireObservedTarget(id); invalidatePreStartRetries(map); }
-    if (name === "tasks") {
-      for (const [id, sent] of sentAnswers) {
-        const d = map.get(id);
-        if (!d || d.value.response || !NEEDS.includes(d.value.status)) sentAnswers.delete(id);
-        else if (taskQuestion(d.value) !== sent.question) questionChanged(id, sent.question);
-      }
-      for (const [key, pending] of unresolvedAnswers) {
-        // A bare entry is an operation lock for a non-answer request, not a task answer.
-        if (typeof pending !== "object" || pending === null || !pending.taskId) continue;
-        const d = map.get(pending.taskId);
-        if (!d || d.value.response || !NEEDS.includes(d.value.status)) { unresolvedAnswers.delete(key); errs.delete(key); }
-        else if (taskQuestion(d.value) !== pending.question) questionChanged(pending.taskId, pending.question);
-      }
-    }
     const sig = [...map.values()].map((d) => d.id + ":" + d.version).join("|");
     loaded[name] = true;
     if (sig === sigs[name]) return;
@@ -653,16 +624,16 @@ const PAGE_SCRIPT = `
     }, { intervalMs: POLL_INTERVAL_MS[name], limit: 100, walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS });
   });
 
-  const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
-    client, actions, tracked, recent, busy, unresolved, unresolvedByKey: unresolvedAnswers, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
+  const { act, openAction, lastTracked, latestAction, reconcileUnresolved } = createActionTools({
+    client, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
     isDisabled: () => ui.demo || ui.preview, hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "reset", openStatuses: OPEN,
-    isKeyProtected: (key, name) => name === "respond_to_task", retryBlockedReason: preStartRetryBlock,
-    retryUnknownMessage: "Retry to check its outcome before discarding this KPI.", retryKeyUnknownMessage: "Retry to check its outcome before answering this task again.",
+    retryBlockedReason: preStartRetryBlock,
+    retryUnknownMessage: "Retry to check its outcome before discarding this KPI.",
     recoveredMessage: "The earlier request finished. Review the current plan before continuing.", bindingChangedMessage: "The target or plan changed. Review it before continuing.",
     currentTarget: theWatch, bindingFor: preStartBinding, sameBinding: samePreStartBinding,
     sameTarget: (binding) => { const w = theWatch(); return !!w && w.id === binding.targetId && (w.createdAt || null) === binding.createdAt; },
     invalidateRetries: () => invalidatePreStartRetries(live.watches),
-    taskQuestion, getTask: (id) => live.tasks.get(id), questionChanged, answerLock, randomId,
+    randomId,
     textFields: ACTION_TEXT_FIELDS, paramsBudget: ACTION_PARAMS_BUDGET,
   });
 
@@ -671,6 +642,15 @@ const PAGE_SCRIPT = `
   }
   function samePreStartBinding(key, binding, w) {
     return sameRecordBinding(binding, w, key === "eval" ? null : w && w.value.plan ? w.value.plan.revision ?? null : null);
+  }
+  // A pre-start request's error applies only while the watch is still at a stage that request acts on.
+  // An unresolved request keeps its error, because its retry may still be needed.
+  const PRE_START_STAGES = { eval: ["new", "not_feasible", "evaluating"], rev: ["planned"], go: ["planned"] };
+  function clearStalePreStartErrors(w) {
+    const stage = w ? w.value.stage : null;
+    for (const key of Object.keys(PRE_START_STAGES)) {
+      if (errs.has(key) && !unresolved.has(key) && !PRE_START_STAGES[key].includes(stage)) errs.delete(key);
+    }
   }
   function invalidatePreStartRetries(watches) {
     const current = newestWatch(watches);
@@ -686,7 +666,8 @@ const PAGE_SCRIPT = `
     const original = binding || (errs.get(key) && errs.get(key).binding);
     if (original && !samePreStartBinding(key, original, w)) return "This request belongs to a different target or plan.";
     if (w && unresolvedTargets.has(key) && unresolvedTargets.get(key) !== w.id) return "This request belongs to a different target.";
-    const allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+    const allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
+    if (key === "eval" && w && w.value.stage === "evaluating" && !checkStopped(w)) return "The check is still running, or its status is not known yet.";
     const evaluationRecovery = key === "eval" && unresolved.has(key) && w && w.value.stage === "planned";
     if (!w || (!allowed.includes(w.value.stage) && !evaluationRecovery)) return "The watch has moved past this step.";
     const names = { eval: "evaluate_watch", rev: "revise_plan", go: "start_watch" };
@@ -694,17 +675,13 @@ const PAGE_SCRIPT = `
     if ([...actions.values()].some((a) => OPEN.includes(a.status) && Object.values(names).includes(a.action) && !(unresolved.has(key) && a.action === names[key]))) return "Another pre-start action is still running.";
     return "";
   }
-  async function run(key, fn, prefix, lock, question) {
+  async function run(key, fn, prefix, lock) {
     lock = lock || key;
     if (ui.demo || ui.preview || busy.has(lock)) return false;
     busy.add(lock); errs.delete(key); scheduleRender();
     try { await fn(); return true; }
     catch (error) {
-      if (question && key.startsWith("resp:")) {
-        const id = key.slice(5), current = live.tasks.get(id);
-        if (current && taskQuestion(current.value) !== question) { questionChanged(id, question); return false; }
-      }
-      errs.set(key, { question, message: (prefix || "") + msg(error), retry: error && error.code === "QUESTION_CHANGED" ? null : () => run(key, fn, prefix, lock, question) });
+      errs.set(key, { message: (prefix || "") + msg(error), retry: () => run(key, fn, prefix, lock) });
       return false;
     }
     finally { busy.delete(lock); scheduleRender(); }
@@ -764,6 +741,7 @@ const PAGE_SCRIPT = `
   function errLine(key) {
     const e = errs.get(key);
     if (!e) return null;
+    if (e.neutral) return h("p", { class: "sub small-text", role: "status" }, e.message);
     const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key) : "";
     return h("p", { class: "error", role: "alert" }, e.message + " ",
       e.retry ? h("button", { type: "button", class: "link", disabled: !!blocked, onclick: () => e.retry() }, "Retry") : null,
@@ -822,39 +800,24 @@ const PAGE_SCRIPT = `
   function theWatch() { return newestWatch(store.watches); }
   const mine = (coll, w) => [...store[coll].values()].filter((d) => w && d.value.watch_id === w.id);
   const primaryOf = (w) => mine("series", w)[0] || null;
-  function answerOf(t) { const sent = sentAnswers.get(t.id); return sent && sent.question === taskQuestion(t.value) ? sent.response : null; }
-  function questionChanged(id, question, doc) {
-    const sent = sentAnswers.get(id);
-    if (sent && sent.question === question) sentAnswers.delete(id);
-    const actionKey = "resp:" + id + ":a";
-    const pending = unresolvedAnswers.get(actionKey);
-    if (pending && pending.question === question) unresolvedAnswers.delete(actionKey);
-    for (const key of ["resp:" + id, actionKey]) {
-      const error = errs.get(key);
-      if (error && error.question === question) errs.delete(key);
-    }
-    const key = "resp:" + id;
-    if (!errs.has(key)) errs.set(key, { message: "The question changed. Review it before answering." });
-    if (doc) setLocal("tasks", doc); else scheduleRender();
-  }
-  // A task of an already-triaged change is retired: never waiting, never answerable.
+  // A task of an already-triaged change is retired: never waiting, so never offered to answer.
   const changeTriaged = (t) => {
     const ch = t.value.change_id && store.changes.get(t.value.change_id);
     return !!ch && ["ignored", "dismissed"].includes(ch.value.status);
   };
   const waiting = (t) =>
-    !changeTriaged(t) && NEEDS.includes(t.value.status) && !t.value.response && !answerOf(t);
+    !changeTriaged(t) && NEEDS.includes(t.value.status);
   // A change with tasks that still wait cannot be triaged from under them.
   const linkedWaiting = (changeId) =>
     mine("tasks", theWatch()).filter(
       (t) => t.value.change_id === changeId && waiting(t),
     );
   const waitingTasks = (w) => mine("tasks", w).filter(waiting).sort((a, b) => NEEDS.indexOf(a.value.status) - NEEDS.indexOf(b.value.status));
-  const { needsPanel, tasksCard } = createTaskCards({ h, ui, busy, drafts, field, respondTask,
-    refAttrs: (task, title) => refAttrs("tasks", task, title), badge, TASK, NEEDS, md, errLine,
+  // A waiting task's session asks the person; Answer shows that session's own question there.
+  const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
+  const { needsPanel, tasksCard } = createTaskCards({ h, ui, refAttrs: (task, title) => refAttrs("tasks", task, title), badge, TASK, NEEDS, md, errLine,
     getTasks: (w) => mine("tasks", w), getRelated: (t) => t.value.change_id && store.changes.get(t.value.change_id),
-    sentAnswers, waiting, rel, openSessionBtn, detailsBox, questionOf: (task) => taskQuestion(task.value), lockFor: answerLock, answerOf,
-    isAnswerLocked: (key, question) => { const pending = unresolvedAnswers.get(key); return !!(pending && pending.question === question); },
+    waiting, rel, openSessionBtn, detailsBox, pending: pendingInput,
   });
   function workingAction() {
     const e = openAction("evaluate_watch"); if (e) return [e, "Checking that the metric and its change sources can be read, then drafting a plan…"];
@@ -863,6 +826,19 @@ const PAGE_SCRIPT = `
     return null;
   }
   const planWaiting = (w) => !!w && w.value.stage === "planned" && !workingAction() && !busy.has("go") && !busy.has("rev") && unresolved.size === 0;
+  // Both edges count as inside. Safe integers are exact in binary, so they are compared as they are.
+  // Fractions such as 1.5 ± 0.3 are a few ulps off, so they get an allowance of a few ulps of the
+  // largest operand; operands near overflow are halved first, so the difference cannot overflow.
+  const withinBand = (value, center, half) => {
+    if ([value, center, half].every(Number.isSafeInteger)) return Math.abs(value - center) <= half;
+    const largest = Math.max(Math.abs(value), Math.abs(center), Math.abs(half));
+    const slack = 2 * Number.EPSILON * largest;
+    return largest < Number.MAX_VALUE / 4
+      ? Math.abs(value - center) <= half + slack
+      : Math.abs(value / 2 - center / 2) <= half / 2 + slack / 2;
+  };
+  // The finite edges of the band: an edge that overflows is not drawn or listed.
+  const bandEdgesOf = (st) => (isNum(st.target) && isNum(st.tolerance) ? [st.target - st.tolerance, st.target + st.tolerance] : []).filter(isNum);
   function stats(w) {
     const s = primaryOf(w);
     const metric = (w && w.value.metric) || {};
@@ -875,7 +851,7 @@ const PAGE_SCRIPT = `
     const latest = pts.length ? pts[pts.length - 1].value : null;
     const previous = pts.length > 1 ? pts[pts.length - 2].value : null;
     let inBand = null;
-    if (isNum(latest) && isNum(target)) inBand = !isNum(tolerance) || Math.abs(latest - target) <= tolerance;
+    if (isNum(latest) && isNum(target)) inBand = !isNum(tolerance) || withinBand(latest, target, tolerance);
     return { series: s, dir, unit, pts, target, tolerance, latest, previous, inBand, name: v.name || metric.name || "Metric" };
   }
   function openChanges(w) {
@@ -919,6 +895,7 @@ const PAGE_SCRIPT = `
     if (!ui.demo && !loaded.__first) content = [h("p", { class: "muted" }, h("span", { class: "spinner" }), " Loading…")];
     else {
       const w = theWatch();
+      if (!ui.demo) clearStalePreStartErrors(w);
       content = [ui.demo ? demoBanner() : null, w ? renderWatch(w) : renderPick()];
     }
     main.replaceChildren();
@@ -1008,7 +985,7 @@ const PAGE_SCRIPT = `
         if ((drafts["own-desc"] || "").trim() === (value.description || "")) drafts["own-desc"] = "";
       }
       // Request right away: the host accepts an action only shortly after the click.
-      if (canAct() && !(await act("eval", "evaluate_watch", { watch_id: doc.id }, undefined, undefined, false, undefined, preStartBinding("eval", doc)))) {
+      if (canAct() && !(await act("eval", "evaluate_watch", { watch_id: doc.id }, undefined, undefined, false, preStartBinding("eval", doc)))) {
         const e = errs.get("eval");
         if (e && e.gate) errs.set("eval", { message: "Click “Check workability” to start." });
       }
@@ -1120,7 +1097,6 @@ const PAGE_SCRIPT = `
   }
   // The action already carries the full answer; fit its saved copy within the guard budget.
   function fitFeedback(value, entry) { fitTextList(value, "feedback", entry, 50, RECORD_BUDGET, "The watch has no room for this note."); }
-  function fitResponse(value) { fitTextToBytes(value, value.response, "text", RECORD_BUDGET, "The task has no room to save this answer."); }
   // Runs after the action request went out, so a failure here retries the note only.
   async function addFeedback(w, text, kind, draftId) {
     return saveTextEntry({ text, draftId, drafts, canWrite: client.can("write"), run, key: "fb",
@@ -1158,12 +1134,43 @@ const PAGE_SCRIPT = `
       }
     });
   }
+  // An action's target: the one watch record, or none recorded in its request.
+  const forWatch = (w) => (a) => !a.params || !a.params.watch_id || a.params.watch_id === w.id;
+  // Stopped only when this page's newest check has finished AND a read of the watch started after
+  // that finish still shows it evaluating. A verdict saved meanwhile is loaded and shown instead.
+  const stopChecks = new Map();
+  function checkStopped(w) {
+    const last = latestAction(["evaluate_watch"], forWatch(w));
+    if (!last || OPEN.includes(last.status)) return false;
+    const key = w.id + ":" + last.id;
+    if (!stopChecks.has(key)) {
+      stopChecks.set(key, "pending");
+      cols.watches.get(w.id).then((fresh) => {
+        if (fresh && fresh.value.stage === "evaluating") stopChecks.set(key, "stopped");
+        else { stopChecks.set(key, "moved"); if (fresh) setLocal("watches", fresh); }
+        scheduleRender();
+      }, () => { stopChecks.delete(key); setTimeout(scheduleRender, 1000); });
+    }
+    return stopChecks.get(key) === "stopped";
+  }
+  // A completed check without a verdict can be requested again.
+  function checkStalledCard(w) {
+    const ctxId = "ctx-eval";
+    const again = () => act("eval", "evaluate_watch", (drafts[ctxId] || "").trim() ? { watch_id: w.id, context: drafts[ctxId].trim() } : { watch_id: w.id }, undefined, undefined, false, preStartBinding("eval", w));
+    return h("div", { class: "card stack attn-soft" },
+      h("h3", {}, "The check did not finish"),
+      h("p", { class: "sub small-text" }, "No check is running, and this KPI has no verdict yet. Check again, with anything the agent missed."),
+      field(ctxId, { multiline: true, rows: 2, placeholder: "Anything it should know? Dashboards, queries, connections (optional)", "data-omnigent-requires": "action" }),
+      h("div", { class: "row" },
+        h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: again }, busy.has("eval") ? "Requesting…" : "Check again")),
+      errLine("reset"));
+  }
   function renderPre(w) {
     const v = w.value, out = [];
     const working = workingAction();
-    const last = lastTracked("evaluate_watch", "revise_plan", "start_watch");
+    // The newest outcome, from the ledger too, so a failure stays visible after a reload.
+    const last = latestAction(["evaluate_watch", "revise_plan", "start_watch"], forWatch(w));
     if (working) out.push(h("div", { class: "card" }, actionStatus(working[0], { open: working[1] })));
-    else if (v.stage === "evaluating") out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is checking this KPI…"));
     else if (last && last.status !== "done") out.push(h("div", { class: "card" }, actionStatus(last)));
     out.push(errLine("eval"), errLine("rev"), errLine("go"));
     out.push(mine("tasks", w).filter((t) => !waiting(t)).map((t) => [errLine("resp:" + t.id), errLine("resp:" + t.id + ":a")]));
@@ -1172,7 +1179,7 @@ const PAGE_SCRIPT = `
 
     if (v.stage === "new" && !working) {
       const ctxId = "ctx-eval";
-      const go = () => act("eval", "evaluate_watch", (drafts[ctxId] || "").trim() ? { watch_id: w.id, context: drafts[ctxId].trim() } : { watch_id: w.id }, undefined, undefined, false, undefined, preStartBinding("eval", w));
+      const go = () => act("eval", "evaluate_watch", (drafts[ctxId] || "").trim() ? { watch_id: w.id, context: drafts[ctxId].trim() } : { watch_id: w.id }, undefined, undefined, false, preStartBinding("eval", w));
       out.push(h("div", { class: "card stack attn-soft" },
         h("h3", {}, "Next: check that this can be watched"),
         h("p", { class: "sub small-text" }, "The agent checks that the metric can be read through a connected tool, and that each change source can too: deploy history, feature-flag change history and traffic data. Then it drafts a plan, or explains what is missing."),
@@ -1181,6 +1188,11 @@ const PAGE_SCRIPT = `
           h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: go }, busy.has("eval") ? "Requesting…" : "Check workability"),
           changeTargetControl(w)),
         errLine("reset")));
+    }
+    // A receipt that is still unresolved may mean the agent is checking, so only a settled stop is stalled.
+    if (v.stage === "evaluating" && !working) {
+      if (!unresolved.size && !busy.has("eval") && checkStopped(w)) out.push(checkStalledCard(w));
+      else out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is checking this KPI…"));
     }
     out.push(evidenceCard(v));
 
@@ -1192,14 +1204,14 @@ const PAGE_SCRIPT = `
         if (!text) { errs.set("rev", { message: "Write some feedback first, or press Go." }); scheduleRender(); return; }
         const params = { feedback: text, watch_id: w.id };
         if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision;
-        await act("rev", "revise_plan", params, undefined, () => addFeedback(w, text, "feedback", fbId), false, undefined, preStartBinding("rev", w));
+        await act("rev", "revise_plan", params, undefined, () => addFeedback(w, text, "feedback", fbId), false, preStartBinding("rev", w));
       };
       const go = async () => {
         const text = (drafts[fbId] || "").trim();
         const params = { watch_id: w.id };
         if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision;
         if (text) params.note = text;
-        await act("go", "start_watch", params, undefined, () => addFeedback(w, text || "Go", "go", fbId), false, undefined, preStartBinding("go", w));
+        await act("go", "start_watch", params, undefined, () => addFeedback(w, text || "Go", "go", fbId), false, preStartBinding("go", w));
       };
       out.push(h("div", { class: "card" + (working ? "" : " attn-soft attn-target") },
         h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : "")), working || unresolved.size ? null : badge("Waiting for your go", "warn")),
@@ -1218,7 +1230,7 @@ const PAGE_SCRIPT = `
       const ctxId = "ctx-reeval";
       const reeval = async () => {
         const text = (drafts[ctxId] || "").trim();
-        await act("eval", "evaluate_watch", text ? { watch_id: w.id, context: text } : { watch_id: w.id }, undefined, () => text ? addFeedback(w, text, "context", ctxId) : null, false, undefined, preStartBinding("eval", w));
+        await act("eval", "evaluate_watch", text ? { watch_id: w.id, context: text } : { watch_id: w.id }, undefined, () => text ? addFeedback(w, text, "context", ctxId) : null, false, preStartBinding("eval", w));
       };
       out.push(h("div", { class: "card stack", style: "margin-top:14px" },
         h("h3", {}, "Think it can be watched?"),
@@ -1296,7 +1308,6 @@ const PAGE_SCRIPT = `
         h("span", { class: "sub small-text" }, "Latest " + fmt(st.latest, st.unit)),
         h("button", { type: "button", class: "small", "aria-pressed": ui.open[tableKey] ? "true" : "false", onclick: () => { ui.open[tableKey] = !ui.open[tableKey]; scheduleRender(); } }, ui.open[tableKey] ? "Chart" : "Table")));
     if (!st.pts.length) return h("div", Object.assign({ class: "card" }, refAttrs("series", s, st.name || "metric")), head, h("p", { class: "muted" }, "No passes yet."));
-    const bandEdge = isNum(st.target) && isNum(st.tolerance) ? (st.dir === "higher" ? st.target - st.tolerance : st.target + st.tolerance) : null;
     let body;
     if (ui.open[tableKey]) body = pointsTable(st, w);
     else {
@@ -1305,7 +1316,7 @@ const PAGE_SCRIPT = `
         h("div", { class: "legend", "aria-hidden": "true" },
           h("span", {}, swatchDot(false), "Pass"),
           isNum(st.target) ? h("span", {}, swatchLine("var(--ref)", "1 3"), "Target (objective)") : null,
-          isNum(bandEdge) ? h("span", {}, swatchLine("var(--ref)", "1 3"), "Threshold (band edge)") : null),
+          bandEdgesOf(st).length ? h("span", {}, swatchLine("var(--ref)", "1 3"), "Threshold (band edge)") : null),
         h("div", { class: "chart-box", "data-chart": s.id, role: "img",
           "aria-label": st.name + ": " + st.pts.length + " passes, latest " + fmt(st.latest, st.unit) + (isNum(st.target) ? ", objective " + fmt(st.target, st.unit) : "") }),
       ];
@@ -1343,8 +1354,9 @@ const PAGE_SCRIPT = `
     const m = { l: 56, r: 74, t: 12, b: 26 };
     const pw = W - m.l - m.r, ph = H - m.t - m.b;
     const target = st.target;
-    const bandEdge = isNum(target) && isNum(st.tolerance) ? (st.dir === "higher" ? target - st.tolerance : target + st.tolerance) : null;
-    const vals = pts.map((p) => p.value).concat([target, bandEdge].filter(isNum));
+    // The plan's band is two-sided: target ± tolerance, so both edges are drawn.
+    const bandEdges = bandEdgesOf(st);
+    const vals = pts.map((p) => p.value).concat([target].concat(bandEdges).filter(isNum));
     const { lo, hi, scale } = chartHelpers.metricChartBounds(vals);
     const ticks = chartHelpers.niceTicks(lo, hi, 5).filter((t) => t >= lo && t <= hi && isNum(t * scale));
     const x = (i) => (pts.length <= 1 ? m.l + pw / 2 : m.l + (i * pw) / (pts.length - 1));
@@ -1356,9 +1368,25 @@ const PAGE_SCRIPT = `
       svg += '<text x="' + (m.l - 8) + '" y="' + (yScaled(t) + 4) + '" text-anchor="end" font-size="11" fill="var(--text-2)">' + esc(fmt(t * scale)) + "</text>";
     }
     svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (H - m.b) + '" y2="' + (H - m.b) + '" stroke="var(--border)" stroke-width="1"/>';
-    const refs = chartHelpers.metricChartReferences({ target: target, threshold: bandEdge });
+    const refs = chartHelpers.metricChartReferences({ target: target });
+    for (const edge of bandEdges) refs.push({ v: edge, label: "Threshold", dash: "1 3" });
     const ly = refs.map((r) => y(r.v));
-    if (ly.length === 2 && Math.abs(ly[0] - ly[1]) < 26) { const mid = (ly[0] + ly[1]) / 2; const up = ly[0] <= ly[1] ? 0 : 1; ly[up] = mid - 13; ly[1 - up] = mid + 13; }
+    // Labels closer than 26 px form a cluster, spread 26 px apart around the cluster's middle.
+    const byHeight = refs.map((_, i) => i).sort((a, b) => ly[a] - ly[b]);
+    for (let start = 0; start < byHeight.length; ) {
+      let end = start + 1;
+      while (end < byHeight.length && ly[byHeight[end]] - ly[byHeight[end - 1]] < 26) end++;
+      const members = byHeight.slice(start, end);
+      if (members.length > 1) {
+        const mid = members.reduce((sum, i) => sum + ly[i], 0) / members.length;
+        members.forEach((i, k) => { ly[i] = mid + (k - (members.length - 1) / 2) * 26; });
+        // Keep the cluster's labels, and their values below them, inside the chart's height.
+        const lowest = Math.min(...members.map((i) => ly[i])), highest = Math.max(...members.map((i) => ly[i]));
+        const shift = lowest < 12 ? 12 - lowest : highest > H - 12 ? H - 12 - highest : 0;
+        for (const i of members) ly[i] += shift;
+      }
+      start = end;
+    }
     refs.forEach((r, i) => {
       svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y(r.v) + '" y2="' + y(r.v) + '" stroke="var(--ref)" stroke-width="1.5" stroke-dasharray="' + r.dash + '"/>';
       svg += '<text x="' + (W - m.r + 6) + '" y="' + (ly[i] - 1) + '" font-size="11" fill="var(--text-2)">' + r.label + "</text>";
@@ -1388,12 +1416,14 @@ const PAGE_SCRIPT = `
       const p = pts[i];
       xh.setAttribute("x1", x(i)); xh.setAttribute("x2", x(i)); xh.setAttribute("visibility", "visible");
       const ch = p.change_id && store.changes.get(p.change_id);
-      tip.replaceChildren(
+      // replaceChildren stringifies null, so empty parts are dropped here.
+      tip.replaceChildren(...[
         h("div", { class: "muted" }, "Pass #" + (i + 1) + (p.at ? " · " + when(p.at) : "") + (p.env ? " · " + p.env : "")),
         h("div", { class: "tv" }, fmt(p.value, st.unit)),
         isNum(target) ? h("div", { class: "sub" }, "Objective " + fmt(target, st.unit)) : null,
         ch ? h("div", { style: "margin-top:4px" }, ch.value.title) : p.label ? h("div", { style: "margin-top:4px" }, p.label) : null,
-        p.note ? h("div", { class: "muted" }, p.note) : null);
+        p.note ? h("div", { class: "muted" }, p.note) : null,
+      ].filter(Boolean));
       tip.style.display = "block";
       const tw = tip.offsetWidth;
       let left = x(i) + 12;
@@ -1419,25 +1449,8 @@ const PAGE_SCRIPT = `
   function triageBlockReason(changeId) {
     const ch = store.changes.get(changeId);
     if (!ch || ch.value.status !== "new") return "This change was already triaged.";
-    if (investigationBusy(changeId) || triageAnswerBusy(changeId)) return "An action for this change is still in flight.";
+    if (investigationBusy(changeId)) return "An action for this change is still in flight.";
     return null;
-  }
-  // The person may have just answered one of the change's triage tasks; wait for that
-  // answer to settle instead of triaging from the page under it.
-  function triageAnswerBusy(changeId) {
-    const tasks = mine("tasks", theWatch()).filter((t) => t.value.change_id === changeId);
-    const answering = [...actions.values()].some(
-      (a) => OPEN.includes(a.status) && a.action === "respond_to_task" && tasks.some((t) => t.id === (a.params || {}).task_id),
-    );
-    if (answering) return true;
-    for (const t of tasks) {
-      const q = taskQuestion(t.value);
-      if (busy.has(answerLock("resp:" + t.id + ":a", q)) || busy.has(answerLock("resp:" + t.id + ":save", q))) return true;
-    }
-    for (const pending of unresolvedAnswers.values()) {
-      if (pending && typeof pending === "object" && pending.taskId && tasks.some((t) => t.id === pending.taskId)) return true;
-    }
-    return false;
   }
   function changesCard(w) {
     const open = openChanges(w);
@@ -1483,51 +1496,9 @@ const PAGE_SCRIPT = `
   function investigate(ch) {
     if (ch.value.status !== "new") return;
     const key = "inv:" + ch.id;
-    return act(key, "investigate_change", { change_id: ch.id }, undefined, undefined, false, undefined, undefined);
+    return act(key, "investigate_change", { change_id: ch.id }, undefined, undefined, false, undefined);
   }
 
-  function adoptAnswer(t, question, response, doc) {
-    if (!doc.value.response && NEEDS.includes(doc.value.status)) return false;
-    const sent = sentAnswers.get(t.id);
-    if (sent && sent.question === question) sentAnswers.delete(t.id);
-    setLocal("tasks", doc);
-    if (doc.value.response && !sameAnswer(doc.value.response, response)) {
-      errs.set("resp:" + t.id, { question, message: "Someone already answered this." });
-      scheduleRender();
-    }
-    return true;
-  }
-  async function respondTask(t, decision, text) {
-    if (changeTriaged(t)) {
-      errs.set("resp:" + t.id, { message: "Its record was dismissed; the question was withdrawn." });
-      scheduleRender();
-      return;
-    }
-    const key = "resp:" + t.id;
-    const question = taskQuestion(t.value);
-    const response = { decision, text: text || "", answer_id: randomId("answer"), at: nowIso() };
-    const by = viewerName(); if (by) response.by = by;
-    // Request first (the host accepts an action only right after the click), then record the answer.
-    await act(key + ":a", "respond_to_task", { task_id: t.id, decision, text: text || "", asked_at: t.value.asked_at || "", answer_id: response.answer_id, question: questionDigest(question) }, undefined, async () => {
-      const current = live.tasks.get(t.id);
-      if (current && adoptAnswer(t, question, response, current)) return;
-      if (!current || taskQuestion(current.value) !== question) { questionChanged(t.id, question); return; }
-      sentAnswers.set(t.id, { question, response });
-      const draftKey = answerLock("resp-" + t.id, question);
-      if ((drafts[draftKey] || "") === (text || "")) drafts[draftKey] = "";
-      if (client.can("write")) await run(key, async () => {
-        let shortened = false;
-        await mutate("tasks", t.id, (v, doc) => {
-          return applyFirstAnswer(v, doc, question, response, {
-            adopt: (current) => adoptAnswer(t, question, response, current), questionOf: taskQuestion,
-            questionChanged: (current) => questionChanged(t.id, question, current), now: nowIso,
-            fit: (value) => { fitResponse(value); shortened = value.response.text !== response.text; },
-          });
-        });
-        if (shortened) { errs.set(key, { question, message: "The full answer was sent, but its saved copy was shortened to fit." }); scheduleRender(); }
-      }, "Sent to the agent, but saving your answer here failed: ", answerLock(key + ":save", question), question);
-    }, false, question);
-  }
 
   setInterval(scheduleRender, 60000); // keep "x minutes ago" fresh
   scheduleRender();
@@ -1557,11 +1528,9 @@ export const KPI_KEEPER_GUIDE = [
   "",
   "## Single-owner watch",
   "",
-  "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles answers without an owner or loop. `start_watch` conditionally sets `watching`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the watch, run passes or answer tasks. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers. Only the owner may replace its own ended loop.",
+  "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles the watch's actions without an owner or loop. `start_watch` conditionally sets `watching`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the watch or run passes. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers. Only the owner may replace its own ended loop.",
   "",
-  "This is agent-side guidance, not server-enforced: another editor's page records their answer briefly, and a page write after cleanup can remain. On refusal, remove a response only if its nonempty `response.answer_id` equals `params.answer_id`; use sys_space_records with `if_version`, re-read on conflict, and leave other responses alone. Report `done` that only the person who started the watch can answer from their own space session.",
-  "",
-  "If `owner_space_id` is set and differs from this space's ID, this watch was copied. Before handling an action, adopt it: never message the source loop; clear `series_timer_id` and `stall_timer_id` without calling sys_timer_cancel (they belong to the source). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note; a task whose worker belongs to the source becomes `blocked` with options to drive it here or leave it there. Conditionally set `owner_session_id` and `owner_space_id` to this session and space using `if_version`; if the stage was `watching`, set `paused` with agent `feedback` and a `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Resume starts this space's loop and timers; Pause or Stop need no source loop. For an answer without a local loop, the owner starts a paused loop and relays it without resuming work.",
+  "If `owner_space_id` is set and differs from this space's ID, this watch was copied. Before handling an action, adopt it: never message the source loop; omit `series_timer_id` and `stall_timer_id` from the record without calling sys_timer_cancel. First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note; a task whose worker belongs to the source becomes `blocked`, and this space's session asks whether to drive it here or leave it there. Conditionally set `owner_session_id` and `owner_space_id` to this session and space using `if_version`; if the stage was `watching`, set `paused` with agent `feedback` and a `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Resume starts this space's loop and timers; Pause or Stop need no source loop.",
   "",
   "## Flow",
   "",
@@ -1573,6 +1542,12 @@ export const KPI_KEEPER_GUIDE = [
   'Before go, the person can discard the KPI ("Pick a different KPI"). The page deletes the `watches` record, which deletes its changes, tasks and series, and sets the picked suggestion back to `saved`.',
   "",
   'A delayed `evaluate_watch` or `revise_plan` must not pull a running watch back into planning: after the ID and revision checks, re-read the stage and require a pre-start stage (`new`, `evaluating`, `planned` or `not_feasible`); otherwise change nothing and report `done`: "It is already running; pause or stop it first." Re-check the stage after any conditional-write conflict before retrying.',
+  "",
+  "## When an action fails",
+  "",
+  "- `evaluate_watch`: restore the stage it had before (`new`, or `not_feasible` for a re-check) and set `status_note` to the reason.",
+  "- `revise_plan`: leave the plan and its revision unchanged.",
+  "- `start_watch`: if the loop was not started, leave stage `planned` and omit the owner fields you wrote. If it runs, keep `watching` and set `status_note`.",
   "",
   "## Evaluating the KPI",
   "",
@@ -1590,33 +1565,33 @@ export const KPI_KEEPER_GUIDE = [
   "- `watches`: at most one record (rule `one_watch`); this is the watch. `metric`, `feasibility` and `plan` as above; `feedback` (kinds feedback, go and context from the person, agent from you; keep at most 50, trimming or shortening as needed to fit the whole serialized UTF-8 record within 26,624 bytes, leaving room in the 30,720-byte rule guard), `evidence` (sessions that motivated it), `status_note` (a one-line live status), `owner_session_id` and `owner_space_id`, `series_timer_id` (the pass timer) and `stall_timer_id` (the stall check's timer).",
   "- `suggestions`: candidate KPIs from `scan_kpis`. Set `status` explicitly: `open`, `picked`, `dismissed`, or `saved` (restored; does not count as open). At most 30 open and 100 total; delete the oldest dismissed before scanning, retaining the rest for deduplication.",
   "- `changes`: one record per detected change (never a second for a shift an open or `investigating` record already covers). Required fields: `watch_id`, `title`, `status`, `detected_at` (when), `value` and `previous` with `delta` (size and direction; the sign gives it), `causes` (at most 10 candidates found in the correlation window: kind `deploy`, `flag`, `traffic` or `other`, title, when, and short evidence), `findings`, `proposed_fix`, `session_id` (the investigation session), `updated_at`. `status` is `new` until triaged, `investigating` while a worker runs, then `explained`; `ignored` and `dismissed` are set only by the person's answer or the page's buttons. Triaging a change withdraws its open questions and approvals: the page hides them from Waiting on you and refuses to answer them, and nothing waits on a dismissed change. The Dismiss confirmation names the withdrawn count, informationally.",
-  "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. A `needs_input` task with options such as investigate, a known cause, or ignore is how the person triages. Link one to its change with `change_id`, and set `session_id` to the session doing the work.",
+  "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. A `needs_input` task whose triage worker asks the person to choose investigate, a known cause, or ignore is how the person triages. Link one to its change with `change_id`, and set `session_id` to the session doing the work.",
   "- `series`: exactly one per watch. `points` are the passes in order: `{at, value, label, env, note, change_id}`, where `env` says where the reading came from and `change_id` links a point to its change.",
   "",
   "In `changes`, `tasks` and `series`, `watch_id` is always the ID of the one `watches` record.",
   "",
   ...waitingOnPersonGuide({
     additionalWaitingClause: '; a `planned` watch shows "Plan waiting for your go"',
-    afterQuestionCheck: "After Go, the loop and worker repeat this check before acting. ",
     preStartAnswer:
-      "For a pre-start answer, require the matching `answer_id`, apply it directly to evaluation or the plan (bump the plan revision if changed), and move the task on without a loop. Re-read the watch before acting; if Go set an owner, follow the owner and loop rules. ",
-    legacyAnswerQualifier: "after Go when",
+      "Before Go, the space session asks pre-start questions itself and applies the answer to evaluation or the plan (bump the plan revision if changed). ",
   }),
   "## Running the watch",
   "",
   "1. On Go or Resume, the owning space session starts a child loop session (sys_session_create) and sets, in this session and not the loop, the pass timer (sys_timer_set, `seconds` = the plan's interval_s, `repeat` true; save the ID in `series_timer_id`) and the hourly stall check.",
   "2. Each pass: read the metric where it lives and append a point with `at`, `value`, `env` and a short `label`. If the read fails, record that in `status_note`, leave the series alone, and try again next pass; never fabricate or estimate a point.",
   "3. Run the plan's detection rule against the new point: outside the noise band, or SLO burn. Confirm a detection against the rule's repeat requirement before recording it. On a confirmed change, create one `changes` record: `detected_at`, `value`, `previous`, `delta`, and the candidate causes found in the correlation window (deploys, flag ramps, traffic shifts), one line of evidence each.",
-  '4. Create a `needs_input` task for the new change with options such as investigate, a known cause, or ignore. Triaging a change withdraws its open questions and approvals: when the loop sees an `ignored` or `dismissed` change, it marks that change\'s unanswered, `todo` and `running` tasks `skipped` with the reason "withdrawn: its change was dismissed", stops their workers, and never acts on an approval for it — a rollback or flag change above all. After creating or reopening a task linked to a change, re-read the change: if it is now triaged, mark the task `skipped` with the same reason.',
+  '4. Create a `needs_input` task for the new change and start a short triage worker (sys_session_create, a child of the loop, then sys_session_send with the change ID) that asks the person to choose investigate, a known cause, or ignore and sends the choice back to the loop, so the loop keeps running its passes while the question waits; set `session_id` on the task to that worker. Triaging a change withdraws its open questions and approvals: when the loop sees an `ignored` or `dismissed` change, it stops waiting for those answers, marks that change\'s unanswered, `todo` and `running` tasks `skipped` with the reason "withdrawn: its change was dismissed", stops their workers, and never acts on an approval for it — a rollback or flag change above all. After creating or reopening a task linked to a change, re-read the change: if it is now triaged, mark the task `skipped` with the same reason.',
   "5. Keep `status_note`, task statuses and `updated_at` current, so the page shows what is happening now.",
+  "",
+  "When the pass timer fires, the space session sends the loop a request for one pass, unless a pass is still running (the newest point or `status_note` shows it). If the loop has ended, the space session runs that pass itself under the measure_now rules, parents any triage worker it starts, and says so in `status_note`.",
   "",
   "## Investigating a change",
   "",
-  "The person picks which changes to investigate: a task's options, a free-text answer, or the change card's **Investigate** button. The space session relays the request to the loop, which starts the worker with sys_session_create as its own child (sys_session_create makes the caller the parent; sys_session_send reaches only direct children) and records the worker in the change's `session_id`. If the relay cannot be delivered, return the change to `new` and ask the person to Resume so a loop exists; never leave it `investigating` without a worker. The worker investigates read-only:",
+  "The person picks which changes to investigate: by answering the task's question, or with the change card's **Investigate** button. The space session relays the request to the loop, which starts the worker with sys_session_create as its own child (sys_session_create makes the caller the parent; sys_session_send reaches only direct children) and records the worker in the change's `session_id`. If the relay cannot be delivered, return the change to `new` and ask the person to Resume so a loop exists; never leave it `investigating` without a worker. The worker investigates read-only:",
   "",
   "1. Set the change `investigating` (with `if_version`; re-read on conflict), then investigate read-only: read the change sources in the correlation window, match candidate causes against the change's shape and timing, and record each with short evidence in `causes`.",
   "2. Write what was learned to `findings`, one line in `proposed_fix` when a next step is clear, and set `explained` with its evidence when the cause is established. If the cause cannot be established, say so in `findings` and ask the person.",
-  "3. A fix may be implemented and its pull request opened without another approval; drive it to merge-ready as review and CI allow. Merging, deploying, rolling back, changing a feature flag, and any change to shared, staging or production systems need a `needs_approval` task and the person's explicit answer.",
+  "3. A fix may be implemented and pushed to its branch. Opening its pull request needs the person's explicit approval first (a `needs_approval` task); once it is open, drive it to merge-ready as review and CI allow. Merging, deploying, rolling back, changing a feature flag, and any change to shared, staging or production systems need a `needs_approval` task and the person's explicit answer.",
   "4. After an approved fix or rollback, the next passes show whether the metric returned to its band; record that in `findings`.",
   "",
   "Never assert a cause without evidence, and never mark a change `ignored` or `dismissed` yourself; the person sets those.",
@@ -1647,12 +1622,14 @@ export const KPI_KEEPER_GUIDE = [
   "- Read a record right before replacing it, and retry on a conflict.",
   "- `series.points` holds at most 200 passes and the whole serialized UTF-8 series record must fit within 26,624 bytes plus rule-guard headroom. Thin the oldest passes the detection rule already cleared before each write, keeping the first and newest; shorten notes or labels if needed.",
   "- `changes` is capped at 12 `new` and 3 `investigating` records and 50 total. Before creating one, delete the oldest `explained`, `ignored` or `dismissed` records; keep recent ones for context.",
+  "- `tasks` is capped at 100 records. Before creating one, delete the oldest `done`, `failed` or `skipped` tasks until there is room. Never delete a `todo`, `running`, `needs_input`, `needs_approval` or `blocked` task; if no settled task is left, ask the person in the session instead of dropping work.",
+  "- The store refuses a record over 32,768 bytes (`value exceeds 32768 bytes`). A write under rules must also fit the 30,720-byte rule guard, or it fails with `This change is too large for a collection with rules`. Keep records within 26,624 bytes; on either error, shorten feedback, notes or labels and retry.",
 ].join("\n");
 
 export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
   html: KPI_KEEPER_HTML,
   sdk_version: 1,
-  capabilities: ["data.read", "data.write"],
+  capabilities: ["data.read", "data.write", "sessions.read"],
   collections: {
     [KPI_KEEPER_WATCHES_COLLECTION]: KPI_KEEPER_WATCH_SCHEMA,
     [KPI_KEEPER_SUGGESTIONS_COLLECTION]: KPI_KEEPER_SUGGESTION_SCHEMA,
@@ -1856,7 +1833,7 @@ export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
         'guide\'s "Checking for stalls" section says, so a stalled loop is noticed and restarted. The ' +
         'guide\'s "Running the watch" section describes the loop. The person approved the plan, not ' +
         "every step: merging, deploying, rolling back, feature-flag changes, and anything touching " +
-        "shared, staging or production systems need a `needs_approval` task and respond_to_task. Run " +
+        "shared, staging or production systems need a `needs_approval` task and an explicit approval question before it runs. Run " +
         "independent investigations in parallel through subagents or child sessions whenever you can. " +
         "Summary: what the loop does first. Ignore params.request_id.",
       params: {
@@ -1883,10 +1860,10 @@ export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
         "loop; a send refusal is not proof it ended. If sending says the loop is not this session's " +
         "child, do not change state or cancel timers; report the same owner-only message. `pause`: tell " +
         "the local loop, if any, to stop after its current step, then set stage `paused` and cancel both " +
-        "timers (sys_timer_cancel), clearing `series_timer_id` and `stall_timer_id`. `resume`: set stage " +
+        "timers (sys_timer_cancel), omitting `series_timer_id` and `stall_timer_id` from the record. `resume`: set stage " +
         "`watching` and continue the loop (start a new loop session if the old one ended), setting the " +
         "pass timer and stall check again. `stop`: stop the local loop if any, mark open tasks `skipped`, cancel both " +
-        "timers and clear their IDs, set stage `done`, and write `status_note` with the final state: the " +
+        "timers and omit their IDs from the record, set stage `done`, and write `status_note` with the final state: the " +
         "latest reading against the objective, open changes and any investigation or pull request still " +
         "in flight. Summary: the new state.",
       params: {
@@ -1924,12 +1901,11 @@ export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
         "conflict. Do not create the worker here: sys_session_create makes the caller the parent, and " +
         "sys_session_send reaches only this session's direct children. Relay instead: send the change " +
         "ID, params.question and a short instruction to the loop session with sys_session_send. The " +
-        "loop creates the worker session with sys_session_create (its own child, so its answers are " +
-        'reachable), investigates read-only as the guide\'s "Investigating a change" section says, and ' +
+        "loop creates the worker session with sys_session_create (its own child), investigates " +
+        'read-only as the guide\'s "Investigating a change" section says, and ' +
         "records the worker on the change. The worker writes `findings` and `proposed_fix` back with " +
-        "`if_version` and sets `explained` when the cause is established. Answers to the worker's tasks " +
-        "follow the owner-to-loop-to-worker route of respond_to_task, relayed to the loop's direct " +
-        "child. A fix pull request is allowed; merging, deploying, rolling back, feature-flag changes, " +
+        "`if_version` and sets `explained` when the cause is established. The worker asks the person in " +
+        "its own session when it needs them. Opening a fix pull request needs the person's explicit approval first (a `needs_approval` task); merging, deploying, rolling back, feature-flag changes, " +
         "and changing shared, staging or production systems need a `needs_approval` task. " +
         "params.question is extra context from the person: pass it through the relay. If it cannot be " +
         "delivered (the loop ended or refuses), return the change to `new` with `if_version` " +
@@ -1943,43 +1919,6 @@ export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
         properties: {
           change_id: id(100),
           question: text(1000),
-        },
-      },
-    },
-    {
-      name: "respond_to_task",
-      description:
-        "If `owner_space_id` is set and differs from this space, adopt as the guide says. Before Go, if stage is " +
-        "`new`, `evaluating`, `planned` or `not_feasible` and no `owner_session_id`, the receiving space " +
-        "session handles this answer itself; no owner or loop is required. Otherwise compare this session ID " +
-        "to owner_session_id and follow the guide's owner and child-loop checks. If the task's change is " +
-        "`ignored` or `dismissed`, do no work: report `done` that it was triaged and its questions withdrawn. If refused, do not " +
-        "act or cancel timers; remove only a response whose nonempty response.answer_id equals " +
-        "params.answer_id (`if_version`; re-read on conflict), and leave other responses alone. Then report `done` that " +
-        "only the person who started the watch can answer. Reject when one asked_at is present and the other is not, " +
-        "when both differ, or when a supplied question digest differs; with both timestamps absent, require " +
-        "params.question to match the digest in the guide. Leave the task waiting and report `done`. For pre-start, a missing " +
-        "params.answer_id means do not act. Before forwarding or acting, if the task waits without a response, " +
-        "write decision, text and answer_id via sys_space_records with `if_version` (SDK `ifVersion`); re-read on " +
-        "conflict. Act only if nonempty response.answer_id equals params.answer_id, or after Go a legacy response " +
-        "has no answer_id and its decision and text match. Otherwise report `done`: 'That question was already answered.' " +
-        "Re-read the watch; if Go set an owner, apply the owner checks and route through the loop. For pre-start " +
-        "apply the answer to the plan, bump its revision if changed, and move the task on; do not " +
-        "start watching. After Go send the task ID and answer to the loop session with sys_session_send, with " +
-        "asked_at, question and answer_id; the loop relays it to the worker; both recheck. Do not " +
-        "send directly to the task's session. If sending says it is not this session's child, apply the same ID-only " +
-        "cleanup and report. See guide for blocked task.",
-      params: {
-        type: "object",
-        additionalProperties: false,
-        required: ["task_id", "decision"],
-        properties: {
-          task_id: id(100),
-          asked_at: time,
-          question: text(64),
-          answer_id: id(100),
-          decision: oneOf("approve", "reject", "answer"),
-          text: text(4000),
         },
       },
     },

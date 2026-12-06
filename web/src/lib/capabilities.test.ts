@@ -195,6 +195,15 @@ describe("resolveServerInfo sandbox_providers", () => {
     },
   );
 
+  it.each([undefined, false, "true", true])(
+    "requires explicit ticket push support from the server (%s)",
+    async (value) => {
+      expect((await probe({ ticket_activity_push: value })).ticket_activity_push).toBe(
+        value === true,
+      );
+    },
+  );
+
   it.each([undefined, null, "", "manage", 2, true])(
     "defaults an absent or invalid public ceiling %s to Read",
     async (value) => {

@@ -157,7 +157,7 @@ def _build_app(
                     + (",automation_overlap_queue" if queue else "")
                     + (",session_timers" if timers else "")
                     + (",session_loops" if loops else "")
-                    + (",workflows" if workflows else "")
+                    + (",workflows" if workflows else ",-workflows")
                 )
             }
         ),

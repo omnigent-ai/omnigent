@@ -30,6 +30,7 @@ import {
   sessionPullRequestReads,
 } from "@/lib/pullRequestRecord";
 import { removalIncludes, removalPendingReason } from "@/pullRequestList/removalProgress";
+import { subAgentLinkingPullRequest } from "@/pullRequestList/subAgentPullRequests";
 import { listRemovalOf, unlinkPlan } from "@/pullRequestList/subAgentRemoval";
 import { useOwnsSessionTree } from "@/pullRequestList/useOwnsSessionTree";
 import { toast } from "sonner";
@@ -237,6 +238,7 @@ import {
 import { patchFileDiffs } from "@/lib/patchFileDiffs";
 import { useWarmSharedDiffWorkers } from "@/components/diff-review/sharedDiffWorkers";
 import { usePullRequestStackRead } from "@/pullRequestPage/usePullRequestStack";
+import { usePullRequestStackWarmup } from "@/pullRequestPage/usePullRequestStackWarmup";
 import { PullRequestStackScope } from "@/pullRequestPage/PullRequestStack";
 import { changedFilesTabCount } from "@/pullRequestPage/pullRequestSections";
 import { useShownChangesPair } from "@/pullRequestPage/useShownChangesPair";
@@ -394,7 +396,10 @@ import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestReadSession } from "@/newPullRequestPage/hooks/pullRequestReadSession";
 import { headerAccountFor } from "@/pullRequestPage/PullRequestAccountTrigger";
-import { SessionFreePullRequestState } from "./SessionFreePullRequestState";
+import {
+  SessionFreePullRequestState,
+  subAgentPullRequestTitle,
+} from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
 
 // Upstream's pull request page imports these from the panel.
@@ -1653,12 +1658,11 @@ export type PullRequestTabsMode =
       kind: "overview";
       /**
        * `background`: behind the overview, as a browser's ⌘-click opens a link; `foreground`:
-       * in its own tab in front, as ⇧⌘-click does. `linkedCount`: how many PRs the list shows
-       * for the session, live or stored, or its branch's alone.
+       * in its own tab in front, as ⇧⌘-click does.
        */
       onOpenPullRequest: (
         url: string,
-        options?: { background?: boolean; foreground?: true; linkedCount?: number },
+        options?: { background?: boolean; foreground?: true },
       ) => void;
     }
   | {
@@ -1972,6 +1976,14 @@ export function PullRequestPanel({
   const openable = subAgentView?.merge.prs ?? cachedSubAgents?.prs ?? linked;
   // Resolving: the PR's sub-agent reads haven't answered, so it is neither linked nor unlinked yet.
   const openResolving = openNeeded && !!subAgentView && !subAgentView.settled;
+  // A PR only a sub-agent links: this session's host won't read it, so the panel points there.
+  const linkingSubAgent =
+    pageV2 && selected
+      ? subAgentLinkingPullRequest(
+          subAgentView?.merge.sources ?? cachedSubAgents?.sources,
+          selected,
+        )
+      : null;
   const associations: Associations | undefined =
     linked === undefined
       ? live
@@ -2097,15 +2109,25 @@ export function PullRequestPanel({
   // A stack member shows here where this view shows any PR, or where it's linked to the session.
   const stackSelection = useRef({ prs, managesSessionLinks });
   stackSelection.current = { prs, managesSessionLinks };
+  const showsStackMember = useCallback((url: string) => {
+    const { prs: linkedPrs, managesSessionLinks: linkedOnly } = stackSelection.current;
+    return !linkedOnly || linkedPrs.some((pr) => pr.url === url);
+  }, []);
+  // Reading ahead follows the links as they change, so a PR linked later is read and one
+  // unlinked stops being read through this session.
+  const linkedUrls = prs.map((pr) => pr.url).join("\n");
+  const readsStackMemberAhead = useMemo(() => {
+    const linkedSet = new Set(linkedUrls.split("\n"));
+    return (url: string) => !managesSessionLinks || linkedSet.has(url);
+  }, [linkedUrls, managesSessionLinks]);
   // Moving through a stack keeps the tab open, so Changes shows the next PR's changes.
   const selectStackPullRequest = useCallback(
     (url: string) => {
-      const { prs: linkedPrs, managesSessionLinks: linkedOnly } = stackSelection.current;
-      if (linkedOnly && !linkedPrs.some((pr) => pr.url === url)) return false;
+      if (!showsStackMember(url)) return false;
       updateView({ selected: url, commit: undefined, file: undefined });
       return true;
     },
-    [updateView],
+    [updateView, showsStackMember],
   );
   shownDetailsRef.current = {
     singlePullRequest: prs.length <= 1,
@@ -2609,6 +2631,12 @@ export function PullRequestPanel({
               <span>You need edit access to link pull requests to this session.</span>
             )}
           </PanelMessage>
+        ) : !showsList && linkingSubAgent && selected ? (
+          <SessionFreePullRequestState
+            linkingSession={linkingSubAgent}
+            title={subAgentPullRequestTitle(linkingSubAgent)}
+            githubUrl={selected}
+          />
         ) : showsList ? (
           <PullRequestListLayout
             conversationId={conversationId}
@@ -2637,7 +2665,6 @@ export function PullRequestPanel({
                 tabsMode.onOpenPullRequest(prUrl, {
                   background: intent === "background",
                   ...(intent === "foreground" ? { foreground: true as const } : {}),
-                  linkedCount: listSource.length,
                 });
                 return;
               }
@@ -2680,6 +2707,7 @@ export function PullRequestPanel({
               onOpenInNewTab={tabsMode?.kind === "pull" ? tabsMode.onOpenInNewTab : undefined}
               storedPr={detailsStoredPr}
               selectStackPullRequest={selectStackPullRequest}
+              readsStackMemberAhead={readsStackMemberAhead}
               notSynced={notSynced && !selectedPr}
               showHeading={!inMobileDrawer && !showTrackingControls}
               refreshButton={!inMobileDrawer && !showTrackingControls ? refreshButton : undefined}
@@ -2894,6 +2922,7 @@ export function PullRequestPanelDetails({
   preview,
   requestedPrUrl,
   selectStackPullRequest = CANNOT_SELECT_IN_PLACE,
+  readsStackMemberAhead = CANNOT_SELECT_IN_PLACE,
 }: {
   conversationId: string;
   info: ReturnType<typeof usePullRequestInfo>;
@@ -2927,7 +2956,8 @@ export function PullRequestPanelDetails({
   onOpenInNewTab?: (target: PullRequestNewTabTarget, options: { background: boolean }) => void;
   /** Show another PR of this one's stack in this view; false when it can't show there. */
   selectStackPullRequest?: (url: string) => boolean;
-  /** Where another PR of the stack reads, to read it ahead there; this view's own by default. */
+  /** Whether another PR of the stack shows here, through this view's session, so it's read ahead. */
+  readsStackMemberAhead?: (url: string) => boolean;
 }) {
   const baseRef = info.data?.base_ref ?? undefined;
   const prUrl = info.data?.selected_pr_url;
@@ -2989,7 +3019,18 @@ export function PullRequestPanelDetails({
   const mobile = useIsMobileViewport();
   // The diff's highlighting workers start now, so opening Changes finds them ready.
   useWarmSharedDiffWorkers();
-  const shownStack = readStack;
+  // The rest of the stack is read ahead, so moving to another member shows it at once.
+  const readAhead = usePullRequestStackWarmup({
+    stack: readStack,
+    conversationId,
+    active: active && !!layout,
+    readable: readsStackMemberAhead,
+  });
+  // The stack's rows move a member's reads ahead while the user rests on one.
+  const shownStack = useMemo(
+    () => (readStack ? { ...readStack, readAhead } : readStack),
+    [readStack, readAhead],
+  );
   // On the new page, a stacked PR's Changes can show only its own changes since its parent.
   const refetchInfo = info.refetch;
   const reloadPullRequest = useCallback(async () => {

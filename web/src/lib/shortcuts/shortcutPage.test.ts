@@ -28,11 +28,12 @@ const CONTEXT_FLAGS = Object.keys({
   contentSearch: true,
   grids: true,
   splitTerminal: true,
+  panesView: true,
   siblingSessions: true,
   desktopCommands: true,
 } satisfies Record<keyof ShortcutPageContext, true>) as (keyof ShortcutPageContext)[];
 
-/** Every combination of the context flags: 2^12 contexts. */
+/** Every combination of the context flags: 2^13 contexts. */
 function everyContext(): ShortcutPageContext[] {
   return Array.from({ length: 1 << CONTEXT_FLAGS.length }, (_, bits) =>
     Object.fromEntries(CONTEXT_FLAGS.map((flag, index) => [flag, (bits & (1 << index)) !== 0])),
@@ -110,7 +111,7 @@ describe("shortcutPageGroups against the recorded rows", () => {
     { platform: "other platforms", mac: false },
   ])("lists exactly the recorded rows in every context on $platform", ({ mac }) => {
     const pages = everyPage(mac);
-    expect(pages).toHaveLength(4096);
+    expect(pages).toHaveLength(8192);
     // One assertion per kind of failure: per-context expects dominate the run time.
     const missingKeys = new Set<string>();
     const differing = pages.flatMap(({ context, groups }) => {
@@ -139,6 +140,7 @@ const BROWSER_TAB: ShortcutPageContext = {
   contentSearch: false,
   grids: false,
   splitTerminal: false,
+  panesView: false,
   siblingSessions: false,
   desktopCommands: false,
 };
@@ -212,7 +214,7 @@ describe("shortcutPageGroups", () => {
 describe("rows the registry binds", () => {
   it("are every row, each under its binding's group with its label here", () => {
     const titles = new Map(SHORTCUT_GROUPS.map((group) => [group.id, group.title]));
-    // One assertion at the end: per-row expects across 4,096 contexts dominate the run time.
+    // One assertion at the end: per-row expects across 8,192 contexts dominate the run time.
     const mismatches = new Set<string>();
     for (const { context, groups } of everyPage(true)) {
       for (const group of groups) {

@@ -358,9 +358,12 @@ button.chip:hover { background: var(--line); }
 .track-dot[data-s='blocked'] { background: var(--blocked); }
 .track-dot[data-s='na'] { background: none; border: 1.5px dashed var(--line); width: 8px; height: 8px; }
 .track-stage[data-empty='true'] .track-dots::before { content: ''; display: block; width: 100%; height: 0; border-top: 1.5px dashed var(--line); }
+.track-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 6px; padding: 0; list-style: none; font-size: 11px; color: var(--muted); }
+.track-legend li { display: flex; align-items: center; gap: 5px; }
 @keyframes now { 50% { box-shadow: 0 0 0 4px var(--state-soft, var(--active-soft)); } }
 .task-sessions { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
 .task-sessions .session-link { font-weight: 500; font-size: 13px; }
+.task-session { display: inline-flex; align-items: center; gap: 8px; }
 .others { margin-top: 16px; }
 .others summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 .others-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; }
@@ -1369,7 +1372,10 @@ ${SPACE_KIT_HELPERS}
     var watched = sessions.filter(function (session) { return session.why; });
     var quiet = sessions.filter(function (session) { return !session.why; });
     var box = document.createDocumentFragment();
-    if (quiet.length) box.appendChild(el('div', { class: 'task-sessions' }, quiet.map(sessionLink)));
+    // Every session that is not watched still gets Answer when Omnigent reports it waiting.
+    if (quiet.length) box.appendChild(el('div', { class: 'task-sessions' }, quiet.map(function (session) {
+      return el('span', { class: 'task-session' }, [sessionLink(session), answerButton(session.id)]);
+    })));
     if (watched.length) {
       box.appendChild(el('div', { class: 'block-label', text: 'Keep an eye on' }));
       box.appendChild(el('div', { class: 'watch' }, watched.map(sessionCard)));
@@ -1503,7 +1509,7 @@ ${SPACE_KIT_HELPERS}
     $('others').hidden = list.length === 0;
     $('others-count').textContent = list.length === 1 ? '1 other session' : list.length + ' other sessions';
     $('others-list').replaceChildren.apply($('others-list'), list.map(function (session) {
-      return el('li', {}, [sessionLink(session), session.other ? el('span', { class: 'session-meta', text: plain(session.other) }) : null]);
+      return el('li', {}, [sessionLink(session), answerButton(session.id), session.other ? el('span', { class: 'session-meta', text: plain(session.other) }) : null]);
     }));
   }
 
@@ -1782,7 +1788,8 @@ ${SPACE_KIT_HELPERS}
     radarLoaded = true;
     if (preview && !radarDoc && !previewSeeded && snapshot.status === 'live') seedPreview();
     var value = radar();
-    if (value && !$('window').dataset.touched) $('window').value = String([1, 3, 7, 14].indexOf(value.window_days) !== -1 ? value.window_days : 3);
+    // Show the radar's own range when the select offers it; otherwise fall back to the default.
+    if (value && !$('window').dataset.touched) { var days = String(value.window_days); $('window').value = Array.prototype.some.call($('window').options, function (option) { return option.value === days; }) ? days : '3'; }
     schedule();
   }
   function onLayout(snapshot) {
@@ -1927,6 +1934,7 @@ const KIT_BODY = `
           <option value="3" selected>3 days</option>
           <option value="7">7 days</option>
           <option value="14">14 days</option>
+          <option value="30">30 days</option>
         </select>
       </label>
       <button type="button" id="scan" class="primary" data-omnigent-requires="action" hidden>Rescan</button>
@@ -1963,6 +1971,13 @@ const KIT_BODY = `
       <div id="why-hidden" class="why-hidden" hidden></div>
       <p id="next-empty" class="next-empty" hidden>Nothing needs you right now. Next up shows a step only when your past work says it is due and you will want it.</p>
     </section>
+    <ul id="track-legend" class="track-legend" aria-label="What the dots on each track mean">
+      <li><i class="track-dot" data-s="done" aria-hidden="true"></i>Done</li>
+      <li><i class="track-dot" data-s="current" aria-hidden="true"></i>Now</li>
+      <li><i class="track-dot" data-s="blocked" aria-hidden="true"></i>Blocked</li>
+      <li><i class="track-dot" data-s="todo" aria-hidden="true"></i>To do</li>
+      <li><i class="track-dot" data-s="na" aria-hidden="true"></i>Not needed</li>
+    </ul>
     <div id="view" class="view"></div>
     <section id="shipped" class="shipped" hidden>
       <h2>Shipped recently</h2>
@@ -2155,7 +2170,7 @@ export const WHERE_WAS_I_GUIDE = [
   "1. Read the `layout` record, and the `render_reports` record for the published revision from `sys_space_get`. If it says `failed`, restore the previous look first (Restoring).",
   "2. List sessions with `sys_session_list` (visibility `mine`). Rows are ordered by creation, not activity: read at most 4 pages with `cursor` and keep the sessions whose `last_activity_at` (Unix seconds) is within `window_days`, at most 30, most recent first. When pages remain, set `sessions_unchecked`. Skip this space session and sessions you started for its next steps.",
   "3. For each kept session read a little: title and status, then its journal with `sys_journal_read` when available, else `sys_session_get_history` limited to its last few items. Never read whole transcripts. On a rescan, read again only sessions active since `scanned_at`.",
-  "4. Coverage first: every kept session goes in `sessions`, under a task or with `other`. Another space's session (its first message says it is a space session, or it carries a space's actions) is `other` (\"a space session\"), not evidence of a change: ignore its hides, and use its step failures only when it worked on the same change's code. A change the viewer is actively working on must never be missing; when unsure whether a session is a change, make it a task.",
+  "4. Coverage first: every session the scan kept (at most 30 in a scan, the most recent active first) goes in `sessions`, under a task or with `other`. Another space's session (its first message says it is a space session, or it carries a space's actions) is `other` (\"a space session\"), not evidence of a change: ignore its hides, and use its step failures only when it worked on the same change's code. A change the viewer is actively working on must never be missing; when unsure whether a session is a change, make it a task.",
   "5. Place each task on its track from evidence: commits and pushes, a PR opened, review comments, CI runs, merges, deploys, flag ramps, metric checks, an impact write-up. Several sessions about one change are one task; link tasks that wait on each other with `depends_on`.",
   "6. Update the patterns record and choose next steps (Patterns, Next up). Leave out steps in `dismissed`; drop steps whose `step_runs` say done.",
   "7. Keep the IDs of tasks and next steps that are still the same thing, so the page moves them instead of redrawing, and keep a finished task as `done` for one more scan.",

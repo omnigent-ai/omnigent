@@ -37,8 +37,10 @@ from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 AS_ALICE = {"X-Forwarded-Email": ALICE}
 AS_BOB = {"X-Forwarded-Email": BOB}
 OPT_IN = ("PUT", "/v1/projects/{project_id}/factory")
+# Cleanup stays available with flags off; lifecycle tests cover its separate gate.
+CLEANUP = ("POST", "/v1/projects/{project_id}/tickets:delete-all")
 # Every other table a Factory route could touch while gated off.
-GATED_TABLES = (*FACTORY_TABLES, "beta_factory_", "factory_seen")
+GATED_TABLES = (*FACTORY_TABLES, "beta_factory_", "factory_seen", "files")
 
 
 @pytest_asyncio.fixture
@@ -121,6 +123,8 @@ async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db
     routes = _factory_routes(app)
     assert OPT_IN in routes and len(routes) >= 5
     for method, path in routes:
+        if (method, path) == CLEANUP:
+            continue
         with recorded_statements(db_uri) as statements:
             response = await client.request(
                 method, _url(path, project_id), json={}, headers=AS_ALICE
@@ -139,7 +143,7 @@ async def test_a_project_that_has_not_turned_factory_on_reads_only_its_own_row(
     _share(db_uri, project_id, LEVEL_EDIT)
     provider.calls.clear()
     for method, path in _factory_routes(app):
-        if "{project_id}" not in path or (method, path) == OPT_IN:
+        if "{project_id}" not in path or (method, path) in (OPT_IN, CLEANUP):
             continue
         for headers in (AS_ALICE, AS_BOB):
             with recorded_statements(db_uri) as statements:
@@ -325,6 +329,62 @@ async def test_an_editor_edits_stages_and_their_tickets_move_with_them(
     assert (await client.put(url, json=stranded, headers=AS_ALICE)).status_code == 400
     duplicate = {"stages": [{"id": "a", "name": "A"}, {"id": "a", "name": "B"}]}
     assert (await client.put(url, json=duplicate, headers=AS_ALICE)).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_end_stages_and_outcomes_round_trip_and_an_edit_leaving_them_out_keeps_them(
+    server: Any, db_uri: str
+) -> None:
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}/factory/stages"
+    names = [("open", "Open"), ("review", "Review"), ("merged", "Merged"), ("dropped", "Dropped")]
+    plain = [{"id": stage_id, "name": name} for stage_id, name in names]
+    ended = [
+        *plain[:2],
+        {**plain[2], "is_complete": True, "outcome": "done"},
+        {**plain[3], "is_complete": True, "outcome": "cancelled"},
+    ]
+    moves = {"in_progress": "open", "done": "merged"}
+    edited = await client.put(url, json={"stages": ended, "moves": moves}, headers=AS_ALICE)
+    assert edited.status_code == 200, edited.text
+    outcomes = [(stage["id"], stage["outcome"]) for stage in edited.json()["stages"]]
+    assert outcomes == [
+        ("open", None),
+        ("review", None),
+        ("merged", "done"),
+        ("dropped", "cancelled"),
+    ]
+    # Fields left out, an older server's positional flags, or null outcomes keep them all.
+    positional = [{**stage, "is_complete": stage["id"] == "dropped"} for stage in plain]
+    nulls = [{**stage, "outcome": None} for stage in ended]
+    for stages in (plain, positional, nulls):
+        kept = await client.put(url, json={"stages": stages}, headers=AS_ALICE)
+        assert kept.status_code == 200, kept.text
+        assert kept.json() == edited.json()
+    view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)).json()
+    assert view["stages"] == edited.json()
+    misplaced = {"stages": [*plain, {"id": "qa", "name": "QA"}]}
+    refused = await client.put(url, json=misplaced, headers=AS_ALICE)
+    assert refused.status_code == 400
+    assert "end stages must come after every active stage" in refused.text
+    # A ticket moved into an end stage reads with when it finished, and lists by it.
+    tickets_url = f"/v1/projects/{project_id}/tickets"
+    filed = await client.post(tickets_url, json={"title": "Ship it"}, headers=AS_ALICE)
+    ticket_id = filed.json()["id"]
+    assert filed.json()["completed_at"] is None
+    await client.patch(
+        f"{tickets_url}/{ticket_id}", json={"stage_id": "dropped"}, headers=AS_ALICE
+    )
+    read = (await client.get(f"{tickets_url}/{ticket_id}", headers=AS_ALICE)).json()
+    assert isinstance(read["completed_at"], int)
+    since = read["completed_at"]
+    listed = await client.get(tickets_url, params={"completed_since": since}, headers=AS_ALICE)
+    assert [(row["id"], row["completed_at"]) for row in listed.json()["data"]] == [
+        (ticket_id, since)
+    ]
+    later = await client.get(tickets_url, params={"completed_since": since + 1}, headers=AS_ALICE)
+    assert later.json()["data"] == []
 
 
 def _actor() -> Any:
@@ -673,3 +733,16 @@ async def test_agent_write_guard_bounds_grant_pages_and_fails_closed(
     monkeypatch.setattr(provider, "grants", grants)
     assert app.state.factory.shares_input(ALICE, session) is (ending != "complete")
     assert calls == [None, "1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features,supported", [("", False), ("factory", True)])
+async def test_event_paging_capability_requires_no_factory_queries(
+    server: Any, db_uri: str, features: str, supported: bool
+) -> None:
+    client, _provider, _app = await server(features)
+    with recorded_statements(db_uri) as statements:
+        response = await client.get("/v1/info", headers=AS_BOB)
+    assert response.status_code == 200
+    assert response.json()["factory_ticket_events_newest_first"] is supported
+    assert _counted(statements) == []

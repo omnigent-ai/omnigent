@@ -474,12 +474,20 @@ def _list_page_without_side_chats(
     """
     page = read_page(limit)
     visible = _without_side_chats(page.data)
+    read_limit = limit
     for _ in range(_SIDE_CHAT_PAGE_REREADS if allow_reread else 0):
         if not page.has_more or len(visible) >= limit:
             break
         # Room for exactly the side chats seen so far, so the wider read holds at
         # most ``limit`` visible rows unless rows changed in between.
-        wider = read_page(limit + len(page.data) - len(visible))
+        wider_limit = limit + len(page.data) - len(visible)
+        if wider_limit <= read_limit:
+            # A short page with ``has_more`` is not always side chats — a budgeted
+            # search can stop early — and a read at the same range only repeats
+            # the last one.
+            break
+        wider = read_page(wider_limit)
+        read_limit = wider_limit
         wider_visible = _without_side_chats(wider.data)
         if len(wider_visible) > limit:
             break
@@ -3378,7 +3386,9 @@ def register_core_routes(
             )
             # In-memory lookup — no I/O, so batching avoids re-acquiring
             # the index's lock per row but otherwise has no DB cost.
-            pending_counts = pending_elicitations.counts_for(conv_ids)
+            pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
+                conv_ids
+            )
             pull_requests = _pull_requests_from_summaries(batch.pull_request_summaries)
             # Settle orphaned running/waiting rows only after stale heartbeats
             # and a missing local cache entry justify a cross-replica probe.
@@ -3411,6 +3421,7 @@ def register_core_routes(
                         user_is_admin=user_is_admin,
                         permissions_enabled=permission_store is not None,
                         pending_count=pending_counts.get(conv.id, 0),
+                        pending_revision=pending_revisions.get(conv.id, 0),
                         child_session_ids=child_ids_by_parent[conv.id],
                         comments_fingerprint=comments_fingerprints.get(conv.id),
                         pull_request=pull_requests.get(conv.id, (None, None))[0],
@@ -3644,7 +3655,7 @@ def register_core_routes(
             _pull_requests_for(conv_ids),
         )
         agent_names_by_id, harnesses_by_id = agent_metadata
-        pending_counts = pending_elicitations.counts_for(conv_ids)
+        pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(conv_ids)
         items = [
             _build_session_list_item(
                 conv,
@@ -3656,6 +3667,7 @@ def register_core_routes(
                 permissions_enabled=permission_store is not None,
                 project_level=project_levels.get(conv.id),
                 pending_count=pending_counts.get(conv.id, 0),
+                pending_revision=pending_revisions.get(conv.id, 0),
                 child_session_ids=child_ids_by_parent[conv.id],
                 comments_fingerprint=comments_fingerprints.get(conv.id),
                 pull_request=pull_requests.get(conv.id, (None, None))[0],
@@ -3709,6 +3721,11 @@ def register_core_routes(
           when a watched session is newly shared with the user (its row
           may be unchanged, so list membership must be re-read), and
           ``{"type": "heartbeat"}`` when idle.
+
+        Optional feature extensions accept additional watch fields. Factory accepts
+        ``tickets: [{project_id, ticket_id}]`` (at most ten); omitted preserves it,
+        an empty list clears it. It emits ``ticket_activity`` with a position or
+        ``ticket_removed`` without one, rechecking access on every scan.
 
         Watched-row freshness is pull-based — each interval the server
         re-reads the watched ids (the same read ``GET /v1/sessions`` does)
@@ -3772,6 +3789,40 @@ def register_core_routes(
             await websocket.send_text(json.dumps(frame))
             last_send_monotonic = time.monotonic()
 
+        from omnigent.server.session_updates_extensions import SessionUpdatesExtension
+
+        extension_factory = getattr(websocket.app.state, "session_updates_extension", None)
+        extension: SessionUpdatesExtension | None = None
+        extension_ready = asyncio.Event()
+
+        async def _emit_extension(*, snapshot: bool = False) -> None:
+            if extension is None:
+                return
+            try:
+                async with contextlib.aclosing(extension.frames(snapshot=snapshot)) as frames:
+                    async for frame in frames:
+                        await _send(frame)
+            except WebSocketDisconnect:
+                raise
+            except Exception:
+                _logger.warning("session-updates extension read failed; retrying", exc_info=True)
+
+        async def _extension_wakes() -> None:
+            await extension_ready.wait()
+            assert extension is not None
+            while True:
+                try:
+                    await extension.wait()
+                    async with emit_lock:
+                        await _emit_extension()
+                except WebSocketDisconnect:
+                    raise
+                except Exception:
+                    _logger.warning(
+                        "session-updates extension wake failed; retrying", exc_info=True
+                    )
+                    await asyncio.sleep(1)
+
         async def _emit_snapshot() -> None:
             """Send a full snapshot for the current watch-set and reset the
             diff baseline to it."""
@@ -3807,7 +3858,7 @@ def register_core_routes(
 
         async def _reader() -> None:
             """Apply incoming watch-set updates and snapshot each one."""
-            nonlocal watched
+            nonlocal watched, extension
             while True:
                 raw = await websocket.receive_text()
                 try:
@@ -3862,6 +3913,17 @@ def register_core_routes(
                         for stale in [cid for cid in last_sent if cid not in watched_set]:
                             del last_sent[stale]
                         await _emit_snapshot()
+                        if extension is None and extension_factory is not None:
+                            try:
+                                extension = extension_factory(websocket, user_id, msg)
+                                if extension is not None:
+                                    extension_ready.set()
+                            except Exception:
+                                _logger.warning(
+                                    "session-updates extension unavailable", exc_info=True
+                                )
+                        if extension is not None and extension.watch(msg):
+                            await _emit_extension(snapshot=True)
 
         async def _ticker() -> None:
             """Emit deltas / heartbeats on a fixed interval."""
@@ -3889,6 +3951,7 @@ def register_core_routes(
                             "session-updates delta tick failed; retrying next interval",
                             exc_info=True,
                         )
+                    await _emit_extension()
 
         async def _discovery() -> None:
             """Push sessions newly made accessible to this user — created,
@@ -3962,9 +4025,11 @@ def register_core_routes(
         reader_task = asyncio.create_task(_reader(), name="session-updates-reader")
         ticker_task = asyncio.create_task(_ticker(), name="session-updates-ticker")
         discovery_task = asyncio.create_task(_discovery(), name="session-updates-discovery")
+        extension_task = asyncio.create_task(_extension_wakes(), name="session-updates-extension")
+        tasks = {reader_task, ticker_task, discovery_task, extension_task}
         try:
             done, pending = await asyncio.wait(
-                {reader_task, ticker_task, discovery_task},
+                tasks,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for task in pending:
@@ -3982,6 +4047,11 @@ def register_core_routes(
                         extra=debug_event("session_updates", phase="error"),
                     )
         finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if extension is not None:
+                extension.close()
             _logger.info(
                 "session-updates stream disconnected",
                 extra=debug_event("session_updates", phase="disconnected"),

@@ -17,6 +17,8 @@ from collections.abc import Callable, Iterable, Sequence
 from types import SimpleNamespace
 from typing import Any
 
+from sqlalchemy.orm import Session
+
 from omnigent.entities import Project
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
@@ -101,6 +103,14 @@ class SharingPolicyProvider:
             return level
         return self._project_level(level, factory_sharing_mode(self._state))
 
+    def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
+        """Keep administrative sharing caps when cleanup ignores feature rollout flags."""
+        reader = getattr(self.inner, "cleanup_level", self.inner.level)
+        level = reader(project, user_id)
+        if project.user_id == user_id:
+            return level
+        return self._project_level(level, factory_sharing_mode(self._state))
+
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF:
@@ -149,7 +159,7 @@ class SharingPolicyProvider:
         }
         if mode == SharingMode.RESTRICTED_READ_ONLY and levels:
             found = (
-                self._conversations.get_conversations(list(levels))
+                self._conversations.get_conversations(list(levels), label_keys=())
                 if self._conversations is not None
                 else {}
             )
@@ -167,3 +177,8 @@ class SharingPolicyProvider:
 
     def on_project_deleted(self, project: Project) -> None:
         self.inner.on_project_deleted(project)
+
+    def cleanup_project_grants(self, project: Project, *, session: Session) -> bool:
+        """Forward cleanup without consulting access levels or rollout flags."""
+        cleanup = getattr(self.inner, "cleanup_project_grants", None)
+        return True if cleanup is None else cleanup(project, session=session)

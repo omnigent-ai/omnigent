@@ -9,7 +9,9 @@ The project's Lead is the identity with the reserved id :data:`LEAD_IDENTITY_UUI
 shown in the API as :data:`LEAD_IDENTITY_ID`, so the primary key allows one per
 project. The store keeps the data rules: name and size limits, the override
 allowlist, and the owner-only rules, checked against the locked project row.
-Callers check the levels below the owner before calling it.
+Callers check the levels below the owner before calling it. The first reviewer stays
+in a scalar setting; extra reviewers are bound to it in a separate setting and must
+be roles created by people, so older servers also protect them from agent edits.
 """
 
 from __future__ import annotations
@@ -17,16 +19,26 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from sqlalchemy import delete, select
+from sqlalchemy import LargeBinary, delete, select, type_coerce
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
-from omnigent.db.db_models import SqlProject, SqlProjectIdentity, current_workspace_id
+from omnigent.db.db_models import (
+    SqlProject,
+    SqlProjectIdentity,
+    current_workspace_id,
+)
+from omnigent.db.envelope import EnvelopedText, EnvelopeSizeError, open_text_envelopes
+from omnigent.db.envelope_rows import (
+    flush_envelope_rows,
+    get_envelope_row,
+    select_envelope_rows,
+)
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     get_or_create_engine,
@@ -35,6 +47,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.redaction import log_stored_redactions, scan_text
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.ticket_store import DELETE_BATCH, Page, parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -46,13 +59,18 @@ LEAD_IDENTITY_UUID = "00000000000000000000000000000001"
 #: The Lead's id in the API, kept from earlier releases so stored links stay valid.
 LEAD_IDENTITY_ID = "orchestrator"
 LEAD_NAME = "Lead"
-#: Factory settings naming identities: the one that receives routed events, the one
-#: that reviews the project's work, and the retired ones
+#: Factory settings naming identities: the one that receives routed events, the ones
+#: that review the project's work, and the retired ones
 #: (``{identity_id: {"retired_at": ..., "reason": ...}}``).
 ROUTER_SETTING = "router_identity"
-#: The identity whose sessions sign off changes for the owner (``approved``), chosen
-#: by the owner in person; its name and instructions are the owner's to change.
+#: The identities whose sessions sign off changes for the owner (``approved``), chosen
+#: by the owner in person; their names and instructions are the owner's to change.
+#: The first reviewer stays a scalar id so older servers keep recognizing it.
 REVIEWER_SETTING = "reviewer_identity"
+#: Other reviewers, bound to the first: {"first": identity_id, "ids": [identity_id, ...]}.
+EXTRA_REVIEWERS_SETTING = "extra_reviewer_identities"
+#: Most identities a project may name as its reviewers.
+REVIEWER_IDENTITY_MAX = 5
 RETIRED_SETTING = "retired_roles"
 RETIRE_REASON_MAX_CHARS = 200
 #: Most identities a project may define besides its Lead, retired ones included.
@@ -260,15 +278,13 @@ def _require_attributable(project: SqlProject, actor_user_id: str | None) -> Non
 
 
 def protected_identities(settings: Mapping[str, Any]) -> dict[str, str]:
-    """Identities agents cannot edit: the Lead, router and Reviewer, by stored id."""
+    """Identities agents cannot edit: the Lead, the router and every reviewer, by stored id."""
     protected = {LEAD_IDENTITY_UUID: "the Lead"}
-    for key, role in (
-        (ROUTER_SETTING, "the identity that receives the project's routed events"),
-        (REVIEWER_SETTING, "the project's Reviewer"),
-    ):
-        chosen = settings.get(key)
-        if isinstance(chosen, str):
-            protected.setdefault(chosen, role)
+    router = settings.get(ROUTER_SETTING)
+    if isinstance(router, str):
+        protected.setdefault(router, "the identity that receives the project's routed events")
+    for reviewer in reviewer_identities(settings):
+        protected.setdefault(reviewer, "one of the project's reviewers")
     return protected
 
 
@@ -310,18 +326,109 @@ def effective_router(settings: Mapping[str, Any], identity_ids: list[str]) -> st
     return present[0] if present else None
 
 
-def reviewer_identity(settings: Mapping[str, Any]) -> str | None:
-    """The identity the owner chose to review the project's changes, if any."""
-    chosen = settings.get(REVIEWER_SETTING)
-    return (
-        chosen if isinstance(chosen, str) and chosen not in retired_identities(settings) else None
+def named_reviewers(value: object) -> tuple[str, ...] | None:
+    """Parse reviewer request input as ordered ids, or return None for malformed input."""
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, list) and all(isinstance(entry, str) for entry in value):
+        return tuple(value)
+    return None
+
+
+def reviewer_settings(identity_ids: Sequence[str]) -> dict[str, Any]:
+    """Store the first reviewer as a scalar and bind any extras to that first id.
+
+    Null values remove settings when the owner clears or shortens the list.
+    """
+    first = identity_ids[0] if identity_ids else None
+    return {
+        REVIEWER_SETTING: first,
+        EXTRA_REVIEWERS_SETTING: {"first": first, "ids": list(identity_ids[1:])}
+        if len(identity_ids) > 1
+        else None,
+    }
+
+
+def extra_reviewer_identities(settings: Mapping[str, Any]) -> tuple[str, ...]:
+    """Read well-formed extras only while they still belong to the current first id."""
+    first = settings.get(REVIEWER_SETTING)
+    extra = settings.get(EXTRA_REVIEWERS_SETTING)
+    if not (
+        isinstance(first, str)
+        and parse_id(first) == first
+        and isinstance(extra, dict)
+        and set(extra) == {"first", "ids"}
+        and extra["first"] == first
+        and isinstance(extra["ids"], list)
+        and 1 <= len(extra["ids"]) < REVIEWER_IDENTITY_MAX
+        and all(isinstance(entry, str) and parse_id(entry) == entry for entry in extra["ids"])
+    ):
+        return ()
+    ids = extra["ids"]
+    if first in ids or len(set(ids)) != len(ids):
+        return ()
+    return tuple(ids)
+
+
+def normalize_extra_reviewers(session: Session, project_id: str, settings: dict[str, Any]) -> bool:
+    """Drop inherited extras that are stale, retired or missing before a write.
+
+    The caller holds the project row's lock. Normalize before restoring a role so
+    restoration alone cannot give it reviewer authority again.
+    """
+    if EXTRA_REVIEWERS_SETTING not in settings:
+        return False
+    retired = retired_identities(settings)
+    present = set(identity_ids(session, project_id))
+    extras = [
+        entry
+        for entry in extra_reviewer_identities(settings)
+        if entry in present and entry not in retired
+    ]
+    normalized = {"first": settings.get(REVIEWER_SETTING), "ids": extras} if extras else None
+    if normalized == settings[EXTRA_REVIEWERS_SETTING]:
+        return False
+    if normalized is None:
+        settings.pop(EXTRA_REVIEWERS_SETTING)
+    else:
+        settings[EXTRA_REVIEWERS_SETTING] = normalized
+    return True
+
+
+def reviewer_identities(
+    settings: Mapping[str, Any], *, present: Sequence[str] | None = None
+) -> tuple[str, ...]:
+    """The current reviewers, in the owner's order, without retired identities.
+
+    A stale or malformed extra setting grants no authority. A list in the scalar
+    setting is malformed too, so it grants no reviewer authority. When the caller
+    has read the project's identities, *present* also excludes deleted or unknown ids.
+    """
+    first = settings.get(REVIEWER_SETTING)
+    if not isinstance(first, str) or parse_id(first) != first:
+        return ()
+    retired = retired_identities(settings)
+    return tuple(
+        entry
+        for entry in (first, *extra_reviewer_identities(settings))
+        if entry not in retired and (present is None or entry in present)
     )
+
+
+def reviewer_identity(settings: Mapping[str, Any]) -> str | None:
+    """The first of the project's reviewers, if any, for work that goes to just one,
+    such as handing over a ticket that moves into review."""
+    reviewers = reviewer_identities(settings)
+    return reviewers[0] if reviewers else None
 
 
 def identity_ids(session: Session, project_id: str) -> list[str]:
     """The project's identity ids, oldest first; the count cap keeps this one page."""
     stmt = (
         select(SqlProjectIdentity.id)
+        .with_hint(
+            SqlProjectIdentity, "FORCE INDEX (ix_project_identities_created)", dialect_name="mysql"
+        )
         .where(
             SqlProjectIdentity.workspace_id == current_workspace_id(),
             SqlProjectIdentity.project_id == project_id,
@@ -332,23 +439,34 @@ def identity_ids(session: Session, project_id: str) -> list[str]:
     return list(session.scalars(stmt))
 
 
-def _forget_identity(project: SqlProject, identity_id: str) -> None:
+def _forget_identity(session: Session, project: SqlProject, identity_id: str) -> None:
     """Drop the Factory settings that name a deleted identity."""
     config = decode_config(project.config)
     settings = config.get(FACTORY_CONFIG_KEY)
     if not isinstance(settings, dict):
         return
+    normalized = normalize_extra_reviewers(session, project.id, settings)
     retired = retired_identities(settings)
     named = retired.pop(identity_id, None) is not None
     if named and retired:
         settings[RETIRED_SETTING] = retired
     elif named:
         settings.pop(RETIRED_SETTING)
-    for setting in (ROUTER_SETTING, REVIEWER_SETTING):
-        if settings.get(setting) == identity_id:
-            settings.pop(setting)
-            named = True
-    if named:
+    if settings.get(ROUTER_SETTING) == identity_id:
+        settings.pop(ROUTER_SETTING)
+        named = True
+    first = settings.get(REVIEWER_SETTING)
+    reviewers = (first, *extra_reviewer_identities(settings)) if isinstance(first, str) else ()
+    if identity_id in reviewers:
+        for key, value in reviewer_settings(
+            [entry for entry in reviewers if entry != identity_id]
+        ).items():
+            if value is None:
+                settings.pop(key, None)
+            else:
+                settings[key] = value
+        named = True
+    if named or normalized:
         config[FACTORY_CONFIG_KEY] = settings
         project.config = encode_config(config)
         project.updated_at = now_epoch()
@@ -357,6 +475,8 @@ def _forget_identity(project: SqlProject, identity_id: str) -> None:
 def _sized(write: Callable[[], _T]) -> _T:
     try:
         return write()
+    except EnvelopeSizeError as exc:
+        raise _invalid(str(exc)) from exc
     except StatementError as exc:
         if isinstance(exc.orig, ValueError):
             raise _invalid(str(exc.orig)) from exc
@@ -383,7 +503,7 @@ def insert_lead_if_missing(session: Session, project_id: str) -> SqlProjectIdent
     The caller holds the project row lock.
     """
     key = (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
-    row = session.get(SqlProjectIdentity, key)
+    row = get_envelope_row(session, SqlProjectIdentity, key)
     if row is None:
         row = SqlProjectIdentity(
             project_id=project_id,
@@ -394,7 +514,7 @@ def insert_lead_if_missing(session: Session, project_id: str) -> SqlProjectIdent
             created_at=now_epoch(),
         )
         session.add(row)
-        session.flush()
+        flush_envelope_rows(session)
     return row
 
 
@@ -403,16 +523,23 @@ def delete_project_identities_batch(session: Session, project_id: str) -> int:
     ids = list(
         session.scalars(
             select(SqlProjectIdentity.id)
+            .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
             .where(
                 SqlProjectIdentity.workspace_id == current_workspace_id(),
                 SqlProjectIdentity.project_id == project_id,
             )
+            .order_by(SqlProjectIdentity.id)
             .limit(DELETE_BATCH)
         )
     )
     if ids:
         session.execute(
-            delete(SqlProjectIdentity).where(
+            delete(SqlProjectIdentity)
+            .prefix_with(
+                "/* queryName=omnigent.factory.identity_store.delete_project_identities */",
+                dialect="mysql",
+            )
+            .where(
                 SqlProjectIdentity.workspace_id == current_workspace_id(),
                 SqlProjectIdentity.project_id == project_id,
                 SqlProjectIdentity.id.in_(ids),
@@ -462,8 +589,10 @@ class SqlAlchemyProjectIdentityStore:
             _require_owner(
                 _locked_project(session, project_id), actor_user_id, "get the Lead this way"
             )
-            lead = session.get(
-                SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
+            lead = get_envelope_row(
+                session,
+                SqlProjectIdentity,
+                (current_workspace_id(), project_id, LEAD_IDENTITY_UUID),
             )
             if lead is None:
                 raise OmnigentError(
@@ -503,6 +632,12 @@ class SqlAlchemyProjectIdentityStore:
         creator = self._session_ids.to_stored(created_by_session_id)
         if created_by_session_id and creator is None:
             raise _invalid("created_by_session_id is not a session id")
+        found: list[dict[str, Any]] = []
+        if creator is not None:
+            stored_name = _name(scan_text(stored_name, "identity.name", found))
+            stored_instructions = _instructions(
+                scan_text(stored_instructions, "identity.instructions", found)
+            )
 
         def write(session: Session) -> ProjectIdentity:
             require_active_account(session, actor_user_id)
@@ -539,35 +674,55 @@ class SqlAlchemyProjectIdentityStore:
                 created_at=now_epoch(),
             )
             session.add(row)
-            session.flush()
+            flush_envelope_rows(session)
             return _identity(row, self._session_ids)
 
-        return _sized(
+        identity = _sized(
             lambda: run_write_transaction(
                 self._session_immediate, "insert_project_identity", write
             )
         )
+        log_stored_redactions(project_id, found)
+        return identity
 
     @staticmethod
     def _other_names(session: Session, project_id: str, *, exclude_id: str | None) -> set[str]:
-        """Casefolded names of the project's identities besides the Lead (at most the cap)."""
+        """Read at most one more name than the cap, excluding the Lead.
+
+        Filter the Lead in Python to avoid a not-equal query filter and decrypting its name.
+        """
         stmt = (
-            select(SqlProjectIdentity.id, SqlProjectIdentity.name)
+            select(SqlProjectIdentity.id, type_coerce(SqlProjectIdentity.name, LargeBinary))
+            .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
             .where(
                 SqlProjectIdentity.workspace_id == current_workspace_id(),
                 SqlProjectIdentity.project_id == project_id,
-                SqlProjectIdentity.id != LEAD_IDENTITY_UUID,
             )
-            .limit(IDENTITY_MAX_COUNT + 1)
+            .limit(IDENTITY_MAX_COUNT + 2)
         )
-        return {name.casefold() for row_id, name in session.execute(stmt) if row_id != exclude_id}
+        rows = [
+            row
+            for row in session.execute(stmt.order_by(SqlProjectIdentity.id))
+            if row[0] != LEAD_IDENTITY_UUID
+        ][: IDENTITY_MAX_COUNT + 1]
+        column_type = SqlProjectIdentity.__table__.c.name.type
+        assert isinstance(column_type, EnvelopedText)
+        names = open_text_envelopes(
+            current_workspace_id(),
+            [row[1] for row in rows],
+            max_stored_bytes=column_type.max_stored_bytes,
+            domain=column_type.domain,
+        )
+        return {
+            name.casefold() for row, name in zip(rows, names, strict=True) if row[0] != exclude_id
+        }
 
     def get_identity(self, project_id: str, identity_id: str) -> ProjectIdentity | None:
         key = self._key(project_id, identity_id)
         if key is None:
             return None
         with self._session("select_project_identity") as session:
-            row = session.get(SqlProjectIdentity, key)
+            row = get_envelope_row(session, SqlProjectIdentity, key)
             return _identity(row, self._session_ids) if row is not None else None
 
     def list_identities(
@@ -583,6 +738,9 @@ class SqlAlchemyProjectIdentityStore:
         stmt = select(SqlProjectIdentity).where(
             SqlProjectIdentity.workspace_id == current_workspace_id(),
             SqlProjectIdentity.project_id == parsed,
+        )
+        stmt = stmt.with_hint(
+            SqlProjectIdentity, "FORCE INDEX (ix_project_identities_created)", dialect_name="mysql"
         )
         if after is not None:
             created_at, _, last_id = after.partition(":")
@@ -602,7 +760,7 @@ class SqlAlchemyProjectIdentityStore:
             )
         stmt = stmt.order_by(SqlProjectIdentity.created_at, SqlProjectIdentity.id).limit(limit + 1)
         with self._session("list_project_identities") as session:
-            rows = list(session.execute(stmt).scalars())
+            rows = select_envelope_rows(session, stmt, SqlProjectIdentity)
         page = rows[:limit]
         cursor = f"{page[-1].created_at}:{page[-1].id}" if len(rows) > limit else None
         return Page([_identity(row, self._session_ids) for row in page], cursor)
@@ -633,6 +791,14 @@ class SqlAlchemyProjectIdentityStore:
             return None
         stored_name = _name(name) if name is not None else None
         stored_instructions = _instructions(instructions) if instructions is not None else None
+        found: list[dict[str, Any]] = []
+        if by_agent:
+            if stored_name is not None:
+                stored_name = _name(scan_text(stored_name, "identity.name", found))
+            if stored_instructions is not None:
+                stored_instructions = _instructions(
+                    scan_text(stored_instructions, "identity.instructions", found)
+                )
         agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
         stored_overrides = _overrides(session_overrides) if session_overrides is not None else None
 
@@ -640,7 +806,7 @@ class SqlAlchemyProjectIdentityStore:
             require_active_account(session, actor_user_id)
             project = _locked_project(session, key[1])
             _require_attributable(project, actor_user_id)
-            row = session.get(SqlProjectIdentity, key)
+            row = get_envelope_row(session, SqlProjectIdentity, key)
             if row is None:
                 return None
             settings = _settings(project)
@@ -697,14 +863,17 @@ class SqlAlchemyProjectIdentityStore:
                 )
                 row.session_overrides = next_overrides
             row.updated_at = now_epoch()
-            session.flush()
+            flush_envelope_rows(session)
             return _identity(row, self._session_ids)
 
-        return _sized(
+        identity = _sized(
             lambda: run_write_transaction(
                 self._session_immediate, "update_project_identity", write
             )
         )
+        if identity is not None:
+            log_stored_redactions(key[1], found)
+        return identity
 
     def set_active_session(
         self,
@@ -735,7 +904,7 @@ class SqlAlchemyProjectIdentityStore:
                 return False
 
         def write(session: Session) -> bool:
-            row = session.get(SqlProjectIdentity, key, with_for_update=True)
+            row = get_envelope_row(session, SqlProjectIdentity, key, with_for_update=True)
             if row is None:
                 return False
             if expected is not _ANY_SESSION and row.active_session_id != stored_expected:
@@ -774,7 +943,7 @@ class SqlAlchemyProjectIdentityStore:
                     "Only a Manager in person can delete an identity",
                     code=ErrorCode.FORBIDDEN,
                 )
-            row = session.get(SqlProjectIdentity, key)
+            row = get_envelope_row(session, SqlProjectIdentity, key)
             if row is None:
                 return False
             if row.id == LEAD_IDENTITY_UUID:
@@ -783,7 +952,7 @@ class SqlAlchemyProjectIdentityStore:
                     code=ErrorCode.CONFLICT,
                 )
             session.delete(row)
-            _forget_identity(project, row.id)
+            _forget_identity(session, project, row.id)
             return True
 
         return run_write_transaction(self._session_immediate, "delete_project_identity", write)
