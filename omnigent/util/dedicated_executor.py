@@ -13,13 +13,40 @@ import contextvars
 import functools
 import threading
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from typing import ParamSpec, TypeVar
 
 from omnigent.util.thread_pool_watchdog import watch_thread_pool
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
+
+
+def submit_thread_call(
+    call: Callable[[], _T], *, executor: ThreadPoolExecutor | None = None
+) -> asyncio.Future[_T]:
+    """Admit a context-preserving call only after its pool returns a future.
+
+    A thread pool can queue a callback before failing to start its worker.
+    Fence that rejected callback so a later worker cannot execute it.
+    """
+    context = contextvars.copy_context()
+    admitted = threading.Event()
+    rejected = threading.Event()
+
+    def run_admitted() -> _T:
+        admitted.wait()
+        if rejected.is_set():
+            raise CancelledError("Worker submission was rejected")
+        return context.run(call)
+
+    try:
+        return asyncio.get_running_loop().run_in_executor(executor, run_admitted)
+    except BaseException:
+        rejected.set()
+        raise
+    finally:
+        admitted.set()
 
 
 class DedicatedExecutor:
@@ -53,8 +80,5 @@ class DedicatedExecutor:
         :param kwargs: Keyword arguments for *func*.
         :returns: The value *func* returns.
         """
-        loop = asyncio.get_running_loop()
-        call: Callable[[], _T] = functools.partial(
-            contextvars.copy_context().run, func, *args, **kwargs
-        )
-        return await loop.run_in_executor(self._get_executor(), call)
+        call: Callable[[], _T] = functools.partial(func, *args, **kwargs)
+        return await submit_thread_call(call, executor=self._get_executor())
