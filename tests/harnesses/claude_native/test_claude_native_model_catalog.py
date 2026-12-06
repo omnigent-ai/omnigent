@@ -197,15 +197,22 @@ async def test_model_probe_interrupt_terminates_wrapper_children(
     """Timeout and cancellation stop wrapper children holding the probe's pipes."""
     child_pid_path = tmp_path / "child.pid"
     registered_path = tmp_path / "registered"
-    remember_process_group = _proc.remember_process_group
+    apply_snapshot = _proc.apply_process_tree_snapshot
     processes: list[asyncio.subprocess.Process] = []
 
-    def register(process: asyncio.subprocess.Process) -> None:
-        remember_process_group(process)
-        processes.append(process)
-        registered_path.touch()
+    def register(
+        process: asyncio.subprocess.Process,
+        owner: _proc.ProcessTreeOwner,
+        snapshot: _proc.ProcessTreeSnapshot,
+        **kwargs: Any,
+    ) -> bool:
+        applied = apply_snapshot(process, owner, snapshot, **kwargs)
+        if applied and not owner.closing:
+            processes.append(process)
+            registered_path.touch()
+        return applied
 
-    monkeypatch.setattr(_proc, "remember_process_group", register)
+    monkeypatch.setattr(_proc, "apply_process_tree_snapshot", register)
     wrapper = textwrap.dedent("""\
         import os, subprocess, sys, time
         from pathlib import Path
