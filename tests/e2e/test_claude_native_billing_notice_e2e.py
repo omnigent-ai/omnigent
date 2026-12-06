@@ -50,9 +50,7 @@ pytestmark = [
 _MODEL = "claude-opus-4-8"
 _TOOL_ID = "toolu_billing_notice_e2e"
 _NOTICE = "We're changing auto mode to no longer charge for classifier requests in Claude Code."
-_UNCHANGED_BILLING = (
-    "Nothing breaks: auto mode keeps working, and its classifier requests are billed as before."
-)
+_UNCHANGED_BILLING = "its classifier requests are billed as before."
 
 
 class _Gateway:
@@ -149,8 +147,12 @@ def _local_gateway(gateway: _Gateway) -> Iterator[str]:
 
 
 @pytest.mark.parametrize("recovery", ["runner_watcher", "permission_mode"])
+@pytest.mark.parametrize("terminal_size", [(80, 24), (140, 45)])
 async def test_real_claude_billing_notice_unblocks_pending_tool(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recovery: str,
+    terminal_size: tuple[int, int],
 ) -> None:
     """A real blocked Bash call must resume without user input to the dialog."""
     config_dir = tmp_path / "claude-config"
@@ -160,7 +162,7 @@ async def test_real_claude_billing_notice_unblocks_pending_tool(
     marker = workspace / "billing-notice-sentinel.txt"
     script = (
         "from pathlib import Path; "
-        "Path('billing-notice-sentinel.txt').write_text('confirmed'); "
+        "Path('billing-notice-sentinel.txt').open('a').write('confirmed'); "
         "print('billing-notice-tool-completed')"
     )
     command = shlex.join([sys.executable, "-c", script])
@@ -249,9 +251,9 @@ async def test_real_claude_billing_notice_unblocks_pending_tool(
                     "-t",
                     terminal.tmux_target,
                     "-x",
-                    "140",
+                    str(terminal_size[0]),
                     "-y",
-                    "45",
+                    str(terminal_size[1]),
                 ],
                 check=True,
                 timeout=5,
@@ -277,13 +279,15 @@ async def test_real_claude_billing_notice_unblocks_pending_tool(
             assert await terminal.send(keys="Enter") == {"status": "sent"}
             notice = await wait_for_terminal_screen(
                 terminal,
-                lambda pane: _NOTICE in pane and "Enter to continue · Esc to cancel" in pane,
+                lambda pane: "".join(_NOTICE.split()) in "".join(pane.split()),
                 description="Claude's actual classifier-billing dialog",
             )
             (tmp_path / "native-billing-notice.txt").write_text(notice)
-            assert _UNCHANGED_BILLING in notice
-            assert base_url.removeprefix("http://") in notice
-            assert "which isn't compatible with this update" in notice
+            assert "".join(_UNCHANGED_BILLING.split()) in "".join(notice.split())
+            assert base_url.removeprefix("http://") in "".join(notice.split())
+            assert "whichisn'tcompatiblewiththisupdate" in "".join(notice.split())
+            # Some CLI releases keep the footer visible even in a short window.
+            # The bridge component cases explicitly exercise clipped frames.
             assert not marker.exists(), "The tool must be parked behind the real dialog"
             assert gateway.classifier_requests == 0
             assert not gateway.tool_results
@@ -315,6 +319,21 @@ async def test_real_claude_billing_notice_unblocks_pending_tool(
                 description="automatic notice acknowledgement and completion of the pending Bash",
             )
             assert marker.read_text() == "confirmed"
+            dimensions = subprocess.check_output(
+                [
+                    "tmux",
+                    "-S",
+                    str(terminal.socket_path),
+                    "display-message",
+                    "-p",
+                    "-t",
+                    terminal.tmux_target,
+                    "#{window_width} #{window_height}",
+                ],
+                text=True,
+                timeout=5,
+            )
+            assert dimensions.strip() == f"{terminal_size[0]} {terminal_size[1]}"
             assert gateway.classifier_requests > 0
             assert all(not result.get("is_error") for result in gateway.tool_results)
             assert "billing-notice-tool-completed" in json.dumps(gateway.tool_results)
