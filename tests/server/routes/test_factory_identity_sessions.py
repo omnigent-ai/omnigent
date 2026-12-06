@@ -7,6 +7,7 @@ import json
 import threading
 import uuid
 from collections.abc import AsyncIterator, Collection
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -416,6 +417,8 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
     [
         "normal",
         "two-processes",
+        "shared-creator-first",
+        "shared-joiner-first",
         "timed-out",
         "live",
         "deleted",
@@ -441,6 +444,76 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     claimed = None
+    if state.startswith("shared-"):
+        # A successor between the two real claims must not destroy either caller's session.
+        from omnigent.db.query_context import current_query_name
+        from omnigent.db.utils import get_or_create_engine
+
+        store = SqlAlchemyConversationStore(db_uri)
+        successor = store.create_conversation(
+            agent_id=IDENTITY_AGENT_ID,
+            project_id=project_id,
+            labels={PROJECT_IDENTITY_LABEL_KEY: identity_id},
+        )
+        actor: ContextVar[int] = ContextVar("role_start_actor", default=-1)
+        creator = []
+        prepared, claiming = threading.Barrier(2), threading.Barrier(2)
+        advanced = threading.Event()
+        transitioning = False
+
+        def before_claim(_session, transaction):
+            if (
+                (current_query_name() or "").endswith(".set_project_identity_session")
+                and not transitioning
+                and transaction.parent is None
+            ):
+                claiming.wait(10)
+                winner = creator[0] if state == "shared-creator-first" else 1 - creator[0]
+                if actor.get() != winner:
+                    assert advanced.wait(10)
+
+        def after_commit(_session):
+            nonlocal transitioning
+            name = current_query_name() or ""
+            if name.endswith(".prepare_project_identity_session"):
+                prepared.wait(10)
+            elif name.endswith(".set_project_identity_session") and not transitioning:
+                transitioning = True
+                bound = identities.get_identity(project_id, identity_id).active_session_id
+                assert identities.set_active_session(
+                    project_id, identity_id, successor.id, expected=bound
+                )
+                advanced.set()
+
+        def record_creator(_conn, _cursor, statement, *_args):
+            if "INSERT INTO conversations " in statement:
+                creator.append(actor.get())
+
+        async def start_as(number):
+            token = actor.set(number)
+            try:
+                return await _start(first, project_id, identity_id)
+            finally:
+                actor.reset(token)
+
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(sa.orm.Session, "after_transaction_create", before_claim)
+        sa.event.listen(sa.orm.Session, "after_commit", after_commit)
+        sa.event.listen(engine, "before_cursor_execute", record_creator)
+        try:
+            responses = await asyncio.gather(start_as(0), start_as(1))
+        finally:
+            advanced.set()
+            sa.event.remove(sa.orm.Session, "after_transaction_create", before_claim)
+            sa.event.remove(sa.orm.Session, "after_commit", after_commit)
+            sa.event.remove(engine, "before_cursor_execute", record_creator)
+        assert [response.status_code for response in responses] == [200, 200]
+        assert len(creator) == 1
+        returned = {response.json()["session_id"] for response in responses}
+        assert len(returned) == 2 and successor.id in returned
+        assert all(store.get_conversation(session_id) is not None for session_id in returned)
+        assert identities.get_identity(project_id, identity_id).active_session_id == successor.id
+        return
     if state == "timed-out":
         # Cancel the waiting request after the receiver registered its background create.
         pending = asyncio.create_task(_start(first, project_id, identity_id))

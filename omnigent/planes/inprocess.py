@@ -73,6 +73,7 @@ class _RoleStart:
     task: asyncio.Task[RoleSessionReply]
     request: RoleSessionRequest
     completed_at: float | None = None
+    shared: bool = False
 
 
 class InProcessRoleSessions:
@@ -93,10 +94,10 @@ class InProcessRoleSessions:
     async def discard(self, session_id: str) -> None:
         """Delete only an unused role session created by this receiver."""
         with self._starts_lock:
-            request = next(
+            found = next(
                 (
-                    entry.request
-                    for entry in self._starts.values()
+                    (key, entry)
+                    for key, entry in self._starts.items()
                     if entry.request.workspace_id == current_workspace_id()
                     and entry.task.done()
                     and not entry.task.cancelled()
@@ -105,8 +106,14 @@ class InProcessRoleSessions:
                 ),
                 None,
             )
-        if request is None:
-            return
+            if found is None:
+                return
+            key, entry = found
+            if entry.shared:
+                return
+            # Stop new borrowers before releasing the lock to read or delete the session.
+            del self._starts[key]
+            request = entry.request
         session = await asyncio.to_thread(self._conversations.get_conversation, session_id)
         if (
             session is None
@@ -185,6 +192,8 @@ class InProcessRoleSessions:
                     task.add_done_callback(
                         lambda done, slot=entry: self._finished(key, slot, done)
                     )
+                else:
+                    entry.shared = True
             if (
                 joined
                 and entry.task.done()
