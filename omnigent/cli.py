@@ -4686,7 +4686,7 @@ def _adopt_cli_runner_process(proc: subprocess.Popen[bytes]) -> None:
 @contextlib.contextmanager
 def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
     """
-    Bind before app startup and retain the socket until the server exits.
+    Bind and listen before app startup, retaining the socket until the server exits.
 
     Mirrors uvicorn's TCP bind shape closely enough for CLI preflight:
     IPv6 is selected when the host contains ``":"``, and
@@ -4703,6 +4703,8 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             listener.bind((host, port))
+            # Match uvicorn's default backlog while making the port exclusive during startup.
+            listener.listen(2048)
         except OSError as exc:
             reason = exc.strerror or str(exc)
             raise click.ClickException(
