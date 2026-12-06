@@ -192,12 +192,53 @@ def test_capture_paths_keeps_deletions_and_nested_repositories_and_skips_linked_
     (tmp_path / "real").mkdir()
     (tmp_path / "real" / "f.txt").write_text("f")
     (tmp_path / "link").symlink_to(tmp_path / "real")
-    status = b"\0".join([b" M kept.txt", b" D deleted.txt", b"?? vendor/", b"?? link/f.txt", b""])
+    (tmp_path / "vendor").mkdir()
+    status = b"\0".join(
+        [
+            b" M kept.txt",
+            b" D deleted.txt",
+            b"?? vendor/",
+            b"?? link/f.txt",
+            b"?? vanished.tmp",  # listed by status, gone before the capture reads it
+            b"?? gone-module/",
+            b"",
+        ]
+    )
 
     paths = capture_paths(status, tmp_path)
 
     assert paths.pathspec == b"kept.txt\0deleted.txt\0vendor\0"
     assert paths.skipped == 1
+
+
+def test_capture_paths_drops_the_record_an_overflowed_status_cut_short(tmp_path: Path) -> None:
+    (tmp_path / "kept.txt").write_text("k")
+    (tmp_path / "kep").write_text("a different file the cut-off name happens to match")
+
+    paths = capture_paths(b"?? kept.txt\0?? kep", tmp_path, truncated=True)
+
+    assert paths.pathspec == b"kept.txt\0"
+
+
+async def test_an_untracked_file_that_vanishes_before_add_leaves_the_rest_of_the_capture(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "new.txt").write_text("new\n")
+    (root / "editor.swp").write_text("swap\n")
+    real = snapshot_capture.capture_paths
+
+    def then_vanish(*args: object, **kwargs: object) -> snapshot_capture.CapturePaths:
+        paths = real(*args, **kwargs)  # type: ignore[arg-type]
+        (root / "editor.swp").unlink(missing_ok=True)  # after it was checked, before add
+        return paths
+
+    monkeypatch.setattr(snapshot_capture, "capture_paths", then_vanish)
+
+    store, commit = await _capture(stores, root)
+
+    assert commit is not None
+    assert set(await _tree(store, commit)) == {"a.txt", "new.txt"}
 
 
 async def test_names_with_newlines_globs_and_non_ascii_are_captured_literally(

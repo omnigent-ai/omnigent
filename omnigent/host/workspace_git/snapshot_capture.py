@@ -21,7 +21,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from omnigent.host.workspace_git import snapshot_store
-from omnigent.host.workspace_git.runner import Deadline, GitError, GitProblem, GitRepository
+from omnigent.host.workspace_git.runner import (
+    Deadline,
+    GitError,
+    GitOutput,
+    GitProblem,
+    GitRepository,
+    failure,
+)
 from omnigent.host.workspace_git.snapshot_store import (
     SnapshotStore,
     SnapshotStores,
@@ -72,36 +79,47 @@ class CapturePaths:
     skipped: int
 
 
-def capture_paths(status_output: bytes, top_level: Path) -> CapturePaths:
+def capture_paths(
+    status_output: bytes, top_level: Path, *, truncated: bool = False
+) -> CapturePaths:
     """Turn ``status --porcelain=v1 -z`` records into the NUL-separated paths to add.
 
-    A deleted path, and an untracked nested repository (``dir/``), pass through, so ``add -A``
-    records the deletion or the gitlink. A file over the per-file limit is left out, and so is
-    everything once the capture reaches its byte or path limit, or a path reached through a
-    symlinked directory.
+    A deleted tracked path, and an untracked nested repository (``dir/``), pass through, so
+    ``add -A`` records the deletion or the gitlink. An untracked path gone since status listed
+    it is dropped, since ``add`` fails on a path that matches nothing. A file over the
+    per-file limit is left out, and so is everything once the capture reaches its byte or
+    path limit, or a path reached through a symlinked directory.
+
+    :param truncated: The output was cut at its cap, so its last record may be partial.
     """
     max_file_bytes, max_capture_bytes = MAX_FILE_BYTES, MAX_CAPTURE_BYTES
     max_capture_paths = MAX_CAPTURE_PATHS
     kept: list[bytes] = []
     skipped = 0
     total = 0
-    for record in status_output.split(b"\0"):
+    records = status_output.split(b"\0")
+    if truncated:
+        records.pop()  # cut at the cap; a complete last record ends in NUL, leaving b""
+    for record in records:
         if len(record) < 4:
             continue
+        untracked = record[:2] == b"??"
         path = record[3:]
         if len(kept) >= max_capture_paths:
             skipped += 1
             continue
         if path.endswith(b"/"):
-            kept.append(path.rstrip(b"/"))
+            directory = path.rstrip(b"/")
+            if os.path.lexists(top_level / os.fsdecode(directory)):
+                kept.append(directory)
             continue
         relative = os.fsdecode(path)
         found = lstat_beneath(top_level, relative)
         if found is None:
             if os.path.lexists(top_level / relative):
                 skipped += 1  # reached through a symlinked directory
-            else:
-                kept.append(path)  # deleted
+            elif not untracked:
+                kept.append(path)  # a tracked file, deleted
             continue
         size = found.st_size if stat.S_ISREG(found.st_mode) else 0
         if size > max_file_bytes or total + size > max_capture_bytes:
@@ -118,6 +136,34 @@ def _index_state(git_directory: Path) -> tuple[int, ...] | None:
     except OSError:
         return None
     return (found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns)
+
+
+# A temporary or build file can vanish between ``status`` and ``add``; ``add`` is tried this
+# many times, each with the paths that are still there.
+_ADD_ATTEMPTS = 3
+
+
+async def _add(
+    store: GitRepository, status: GitOutput, top_level: Path, deadline: Deadline
+) -> CapturePaths:
+    """Add the paths ``status`` listed to the store's index; return what was added."""
+    attempts = 0
+    while True:
+        paths = capture_paths(status.stdout, top_level, truncated=status.overflowed)
+        if not paths.pathspec:
+            return paths
+        added = await store.run_unchecked(
+            ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            deadline=deadline,
+            stdin=paths.pathspec,
+            background=True,
+        )
+        if added.success:
+            return paths
+        # Git checks every path before it writes anything, so a failed add leaves the index.
+        attempts += 1
+        if "did not match any files" not in added.stderr or attempts == _ADD_ATTEMPTS:
+            raise failure(added, "add")
 
 
 class HeadMoved(Exception):
@@ -166,14 +212,7 @@ async def capture(
     )
     if not status.success and not status.overflowed:
         raise GitError(GitProblem.FAILED, "git status failed")
-    paths = capture_paths(status.stdout, checkout.top_level)
-    if paths.pathspec:
-        await store.run(
-            ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            deadline=deadline,
-            stdin=paths.pathspec,
-            background=True,
-        )
+    paths = await _add(store, status, checkout.top_level, deadline)
     tree = (await store.run(["write-tree"], deadline=deadline, background=True)).decode().strip()
     head_tree = (
         (await store.run(["rev-parse", f"{head}^{{tree}}"], deadline=deadline, background=True))
