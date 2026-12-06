@@ -138,14 +138,19 @@ def reachable_by_sandboxes(store: Path, workspace: Path) -> bool:
     return False
 
 
+def _require_safe_rmtree() -> None:
+    """Refuse stores where rmtree could follow a symlink planted inside the tree it removes."""
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise StoreUnavailable("This platform can't remove a snapshot store safely")
+
+
 def _remove_tree(path: Path) -> None:
     """Remove ``path`` without following symlinks inside it."""
     with contextlib.suppress(FileNotFoundError):
         if os.path.islink(path):
             os.unlink(path)
             return
-        # rmtree's fd-based path never follows a symlink planted inside the tree.
-        assert shutil.rmtree.avoids_symlink_attacks
+        _require_safe_rmtree()
         shutil.rmtree(path)
 
 
@@ -180,6 +185,7 @@ class SnapshotInstance:
 
         :raises StoreUnavailable: When the state directory isn't private, or the lock fails.
         """
+        _require_safe_rmtree()
         root = stores_root()
         _make_private_directory(root.parent)
         _make_private_directory(root)

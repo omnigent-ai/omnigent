@@ -86,6 +86,16 @@ def test_a_sweep_leaves_an_instance_still_being_made(data: Path) -> None:
     assert pending.exists()
 
 
+def test_a_platform_whose_rmtree_follows_symlinks_keeps_no_stores(
+    data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(snapshot_store.shutil.rmtree, "avoids_symlink_attacks", False)
+
+    with pytest.raises(StoreUnavailable):
+        SnapshotInstance.create()
+    assert not (data / "working-copy").exists()
+
+
 @pytest.mark.parametrize(
     "planted",
     [
