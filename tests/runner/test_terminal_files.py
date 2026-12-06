@@ -154,6 +154,18 @@ async def test_refuses_a_body_over_the_cap(
 
 
 @pytest.mark.asyncio
+async def test_refuses_a_body_without_a_length(client: httpx.AsyncClient, data_dir: Path) -> None:
+    async def chunked() -> AsyncIterator[bytes]:
+        yield b"png"
+
+    resp = await _stage(client, chunked())  # type: ignore[arg-type]
+
+    assert resp.status_code == 411
+    assert resp.json()["error"]["code"] == "length_required"
+    assert not (data_dir / STAGING_DIRNAME).exists()
+
+
+@pytest.mark.asyncio
 async def test_refuses_on_windows(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

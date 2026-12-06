@@ -2358,8 +2358,11 @@ class TerminalInstance:
         for area in areas:
             try:
                 staging.remove(area)
-            except Exception:
-                logger.warning("Could not remove a terminal's staged files", exc_info=True)
+            except Exception as exc:  # noqa: BLE001 - cleanup must not fail the close
+                # The error's type only: its text may name a staged file.
+                logger.warning(
+                    "Could not remove a terminal's staged files: %s", type(exc).__name__
+                )
 
     def _close_resources(self) -> None:
         """Finish revocation and file cleanup even if the async owner times out."""

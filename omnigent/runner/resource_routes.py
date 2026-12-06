@@ -943,11 +943,22 @@ def register_resource_routes(
         except UnicodeDecodeError:
             return _terminal_files_refused(400, "invalid_name")
         declared = request.headers.get("content-length")
-        if declared is not None and (
-            not declared.isdigit() or int(declared) > TERMINAL_FILE_MAX_BYTES
-        ):
+        if declared is None:
+            return _terminal_files_refused(411, "length_required")
+        if not declared.isdigit() or int(declared) > TERMINAL_FILE_MAX_BYTES:
             return _terminal_files_refused(413, "too_large")
-        content = await request.body()
+        length = int(declared)
+        chunks: list[bytes] = []
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > length:
+                return _terminal_files_refused(413, "too_large")
+            chunks.append(chunk)
+        if received != length:
+            return _terminal_files_refused(400, "incomplete")
+        content = b"".join(chunks)
+        del chunks
         try:
             area = instance.staging_area()
             path = await asyncio.to_thread(terminal_file_staging().stage, area, name, content)

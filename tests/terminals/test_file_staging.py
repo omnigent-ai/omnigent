@@ -635,3 +635,49 @@ async def test_the_sweeper_sweeps_at_start_and_keeps_going(
         await task
 
     assert not dead.exists()
+
+
+def test_a_terminals_own_writes_count_toward_its_quota_but_never_the_runners(
+    anchor: Path, tmp_path: Path
+) -> None:
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    staging = _staging(terminal_quota=10, runner_quota=10)
+    sandboxed = _area(private, "sandboxed")
+    drop = staging.stage(sandboxed, "a.png", b"x").parent
+    # The sandboxed terminal can write in its own staging; that fills only its own quota.
+    (drop / "filler.bin").write_bytes(b"x" * 1000)
+
+    with pytest.raises(StagingRefused) as refused:
+        staging.stage(sandboxed, "b.png", b"x")
+
+    assert refused.value.code == "terminal_quota"
+    assert staging.stage(_area(anchor, "other-terminal"), "a.png", b"x" * 9).exists()
+
+
+def test_the_runner_quota_frees_what_a_removed_terminal_staged(anchor: Path) -> None:
+    staging = _staging(runner_quota=10)
+    staging.stage(_area(anchor, "first"), "a.png", b"x" * 10)
+    staging.remove(_area(anchor, "first"))
+
+    assert staging.stage(_area(anchor, "second"), "a.png", b"x" * 10).exists()
+
+
+def test_removal_a_terminal_blocks_leaves_entries_and_logs_no_name(
+    anchor: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    staging = _staging()
+    staged = staging.stage(_area(anchor), "secret-name.png", b"x")
+    # A sandboxed terminal can make its own drop dir read-only.
+    staged.parent.chmod(0o500)
+    caplog.set_level(logging.DEBUG)
+    try:
+        staging.remove(_area(anchor))
+    finally:
+        staged.parent.chmod(0o700)
+
+    assert staged.exists()
+    assert "secret-name" not in caplog.text
+    assert "left" in caplog.text

@@ -147,6 +147,9 @@ class TerminalFileStaging:
         self._clock = clock
         self._lock = threading.Lock()
         self._areas: dict[str, StagingArea] = {}
+        # Bytes this runner staged per terminal. The runner-wide quota counts these, never what
+        # a sandboxed terminal wrote into its own staging, so one terminal can't starve the rest.
+        self._staged: dict[StagingArea, int] = {}
 
     def stage(self, area: StagingArea, display_name: str, content: bytes) -> Path:
         """Write *content* as a new file in a new drop dir and return its path.
@@ -168,15 +171,18 @@ class TerminalFileStaging:
             self._areas[area.key] = area
             if self._staged_bytes(area) + len(content) > self._terminal_quota:
                 raise StagingRefused("terminal_quota")
-            if self._staged_total() + len(content) > self._runner_quota:
+            if sum(self._staged.values()) + len(content) > self._runner_quota:
                 raise StagingRefused("runner_quota")
-            return _write(area, name, content)
+            path = _write(area, name, content)
+            self._staged[area] = self._staged.get(area, 0) + len(content)
+            return path
 
     def remove(self, area: StagingArea) -> None:
         """Remove everything staged for *area*'s terminal, never following a link."""
         with self._lock:
             if self._areas.get(area.key) == area:
                 del self._areas[area.key]
+            self._staged.pop(area, None)
             _remove_area(area)
 
     def sweep(
@@ -204,15 +210,17 @@ class TerminalFileStaging:
             for area in live.values():
                 if _staged_before(area, cutoff):
                     _remove_area(area)
+                    self._staged.pop(area, None)
             self._areas = {key: area for key, area in self._areas.items() if live.get(key) == area}
+            live_areas = set(live.values())
+            self._staged = {
+                area: size for area, size in self._staged.items() if area in live_areas
+            }
 
     def _staged_bytes(self, area: StagingArea) -> int:
         with _opened_key_dir(area) as key_fd:
             # Drop dirs, then their files: what the layout holds, never deeper.
             return 0 if key_fd is None else _regular_bytes(key_fd, _LAYOUT_DEPTH - 2)
-
-    def _staged_total(self) -> int:
-        return sum(self._staged_bytes(area) for area in self._areas.values())
 
 
 _process_staging: TerminalFileStaging | None = None
@@ -262,8 +270,9 @@ async def run_terminal_file_sweeper(
                 data_dir,
                 is_live_elsewhere=_private_dir_exists,
             )
-        except Exception:
-            logger.warning("terminal file staging sweep failed", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - the sweep keeps running
+            # The error's type only: its text may name a staged file.
+            logger.warning("terminal file staging sweep failed: %s", type(exc).__name__)
         await asyncio.sleep(interval_s)
 
 
@@ -447,46 +456,65 @@ def _remove_area(area: StagingArea) -> None:
         with contextlib.suppress(OSError):
             os.rmdir(STAGING_DIRNAME, dir_fd=opened[-2])
     if left:
-        logger.warning("terminal file staging left %d unexpected entries", left)
+        # A count only: an entry's name is a staged file's name.
+        logger.warning("terminal file staging left %d entries it couldn't remove", left)
 
 
 def _remove_entry(parent_fd: int, name: str, depth: int) -> int:
     """Remove *name* below *parent_fd* without following links; returns entries left behind.
 
     A directory is descended into through its own descriptor, at most *depth*
-    levels below *name*; anything else, a link included, is unlinked without being opened.
+    levels below *name*; anything else, a link included, is unlinked without being
+    opened. An entry that can't be removed, say in a dir the terminal made read-only,
+    is left and counted; nothing raised from here carries its name.
     """
     try:
         info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         return 0
+    except OSError:
+        return 1
     if not stat.S_ISDIR(info.st_mode):
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(name, dir_fd=parent_fd)
-        return 0
+        return _unlink(parent_fd, name)
     if depth <= 0:
         return 1
     _checkpoint("before-descend")
     try:
         child = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return 0
     except OSError as exc:
-        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
-            # Swapped for a link or a file since the stat: unlink that instead.
-            with contextlib.suppress(FileNotFoundError, IsADirectoryError):
-                os.unlink(name, dir_fd=parent_fd)
-            return 0
-        raise
+        # Swapped for a link or a file since the stat: unlink that instead.
+        return _unlink(parent_fd, name) if exc.errno in {errno.ELOOP, errno.ENOTDIR} else 1
     left = 0
     try:
-        for entry in os.listdir(child):
+        try:
+            entries = os.listdir(child)
+        except OSError:
+            entries = []
+            left += 1
+        for entry in entries:
             left += _remove_entry(child, entry, depth - 1)
     finally:
         os.close(child)
     try:
         os.rmdir(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
     except NotADirectoryError:
-        os.unlink(name, dir_fd=parent_fd)
-    except OSError as exc:
-        if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT}:
-            raise
+        left += _unlink(parent_fd, name)
+    except OSError:
+        # Not empty because something below stayed, or not removable itself.
+        left = max(left, 1)
     return left
+
+
+def _unlink(parent_fd: int, name: str) -> int:
+    """Unlink a non-directory entry; 1 when it stays, 0 when it's gone."""
+    try:
+        os.unlink(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return 1
+    return 0
