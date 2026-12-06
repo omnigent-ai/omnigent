@@ -368,7 +368,6 @@ async def test_event_paging_capability_requires_no_factory_queries(
 async def test_end_stages_and_outcomes_round_trip_and_an_edit_leaving_them_out_keeps_them(
     server: Any, db_uri: str
 ) -> None:
-    """Stage edits preserve terminal outcomes, omitted fields and completion-based listing."""
     client, _provider, _ = await server("factory")
     project_id = await _project(client, db_uri)
     url = f"/v1/projects/{project_id}/factory/stages"
