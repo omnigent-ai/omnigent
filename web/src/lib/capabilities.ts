@@ -65,6 +65,7 @@ export type FeatureKey =
   | "usage_page"
   | "harness_install"
   | "canvas"
+  | "webfonts"
   | "import_review"
   | "sidebar_grouping_ui"
   | "workspace_content_search"
