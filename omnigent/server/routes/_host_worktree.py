@@ -264,6 +264,7 @@ async def remove_worktree_on_host(
     worktree_path: str,
     branch: str | None,
     delete_branch: bool,
+    force: bool = True,
 ) -> None:
     """
     Send a ``host.remove_worktree`` frame and await the result.
@@ -278,6 +279,8 @@ async def remove_worktree_on_host(
         deletion.
     :param delete_branch: When ``True``, delete ``branch`` after
         removing the worktree directory.
+    :param force: When ``False``, the host keeps a worktree with modified or
+        untracked files and reports a removal failure.
     :raises WorktreeHostUnavailableError: If the host connection drops
         or doesn't respond within :data:`_WORKTREE_TIMEOUT_S`.
     :raises WorktreeProxyError: If the host reports a removal failure.
@@ -289,6 +292,7 @@ async def remove_worktree_on_host(
             worktree_path=worktree_path,
             branch=branch,
             delete_branch=delete_branch,
+            force=force,
         )
     )
     result = await _await_host_worktree_result(
