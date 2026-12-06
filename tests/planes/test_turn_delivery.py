@@ -1,5 +1,7 @@
 """Real queue and transport grids guard lost acknowledgements and tenant isolation."""
 
+import asyncio
+import contextvars
 import json
 import time
 import uuid
@@ -134,13 +136,17 @@ async def test_delivery_acceptance_grid(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "path",
+    "path,refresh_enabled",
     [
-        "/internal/v1/sessions/missing/turns",
-        "/internal/v1/users/alice@example.com/projects-changed",
+        ("/internal/v1/sessions/missing/turns", None),
+        ("/internal/v1/users/pilot@example.com/projects-changed", True),
+        ("/internal/v1/users/__all__/projects-changed", True),
+        ("/internal/v1/users/other@example.com/projects-changed", False),
     ],
 )
-async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, path: str) -> None:
+async def test_authentication_precedes_body_and_workspace_queries(
+    db_uri: str, path: str, refresh_enabled: bool | None
+) -> None:
     # Malformed bodies and foreign tenant IDs must not trigger reads before authentication.
     from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 
@@ -193,7 +199,50 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
                 },
                 headers={"X-Omnigent-Plane-Token": TOKEN},
             )
-        assert response.status_code == 503 and statements == []
+        assert (
+            response.status_code == (503 if refresh_enabled is None else 404) and statements == []
+        )
+
+        if refresh_enabled is not None:
+            # A separate process has no sender identity; shared-stream keys are not identities.
+            from tests.server.routes.test_projects_crud import (
+                _collect_discovery_events,
+                _wait_for_events,
+            )
+            from tests.server.test_factory_feature_gate import _AllowlistFlags, _current_user
+
+            class RefreshFlags(_AllowlistFlags):
+                def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+                    if feature is Feature.FACTORY and user_id is None:
+                        return True
+                    return super().enabled_for(feature, user_id)
+
+            app.state.feature_flags = RefreshFlags()
+            user_key = path.split("/")[-2]
+            sender = _current_user.set("pilot@example.com")
+            try:
+                assert app.state.feature_flags.enabled(Feature.FACTORY)
+                with workspace_scope(WORKSPACE):
+                    async with _collect_discovery_events(user_key) as events:
+                        with recorded_statements(db_uri) as statements:
+                            response = await asyncio.create_task(
+                                client.post(
+                                    path,
+                                    json={"workspace_id": WORKSPACE},
+                                    headers={"X-Omnigent-Plane-Token": TOKEN},
+                                ),
+                                context=contextvars.Context(),
+                            )
+                        assert response.status_code == (200 if refresh_enabled else 404)
+                        assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
+                        assert statements == []
+                        if refresh_enabled:
+                            await _wait_for_events(events, 1)
+                            assert events == [{"type": "projects_changed"}]
+                        else:
+                            assert response.json()["code"] == "gone" and events == []
+            finally:
+                _current_user.reset(sender)
 
 
 @pytest.mark.asyncio

@@ -22,7 +22,12 @@ from omnigent.planes.api import (
     TurnDeliveryRequest,
     UserProjectsChangedRequest,
 )
-from omnigent.server.feature_flags import factory_enabled, factory_may_be_enabled
+from omnigent.server.feature_flags import (
+    Feature,
+    deployment_gate_enabled,
+    factory_enabled,
+    factory_may_be_enabled,
+)
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
 
 _logger = logging.getLogger(__name__)
@@ -125,10 +130,15 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
     @app.post("/internal/v1/users/{user_id}/projects-changed")
     async def projects_changed(user_id: str, body: UserProjectsChangedRequest) -> Any:
         from omnigent.planes.inprocess import InProcessUserProjectEvents
+        from omnigent.server.routes._sessions.common import _SHARED_DISCOVERY_KEY
 
         with workspace_scope(body.workspace_id):
-            if not factory_enabled(session_app.state.feature_flags):
-                return _error(503, "retry", "Project refresh is unavailable")
+            target_user = None if user_id == _SHARED_DISCOVERY_KEY else user_id
+            if not deployment_gate_enabled(
+                lambda: session_app.state.feature_flags.enabled_for(Feature.FACTORY, target_user),
+                "factory",
+            ):
+                return _error(404, "gone", "Project refresh is disabled")
             await InProcessUserProjectEvents().projects_changed(user_id, body)
         return {}
 
