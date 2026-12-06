@@ -303,15 +303,31 @@ async def _copied_settings(checkout: GitRepository, deadline: Deadline) -> dict[
     return settings
 
 
-def _config_text(settings: dict[str, str]) -> str:
+_OBJECT_FORMATS = frozenset({"sha1", "sha256"})
+
+
+async def _object_format(checkout: GitRepository, deadline: Deadline) -> str:
+    """The checkout's object format; a store must match it to read the checkout's objects."""
+    output = await checkout.run(["rev-parse", "--show-object-format"], deadline=deadline)
+    found = output.decode("utf-8", "replace").strip()
+    if found not in _OBJECT_FORMATS:
+        raise StoreUnavailable(f"The checkout's object format {found!r} isn't supported")
+    return found
+
+
+def _config_text(settings: dict[str, str], object_format: str = "sha1") -> str:
+    # A SHA-256 store needs format version 1 and the extension naming it.
+    version = 0 if object_format == "sha1" else 1
     lines = [
         "[core]",
-        "\trepositoryformatversion = 0",
+        f"\trepositoryformatversion = {version}",
         "\tbare = true",
         "\tlogAllRefUpdates = false",
         "\tsafecrlf = false",  # a global safecrlf would refuse a mixed-ending file
     ]
     lines += [f"\t{key.split('.', 1)[1]} = {value}" for key, value in sorted(settings.items())]
+    if object_format != "sha1":
+        lines += ["[extensions]", f"\tobjectformat = {object_format}"]
     lines += ["[gc]", "\tauto = 0", "[maintenance]", "\tauto = false", ""]
     return "\n".join(lines)
 
@@ -425,19 +441,24 @@ class SnapshotStores:
     async def _create(
         self, path: Path, checkout: GitRepository, deadline: Deadline
     ) -> SnapshotStore:
+        object_format = await _object_format(checkout, deadline)
         await asyncio.to_thread(_remove_tree, path)
-        await init_bare_store(path, deadline)
+        await init_bare_store(path, deadline, object_format)
         settings = await _copied_settings(checkout, deadline)
-        return await asyncio.to_thread(self._configure, path, checkout, settings)
+        return await asyncio.to_thread(self._configure, path, checkout, settings, object_format)
 
     def _configure(
-        self, path: Path, checkout: GitRepository, settings: dict[str, str]
+        self,
+        path: Path,
+        checkout: GitRepository,
+        settings: dict[str, str],
+        object_format: str,
     ) -> SnapshotStore:
         """Write a new store's config and exclude file, and check it like any other."""
         if not _real_chain(self._instance.directory, path):
             _remove_tree(path)
             raise StoreUnavailable("The snapshot store isn't a private directory")
-        config = _config_text(settings)
+        config = _config_text(settings, object_format)
         (path / "config").write_text(config)
         info = path / "info"
         with contextlib.suppress(FileExistsError):

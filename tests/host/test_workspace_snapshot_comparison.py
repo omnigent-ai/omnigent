@@ -57,8 +57,9 @@ async def _changes(  # type: ignore[no-untyped-def]
     return await list_working_copy_changes(
         root,
         ListWorkingCopyChangesRequest(
-            comparison=Comparison(kind=kind), from_snapshot=from_snapshot
-        ),  # type: ignore[arg-type]
+            comparison=Comparison(kind=kind),  # type: ignore[arg-type]
+            from_snapshot=from_snapshot,
+        ),
     )
 
 
@@ -249,5 +250,29 @@ async def test_a_client_that_doesnt_ask_for_the_snapshot_gets_the_working_tree_a
 
     assert sorted(file.path for file in response.files) == ["a.txt", "new.txt"]
     assert all(file.HasField("working") for file in response.files)
+    assert not response.base.HasField("snapshot")
+    assert not listed.HasField("working_copy")
+
+
+async def test_a_checkout_whose_store_is_refused_lists_its_working_tree_instead_of_clean(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E.g. the workspace is the home directory, which holds the host's default data dir."""
+    root = _repository(tmp_path / "repo")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(root / ".omnigent"))
+    (root / "a.txt").write_text("edited\n")
+    manager = snapshots.working_copy_snapshots()
+    assert manager is not None
+    repository = await GitRepository.discover(root, Deadline(10))
+    assert repository is not None
+
+    await _changes(root)  # starts the capture, which the store refusal fails
+    await poll_until_async(lambda: manager.failing(repository), timeout_s=30)
+    response = await _changes(root)
+    listed = await list_branch_commits(root, _commits_request())
+
+    # The live listing, so the edit shows, and the host's own data files, untracked here, too.
+    edited = [file for file in response.files if file.path == "a.txt"]
+    assert edited and edited[0].HasField("working")
     assert not response.base.HasField("snapshot")
     assert not listed.HasField("working_copy")

@@ -27,7 +27,10 @@ def _store_view(store: GitRepository, repository: GitRepository) -> GitRepositor
 async def snapshot_changes(
     repository: GitRepository, base: ComparisonBase, workspace: Path, deadline: Deadline
 ) -> WorkingCopyChanges | None:
-    """List a working-copy comparison from the snapshot, or ``None`` when the flag is off.
+    """List a working-copy comparison from the snapshot, or ``None`` to list the working tree.
+
+    ``None`` when the flag is off, or when captures of this checkout fail and no snapshot
+    of its HEAD exists.
 
     :param repository: The checkout, at the folder the request compared.
     :param base: The resolved comparison; its head is HEAD.
@@ -41,6 +44,11 @@ async def snapshot_changes(
     # The store's check first, so a store found changed is captured again right away.
     store = await manager.store_for(repository)
     latest = manager.latest(repository, workspace)
+    current = latest is not None and latest.head == base.head
+    if not current and manager.failing(repository):
+        # Captures fail here, e.g. the store would be in the workspace: list the working tree
+        # as without snapshots, rather than committed changes that would look clean.
+        return None
     message = SnapshotMessage(capturing=manager.capturing(repository))
     reader, head = repository, base.head
     if latest is not None and latest.head == base.head:
@@ -85,6 +93,8 @@ def working_copy_entry(
     if manager is None:
         return None
     latest = manager.latest(repository, workspace)
+    if (latest is None or latest.head != head) and manager.failing(repository):
+        return None  # no snapshot to offer, nor one coming
     message = SnapshotMessage(capturing=manager.capturing(repository))
     if latest is not None and latest.head == head:
         message.captured_at_unix = int(latest.captured_at)

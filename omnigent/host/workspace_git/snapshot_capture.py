@@ -51,7 +51,6 @@ MAX_CAPTURE_PATHS = 100_000
 _STATUS_OUTPUT_BYTES = 128 * 1024 * 1024
 # A published snapshot older than this is captured again on the next request.
 REFRESH_AFTER_S = 30.0
-_ZERO_OBJECT = "0" * 40
 
 
 @dataclass(frozen=True)
@@ -341,7 +340,8 @@ async def publish(
     old = current.stdout.decode().strip() if current.success else ""
     if snapshot.commit is not None:
         await store.run(
-            ["update-ref", SNAPSHOT_REF, snapshot.commit, old or _ZERO_OBJECT],
+            # No ref yet: the all-zero name, as long as the store's object names.
+            ["update-ref", SNAPSHOT_REF, snapshot.commit, old or "0" * len(snapshot.commit)],
             deadline=deadline,
             background=True,
         )
@@ -431,6 +431,11 @@ class WorkingCopySnapshots:
             state.stale = True
             return None
         return state.store
+
+    def failing(self, checkout: GitRepository) -> bool:
+        """Whether the last capture of ``checkout`` failed, e.g. its store was refused."""
+        state = self._checkouts.get(checkout.top_level)
+        return state is not None and state.failures > 0
 
     async def cancel_captures(self) -> None:
         """Cancel every capture still running, and wait until each has stopped."""

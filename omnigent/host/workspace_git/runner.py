@@ -610,14 +610,22 @@ async def _git_version(deadline: Deadline) -> tuple[int, int] | None:
     return parse_version(output.stdout.decode("utf-8", "replace"))
 
 
-async def init_bare_store(path: Path, deadline: Deadline) -> None:
+async def init_bare_store(path: Path, deadline: Deadline, object_format: str = "sha1") -> None:
     """Create an empty bare repository at ``path``, without template hooks or files.
 
+    :param object_format: The checkout's, ``sha1`` or ``sha256``, so its objects can be read.
     :raises GitError: When Git can't create it.
     """
     output = await _run(
         path.parent,
-        ["init", "--bare", "--quiet", "--template=", str(path)],
+        [
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            f"--object-format={object_format}",
+            str(path),
+        ],
         deadline=deadline,
         slots=[_host_semaphore()],
     )

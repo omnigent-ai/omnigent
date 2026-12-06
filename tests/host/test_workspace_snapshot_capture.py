@@ -887,3 +887,22 @@ async def test_a_capture_on_a_slow_filesystem_never_stalls_the_event_loop(
     published = snapshots.published(checkout)
     assert published is not None and published.commit is not None
     assert longest_stall < 0.25
+
+
+async def test_a_sha256_checkout_is_captured_in_a_store_of_the_same_format(
+    stores: SnapshotStores, tmp_path: Path
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _quiet_git(root, "init", "-q", "-b", "main", "--object-format=sha256")
+    _quiet_git(root, "config", "user.email", "dev@example.com")
+    _quiet_git(root, "config", "user.name", "Dev")
+    _write(root, "a.txt", "a\n")
+    _commit_all(root, "first")
+    _write(root, "a.txt", "edited\n")
+    _write(root, "new.txt", "new\n")
+
+    store, commit = await _capture(stores, root)
+
+    assert commit is not None and len(commit) == 64
+    assert set(await _tree(store, commit)) == {"a.txt", "new.txt"}
