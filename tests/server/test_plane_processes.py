@@ -52,8 +52,6 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
     mock_root.mkdir()
     base_env = {key: value for key, value in os.environ.items() if key in {"PATH", "LANG"}}
     server_env = {"OMNIGENT_FEATURES": "factory", "OMNIGENT_RUNNER_ZYGOTE": "0"}
-    if supervised:
-        server_env["OMNIGENT_SERVER_TWO_PROCESS"] = "1"
     from tempfile import TemporaryDirectory
 
     with (
@@ -65,7 +63,8 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
             server_cwd=_REPO,
             server_env=server_env,
             base_env=base_env,
-            server_args=(["--plane", "session"] if not supervised else []) + ["--no-open"],
+            server_args=(["--plane", "session"] if not supervised else ["--two-process"])
+            + ["--no-open"],
         ) as session,
         httpx.Client(
             base_url=session.base_url,
@@ -185,7 +184,8 @@ def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
             "OMNIGENT_RUNNER_ZYGOTE": "0",
             "OMNIGENT_FEATURES": "factory",
         }
-        command = [sys.executable, "-m", "omnigent.cli", "server", "--no-open"]
+        plain_command = [sys.executable, "-m", "omnigent.cli", "server", "--no-open"]
+        command = [*plain_command, "--two-process"]
         parents = []
         foreground = None
 
@@ -216,7 +216,43 @@ def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
                 return True
 
         try:
-            for case in ("first-start", "background", "reuse", "crash-recovery"):
+            for case in (
+                "inherited-variable",
+                "first-start",
+                "background",
+                "reuse",
+                "crash-recovery",
+            ):
+                if case == "inherited-variable":
+                    from tests._helpers.live_server import find_free_port
+
+                    port = find_free_port()
+                    with (tmp_path / "plain.log").open("w") as log:
+                        foreground = subprocess.Popen(
+                            [*plain_command, "--port", str(port)],
+                            env=env,
+                            cwd=_REPO,
+                            stdout=log,
+                            stderr=log,
+                        )
+
+                    def plain_ready(port: int = port):
+                        try:
+                            return (
+                                httpx.get(
+                                    f"http://127.0.0.1:{port}/health", timeout=1, trust_env=False
+                                ).status_code
+                                == 200
+                            )
+                        except httpx.HTTPError:
+                            return False
+
+                    poll_until(plain_ready, timeout_s=90, interval_s=0.1)
+                    assert not record_path.exists()
+                    assert psutil.Process(foreground.pid).children(recursive=True) == []
+                    foreground.terminate()
+                    foreground.wait(timeout=30)
+                    continue
                 if case == "first-start":
                     log = (tmp_path / "pair.log").open("w")
                     foreground = subprocess.Popen(
@@ -237,6 +273,16 @@ def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
                         command, env=env, cwd=_REPO, capture_output=True, text=True, timeout=30
                     )
                     assert reused.returncode == 0 and "reusing" in reused.stdout, reused.stderr
+                    adopted = subprocess.run(
+                        [*plain_command, "--background"],
+                        env=env,
+                        cwd=_REPO,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    assert adopted.returncode == 0, adopted.stdout + adopted.stderr
+                    assert read_record()["parent"] == before
                 else:
                     old_parent = record["parent"]["pid"]
                     os.kill(old_parent, signal.SIGKILL)
@@ -246,6 +292,8 @@ def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
                 parents.append(record["parent"]["pid"])
                 assert len(record["children"]) == 2
                 child_envs = [psutil.Process(item["pid"]).environ() for item in record["children"]]
+                for item in record["children"]:
+                    assert "--two-process" not in psutil.Process(item["pid"]).cmdline()
                 assert (
                     child_envs[0]["OMNIGENT_PLANE_TOKEN"] == child_envs[1]["OMNIGENT_PLANE_TOKEN"]
                 )

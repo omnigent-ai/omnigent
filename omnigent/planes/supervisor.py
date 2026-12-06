@@ -20,16 +20,11 @@ import click
 import httpx
 import psutil
 
-SETTING = "OMNIGENT_SERVER_TWO_PROCESS"
 PARENT_FD = "OMNIGENT_PLANE_PARENT_FD"
 TOKEN = "OMNIGENT_PLANE_TOKEN"
 INTERNAL_SOCKET = "OMNIGENT_PLANE_INTERNAL_SOCKET"
 PROJECT_SOCKET = "OMNIGENT_PLANE_PROJECT_SOCKET"
 PUBLIC_FD = "OMNIGENT_PLANE_PUBLIC_FD"
-
-
-def enabled() -> bool:
-    return os.environ.get(SETTING, "").lower() in {"1", "true", "yes", "on"}
 
 
 def _process(entry: dict[str, Any]) -> psutil.Process | None:
@@ -66,7 +61,7 @@ def reusable(root: Path, expected: str, *, canonical: bool = False) -> str | Non
     record = _read(root / "plane-pair.json")
     from omnigent.host.local_server import server_config_signature
 
-    runtime_signature = server_config_signature()
+    runtime_signature = server_config_signature(two_process=True)
     matches = record.get("runtime_signature") == runtime_signature and (
         record.get("signature") == expected
         or (canonical and record.get("local_signature") == runtime_signature)
@@ -133,10 +128,10 @@ class PairLease:
             "signature": self.signature,
             "url": url,
             "ready": ready,
-            "runtime_signature": server_config_signature(),
+            "runtime_signature": server_config_signature(two_process=True),
         }
         if self.local:
-            value["local_signature"] = server_config_signature()
+            value["local_signature"] = server_config_signature(two_process=True)
         temporary = self.record.with_suffix(".tmp")
         descriptor = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "w") as output:
@@ -252,7 +247,7 @@ def run_pair(
         if canonical:
             from omnigent.host.local_server import register_local_server
 
-            register_local_server(port)
+            register_local_server(port, two_process=True)
         click.echo(f"Two-process server ready at {url}")
         while not shutdown.wait(0.1):
             for plane, child in zip(("project", "session"), children, strict=True):

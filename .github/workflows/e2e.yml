@@ -162,8 +162,6 @@ jobs:
     if: needs.setup.outputs.e2e == 'true' && github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    env:
-      OMNIGENT_SERVER_TWO_PROCESS: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -176,7 +174,7 @@ jobs:
       - name: Install project and test dependencies
         run: uv sync --locked --extra all --group test
       - name: Exercise the existing end-to-end fixture with two planes
-        run: uv run pytest tests/e2e/test_agents_sdk_basic.py --reruns 0 --timeout=180 -q
+        run: uv run pytest tests/e2e/test_agents_sdk_basic.py --two-process-server --reruns 0 --timeout=180 -q
 
   harness-e2e:
     # Journeys for native harnesses whose CLI the sharded lane does not install.

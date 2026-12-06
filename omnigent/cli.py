@@ -4713,6 +4713,12 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 
 @cli.group("server", invoke_without_command=True)
 @click.option(
+    "--two-process",
+    is_flag=True,
+    hidden=True,
+    help="Advanced: supervise a session process and a project process.",
+)
+@click.option(
     "--plane",
     type=click.Choice(["all", "session", "project"]),
     default="all",
@@ -4830,6 +4836,7 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 @click.pass_context
 def server(
     ctx: click.Context,
+    two_process: bool,
     plane: str,
     host: str,
     port: int,
@@ -4857,6 +4864,7 @@ def server(
     :param host: Interface to bind, e.g. ``"127.0.0.1"``.
     :param ctx: Click invocation context used to tell whether
         ``--port`` came from the command line or from the default.
+    :param two_process: Explicitly supervise one child for each plane.
     :param port: TCP port to listen on, e.g. ``6767``.
     :param database_uri: Optional database URI, e.g.
         ``"sqlite:///omnigent.db"``.
@@ -4884,6 +4892,8 @@ def server(
         var that ``create_app`` reads; ``None`` leaves the env var untouched.
     :returns: None.
     """
+    if two_process and plane != "all":
+        raise click.UsageError("--two-process cannot be combined with a non-all --plane.")
     if plane != "all" and (background or ctx.invoked_subcommand is not None):
         raise click.UsageError("A non-all --plane is supported only for a foreground server.")
 
@@ -4896,7 +4906,7 @@ def server(
 
     supervisor.watch_parent()
     pair_lease = None
-    if plane == "all" and supervisor.enabled() and not background:
+    if two_process and not background:
         from omnigent.host.local_server import _local_data_dir
 
         pair_signature = supervisor.signature(ctx.params)
@@ -4943,7 +4953,10 @@ def server(
         # `omnigent server --background` is the canonical spelling for the
         # detached server; the deprecated ``server start`` alias routes to the
         # same helper so both spellings can never drift.
-        _run_background_server()
+        if two_process:
+            _run_background_server(two_process=True)
+        else:
+            _run_background_server()
         return
 
     port_source = ctx.get_parameter_source("port")
@@ -5517,7 +5530,7 @@ def _stop_local_server_and_daemon(*, force: bool) -> bool:
     return was_running or orphan_pid is not None
 
 
-def _run_background_server() -> None:
+def _run_background_server(*, two_process: bool = False) -> None:
     """Ensure (or reuse) the managed detached local server and report it.
 
     The shared body of ``omnigent server --background`` and its deprecated
@@ -5527,7 +5540,11 @@ def _run_background_server() -> None:
 
     :returns: None.
     """
-    startup = ensure_local_omnigent_server()
+    startup = (
+        ensure_local_omnigent_server(two_process=True)
+        if two_process
+        else ensure_local_omnigent_server()
+    )
     verb = (
         "Started background server at"
         if startup.spawned
