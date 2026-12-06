@@ -30191,7 +30191,7 @@
     },
     "/v1/spaces/templates": {
       "get": {
-        "description": "A page of the caller's own published templates (`shared_via` `\"owner\"`), then\ntemplates shared with the caller, `{\"items\", \"next_cursor\"}`, each as\n`GET /spaces/templates/{template_id}` answers it, with `shared_via`. A page can be\nshort and continue.",
+        "description": "A page of the caller's own published templates (`shared_via` `\"owner\"`), then\ntemplates shared with the caller, `{\"items\", \"next_cursor\"}`, each with `shared_via`\nand a summary of its published revision; `GET /spaces/templates/{template_id}` adds\nthe revision's page and defaults. A page can be short and continue.",
         "operationId": "space_templates_v1_spaces_templates_get",
         "parameters": [
           {

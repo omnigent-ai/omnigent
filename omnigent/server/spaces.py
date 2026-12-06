@@ -483,9 +483,9 @@ def create_spaces_router(
     @router.get("/spaces/templates", openapi_extra={"parameters": _PAGE_PARAMETERS})
     async def space_templates(request: Request) -> Response:
         """A page of the caller's own published templates (``shared_via`` ``"owner"``), then
-        templates shared with the caller, ``{"items", "next_cursor"}``, each as
-        ``GET /spaces/templates/{template_id}`` answers it, with ``shared_via``. A page can be
-        short and continue."""
+        templates shared with the caller, ``{"items", "next_cursor"}``, each with ``shared_via``
+        and a summary of its published revision; ``GET /spaces/templates/{template_id}`` adds
+        the revision's page and defaults. A page can be short and continue."""
         limit, cursor = _page(request, 100)
         return _json(await run(request, lambda service: service.templates(limit, cursor)))
 

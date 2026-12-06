@@ -983,7 +983,7 @@ class SpaceService:
             "share_mode": self._reconciled_settings(space)["mode"],
             "template_id": self.store.template_id(space.id),
             "draft": self._draft(space, publication),
-            "pending_revision_id": self._pending_revision(space, permissions, publication),
+            "pending_revision_id": self._pending_revision(space, permissions),
         }
 
     def _note_pending(self, space: Space, revision_id: str) -> None:
@@ -1021,11 +1021,11 @@ class SpaceService:
                 break
         _log.warning("could not record a template's pending draft", exc_info=True)
 
-    def _pending_revision(
-        self, space: Space, permissions: SpacePermissions, publication: dict | None
-    ) -> str | None:
-        """The viewer's newest draft of a template they may publish, when it isn't published yet;
-        ``None`` otherwise, so a space's response reads the same for everyone else."""
+    def _pending_revision(self, space: Space, permissions: SpacePermissions) -> str | None:
+        """The viewer's newest draft of a template they may publish, while it is unpublished;
+        ``None`` otherwise, so a space's response reads the same for everyone else. Publishing
+        copies a revision into ``code/revisions/`` for good, so one ever published, even an older
+        one republished, is not pending."""
         if not permissions.publish or self._settings(space)["mode"] != "template":
             return None
         current = ImmutableDocumentStore(
@@ -1034,8 +1034,11 @@ class SpaceService:
         revision_id = current.value.get("revision_id") if current is not None else None
         if not isinstance(revision_id, str):
             return None
-        if publication is not None and publication["value"]["revision_id"] == revision_id:
-            return None
+        try:
+            self._files(space).read_json(f"code/revisions/{_revision_id(revision_id)}.json")
+            return None  # Published before.
+        except NotFound:
+            pass
         try:
             self._own(space).read_json(f"{DRAFTS_ROOT}/{_revision_id(revision_id)}.json")
         except NotFound:

@@ -293,6 +293,17 @@ def test_a_template_reports_the_viewers_newest_unpublished_draft(spaces: Fixture
     assert published["pending_revision_id"] is None
     second = revision(owner, app, html="<main>v2</main>")
     assert owner.get(app["id"])["pending_revision_id"] == second["id"]
+    # Publish the newer one, then republish the older: the newer stays published, not pending.
+    newer = owner.publish(
+        app["id"], {"revision_id": second["id"], "if_version": published["version"]}
+    )
+    assert newer["pending_revision_id"] is None
+    rolled_back = owner.publish(
+        app["id"], {"revision_id": first["id"], "if_version": newer["version"]}
+    )
+    assert rolled_back["published_revision"] == first["id"]
+    assert rolled_back["pending_revision_id"] is None
+    assert owner.get(app["id"])["pending_revision_id"] is None
     # Only someone who may publish is told; a viewer is not.
     spaces.access.share(app, 2, READ)
     assert spaces.service(2).get(app["id"])["pending_revision_id"] is None

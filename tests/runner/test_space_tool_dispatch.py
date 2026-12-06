@@ -22,7 +22,6 @@ from omnigent.runner.tool_dispatch import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.spec.parser import parse_tool_groups
 from omnigent.spec.types import AgentSpec
@@ -34,7 +33,6 @@ from omnigent.stores.space_store.local import LocalSpaceStore
 from omnigent.tools import ToolManager
 from omnigent.tools.builtins.spaces import SPACE_TOOLS
 from tests.server.helpers import build_agent_bundle
-from tests.spaces.grant_store import SpaceGrantStore
 
 SESSION = "4e92b5a0c0ee6db3f874f9c4a3f855a5"
 OTHER_SESSION = "7d1c2e0f4b5a49c3a8e6f0b1c2d3e4f5"
@@ -123,29 +121,6 @@ async def server(db_uri: str, tmp_path: Path) -> AsyncIterator[httpx.AsyncClient
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"}),
         space_store=LocalSpaceStore(str(tmp_path / "spaces")),
-    )
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        yield client
-
-
-@pytest_asyncio.fixture()
-async def sharing_server(db_uri: str, tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
-    """The real app with space grants kept, as templates need: the server refuses a
-    template where its spaces can't be shared."""
-    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
-    conversations = SqlAlchemyConversationStore(db_uri)
-    conversations.create_conversation(conversation_id=SESSION)
-    app = create_app(
-        agent_store=SqlAlchemyAgentStore(db_uri),
-        file_store=SqlAlchemyFileStore(db_uri),
-        conversation_store=conversations,
-        artifact_store=artifacts,
-        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"}),
-        space_store=LocalSpaceStore(str(tmp_path / "spaces")),
-        permission_store=SpaceGrantStore(db_uri),
-        auth_provider=UnifiedAuthProvider(source="header", local_single_user=True),
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -385,9 +360,8 @@ async def test_a_server_without_spaces_says_so(status: int, body: dict) -> None:
 
 @pytest.mark.asyncio
 async def test_an_agent_makes_a_template_that_only_its_owner_publishes(
-    sharing_server: httpx.AsyncClient,
+    server: httpx.AsyncClient,
 ) -> None:
-    server = sharing_server
     template = await _call(server, "sys_space_create", name="Course", as_template=True)
     assert template["share_mode"] == "template"
     revision = await _call(
