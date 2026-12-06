@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
@@ -379,11 +379,20 @@ describe("ProjectSummary", () => {
     expect(within(shipped).getByText("On target")).toBeTruthy();
     expect(within(shipped).getByText("Target: at least 5")).toBeTruthy();
     expect(within(shipped).getByText("9")).toBeTruthy();
-    expect(within(shipped).getByTestId("project-kpi-bars").children).toHaveLength(8);
-    const day = within(shipped).getByTestId("project-kpi-bars").querySelector("button")!;
+    const bars = within(shipped).getByTestId("project-kpi-bars");
+    expect(bars.children).toHaveLength(8);
+    // The days share one Tab stop; the arrow keys and End move between them.
+    expect([...bars.querySelectorAll("[tabindex='0']")]).toEqual([bars.children[0]]);
+    const day = bars.querySelector("button")!;
     fireEvent.focus(day);
     expect((await screen.findByRole("tooltip")).textContent).toContain("Completed day");
     fireEvent.blur(day);
+    act(() => day.focus());
+    fireEvent.keyDown(day, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(bars.children[1]);
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    expect(document.activeElement).toBe(bars.children[7]);
+    act(() => (document.activeElement as HTMLElement).blur());
     expect(within(leadTime).getByText("Off target")).toBeTruthy();
     expect(within(leadTime).getByText("30.5 h")).toBeTruthy();
     expect(within(leadTime).getByText("Last 7 days, from 18 tickets")).toBeTruthy();

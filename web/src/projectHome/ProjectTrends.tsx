@@ -10,6 +10,7 @@ import {
   type ProjectStatusTrendDay,
   type ProjectStatusTrends,
 } from "@/lib/projectTrendsApi";
+import { CHART_KEYS_HINT, useChartPointFocus } from "./chartPointFocus";
 import type { StatusDrilldown } from "./ProjectStatusItems";
 
 type TrendField = Exclude<keyof ProjectStatusTrendDay, "day_utc">;
@@ -101,6 +102,10 @@ function Chart({
   const { days } = trends;
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const tooltipId = useId();
+  const hintId = useId();
+  const focus = useChartPointFocus(
+    days.flatMap((day, index) => (day[chart.field] === null ? [] : [index])),
+  );
   const activeDay = activeIndex === null ? undefined : days[activeIndex];
   const activeHorizontal =
     activeIndex === null
@@ -176,12 +181,9 @@ function Chart({
               );
             }}
             onPointerLeave={() => setActiveIndex(null)}
-            aria-label={`${chart.title} per ${trends.bucket}: ${days
-              .map(
-                (day) =>
-                  `${unit}${readableDay(day.day_utc)} ${format(day[chart.field], chart.money)}`,
-              )
-              .join(", ")}`}
+            {...focus.group}
+            aria-label={`${chart.title} per ${trends.bucket}`}
+            aria-describedby={hintId}
             data-testid="project-trend-line"
           >
             {[8, 80, 152].map((position) => (
@@ -245,7 +247,7 @@ function Chart({
                   strokeLinecap="round"
                   vectorEffect="non-scaling-stroke"
                   opacity={activeIndex === index ? 1 : index === days.length - 1 ? 0.5 : 1}
-                  tabIndex={0}
+                  {...focus.point(index)}
                   role="img"
                   aria-label={`${unit}${readableDay(day.day_utc)}: ${format(value, chart.money)}`}
                   aria-describedby={activeIndex === index ? tooltipId : undefined}
@@ -257,6 +259,9 @@ function Chart({
               );
             })}
           </svg>
+          <span id={hintId} className="sr-only">
+            {CHART_KEYS_HINT}
+          </span>
           {activeDay && (
             <div
               id={tooltipId}

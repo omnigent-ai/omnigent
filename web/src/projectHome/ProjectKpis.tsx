@@ -1,5 +1,5 @@
 import { SummarySectionHeader } from "./SummarySectionHeader";
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { InfoIcon, TargetIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -45,6 +45,7 @@ const KPI_WINDOW: ProjectStatusWindow = "7d";
 import { formatUploadTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import type { StatusItemMetric } from "@/lib/projectStatusItemsApi";
+import { CHART_KEYS_HINT, useChartPointFocus } from "./chartPointFocus";
 import type { StatusDrilldown } from "./ProjectStatusItems";
 import { TicketError } from "./TicketControls";
 
@@ -285,14 +286,19 @@ export function KpiTile({
 function KpiBars({ kpi }: { kpi: ProjectKpiValue }) {
   const days = kpi.trend?.days ?? [];
   const max = Math.max(0, ...days.map((day) => day.value ?? 0));
+  const hintId = useId();
+  const focus = useChartPointFocus(days.map((_, index) => index));
   return (
     <TooltipProvider delayDuration={0}>
+      <span id={hintId} className="sr-only">
+        {CHART_KEYS_HINT}
+      </span>
       <div
         className="flex h-20 items-end gap-1"
         role="group"
-        aria-label={`Per day: ${days
-          .map((day) => `${day.day_utc} ${formatKpiValue(day.value, kpi.unit)}`)
-          .join(", ")}`}
+        {...focus.group}
+        aria-label={`${kpi.name} per day`}
+        aria-describedby={hintId}
         data-testid="project-kpi-bars"
       >
         {days.map((day, index) => {
@@ -303,6 +309,7 @@ function KpiBars({ kpi }: { kpi: ProjectKpiValue }) {
               <TooltipTrigger asChild>
                 <button
                   type="button"
+                  {...focus.point(index)}
                   aria-label={`${day.day_utc}${today ? " (today)" : ""}: ${formatKpiValue(day.value, kpi.unit)}`}
                   className="group flex h-full min-w-0 flex-1 items-end rounded-sm bg-muted/20 transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=delayed-open]:ring-2 data-[state=delayed-open]:ring-primary/50"
                 >
