@@ -18,6 +18,7 @@ from omnigent.planes.api import (
     PLANE_API_VERSION,
     PLANE_TOKEN_HEADER,
     PlaneError,
+    SessionEventsRequest,
     TurnDeliveryReply,
     TurnDeliveryRequest,
 )
@@ -54,32 +55,47 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
     )
 
 
-def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
-    """Build the private app explicitly; do not mount it on the public app."""
+def _create_internal_app(
+    owner_app: Any,
+    *,
+    auth: PlaneAuth,
+    operation: str = "Turn delivery",
+    disabled_is_gone: bool = False,
+) -> FastAPI:
+    """Share authentication, errors and versioning between private listeners."""
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
     @app.middleware("http")
     async def authenticate(request: Request, call_next: Any) -> Any:
         if not auth.authenticate(request.headers):
             return _error(401, "unauthorized", "Plane authentication failed")
-        if not factory_may_be_enabled(session_app.state.feature_flags):
-            return _error(404, "gone", "Factory delivery is disabled")
+        if not factory_may_be_enabled(owner_app.state.feature_flags):
+            if disabled_is_gone:
+                return _error(404, "gone", "Factory delivery is disabled")
+            return _error(503, "retry", f"{operation} is unavailable")
         response = await call_next(request)
         response.headers[PLANE_API_HEADER] = PLANE_API_VERSION
         return response
 
     @app.exception_handler(Exception)
     async def unavailable(_request: Request, _exc: Exception) -> JSONResponse:
-        _logger.error("Session-plane turn delivery failed")
-        return _error(503, "retry", "Turn delivery is unavailable")
+        _logger.error("%s failed", operation)
+        return _error(503, "retry", f"{operation} is unavailable")
 
     @app.exception_handler(RequestValidationError)
     async def invalid(_request: Request, _exc: RequestValidationError) -> JSONResponse:
-        return _error(422, "invalid", "Invalid turn delivery request")
+        return _error(422, "invalid", f"Invalid {operation.lower()} request")
 
     @app.exception_handler(HTTPException)
     async def missing(_request: Request, exc: HTTPException) -> JSONResponse:
         return _error(exc.status_code, "not_found", "Plane route not found")
+
+    return app
+
+
+def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
+    """Build the private app explicitly; do not mount it on the public app."""
+    app = _create_internal_app(session_app, auth=auth, disabled_is_gone=True)
 
     @app.post("/internal/v1/sessions/{session_id}/turns")
     async def turn(session_id: str, body: TurnDeliveryRequest) -> Any:
@@ -122,5 +138,25 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
             if result is False:
                 return _error(404, "gone", "Session cannot accept this turn")
             return TurnDeliveryReply(result=result)
+
+    return app
+
+
+def create_project_plane_app(project_app: Any, *, auth: PlaneAuth) -> FastAPI:
+    """Expose event delivery without starting project workers or adding public routes."""
+    from omnigent.planes.inprocess import InProcessSessionEvents
+
+    app = _create_internal_app(project_app, auth=auth, operation="Session events")
+
+    @app.post("/internal/v1/projects/{project_id}/session-events")
+    async def events(project_id: str, body: SessionEventsRequest) -> Any:
+        with workspace_scope(body.workspace_id):
+            runtime = project_app.state.factory
+            if runtime is None or not await asyncio.to_thread(
+                runtime.session_events_open, project_id
+            ):
+                return _error(503, "retry", "Session events are unavailable")
+            await InProcessSessionEvents(runtime).send(project_id, body)
+            return {}
 
     return app
