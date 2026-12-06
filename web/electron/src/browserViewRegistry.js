@@ -20,6 +20,7 @@
 const { randomUUID } = require("node:crypto");
 const {
   checkAgentNavigation,
+  externalAppScheme,
   isAgentConnectionAllowed,
   isAgentNavigationAllowed,
   isDirectOnly,
@@ -39,6 +40,16 @@ const {
 
 // Each view is a separate renderer process; the cap bounds memory per window.
 const DEFAULT_CAP = 20;
+
+// The frame that started a navigation, else the tab's page; an opaque origin stays unnamed.
+function navigationOrigin(event, wc) {
+  try {
+    const origin = event?.initiator ? event.initiator.origin : new URL(wc.getURL()).origin;
+    return origin && origin !== "null" ? origin : null;
+  } catch {
+    return null;
+  }
+}
 
 // Map WebSocket handshakes onto the HTTP URL rules.
 function httpUrlForWebSocket(url) {
@@ -103,6 +114,8 @@ function createBrowserViewRegistry({
   copyTextToClipboard = () => {}, // (text) => clipboard.writeText(text)
   showContextMenu = () => {}, // (items) => Menu.buildFromTemplate(items).popup(...)
   onSuppressionChange = () => {}, // dismiss shell-owned UI when an overlay hides the pane
+  // ({ webContents, url, scheme, origin, signal }) => ask before an OS app opens a page's link.
+  confirmExternalProtocol = () => {},
   allowsLocalhost: contextAllowsLocalhost = () => false,
   // (hostname, partition) => Promise<string[]> for the agent DNS check, and
   // (url, partition) => Promise<string> ("DIRECT" or a PAC-style proxy list).
@@ -180,6 +193,8 @@ function createBrowserViewRegistry({
   // Set by an SPA that opens `browser-open-tab` requests as new tabs; an older
   // SPA would drop them, so modifier-clicks navigate in place until declared.
   let openTabSupported = false;
+  // Settles once the newest app-link dialog in this registry's window has closed.
+  let lastExternalProtocolClosed = Promise.resolve();
 
   // Apply the current suppress flag to the active view (no-op with none active).
   function applyActiveVisibility() {
@@ -224,6 +239,9 @@ function createBrowserViewRegistry({
       // Enables navigation guards; renderer IPC always sets it.
       navigationPolicyEnforced: false,
       agentContext: null,
+      // One app-link prompt until the user's next click or key press, so a page cannot repeat prompts.
+      externalProtocolArmed: true,
+      externalProtocolPrompt: null,
       // Design-mode listeners + webContents, set by browserIpc's enable handler
       // and cleared on disable/close (console-message forwarder + native-gesture
       // tracker). Null until design mode is enabled for this entry.
@@ -259,6 +277,7 @@ function createBrowserViewRegistry({
     installWindowOpenPolicy(entry);
     attachViewContextMenu(entry);
     attachAgentNavGuard(conversationId, entry);
+    attachExternalProtocolArming(entry);
     attachRecentSessionInput(entry);
     return { ok: true, entry, created: true };
   }
@@ -361,6 +380,7 @@ function createBrowserViewRegistry({
         });
         // Lets agent history navigation report the block.
         if (event?.isMainFrame !== false) entry.agentNavBlockedError = verdict.error;
+        offerExternalProtocol(entry, event, targetUrl);
       }
     };
     wc.on("will-navigate", (event, targetUrl) => {
@@ -373,6 +393,60 @@ function createBrowserViewRegistry({
     wc.on("will-frame-navigate", (event) => {
       // will-frame-navigate passes a single event whose `.url` is the target.
       guard(event, event && event.url);
+    });
+  }
+
+  // The view never loads an app link, but the user may still open it in its app.
+  function offerExternalProtocol(entry, event, url) {
+    const scheme = externalAppScheme(url);
+    if (scheme === null || !entry.externalProtocolArmed) return;
+    entry.externalProtocolArmed = false;
+    const previous = entry.externalProtocolPrompt;
+    previous?.controller.abort();
+    const controller = new AbortController();
+    const wc = entry.view.webContents;
+    const origin = navigationOrigin(event, wc);
+    // GTK cannot close a dialog while a newer modal dialog holds the window's input grab,
+    // so a window shows one of these dialogs at a time.
+    const closed = lastExternalProtocolClosed
+      .then(() =>
+        controller.signal.aborted
+          ? undefined
+          : confirmExternalProtocol({
+              webContents: wc,
+              url,
+              scheme,
+              origin,
+              signal: controller.signal,
+            }),
+      )
+      .catch(() => {})
+      .finally(() => {
+        if (entry.externalProtocolPrompt?.controller === controller) {
+          entry.externalProtocolPrompt = null;
+        }
+      });
+    entry.externalProtocolPrompt = { controller, closed };
+    lastExternalProtocolClosed = closed;
+  }
+
+  // Like Chrome, a page asks again only after the user's own click or key press;
+  // navigations, including the agent's and a page's own reloads, never re-arm it.
+  function attachExternalProtocolArming(entry) {
+    const wc = entry.view && entry.view.webContents;
+    if (!wc || typeof wc.on !== "function") return;
+    wc.on("input-event", (_event, input) => {
+      if (agentInputInFlight(wc)) return;
+      const type = input && input.type;
+      if (type === "mouseDown" || type === "keyDown" || type === "rawKeyDown") {
+        entry.externalProtocolArmed = true;
+      }
+    });
+    // A prompt answers for the page on screen, so a new page closes it once it starts.
+    wc.on("did-start-navigation", (_event, url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace && externalAppScheme(url) === null) {
+        entry.externalProtocolPrompt?.controller.abort();
+      }
     });
   }
 
@@ -732,6 +806,7 @@ function createBrowserViewRegistry({
         const prev = entries.get(activeConversationId);
         if (prev) {
           cancelRecentSessionInput(prev, true);
+          prev.externalProtocolPrompt?.controller.abort();
           try {
             detachFromHost(prev.view);
           } catch {
@@ -751,6 +826,7 @@ function createBrowserViewRegistry({
         const prev = entries.get(activeConversationId);
         if (prev) {
           cancelRecentSessionInput(prev, true);
+          prev.externalProtocolPrompt?.controller.abort();
           try {
             detachFromHost(prev.view);
           } catch {
@@ -771,6 +847,7 @@ function createBrowserViewRegistry({
       const prev = entries.get(activeConversationId);
       if (prev) {
         cancelRecentSessionInput(prev, true);
+        prev.externalProtocolPrompt?.controller.abort();
         try {
           detachFromHost(prev.view);
         } catch {
@@ -826,6 +903,7 @@ function createBrowserViewRegistry({
       entry.designModeWebContents = null;
     }
     entry.boundsController.clear();
+    entry.externalProtocolPrompt?.controller.abort();
     try {
       entry.view.webContents.close();
     } catch {
