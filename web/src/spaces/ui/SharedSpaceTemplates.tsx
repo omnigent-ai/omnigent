@@ -15,11 +15,7 @@ import { SPACES_KEY, invalidateSpaces } from "./spaceQueries";
 
 const TEMPLATE_SHARES_KEY = [...SPACES_KEY, "template-shares"] as const;
 
-/**
- * The viewer's own templates, then those shared with them, beside the built-in ones. Choosing
- * one makes the viewer's own space from its published code and starter data; the template
- * itself never opens. Shown only where the server shares spaces.
- */
+/** Own templates followed by templates shared with the viewer. */
 export function SharedSpaceTemplates({
   onCreated,
   minCardWidth = 200,

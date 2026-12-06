@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { getSpaceRevision, publishSpaceRevision } from "@/spaces/api/spaceApi";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+import { SpaceFrame } from "@/spaces/host/SpaceFrame";
 import { TemplateDraftBanner } from "./TemplateDraftBanner";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
 
@@ -11,6 +12,8 @@ vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   getSpaceRevision: vi.fn(),
   publishSpaceRevision: vi.fn(),
 }));
+
+vi.mock("@/spaces/host/SpaceFrame", () => ({ SpaceFrame: vi.fn(() => null) }));
 
 afterEach(() => vi.clearAllMocks());
 
@@ -58,6 +61,11 @@ describe("a template draft", () => {
     expect(
       screen.getByText("This preview runs with sample data. Nothing you change here is saved."),
     ).toBeInTheDocument();
+    // The frame gets the pending page and its sample records, not the published space's.
+    expect(vi.mocked(SpaceFrame).mock.lastCall?.[0]).toMatchObject({
+      content: expect.objectContaining({ html: "<p>Lessons</p>" }),
+      previewRecords: DRAFT_REVISION.collection_defaults,
+    });
     expect(publishSpaceRevision).not.toHaveBeenCalled();
   });
 

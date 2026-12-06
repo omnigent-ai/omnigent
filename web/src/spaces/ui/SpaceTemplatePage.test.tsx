@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createSpaceFromTemplate, getSpaceTemplate } from "@/spaces/api/spaceApi";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+import { SpaceFrame } from "@/spaces/host/SpaceFrame";
 import { SpaceTemplatePage } from "./SpaceTemplatePage";
 import { SPACES_INFO, spaceFixture, renderWithSpaces } from "./testUtils";
 
@@ -11,6 +12,8 @@ vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   createSpaceFromTemplate: vi.fn(),
   getSpaceTemplate: vi.fn(),
 }));
+
+vi.mock("@/spaces/host/SpaceFrame", () => ({ SpaceFrame: vi.fn(() => null) }));
 
 afterEach(() => vi.clearAllMocks());
 
@@ -214,6 +217,10 @@ describe("a template's link", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Preview" }));
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(vi.mocked(SpaceFrame).mock.lastCall?.[0]).toMatchObject({
+      content: expect.objectContaining({ html: "<p>Lessons</p>" }),
+      previewRecords: SUMMARY.collection_defaults,
+    });
     expect(
       screen.getByText("This preview runs with sample data. Nothing you change here is saved."),
     ).toBeInTheDocument();
