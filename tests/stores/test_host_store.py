@@ -1,4 +1,4 @@
-"""Tests for the host store (persistent host registration)."""
+"""Host registration and session cleanup preserve bindings across retries and replacement races."""
 
 from __future__ import annotations
 
@@ -56,10 +56,10 @@ def _set_updated_at(db_uri: str, host_id: str, value: int) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize("archived", [False, True, "batches"])
 @pytest.mark.parametrize("split_database", [False, True])
 async def test_session_delete_keeps_shared_sandbox_until_last_binding(
-    host_store: HostStore, db_uri: str, archived: bool, split_database, tmp_path, monkeypatch
+    host_store: HostStore, db_uri: str, archived: bool | str, split_database, tmp_path, monkeypatch
 ) -> None:
     host_id = uuid.uuid4().hex
     host_store.register_managed_host(
@@ -71,17 +71,72 @@ async def test_session_delete_keeps_shared_sandbox_until_last_binding(
         sandbox_id="shared-sandbox",
         token_expires_at=now_epoch() + 1000,
     )
-    conversations = SqlAlchemyConversationStore(
-        db_uri, f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None
+    ap_uri = f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None
+    conversations = SqlAlchemyConversationStore(db_uri, ap_uri)
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    captured = []
+    conversations.on_delete(captured.extend)
+    first = conversations.create_conversation(
+        host_id=host_id,
+        workspace="/work",
+        labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32, **{f"unrelated-{i}": "x" for i in range(7)}},
     )
-    first = conversations.create_conversation(host_id=host_id, workspace="/work")
     other = conversations.create_conversation(host_id=host_id, workspace="/work")
+    if archived == "batches":
+        # Real commit boundaries guard lock growth hidden by individually bounded statements.
+        from omnigent.stores.conversation_store import sqlalchemy_store
+
+        monkeypatch.setattr(sqlalchemy_store, "_DELETE_METADATA_BATCH_SIZE", 2)
+        for _ in range(4):
+            conversations.create_conversation(
+                parent_conversation_id=first.id, host_id=host_id, workspace="/work"
+            )
+        committed, pending = [], {}
+
+        def record_delete(connection, cursor, statement, *_args):
+            if statement.startswith("DELETE FROM omnigent_conversation_metadata"):
+                pending[connection] = pending.get(connection, 0) + cursor.rowcount
+
+        def record_commit(connection):
+            removed = pending.pop(connection, 0)
+            if removed:
+                committed.append(removed)
+
+        event.listen(conversations._engine, "after_cursor_execute", record_delete)
+        event.listen(conversations._engine, "commit", record_commit)
+        try:
+            assert await conversations.delete_conversation(first.id)
+        finally:
+            event.remove(conversations._engine, "after_cursor_execute", record_delete)
+            event.remove(conversations._engine, "commit", record_commit)
+        assert committed == [2, 2, 1]
+        assert len(captured) == 5
+        assert conversations.get_conversation(other.id) is not None
+        return
     if archived:
         conversations.update_conversation(other.id, archived=True)
     snapshot = host_store.get_host(host_id)
     assert snapshot is not None
     assert host_store.delete_host(host_id, keep_if_bound=True, expected_host=snapshot) is None
-    assert await conversations.delete_conversation(first.id)
+    from tests._helpers.statements import recorded_statements
+
+    with recorded_statements(engines=[conversations._conv_engine]) as statements:
+        assert await conversations.delete_conversation(first.id)
+    # Full conversation/key predicates bound capture despite unlimited unrelated labels.
+    captures = [
+        sql
+        for sql in statements
+        if "SELECT" in sql and "conversation_labels.key" in sql.replace("`", "").replace('"', "")
+    ]
+    assert captures and all(
+        any(
+            predicate in sql.replace("`", "").replace('"', "")
+            for predicate in ("conversation_labels.key IN (", "conversation_labels.key =")
+        )
+        for sql in captures
+    )
+    assert len(captured) == 1 and captured[0].labels == {PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
     assert host_store.get_host(host_id) is not None
     assert conversations.get_conversation(other.id).host_id == host_id
     assert await conversations.delete_conversation(other.id, preserve_host_binding=host_id)

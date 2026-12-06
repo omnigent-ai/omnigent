@@ -832,6 +832,7 @@ def create_sessions_router(
     register_startup_dispatch: Callable[..., None] | None = None,
     register_initial_file_upload: Callable[..., None] | None = None,
     register_session_create: Callable[..., None] | None = None,
+    register_session_archive: Callable[..., None] | None = None,
 ) -> APIRouter:
     """
     Factory that builds the sessions router.
@@ -904,6 +905,8 @@ def create_sessions_router(
     :param read_only_code_hosts: Host patterns whose pull requests are served read-only.
     :param register_session_create: Receives the JSON create, for server routes that
         start a session for the person making their request.
+    :param register_session_archive: Receives the owner archive operation used by
+        internal session-plane callers.
     :returns: A configured :class:`APIRouter` exposing the
         ``/sessions`` endpoints.
     """
@@ -941,6 +944,7 @@ def create_sessions_router(
         background_title_coordinator=background_title_coordinator,
         pull_request_refresher=pull_request_refresher,
         register_session_create=register_session_create,
+        register_session_archive=register_session_archive,
     )
 
     register_hooks_routes(
