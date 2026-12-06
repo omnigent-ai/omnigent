@@ -289,7 +289,8 @@ class _Checkout:
 
     snapshot: WorkingCopySnapshot | None = None
     capturing: asyncio.Task[None] | None = None
-    again: bool = False  # a request asked again while a capture ran
+    again: bool = False  # the index changed while a capture ran
+    started_index: tuple[int, ...] | None = None  # the index state the running capture saw
     stale: bool = False  # an object the snapshot needs went missing
     failures: int = 0
     retry_after: float = 0.0  # after a failed capture, none starts before this
@@ -322,10 +323,14 @@ class WorkingCopySnapshots:
         """
         state = self._checkouts.setdefault(checkout.top_level, _Checkout())
         if self._due(state, checkout):
-            if state.capturing is not None and not state.capturing.done():
-                state.again = True
-            else:
+            if state.capturing is None or state.capturing.done():
+                state.started_index = _index_state(checkout.git_directory)
+                state.again = False
                 state.capturing = asyncio.create_task(self._capture(state, checkout, workspace))
+            elif _index_state(checkout.git_directory) != state.started_index:
+                # Only a change since the running capture began needs another; a request
+                # polling during a long first capture doesn't.
+                state.again = True
         return state.snapshot
 
     def published(self, checkout: GitRepository) -> WorkingCopySnapshot | None:
@@ -372,7 +377,6 @@ class WorkingCopySnapshots:
         # Status covers the whole working tree, whichever folder the request compared.
         checkout = dataclasses.replace(checkout, working_directory=checkout.top_level, prefix="")
         while True:
-            state.again = False
             deadline = Deadline(CAPTURE_BUDGET_S)
             try:
                 store = await self._stores.store_for(checkout, workspace, deadline)
@@ -399,5 +403,8 @@ class WorkingCopySnapshots:
                     state.drop_snapshot()
                 # The last snapshot stays; the next capture waits a refresh interval.
                 state.retry_after = self._clock() + REFRESH_AFTER_S
+                return
             if not state.again:
                 return
+            state.again = False
+            state.started_index = _index_state(checkout.git_directory)

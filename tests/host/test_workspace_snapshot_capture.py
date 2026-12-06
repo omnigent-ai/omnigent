@@ -414,3 +414,40 @@ async def test_a_store_forgotten_after_a_missing_object_drops_its_snapshot_then_
     latest = snapshots.published(checkout)
     assert latest is not None and latest.commit is not None
     assert await _published_ref(snapshots, checkout) == latest.commit
+
+
+async def test_requests_during_a_capture_start_another_only_when_the_index_changed(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    checkout = await GitRepository.discover(root, Deadline(10))
+    assert checkout is not None
+    real_capture = snapshot_capture.capture
+    captures = []
+    running = asyncio.Event()  # while cleared, a started capture waits, as a long one would
+
+    async def counted(*args: object, **kwargs: object) -> object:
+        captures.append(1)
+        await running.wait()
+        return await real_capture(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(snapshot_capture, "capture", counted)
+    snapshots = WorkingCopySnapshots(stores)
+
+    snapshots.latest(checkout, root)
+    await poll_until_async(lambda: len(captures) == 1, timeout_s=30)
+    snapshots.latest(checkout, root)  # the Diffs page polling while the first capture runs
+    running.set()
+    await poll_until_async(lambda: not snapshots.capturing(checkout), timeout_s=30)
+    assert len(captures) == 1
+
+    running.clear()
+    snapshots.mark_stale(checkout)
+    snapshots.latest(checkout, root)
+    await poll_until_async(lambda: len(captures) == 2, timeout_s=30)
+    _git(root, "add", "a.txt")  # the index changes while this capture runs
+    snapshots.latest(checkout, root)
+    running.set()
+    await poll_until_async(lambda: not snapshots.capturing(checkout), timeout_s=30)
+    assert len(captures) == 3
