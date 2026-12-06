@@ -13,9 +13,11 @@ import time
 import uuid
 
 import httpx
+import pytest
 from playwright.sync_api import Locator, Page, expect
 
 from tests.e2e_ui.conftest import configure_mock_llm
+from tests.e2e_ui.sessions._sidebar_helpers import mark_other_sessions_read
 
 _UNREAD_ROW = '[data-testid="inbox-unread"]'
 _FIRST_REPLY = "Refactor finished: 3 files changed, all tests green."
@@ -82,6 +84,7 @@ def _assert_full_reply_card_fits_window(page: Page, row: Locator) -> None:
 
 
 def test_unseen_reply_surfaces_in_inbox_until_read(
+    pytestconfig: pytest.Config,
     page: Page,
     seeded_session: tuple[str, str],
     mock_llm_server_url: str,
@@ -99,6 +102,8 @@ def test_unseen_reply_surfaces_in_inbox_until_read(
         mock_llm_server_url, [{"text": _ANSWER_TO_INBOX_REPLY}] * 3, match=reply_marker
     )
 
+    # Each worker's tests share a server; only this session may count as unread.
+    mark_other_sessions_read(pytestconfig, base_url, keep_id=session_id)
     page.goto(f"{base_url}/inbox")
     expect(page.get_by_text("Nothing waiting on you")).to_be_visible(timeout=30_000)
 

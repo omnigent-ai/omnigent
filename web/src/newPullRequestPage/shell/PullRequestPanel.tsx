@@ -30,6 +30,7 @@ import {
   sessionPullRequestReads,
 } from "@/lib/pullRequestRecord";
 import { removalIncludes, removalPendingReason } from "@/pullRequestList/removalProgress";
+import { subAgentLinkingPullRequest } from "@/pullRequestList/subAgentPullRequests";
 import { listRemovalOf, unlinkPlan } from "@/pullRequestList/subAgentRemoval";
 import { useOwnsSessionTree } from "@/pullRequestList/useOwnsSessionTree";
 import { toast } from "sonner";
@@ -72,6 +73,7 @@ import {
 } from "../../shell/PullRequestNewConversation";
 import { PullRequestReviewThread, type ReviewThreadContext } from "./PullRequestReviewThread";
 import { usePullRequestReviewThreads } from "@/newPullRequestPage/hooks/usePullRequestReviewThreads";
+import { holdPullRequestReads } from "@/newPullRequestPage/hooks/holdPullRequestReads";
 import {
   reviewThreadAnnotations,
   reviewSelection,
@@ -130,10 +132,9 @@ import {
   pullRequestPageViewKey,
   viewForChosenPullRequest,
 } from "../../shell/pullRequestPanelView";
-import {
-  linkNeedsHostReason,
-  useLinkPullRequestAvailability,
-} from "../../shell/linkPullRequestAvailability";
+import { useLinkPullRequestAvailability } from "../../shell/linkPullRequestAvailability";
+import { LinkPullRequestInline } from "../../shell/pullRequestLinks/LinkPullRequestInline";
+import { useLinkNeedsHostReason } from "../../shell/pullRequestLinks/useLinkNeedsHostReason";
 import { IconButton, PanelMessage, PanelStateMessage } from "../../shell/PullRequestPanelControls";
 import { COMMIT_OPERATIONS, PullRequestCommitsTab } from "../../shell/PullRequestCommits";
 import {
@@ -237,8 +238,10 @@ import {
 import { patchFileDiffs } from "@/lib/patchFileDiffs";
 import { useWarmSharedDiffWorkers } from "@/components/diff-review/sharedDiffWorkers";
 import { usePullRequestStackRead } from "@/pullRequestPage/usePullRequestStack";
+import { usePullRequestStackWarmup } from "@/pullRequestPage/usePullRequestStackWarmup";
 import { PullRequestStackScope } from "@/pullRequestPage/PullRequestStack";
 import { changedFilesTabCount } from "@/pullRequestPage/pullRequestSections";
+import { useShownChangesPair } from "@/pullRequestPage/useShownChangesPair";
 import { DiffReviewBaseMenu } from "@/components/diff-review/DiffReviewBaseMenu";
 import { useBaseMenuFocusHandoff } from "@/components/diff-review/useBaseMenuFocusHandoff";
 import {
@@ -340,7 +343,6 @@ import {
 import { PullRequestRefreshOwnerContext } from "@/pullRequestPage/pullRequestRefreshOwner";
 import { setPullRequestRefreshSurface } from "@/pullRequestPage/refreshPullRequest";
 import { SandboxResumeNotice } from "@/components/SandboxResumeNotice";
-import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { CONTEXT_LOAD_CSS } from "@/components/diff-review/contextLoadIndicator";
 import { ContextLoadStatus } from "@/components/diff-review/ContextLoadStatus";
 import {
@@ -393,7 +395,11 @@ import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestReadSession } from "@/newPullRequestPage/hooks/pullRequestReadSession";
-import { SessionFreePullRequestState } from "./SessionFreePullRequestState";
+import { headerAccountFor } from "@/pullRequestPage/PullRequestAccountTrigger";
+import {
+  SessionFreePullRequestState,
+  subAgentPullRequestTitle,
+} from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
 
 // Upstream's pull request page imports these from the panel.
@@ -1652,12 +1658,11 @@ export type PullRequestTabsMode =
       kind: "overview";
       /**
        * `background`: behind the overview, as a browser's ⌘-click opens a link; `foreground`:
-       * in its own tab in front, as ⇧⌘-click does. `linkedCount`: how many PRs the list shows
-       * for the session, live or stored, or its branch's alone.
+       * in its own tab in front, as ⇧⌘-click does.
        */
       onOpenPullRequest: (
         url: string,
-        options?: { background?: boolean; foreground?: true; linkedCount?: number },
+        options?: { background?: boolean; foreground?: true },
       ) => void;
     }
   | {
@@ -1898,9 +1903,9 @@ export function PullRequestPanel({
   const stored = useSessionPullRequests(conversationId, info.data);
   const hostOffline = useSessionHostOffline(conversationId, info);
   const sandboxAsleep = useWorkspaceAsleep(conversationId);
-  const sandboxResuming = useSandboxResume(conversationId).status === "resuming";
   // Linking verifies the PR with the host's provider account.
-  const linkNeedsHost = storesPrs && hostOffline;
+  const linkHostReason = useLinkNeedsHostReason(conversationId, info);
+  const linkNeedsHost = linkHostReason !== null;
   const [knownAssociations, setKnownAssociations] = useState<{
     sessionId: string;
     data: Associations;
@@ -1971,6 +1976,14 @@ export function PullRequestPanel({
   const openable = subAgentView?.merge.prs ?? cachedSubAgents?.prs ?? linked;
   // Resolving: the PR's sub-agent reads haven't answered, so it is neither linked nor unlinked yet.
   const openResolving = openNeeded && !!subAgentView && !subAgentView.settled;
+  // A PR only a sub-agent links: this session's host won't read it, so the panel points there.
+  const linkingSubAgent =
+    pageV2 && selected
+      ? subAgentLinkingPullRequest(
+          subAgentView?.merge.sources ?? cachedSubAgents?.sources,
+          selected,
+        )
+      : null;
   const associations: Associations | undefined =
     linked === undefined
       ? live
@@ -2096,15 +2109,25 @@ export function PullRequestPanel({
   // A stack member shows here where this view shows any PR, or where it's linked to the session.
   const stackSelection = useRef({ prs, managesSessionLinks });
   stackSelection.current = { prs, managesSessionLinks };
+  const showsStackMember = useCallback((url: string) => {
+    const { prs: linkedPrs, managesSessionLinks: linkedOnly } = stackSelection.current;
+    return !linkedOnly || linkedPrs.some((pr) => pr.url === url);
+  }, []);
+  // Reading ahead follows the links as they change, so a PR linked later is read and one
+  // unlinked stops being read through this session.
+  const linkedUrls = prs.map((pr) => pr.url).join("\n");
+  const readsStackMemberAhead = useMemo(() => {
+    const linkedSet = new Set(linkedUrls.split("\n"));
+    return (url: string) => !managesSessionLinks || linkedSet.has(url);
+  }, [linkedUrls, managesSessionLinks]);
   // Moving through a stack keeps the tab open, so Changes shows the next PR's changes.
   const selectStackPullRequest = useCallback(
     (url: string) => {
-      const { prs: linkedPrs, managesSessionLinks: linkedOnly } = stackSelection.current;
-      if (linkedOnly && !linkedPrs.some((pr) => pr.url === url)) return false;
+      if (!showsStackMember(url)) return false;
       updateView({ selected: url, commit: undefined, file: undefined });
       return true;
     },
-    [updateView],
+    [updateView, showsStackMember],
   );
   shownDetailsRef.current = {
     singlePullRequest: prs.length <= 1,
@@ -2608,6 +2631,12 @@ export function PullRequestPanel({
               <span>You need edit access to link pull requests to this session.</span>
             )}
           </PanelMessage>
+        ) : !showsList && linkingSubAgent && selected ? (
+          <SessionFreePullRequestState
+            linkingSession={linkingSubAgent}
+            title={subAgentPullRequestTitle(linkingSubAgent)}
+            githubUrl={selected}
+          />
         ) : showsList ? (
           <PullRequestListLayout
             conversationId={conversationId}
@@ -2629,11 +2658,13 @@ export function PullRequestPanel({
             {...(pageV2 ? { focusHandle: listFocus } : {})}
             {...(pageV2 && inMobileDrawer ? { showHeading: false } : {})}
             onSelect={(prUrl: string, intent: PullRequestOpenIntent) => {
+              // The new list's reads of the PR for this session carry over to the page that opens
+              // in the row's place, or in a new tab.
+              if (pageV2) holdPullRequestReads(queryClient, conversationId, prUrl);
               if (tabsMode?.kind === "overview") {
                 tabsMode.onOpenPullRequest(prUrl, {
                   background: intent === "background",
                   ...(intent === "foreground" ? { foreground: true as const } : {}),
-                  linkedCount: listSource.length,
                 });
                 return;
               }
@@ -2676,6 +2707,7 @@ export function PullRequestPanel({
               onOpenInNewTab={tabsMode?.kind === "pull" ? tabsMode.onOpenInNewTab : undefined}
               storedPr={detailsStoredPr}
               selectStackPullRequest={selectStackPullRequest}
+              readsStackMemberAhead={readsStackMemberAhead}
               notSynced={notSynced && !selectedPr}
               showHeading={!inMobileDrawer && !showTrackingControls}
               refreshButton={!inMobileDrawer && !showTrackingControls ? refreshButton : undefined}
@@ -2686,10 +2718,13 @@ export function PullRequestPanel({
                       <p role="status" className="text-ui text-muted-foreground">
                         {linkBlockedReason}
                       </p>
-                    ) : linkNeedsHost ? (
+                    ) : linkHostReason ? (
                       <p role="status" className="text-ui text-muted-foreground">
-                        {linkNeedsHostReason(sandboxAsleep, sandboxResuming)}
+                        {linkHostReason}
                       </p>
+                    ) : pageV2 ? (
+                      // Links in place, without the picker a second click would need.
+                      <LinkPullRequestInline sessionId={conversationId} />
                     ) : (
                       <Button onClick={() => openPullRequestAttach(conversationId)}>
                         {LINK_PULL_REQUEST_LABEL}
@@ -2887,6 +2922,7 @@ export function PullRequestPanelDetails({
   preview,
   requestedPrUrl,
   selectStackPullRequest = CANNOT_SELECT_IN_PLACE,
+  readsStackMemberAhead = CANNOT_SELECT_IN_PLACE,
 }: {
   conversationId: string;
   info: ReturnType<typeof usePullRequestInfo>;
@@ -2920,7 +2956,8 @@ export function PullRequestPanelDetails({
   onOpenInNewTab?: (target: PullRequestNewTabTarget, options: { background: boolean }) => void;
   /** Show another PR of this one's stack in this view; false when it can't show there. */
   selectStackPullRequest?: (url: string) => boolean;
-  /** Where another PR of the stack reads, to read it ahead there; this view's own by default. */
+  /** Whether another PR of the stack shows here, through this view's session, so it's read ahead. */
+  readsStackMemberAhead?: (url: string) => boolean;
 }) {
   const baseRef = info.data?.base_ref ?? undefined;
   const prUrl = info.data?.selected_pr_url;
@@ -2953,6 +2990,12 @@ export function PullRequestPanelDetails({
   const prDiff = usePullRequestDiff(conversationId, hasPr, prUrl, revision);
   // Pull Requests v2 shows the Changes tab on the shared review; Classic keeps the stacked view.
   const sharedReview = usePullRequestsV2();
+  // After a push, the shared review keeps the previous push's files and patch, marked Outdated,
+  // until both new ones are read; Classic has no such mark, so it shows its loading state. Only
+  // what the review draws takes the kept pair: everything else reads the live `changes`/`prDiff`.
+  const shownPair = useShownChangesPair(fileReadSession, prUrl, revision, changes, prDiff, {
+    keepPrevious: sharedReview,
+  });
   // The new page's Try Again on a failed Changes read asks both reads again.
   const retryChanges = useCallback(() => {
     void changes.refetch();
@@ -2976,7 +3019,18 @@ export function PullRequestPanelDetails({
   const mobile = useIsMobileViewport();
   // The diff's highlighting workers start now, so opening Changes finds them ready.
   useWarmSharedDiffWorkers();
-  const shownStack = readStack;
+  // The rest of the stack is read ahead, so moving to another member shows it at once.
+  const readAhead = usePullRequestStackWarmup({
+    stack: readStack,
+    conversationId,
+    active: active && !!layout,
+    readable: readsStackMemberAhead,
+  });
+  // The stack's rows move a member's reads ahead while the user rests on one.
+  const shownStack = useMemo(
+    () => (readStack ? { ...readStack, readAhead } : readStack),
+    [readStack, readAhead],
+  );
   // On the new page, a stacked PR's Changes can show only its own changes since its parent.
   const refetchInfo = info.refetch;
   const reloadPullRequest = useCallback(async () => {
@@ -3138,14 +3192,6 @@ export function PullRequestPanelDetails({
   }, []);
 
   const files = useMemo<PullRequestChangedFile[]>(() => changes.data?.data ?? [], [changes.data]);
-  const ownedChangedFiles = useMemo(
-    () =>
-      ownedChangedPaths(
-        files.map((file) => file.path),
-        ownedPaths,
-      ),
-    [files, ownedPaths],
-  );
   // The sidebar groups the flat file list into a compacted folder tree (the
   // diff scroll below stays linear, in file order).
   const fileTree = useMemo(() => buildSidebarTree(files), [files]);
@@ -3190,21 +3236,32 @@ export function PullRequestPanelDetails({
   }, [files]);
 
   // Parse the one whole-PR patch into per-file diffs, keyed by path.
-  const { filesByPath, parseError } = useMemo(() => {
-    const map = new Map<string, FileDiffMetadata>();
-    const patch = prDiff.data?.patch;
-    if (patch) {
-      try {
-        for (const file of patchFileDiffs(patch)) map.set(file.name, file);
-      } catch {
-        return {
-          filesByPath: map,
-          parseError: "Couldn’t read the PR diff. Refresh or open the PR on its provider.",
-        };
-      }
-    }
-    return { filesByPath: map, parseError: undefined };
-  }, [prDiff.data]);
+  const { filesByPath, parseError } = useMemo(
+    () => parsePatchFiles(prDiff.data?.patch),
+    [prDiff.data],
+  );
+
+  // What the shared review draws: the kept previous push's files and patch while it's outdated,
+  // otherwise the live ones.
+  const reviewChanges = shownPair.changes;
+  const reviewPrDiff = shownPair.prDiff;
+  const reviewFiles = useMemo<PullRequestChangedFile[]>(
+    () => (shownPair.outdated ? (reviewChanges.data?.data ?? []) : files),
+    [shownPair.outdated, reviewChanges.data, files],
+  );
+  const { filesByPath: reviewFilesByPath, parseError: reviewParseError } = useMemo(
+    () =>
+      shownPair.outdated ? parsePatchFiles(reviewPrDiff.data?.patch) : { filesByPath, parseError },
+    [shownPair.outdated, reviewPrDiff.data, filesByPath, parseError],
+  );
+  const ownedChangedFiles = useMemo(
+    () =>
+      ownedChangedPaths(
+        reviewFiles.map((file) => file.path),
+        ownedPaths,
+      ),
+    [reviewFiles, ownedPaths],
+  );
 
   // Expand-context loader: fetch a file's full old/new content on demand when
   // the reader expands unchanged regions.
@@ -3213,7 +3270,8 @@ export function PullRequestPanelDetails({
   const shownPage = useThreadsWithPendingDrafts(reviews.page, pendingReview.state);
   const shownReviews = { ...reviews, page: shownPage };
   const threads = shownPage?.data ?? NO_REVIEW_THREADS;
-  const threadGroups = useReviewThreadGroups(threads, files, filesByPath);
+  // Threads are placed on the files the review draws.
+  const threadGroups = useReviewThreadGroups(threads, reviewFiles, reviewFilesByPath);
   const notPlacedDrafts = draftsNotPlaced(reviews.page, pendingReview.state);
   const loadDiffFiles = useCallback(
     async (fd: FileDiffMetadata) => {
@@ -3870,8 +3928,13 @@ export function PullRequestPanelDetails({
   // repository its commits live in. "head_repository_url" stays absent from older hosts.
   const sourceRepository =
     "head_repository_url" in pr ? { headRepositoryUrl: pr.head_repository_url } : {};
+  // The review's file links open its files' push: a kept previous push's, whose patch an older
+  // host may leave without a head, is named by the kept revision instead of the live PR.
+  const reviewHead = shownPair.outdated
+    ? shownPair.revision.split(":")[1] || undefined
+    : pr.head_sha;
   const fileRevision: PullRequestChangesReviewProps["fileRevision"] = {
-    sha: prDiff.data?.head_sha ?? pr.head_sha,
+    sha: reviewPrDiff.data?.head_sha ?? reviewHead,
     ...sourceRepository,
   };
   const threadContext: ReviewThreadContext = {
@@ -3880,9 +3943,12 @@ export function PullRequestPanelDetails({
     account: commentControls.account,
     canReply: !!(canEdit && commentControls.reply),
     canComment: canPostComment,
+    // Never on a kept previous push's lines, even once the latest patch has answered before its
+    // file list: a draft keeps its text but waits for the latest push.
     canCreate: !!(
       canEdit &&
       commentControls.createThread &&
+      !shownPair.outdated &&
       pr.state === "OPEN" &&
       pr.head_sha &&
       pr.base_sha &&
@@ -3890,6 +3956,7 @@ export function PullRequestPanelDetails({
       pr.base_sha === prDiff.data?.base_sha &&
       reviews.page
     ),
+    waitingForLatestPush: shownPair.outdated,
     headSha: pr.head_sha,
     baseSha: pr.base_sha,
     provider: data.provider,
@@ -3901,10 +3968,11 @@ export function PullRequestPanelDetails({
     ...(pr.comments ?? []).flatMap((comment) => (comment.id ? [comment.id] : [])),
     ...threads.flatMap((thread) => thread.comments.data.map((comment) => comment.id)),
   ]);
+  // Whether the conversations were read at the push the review draws.
   const matchingRevision =
     !!reviews.page &&
-    reviews.page.head_sha === prDiff.data?.head_sha &&
-    reviews.page.base_sha === prDiff.data?.base_sha;
+    reviews.page.head_sha === reviewPrDiff.data?.head_sha &&
+    reviews.page.base_sha === reviewPrDiff.data?.base_sha;
   // An error with nothing loaded replaces the changes; one behind loaded changes leaves them showing.
   // The shared review lists the files even when the patch failed, each saying why, so a patch
   // error replaces only Monaco's view.
@@ -3920,18 +3988,19 @@ export function PullRequestPanelDetails({
     </p>
   );
   // The shared review shows the files as soon as they're listed; Monaco's view waits for the patch.
+  // A kept previous push's pair counts as listed, so the review stays up while the latest loads.
   const canShowFiles =
     !changesError &&
-    !parseError &&
-    !prDiff.data?.unavailable_reason &&
-    files.length > 0 &&
+    !reviewParseError &&
+    !reviewPrDiff.data?.unavailable_reason &&
+    reviewFiles.length > 0 &&
     (sharedReview || !prDiff.isLoading);
   const { byFile: threadsByFile, elsewhere: earlierThreads } = canShowFiles
     ? threadGroups
     : { byFile: NO_THREADS_BY_FILE, elsewhere: threads };
   // The new page's Changes states, in the reference's shapes; the classic page draws its own.
   const changesPageState =
-    layout === undefined || canShowFiles ? null : changesError || parseError ? (
+    layout === undefined || canShowFiles ? null : changesError || reviewParseError ? (
       <PanelStateMessage
         variant="failure"
         title="Changes Unavailable"
@@ -3941,7 +4010,7 @@ export function PullRequestPanelDetails({
           </Button>
         }
       >
-        {parseError || (changesError as Error).message}
+        {reviewParseError || (changesError as Error).message}
       </PanelStateMessage>
     ) : prDiff.data?.unavailable_reason ? (
       <PanelStateMessage variant="failure" title="Changes Unavailable">
@@ -4167,6 +4236,15 @@ export function PullRequestPanelDetails({
       baseRef: pr.base_ref ?? baseRef,
     },
     hostAccount: viewerLogin(data.auth),
+    // Changes go through the session the PR reads through, so its host's account is the one used.
+    account: headerAccountFor({
+      conversationId,
+      sessionFree,
+      prUrl: requestedPrUrl,
+      repository,
+      info: data,
+      standIn: info.isPlaceholderData,
+    }),
     selectedPrUrl: data.selected_pr_url ?? null,
     titleEditable: canEdit && editCapabilities.details,
     files: completeFiles,
@@ -4175,6 +4253,7 @@ export function PullRequestPanelDetails({
     headChecks: pr.checks,
     heading: showHeading ? <PanelTitle /> : undefined,
     refreshButton,
+    updatingToLatestPush: shownPair.outdated,
     // The oldest data kept on this device that the page shows, until GitHub answers again.
     freshness: pullRequestFreshness([
       {
@@ -4545,12 +4624,12 @@ export function PullRequestPanelDetails({
                   )}
                 </div>
               )}
-            {(changes.data?.has_more || changes.data?.warning) && (
+            {(reviewChanges.data?.has_more || reviewChanges.data?.warning) && (
               <p
                 role="status"
                 className="shrink-0 border-b border-border p-2 text-ui text-muted-foreground"
               >
-                {changes.data.warning || "The changed-file list is incomplete."}
+                {reviewChanges.data.warning || "The changed-file list is incomplete."}
               </p>
             )}
             {requestedMissing && (
@@ -4610,19 +4689,22 @@ export function PullRequestPanelDetails({
                 {changesUpdateNotice}
                 <PullRequestChangesReview
                   revealPath={requestedMissing ? null : (requestedPath ?? null)}
-                  files={files}
-                  filesByPath={filesByPath}
-                  patch={patchState}
+                  files={reviewFiles}
+                  filesByPath={reviewFilesByPath}
+                  patch={shownPair.outdated ? READY_PATCH : patchState}
                   onRetryPatch={retryPatch}
                   threadsByFile={threadsByFile}
                   elsewhereThreads={earlierThreads}
                   context={threadContext}
                   fileRevision={fileRevision}
                   matchingRevision={matchingRevision}
-                  revision={revision}
+                  revision={shownPair.revision}
+                  outdated={shownPair.outdated}
                   layout={diffStyle}
                   onLayoutChange={changeDiffStyle}
-                  loadDiffFiles={loadDiffFiles}
+                  // The host reads a file only at the PR's current head, so a previous push's
+                  // hunks can't expand until the latest push's patch replaces them.
+                  loadDiffFiles={shownPair.outdated ? undefined : loadDiffFiles}
                   focusedThread={focusedThread}
                   unresolvedCount={unresolved.length}
                   onNavigateUnresolved={navigateThread}
@@ -4820,6 +4902,28 @@ export function PullRequestPanelDetails({
 }
 
 /** Why the PR's diff can't show, as the host or the reader explained it. */
+/** A kept previous push's patch is read in full, whatever the latest push's read is doing. */
+const READY_PATCH: PullRequestPatchState = { status: "ready" };
+
+/** The whole-PR `patch` as per-file diffs keyed by path, or why it can't be read. */
+function parsePatchFiles(patch: string | undefined): {
+  filesByPath: Map<string, FileDiffMetadata>;
+  parseError: string | undefined;
+} {
+  const map = new Map<string, FileDiffMetadata>();
+  if (patch) {
+    try {
+      for (const file of patchFileDiffs(patch)) map.set(file.name, file);
+    } catch {
+      return {
+        filesByPath: map,
+        parseError: "Couldn’t read the PR diff. Refresh or open the PR on its provider.",
+      };
+    }
+  }
+  return { filesByPath: map, parseError: undefined };
+}
+
 function diffUnavailableMessage(diff: {
   message?: string | null;
   unavailable_reason?: string | null;

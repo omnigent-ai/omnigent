@@ -40,7 +40,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import create_test_agent, install_recording_runner
 
 
 @pytest_asyncio.fixture()
@@ -92,6 +92,60 @@ async def test_creating_client_surface_survives_create_child_and_fork(
     fork_row = store.get_conversation(fork.json()["id"])
     assert fork_row is not None
     assert fork_row.labels[CLIENT_SURFACE_LABEL_KEY] == "web"
+
+
+@pytest.mark.parametrize("seeded", [False, True], ids=["unseeded", "initial_items"])
+async def test_failed_child_create_is_released_from_its_runner(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    seeded: bool,
+) -> None:
+    """A child create that fails after storing its session drops it from its runner too.
+
+    A seeded child fails after its ``initial_items`` were dispatched to that runner.
+    """
+    from omnigent.server.routes._sessions import orchestration
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name="released-child")
+    parent = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    store.set_runner_id(parent_id, "parent-runner")
+    runner = install_recording_runner(monkeypatch)
+    stored: list[str] = []
+
+    async def _failing_snapshot(_store: Any, session_id: str, *_: Any, **__: Any) -> Any:
+        stored.append(session_id)
+        raise RuntimeError("simulated snapshot failure")
+
+    monkeypatch.setattr(orchestration, "_get_session_snapshot", _failing_snapshot)
+    body: dict[str, Any] = {"agent_id": agent["id"], "parent_session_id": parent_id}
+    if seeded:
+        # The recording runner streams no output, so there is no relay to wait for.
+        monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
+        body["initial_items"] = [
+            {
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "Go"}]},
+            }
+        ]
+    try:
+        with pytest.raises(RuntimeError, match="simulated snapshot failure"):
+            await client.post("/v1/sessions", json=body)
+    finally:
+        await runner.client.aclose()
+
+    [child_id] = stored
+    assert store.get_conversation(child_id) is None
+    release = ("DELETE", f"/v1/sessions/{child_id}")
+    if seeded:
+        assert runner.requests == [("POST", f"/v1/sessions/{child_id}/events"), release]
+    else:
+        assert runner.requests == [release]
+    # Released through the runner it inherited, on the control path.
+    assert runner.lookups[-1] == (child_id, "parent-runner", True)
 
 
 async def test_native_clear_replacement_keeps_creating_surface(
@@ -407,6 +461,79 @@ def test_side_chat_reread_keeps_earlier_read_when_wider_read_overfills() -> None
     assert limits == [2, 3]
     assert [conv.id for conv in page.data] == ["kept"]
     assert (page.first_id, page.last_id, page.has_more) == ("kept", "hidden", True)
+
+
+def test_side_chat_reread_skipped_when_page_hides_no_side_chats() -> None:
+    """A short page with more rows that hid no side chats is read exactly once."""
+    from omnigent.server.routes.sessions import routes_core
+
+    def conversation(conversation_id: str, *, side_chat: bool = False) -> Conversation:
+        labels = {SIDE_CHAT_LABEL_KEY: "1"} if side_chat else {}
+        return Conversation(
+            id=conversation_id,
+            created_at=1,
+            updated_at=1,
+            root_conversation_id=conversation_id,
+            labels=labels,
+        )
+
+    # A store that stops a search after a fixed budget: one row, a cursor, more behind it.
+    budgeted = PagedList(
+        data=[conversation("only")],
+        first_id="only",
+        last_id="only",
+        has_more=True,
+    )
+    limits: list[int] = []
+
+    def read_page(limit: int) -> PagedList[Conversation]:
+        limits.append(limit)
+        return budgeted
+
+    page = routes_core._list_page_without_side_chats(read_page, 2, allow_reread=True)
+    assert limits == [2]
+    assert [conv.id for conv in page.data] == ["only"]
+    assert (page.first_id, page.last_id, page.has_more) == ("only", "only", True)
+
+
+def test_side_chat_reread_stops_when_wider_read_hides_no_new_side_chats() -> None:
+    """A wider read that comes back short without new side chats ends the re-reads."""
+    from omnigent.server.routes.sessions import routes_core
+
+    def conversation(conversation_id: str, *, side_chat: bool = False) -> Conversation:
+        labels = {SIDE_CHAT_LABEL_KEY: "1"} if side_chat else {}
+        return Conversation(
+            id=conversation_id,
+            created_at=1,
+            updated_at=1,
+            root_conversation_id=conversation_id,
+            labels=labels,
+        )
+
+    first = PagedList(
+        data=[conversation("kept"), conversation("hidden", side_chat=True)],
+        first_id="kept",
+        last_id="hidden",
+        has_more=True,
+    )
+    # The wider range finds no side chats beyond the one already seen and still
+    # returns short, so a third read at the same range would learn nothing.
+    wider = PagedList(
+        data=[conversation("newer"), conversation("hidden", side_chat=True)],
+        first_id="newer",
+        last_id="hidden",
+        has_more=True,
+    )
+    limits: list[int] = []
+
+    def read_page(limit: int) -> PagedList[Conversation]:
+        limits.append(limit)
+        return first if len(limits) == 1 else wider
+
+    page = routes_core._list_page_without_side_chats(read_page, 2, allow_reread=True)
+    assert limits == [2, 3]
+    assert [conv.id for conv in page.data] == ["newer"]
+    assert (page.first_id, page.last_id, page.has_more) == ("newer", "hidden", True)
 
 
 @pytest.mark.usefixtures("distinct_store_clock")
@@ -1504,6 +1631,128 @@ async def test_patch_rejects_client_supplied_per_user_pin_key(
     conv = conv_store.get_conversation(session_id)
     assert conv is not None
     assert suffixed not in conv.labels
+
+
+_OTHER_VIEWER = {"X-Forwarded-Email": "bob@example.test"}
+
+
+@pytest.mark.parametrize("create_from", ["bundle", "agent"])
+async def test_session_created_muted_is_muted_for_its_creator_alone(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    create_from: str,
+) -> None:
+    """Both create routes accept the mute a PATCH accepts, and scope it the same way."""
+    from omnigent.server.auth import LEVEL_READ
+    from omnigent.stores.conversation_store import muted_label_key
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    labels = {"omnigent.muted": "1", "team": "integrations"}
+    created = await post_session_bundle(
+        auth_client.post,
+        "/v1/sessions",
+        build_agent_bundle(name="hello_world"),
+        metadata={"labels": labels} if create_from == "bundle" else None,
+        headers=_OWNER,
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["session_id"]
+    if create_from == "agent":
+        source = await auth_client.get(f"/v1/sessions/{session_id}", headers=_OWNER)
+        created = await auth_client.post(
+            "/v1/sessions",
+            json={"agent_id": source.json()["agent_id"], "labels": labels},
+            headers=_OWNER,
+        )
+        assert created.status_code == 201, created.text
+        session_id = created.json()["id"]
+        assert created.json()["labels"]["omnigent.muted"] == "1"
+
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conv is not None
+    # Stored under the creator's own key, as a PATCH stores it, and the other label is kept.
+    assert conv.labels[muted_label_key("owner@example.test")] == "1"
+    assert "omnigent.muted" not in conv.labels
+    assert conv.labels["team"] == "integrations"
+
+    owner_view = await auth_client.get(f"/v1/sessions/{session_id}", headers=_OWNER)
+    assert owner_view.json()["labels"]["omnigent.muted"] == "1"
+    listed = await auth_client.get("/v1/sessions", headers=_OWNER)
+    row = next(row for row in listed.json()["data"] if row["id"] == session_id)
+    assert row["labels"]["omnigent.muted"] == "1"
+
+    # Someone the session is later shared with does not find it muted.
+    SqlAlchemyPermissionStore(db_uri).ensure_user("bob@example.test")
+    SqlAlchemyPermissionStore(db_uri).grant("bob@example.test", session_id, LEVEL_READ)
+    other_view = await auth_client.get(f"/v1/sessions/{session_id}", headers=_OTHER_VIEWER)
+    assert other_view.status_code == 200, other_view.text
+    assert "omnigent.muted" not in other_view.json()["labels"]
+
+    # Unmuting is the PATCH the web app already sends.
+    unmuted = await auth_client.patch(
+        f"/v1/sessions/{session_id}", json={"labels": {"omnigent.muted": ""}}, headers=_OWNER
+    )
+    assert unmuted.status_code == 200, unmuted.text
+    assert "omnigent.muted" not in unmuted.json()["labels"]
+
+
+@pytest.mark.parametrize("value", ["", None], ids=["empty", "absent"])
+async def test_session_created_without_a_mute_is_not_muted(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    value: str | None,
+) -> None:
+    """An empty mute, which is how a PATCH unmutes, leaves a new session unmuted."""
+    agent = await create_test_agent(client, name="unmuted-create")
+    labels = {} if value is None else {"omnigent.muted": value}
+
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"], "labels": labels})
+
+    assert created.status_code == 201, created.text
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
+    assert conv is not None
+    assert not [key for key in conv.labels if key.startswith("omnigent.muted")]
+
+
+async def test_native_clear_replacement_of_a_muted_session_stays_muted(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A ``/clear`` continues the session, and copies its labels into a create request."""
+    from omnigent.native._native_supersession import clear_replacement_create_body
+    from omnigent.stores.conversation_store import muted_label_key
+
+    agent = await create_test_agent(client, name="clear-muted")
+    muted = await client.patch(
+        f"/v1/sessions/{agent['_session_id']}", json={"labels": {"omnigent.muted": "1"}}
+    )
+    assert muted.status_code == 200, muted.text
+    old = (await client.get(f"/v1/sessions/{agent['_session_id']}")).json()
+
+    body = clear_replacement_create_body(old, agent_id=agent["id"], labels=dict(old["labels"]))
+    response = await client.post("/v1/sessions", json=body)
+
+    assert response.status_code == 201, response.text
+    replacement = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert replacement is not None
+    assert replacement.labels[muted_label_key(None)] == "1"
+    assert "omnigent.muted" not in replacement.labels
+
+
+async def test_create_rejects_client_supplied_per_user_mute_key(
+    client: httpx.AsyncClient,
+) -> None:
+    """A create can't mute the new session for someone else, as a PATCH can't."""
+    agent = await create_test_agent(client, name="forged-mute-create")
+
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "labels": {"omnigent.muted.bob@example.com": "1"}},
+    )
+
+    assert created.status_code == 400, created.text
 
 
 async def test_patch_rejects_client_supplied_sandbox_labels(

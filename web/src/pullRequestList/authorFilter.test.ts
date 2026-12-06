@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Authors as the list filters to them: one login per provider and host, the Author filter's
 // choices and what it keeps, and an author header's Filter.
 

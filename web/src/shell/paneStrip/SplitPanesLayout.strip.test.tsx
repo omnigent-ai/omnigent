@@ -56,6 +56,7 @@ function setup({
   withStrip = true,
   paneOf = null as PaneStripSource["paneOf"] | null,
   bodyPaneKey = null as string | null,
+  cards = false,
 } = {}) {
   const commands = new Map<string, PaneStripCommands>();
   const focus = new Map<string, () => void>();
@@ -98,6 +99,7 @@ function setup({
         onFocusPane={onFocusPane}
         strip={withStrip ? strip : undefined}
         bodySlot={bodyPaneKey === null ? undefined : { paneKey: bodyPaneKey, ref: () => {} }}
+        cards={cards}
       />
     </TooltipProvider>
   );
@@ -198,7 +200,7 @@ describe("SplitPanesLayout: every pane's strip row", () => {
     expect(commands.get("a")!.splitRight).not.toHaveBeenCalled();
   });
 
-  it("orders the actions Split Right, Split Down, Maximize, Close, with no ⋯", () => {
+  it("orders the actions Split right, Split down, Maximize, Close, with no ⋯", () => {
     setup();
     expect(buttonsOf("a")).toEqual([
       "pane-strip-split-right",
@@ -209,7 +211,7 @@ describe("SplitPanesLayout: every pane's strip row", () => {
     expect(document.querySelector("[data-testid=pane-strip-more]")).toBeNull();
   });
 
-  it("gives an app pane Move to Sidebar before Close, which names the tab it closes", () => {
+  it("gives an app pane Move to sidebar before Close, which names the tab it closes", () => {
     const moveToSidebar = vi.fn();
     const close = vi.fn();
     setup({
@@ -230,7 +232,7 @@ describe("SplitPanesLayout: every pane's strip row", () => {
     const button = (testId: string) =>
       row("a").querySelector<HTMLButtonElement>(`[data-testid=${testId}]`)!;
     expect(button("pane-strip-close").getAttribute("aria-label")).toBe("Close Tab");
-    expect(button("pane-strip-move-to-sidebar").getAttribute("aria-label")).toBe("Move to Sidebar");
+    expect(button("pane-strip-move-to-sidebar").getAttribute("aria-label")).toBe("Move to sidebar");
     // Not the sidebar toggle's panel icon, which a pane at the top-right corner shows beside it.
     expect(button("pane-strip-move-to-sidebar").querySelector("svg")).toHaveClass(
       "lucide-arrow-right-to-line",
@@ -258,7 +260,7 @@ describe("SplitPanesLayout: every pane's strip row", () => {
     expect(focus.get("b")).toHaveBeenCalledTimes(1);
   });
 
-  describe("the keyboard in the row, as Show Pane Toolbar moves it there", () => {
+  describe("the keyboard in the row, as Show pane toolbar moves it there", () => {
     const button = (key: string, testId: string) =>
       row(key).querySelector<HTMLButtonElement>(`[data-testid=pane-strip-${testId}]`)!;
     const focused = () => document.activeElement?.getAttribute("data-testid");
@@ -349,19 +351,19 @@ describe("SplitPanesLayout: every pane's strip row", () => {
       openMenu("b");
       const menu = screen.getByRole("menu");
       expect(menu).toHaveAttribute("data-pane-strip-menu");
-      const labels = ["Split Right", "Split Down", PANE_ZOOM_LABELS.maximize, "Close Pane"];
+      const labels = ["Split right", "Split down", PANE_ZOOM_LABELS.maximize, "Close pane"];
       const items = menuItems();
       expect(items).toHaveLength(labels.length);
       // Each label, then the pane key ⌘K shows for it: Maximize has one on every platform.
       labels.forEach((label, index) => expect(items[index]?.startsWith(label)).toBe(true));
       expect(items[2]).not.toBe(PANE_ZOOM_LABELS.maximize);
       expect(inside(menu).getByRole("separator")).toBeInTheDocument();
-      fireEvent.click(screen.getByRole("menuitem", { name: /^Split Down/ }));
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Split down/ }));
       expect(commands.get("b")!.splitDown).toHaveBeenCalledTimes(1);
       expect(commands.get("a")!.splitDown).not.toHaveBeenCalled();
     });
 
-    it("gives an app pane's menu Move to Sidebar, and Close named for its tab", () => {
+    it("gives an app pane's menu Move to sidebar, and Close named for its tab", () => {
       const moveToSidebar = vi.fn();
       setup({
         paneOf: (key) => ({
@@ -372,11 +374,11 @@ describe("SplitPanesLayout: every pane's strip row", () => {
       });
       openMenu("a");
       expect(screen.getByRole("menuitem", { name: /^Close Tab/ })).toBeInTheDocument();
-      fireEvent.click(screen.getByRole("menuitem", { name: "Move to Sidebar" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Move to sidebar" }));
       expect(moveToSidebar).toHaveBeenCalledTimes(1);
     });
 
-    it("lists Move Pane and the swaps a pane has between its sizing actions and Close", async () => {
+    it("lists Move pane and the swaps a pane has between its sizing actions and Close", async () => {
       const swap = vi.fn();
       const focus = vi.fn();
       setup({
@@ -387,30 +389,30 @@ describe("SplitPanesLayout: every pane's strip row", () => {
             splitRight: vi.fn(),
             toggleZoom: vi.fn(),
             close: vi.fn(),
-            swaps: [{ id: "terminal.swapLeft", label: "Swap with Pane Left", run: swap }],
+            swaps: [{ id: "terminal.swapLeft", label: "Swap with pane left", run: swap }],
             moveOptions: () => [],
           },
         }),
       });
       openMenu("b");
       const labels = [
-        "Split Right",
+        "Split right",
         PANE_ZOOM_LABELS.maximize,
-        "Move Pane",
-        "Swap with Pane Left",
-        "Close Pane",
+        "Move pane",
+        "Swap with pane left",
+        "Close pane",
       ];
       const items = menuItems();
       expect(items).toHaveLength(labels.length);
       labels.forEach((label, index) => expect(items[index]?.startsWith(label)).toBe(true));
       expect(inside(screen.getByRole("menu")).getAllByRole("separator")).toHaveLength(2);
-      fireEvent.click(screen.getByRole("menuitem", { name: /^Swap with Pane Left/ }));
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Swap with pane left/ }));
       expect(swap).toHaveBeenCalledTimes(1);
       // The pane that moved keeps the keyboard.
       await waitFor(() => expect(focus).toHaveBeenCalledTimes(1));
     });
 
-    it("opens Move Pane's spots as a submenu, runs the one chosen, and says when none has room", async () => {
+    it("opens Move pane's spots as a submenu, runs the one chosen, and says when none has room", async () => {
       const move = vi.fn();
       const spots = { list: [{ id: "b>a:left", label: "Left of shell a", run: move }] };
       setup({
@@ -421,7 +423,7 @@ describe("SplitPanesLayout: every pane's strip row", () => {
       });
       const openSpots = async () => {
         openMenu("b");
-        const trigger = screen.getByRole("menuitem", { name: /^Move Pane/ });
+        const trigger = screen.getByRole("menuitem", { name: /^Move pane/ });
         trigger.focus();
         fireEvent.keyDown(trigger, { key: "ArrowRight" });
         return waitFor(() => screen.getByRole("menuitem", { name: /^Left of shell a/ }));
@@ -432,7 +434,7 @@ describe("SplitPanesLayout: every pane's strip row", () => {
 
       spots.list = [];
       openMenu("b");
-      const trigger = screen.getByRole("menuitem", { name: /^Move Pane/ });
+      const trigger = screen.getByRole("menuitem", { name: /^Move pane/ });
       trigger.focus();
       fireEvent.keyDown(trigger, { key: "ArrowRight" });
       const empty = await waitFor(() =>
@@ -509,7 +511,7 @@ describe("SplitPanesLayout: every pane's strip row", () => {
       });
       composer.focus();
       openMenu("b");
-      fireEvent.click(screen.getByRole("menuitem", { name: /^Split Down/ }));
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Split down/ }));
       await waitFor(() => expect(document.activeElement).toBe(newPane));
       expect(order).toEqual(["choose b", "split", "refocus b"]);
       await settled();
@@ -578,7 +580,7 @@ describe("SplitPanesLayout: every pane's strip row", () => {
       await settled();
       const third = screen.getByRole("menu");
       expect(third.contains(document.activeElement)).toBe(true);
-      expect(screen.getByRole("menuitem", { name: /^Close Pane/ })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: /^Close pane/ })).toBeInTheDocument();
       expect(focus.get("b")).not.toHaveBeenCalled();
     });
 
@@ -804,7 +806,7 @@ describe("SplitPanesLayout: every pane's strip row", () => {
     expect(buttonsOf("a")).toEqual([]);
   });
 
-  it("names a lone shell with its session and status, and Show Chat goes back", () => {
+  it("names a lone shell with its session and status, and Show chat goes back", () => {
     const showChat = vi.fn();
     setup({
       single: true,
@@ -910,5 +912,23 @@ describe("SplitPanesLayout: every pane's strip row", () => {
     expect(card.style.getPropertyValue("--background")).not.toBe("");
     expect(card.style.getPropertyValue("--muted-foreground")).not.toBe("");
     expect(card.style.getPropertyValue("--border")).not.toBe("");
+  });
+
+  it("draws the floating card showing the chat in the app's colors, and the shell beside it in the terminal's", () => {
+    setup({ bodyPaneKey: "a", cards: true });
+    const chatCard = row("a").parentElement!;
+    expect(chatCard).toHaveAttribute("data-chat-pane-surface");
+    expect(chatCard.style.getPropertyValue("--background")).toBe("");
+    expect(chatCard.style.getPropertyValue("--foreground")).toBe("");
+    const shellCard = row("b").parentElement!;
+    expect(shellCard).not.toHaveAttribute("data-chat-pane-surface");
+    expect(shellCard.style.getPropertyValue("--background")).not.toBe("");
+  });
+
+  it("keeps the terminal's colors on the chat's pane without floating cards", () => {
+    setup({ bodyPaneKey: "a" });
+    const chatCard = row("a").parentElement!;
+    expect(chatCard).not.toHaveAttribute("data-chat-pane-surface");
+    expect(chatCard.style.getPropertyValue("--background")).not.toBe("");
   });
 });

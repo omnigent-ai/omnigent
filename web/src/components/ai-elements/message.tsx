@@ -40,8 +40,18 @@ import {
   type BlockProps,
   type ControlsConfig,
   type StreamdownProps,
+  defaultRemarkPlugins,
 } from "streamdown";
 
+import { VegaLiteChart } from "@/components/charts/VegaLiteChart";
+import { isVegaLiteLanguage } from "@/components/charts/vegaLiteSpec";
+import {
+  rehypeMarkUnclosedFences,
+  remarkFindUnclosedFences,
+  UNCLOSED_FENCE_PROP,
+} from "@/components/charts/unclosedFences";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { MarkdownErrorBoundary } from "./MarkdownErrorBoundary";
 import { mermaidOptionsForTheme } from "./MermaidError";
 import { FullscreenIcon, isMermaidPre, MermaidBlock, MERMAID_NO_FULLSCREEN } from "./MermaidBlock";
@@ -339,6 +349,8 @@ export type MessageResponseProps = Omit<StreamdownProps, "rehypePlugins" | "merm
   allowWorkspaceImages?: boolean;
   /** Allow shell drafts in assistant chat when a shell action is available. */
   allowShellCommands?: boolean;
+  /** Draw `vega-lite` fences as charts when the `vega_lite_charts` feature is on. */
+  allowCharts?: boolean;
   /** The text is still growing, so its last code fence may be open. */
   isStreaming?: boolean;
   /** Render sent review snapshots as cards; nested comment bodies remain ordinary Markdown. */
@@ -374,6 +386,7 @@ export function hasOpenCodeFence(text: string): boolean {
 }
 
 const StreamingTextContext = createContext(false);
+const ChartFenceContext = createContext(false);
 
 // Streamdown marks a block's open fence only while `isAnimating`, which also
 // disables its copy and download buttons, so mark it here for streaming text.
@@ -653,7 +666,10 @@ function ChatCodeBlockWrapToggle({ wrap, onToggle }: { wrap: boolean; onToggle: 
   );
 }
 
-export function ChatCodeBlockPre({ children }: ComponentProps<"pre">) {
+export function ChatCodeBlockPre({
+  children,
+  [UNCLOSED_FENCE_PROP]: unclosedFence,
+}: ComponentProps<"pre"> & { [UNCLOSED_FENCE_PROP]?: unknown }) {
   const code = extractCodeText(children);
   const renderLocalReviewComment = useContext(LocalReviewCommentRendererContext);
   const getCode = useCallback(() => code, [code]);
@@ -667,6 +683,8 @@ export function ChatCodeBlockPre({ children }: ComponentProps<"pre">) {
     ""
   ).toLowerCase();
   const showShellAction = shellCommands && /^(bash|sh|zsh|fish|shell)$/.test(language);
+  const chartFences = useContext(ChartFenceContext);
+  const isChart = chartFences && isVegaLiteLanguage(language);
   // Soft-wrap long lines by default so users don't have to scroll horizontally
   // to read code blocks. The toggle restores Streamdown's native
   // horizontal-scroll view for every block, and the choice persists.
@@ -730,6 +748,11 @@ export function ChatCodeBlockPre({ children }: ComponentProps<"pre">) {
     if (comment) return renderLocalReviewComment(comment);
   }
 
+  // A chart draws only after its closing fence, so a reply that stops mid-spec stays code.
+  if (isChart && !fenceOpen && !unclosedFence) {
+    return <VegaLiteChart spec={code} source={codeBlock(block)} />;
+  }
+
   if (!isMermaid) return codeBlock(block);
 
   // Mermaid renders its own toolbar (download/copy); we replace Streamdown's
@@ -773,12 +796,15 @@ export const MessageResponse = memo(
     allowGitHubAttachmentImages = false,
     allowWorkspaceImages = false,
     allowShellCommands = false,
+    allowCharts = false,
     isStreaming = false,
     renderLocalReviewComment,
     rehypePluginsAfterSanitizing,
     ...props
   }: MessageResponseProps) => {
     const themeMode = useResolvedThemeMode();
+    const serverInfo = useServerInfo();
+    const renderCharts = allowCharts && isFeatureEnabled(serverInfo, "vega_lite_charts");
     const shellCommands = useContext(ShellCommandContext);
     const shellAction = useMemo(
       () =>
@@ -802,42 +828,58 @@ export const MessageResponse = memo(
       if (allowWorkspaceImages) secured = WORKSPACE_IMAGE_STREAMDOWN_REHYPE_PLUGINS;
       else if (markFileLinks) secured = FILE_LINK_STREAMDOWN_REHYPE_PLUGINS;
       else if (allowGitHubAttachmentImages) secured = GITHUB_ATTACHMENT_STREAMDOWN_REHYPE_PLUGINS;
-      return rehypePluginsAfterSanitizing?.length
+      const plugins = rehypePluginsAfterSanitizing?.length
         ? [...secured, ...rehypePluginsAfterSanitizing]
         : secured;
+      return renderCharts ? [...plugins, rehypeMarkUnclosedFences] : plugins;
     }, [
+      renderCharts,
       allowWorkspaceImages,
       markFileLinks,
       allowGitHubAttachmentImages,
       rehypePluginsAfterSanitizing,
     ]);
+    const requestedRemarkPlugins = props.remarkPlugins;
+    const remarkPlugins = useMemo(
+      () =>
+        renderCharts
+          ? [
+              ...(requestedRemarkPlugins ?? Object.values(defaultRemarkPlugins)),
+              remarkFindUnclosedFences,
+            ]
+          : requestedRemarkPlugins,
+      [renderCharts, requestedRemarkPlugins],
+    );
 
     return (
       <MarkdownErrorBoundary source={props.children}>
         <ShellCommandContext.Provider value={shellAction}>
           <LocalReviewCommentRendererContext.Provider value={renderLocalReviewComment}>
             <StreamingTextContext.Provider value={isStreaming}>
-              {/* Streamdown is memoized and its comparator ignores the mermaid prop,
+              <ChartFenceContext.Provider value={renderCharts}>
+                {/* Streamdown is memoized and its comparator ignores the mermaid prop,
               so remount on theme change to recolor already-rendered diagrams. */}
-              <Streamdown
-                key={themeMode}
-                // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
-                className={cn(
-                  "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
-                  className,
-                )}
-                plugins={STREAMDOWN_PLUGINS}
-                // Let links open on a plain click (and cmd/ctrl-click in a new tab)
-                // instead of Streamdown's default "Open external link?" modal.
-                linkSafety={CHAT_LINK_SAFETY}
-                {...props}
-                BlockComponent={StreamingTextBlock}
-                components={messageComponents}
-                controls={messageControls}
-                mermaid={mermaidOptions}
-                // Block remote image fetches that can exfiltrate data through URLs.
-                rehypePlugins={rehypePlugins}
-              />
+                <Streamdown
+                  key={themeMode}
+                  // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
+                  className={cn(
+                    "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+                    className,
+                  )}
+                  plugins={STREAMDOWN_PLUGINS}
+                  // Let links open on a plain click (and cmd/ctrl-click in a new tab)
+                  // instead of Streamdown's default "Open external link?" modal.
+                  linkSafety={CHAT_LINK_SAFETY}
+                  {...props}
+                  BlockComponent={StreamingTextBlock}
+                  components={messageComponents}
+                  controls={messageControls}
+                  mermaid={mermaidOptions}
+                  remarkPlugins={remarkPlugins}
+                  // Block remote image fetches that can exfiltrate data through URLs.
+                  rehypePlugins={rehypePlugins}
+                />
+              </ChartFenceContext.Provider>
             </StreamingTextContext.Provider>
           </LocalReviewCommentRendererContext.Provider>
         </ShellCommandContext.Provider>

@@ -115,6 +115,37 @@ export function linkedPullRequests(
   ];
 }
 
+/** One linked PR's read, as the composer uses it. */
+export type LinkedPullRequestRead = Pick<
+  ReturnType<typeof usePullRequestInfos>[number],
+  "data" | "dataUpdatedAt" | "isError" | "isEnabled" | "isFetching"
+>;
+
+/**
+ * Where the composer reads the session's PRs. Its caller picks one per component, never
+ * between renders, so each set's hooks only mount where they're used.
+ */
+export interface SessionPullRequestReads {
+  /** The session's PR info at the composer's cadence. */
+  useInfo: (
+    sessionId: string | undefined,
+  ) => Pick<
+    ReturnType<typeof usePullRequestInfo>,
+    "data" | "dataUpdatedAt" | "isError" | "isLoading" | "isFetching" | "isEnabled"
+  >;
+  /** Linked PRs' details at the list cadence. */
+  useDetails: (sessionId: string | undefined, prUrls: string[]) => LinkedPullRequestRead[];
+  /** Read the session's PR info again from GitHub. */
+  useRefresh: (sessionId: string | undefined) => () => Promise<void>;
+}
+
+/** The classic reads, under the keys the classic Pull Requests panel shares. */
+export const CLASSIC_SESSION_PULL_REQUEST_READS: SessionPullRequestReads = {
+  useInfo: (sessionId) => usePullRequestInfo(sessionId, { poll: "linked" }),
+  useDetails: usePullRequestInfos,
+  useRefresh: useRefreshPullRequestInfo,
+};
+
 interface PullRequestStatusSource {
   pr: PullRequest;
   updatedAt: number;
@@ -148,19 +179,20 @@ function enrichPullRequest(
   };
 }
 
-export function useComposerGitStatus({
-  sessionId,
-  hostId,
-  workspace,
-  creationBranch = null,
-}: {
+/** The session and workspace whose live git and PR status the composer shows. */
+export interface ComposerGitStatusArgs {
   sessionId: string | null | undefined;
   hostId: string | null | undefined;
   workspace: string | null | undefined;
   creationBranch?: string | null;
-}): ComposerGitStatus {
+}
+
+export function useComposerGitStatus(
+  { sessionId, hostId, workspace, creationBranch = null }: ComposerGitStatusArgs,
+  reads: SessionPullRequestReads = CLASSIC_SESSION_PULL_REQUEST_READS,
+): ComposerGitStatus {
   const worktrees = useSessionWorktrees(sessionId, hostId, workspace);
-  const github = usePullRequestInfo(sessionId ?? undefined, { poll: "linked" });
+  const github = reads.useInfo(sessionId ?? undefined);
   const stored = useSessionPullRequests(sessionId ?? undefined, github.data);
   const info = github.data;
   const result = worktrees.data;
@@ -169,7 +201,7 @@ export function useComposerGitStatus({
   const detailUrls = associations
     .filter((pr) => pr.url && pr.url !== info?.pr?.url && pr.state?.toUpperCase() !== "MERGED")
     .map((pr) => pr.url);
-  const details = usePullRequestInfos(sessionId ?? undefined, detailUrls);
+  const details = reads.useDetails(sessionId ?? undefined, detailUrls);
   const statusSources = new Map<string, PullRequestStatusSource>();
   const sources = [
     { query: github, url: info?.pr?.url },
@@ -234,7 +266,7 @@ export function useComposerGitStatus({
   ).prNumberPrefix;
 
   const worktreeRefetch = worktrees.refetch;
-  const refreshPullRequests = useRefreshPullRequestInfo(sessionId ?? undefined);
+  const refreshPullRequests = reads.useRefresh(sessionId ?? undefined);
   const refresh = useCallback(() => {
     void worktreeRefetch();
     void refreshPullRequests();

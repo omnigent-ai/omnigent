@@ -1,6 +1,6 @@
-// The diff review's toolbar: what changed (files and lines) at the left, then the view
-// controls, and last the toggle of the file tree docked below it at the right. Each control
-// runs a shared review command.
+// The diff review's toolbar: what changed (files, or how many are viewed, and lines) at the
+// left, then the view controls, and last the toggle of the file tree docked below it at the
+// right. Each control runs a shared review command.
 // A narrow review gathers the view controls into one menu, and anything that
 // still doesn't fit wraps onto a second row instead of being clipped.
 
@@ -24,6 +24,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { type DiffReviewBase, DiffReviewBaseMenu } from "./DiffReviewBaseMenu";
 import type { DiffReviewCommand, DiffReviewCommandId } from "./diffReviewCommands";
 import { DiffReviewOptions } from "./DiffReviewOptions";
+import { DiffReviewFileCount } from "./DiffReviewFileCount";
 import { LanguageBreakdown } from "./LanguageBreakdown";
 import {
   hasActiveFilters,
@@ -34,6 +35,7 @@ import {
   type LineBreakdown,
 } from "./diffReviewModel";
 import { GENERATED_FILES_NOTICE } from "./fileClassification";
+import type { ViewedProgress } from "./viewedFiles";
 
 /** Commands with their own toolbar button, in order after the filter menu. */
 const VIEW_BUTTONS: readonly DiffReviewCommandId[] = [
@@ -47,7 +49,10 @@ export type { DiffReviewBase, DiffReviewBaseChoice } from "./DiffReviewBaseMenu"
 
 export interface DiffReviewToolbarProps {
   commands: readonly DiffReviewCommand[];
+  /** The files the list shows. */
   fileCount: number;
+  /** Every file in the review, whatever the filters list; the viewed count notes the difference. */
+  allFileCount?: number;
   base?: DiffReviewBase | null;
   filters: DiffReviewFilters;
   dispatchFilter: (action: DiffFilterAction) => void;
@@ -77,11 +82,17 @@ export interface DiffReviewToolbarProps {
   comparison?: ReactNode;
   /** Commands that keep no toolbar button here; ⌘K still offers them. */
   omit?: readonly DiffReviewCommandId[];
+  /**
+   * How many files are viewed, for a review whose files can be marked: it takes the file count's
+   * place. Absent shows the plain count.
+   */
+  viewed?: ViewedProgress;
 }
 
 export function DiffReviewToolbar({
   commands,
   fileCount,
+  allFileCount,
   base,
   filters,
   dispatchFilter,
@@ -100,6 +111,7 @@ export function DiffReviewToolbar({
   treePopover = false,
   comparison,
   omit,
+  viewed,
 }: DiffReviewToolbarProps) {
   const byId = new Map(
     commands
@@ -118,12 +130,7 @@ export function DiffReviewToolbar({
       aria-label="Diff review"
       className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-1 gap-y-0.5 border-b border-border px-2 py-0.5 text-ui"
     >
-      <span
-        className="pl-1 whitespace-nowrap text-muted-foreground"
-        data-testid="diff-review-file-count"
-      >
-        {fileCount} {fileCount === 1 ? "file" : "files"}
-      </span>
+      <DiffReviewFileCount fileCount={fileCount} allFileCount={allFileCount} viewed={viewed} />
       <span className="flex items-center tabular-nums whitespace-nowrap">
         <LanguageBreakdown
           command={byId.get("show-language-breakdown")}

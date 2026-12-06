@@ -23,7 +23,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO, TypeAlias, TypedDict, cast
@@ -39,8 +39,9 @@ from omnigent.util.json_types import JsonValue
 
 from ._bounded_output import DEFAULT_OUTPUT_CHARS, CapturedOutput
 from ._proc import run_isolated
+from ._shell_request import ShellRequestResult, run_shell_worker
 from .agent_env import strip_desktop_session_env
-from .async_utils import run_sync_cleanup, run_sync_on_thread
+from .async_utils import run_sync_on_thread
 from .credential_proxy import (
     CredentialProxyRuntime,
     CredentialRewriteRule,
@@ -67,6 +68,7 @@ from .tcp_egress import TcpEgressBroker, apply_tcp_egress_env, start_tcp_egress_
 
 if TYPE_CHECKING:
     from ._bwrap_shell_request import BwrapShellRequest
+    from ._posix_shell_request import StandaloneShellRequest
     from .claude_model_access import ClaudeModelAccess
     from .egress import EgressProxyHandle
     from .egress.proxy import EgressProxy
@@ -517,7 +519,7 @@ class _HelperProcessClient:
         self._tcp_egress_broker: TcpEgressBroker | None = None
         self._lock = threading.Lock()
         self._shell_request_lock = threading.Lock()
-        self._active_shell_request: BwrapShellRequest | None = None
+        self._active_shell_request: BwrapShellRequest | StandaloneShellRequest | None = None
         self._closing = False
         # bwrap --die-with-parent kills the helper when the thread that spawned it
         # exits, and each request runs on its own short-lived thread.
@@ -629,12 +631,13 @@ class _HelperProcessClient:
                 output_encoding=encoding,
                 spawn=self._spawn_shell_request,
             )
-            if completed.encoding is None:
-                raise OSError("Shell request did not identify its output encoding")
-            if not isinstance(completed.stdout, CapturedOutput) or not isinstance(
-                completed.stderr, CapturedOutput
-            ):
-                raise OSError("Shell request did not bound its output")
+            return _shell_request_result(
+                completed,
+                timeout=timeout,
+                max_output=max_output,
+                shell_path=self.shell_path,
+                cwd=prepared.cwd,
+            )
         except OSError as exc:
             if not request.admitted:
                 return {"error": f"Failed to start isolated shell request: {exc}"}
@@ -644,36 +647,76 @@ class _HelperProcessClient:
                     f"so it was not sent again: {exc}"
                 )
             }
-        stdout, stderr = completed.stdout, completed.stderr
-        decoding_error = stdout.decoding_error or stderr.decoding_error
-        if decoding_error is not None:
-            if not completed.timed_out:
-                return {"error": f"os_env helper exception: {decoding_error}"}
-            # Timeout cleanup cannot decode either complete stream after a decoding failure.
-            stdout = stderr = CapturedOutput("")
-        detail = ""
-        if not completed.timed_out and completed.exit_code != 0:
-            detail = next(
-                (
-                    _truncate_output(value.text, label, max_output, omitted=value.omitted).strip()
-                    for label, value in (("stderr", stderr), ("stdout", stdout))
-                    if value.nonblank or value.text.strip()
-                ),
-                "",
+
+    def standalone_shell(
+        self, command: str, timeout: int, max_output: int, request: StandaloneShellRequest
+    ) -> OpResult:
+        """Prepare disposable shell resources without starting another file helper."""
+        with self._lock:
+            with self._shell_request_lock:
+                if self._closed or self._closing:
+                    return {"error": "OS environment helper is closed"}
+                self._active_shell_request = request
+            try:
+                owner = _HelperProcessClient(
+                    cwd=self.cwd,
+                    shell_path=self.shell_path,
+                    sandbox=self.sandbox,
+                    egress_rules=self._egress_rules,
+                    egress_allow_private_destinations=self._egress_allow_private_destinations,
+                )
+                owner._model_access = self._model_access
+                try:
+                    prepared = owner._prepare_locked()
+                    env = _child_shell_env(prepared.env)
+                    _authorize_proxy_env(env, owner._egress_auth_token)
+                    completed = request.run(
+                        argv=_shell_argv(self.shell_path, command),
+                        cwd=prepared.cwd,
+                        policy=prepared.sandbox,
+                        launcher_env=prepared.env,
+                        command_env=env,
+                        timeout=timeout,
+                        max_output=max_output,
+                        spawn=owner._spawn_standalone_shell,
+                    )
+                    return _shell_request_result(
+                        completed,
+                        timeout=timeout,
+                        max_output=max_output,
+                        shell_path=self.shell_path,
+                        cwd=prepared.cwd,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    if not request.admitted:
+                        return {"error": f"Failed to start shell request: {exc}"}
+                    return {
+                        "error": (
+                            "Lost the shell request; it may already have run, "
+                            f"so it was not sent again: {exc}"
+                        )
+                    }
+                finally:
+                    owner.close()
+            finally:
+                with self._shell_request_lock:
+                    self._active_shell_request = None
+
+    def _spawn_standalone_shell(
+        self, argv: list[str], env: dict[str, str], descriptors: tuple[int, ...]
+    ) -> subprocess.Popen[bytes]:
+        return self._spawner.submit(
+            lambda: subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(self.cwd),
+                env=env,
+                pass_fds=descriptors,
+                start_new_session=True,
             )
-        return _shell_result(
-            stdout=stdout.text,
-            stderr=stderr.text,
-            stdout_omitted=stdout.omitted,
-            stderr_omitted=stderr.omitted,
-            error_detail=detail,
-            exit_code=completed.exit_code,
-            timed_out=completed.timed_out,
-            timeout=timeout,
-            shell_path=self.shell_path,
-            cwd=prepared.cwd,
-            max_output=max_output,
-        )
+        ).result()
 
     def _read_shell_metadata_locked(self, request: BwrapShellRequest, timeout: int) -> OpResult:
         assert self._proc is not None
@@ -815,7 +858,7 @@ class _HelperProcessClient:
             self._stop_locked()
             raise
 
-    def _start_unchecked_locked(self) -> None:
+    def _prepare_locked(self) -> _PreparedHelper:
         sandbox = self.sandbox
         if sandbox.active:
             # Editable installs need the framework inside the helper's mount namespace.
@@ -898,6 +941,12 @@ class _HelperProcessClient:
 
         if sandbox.active and self._tmpdir is not None:
             set_sandbox_env(env, self._tmpdir)
+
+        return _PreparedHelper(sandbox, helper_cwd, env)
+
+    def _start_unchecked_locked(self) -> None:
+        prepared = self._prepare_locked()
+        sandbox, helper_cwd, env = prepared.sandbox, prepared.cwd, prepared.env
 
         config: dict[str, JsonValue] = {
             "cwd": str(helper_cwd),
@@ -1279,6 +1328,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
     _copy_on_write_environment: CopyOnWriteEnvironment | None = None
     _owns_copy_on_write: bool = False
     _relaunch_when_stale: bool = False
+    _disposable_shell: bool = False
 
     def isolate_model_credentials(self, access: ClaudeModelAccess) -> None:
         self.sandbox = self._helper.isolate_model_credentials(access)
@@ -1385,6 +1435,30 @@ class CallerProcessOSEnvironment(OSEnvironment):
         if invalid is not None:
             return invalid
         resolved_timeout = 120 if timeout is None else timeout
+        from ._posix_shell_request import StandaloneShellRequest, supports_standalone_shell
+
+        if (
+            self._disposable_shell
+            and supports_standalone_shell(self.sandbox)
+            and not self.spec.fork
+            and not self._start_in_scratch
+            and self._copy_on_write_environment is None
+        ):
+            if max_output is not None and (not isinstance(max_output, int) or max_output < 1):
+                return {"error": "max_output must be >= 1"}
+            standalone = StandaloneShellRequest()
+            return await run_shell_worker(
+                standalone,
+                functools.partial(
+                    self._helper.standalone_shell,
+                    command,
+                    resolved_timeout if isinstance(resolved_timeout, int) else 120,
+                    min(
+                        max_output if max_output is not None else _MAX_TOOL_OUTPUT_CHARS, 5_000_000
+                    ),
+                    standalone,
+                ),
+            )
         request: dict[str, object] = {
             "op": "shell",
             "command": command,
@@ -1419,42 +1493,16 @@ class CallerProcessOSEnvironment(OSEnvironment):
         ):
             return {"error": "This environment does not support reusable shell requests"}
         request = BwrapShellRequest(launcher=launcher)
-        result: Future[OpResult] = Future()
-
-        def run() -> None:
-            try:
-                result.set_result(
-                    self._helper.shell_request(
-                        command,
-                        resolved_timeout if isinstance(resolved_timeout, int) else 120,
-                        min(
-                            max_output if max_output is not None else _MAX_TOOL_OUTPUT_CHARS,
-                            5_000_000,
-                        ),
-                        request,
-                    )
-                )
-            except BaseException as exc:  # noqa: BLE001 — forward the owned worker's failure
-                result.set_exception(exc)
-
-        # Start before awaiting so loop-wide cancellation cannot discard the worker's owner.
-        worker = threading.Thread(target=run, name="os-env-shell-request", daemon=True)
-        worker.start()
-        wrapped = asyncio.wrap_future(result)
-        try:
-            return await asyncio.shield(wrapped)
-        except BaseException:
-            try:
-                request.cancel()
-            finally:
-                # Repeated cancellation cannot return a lease while its worker owns resources.
-                with contextlib.suppress(BaseException):
-                    await run_sync_cleanup(worker.join, component="os_env_shell_request")
-                # The caller may leave before the loop delivers the worker's exception.
-                wrapped.cancel()
-                if not wrapped.cancelled():
-                    wrapped.exception()
-            raise
+        return await run_shell_worker(
+            request,
+            functools.partial(
+                self._helper.shell_request,
+                command,
+                resolved_timeout if isinstance(resolved_timeout, int) else 120,
+                min(max_output if max_output is not None else _MAX_TOOL_OUTPUT_CHARS, 5_000_000),
+                request,
+            ),
+        )
 
     def run_git(
         self, argv: list[str], cwd: Path, timeout: float
@@ -1501,6 +1549,7 @@ def create_os_environment(
     additional_read_roots: Sequence[Path] = (),
     relaunch_when_stale: bool = False,
     model_access: ClaudeModelAccess | None = None,
+    disposable_shell: bool = False,
 ) -> OSEnvironment | None:
     """Instantiate the configured OS environment.
 
@@ -1508,6 +1557,8 @@ def create_os_environment(
         fresh launch would have different mounts or inherited environment
         values. Credential-proxy helpers relaunch for every request to resolve
         their sources again. A relaunch discards the helper's scratch dir.
+    :param disposable_shell: Avoid loading a file helper for supported per-call
+        shells. Their brokers and scratch state remain owned by that call.
     """
     if spec is None:
         return None
@@ -1553,6 +1604,7 @@ def create_os_environment(
         _egress_rules=egress_rules,
         _egress_allow_private_destinations=egress_allow_private,
         _relaunch_when_stale=relaunch_when_stale,
+        _disposable_shell=disposable_shell,
     )
     if model_access is not None:
         environment.isolate_model_credentials(model_access)
@@ -2360,6 +2412,46 @@ def _shell_impl(
         stderr=completed.stderr,
         exit_code=completed.returncode,
         timed_out=False,
+        timeout=timeout,
+        shell_path=shell_path,
+        cwd=cwd,
+        max_output=max_output,
+    )
+
+
+def _shell_request_result(
+    completed: ShellRequestResult, *, timeout: int, max_output: int, shell_path: str, cwd: Path
+) -> OpResult:
+    if completed.encoding is None:
+        raise OSError("Shell request did not identify its output encoding")
+    if not isinstance(completed.stdout, CapturedOutput) or not isinstance(
+        completed.stderr, CapturedOutput
+    ):
+        raise OSError("Shell request did not bound its output")
+    stdout, stderr = completed.stdout, completed.stderr
+    decoding_error = stdout.decoding_error or stderr.decoding_error
+    if decoding_error is not None:
+        if not completed.timed_out:
+            return {"error": f"os_env helper exception: {decoding_error}"}
+        stdout = stderr = CapturedOutput("")
+    detail = ""
+    if not completed.timed_out and completed.exit_code != 0:
+        detail = next(
+            (
+                _truncate_output(value.text, label, max_output, omitted=value.omitted).strip()
+                for label, value in (("stderr", stderr), ("stdout", stdout))
+                if value.nonblank or value.text.strip()
+            ),
+            "",
+        )
+    return _shell_result(
+        stdout=stdout.text,
+        stderr=stderr.text,
+        stdout_omitted=stdout.omitted,
+        stderr_omitted=stderr.omitted,
+        error_detail=detail,
+        exit_code=completed.exit_code,
+        timed_out=completed.timed_out,
         timeout=timeout,
         shell_path=shell_path,
         cwd=cwd,

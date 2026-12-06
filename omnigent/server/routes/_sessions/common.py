@@ -13,7 +13,9 @@ import math
 import re
 import time
 import weakref
+from collections import deque
 from dataclasses import dataclass
+from itertools import count
 from typing import Any
 
 import cachetools
@@ -644,7 +646,20 @@ _SERVER_STREAM_EVENT_ADAPTER: TypeAdapter[ServerStreamEvent] = TypeAdapter(Serve
 _WATCHER_TASKS: set[asyncio.Task[None]] = set()
 
 
+_SESSION_TURN_END_HISTORY_LIMIT = 8
+_status_intake_sequence = count(1)
+
+
 _session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+_session_last_applied_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+_session_turn_end_notifications: WorkspaceScopedCache[str, tuple[int, deque[str]]] = (
+    WorkspaceScopedCache()
+)
+
+
+def _next_status_intake() -> int:
+    """Order status intake across all sessions without reusing numbers after cleanup."""
+    return next(_status_intake_sequence)
 
 
 @dataclass
@@ -1269,6 +1284,7 @@ __all__ = [
     "_RUNNER_SESSION_INIT_TIMEOUT_S",
     "_SERVER_STREAM_EVENT_ADAPTER",
     "_SESSION_STREAM_HEARTBEAT_INTERVAL_S",
+    "_SESSION_TURN_END_HISTORY_LIMIT",
     "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S",
     "_SESSION_UPDATES_MAX_WATCHED",
     "_SESSION_UPDATES_RESCAN_INTERVAL_S",
@@ -1306,6 +1322,7 @@ __all__ = [
     "_model_options_stale",
     "_native_ask_gate_locks",
     "_native_popup_forward_tasks",
+    "_next_status_intake",
     "_pending_policy_ask_writes",
     "_pushed_model_options_cache",
     "_read_explicit_unread",
@@ -1321,10 +1338,12 @@ __all__ = [
     "_session_background_task_count_cache",
     "_session_background_tasks_cache",
     "_session_blocked_on_cache",
+    "_session_last_applied_intake",
     "_session_mcp_startup_cache",
     "_session_sandbox_status_cache",
     "_session_status_cache",
     "_session_terminal_pending_cache",
+    "_session_turn_end_notifications",
     "_unbound_managed_launch_tasks",
     "get_server_host_registry",
     "get_server_runner_router",

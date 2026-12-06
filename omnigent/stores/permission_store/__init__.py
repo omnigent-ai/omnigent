@@ -8,8 +8,8 @@ Scheduled tasks (automations) have grants of the same shape, keyed by
 ``scheduled_task_id``. Stores opt in through
 :attr:`PermissionStore.supports_scheduled_task_grants`. Saved workflows have them
 too, keyed by ``workflow_id``, behind :attr:`PermissionStore.supports_workflow_grants`,
-and so do gadgets, keyed by ``gadget_id``, behind
-:attr:`PermissionStore.supports_gadget_grants`.
+and so do spaces, keyed by ``space_id``, behind
+:attr:`PermissionStore.supports_space_grants`.
 """
 
 from abc import ABC, abstractmethod
@@ -18,10 +18,10 @@ from typing import TypeVar
 
 from omnigent.entities import (
     Account,
-    GadgetPermission,
     ResolvedAccess,
     ScheduledTaskPermission,
     SessionPermission,
+    SpacePermission,
     WorkflowPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
@@ -32,8 +32,8 @@ MAX_GRANTS_PAGE_SIZE = 1000
 MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE = 100
 # Largest page of workflows shared with a caller; each is loaded and serialized.
 MAX_SHARED_WORKFLOWS_PAGE_SIZE = 100
-# Largest page of gadget IDs shared with a caller.
-MAX_SHARED_GADGETS_PAGE_SIZE = 100
+# Largest page of space IDs shared with a caller.
+MAX_SHARED_SPACES_PAGE_SIZE = 100
 # Widest grantee ID: the width of users.id and of the grant tables' user_id.
 MAX_GRANTEE_ID_CHARS = 128
 
@@ -82,10 +82,10 @@ def workflow_sharing_unsupported() -> OmnigentError:
     )
 
 
-def gadget_sharing_unsupported() -> OmnigentError:
-    """The error for sharing a gadget where the server cannot store its grants."""
+def space_sharing_unsupported() -> OmnigentError:
+    """The error for sharing a space where the server cannot store its grants."""
     return OmnigentError(
-        "Sharing gadgets is not supported by this server.",
+        "Sharing spaces is not supported by this server.",
         code=ErrorCode.FORBIDDEN,
     )
 
@@ -340,11 +340,11 @@ class PermissionStore(ABC):
 
         A registration (:func:`omnigent.db.account_authority.account_registration`) outlives
         password changes and ends with the account, so a username registered again gets a
-        new one. Gadgets belong to a registration. IDs with no live account row, or a row
+        new one. Spaces belong to a registration. IDs with no live account row, or a row
         without a registration (an SSO-supplied identity), are left out. The default knows
         of none, so every owner is the same ``None`` registration.
 
-        :param user_ids: User IDs, e.g. a viewer and the owners of a page of gadgets.
+        :param user_ids: User IDs, e.g. a viewer and the owners of a page of spaces.
         :returns: e.g. ``{"alice": "r1767225600"}``.
         """
         return {}
@@ -832,68 +832,68 @@ class PermissionStore(ABC):
         """
         return 0
 
-    # ── Gadget grants ─────────────────────────────────────────────────────
-    # Gadgets live in a GadgetStore, not in this database, so these grants name a
-    # gadget ID the store cannot check: callers authorize against the gadget first,
-    # and grants left on a deleted gadget are inert because IDs are never reused.
+    # ── Space grants ─────────────────────────────────────────────────────
+    # Spaces live in a SpaceStore, not in this database, so these grants name a
+    # space ID the store cannot check: callers authorize against the space first,
+    # and grants left on a deleted space are inert because IDs are never reused.
     # A grant names a username, not one registration of it: a store that keeps grants
     # must make sure a username registered again after its account was deleted does
     # not inherit them, for example by removing them with the account and refusing the
     # new registration while any remain.
 
     @property
-    def supports_gadget_grants(self) -> bool:
-        """Whether this store persists gadget grants.
+    def supports_space_grants(self) -> bool:
+        """Whether this store persists space grants.
 
-        Callers keep gadgets private to their owners when this is ``False``, the
+        Callers keep spaces private to their owners when this is ``False``, the
         default.
         """
         return False
 
-    def grant_for_gadget(
+    def grant_for_space(
         self,
         user_id: str,  # noqa: ARG002
-        gadget_id: str,  # noqa: ARG002
+        space_id: str,  # noqa: ARG002
         level: int,  # noqa: ARG002
         *,
         ensure_minimum: bool = False,  # noqa: ARG002
-    ) -> GadgetPermission:
-        """Upsert a grant on a gadget, as :meth:`grant` does on a session.
+    ) -> SpacePermission:
+        """Upsert a grant on a space, as :meth:`grant` does on a session.
 
-        The caller authorizes the request, refuses the gadget's owner and calls
-        :meth:`ensure_user` first. Gadgets are never public.
+        The caller authorizes the request, refuses the space's owner and calls
+        :meth:`ensure_user` first. Spaces are never public.
 
         :param user_id: The grantee, a user or group, e.g. ``"alice@example.com"``.
-        :param gadget_id: The gadget, 32 lowercase hex characters.
+        :param space_id: The space, 32 lowercase hex characters.
         :param level: A level in
-            :data:`~omnigent.server.session_sharing.GADGET_GRANT_LEVELS`.
+            :data:`~omnigent.server.session_sharing.SPACE_GRANT_LEVELS`.
         :param ensure_minimum: Keep a higher existing level instead of replacing it.
-        :returns: The resulting :class:`GadgetPermission`.
+        :returns: The resulting :class:`SpacePermission`.
         :raises OmnigentError: ``INVALID_INPUT`` for a reserved grantee or a level
             outside the allowlist; ``FORBIDDEN`` when the store does not support
             these grants.
         """
-        raise gadget_sharing_unsupported()
+        raise space_sharing_unsupported()
 
-    def revoke_for_gadget(
+    def revoke_for_space(
         self,
         user_id: str,  # noqa: ARG002
-        gadget_id: str,  # noqa: ARG002
+        space_id: str,  # noqa: ARG002
     ) -> bool:
-        """Remove a grant on a gadget.
+        """Remove a grant on a space.
 
         :returns: ``True`` if a grant was deleted, ``False`` if none existed.
         """
         return False
 
-    def list_for_gadget(
+    def list_for_space(
         self,
-        gadget_id: str,  # noqa: ARG002
+        space_id: str,  # noqa: ARG002
         *,
         limit: int = 100,  # noqa: ARG002
         after_user_id: str | None = None,  # noqa: ARG002
-    ) -> tuple[list[GadgetPermission], str | None]:
-        """Return a gadget's grants with cursor pagination, like :meth:`list_for_session`.
+    ) -> tuple[list[SpacePermission], str | None]:
+        """Return a space's grants with cursor pagination, like :meth:`list_for_session`.
 
         :param limit: Max grants to return, 1 to :data:`MAX_GRANTS_PAGE_SIZE`.
         :param after_user_id: Exclusive cursor, a previous page's ``next_cursor``.
@@ -902,12 +902,12 @@ class PermissionStore(ABC):
         """
         return [], None
 
-    def resolve_gadget_access(
+    def resolve_space_access(
         self,
         principals: Sequence[str],  # noqa: ARG002
-        gadget_id: str,  # noqa: ARG002
+        space_id: str,  # noqa: ARG002
     ) -> int | None:
-        """Return the highest level any of *principals* holds on a gadget.
+        """Return the highest level any of *principals* holds on a space.
 
         Reads grants only: owner rules are the caller's.
 
@@ -916,29 +916,29 @@ class PermissionStore(ABC):
         """
         return None
 
-    def list_gadgets_shared_with(
+    def list_spaces_shared_with(
         self,
         principals: Sequence[str],  # noqa: ARG002
         *,
         limit: int = 50,  # noqa: ARG002
-        after_gadget_id: str | None = None,  # noqa: ARG002
+        after_space_id: str | None = None,  # noqa: ARG002
     ) -> tuple[list[str], str | None]:
-        """Return one page of the gadget IDs shared with any of *principals*.
+        """Return one page of the space IDs shared with any of *principals*.
 
-        Ordered by ID, each gadget once however many principals hold a grant on it.
-        The IDs may name deleted gadgets; callers resolve them in the gadget store.
+        Ordered by ID, each space once however many principals hold a grant on it.
+        The IDs may name deleted spaces; callers resolve them in the space store.
 
         :param principals: The caller's ID and groups, from :meth:`caller_principals`.
-        :param limit: Max IDs to return, 1 to :data:`MAX_SHARED_GADGETS_PAGE_SIZE`.
-        :param after_gadget_id: Exclusive cursor, a previous page's ``next_cursor``.
-        :returns: ``(gadget IDs, next_cursor)``, next_cursor ``None`` on the last page.
+        :param limit: Max IDs to return, 1 to :data:`MAX_SHARED_SPACES_PAGE_SIZE`.
+        :param after_space_id: Exclusive cursor, a previous page's ``next_cursor``.
+        :returns: ``(space IDs, next_cursor)``, next_cursor ``None`` on the last page.
         :raises OmnigentError: ``INVALID_INPUT`` when *limit* is out of range, from a
             store that keeps these grants.
         """
         return [], None
 
-    def delete_for_gadget(self, gadget_id: str) -> int:  # noqa: ARG002
-        """Delete every grant on a gadget, after the gadget is deleted.
+    def delete_for_space(self, space_id: str) -> int:  # noqa: ARG002
+        """Delete every grant on a space, after the space is deleted.
 
         :returns: The number of grants deleted.
         """

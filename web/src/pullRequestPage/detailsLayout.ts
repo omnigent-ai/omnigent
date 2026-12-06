@@ -17,6 +17,7 @@ import type { PullRequestChecksSection } from "@/shell/PullRequestChecks";
 import type { PullRequestMerge } from "@/newPullRequestPage/shell/PullRequestMerge";
 import type { PullRequestSubtab } from "@/shell/pullRequestPanelView";
 
+import type { PullRequestHeaderAccount } from "./PullRequestAccountTrigger";
 import type { LifecyclePullRequest } from "./usePullRequestLifecycleActions";
 import type { PullRequestStackView } from "./usePullRequestStack";
 
@@ -40,6 +41,8 @@ export interface PullRequestDetailsState {
   };
   /** The GitHub account the session's host acts as on this PR, where it reports one. */
   hostAccount?: string | null;
+  /** The header's account: the session that changes the PR and its host's account choice. */
+  account?: PullRequestHeaderAccount;
   /** The PR edits apply to, or null when the session has none selected. */
   selectedPrUrl: string | null;
   titleEditable: boolean;

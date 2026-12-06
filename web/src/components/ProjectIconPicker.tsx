@@ -91,9 +91,9 @@ export function ProjectLandingIcon({
 
   return (
     <span className={cn("group/icon relative flex shrink-0 items-center", small ? "h-14" : "h-16")}>
-      {/* Edit / remove affordances, revealed above the tile on hover. Remove is
+      {/* Edit / remove affordances, revealed below the tile on hover. Remove is
           hidden until an emoji is set (nothing to reset to). */}
-      <div className="absolute -top-1 left-1/2 flex -translate-x-1/2 -translate-y-full items-center gap-0.5 rounded-lg bg-popover p-0.5 opacity-0 shadow-menu ring-1 ring-foreground/10 transition-opacity focus-within:opacity-100 group-hover/icon:opacity-100">
+      <div className="absolute bottom-2 left-1/2 flex -translate-x-1/2 translate-y-full items-center gap-0.5 rounded-lg bg-popover p-0.5 opacity-0 shadow-menu ring-1 ring-foreground/10 transition-opacity focus-within:opacity-100 group-hover/icon:opacity-100">
         <Button
           type="button"
           variant="ghost"

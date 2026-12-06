@@ -407,7 +407,7 @@ function MainSplitPanes({
         ...(title?.tooltip ? { tooltip: title.tooltip } : {}),
         focus: () => focusAppPane(conversationId, appTabId),
       });
-      // Close closes the tab, as the sidebar's would; Move to Sidebar keeps it.
+      // Close closes the tab, as the sidebar's would; Move to sidebar keeps it.
       const tabActions = appPaneTabActions(conversationId);
       return {
         ...row,
@@ -425,8 +425,10 @@ function MainSplitPanes({
     if (!terminal) return null;
     const focus = () => givePaneKeyboard(paneKey);
     // The agent's pane is the session's chat pane: it reads a step stronger than the panes
-    // beside it. It carries the Chat/Terminal switch only while a split keeps these panes up in
-    // both views; otherwise the switch stays put in the header as the view changes.
+    // beside it. It carries the Chat/Terminal switch while a split keeps these panes up in both
+    // views, and, with floating panes, while Terminal shows it alone: the chat card's own row
+    // holds the switch in Chat, so the pane's row takes it, beside the split buttons, in Terminal.
+    // Otherwise the switch stays put in the header as the view changes.
     if (paneKey === agentKey) {
       return {
         ...sessionPaneStrip(
@@ -435,7 +437,8 @@ function MainSplitPanes({
           { icon: chatInPane ? <MessageSquareIcon /> : undefined, focus },
         ),
         primary: true,
-        viewToggleHostRef: visible && splitBesideChat ? setViewToggleHost : undefined,
+        viewToggleHostRef:
+          visible && (splitBesideChat || (cards && !chatShown)) ? setViewToggleHost : undefined,
       };
     }
     const row = sessionPaneStrip(terminalDisplayLabel(terminal), paneMenuFor(paneKey), { focus });
@@ -508,7 +511,7 @@ function MainSplitPanes({
         paneDragOutside={sidebarDrop}
         bodySlot={chatInPane ? { paneKey: agentKey, ref: setChatBodyHost } : undefined}
         strip={{ paneOf: stripPaneOf }}
-        renderPane={(paneKey, focused) => {
+        renderPane={(paneKey, focused, shown) => {
           const appTabId = appPaneTabId(paneKey);
           if (appTabId !== null) {
             return (
@@ -516,6 +519,7 @@ function MainSplitPanes({
                 conversationId={conversationId}
                 tabId={appTabId}
                 onFocusIn={() => focusPane(paneKey)}
+                shown={visible && shown}
                 active={visible && active && focused}
                 focusOnActivate={focusOnActivate}
                 focusRequest={requestFor(paneKey)}
@@ -639,7 +643,7 @@ function useReconcileMainSplit(
   ]);
 }
 
-/** ⌘K's Move Pane to Sidebar, for the split's focused workspace tab or shell. */
+/** ⌘K's Move pane to sidebar, for the split's focused workspace tab or shell. */
 function useMoveToSidebarCommand(
   conversationId: string,
   split: TerminalSplitState | undefined,
@@ -670,7 +674,7 @@ function useMoveToSidebarCommand(
       return [
         {
           id: `pane-to-sidebar:${conversationId}:${moved}`,
-          label: "Move Pane to Sidebar",
+          label: "Move pane to sidebar",
           icon: PanelRightIcon,
           keywords: ["pane", "sidebar", "tab", "shell", "move", "dock", "workspace"],
           // The sidebar's tab takes the keyboard once the palette has closed.

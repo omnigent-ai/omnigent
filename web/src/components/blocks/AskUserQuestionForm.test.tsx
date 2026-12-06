@@ -183,6 +183,41 @@ function stubMedia(matches: (query: string) => boolean) {
   }));
 }
 
+describe("AskUserQuestionForm — two copies of one question", () => {
+  it("keeps each copy's choice its own, so a label picks in the copy it belongs to", () => {
+    // The same prompt shows in the chat and in a space's answer popover at once.
+    const first = vi.fn();
+    const second = vi.fn();
+    const copy = (onSubmit: () => void, testId: string) => (
+      <div data-testid={testId}>
+        <AskUserQuestionForm
+          elicitationId="elic_shared"
+          questions={[framework]}
+          onSubmit={onSubmit}
+          onReject={vi.fn()}
+          keyboardActive={false}
+        />
+      </div>
+    );
+    render(
+      <>
+        {copy(first, "chat-copy")}
+        {copy(second, "popover-copy")}
+      </>,
+    );
+    const chat = within(screen.getByTestId("chat-copy"));
+    const popover = within(screen.getByTestId("popover-copy"));
+
+    fireEvent.click(popover.getByText("Vue"));
+    fireEvent.click(popover.getByTestId("ask-user-question-submit"));
+
+    expect(second).toHaveBeenCalledWith({ framework: "Vue" });
+    expect(first).not.toHaveBeenCalled();
+    expect(chat.getByLabelText("React")).toBeChecked();
+    expect(chat.getByLabelText("Vue")).not.toBeChecked();
+  });
+});
+
 describe("AskUserQuestionForm — Enter", () => {
   it("advances to the next question while answers are missing", () => {
     renderForm([framework, snacks]);

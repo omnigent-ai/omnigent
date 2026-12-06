@@ -20,6 +20,7 @@ from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import ErrorData
 from omnigent.errors import ErrorCode, OmnigentError
@@ -857,7 +858,7 @@ async def test_managed_session_create_rejects_a_taken_host_id(
         token="tok-taken",
         provider="modal",
         sandbox_id="sb-taken",
-        token_expires_at=9_999_999_999,
+        token_expires_at=2**31 - 1,
     )
     if pending_cleanup:
         env.host_store.delete_host("0123456789abcdef0123456789abcdef")
@@ -2932,7 +2933,7 @@ async def test_sandbox_move_failing_partway_restores_the_session_binding(
     ("reason", "expected_status"),
     [
         ("runner still bound", 409),
-        ("no host to move from", 409),
+        ("mid-move: no host, claim held", 409),
         ("requested host id taken", 409),
         ("side chat", 400),
         ("already in a sandbox", 400),
@@ -2944,8 +2945,8 @@ async def test_sandbox_move_refuses_without_touching_the_session(
     managed_session_env: ManagedSessionEnv, reason: str, expected_status: int
 ) -> None:
     """
-    A session whose runner was never released, that has no host to leave, or
-    that is a side chat, or a move naming a taken host id, is refused without
+    A session whose runner was never released, that is mid-move (host detached,
+    claim held), or that is a side chat, or a move naming a taken host id, is refused without
     touching the session. So is one already in a sandbox nothing would tear
     down, a move onto a provider that binds a sandbox profile at create, and a
     nested agent the server limits to its current host.
@@ -2955,8 +2956,12 @@ async def test_sandbox_move_refuses_without_touching_the_session(
     request: dict[str, str] = {}
     if reason == "runner still bound":
         assert env.conv_store.set_runner_id(session_id, "runner_laptop")
-    elif reason == "no host to move from":
-        env.conv_store.clear_host_binding(session_id)
+    elif reason == "mid-move: no host, claim held":
+        from omnigent.server.managed_hosts import new_move_claim
+
+        # What an in-flight move leaves: the host detached, its claim still held.
+        env.conv_store.replace_runner_id(session_id, new_move_claim())
+        env.conv_store.clear_host_binding(session_id, keep_runner=True)
     elif reason == "side chat":
         env.conv_store.set_labels(session_id, {SIDE_CHAT_LABEL_KEY: "1"})
     elif reason == "requested host id taken":
@@ -2967,7 +2972,7 @@ async def test_sandbox_move_refuses_without_touching_the_session(
             token="tok-taken",
             provider="modal",
             sandbox_id="sb-taken",
-            token_expires_at=9_999_999_999,
+            token_expires_at=2**31 - 1,
         )
         request = {"host_id": _MOVED_SANDBOX_HOST_ID}
     elif reason == "nested agent limited to its host":
@@ -2994,7 +2999,7 @@ async def test_sandbox_move_refuses_without_touching_the_session(
             token="tok-current",
             provider="modal",
             sandbox_id="sb-current",
-            token_expires_at=9_999_999_999,
+            token_expires_at=2**31 - 1,
         )
         env.conv_store.set_host_id(session_id, _MOVED_SANDBOX_HOST_ID, "/root/workspace")
     before = env.conv_store.get_conversation(session_id)
@@ -3003,6 +3008,276 @@ async def test_sandbox_move_refuses_without_touching_the_session(
 
     assert resp.status_code == expected_status, resp.text
     assert env.conv_store.get_conversation(session_id) == before
+    assert env.app.state.managed_launches.get(session_id) is None
+
+
+async def _hostless_session(
+    env: ManagedSessionEnv, *, agent_name: str, workspace: str | None = None
+) -> str:
+    """
+    Create a session no host or runner holds, such as an import or a failed move leaves.
+
+    :param env: The managed-session test environment.
+    :param agent_name: Name for the session's freshly created agent.
+    :param workspace: A directory the session recorded on a machine it no longer has.
+    :returns: The session id.
+    """
+    agent = await create_test_agent(env.client, name=agent_name)
+    if workspace is None:
+        resp = await env.client.post("/v1/sessions", json={"agent_id": agent["id"]})
+        assert resp.status_code == 201, resp.text
+        session_id = resp.json()["id"]
+    else:
+        session_id = env.conv_store.create_conversation(
+            agent_id=agent["id"], workspace=workspace
+        ).id
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and (conv.host_id, conv.runner_id) == (None, None)
+    return session_id
+
+
+@pytest.mark.parametrize("recorded_workspace", [None, "/Users/alice/previous-machine/repo"])
+async def test_hostless_session_attaches_a_new_managed_sandbox(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    recorded_workspace: str | None,
+) -> None:
+    """
+    A session with no host (and so no old host to detach) attaches a sandbox
+    through the same endpoint a move uses: it returns provisioning, then the
+    sandbox host registers over the real tunnel and the session binds to it with
+    a runner. A directory the session recorded on another machine is replaced by
+    the sandbox's own.
+    """
+    import threading
+
+    env = managed_session_env
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2
+    )
+    _start_fake_sandbox_host, host_futures = _fake_host_connector(env, asyncio.get_running_loop())
+    provisioned = threading.Event()
+    fake = FakeSandboxLauncher(on_host_start=_start_fake_sandbox_host, provision_gate=provisioned)
+    install_fake_modal_launcher(monkeypatch, fake)
+    session_id = await _hostless_session(
+        env, agent_name="attach-sandbox-agent", workspace=recorded_workspace
+    )
+
+    resp = await env.client.post(
+        f"/v1/sessions/{session_id}/managed-host",
+        json={"sandbox_provider": "modal", "host_id": _MOVED_SANDBOX_HOST_ID},
+    )
+
+    assert resp.status_code == 202, resp.text
+    body = resp.json()
+    assert body["host_id"] is None
+    assert body["sandbox_status"]["stage"] == "provisioning"
+    assert body["labels"]["omnigent.sandbox.requested_host_id"] == _MOVED_SANDBOX_HOST_ID
+    claimed = env.conv_store.get_conversation(session_id)
+    assert claimed is not None and claimed.runner_id is not None
+    provisioned.set()
+    await _wait_for_managed_binding(env, session_id)
+    await poll_until_async(
+        lambda: (
+            (current := env.conv_store.get_conversation(session_id)) is not None
+            and current.runner_id != claimed.runner_id
+        )
+    )
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None
+    tunnels = [await future for future in host_futures]
+    assert len(tunnels) == 1
+    assert conv.host_id == _MOVED_SANDBOX_HOST_ID
+    assert conv.workspace == "/root/workspace"
+    assert conv.runner_id is not None and conv.runner_id.startswith("runner_token_")
+    sandbox_host = env.host_store.get_host(_MOVED_SANDBOX_HOST_ID)
+    assert sandbox_host is not None and sandbox_host.sandbox_provider == "modal"
+    del tunnels
+
+
+async def test_attach_refused_while_a_sandbox_is_already_starting(
+    managed_session_env: ManagedSessionEnv,
+) -> None:
+    """
+    A hostless session with a launch still in flight on this server is told a
+    sandbox is already starting, and nothing about it changes. A launch that
+    settled with a failure doesn't block the next attempt.
+    """
+    env = managed_session_env
+    session_id = await _hostless_session(env, agent_name="attach-in-flight-agent")
+    tracker = env.app.state.managed_launches
+    tracker.begin(session_id)
+    before = env.conv_store.get_conversation(session_id)
+
+    resp = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+
+    assert resp.status_code == 409, resp.text
+    assert "already starting" in resp.json()["error"]["message"]
+    assert env.conv_store.get_conversation(session_id) == before
+    unsettled = tracker.get(session_id)
+    assert unsettled is not None and not unsettled.settled.is_set()
+
+    tracker.fail(session_id, "provider quota exceeded")
+    retry = await env.client.post(
+        f"/v1/sessions/{session_id}/managed-host", json={"sandbox_provider": "e2b"}
+    )
+    # Past the guard: only this server's missing "e2b" configuration refuses it.
+    assert retry.status_code == 400, retry.text
+    assert "not configured" in retry.json()["error"]["message"]
+
+
+async def test_concurrent_sandbox_attaches_launch_one_sandbox(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two attaches racing for one hostless session, such as from two tabs, launch one sandbox."""
+    import threading
+
+    env = managed_session_env
+    gate = threading.Event()
+    fake = FakeSandboxLauncher(provision_gate=gate, fail_on_host_start=True)
+    install_fake_modal_launcher(monkeypatch, fake)
+    session_id = await _hostless_session(env, agent_name="attach-race-agent")
+
+    responses = await asyncio.gather(
+        *(env.client.post(f"/v1/sessions/{session_id}/managed-host", json={}) for _ in range(2))
+    )
+
+    assert sorted(r.status_code for r in responses) == [202, 409], [r.text for r in responses]
+    tracker = env.app.state.managed_launches
+    gate.set()
+    await poll_until_async(
+        lambda: (launch := tracker.get(session_id)) is not None and launch.settled.is_set()
+    )
+    assert len(fake.provisioned_names) == 1
+
+
+@pytest.mark.parametrize("ending", ["fails", "is cancelled"])
+async def test_attach_whose_launch_ends_leaves_the_session_hostless_and_usable(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+) -> None:
+    """
+    A sandbox that fails to start, or a launch cut short by a shutdown, releases the
+    attach's claim: the session is back to no host and no runner, and attaches again.
+    """
+    import threading
+
+    from omnigent.server.routes.sessions import cancel_managed_launch_tasks
+
+    env = managed_session_env
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2
+    )
+    _start_fake_sandbox_host, host_futures = _fake_host_connector(env, asyncio.get_running_loop())
+    gate = threading.Event()
+    fake = FakeSandboxLauncher(
+        on_host_start=_start_fake_sandbox_host,
+        fail_on_host_start=ending == "fails",
+        provision_gate=gate,
+    )
+    install_fake_modal_launcher(monkeypatch, fake)
+    session_id = await _hostless_session(env, agent_name="attach-ends-agent")
+    tracker = env.app.state.managed_launches
+
+    resp = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+
+    assert resp.status_code == 202, resp.text
+    if ending == "fails":
+        gate.set()
+        await poll_until_async(
+            lambda: (launch := tracker.get(session_id)) is not None and launch.settled.is_set()
+        )
+    else:
+        await asyncio.wait_for(cancel_managed_launch_tasks(), timeout=5.0)
+        gate.set()
+    await poll_until_async(
+        lambda: (
+            (current := env.conv_store.get_conversation(session_id)) is not None
+            and current.runner_id is None
+        )
+    )
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None
+    assert (conv.host_id, conv.workspace, conv.runner_id) == (None, None, None)
+
+    # Still usable: another attach takes it, and the sandbox binds.
+    fake.fail_on_host_start = False
+    gate.set()
+    tracker.finish(session_id)
+    again = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+    assert again.status_code == 202, again.text
+    conv = await _wait_for_managed_binding(env, session_id)
+    assert conv.host_id is not None
+    assert len([await future for future in host_futures]) >= 1
+
+
+async def test_model_override_clears_on_a_hostless_session_before_it_attaches(
+    managed_session_env: ManagedSessionEnv,
+) -> None:
+    """The silent PATCH Switch host sends before an attach clears the host-bound model override."""
+    env = managed_session_env
+    session_id = await _hostless_session(env, agent_name="attach-override-agent")
+    set_override = await env.client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "gpt-4o-mini"}
+    )
+    assert set_override.status_code == 200, set_override.text
+    assert set_override.json()["model_override"] == "gpt-4o-mini"
+
+    cleared = await env.client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "default", "silent": True}
+    )
+
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["model_override"] is None
+
+
+async def test_runner_left_on_a_session_with_no_host_is_released_before_it_attaches(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale runner on a host-less session refuses the attach until it is released."""
+    env = managed_session_env
+    fake = FakeSandboxLauncher(fail_on_host_start=True)
+    install_fake_modal_launcher(monkeypatch, fake)
+    session_id = await _hostless_session(env, agent_name="attach-stale-runner-agent")
+    assert env.conv_store.set_runner_id(session_id, "runner_stale")
+
+    refused = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+
+    assert refused.status_code == 409, refused.text
+    assert "runner bound" in refused.json()["error"]["message"]
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and conv.runner_id == "runner_stale"
+
+    release = await env.client.patch(f"/v1/sessions/{session_id}", json={"runner_id": ""})
+    assert release.status_code == 200, release.text
+    attached = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+    assert attached.status_code == 202, attached.text
+
+
+async def test_refused_attach_leaves_the_session_without_a_host_or_claim(
+    managed_session_env: ManagedSessionEnv,
+) -> None:
+    """An attach the server can't launch (an unconfigured provider) fails the POST and
+    releases its claim, putting back the labels it set aside."""
+    env = managed_session_env
+    session_id = await _hostless_session(env, agent_name="attach-refused-agent")
+    env.conv_store.set_labels(session_id, _STALE_SANDBOX_LABELS)
+
+    resp = await env.client.post(
+        f"/v1/sessions/{session_id}/managed-host", json={"sandbox_provider": "e2b"}
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert "not configured" in resp.json()["error"]["message"]
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None
+    assert (conv.host_id, conv.workspace, conv.runner_id) == (None, None, None)
+    assert {key: conv.labels.get(key) for key in _STALE_SANDBOX_LABELS} == _STALE_SANDBOX_LABELS
     assert env.app.state.managed_launches.get(session_id) is None
 
 
@@ -3289,11 +3564,13 @@ async def test_subagent_session_reuses_managed_sandbox_runner(
     del tunnels
 
 
+@pytest.mark.parametrize("keyed_request", [False, True], ids=["keyless", "host-keyed"])
 @pytest.mark.parametrize("requested_host_id", [None, "0123456789abcdef0123456789abcdef"])
 async def test_message_relaunches_dead_managed_sandbox(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,
     requested_host_id: str | None,
+    keyed_request: bool,
 ) -> None:
     """
     A message to a session whose managed sandbox died provisions a new
@@ -3310,6 +3587,9 @@ async def test_message_relaunches_dead_managed_sandbox(
     """
     env = managed_session_env
     monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+    # A host-keyed request is what a client sends on a host-sharded deployment; a keyless
+    # one exercises the single-replica path, where the guard doesn't refuse it.
+    monkeypatch.setattr("omnigent.server.routes._host_launch._host_sharded", keyed_request)
     # Let the initial create settle successfully; after that this test switches
     # the relaunch generation back to a runner-connect timeout.
     monkeypatch.setattr(
@@ -3389,6 +3669,7 @@ async def test_message_relaunches_dead_managed_sandbox(
                 "content": [{"type": "input_text", "text": "wake up"}],
             },
         },
+        headers={OMNIGENT_SLICE_KEY_HEADER: conv.host_id} if keyed_request else {},
         # The POST rides the relaunch (provision + host registration);
         # generous bound, resolves in ~a second with the fake.
         timeout=30.0,
@@ -3417,9 +3698,10 @@ async def test_message_relaunches_dead_managed_sandbox(
     assert len(fake.host_starts) == 2
     assert fake.host_starts[1].host_id == conv.host_id
     assert fake.host_starts[1].token != fake.host_starts[0].token
-    # The relaunch keeps the keying the session's create chose.
+    # The launch keys the host only when the create named its id; the relaunched
+    # generation is keyed as well when the waking request routes by the host's id.
     slice_key = render_host_config_write_command({"host": {"slice_key_enabled": True}})
-    assert fake.commands.count(slice_key) == (2 if requested_host_id else 0)
+    assert fake.commands.count(slice_key) == (2 if requested_host_id else int(keyed_request))
     assert env.host_store.is_online(conv.host_id) is True
     # The session row was re-bound to a fresh runner binding for the
     # new generation.
@@ -3450,7 +3732,7 @@ async def test_resumable_managed_wake_ignores_stale_db_liveness(
         token="tok-stale-live-islo",
         provider="islo",
         sandbox_id="sb-stale-live-islo",
-        token_expires_at=9_999_999_999,
+        token_expires_at=2**31 - 1,
     )
     host_store.upsert_on_connect(
         host_id="40bb7200abc8ed27d5b2fcbfad8e89d2",
@@ -3517,7 +3799,7 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
         token="tok-stale-tunnel-islo",
         provider="islo",
         sandbox_id="sb-stale-tunnel-islo",
-        token_expires_at=9_999_999_999,
+        token_expires_at=2**31 - 1,
     )
     host_store.upsert_on_connect(
         host_id="055e31f38d07908f171ebad4ff5cbe9c",
@@ -3609,7 +3891,7 @@ def _register_managed_wake_host(host_store: HostStore, host_id: str, *, connecte
         token=f"tok-{host_id[:8]}",
         provider="islo",
         sandbox_id=f"sb-{host_id[:8]}",
-        token_expires_at=9_999_999_999,
+        token_expires_at=2**31 - 1,
     )
     if connected:
         host_store.upsert_on_connect(host_id=host_id, name=name, user_id=RESERVED_USER_LOCAL)
@@ -3765,6 +4047,88 @@ async def test_managed_wake_fails_when_runner_never_reconnects(
     assert launch.settled.is_set()
     assert launch.error == "managed runner did not connect after launch"
     assert stages[-1] == ("failed", "managed runner did not connect after launch")
+
+
+@pytest.mark.parametrize("acknowledged", [True, False])
+async def test_managed_wake_waits_longer_for_a_runner_the_host_spawned(
+    monkeypatch: pytest.MonkeyPatch,
+    acknowledged: bool,
+) -> None:
+    """A woken host's confirmed runner gets the message relaunch's connect budget."""
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+
+    session_id = "6d0c1f9e2b7a4c58a3e1f0b9d2c7e416"
+    conv = SimpleNamespace(
+        id=session_id,
+        labels={},
+        host_id="9e4b2c7d1a0f4e6b8c3d5a7f1e2b9c04",
+        workspace="/root/workspace",
+        agent_id=None,
+        sub_agent_name=None,
+        inference_snapshot=None,
+    )
+    tracker = ManagedLaunchTracker()
+    tracker.begin(session_id)
+    # A successful wake is forgotten once it settles, so hold the entry.
+    launch = tracker.get(session_id)
+    assert launch is not None
+    stages: list[tuple[str, str | None]] = []
+    timeouts: list[float] = []
+    # The spawned runner connects just after the base budget, still retrying a
+    # slow tunnel handshake on a busy server.
+    runner_connects_after_s = sessions_module._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S * 1.2
+
+    async def _resume_noop(*_args: object, **_kwargs: object) -> None:
+        pass
+
+    async def _launch_runner(*_args: object, **_kwargs: object) -> object:
+        return sessions_module._HostLaunchAttempt(
+            runner_id="runner_slow_handshake", acknowledged=acknowledged
+        )
+
+    class _HostRegistry:
+        def get(self, _host_id: str) -> object:
+            return object()
+
+    class _TunnelRegistry:
+        async def wait_for_runner(self, _runner_id: str, *, timeout_s: float) -> object | None:
+            timeouts.append(timeout_s)
+            return object() if timeout_s >= runner_connects_after_s else None
+
+    monkeypatch.setattr("omnigent.server.managed_hosts.resume_managed_host", _resume_noop)
+    monkeypatch.setattr(sessions_module, "_launch_runner_on_host", _launch_runner)
+    monkeypatch.setattr(
+        sessions_module,
+        "_publish_sandbox_status",
+        lambda _sid, stage, error=None, details=None: stages.append((stage, error)),
+    )
+
+    await sessions_module._run_managed_wake(
+        session_id=session_id,
+        conv=conv,  # type: ignore[arg-type]
+        sandbox_config=ManagedSandboxDeployment.single(
+            ManagedSandboxConfig(
+                server_url="https://managed-test.example.com",
+                launcher_factory=lambda: FakeSandboxLauncher(),
+                token_ttl_s=3600,
+            )
+        ),
+        tracker=tracker,
+        conversation_store=SimpleNamespace(get_conversation=lambda _sid: conv),
+        host_store=SimpleNamespace(),
+        host_registry=_HostRegistry(),  # type: ignore[arg-type]
+        tunnel_registry=_TunnelRegistry(),  # type: ignore[arg-type]
+    )
+
+    assert timeouts == [routes_events._relaunch_connect_timeout_s(acknowledged=acknowledged)]
+    assert launch.settled.is_set()
+    if acknowledged:
+        assert launch.error is None
+        assert stages[-1] == ("ready", None)
+    else:
+        assert launch.error == "managed runner did not connect after launch"
+        assert stages[-1] == ("failed", "managed runner did not connect after launch")
 
 
 @pytest.mark.parametrize("replaced", [False, True])
@@ -3946,6 +4310,86 @@ async def test_managed_launch_waits_for_runner_a_message_relaunched(
     assert remaining.host_id == managed.host_id
     assert remaining.runner_id == "runner_message_relaunch"
     assert host_store.get_host(managed.host_id) is not None
+    assert fake.terminated == []
+
+
+async def test_managed_launch_waits_longer_for_a_runner_the_host_spawned(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh sandbox's confirmed runner gets the longer budget before any rollback."""
+    from omnigent.server.managed_hosts import launch_managed_host
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+
+    host_store = HostStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation()
+    fake = FakeSandboxLauncher(
+        on_host_start=lambda invocation: host_store.upsert_on_connect(
+            host_id=invocation.host_id,
+            name=invocation.host_name,
+            user_id=RESERVED_USER_LOCAL,
+        ),
+    )
+    config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://managed-test.example.com",
+            launcher_factory=lambda: fake,
+            token_ttl_s=3600,
+        )
+    )
+    managed = await launch_managed_host(
+        config=config, owner=RESERVED_USER_LOCAL, host_store=host_store
+    )
+    tracker = ManagedLaunchTracker()
+    tracker.begin(conv.id)
+    launch = tracker.get(conv.id)
+    assert launch is not None
+    stages: list[tuple[str, str | None]] = []
+    timeouts: list[float] = []
+    runner_connects_after_s = sessions_module._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S * 1.2
+
+    async def _launch_runner(launched: Conversation, *_args: object, **_kwargs: object) -> object:
+        conversations.replace_runner_id(launched.id, "runner_slow_handshake")
+        return sessions_module._HostLaunchAttempt(
+            runner_id="runner_slow_handshake", acknowledged=True
+        )
+
+    class _HostRegistry:
+        def get(self, _host_id: str) -> object:
+            return object()
+
+    class _TunnelRegistry:
+        async def wait_for_runner(self, _runner_id: str, *, timeout_s: float) -> object | None:
+            timeouts.append(timeout_s)
+            return object() if timeout_s >= runner_connects_after_s else None
+
+    monkeypatch.setattr(sessions_module, "_launch_runner_on_host", _launch_runner)
+    monkeypatch.setattr(
+        sessions_module,
+        "_publish_sandbox_status",
+        lambda _sid, stage, error=None, details=None: stages.append((stage, error)),
+    )
+
+    await sessions_module._bind_and_launch_managed_runner(
+        session_id=conv.id,
+        managed=managed,
+        sandbox_config=config,
+        tracker=tracker,
+        conversation_store=conversations,
+        host_store=host_store,
+        host_registry=_HostRegistry(),  # type: ignore[arg-type]
+        tunnel_registry=_TunnelRegistry(),  # type: ignore[arg-type]
+    )
+
+    assert timeouts == [routes_events._relaunch_connect_timeout_s(acknowledged=True)]
+    assert launch.settled.is_set()
+    assert launch.error is None
+    assert stages[-1] == ("ready", None)
+    remaining = conversations.get_conversation(conv.id)
+    assert remaining is not None
+    assert remaining.host_id == managed.host_id
     assert fake.terminated == []
 
 

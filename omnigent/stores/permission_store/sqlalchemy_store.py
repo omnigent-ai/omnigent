@@ -37,9 +37,11 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import encode_scheduled_task_state
 from omnigent.db.utils import (
     NamedManagedSessionMaker,
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import (
     Account,
@@ -666,14 +668,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
     # Grants deleted per transaction; tests shrink it to span several batches.
     _cleanup_batch_size = 100
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """Initialize the SQLAlchemy permission store.
 
         :param storage_location: SQLAlchemy database URI,
             e.g. ``"sqlite:///omnigent.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.permission_store",
@@ -717,15 +719,28 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
         def write(session: Session) -> int:
             require_active_account(session, user_id)
+            dialect = self._engine.dialect.name
             session.execute(
                 _upsert_grant(
-                    self._engine.dialect.name,
+                    dialect,
                     SqlSessionPermission,
                     {"user_id": user_id, "conversation_id": conversation_id},
                     level,
                     ensure_minimum=ensure_minimum,
                 )
             )
+            if dialect == "mysql" and user_id != RESERVED_USER_PUBLIC:
+                # The key's collation can treat a private grantee as the public ID.
+                public_alias = session.scalar(
+                    select(SqlSessionPermission.user_id).where(
+                        SqlSessionPermission.workspace_id == current_workspace_id(),
+                        SqlSessionPermission.conversation_id == conversation_id,
+                        SqlSessionPermission.user_id == user_id,
+                        SqlSessionPermission.user_id == RESERVED_USER_PUBLIC,
+                    )
+                )
+                if public_alias is not None:
+                    raise _reserved_grantee_error(user_id, "A session")
             session.flush()
             if ensure_minimum:
                 return session.execute(
