@@ -55,9 +55,10 @@ def test_admission_transaction_contract(
             clock.now += elapsed
             with pytest.raises(BetaRateLimitError):
                 restarted.record_ticket_intake(target, source, {"v": 1})
+        assert restarted.record_ticket_intake(target, uuid.uuid4().hex, {"v": 1})
         clock.now += 1
         assert restarted.record_ticket_intake(target, source, {"v": 1})
-        assert len(_audit(restarted, target, clock)) == 2
+        assert len(_audit(restarted, target, clock)) == 3
         oversized = {"v": 1, "text": os.urandom(20_000).hex()}
         for key in (uuid.uuid4().hex, source):
             before = (
@@ -73,7 +74,7 @@ def test_admission_transaction_contract(
         monkeypatch.setitem(
             kinds.DOC_KINDS,
             "ticket_intake_window",
-            replace(kinds.DOC_KINDS["ticket_intake_window"], cap=2),
+            replace(kinds.DOC_KINDS["ticket_intake_window"], cap=3),
         )
         # A leaked counter from the failed new window would consume this final slot.
         assert restarted.record_ticket_intake(target, uuid.uuid4().hex, {"v": 1})

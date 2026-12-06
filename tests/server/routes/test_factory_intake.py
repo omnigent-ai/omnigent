@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from queue import SimpleQueue
@@ -182,6 +183,13 @@ async def test_cross_board_intake_contract(
         assert not any(is_write_statement(sql) for sql in statements)
         if gate == "global-off":
             assert statements == []
+        elif gate in {"target-off", "source-off"}:
+            counted = [sql for sql in statements if not sql.startswith("PRAGMA")]
+            assert counted
+            assert all(
+                re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql) == ["projects"] for sql in counted
+            ), counted
+            assert "beta" not in board.factory._stores
         assert _state(board) == before
         return
     with _change_stage_after_admission(board):
