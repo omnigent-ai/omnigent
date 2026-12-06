@@ -7,6 +7,10 @@ person can't see. Sessions the agent started, wherever they're filed, sessions
 outside any project, agents outside any project, and session messages (which keep
 their own same-owner rule) are unaffected. A calling-session header that isn't a
 session ID is refused with 403, as ticket tools refuse it.
+
+Control events (an interrupt, a stop, an approval) are stricter, see
+:func:`agent_control_refusal`: an agent sends them only to its own session and the
+sessions it started, wherever they're filed.
 """
 
 from __future__ import annotations
@@ -149,12 +153,65 @@ def hidden_from_agent(
     project = target.project_id or _project_of(lineage)
     if not project or project in source_projects:
         return False
-    started_by_source = any(
+    return not _started_by(lineage, source_ids)
+
+
+def _started_by(lineage: list[Any], source_ids: frozenset[str]) -> bool:
+    """Whether a calling session is the target or one of its ancestors, or started one."""
+    return any(
         item.id in source_ids
         or (item.labels or {}).get(CREATED_BY_SESSION_LABEL_KEY) in source_ids
         for item in lineage
     )
-    return not started_by_source
+
+
+AGENT_CONTROL_REFUSAL = (
+    "An agent can stop or steer only its own session and the sessions it started; "
+    "a project's Lead stops its project's sessions with sys_session_interrupt"
+)
+
+
+def _verified_calling_sessions(
+    connection: HTTPConnection, conversations: ConversationStore
+) -> list[Any]:
+    """The calling sessions, counting a named one only when the runner token is bound to it.
+
+    A call naming a session that its runner token isn't bound to gets the token's own
+    sessions instead, so naming another session reaches no further than naming none.
+    """
+    source_id = _named_source(connection)
+    named = conversations.get_conversation(source_id) if source_id else None
+    token = (connection.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    if named is not None and (not token or named.runner_id == token_bound_runner_id(token)):
+        return [named]
+    if not token:
+        return []
+    return list(conversations.list_conversations_by_runner_id(token_bound_runner_id(token)))
+
+
+def agent_control_refusal(
+    connection: HTTPConnection, conversations: ConversationStore, target: Any
+) -> OmnigentError | None:
+    """Why an agent may not send a control event to *target*; ``None`` when it may.
+
+    The target must be one of the caller's sessions, or a session one of them started
+    (by lineage or ``created_by_session_id``). A session in another project is refused
+    as not found, as other routes refuse it; any other session with a hint. The Lead's
+    project-wide interrupt is checked by the caller, which has the project stores.
+
+    :raises OmnigentError: ``FORBIDDEN`` for a calling-session header that isn't a
+        session ID.
+    """
+    sessions = _verified_calling_sessions(connection, conversations)
+    source_ids = frozenset(session.id for session in sessions)
+    lineage = _lineage(conversations, target)
+    if source_ids and _started_by(lineage, source_ids):
+        return None
+    project = target.project_id or _project_of(lineage)
+    source_projects = {item for item in _projects_of(conversations, sessions) if item}
+    if project and project not in source_projects:
+        return OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+    return OmnigentError(AGENT_CONTROL_REFUSAL, code=ErrorCode.FORBIDDEN)
 
 
 def agent_session_scope(conversations: ConversationStore):
@@ -177,7 +234,8 @@ def agent_session_scope(conversations: ConversationStore):
         if not is_agent_connection(connection):
             return
         if connection.scope.get("method") == "POST" and connection.url.path.endswith("/events"):
-            # Session messages keep their own same-owner rule.
+            # Session messages keep their own same-owner rule, and the route itself
+            # checks control events with ``agent_control_refusal``.
             return
         if await asyncio.to_thread(refused, connection, session_id):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)

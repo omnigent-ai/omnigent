@@ -1,4 +1,8 @@
-"""An agent can't read another project's sessions, even when its person can."""
+"""An agent can't read another project's sessions, even when its person can.
+
+Its control events, such as an interrupt, reach only its own sessions; a project's Lead
+also interrupts its project's sessions.
+"""
 
 import uuid
 
@@ -14,11 +18,12 @@ from omnigent.runner.identity import (
 )
 from omnigent.server.agent_session_scope import agent_session_scope, agent_source
 from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.routes.test_project_intake import _agent_headers, _project
-from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
+from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user, _bind_runner
 from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
 from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
 from tests.server.routes.test_projects_crud import project_agents as project_agents
@@ -310,3 +315,112 @@ async def test_the_scope_reads_stay_fixed_however_many_sessions_a_runner_holds(d
     one = await statements_with(1)
     assert await statements_with(40) == one
     assert one <= 12
+
+
+INTERRUPT = {"type": "interrupt", "data": {}}
+
+
+async def test_an_agent_interrupts_only_its_own_sessions_and_a_lead_its_projects(
+    multi_user_client, db_uri, monkeypatch
+):
+    client = multi_user_client
+    own = await _project(client, ALICE, "Own factory")
+    second = await _project(client, ALICE, "Second factory")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+
+    def session(project: dict, **kwargs) -> str:
+        created = conversations.create_conversation(project_id=project["id"], **kwargs)
+        permissions.grant(ALICE, created.id, LEVEL_OWNER)
+        return created.id
+
+    # Every session is Alice's, so only the agent rule can refuse.
+    worker = session(own)
+    worker_runner = {**_as_user(ALICE), **_bind_runner(db_uri, worker, "worker-secret")}
+    started = session(own, labels={CREATED_BY_SESSION_LABEL_KEY: worker})
+    sub_agent = session(own, parent_conversation_id=worker)
+    started_elsewhere = session(second, labels={CREATED_BY_SESSION_LABEL_KEY: worker})
+    async_child = session(own, runner_id=token_bound_runner_id("worker-secret"))
+    sibling = session(own)
+    lead_started = session(own, labels={CREATED_BY_SESSION_LABEL_KEY: own["main_session_id"]})
+    elsewhere = session(second)
+    lead = {**_as_user(ALICE), **_bind_runner(db_uri, own["main_session_id"], "lead-secret")}
+    second_lead = {
+        **_as_user(ALICE),
+        **_bind_runner(db_uri, second["main_session_id"], "second-lead-secret"),
+    }
+    # The runner token alone, as sys_cancel_async and sys_cancel_task send.
+    token_only = {**_as_user(ALICE), RUNNER_TUNNEL_TOKEN_HEADER: "worker-secret"}
+    interrupted: list[str] = []
+    monkeypatch.setattr(routes_events, "_publish_interrupted", interrupted.append)
+
+    def events(session_id: str) -> str:
+        return f"/v1/sessions/{session_id}/events"
+
+    allowed = {
+        "its own session": (worker, worker_runner),
+        "a session it started": (started, worker_runner),
+        "its sub-agent": (sub_agent, worker_runner),
+        "a session it started in another project": (started_elsewhere, worker_runner),
+        "its async child, by runner token alone": (async_child, token_only),
+        "the Lead, a session filed in its project": (sibling, lead),
+        "a person, any session they can edit": (elsewhere, _as_user(ALICE)),
+    }
+    for case, (target, headers) in allowed.items():
+        response = await client.post(events(target), json=INTERRUPT, headers=headers)
+        assert response.status_code == 202, (case, response.text)
+    assert interrupted == [target for target, _ in allowed.values()]
+    # The Lead's sys_session_interrupt route sends the same event through the same check.
+    routed = await client.post(
+        f"/v1/projects/{own['id']}/sessions/{worker}/interrupt", headers=lead
+    )
+    assert routed.status_code == 200, routed.text
+    assert interrupted[-1] == worker
+    interrupted.clear()
+
+    spoofed = {
+        **_as_user(ALICE),
+        ORCHESTRATION_SOURCE_HEADER: own["main_session_id"],
+        RUNNER_TUNNEL_TOKEN_HEADER: "worker-secret",
+    }
+    refused = {
+        "another session in its project": (sibling, INTERRUPT, worker_runner, 403),
+        "a session in another project": (elsewhere, INTERRUPT, worker_runner, 404),
+        "another project's Lead": (sibling, INTERRUPT, second_lead, 404),
+        "spoofed Lead headers": (sibling, INTERRUPT, spoofed, 403),
+        "spoofed headers naming the session's starter": (lead_started, INTERRUPT, spoofed, 403),
+        "the runner token alone, a sibling": (sibling, INTERRUPT, token_only, 403),
+        "the Lead, a session in another project": (elsewhere, INTERRUPT, lead, 404),
+        "the Lead, a stop rather than an interrupt": (
+            sibling,
+            {"type": "stop_session", "data": {}},
+            lead,
+            403,
+        ),
+        "an approval for another session": (
+            sibling,
+            {"type": "approval", "data": {"request_id": "r", "approved": True}},
+            worker_runner,
+            403,
+        ),
+        "a garbled calling session": (
+            sibling,
+            INTERRUPT,
+            {**worker_runner, ORCHESTRATION_SOURCE_HEADER: "not-a-session"},
+            403,
+        ),
+    }
+    for case, (target, body, headers, status) in refused.items():
+        response = await client.post(events(target), json=body, headers=headers)
+        assert response.status_code == status, (case, response.status_code, response.text)
+
+    # A batch is refused whole: its message isn't stored either.
+    before = len(conversations.list_items(sibling, limit=100).data)
+    message = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "Stop now"}]},
+    }
+    batch = await client.post(events(sibling), json=[message, INTERRUPT], headers=worker_runner)
+    assert batch.status_code == 403, batch.text
+    assert len(conversations.list_items(sibling, limit=100).data) == before
+    assert interrupted == []

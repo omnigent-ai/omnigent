@@ -107,6 +107,11 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import (
+    AGENT_CONTROL_REFUSAL,
+    agent_control_refusal,
+    is_agent_connection,
+)
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -373,6 +378,7 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+from omnigent.util.uuid import normalize_uuid
 
 # custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
 _retry_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -1022,6 +1028,25 @@ _RUNNER_EVENT_TYPES = frozenset(
 )
 
 
+# Client events that stop or steer a session rather than talk to it. An agent sends
+# them only to its own session and the sessions it started, and a project's Lead
+# also interrupts its project's sessions (see ``_refuse_agent_control``).
+_AGENT_CONTROL_EVENT_TYPES = frozenset(
+    {
+        _INTERRUPT_TYPE,
+        _STOP_SESSION_TYPE,
+        _APPROVAL_TYPE,
+        _MCP_ELICITATION_TYPE,
+        _COMPACT_TYPE,
+        _CLEAR_TYPE,
+        _RETRY_SESSION_TYPE,
+        _RELOAD_TOOLS_TYPE,
+        _ROLLOVER_ORCHESTRATOR_TYPE,
+        _EXTERNAL_BTW_DISMISS_TYPE,
+    }
+)
+
+
 # Inputs that can start a turn: each counts as in flight until its request
 # ends, and is refused while ``/clear`` moves the session.
 _TURN_STARTING_EVENT_TYPES = frozenset({"message", "session_message", _SLASH_COMMAND_TYPE})
@@ -1189,6 +1214,53 @@ def register_events_routes(
             )
         return user_id, conv
 
+    async def _is_project_lead_of(request: Request, target: Any) -> bool:
+        """Whether the caller is the verified Lead of the project *target* is filed in."""
+        if project_store is None or not target.project_id or target.archived:
+            return False
+        from omnigent.server.routes.project_lead_messages import calling_lead
+
+        try:
+            _, source, project = await calling_lead(
+                request,
+                "Interrupting a session",
+                refusal=AGENT_CONTROL_REFUSAL,
+                people_hint=AGENT_CONTROL_REFUSAL,
+                auth_provider=auth_provider,
+                conversations=conversation_store,
+                projects=project_store,
+                permissions=permission_store,
+            )
+        except OmnigentError:
+            return False
+        return project.id == target.project_id and source.id != target.id
+
+    async def _refuse_agent_control(
+        request: Request, session_id: str, event_types: set[str]
+    ) -> None:
+        """Refuse an agent's control events to a session it may not act on, before any is sent.
+
+        Its own session and the sessions it started are fine; so is an interrupt from
+        the Lead of the project the session is filed in, as ``sys_session_interrupt``
+        sends. People's own requests never reach here.
+        """
+        target_id = normalize_uuid(session_id)
+        target = (
+            await asyncio.to_thread(conversation_store.get_conversation, target_id)
+            if target_id
+            else None
+        )
+        if target is None:
+            return  # the event's own lookup answers not found
+        refusal = await asyncio.to_thread(
+            agent_control_refusal, request, conversation_store, target
+        )
+        if refusal is None:
+            return
+        if event_types == {_INTERRUPT_TYPE} and await _is_project_lead_of(request, target):
+            return
+        raise refusal
+
     @event_router.post("/sessions/{session_id}/recovery/admit", include_in_schema=False)
     async def admit_recovery_turn(
         request: Request,
@@ -1230,6 +1302,10 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
+        events = body if isinstance(body, list) else [body]
+        control = {event.type for event in events} & _AGENT_CONTROL_EVENT_TYPES
+        if control and is_agent_connection(request):
+            await _refuse_agent_control(request, session_id, control)
         with contextlib.ExitStack() as in_flight:
             if isinstance(body, list):
                 if not body:

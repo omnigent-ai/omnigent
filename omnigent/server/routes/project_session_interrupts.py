@@ -10,6 +10,7 @@ import httpx
 from fastapi import APIRouter, Request
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import AuthProvider
 from omnigent.server.board_mcp import forwarded_headers
 from omnigent.server.routes.project_lead_messages import calling_lead
@@ -87,7 +88,8 @@ def create_project_session_interrupts_router(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=request.app),
             base_url="http://omnigent.internal",
-            headers=forwarded_headers(request),
+            # The events route checks this Lead again, so it needs the calling session.
+            headers={**forwarded_headers(request), ORCHESTRATION_SOURCE_HEADER: source.id},
         ) as client:
             response = await client.post(
                 f"/v1/sessions/{target_id}/events", json={"type": "interrupt", "data": {}}
