@@ -2530,6 +2530,8 @@ def create_app(
                 metrics_publish_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await metrics_publish_task
+                if app_inst.state.factory is not None:
+                    await app_inst.state.factory.stop_role_starts()
                 await app_inst.state.role_session_create.aclose()
                 if app_inst.state.factory is not None:
                     app_inst.state.factory.close()
@@ -2868,6 +2870,8 @@ def create_app(
                 app.state.factory_retention_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await app.state.factory_retention_task
+            if app.state.factory is not None:
+                await app.state.factory.stop_role_starts()
             await app.state.role_session_create.aclose()
             if app.state.factory is not None:
                 await app.state.factory.stop_session_events()
@@ -3191,7 +3195,13 @@ def create_app(
     from omnigent.planes.inprocess import InProcessRoleSessions
 
     app.state.role_session_create = InProcessRoleSessions(app, conversation_store)
-    app.state.role_sessions = role_sessions or app.state.role_session_create
+    app.state.role_sessions = (
+        role_sessions
+        if role_sessions is not None
+        else None
+        if plane == "project"
+        else app.state.role_session_create
+    )
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
         inputs.session_access = app.state.factory

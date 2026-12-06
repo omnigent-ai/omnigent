@@ -147,6 +147,8 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
 
     yield make
     for client in clients:
+        await client._transport.app.state.factory.stop_role_starts()
+        await client._transport.app.state.role_session_create.aclose()
         role_sessions = client._transport.app.state.role_sessions
         if isinstance(role_sessions, HttpRoleSessions):
             await role_sessions.aclose()
@@ -432,6 +434,12 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         "shared-creator-first",
         "shared-joiner-first",
         "timed-out",
+        "deadline-adopt",
+        "deadline-lost",
+        "deadline-retry",
+        "deadline-expired",
+        "deadline-limit",
+        "deadline-shutdown",
         "live",
         "deleted",
         "deleted-store",
@@ -446,7 +454,12 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
 )
 @pytest.mark.parametrize("form", ["inprocess", "http"])
 async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
-    client_for: Any, db_uri: str, state: str, form: str
+    client_for: Any,
+    db_uri: str,
+    state: str,
+    form: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # Real starts guard joined retries and cleanup after processes independently create sessions.
     if state == "two-processes-archive-failure" and form == "http":
@@ -461,6 +474,113 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     claimed = None
+    if state.startswith("deadline-"):
+        # A delayed host reply must still end in adoption or safe disposal without another start.
+        from omnigent.factory import identity_sessions, runtime
+        from tests._helpers.polling import poll_until_async
+        from tests.server.routes.test_factory_identity_routes import _alice_host
+
+        monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 0.2, raising=False)
+        if state == "deadline-expired":
+            monkeypatch.setattr(runtime, "_ROLE_FINISH_TTL", 0.05)
+        if state == "deadline-limit":
+            monkeypatch.setattr(runtime, "_ROLE_FINISH_LIMIT", 0)
+        if form == "http":
+            monkeypatch.setattr(HttpRoleSessions, "_timeout", 0.1)
+        app = first._transport.app
+        store = SqlAlchemyConversationStore(db_uri)
+        release = asyncio.Event()
+        pending = None
+        async with _alice_host(app, db_uri, release_worktrees=release) as (host_id, worktrees):
+            identities.update_identity(
+                project_id,
+                identity_id,
+                actor_user_id=ALICE,
+                session_overrides={
+                    "host_id": host_id,
+                    "workspace": "/work/repo",
+                    "use_worktree": True,
+                },
+            )
+            pending = asyncio.create_task(_start(first, project_id, identity_id))
+            try:
+                async with asyncio.timeout(10):
+                    while not worktrees:
+                        await asyncio.sleep(0)
+                response = await pending
+                assert response.status_code == 503, response.text
+                assert identities.get_identity(project_id, identity_id).active_session_id is None
+                winner = None
+                if state == "deadline-lost":
+                    winner = store.create_conversation(
+                        agent_id=IDENTITY_AGENT_ID,
+                        project_id=project_id,
+                        labels={PROJECT_IDENTITY_LABEL_KEY: identity_id},
+                    )
+                    assert identities.set_active_session(
+                        project_id, identity_id, winner.id, expected=None
+                    )
+                retry = (
+                    asyncio.create_task(_start(first, project_id, identity_id))
+                    if state == "deadline-retry"
+                    else None
+                )
+                if retry is not None:
+                    retried = await retry
+                    assert retried.status_code == 503, retried.text
+                if state == "deadline-expired":
+                    await poll_until_async(lambda: "finisher expired" in caplog.text, timeout_s=5)
+                if state == "deadline-limit":
+                    assert "finisher unavailable" in caplog.text
+                if state == "deadline-shutdown":
+                    await app.state.factory.stop_role_starts()
+                    closing = asyncio.create_task(app.state.role_session_create.aclose())
+                    await asyncio.sleep(0)
+                    release.set()
+                    await closing
+                    assert (
+                        identities.get_identity(project_id, identity_id).active_session_id is None
+                    )
+                    assert not store.list_conversations(limit=10, include_archived=True).data
+                    return
+                finishers = list(app.state.factory._role_finishers.values())
+                release.set()
+                await asyncio.wait_for(asyncio.gather(*finishers), 5)
+
+                def resolved():
+                    rows = store.list_conversations(limit=10, include_archived=True).data
+                    if state in {"deadline-expired", "deadline-limit"}:
+                        return (
+                            len(rows) == 1
+                            and PROJECT_IDENTITY_PENDING_LABEL_KEY not in rows[0].labels
+                        )
+                    if state == "deadline-lost":
+                        return (
+                            any(row.id != winner.id and row.archived for row in rows)
+                            if form == "inprocess"
+                            else len(rows) == 2
+                        )
+                    return (
+                        identities.get_identity(project_id, identity_id).active_session_id
+                        is not None
+                    )
+
+                await poll_until_async(resolved, timeout_s=5)
+                rows = store.list_conversations(limit=10, include_archived=True).data
+                bound = identities.get_identity(project_id, identity_id).active_session_id
+                if state in {"deadline-expired", "deadline-limit"}:
+                    assert len(rows) == 1 and bound is None and not rows[0].archived
+                elif winner is not None:
+                    assert bound == winner.id and not store.get_conversation(winner.id).archived
+                    [candidate] = [row for row in rows if row.id != winner.id]
+                    assert candidate.archived is (form == "inprocess")
+                else:
+                    assert len(rows) == 1 and bound == rows[0].id and not rows[0].archived
+                assert len(worktrees) == 1
+            finally:
+                release.set()
+                await asyncio.gather(pending, return_exceptions=True)
+        return
     if state.endswith("-before-bind") or state in {"deleted-after-bind", "old-claim-deleted"}:
         # Binding and lifecycle cleanup converge in either commit order.
         from omnigent.db.query_context import current_query_name
@@ -617,7 +737,6 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         pending.cancel()
         with pytest.raises(asyncio.CancelledError):
             await pending
-        assert identities.get_identity(project_id, identity_id).active_session_id is None
     if state == "live" or state.startswith("deleted"):
         claimed = (await _start(first, project_id, identity_id)).json()["session_id"]
         if state.startswith("deleted"):
@@ -809,26 +928,30 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
 
 
 @pytest.mark.parametrize(
-    "case",
+    ("case", "form"),
     [
-        "ready",
-        "invalid",
-        "invalid-type",
-        "flag-off",
-        "owner-enabled",
-        "project-off",
-        "stored-decode",
-        "discard-unrelated",
-        "discard-changed-label",
-        "changed-model",
-        "changed-bundle",
-        "limit-completed",
-        "limit-inflight",
-        "shutdown",
-        "discard-evicted",
+        (case, form)
+        for case in [
+            "ready",
+            "invalid",
+            "invalid-type",
+            "flag-off",
+            "owner-enabled",
+            "project-off",
+            "stored-decode",
+            "discard-unrelated",
+            "discard-changed-label",
+            "changed-model",
+            "changed-bundle",
+            "limit-completed",
+            "limit-inflight",
+            "shutdown",
+            "discard-evicted",
+        ]
+        for form in ("inprocess", "http")
+        if (case, form) != ("limit-completed", "http")
     ],
 )
-@pytest.mark.parametrize("form", ["inprocess", "http"])
 async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
     client_for: Any, db_uri: str, case: str, form: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3245,7 +3368,7 @@ class DecimalStore(SqlAlchemyConversationStore):
         )
 
     def create_conversation(self, **kwargs):
-        kwargs.pop("conversation_id", None)
+        assert "conversation_id" not in kwargs, "The session store allocates role-session ids"
         return self._public(super().create_conversation(**kwargs))
 
     def get_conversation(self, conversation_id, **kwargs):

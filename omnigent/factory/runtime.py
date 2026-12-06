@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import batched
@@ -59,6 +59,7 @@ from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.planes.api import CostEvent, SessionEvents, TurnEndedEvent
+from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.planes.session_events import SessionEventSender
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
@@ -98,6 +99,9 @@ if TYPE_CHECKING:
     from omnigent.stores.file_store import FileStore
 
 _logger = logging.getLogger(__name__)
+
+_ROLE_FINISH_TTL = 600.0
+_ROLE_FINISH_LIMIT = 1024
 _ROLE_LINEAGE_MAX = 32
 
 #: Most ticket batches one project delete removes, so a delete request stays bounded.
@@ -317,6 +321,8 @@ class FactoryRuntime:
         # Set while the server shuts down, so a late cost callback can't start a new buffer.
         self._cost_buffer_closed = False
         self._session_event_sender: SessionEventSender | None = None
+        self._role_finishers: dict[tuple[Any, ...], asyncio.Task[None]] = {}
+        self._role_finishers_closed = False
         self._unregister_delete = (
             conversation_store.on_delete(self._sessions_deleted)
             if register_session_delete_hook
@@ -324,6 +330,46 @@ class FactoryRuntime:
             and self.may_be_enabled()
             else None
         )
+
+    def finish_role_start(
+        self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
+    ) -> bool:
+        """Own one late adoption per scoped start key for at most the join window."""
+        with self._lock:
+            if key in self._role_finishers:
+                return False
+            if not self._role_finishers_closed and len(self._role_finishers) < _ROLE_FINISH_LIMIT:
+                self._role_finishers[key] = asyncio.create_task(
+                    self._finish_role_start(key, finish)
+                )
+                return True
+        _record_kept_role_session()
+        _logger.warning("Role-start finisher unavailable for %s", key[-1])
+        return False
+
+    async def _finish_role_start(
+        self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
+    ) -> None:
+        try:
+            async with asyncio.timeout(_ROLE_FINISH_TTL):
+                await finish()
+        except TimeoutError:
+            _record_kept_role_session()
+            _logger.warning("Role-start finisher expired for %s", key[-1])
+        except Exception:
+            _logger.warning("Late role start failed for %s", key[-1], exc_info=True)
+        finally:
+            with self._lock:
+                self._role_finishers.pop(key, None)
+
+    async def stop_role_starts(self) -> None:
+        """Cancel and join late adoptions before closing the session receiver."""
+        with self._lock:
+            self._role_finishers_closed = True
+            tasks = list(self._role_finishers.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def _sessions_deleted(self, conversations: Sequence[DeletedConversation]) -> None:
         """Release role bindings held by deleted sessions."""
