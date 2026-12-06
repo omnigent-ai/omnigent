@@ -369,7 +369,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         tasks = factory.slack_manager_tasks()
         task = await asyncio.to_thread(tasks.get, task_id) if task_id and tasks else None
         if task is not None and not owns_scheduled_task(
-            task, scheduled_task_owner_id(caller.project.user_id)
+            task, scheduled_task_owner_id(caller.project.user_id), include_deleted=True
         ):
             raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
         host_id = task.host_id if task is not None else None

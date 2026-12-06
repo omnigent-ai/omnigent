@@ -640,6 +640,7 @@ async def test_link_provisions_one_private_continuing_manager(
         "scope",
         "scope-no-discovery",
         "deleted",
+        "deleted-kept-row",
         "completed",
         "new-mode",
         "missing-session",
@@ -684,8 +685,13 @@ async def test_manager_drift_is_visible_and_repairable(
         assert tasks.get(task_id).state == "active"
         assert len(tasks.list_runs(task_id)[0]) == 1
         return
-    if drift == "deleted":
-        tasks.delete(task_id)
+    if drift in ("deleted", "deleted-kept-row"):
+        if drift == "deleted-kept-row":
+            # A bounded history purge can leave a real deleted row for Repair to replace.
+            tasks.create_run(uuid.uuid4().hex, task_id, "succeeded", 1)
+        tasks.delete(task_id, drain_history=drift == "deleted")
+        if drift == "deleted-kept-row":
+            assert tasks.get(task_id).state == "deleted"
     elif drift == "completed":
         tasks.update(task_id, rrule="FREQ=HOURLY;UNTIL=20000101T000000Z")
         assert tasks.complete_schedule(tasks.get(task_id))
@@ -808,6 +814,8 @@ async def test_manager_drift_is_visible_and_repairable(
         "paused" if drift in ("paused", "worktree") else "active"
     )
     task = tasks.get(repaired.json()["manager_task_id"])
+    if drift == "deleted-kept-row":
+        assert task.id != task_id
     assert task.state == ("paused" if drift in ("paused", "worktree") else "active")
     assert task.session_mode == "continue"
     if drift in ("paused", "worktree"):
