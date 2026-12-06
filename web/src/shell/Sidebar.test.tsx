@@ -11,7 +11,12 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { conversationPage } from "@/test/sidebarMockHelpers";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
-import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
+import { rememberForkSource, takeListedForkSources } from "@/lib/forkSources";
+import {
+  clearRecentlyCreated,
+  markRecentlyCreated,
+  PINNED_LABEL_KEY,
+} from "@/lib/sessionListCache";
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
@@ -301,6 +306,7 @@ function renderSidebar(
   config: SidebarConfig = sidebarConfig,
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let currentOpen = open;
   const tree = () => (
     <QueryClientProvider client={qc}>
       <CapabilitiesProvider info={info ?? "loading"}>
@@ -308,7 +314,7 @@ function renderSidebar(
           <ExtensionCatalogProvider extensions={extensions}>
             <TooltipProvider>
               <MemoryRouter initialEntries={[initialEntry]}>
-                <Sidebar open={open} onClose={onClose} onOpenSearch={onOpenSearch} />
+                <Sidebar open={currentOpen} onClose={onClose} onOpenSearch={onOpenSearch} />
               </MemoryRouter>
             </TooltipProvider>
           </ExtensionCatalogProvider>
@@ -318,7 +324,16 @@ function renderSidebar(
   );
   const result = render(tree());
   // Re-render the same tree, as a query does when the hook mocks return new data.
-  return { ...result, queryClient: qc, refresh: () => result.rerender(tree()) };
+  return {
+    ...result,
+    queryClient: qc,
+    refresh: () => result.rerender(tree()),
+    // Open or close the same mounted sidebar, as the shell's toggle does.
+    setOpen: (next: boolean) => {
+      currentOpen = next;
+      result.rerender(tree());
+    },
+  };
 }
 
 // Session scope lives in the Sessions heading's filter menu; pick an option to
@@ -1142,8 +1157,16 @@ describe("Sidebar session list", () => {
       renderSidebar(true, "/settings", undefined, undefined, [], onClose);
 
       expect(screen.getByRole("complementary", { name: "Conversations" })).toHaveClass(
-        "max-md:w-80",
+        "max-md:w-[var(--sidebar-width)]",
       );
+      // Docked beside the page, the sidebar keeps its separator and adds a
+      // pointer-only band that straddles the divider for a finger.
+      expect(screen.getByRole("separator", { name: "Resize sidebar" })).toHaveClass("max-md:block");
+      const gutter = screen.getByTestId("sidebar-resize-gutter");
+      expect(gutter).toHaveAttribute("aria-hidden", "true");
+      expect(gutter).toHaveStyle({ left: "320px" }); // the default width's divider
+      // Only touch reaches back over the sidebar, clear of a mouse's list scrollbar.
+      expect(gutter).toHaveClass("w-[18px]", "pointer-coarse:-ml-4", "pointer-coarse:w-[34px]");
       fireEvent.click(screen.getByTestId("settings-nav-appearance"));
       expect(onClose).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: "Close sidebar" }));
@@ -3672,6 +3695,92 @@ describe("Sidebar project Show more", () => {
     ]);
   });
 
+  // A fork filed with its source, created after Custom started.
+  const fork = conv("conv_fork", "Claude Code", {
+    labels: { omni_project: "Customer X" },
+    created_at: 2000,
+    updated_at: 2000,
+  });
+  // A fork made in this tab arrives.
+  const forkArrives = (refresh: () => void) => {
+    rememberForkSource("conv_fork", "conv_filed_1");
+    projectSessionsMock.current["Customer X"] = [fork, ...filedSessions(3)];
+    refresh();
+  };
+  const startCustom = () =>
+    localStorage.setItem(
+      "omnigent:sidebar-view",
+      JSON.stringify({ ordering: "custom", custom: { base: "updated", since: 1000, ids: [] } }),
+    );
+
+  it("saves a fork made in this tab right below its source in a Custom-order folder", () => {
+    startCustom();
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsMock.current["Customer X"] = filedSessions(3);
+    const { refresh } = renderGroupingSidebar();
+    toggleFolder();
+
+    forkArrives(refresh);
+    expect(folderRowIds()).toEqual(["conv_filed_0", "conv_filed_1", "conv_fork", "conv_filed_2"]);
+  });
+
+  it("places a fork its folder listed before the fork request returned", () => {
+    startCustom();
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsMock.current["Customer X"] = [fork, ...filedSessions(3)];
+    renderGroupingSidebar();
+    toggleFolder();
+    expect(folderRowIds()).toEqual(["conv_fork", ...filedIds(3)]);
+
+    // Remembering the source re-renders nothing else: no list changes.
+    act(() => rememberForkSource("conv_fork", "conv_filed_1"));
+    expect(folderRowIds()).toEqual(["conv_filed_0", "conv_filed_1", "conv_fork", "conv_filed_2"]);
+  });
+
+  it("keeps a fork's slot when a session from Custom's cutoff second arrives with it", () => {
+    startCustom();
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsMock.current["Customer X"] = filedSessions(3);
+    const { refresh } = renderGroupingSidebar();
+    toggleFolder();
+
+    // Created in this tab in the second Custom started, then listed with the fork.
+    const cutoff = conv("conv_cutoff", "Claude Code", {
+      labels: { omni_project: "Customer X" },
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    markRecentlyCreated(cutoff);
+    onTestFinished(clearRecentlyCreated);
+    rememberForkSource("conv_fork", "conv_filed_1");
+    projectSessionsMock.current["Customer X"] = [fork, cutoff, ...filedSessions(3)];
+    refresh();
+    expect(folderRowIds()).toEqual([
+      "conv_cutoff",
+      "conv_filed_0",
+      "conv_filed_1",
+      "conv_fork",
+      "conv_filed_2",
+    ]);
+  });
+
+  it("leaves a fork at the top without starting Custom under Updated order", () => {
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsMock.current["Customer X"] = filedSessions(3);
+    const { refresh } = renderGroupingSidebar();
+    toggleFolder();
+
+    forkArrives(refresh);
+    expect(folderRowIds()).toEqual(["conv_fork", ...filedIds(3)]);
+    expect(localStorage.getItem("omnigent:sidebar-view")).toBeNull();
+    // Used up once listed, so switching to Custom later doesn't move the fork.
+    expect(takeListedForkSources(() => true).size).toBe(0);
+  });
+
   it("lists the configured number of sessions per Show more click until none remain", () => {
     projectsMock.push("Customer X");
     mockConversations(filedSessions(12));
@@ -4578,11 +4687,49 @@ describe("Sidebar open/close motion", () => {
     expect(aside).toHaveAttribute("data-sidebar-motion");
     expect(aside).toHaveClass("md:transition-[width,opacity]");
 
-    fireEvent.mouseDown(screen.getByRole("separator", { name: "Resize sidebar" }));
+    const edge = screen.getByRole("separator", { name: "Resize sidebar" });
+    fireEvent.pointerDown(edge, { pointerId: 1, button: 0 });
     expect(aside).not.toHaveAttribute("data-sidebar-motion");
     expect(aside).not.toHaveClass("md:transition-[width,opacity]");
-    fireEvent.mouseUp(window);
+    fireEvent.pointerUp(edge, { pointerId: 1, button: 0 });
     expect(aside).toHaveAttribute("data-sidebar-motion");
+  });
+});
+
+describe("Sidebar docked resize gutter", () => {
+  it("ends a drag when the sidebar closes under it, and drags again once reopened", () => {
+    const mediaQuery = window.matchMedia("(max-width: 1180.98px)");
+    const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...mediaQuery,
+      media: query,
+      matches: query.includes("min-width: 600px") || query === "(max-width: 1180.98px)",
+    }));
+    try {
+      mockConversations(THREE_TYPE_CONVERSATIONS);
+      const view = renderSidebar(true);
+      fireEvent.pointerDown(screen.getByTestId("sidebar-resize-gutter"), {
+        pointerId: 1,
+        button: 0,
+      });
+      expect(document.body.style.userSelect).toBe("none");
+
+      // Closed mid-drag (the shell's shortcut), the gutter unmounts with the pointer still down.
+      view.setOpen(false);
+      expect(screen.queryByTestId("sidebar-resize-gutter")).not.toBeInTheDocument();
+      fireEvent.pointerUp(document, { pointerId: 1, button: 0 });
+      expect(document.body.style.userSelect).toBe("");
+      expect(document.body.style.cursor).toBe("");
+
+      view.setOpen(true);
+      const gutter = screen.getByTestId("sidebar-resize-gutter");
+      fireEvent.pointerDown(gutter, { pointerId: 2, button: 0 });
+      fireEvent.pointerMove(document, { pointerId: 2, buttons: 1, clientX: 400 });
+      expect(gutter).toHaveStyle({ left: "400px" });
+      fireEvent.pointerUp(document, { pointerId: 2, button: 0 });
+      expect(document.body.style.userSelect).toBe("");
+    } finally {
+      matchMedia.mockRestore();
+    }
   });
 });
 

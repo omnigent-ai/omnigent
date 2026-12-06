@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronDownIcon, MessageCirclePlusIcon, PlusIcon } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -22,20 +22,27 @@ import { Textarea } from "@/components/ui/textarea";
 import { createTicket, factoryKeys, writeErrorMessage } from "@/lib/factoryApi";
 import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { submitOnCommandEnter } from "./factoryFormKeys";
+import {
+  clearSentFactoryDrafts,
+  factoryDraftSender,
+  useFactoryDraft,
+  type FactoryDraftSender,
+} from "./factoryTicketDrafts";
 import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
 
-export function FactoryProjectActions({
+/** Owns a New ticket draft and write while triggers beneath it can come and go. */
+export function FactoryNewTicketDialog({
   projectId,
-  onNewSession,
+  children,
 }: {
   projectId: string;
-  onNewSession?: () => void;
+  children: ReactNode;
 }) {
-  const openingSession = useRef(false);
   const formId = useId();
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState({ title: "", description: "" });
-  const { title, description } = draft;
+  const [title, setTitle] = useFactoryDraft(projectId, null, "title");
+  const [description, setDescription] = useFactoryDraft(projectId, null, "description");
   const mutationKey = [...factoryKeys.board(projectId), "create"];
   const creating = useIsMutating({ mutationKey }) > 0;
   const queryClient = useQueryClient();
@@ -43,25 +50,22 @@ export function FactoryProjectActions({
   const replaceSearchParams = useReplaceSearchParams();
   const file = useMutation({
     mutationKey,
-    mutationFn: (submitted: { title: string; description: string }) =>
+    mutationFn: (submitted: { title: string; description: string; sender: FactoryDraftSender }) =>
       createTicket(projectId, {
         title: submitted.title.trim(),
         description: submitted.description,
       }),
-    onSuccess: (_ticket, submitted) => {
+    onSuccess: (_ticket, { sender, ...sent }) => {
       void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) });
-      setDraft((current) =>
-        current.title === submitted.title && current.description === submitted.description
-          ? { title: "", description: "" }
-          : current,
-      );
+      // A draft edited while the ticket was filed, here or in a form opened since, stays whole.
+      clearSentFactoryDrafts(projectId, null, sent, sender);
     },
   });
   function submit(event: FormEvent) {
     event.preventDefault();
     if (!title.trim() || queryClient.isMutating({ mutationKey }) > 0) return;
     file.mutate(
-      { title, description },
+      { title, description, sender: factoryDraftSender() },
       {
         onSuccess: (ticket) => {
           setOpen(false);
@@ -82,13 +86,92 @@ export function FactoryProjectActions({
         if (!next) file.reset();
       }}
     >
+      {children}
+      <DialogContent>
+        <form onSubmit={submit} className="flex flex-col gap-3">
+          <DialogHeader>
+            <DialogTitle>New ticket</DialogTitle>
+          </DialogHeader>
+          <label className="text-sm font-medium" htmlFor={`${formId}-title`}>
+            Title
+          </label>
+          <Input
+            id={`${formId}-title`}
+            placeholder="Title"
+            value={title}
+            maxLength={160}
+            onChange={(event) => setTitle(event.target.value)}
+          />
+          <label className="text-sm font-medium" htmlFor={`${formId}-description`}>
+            Description
+          </label>
+          <Textarea
+            id={`${formId}-description`}
+            placeholder="Description"
+            value={description}
+            maxLength={3000}
+            rows={6}
+            onChange={(event) => setDescription(event.target.value)}
+            onKeyDown={submitOnCommandEnter}
+          />
+          {file.isError && (
+            <p role="alert" className="text-sm text-destructive">
+              {writeErrorMessage(file.error)}
+            </p>
+          )}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setOpen(false);
+                file.reset();
+              }}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" disabled={!title.trim() || creating}>
+              {creating ? "Creating…" : "Create ticket"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** Opens the enclosing New ticket dialog without owning its draft. */
+export function FactoryNewTicketTrigger({
+  appearance = "primary",
+}: {
+  appearance?: "primary" | "lane";
+}) {
+  return (
+    <DialogTrigger asChild>
+      <Button
+        variant={appearance === "lane" ? "ghost" : "default"}
+        size={appearance === "lane" ? "sm" : "default"}
+        className={cn(appearance === "lane" && "justify-start text-muted-foreground")}
+      >
+        <PlusIcon /> New ticket
+      </Button>
+    </DialogTrigger>
+  );
+}
+
+export function FactoryProjectActions({
+  projectId,
+  onNewSession,
+}: {
+  projectId: string;
+  onNewSession?: () => void;
+}) {
+  const openingSession = useRef(false);
+  return (
+    <FactoryNewTicketDialog projectId={projectId}>
       <DropdownMenu>
         <ButtonGroup aria-label="Create in this project">
-          <DialogTrigger asChild>
-            <Button>
-              <PlusIcon /> New ticket
-            </Button>
-          </DialogTrigger>
+          <FactoryNewTicketTrigger />
           {onNewSession && (
             <DropdownMenuTrigger asChild>
               <Button
@@ -127,56 +210,6 @@ export function FactoryProjectActions({
           </DropdownMenuContent>
         )}
       </DropdownMenu>
-      <DialogContent>
-        <form onSubmit={submit} className="flex flex-col gap-3">
-          <DialogHeader>
-            <DialogTitle>New ticket</DialogTitle>
-          </DialogHeader>
-          <label className="text-sm font-medium" htmlFor={`${formId}-title`}>
-            Title
-          </label>
-          <Input
-            id={`${formId}-title`}
-            placeholder="Title"
-            value={title}
-            maxLength={160}
-            onChange={(event) => setDraft((current) => ({ ...current, title: event.target.value }))}
-          />
-          <label className="text-sm font-medium" htmlFor={`${formId}-description`}>
-            Description
-          </label>
-          <Textarea
-            id={`${formId}-description`}
-            placeholder="Description"
-            value={description}
-            maxLength={3000}
-            rows={6}
-            onChange={(event) =>
-              setDraft((current) => ({ ...current, description: event.target.value }))
-            }
-          />
-          {file.isError && (
-            <p role="alert" className="text-sm text-destructive">
-              {writeErrorMessage(file.error)}
-            </p>
-          )}
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => {
-                setOpen(false);
-                file.reset();
-              }}
-            >
-              Cancel
-            </Button>
-            <Button type="submit" disabled={!title.trim() || creating}>
-              {creating ? "Creating…" : "Create ticket"}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    </FactoryNewTicketDialog>
   );
 }

@@ -13,6 +13,7 @@ export const ASSIGNEE_LABEL = "assignee";
 export const NEEDS_HUMAN_LABEL = "needs-human";
 /** Prefix of a requester outside the project, such as an imported pull request's author. */
 const OUTSIDE_REQUESTER_PREFIX = "github:";
+const PROJECT_REQUESTER_PREFIX = "project:";
 /** How labels name the Lead's stored id; the identities API calls it `orchestrator`. */
 const STORED_LEAD_ID = "00000000000000000000000000000001";
 
@@ -89,6 +90,7 @@ export function personName(userId: string): string {
   if (userId.startsWith(OUTSIDE_REQUESTER_PREFIX)) {
     return `GitHub: ${userId.slice(OUTSIDE_REQUESTER_PREFIX.length)}`;
   }
+  if (userId.startsWith(PROJECT_REQUESTER_PREFIX)) return userId;
   const local = userId.split("@", 1)[0] || userId;
   const words = local.split(/[._+-]+/).filter(Boolean);
   if (words.length === 0) return userId;

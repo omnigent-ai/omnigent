@@ -9,7 +9,9 @@ The project's Lead is the identity with the reserved id :data:`LEAD_IDENTITY_UUI
 shown in the API as :data:`LEAD_IDENTITY_ID`, so the primary key allows one per
 project. The store keeps the data rules: name and size limits, the override
 allowlist, and the owner-only rules, checked against the locked project row.
-Callers check the levels below the owner before calling it.
+Callers check the levels below the owner before calling it. The first reviewer stays
+in a scalar setting; extra reviewers are bound to it in a separate setting and must
+be roles created by people, so older servers also protect them from agent edits.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -57,13 +59,18 @@ LEAD_IDENTITY_UUID = "00000000000000000000000000000001"
 #: The Lead's id in the API, kept from earlier releases so stored links stay valid.
 LEAD_IDENTITY_ID = "orchestrator"
 LEAD_NAME = "Lead"
-#: Factory settings naming identities: the one that receives routed events, the one
-#: that reviews the project's work, and the retired ones
+#: Factory settings naming identities: the one that receives routed events, the ones
+#: that review the project's work, and the retired ones
 #: (``{identity_id: {"retired_at": ..., "reason": ...}}``).
 ROUTER_SETTING = "router_identity"
-#: The identity whose sessions sign off changes for the owner (``approved``), chosen
-#: by the owner in person; its name and instructions are the owner's to change.
+#: The identities whose sessions sign off changes for the owner (``approved``), chosen
+#: by the owner in person; their names and instructions are the owner's to change.
+#: The first reviewer stays a scalar id so older servers keep recognizing it.
 REVIEWER_SETTING = "reviewer_identity"
+#: Other reviewers, bound to the first: {"first": identity_id, "ids": [identity_id, ...]}.
+EXTRA_REVIEWERS_SETTING = "extra_reviewer_identities"
+#: Most identities a project may name as its reviewers.
+REVIEWER_IDENTITY_MAX = 5
 RETIRED_SETTING = "retired_roles"
 RETIRE_REASON_MAX_CHARS = 200
 #: Most identities a project may define besides its Lead, retired ones included.
@@ -271,15 +278,13 @@ def _require_attributable(project: SqlProject, actor_user_id: str | None) -> Non
 
 
 def protected_identities(settings: Mapping[str, Any]) -> dict[str, str]:
-    """Identities agents cannot edit: the Lead, router and Reviewer, by stored id."""
+    """Identities agents cannot edit: the Lead, the router and every reviewer, by stored id."""
     protected = {LEAD_IDENTITY_UUID: "the Lead"}
-    for key, role in (
-        (ROUTER_SETTING, "the identity that receives the project's routed events"),
-        (REVIEWER_SETTING, "the project's Reviewer"),
-    ):
-        chosen = settings.get(key)
-        if isinstance(chosen, str):
-            protected.setdefault(chosen, role)
+    router = settings.get(ROUTER_SETTING)
+    if isinstance(router, str):
+        protected.setdefault(router, "the identity that receives the project's routed events")
+    for reviewer in reviewer_identities(settings):
+        protected.setdefault(reviewer, "one of the project's reviewers")
     return protected
 
 
@@ -321,12 +326,100 @@ def effective_router(settings: Mapping[str, Any], identity_ids: list[str]) -> st
     return present[0] if present else None
 
 
-def reviewer_identity(settings: Mapping[str, Any]) -> str | None:
-    """The identity the owner chose to review the project's changes, if any."""
-    chosen = settings.get(REVIEWER_SETTING)
-    return (
-        chosen if isinstance(chosen, str) and chosen not in retired_identities(settings) else None
+def named_reviewers(value: object) -> tuple[str, ...] | None:
+    """Parse reviewer request input as ordered ids, or return None for malformed input."""
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, list) and all(isinstance(entry, str) for entry in value):
+        return tuple(value)
+    return None
+
+
+def reviewer_settings(identity_ids: Sequence[str]) -> dict[str, Any]:
+    """Store the first reviewer as a scalar and bind any extras to that first id.
+
+    Null values remove settings when the owner clears or shortens the list.
+    """
+    first = identity_ids[0] if identity_ids else None
+    return {
+        REVIEWER_SETTING: first,
+        EXTRA_REVIEWERS_SETTING: {"first": first, "ids": list(identity_ids[1:])}
+        if len(identity_ids) > 1
+        else None,
+    }
+
+
+def extra_reviewer_identities(settings: Mapping[str, Any]) -> tuple[str, ...]:
+    """Read well-formed extras only while they still belong to the current first id."""
+    first = settings.get(REVIEWER_SETTING)
+    extra = settings.get(EXTRA_REVIEWERS_SETTING)
+    if not (
+        isinstance(first, str)
+        and parse_id(first) == first
+        and isinstance(extra, dict)
+        and set(extra) == {"first", "ids"}
+        and extra["first"] == first
+        and isinstance(extra["ids"], list)
+        and 1 <= len(extra["ids"]) < REVIEWER_IDENTITY_MAX
+        and all(isinstance(entry, str) and parse_id(entry) == entry for entry in extra["ids"])
+    ):
+        return ()
+    ids = extra["ids"]
+    if first in ids or len(set(ids)) != len(ids):
+        return ()
+    return tuple(ids)
+
+
+def normalize_extra_reviewers(session: Session, project_id: str, settings: dict[str, Any]) -> bool:
+    """Drop inherited extras that are stale, retired or missing before a write.
+
+    The caller holds the project row's lock. Normalize before restoring a role so
+    restoration alone cannot give it reviewer authority again.
+    """
+    if EXTRA_REVIEWERS_SETTING not in settings:
+        return False
+    retired = retired_identities(settings)
+    present = set(identity_ids(session, project_id))
+    extras = [
+        entry
+        for entry in extra_reviewer_identities(settings)
+        if entry in present and entry not in retired
+    ]
+    normalized = {"first": settings.get(REVIEWER_SETTING), "ids": extras} if extras else None
+    if normalized == settings[EXTRA_REVIEWERS_SETTING]:
+        return False
+    if normalized is None:
+        settings.pop(EXTRA_REVIEWERS_SETTING)
+    else:
+        settings[EXTRA_REVIEWERS_SETTING] = normalized
+    return True
+
+
+def reviewer_identities(
+    settings: Mapping[str, Any], *, present: Sequence[str] | None = None
+) -> tuple[str, ...]:
+    """The current reviewers, in the owner's order, without retired identities.
+
+    A stale or malformed extra setting grants no authority. A list in the scalar
+    setting is malformed too, so it grants no reviewer authority. When the caller
+    has read the project's identities, *present* also excludes deleted or unknown ids.
+    """
+    first = settings.get(REVIEWER_SETTING)
+    if not isinstance(first, str) or parse_id(first) != first:
+        return ()
+    retired = retired_identities(settings)
+    return tuple(
+        entry
+        for entry in (first, *extra_reviewer_identities(settings))
+        if entry not in retired and (present is None or entry in present)
     )
+
+
+def reviewer_identity(settings: Mapping[str, Any]) -> str | None:
+    """The first of the project's reviewers, if any, for work that goes to just one,
+    such as handing over a ticket that moves into review."""
+    reviewers = reviewer_identities(settings)
+    return reviewers[0] if reviewers else None
 
 
 def identity_ids(session: Session, project_id: str) -> list[str]:
@@ -346,23 +439,34 @@ def identity_ids(session: Session, project_id: str) -> list[str]:
     return list(session.scalars(stmt))
 
 
-def _forget_identity(project: SqlProject, identity_id: str) -> None:
+def _forget_identity(session: Session, project: SqlProject, identity_id: str) -> None:
     """Drop the Factory settings that name a deleted identity."""
     config = decode_config(project.config)
     settings = config.get(FACTORY_CONFIG_KEY)
     if not isinstance(settings, dict):
         return
+    normalized = normalize_extra_reviewers(session, project.id, settings)
     retired = retired_identities(settings)
     named = retired.pop(identity_id, None) is not None
     if named and retired:
         settings[RETIRED_SETTING] = retired
     elif named:
         settings.pop(RETIRED_SETTING)
-    for setting in (ROUTER_SETTING, REVIEWER_SETTING):
-        if settings.get(setting) == identity_id:
-            settings.pop(setting)
-            named = True
-    if named:
+    if settings.get(ROUTER_SETTING) == identity_id:
+        settings.pop(ROUTER_SETTING)
+        named = True
+    first = settings.get(REVIEWER_SETTING)
+    reviewers = (first, *extra_reviewer_identities(settings)) if isinstance(first, str) else ()
+    if identity_id in reviewers:
+        for key, value in reviewer_settings(
+            [entry for entry in reviewers if entry != identity_id]
+        ).items():
+            if value is None:
+                settings.pop(key, None)
+            else:
+                settings[key] = value
+        named = True
+    if named or normalized:
         config[FACTORY_CONFIG_KEY] = settings
         project.config = encode_config(config)
         project.updated_at = now_epoch()
@@ -848,7 +952,7 @@ class SqlAlchemyProjectIdentityStore:
                     code=ErrorCode.CONFLICT,
                 )
             session.delete(row)
-            _forget_identity(project, row.id)
+            _forget_identity(session, project, row.id)
             return True
 
         return run_write_transaction(self._session_immediate, "delete_project_identity", write)

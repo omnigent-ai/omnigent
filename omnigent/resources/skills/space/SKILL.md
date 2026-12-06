@@ -100,11 +100,13 @@ First build, in order:
 
 1. Call `sys_space_describe`. It says whether anything is published yet and, when it is, returns the
    guide, the collections, the rules and the declared actions.
-2. Read `references/sdk.md` and `references/revisions.md` before writing the page. Upload a revision with
-   `sys_space_revision_create`: `html` (one self-contained page), `sdk_version` `1`, `capabilities`,
-   `collections`, and optionally `actions`, `guide`, `constraints`, `collection_scopes`,
+2. Read `references/sdk.md`, `references/revisions.md` and `references/design.md` before writing the page.
+   Upload a revision with `sys_space_revision_create`: `html` (one self-contained page), `sdk_version` `1`,
+   `capabilities`, `collections`, and optionally `actions`, `guide`, `constraints`, `collection_scopes`,
    `collection_defaults` and `automation`. `references/example-page.html` is a complete, working page to
-   start from; its leading comment gives the capabilities, collection and action it needs.
+   start from: it puts `class="omni-page"` on `<body>` and uses the design kit (`omni-button`, `omni-row`,
+   `omni-error`, `omni-working`, tokens such as `var(--omni-text)`), so it follows the viewer's light or dark
+   scheme with no extra work. Its leading comment gives the capabilities, collection and action it needs.
 3. Publish with `sys_space_publish`. Pass `if_version` `null` only for a space's first publication. Once a
    space is published, pass the `version` from `sys_space_get`: `null` fails with `CONFLICT` saying the space
    is already published, and a stale version fails with `CONFLICT` too (another editor published meanwhile).
@@ -146,9 +148,9 @@ sessions once they allow it) must stay in the page.
 And:
 
 - Every data call goes to the server and can take a second or more. From the
-  click until the call returns, disable the control and show a pending state (an
-  added item appears as "Adding…" at once), then update the page from the
-  returned record. Show failures next to the item with a retry.
+  click until the call returns, disable the control with `aria-busy="true"` and show a pending state (an
+  added item appears as "Adding…" at once, in an `omni-working` row), then update the page from the
+  returned record. Show failures next to the item with a retry, in an `omni-error` line.
 - Pick up other people's changes with `collection.watch`, not tight polling.
 - A snapshot with `cached: true` is the page read on an earlier load, shown at once while
   a fresh read runs. Never create records because something is missing from it.
@@ -177,5 +179,7 @@ Read these with `read_skill_file` (`skill_name` `space`) when you need them:
   writing a page's script.
 - `references/revisions.md`: what a revision declares (capabilities, collections and their schema keywords,
   scopes, defaults, constraints, actions, guide, automation).
+- `references/design.md`: the design kit's tokens (with the text each may carry), its classes, and the
+  pending, failed and disabled states.
 - `references/example-page.html`: a working page with a records list, an add field, an action button and
   an on-load watch.

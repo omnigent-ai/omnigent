@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
@@ -26,7 +28,12 @@ from omnigent.db.db_models import (
 from omnigent.entities import Project
 from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, REVIEWER_SETTING, ProjectIdentity
+from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
+    REVIEWER_SETTING,
+    ProjectIdentity,
+    reviewer_settings,
+)
 from omnigent.factory.notifications import FactoryNotifications, TurnActor, turn_level
 from omnigent.factory.responder import (
     ASKER,
@@ -38,6 +45,7 @@ from omnigent.factory.responder import (
     WORKER,
     comment_turn,
     responder_order,
+    ticket_batch_turn,
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -45,11 +53,13 @@ from omnigent.factory.stages import REVIEW_STAGE_SETTING
 from omnigent.factory.ticket_store import (
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_DIGEST,
+    NOTIFICATION_DIGEST_PENDING,
     NOTIFICATION_HANDOFF_PENDING,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
     NOTIFICATION_SKIPPED,
     EventActor,
+    TicketEvent,
 )
 from omnigent.factory.tools import FactoryTools
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
@@ -116,7 +126,9 @@ class _Board:
             session_owner=lambda session: self.owners.get(session.id, OWNER),
         )
         self.sent = _Sessions()
-        self.worker = FactoryNotifications(self.factory, self.sent)
+        self.worker = FactoryNotifications(
+            self.factory, self.sent, batch_writes_enabled=lambda: True
+        )
 
     def _enabled(self, owner: str | None) -> bool:
         self.flag_reads.append((owner, current_workspace_id(), current_account_user()))
@@ -169,6 +181,15 @@ class _Board:
 
     def ticket(self, project: Project, *links: str) -> str:
         ticket = tickets.create_ticket(self.factory, self.person(project), title="Fix the login")
+        if self.worker._clock is time.time:
+            # Responder scenarios advance time explicitly instead of crossing a digest window.
+            created_at = ticket["created_at"]
+            self.worker._clock = lambda: created_at
+        # Existing responder scenarios start after ticket creation was delivered.
+        for event in self.factory.tickets.list_events(project.id, ticket["id"]).items:
+            self.factory.tickets.set_notification_state(
+                event, NOTIFICATION_QUEUED, expected=NOTIFICATION_PENDING
+            )
         for session_id in links:
             tickets.link_session(self.factory, self.person(project), ticket["id"], session_id)
         return ticket["id"]
@@ -191,14 +212,106 @@ class _Board:
 
 
 @pytest.fixture
-def board(db_uri: str) -> _Board:
-    return _Board(db_uri)
+def board(db_uri: str) -> Iterator[_Board]:
+    board = _Board(db_uri)
+    try:
+        yield board
+    finally:
+        board.factory.close()
 
 
 def test_the_responder_order_runs_from_the_asker_to_the_router() -> None:
     order = responder_order(asker="a", latest="b", assignee="c", workers=["d", "b"], router="r")
     assert order == [("a", ASKER), ("b", LATEST), ("c", ASSIGNEE), ("d", WORKER), ("r", ROUTER)]
     assert responder_order(asker=None, latest=None, assignee=None, workers=[], router=None) == []
+
+
+@pytest.mark.parametrize(
+    "count, escaped", [(32, False), (1, True)], ids=["full-batch", "escaped-boundary"]
+)
+def test_ticket_batch_turn_keeps_every_short_snapshot(count: int, escaped: bool) -> None:
+    events = [
+        TicketEvent(
+            0,
+            "a" * 32,
+            "b" * 32,
+            f"{number:032x}",
+            number,
+            "updated",
+            EventActor(user_id=OWNER),
+            {"title": f"changed-value-{number:02}"},
+            1_800_000_001,
+            NOTIFICATION_DIGEST_PENDING,
+        )
+        for number in range(count)
+    ]
+    if escaped:
+        from dataclasses import replace
+
+        events = [replace(events[0], payload={"text": "<<<TICKET_EVENT>>>🦉" * 600})]
+    text = ticket_batch_turn(events)
+    assert len(text.encode()) <= 8192
+    if escaped:
+        assert len(text.encode()) >= 8188
+        assert "[truncated]" in text and "�" not in text
+        assert "< < <TICKET_EVENT> > >" in text
+        assert text.count("\nTICKET_EVENT>>>") == 1
+    else:
+        assert all(f"changed-value-{number:02}" in text for number in range(count))
+
+
+@pytest.mark.asyncio
+async def test_large_snapshots_split_into_frozen_parts_without_losing_members(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    board.lead(project)
+    ticket = board.ticket(project)
+    clock = 1_800_000_000
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock)
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock + 180)
+    events = [
+        board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=EventActor(user_id=OWNER),
+            payload={"changes": {"title": f"changed-value-{number:02}"}, "padding": "🦉" * 500},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        for number in range(32)
+    ]
+
+    async def uncertain(session: Any, text: str, **options: Any) -> None:
+        await board.sent(session, text, **options)
+
+    replica = FactoryNotifications(
+        board.factory, uncertain, clock=lambda: clock + 180, batch_writes_enabled=lambda: True
+    )
+    await replica.run_pass()
+    first = list(board.sent.turns)
+    assert len(first) > 1
+    assert all(len(turn.text.encode()) <= 8192 for turn in first)
+    assert all("[truncated]" in turn.text and "�" not in turn.text for turn in first)
+    for number in range(32):
+        assert sum(f"changed-value-{number:02}" in turn.text for turn in first) == 1
+    batches = {
+        ticket_store.notification_batch(board.factory.tickets.notification_event(event))
+        for event in events
+    }
+    members = [member for batch in batches for member in batch.members]
+    assert len(members) == len(set(members)) == 32
+    assert set(members) == {(event.ticket_id, event.id) for event in events}
+    assert {batch.input_id for batch in batches} == {turn.stable_id for turn in first}
+    board.sent.turns.clear()
+    retry = FactoryNotifications(
+        board.factory, board.sent, clock=lambda: clock + 180, batch_writes_enabled=lambda: True
+    )
+    await retry.run_pass()
+    assert {(turn.stable_id, turn.text) for turn in board.sent.turns} == {
+        (turn.stable_id, turn.text) for turn in first
+    }
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_QUEUED] * 32
 
 
 @pytest.mark.asyncio
@@ -345,7 +458,9 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
                 return None
             return await board.sent(session, text, **options)
 
-        board.worker = FactoryNotifications(board.factory, partial)
+        board.worker = FactoryNotifications(
+            board.factory, partial, batch_writes_enabled=lambda: True
+        )
         await board.worker.run_pass()
         assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
         reply = board.comment(project, ticket, "My part is done.", by=builder.active_session_id)
@@ -361,7 +476,9 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
         await board.worker.run_pass()
         assert board.states(project, ticket)[0] == NOTIFICATION_HANDOFF_PENDING
         board.sent.turns.clear()
-        board.worker = FactoryNotifications(board.factory, board.sent)
+        board.worker = FactoryNotifications(
+            board.factory, board.sent, batch_writes_enabled=lambda: True
+        )
         await board.worker.run_pass()
         assert board.sent.to() == [builder.active_session_id, lead]
         assert MENTIONED in board.sent.turns[0].text
@@ -430,7 +547,7 @@ async def test_off_and_deleted_projects_are_skipped_so_they_cant_fill_the_page(
     while not board.sent.turns and passes < 5:
         await board.worker.run_pass()
         passes += 1
-    assert board.sent.to() == [lead] and passes == 2
+    assert board.sent.to() == [lead] and passes == 4
     page = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING])
     assert page.items == []
     skipped_page = board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED])
@@ -574,7 +691,12 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
     if interrupted:
         assert await board.worker.run_pass()
         assert board.states(project, ticket)[-1] == NOTIFICATION_HANDOFF_PENDING
-        board.worker = FactoryNotifications(board.factory, reply_during_delivery)
+        board.worker = FactoryNotifications(
+            board.factory,
+            reply_during_delivery,
+            clock=board.worker._clock,
+            batch_writes_enabled=lambda: True,
+        )
     await board.worker.run_pass()
     assert replies == ["human"]
     assert board.states(project, ticket)[-2] == NOTIFICATION_QUEUED
@@ -736,7 +858,7 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
         assert "Retry after reconnect" in board.sent.turns[-1].text
         board.comment(project, ticket, "Budget reached", by=worker)
         await board.worker.run_pass()
-        assert board.states(project, ticket)[-1] == NOTIFICATION_DIGEST
+        assert board.states(project, ticket)[-1] == NOTIFICATION_DIGEST_PENDING
 
 
 @pytest.mark.asyncio
@@ -765,7 +887,43 @@ async def test_without_a_review_stage_a_move_isnt_handed_off(board: _Board) -> N
     tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="testing")
     await board.worker.run_pass()
     assert board.sent.turns == []
-    assert board.states(project, ticket, "updated") == [NOTIFICATION_DIGEST]
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_DIGEST_PENDING]
+
+
+@pytest.mark.asyncio
+async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) -> None:
+    project = board.project()
+    board.lead(project)
+    first = board.role(project, "First reviewer")
+    second = board.role(project, "Second reviewer")
+    worker = board.session(project)
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes=reviewer_settings([first.id, second.id])
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    reviewing, also_listed = first.active_session_id, second.active_session_id
+    assert reviewing is not None and also_listed is not None
+    ticket = board.ticket(project, worker, reviewing, also_listed)
+    tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="review")
+    await board.worker.run_pass()
+    [handoff] = board.sent.turns
+    assert (handoff.session_id, handoff.automatic) == (reviewing, "ticket_update")
+    # A worker's comment still goes to the first reviewer, but the second reviewer's
+    # doesn't, just as the first reviewer's own comments don't.
+    board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
+    board.comment(project, ticket, "Second opinion: looks fine.", by=also_listed)
+    await board.worker.run_pass()
+    assert board.states(project, ticket)[1] == NOTIFICATION_DIGEST_PENDING
+    # The first reviewer's reply goes to the worker, not to the other reviewer, even
+    # though the other reviewer commented last.
+    board.comment(project, ticket, "One blocking finding.", by=reviewing)
+    await board.worker.run_pass()
+    _handoff, relayed, replied = board.sent.turns
+    assert relayed.session_id == reviewing and "Ready: commit abc1234." in relayed.text
+    assert replied.session_id == worker and "One blocking finding." in replied.text
+    assert also_listed not in board.sent.to()
+    assert not any("Second opinion" in turn.text for turn in board.sent.turns)
 
 
 @pytest.mark.asyncio
@@ -916,7 +1074,7 @@ async def test_an_author_who_lost_access_has_the_event_skipped(
 async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, recovery: str
 ) -> None:
-    monkeypatch.setattr(notifications, "RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(notifications, "DIGEST_POLL_SECONDS", 0.01)
     project = board.project()
     lead = board.lead(project)
     responder = board.session(project)
@@ -936,8 +1094,8 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         delivered.set()
         return accepted
 
-    writer = FactoryNotifications(board.factory, remote)
-    receiver = FactoryNotifications(other.factory, local)
+    writer = FactoryNotifications(board.factory, remote, batch_writes_enabled=lambda: True)
+    receiver = FactoryNotifications(other.factory, local, batch_writes_enabled=lambda: True)
     original_pass = receiver.run_pass
 
     async def scan() -> bool:
@@ -951,7 +1109,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     try:
         if recovery == "idle":
             receiver.start(turn_end_enabled=lambda: True)
-            await scanned.wait()
+            await asyncio.wait_for(scanned.wait(), 2)
         board.comment(project, ticket, "Please continue")
         assert await writer.run_pass()
         assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
@@ -959,7 +1117,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         allow_recovery.set()
         if recovery == "startup":
             receiver.start(turn_end_enabled=lambda: True)
-        await delivered.wait()
+        await asyncio.wait_for(delivered.wait(), 2)
         assert other.sent.to() == [responder]
     finally:
         await receiver.stop()
@@ -967,26 +1125,36 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("digest_writes, interval", [(False, 30.0), (True, 5.0)])
 async def test_background_recovery_reads_nothing_while_disabled(
-    board: _Board, db_uri: str
+    board: _Board,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    digest_writes: bool,
+    interval: float,
 ) -> None:
     from tests._helpers.statements import recorded_statements
 
     checked = asyncio.Event()
-    loop = asyncio.get_running_loop()
+    wait_for = asyncio.wait_for
+    intervals: list[float] = []
 
-    def disabled() -> bool:
-        loop.call_soon_threadsafe(checked.set)
-        return False
+    async def record_wait(awaitable, timeout):
+        intervals.append(timeout)
+        checked.set()
+        return await wait_for(awaitable, timeout)
 
+    monkeypatch.setattr(notifications.asyncio, "wait_for", record_wait)
+    monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: digest_writes)
     with recorded_statements(db_uri) as statements:
-        board.worker.start(turn_end_enabled=disabled)
+        board.worker.start(turn_end_enabled=lambda: False)
         try:
-            await asyncio.wait_for(checked.wait(), 2)
+            await wait_for(checked.wait(), 2)
         finally:
             await board.worker.stop()
             board.factory.close()
     assert statements == []
+    assert intervals == [interval]
 
 
 @pytest.mark.asyncio
@@ -1061,6 +1229,8 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     if phase == "query":
         assert board.worker._cursor == expected_cursor
         assert {turn.workspace_id for turn in board.sent.turns} == {0}
+        # Subsequent calls can visit all three lanes as well as the next immediate page.
+        monkeypatch.setattr(notifications, "PAGES_PER_PASS", 8)
         assert not await board.worker.run_pass()
     assert principal.get() is None
     assert {turn.workspace_id for turn in board.sent.turns} == {0, 9}
@@ -1082,7 +1252,7 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     monkeypatch.setattr(board.worker, "_clock", lambda: boundary)
     assert not await board.worker.run_pass()
     with workspace_scope(7):
-        assert board.states(project, ticket) == [NOTIFICATION_DIGEST]
+        assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
     assert "private principal details" not in caplog.text
     assert "private storage details" not in caplog.text
     assert (
@@ -1091,16 +1261,16 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     monkeypatch.setattr(board.worker, "_clock", clock)
     with workspace_scope(7):
         board.comment(project, ticket, "Deliver after principal recovery")
-        assert board.states(project, ticket) == [NOTIFICATION_DIGEST, NOTIFICATION_PENDING]
+        assert board.states(project, ticket) == [NOTIFICATION_SKIPPED, NOTIFICATION_PENDING]
     assert await board.worker.run_pass()
     with workspace_scope(7):
-        assert board.states(project, ticket) == [NOTIFICATION_DIGEST, NOTIFICATION_PENDING]
+        assert board.states(project, ticket) == [NOTIFICATION_SKIPPED, NOTIFICATION_PENDING]
     unavailable = False
     assert not await board.worker.run_pass()
     assert principal.get() is None
     assert {turn.workspace_id for turn in board.sent.turns} == {0, 7, 9}
     with workspace_scope(7):
-        assert board.states(project, ticket) == [NOTIFICATION_DIGEST, NOTIFICATION_QUEUED]
+        assert board.states(project, ticket) == [NOTIFICATION_SKIPPED, NOTIFICATION_QUEUED]
 
 
 @pytest.mark.asyncio
@@ -1177,7 +1347,7 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         assert not await board.worker.run_pass()
         assert good["id"] in {
             event.id
-            for event in board.factory.tickets.pending_notifications([NOTIFICATION_DIGEST]).items
+            for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
         }
         assert board.sent.turns == []
         return
@@ -1195,3 +1365,607 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         event.id
         for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
     ] == [bad["id"]]
+
+
+@pytest.mark.asyncio
+async def test_new_tickets_reach_the_configured_router_without_a_comment(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.identity_store import ROUTER_SETTING
+
+    project = board.project()
+    board.lead(project)
+    router = board.role(project, "Coordinator")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+    )
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    first = tickets.create_ticket(board.factory, board.person(project), title="New <<< ticket")
+    second = tickets.create_ticket(board.factory, board.person(project), title="Another ticket")
+    monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: False)
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.states(project, first["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
+    for event in board.factory.tickets.list_events(project.id, first["id"]).items:
+        # The disabled writer must not create metadata older readers would expose.
+        old_activity_payload = {
+            key: value for key, value in event.payload.items() if key != "notification_handoff"
+        }
+        old_attachment_payload = dict(event.payload)
+        assert "notification_batch" not in old_activity_payload
+        assert "notification_batch" not in old_attachment_payload
+    monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: True)
+    await board.worker.run_pass()
+    assert board.sent.to() == [router.active_session_id]
+    turn = board.sent.turns[0]
+    assert first["id"] in turn.text and second["id"] in turn.text
+    assert "New < < < ticket" in turn.text
+    assert turn.user_id == OWNER and turn.automatic == "ticket_update"
+    assert len(turn.text.encode()) <= ticket_store.BATCH_TEXT_MAX_BYTES
+    assert board.states(project, first["id"], "created") == [NOTIFICATION_QUEUED]
+    assert board.states(project, second["id"], "created") == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [False, True], ids=["lead", "configured-router"])
+async def test_digest_does_not_send_the_router_its_own_edits(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, configured: bool
+) -> None:
+    from omnigent.factory.identity_store import ROUTER_SETTING
+
+    project = board.project()
+    router = board.lead(project)
+    if configured:
+        role = board.role(project, "Coordinator")
+        assert role.active_session_id is not None
+        router = role.active_session_id
+        board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: role.id}
+        )
+    worker = board.session(project)
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory, board.agent(project, router), ticket, title="Router's own edit"
+    )
+    await board.worker.run_pass()
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_SKIPPED]
+
+    # A mixed batch still carries another session's work, without echoing the router.
+    tickets.update_ticket(
+        board.factory, board.agent(project, router), ticket, title="Another router edit"
+    )
+    tickets.update_ticket(
+        board.factory, board.agent(project, worker), ticket, title="Worker's edit"
+    )
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    board.sent.refused.add(router)
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.states(project, ticket, "updated") == [
+        NOTIFICATION_SKIPPED,
+        NOTIFICATION_SKIPPED,
+        ticket_store.NOTIFICATION_BATCH_PENDING,
+    ]
+    (input_id,) = board.worker._retry_at
+    assert board.worker._retry_at[input_id] == clock[0] + notifications.RETRY_SECONDS
+    board.sent.refused.clear()
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.worker._retry_at[input_id] == clock[0] + notifications.RETRY_SECONDS
+    clock[0] += notifications.RETRY_SECONDS
+    await board.worker.run_pass()
+    assert board.sent.to() == [router]
+    assert board.sent.turns[0].stable_id == input_id
+    assert not board.worker._retry_at
+    assert "Worker's edit" in board.sent.turns[0].text
+    assert "Another router edit" not in board.sent.turns[0].text
+    assert board.states(project, ticket, "updated") == [
+        NOTIFICATION_SKIPPED,
+        NOTIFICATION_SKIPPED,
+        NOTIFICATION_QUEUED,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    board.share(project, EDITOR, LEVEL_EDIT)
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    ticket = board.ticket(project)
+    for number in range(35):
+        tickets.update_ticket(board.factory, board.person(project), ticket, title=f"Edit {number}")
+    editor = FactoryCaller(EDITOR, project, LEVEL_EDIT)
+    tickets.update_ticket(board.factory, editor, ticket, title="Editor edit")
+    board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="execution",
+        actor=EventActor(user_id=OWNER),
+        payload={"text": "Human activity"},
+        notification_state=NOTIFICATION_DIGEST_PENDING,
+    )
+    agent = board.session(project)
+    board.comment(project, ticket, "Background activity", by=agent)
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    board.share(project, EDITOR, LEVEL_READ)
+    clock[0] = 1_800_000_015
+    await board.worker.run_pass()
+    assert {turn.user_id for turn in board.sent.turns} == {OWNER, EDITOR}
+    owner_text = "\n".join(turn.text for turn in board.sent.turns if turn.user_id == OWNER)
+    editor_text = "\n".join(turn.text for turn in board.sent.turns if turn.user_id == EDITOR)
+    for number in range(35):
+        snapshot = f'"title": "Edit {number}"'
+        assert snapshot in owner_text and snapshot not in editor_text
+    assert '"title": "Editor edit"' in editor_text
+    assert '"title": "Editor edit"' not in owner_text
+    assert "Human activity" in owner_text and "Human activity" not in editor_text
+    assert "Background activity" not in owner_text + editor_text
+    assert all(turn.session_id == lead for turn in board.sent.turns)
+    assert all(len(turn.text.encode()) <= 8192 for turn in board.sent.turns)
+    assert all(turn.text.count("Ticket `") <= 32 for turn in board.sent.turns)
+    assert board.states(project, ticket, "comment") == [NOTIFICATION_DIGEST_PENDING]
+    board.sent.turns.clear()
+    clock[0] = 1_800_000_180
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+    assert "Background activity" in board.sent.turns[0].text
+    assert f"session {agent}" in board.sent.turns[0].text
+    board.share(project, EDITOR, LEVEL_EDIT)
+    tickets.update_ticket(board.factory, editor, ticket, title="No longer shared")
+    board.share(project, EDITOR, None)
+    clock[0] += 15
+    await board.worker.run_pass()
+    assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_SKIPPED
+
+
+@pytest.mark.asyncio
+async def test_digest_waits_for_an_owner_started_session_then_expires_without_one(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    project = board.project()
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    first = tickets.create_ticket(board.factory, board.person(project), title="Wait for Lead")
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.states(project, first["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
+    lead = board.lead(project)
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+    other = board.project()
+    expired = tickets.create_ticket(board.factory, board.person(other), title="PRIVATE CONTENT")
+    await board.worker.run_pass()
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
+    await board.worker.run_pass()
+    assert board.states(other, expired["id"], "created") == [NOTIFICATION_SKIPPED]
+    assert len(board.sent.turns) == 1
+    assert "PRIVATE CONTENT" not in caplog.text
+    role = board.factory.identities.get_identity(other.id, LEAD_IDENTITY_UUID)
+    assert role is not None and role.active_session_id is None
+
+
+@pytest.mark.asyncio
+async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    old = tickets.create_ticket(board.factory, board.person(project), title="Old ticket")
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS - 1
+    new = tickets.create_ticket(board.factory, board.person(project), title="New ticket")
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    board.sent.refused.add(lead)
+    await board.worker.run_pass()
+    assert board.states(project, old["id"], "created") == [ticket_store.NOTIFICATION_BATCH_PENDING]
+    assert board.states(project, new["id"], "created") == [ticket_store.NOTIFICATION_BATCH_PENDING]
+    clock[0] += 2
+    board.sent.refused.clear()
+
+    def damaged_receipt(*_args):
+        raise ValueError("private damaged receipt")
+
+    monkeypatch.setattr(board.factory, "notification_input_saved", damaged_receipt)
+    replica = FactoryNotifications(
+        board.factory, board.sent, clock=lambda: clock[0], batch_writes_enabled=lambda: True
+    )
+    await replica.run_pass()
+    assert board.states(project, old["id"], "created") == [NOTIFICATION_SKIPPED]
+    assert board.states(project, new["id"], "created") == [NOTIFICATION_QUEUED]
+    assert len(board.sent.turns) == 1 and new["id"] in board.sent.turns[0].text
+
+    # Two members in the same window share the oldest member's expiry.
+    clock[0] = (
+        clock[0] // notifications.PERSON_UPDATE_SECONDS + 1
+    ) * notifications.PERSON_UPDATE_SECONDS + 1
+    first = tickets.create_ticket(board.factory, board.person(project), title="Same-window first")
+    clock[0] += 1
+    second = tickets.create_ticket(
+        board.factory, board.person(project), title="Same-window second"
+    )
+    board.sent.refused.add(lead)
+    await board.worker.run_pass()
+    events = [
+        board.factory.tickets.list_events(project.id, item["id"]).items[0]
+        for item in (first, second)
+    ]
+    batches = [ticket_store.notification_batch(event) for event in events]
+    assert batches[0] == batches[1] and len(batches[0].members) == 2
+    clock[0] = first["created_at"] + notifications.NO_ROUTER_MAX_AGE_SECONDS
+    board.sent.refused.clear()
+    await replica.run_pass()
+    assert board.states(project, first["id"], "created") == [NOTIFICATION_SKIPPED]
+    assert board.states(project, second["id"], "created") == [NOTIFICATION_SKIPPED]
+    assert len(board.sent.turns) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.identity_store import ROUTER_SETTING
+
+    project = board.project()
+    lead = board.lead(project)
+    first = tickets.create_ticket(board.factory, board.person(project), title="First")
+    settle = board.factory.tickets.settle_notification_batch
+    accepted: list[str] = []
+
+    def crash(batch, state):
+        accepted.append(batch.input_id)
+        raise OperationalError("", {}, RuntimeError("crash after acceptance"))
+
+    monkeypatch.setattr(board.factory.tickets, "settle_notification_batch", crash)
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+    router = board.role(project, "Coordinator")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+    )
+    second = tickets.create_ticket(board.factory, board.person(project), title="Second")
+    monkeypatch.setattr(board.factory.tickets, "settle_notification_batch", settle)
+    replica = FactoryNotifications(board.factory, board.sent)
+    await replica.run_pass()
+    assert all(second["id"] not in turn.text for turn in board.sent.turns)
+    assert board.states(project, second["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
+    monkeypatch.setattr(replica, "_batch_writes_enabled", lambda: True)
+    await replica.run_pass()
+    first_turns = [turn for turn in board.sent.turns if first["id"] in turn.text]
+    second_turns = [turn for turn in board.sent.turns if second["id"] in turn.text]
+    assert len(first_turns) == 2 and first_turns[0].stable_id == first_turns[1].stable_id
+    assert {turn.session_id for turn in first_turns} == {lead}
+    assert second_turns[0].session_id == router.active_session_id
+    assert len(second_turns) == 1 and second_turns[0].stable_id not in accepted
+    assert all(
+        not (first["id"] in turn.text and second["id"] in turn.text) for turn in board.sent.turns
+    )
+    assert board.states(project, first["id"], "created") == [NOTIFICATION_QUEUED]
+    assert board.states(project, second["id"], "created") == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recipient_gone", [False, True])
+async def test_a_singleton_without_manifest_headroom_reuses_its_input_id(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, recipient_gone: bool
+) -> None:
+    import base64
+    import random
+
+    from omnigent.factory.identity_store import ROUTER_SETTING
+
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    author = board.session(project)
+    payload = {"text": base64.b64encode(random.Random(0).randbytes(16_000)).decode()}
+    monkeypatch.setattr(board.factory, "beta_ready", lambda: False)
+
+    def no_beta(_runtime):
+        raise AssertionError("core notifications must not access beta storage")
+
+    monkeypatch.setattr(type(board.factory), "beta", property(no_beta))
+    event = board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="created",
+        actor=EventActor(user_id=OWNER, session_id=author),
+        payload=payload,
+    )
+    assert event is not None
+    monkeypatch.setattr(
+        board.worker, "_clock", lambda: event.created_at + notifications.BACKGROUND_DIGEST_SECONDS
+    )
+    board.sent.refused.add(lead)
+    await board.worker.run_pass()
+    assert (
+        board.states(project, ticket, "created")[-1] == ticket_store.NOTIFICATION_SINGLETON_PENDING
+    )
+    router = board.role(project, "Coordinator", running=False)
+    assert board.factory.identities.set_active_session(project.id, router.id, author)
+    board.conversations.set_labels(author, {PROJECT_IDENTITY_LABEL_KEY: router.id})
+    reserved = board.factory.tickets.reserve_notification_singleton(event, session_id=author)
+    assert reserved is not None
+    assert ticket_store.notification_singleton_recipient(reserved) == lead
+    settle = board.factory.tickets.set_notification_state
+
+    def crash_after_accept(event, state, **options):
+        if state == NOTIFICATION_QUEUED:
+            raise OperationalError("", {}, RuntimeError("crash after singleton acceptance"))
+        return settle(event, state, **options)
+
+    monkeypatch.setattr(board.factory.tickets, "set_notification_state", crash_after_accept)
+    board.sent.refused.clear()
+    first_replica = FactoryNotifications(
+        board.factory, board.sent, batch_writes_enabled=lambda: True
+    )
+    await first_replica.run_pass()
+    assert board.sent.to() == [lead]
+    assert (
+        board.states(project, ticket, "created")[-1] == ticket_store.NOTIFICATION_SINGLETON_PENDING
+    )
+    monkeypatch.setattr(board.factory.tickets, "set_notification_state", settle)
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+    )
+    if recipient_gone:
+        board.conversations.update_conversation(lead, archived=True)
+    second_replica = FactoryNotifications(
+        board.factory, board.sent, batch_writes_enabled=lambda: True
+    )
+    await second_replica.run_pass()
+    assert board.sent.to() == ([lead] if recipient_gone else [lead, lead])
+    assert author not in board.sent.to()
+    assert len({turn.stable_id for turn in board.sent.turns}) == 1
+    assert len({turn.text for turn in board.sent.turns}) == 1
+    assert all(turn.user_id == OWNER for turn in board.sent.turns)
+    assert board.states(project, ticket, "created")[-1] == (
+        NOTIFICATION_SKIPPED if recipient_gone else NOTIFICATION_QUEUED
+    )
+    before = list(board.sent.turns)
+    await second_replica.run_pass()
+    assert board.sent.turns == before
+
+
+@pytest.mark.asyncio
+async def test_singleton_metadata_failures_are_paced_without_blocking_later_pages(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    payload = {"text": "Waiting for a compact reservation"}
+    worker = board.worker
+    page_limit = 2
+    pending_page = board.factory.tickets.pending_notifications
+
+    def small_page(states, **options):
+        return pending_page(states, **{**options, "limit": page_limit})
+
+    monkeypatch.setattr(board.factory.tickets, "pending_notifications", small_page)
+    monkeypatch.setattr(notifications, "PAGES_PER_PASS", 3)
+    clock = [int(time.time())]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(worker, "_clock", lambda: clock[0])
+    # Both members share a group and page; the healthy event is on the next page.
+    grouped = [
+        board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="created",
+            actor=EventActor(user_id=OWNER),
+            payload={"title": title},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        for title in ("First batch member", "Second batch member", "Healthy later page")
+    ]
+    assert all(event is not None for event in grouped)
+    first, second, healthy = grouped
+    assert first is not None and second is not None and healthy is not None
+    failed_ids = (first.id, second.id)
+    batch_attempts = []
+    fail_batch = True
+    reserve_batch = board.factory.tickets.reserve_notification_batch
+
+    def refuse_batch(events, **options):
+        if any(event.id in failed_ids for event in events):
+            batch_attempts.append(tuple(event.id for event in events))
+            if fail_batch:
+                raise ticket_store.TicketStoreError("batch cannot be reserved")
+        return reserve_batch(events, **options)
+
+    monkeypatch.setattr(board.factory.tickets, "reserve_notification_batch", refuse_batch)
+    await worker.run_pass()
+    assert worker._lane_cursors[1] is not None
+    await worker.run_pass()
+    assert worker._lane_cursors[1] is None
+    assert batch_attempts == [failed_ids]
+    assert board.sent.to() == [lead]
+    assert "Healthy later page" in board.sent.turns[0].text
+    assert "Could not reserve digest notifications (2 events)" in caplog.text
+    assert all(
+        board.factory.tickets.notification_event(event).notification_state
+        == NOTIFICATION_DIGEST_PENDING
+        for event in (first, second)
+    )
+    clock[0] += notifications.RETRY_SECONDS - 1
+    await worker.run_pass()
+    await worker.run_pass()
+    assert batch_attempts == [failed_ids] and board.sent.to() == [lead]
+    fail_batch = False
+    clock[0] += 1
+    await worker.run_pass()
+    assert batch_attempts == [failed_ids, failed_ids]
+    assert board.sent.to() == [lead, lead]
+    assert all(
+        title in board.sent.turns[-1].text
+        for title in ("First batch member", "Second batch member")
+    )
+    assert all(
+        board.factory.tickets.notification_event(event).notification_state == NOTIFICATION_QUEUED
+        for event in (first, second, healthy)
+    )
+    await worker.run_pass()
+    assert batch_attempts == [failed_ids, failed_ids] and board.sent.to() == [lead, lead]
+    board.sent.turns.clear()
+    # One event per page also exercises compact fallback and its original expiry.
+    page_limit = 1
+    # Refused compact metadata is paced and cannot extend the original deadline.
+    pending = board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="created",
+        actor=EventActor(user_id=OWNER),
+        payload=payload,
+        notification_state=NOTIFICATION_DIGEST_PENDING,
+    )
+    assert pending is not None
+    clock[0] = pending.created_at
+    attempts = 0
+
+    def refuse(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise ticket_store.TicketStoreError("recipient cannot be reserved")
+
+    def overflow(events, **options):
+        if any(event.id == pending.id for event in events):
+            raise ticket_store.TicketValueTooLargeError("full manifest does not fit")
+        return reserve_batch(events, **options)
+
+    monkeypatch.setattr(board.factory.tickets, "reserve_notification_batch", overflow)
+    monkeypatch.setattr(board.factory.tickets, "reserve_notification_singleton", refuse)
+    later = board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="created",
+        actor=EventActor(user_id=OWNER),
+        payload={"title": "Later digest"},
+        notification_state=NOTIFICATION_DIGEST_PENDING,
+    )
+    assert later is not None
+    await worker.run_pass()
+    assert worker._lane_cursors[1] is not None
+    await worker.run_pass()
+    assert attempts == 1 and board.sent.to() == [lead]
+    assert "Later digest" in board.sent.turns[0].text
+    assert "Could not reserve singleton notification" in caplog.text
+    before = list(board.sent.turns)
+    assert worker._lane_cursors[1] is None
+    # Revisit the refused singleton before its retry delay has elapsed.
+    await worker.run_pass()
+    assert attempts == 1 and board.sent.turns == before
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
+    await worker.run_pass()
+    assert (
+        board.factory.tickets.notification_event(pending).notification_state
+        == NOTIFICATION_SKIPPED
+    )
+    assert attempts == 1 and board.sent.turns == before
+
+    damaged = board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="created",
+        actor=EventActor(user_id=OWNER),
+        payload={**payload, ticket_store.BATCH_PAYLOAD_KEY: {"version": 1, "singleton": 42}},
+        notification_state=ticket_store.NOTIFICATION_SINGLETON_PENDING,
+    )
+    assert damaged is not None
+    reads = 0
+
+    read_recipient = notifications.notification_singleton_recipient
+
+    def unreadable(event):
+        nonlocal reads
+        reads += 1
+        return read_recipient(event)
+
+    monkeypatch.setattr(notifications, "notification_singleton_recipient", unreadable)
+    clock[0] = damaged.created_at
+    await worker.run_pass()
+    await worker.run_pass()
+    assert reads == 1 and board.sent.turns == before
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
+    await worker.run_pass()
+    assert board.states(project, ticket, "created")[-1] == NOTIFICATION_SKIPPED
+    assert board.sent.turns == before
+
+
+@pytest.mark.asyncio
+async def test_legacy_backlog_cannot_starve_new_tickets_or_read_payloads_when_disabled(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr(notifications, "PAGES_PER_PASS", 3)
+    # Usage has its own background worker; this recorder measures notification work.
+    monkeypatch.setattr(board.factory, "queue_usage", lambda *_args, **_options: None)
+    project = board.project(project_id="f" * 32)
+    lead = board.lead(project)
+    old = board.project(project_id="1" * 32)
+    clock = [notifications.LEGACY_DIGEST_CUTOFF - 1]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    ticket = board.ticket(old)
+    for _ in range(100):
+        board.factory.tickets.append_event(
+            old.id,
+            ticket,
+            kind="execution",
+            actor=EventActor(user_id=OWNER),
+            payload={},
+            notification_state=NOTIFICATION_DIGEST,
+        )
+    clock[0] += 2
+    new = tickets.create_ticket(board.factory, board.person(project), title="Fresh")
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_enabled", lambda: False)
+    with recorded_statements(board.db_uri) as statements:
+        assert not await board.worker.run_pass()
+    assert statements == [] and board.sent.turns == []
+    monkeypatch.setattr(board.worker, "_enabled", lambda: True)
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+    assert new["id"] in board.sent.turns[0].text
+    assert NOTIFICATION_SKIPPED in board.states(old, ticket, "execution")
+
+    legacy = board.factory.tickets.append_event(
+        project.id,
+        new["id"],
+        kind="execution",
+        actor=EventActor(user_id=OWNER),
+        payload={"text": "Recent legacy activity"},
+        notification_state=NOTIFICATION_DIGEST,
+    )
+    assert legacy is not None
+    # The recent event sits behind more than three legacy pages.
+    for _ in range(4):
+        await board.worker.run_pass()
+    assert (
+        board.factory.tickets.notification_event(legacy).notification_state
+        == NOTIFICATION_DIGEST_PENDING
+    )
+    assert board.sent.to() == [lead]
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    for _ in range(3):
+        await board.worker.run_pass()
+    assert board.sent.to() == [lead, lead]
+    assert "Recent legacy activity" in board.sent.turns[-1].text
+    assert (
+        board.factory.tickets.notification_event(legacy).notification_state == NOTIFICATION_QUEUED
+    )

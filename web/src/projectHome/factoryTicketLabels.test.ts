@@ -87,6 +87,7 @@ describe("ticket labels", () => {
   it.each([
     ["ann.lee@example.com", null, "Ann Lee"],
     ["github:octo", null, "GitHub: octo"],
+    ["project:outside-user", null, "project:outside-user"],
     ["ann.lee@example.com", "ann.lee@example.com", "you"],
   ])("names %s as %s sees it", (userId, viewer, name) => {
     expect(personLabel(userId, viewer)).toBe(name);

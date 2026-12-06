@@ -29,6 +29,8 @@ PUBLIC_CACHE_TTL_S = 300.0
 #: Cache scope of reads made without credentials, which every viewer may share.
 PUBLIC_SCOPE = "public"
 _FETCH_TIMEOUT_S = 6.0
+#: Longest a whole batch reads; the PRs read in time keep their status.
+STATUS_DEADLINE_S = 15.0
 _CONCURRENT_READS = 4
 _API_BASE = "https://api.github.com/"
 # GitHub's owner and repository names; a dot-only name would leave the repository's path.
@@ -246,12 +248,14 @@ async def _read_status(url: str, fetch: Fetch) -> dict[str, Any] | None:
 
 
 async def _status(
-    url: str, scope: str, fetch: Fetch, now: Callable[[], float]
+    url: str, scope: str, fetch: Fetch, now: Callable[[], float], slots: asyncio.Semaphore
 ) -> dict[str, Any] | None:
     cached = _cache.get((scope, url))
     if cached is not None and cached[0] > now():
         return cached[1]
-    status = await _read_status(url, fetch)
+    # A few PRs at a time, each through its CI, so the first ones finish before the deadline.
+    async with slots:
+        status = await _read_status(url, fetch)
     current = now()
     # Drop expired entries so the cache holds only PRs viewed in the last few minutes.
     for key, (expires, _) in _cache.items():
@@ -271,11 +275,13 @@ async def pull_request_statuses(
     fetch: Fetch | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     now: Callable[[], float] = time.monotonic,
+    deadline_s: float = STATUS_DEADLINE_S,
 ) -> list[dict[str, Any]]:
     """The live status of each PR at *urls* that GitHub shows, in order; others are left out.
 
     Each status is cached under *scope*: :data:`CACHE_TTL_S` for an account's reads,
-    :data:`PUBLIC_CACHE_TTL_S` for reads without credentials.
+    :data:`PUBLIC_CACHE_TTL_S` for reads without credentials. Reads still going at
+    *deadline_s* stop uncached, so those links have no status until a later view.
 
     :param urls: Canonical ``https://github.com/<owner>/<repo>/pull/<n>`` URLs; others
         have no status.
@@ -284,18 +290,38 @@ async def pull_request_statuses(
     :param fetch: Reads one REST path; defaults to the GitHub API as *token*, then
         without credentials.
     :param transport: The GitHub API's HTTP transport (tests); ``None`` uses the network.
+    :param deadline_s: Longest the whole batch reads, in seconds.
     """
     if not urls:
         return []
-    if fetch is not None:
-        statuses = await asyncio.gather(*(_status(url, scope, fetch, now) for url in urls))
-        return [status for status in statuses if status is not None]
-    async with httpx.AsyncClient(
-        base_url=_API_BASE, timeout=_FETCH_TIMEOUT_S, transport=transport
-    ) as client:
-        return await pull_request_statuses(
-            urls, scope=scope, fetch=_client_fetch(client, token), now=now
-        )
+    if fetch is None:
+        async with httpx.AsyncClient(
+            base_url=_API_BASE, timeout=_FETCH_TIMEOUT_S, transport=transport
+        ) as client:
+            return await pull_request_statuses(
+                urls,
+                scope=scope,
+                fetch=_client_fetch(client, token),
+                now=now,
+                deadline_s=deadline_s,
+            )
+    statuses: list[dict[str, Any] | None] = [None] * len(urls)
+    slots = asyncio.Semaphore(_CONCURRENT_READS)
+
+    async def read(index: int, url: str) -> None:
+        statuses[index] = await _status(url, scope, fetch, now, slots)
+
+    deadline = asyncio.timeout(deadline_s)
+    try:
+        async with deadline, asyncio.TaskGroup() as reads:
+            for index, url in enumerate(urls):
+                reads.create_task(read(index, url))
+    except TimeoutError:
+        # Reads still going were cancelled, so their links have no status this time. A read's
+        # own failure arrives as an ExceptionGroup, which this doesn't catch.
+        if not deadline.expired():
+            raise
+    return [status for status in statuses if status is not None]
 
 
 def clear_cache() -> None:
