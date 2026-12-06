@@ -15,7 +15,15 @@ import shlex
 from collections.abc import Callable, Collection
 from typing import Any, TypeAlias
 
-from omnigent.policies.builtins._shell import SHELL_TOOLS
+from omnigent.policies.builtins._shell import (
+    MAX_SHELL_NESTING,
+    SHELL_TOOLS,
+    UnsupportedShellSyntax,
+    is_unresolved_invocation,
+    real_invocation_tokens,
+    split_command_segments,
+    unwrap_shell_command,
+)
 from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS
 
 # Heterogeneous JSON-shaped maps — the V0 policy event + decision payloads.
@@ -137,20 +145,17 @@ _ENV_ASSIGNMENT_RE: re.Pattern[str] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _SHELL_TOOLS: frozenset[str] = SHELL_TOOLS
 
 
-def _shell_statements(command: str) -> list[list[str]]:
+def _quote_blind_statements(command: str) -> list[list[str]]:
     """
-    Best-effort split of a shell command line into per-statement token lists.
+    Split a command line on ``;`` ``&&`` ``||`` ``|`` and newlines, ignoring quotes.
 
-    Splits on the common statement / pipe separators (``;`` ``&&`` ``||`` ``|``
-    newline) and tokenizes each piece with :func:`shlex.split` (falling back to
-    a whitespace split on a quoting error). This is a heuristic for catching
-    obvious destructive commands — it deliberately does NOT model subshells,
-    command substitution, or ``eval``, which a determined caller could use to
-    evade it. The policy is a safety net against accidental / obvious damage,
-    not a security boundary (that is sandboxing).
+    Each piece is tokenized with :func:`shlex.split`, falling back to a
+    whitespace split on a quoting error. Unlike the shared parser, this split
+    still reaches text inside command substitutions, here-documents and quoted
+    command strings (``watch "date; git push --force"``).
 
     :param command: A shell command string, e.g. ``"cd repo && rm -rf build"``.
-    :returns: One token list per statement, e.g.
+    :returns: One token list per piece, e.g.
         ``[["cd", "repo"], ["rm", "-rf", "build"]]``.
     """
     statements: list[list[str]] = []
@@ -164,6 +169,53 @@ def _shell_statements(command: str) -> list[list[str]]:
             argv = piece.split()
         if argv:
             statements.append(argv)
+    return statements
+
+
+def _shell_statements(command: str, _depth: int = 0) -> list[list[str]]:
+    """
+    Best-effort split of a shell command line into per-statement token lists.
+
+    Reuses the shared shell parser: statements are split on every unquoted
+    separator (``;`` ``&`` ``&&`` ``||`` ``|`` newline, subshell parentheses),
+    env-assignment and wrapper prefixes (``sudo``, ``env``, ``nohup`` ...) are
+    stripped, the command head is reduced to its
+    basename (``/bin/rm`` -> ``rm``), and ``bash -c`` / ``eval`` / ``env -S``
+    bodies are unwrapped recursively up to ``MAX_SHELL_NESTING``. The
+    :func:`_quote_blind_statements` split is always included as well, so syntax
+    the shared parser skips (``$(...)``, here-documents) is classified no more
+    leniently than by that split alone. This is a heuristic safety net against
+    accidental or obvious damage, not a security boundary (that is sandboxing).
+
+    :param command: A shell command string, e.g. ``"cd repo && rm -rf build"``.
+    :param _depth: Internal recursion guard for nested shell wrappers.
+    :returns: One token list per statement, e.g.
+        ``[["cd", "repo"], ["rm", "-rf", "build"]]``.
+    """
+    statements = _quote_blind_statements(command)
+    if _depth > MAX_SHELL_NESTING:
+        return statements
+    try:
+        segments = split_command_segments(command)
+    except UnsupportedShellSyntax as exc:
+        segments = exc.completed_segments
+    for segment in segments:
+        try:
+            argv = shlex.split(segment)
+        except ValueError:
+            argv = segment.split()
+        resolved = real_invocation_tokens(argv)
+        # A leading option means a wrapper's own flags were not modelled; keep
+        # the raw tokens so the sudo-aware prefix parsing below still applies.
+        if not resolved or is_unresolved_invocation(resolved):
+            resolved = argv
+        if not resolved:
+            continue
+        inner = unwrap_shell_command(resolved)
+        if inner is not None:
+            statements.extend(_shell_statements(inner, _depth + 1))
+            continue
+        statements.append([resolved[0].rsplit("/", 1)[-1], *resolved[1:]])
     return statements
 
 
