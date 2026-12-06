@@ -799,6 +799,22 @@ def _rewrite_web_ui_index(html: str, base_path: str) -> str:
     return rewritten
 
 
+def _scope_with_base_path(scope: Scope, base_path: str) -> Scope:
+    """Apply the public deployment prefix before Starlette resolves its route path."""
+    if base_path and scope["type"] in ("http", "websocket"):
+        path = scope.get("path", "")
+        if path == base_path or path.startswith(f"{base_path}/"):
+            scope = dict(scope)
+            scope["path"] = path[len(base_path) :] or "/"
+            raw_path = scope.get("raw_path")
+            if isinstance(raw_path, (bytes, bytearray)):
+                prefix = base_path.encode()
+                if raw_path.startswith(prefix):
+                    scope["raw_path"] = raw_path[len(prefix) :] or b"/"
+            scope["root_path"] = base_path
+    return scope
+
+
 class _RejectInternalPathsMiddleware:
     """Keep the separate service API out of public routing and static fallback."""
 
@@ -810,18 +826,21 @@ class _RejectInternalPathsMiddleware:
         if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
-        path = get_route_path(scope)
+        path = scope["path"]
         canonical = posixpath.normpath("/" + path.lstrip("/"))
         private = False
-        # Strip the deployment prefix before checking the app's reserved namespace.
-        # Check both forms so normalized prefixes cannot bypass the guard or routing.
+        # Match the base middleware and router in order, without rewriting their scope.
+        # Also check normalized input so dot segments cannot hide the private namespace.
         for candidate in (path, canonical):
-            if self.base_path and (
-                candidate == self.base_path or candidate.startswith(self.base_path + "/")
-            ):
-                candidate = candidate[len(self.base_path) :]
-            candidate = posixpath.normpath("/" + candidate.lstrip("/"))
-            private |= candidate == "/internal" or candidate.startswith("/internal/")
+            candidate_scope = dict(scope, path=candidate)
+            routed = _scope_with_base_path(candidate_scope, self.base_path)
+            route_paths = [get_route_path(routed)]
+            if routed is not candidate_scope:
+                # Inner middleware also sees the base-stripped path before routing.
+                route_paths.append(routed["path"])
+            for route_path in route_paths:
+                route_path = posixpath.normpath("/" + route_path.lstrip("/"))
+                private |= route_path == "/internal" or route_path.startswith("/internal/")
         if private:
             if scope["type"] == "http":
                 response = JSONResponse({"detail": "Not Found"}, status_code=404)
@@ -853,17 +872,7 @@ class BasePathMiddleware:
         self.base_path = base_path
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if self.base_path and scope["type"] in ("http", "websocket"):
-            path = scope.get("path", "")
-            if path == self.base_path or path.startswith(f"{self.base_path}/"):
-                scope = dict(scope)
-                scope["path"] = path[len(self.base_path) :] or "/"
-                raw_path = scope.get("raw_path")
-                if isinstance(raw_path, (bytes, bytearray)):
-                    prefix = self.base_path.encode()
-                    if raw_path.startswith(prefix):
-                        scope["raw_path"] = raw_path[len(prefix) :] or b"/"
-                scope["root_path"] = self.base_path
+        scope = _scope_with_base_path(scope, self.base_path)
         await self.app(scope, receive, send)
 
 
