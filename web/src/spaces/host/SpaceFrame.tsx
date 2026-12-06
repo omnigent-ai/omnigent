@@ -45,7 +45,7 @@ import type {
   SpacePendingInputShowRequest,
   SpaceSelection,
 } from "./spaceBridge";
-import { BridgeError, startSpaceBridge } from "./spaceBridge";
+import { BridgeError, SELECTION_TEXT_LIMIT, startSpaceBridge } from "./spaceBridge";
 import { SPACE_CACHED_READS_MAX_BYTES, spaceWatchCache } from "./spaceWatchCache";
 import {
   composeSpaceContextPrompt,
@@ -77,9 +77,15 @@ import {
   spaceSelectionQuote,
 } from "./spaceSession";
 import type { Space, SpaceContent } from "../api/spaceApi";
-import { callSpaceRpc, getSpaceActionProgress, listViewerSessions } from "../api/spaceApi";
+import {
+  callSpaceRpc,
+  getSpaceActionProgress,
+  listViewerSessions,
+  reportSpaceFrameError,
+} from "../api/spaceApi";
 import type {
   SpaceCapability,
+  SpaceFrameErrorCategory,
   SpaceInitContext,
   SpaceMethod,
   SpaceSessionListRequest,
@@ -87,10 +93,17 @@ import type {
 } from "../sdk/spaceProtocol";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
+  SPACE_ERROR_CODES,
   SPACE_HELLO_MESSAGE_TYPE,
   SPACE_LEAVING_MESSAGE_TYPE,
+  SPACE_LIMITS,
   SPACE_PROTOCOL_VERSION,
 } from "../sdk/spaceProtocol";
+import {
+  createFrameErrorReporter,
+  isFrameErrorReportFor,
+  type FrameErrorReporter,
+} from "./spaceFrameErrors";
 import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource";
 import { SPACE_DESIGN_KIT_CSS, readSpaceTheme } from "../sdk/spaceDesignKit";
 
@@ -448,6 +461,16 @@ export function SpaceFrame({
   // Read through refs so a re-render (for example a theme toggle) does not tear down the port.
   const latestRef = useRef({ app, content, onRevisionChanged, colorScheme, sessionId });
   latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
+
+  // Errors this mount reports to the server, checked and throttled. A new mount gets a new
+  // reporter (see the effect below); a preview reports nothing.
+  const reporterRef = useRef<FrameErrorReporter | null>(null);
+  const reportFrameError = useCallback(
+    (category: SpaceFrameErrorCategory, detail?: string) => {
+      if (!preview) reporterRef.current?.report(category, detail);
+    },
+    [preview],
+  );
 
   // A change of the app's scheme or palette reaches the frame live, without reloading it.
   useEffect(() => watchSpaceTheme(() => bridgeRef.current?.setTheme(currentSpaceTheme())), []);
@@ -816,12 +839,16 @@ export function SpaceFrame({
       ? undefined
       : pendingInputTargets(serverPendingRows, retainedItems).get(shownPendingInput.sessionId);
 
-  const settleSessionsAccess = useCallback((allowed: boolean) => {
-    setSessionsAccess((pending) => {
-      pending?.resolve(allowed);
-      return null;
-    });
-  }, []);
+  const settleSessionsAccess = useCallback(
+    (allowed: boolean) => {
+      if (!allowed) reportFrameError("consent_declined", "sessions_read");
+      setSessionsAccess((pending) => {
+        pending?.resolve(allowed);
+        return null;
+      });
+    },
+    [reportFrameError],
+  );
 
   const connect = useCallback(
     (frameWindow: Window) => {
@@ -898,10 +925,16 @@ export function SpaceFrame({
         onSelection: preview ? undefined : showSelection,
         listSessions: preview ? undefined : listSessions,
         pendingInput: preview ? undefined : { read: readPendingInput, show: showPendingInput },
-        onRevisionChanged: () => latestRef.current.onRevisionChanged(),
+        onRevisionChanged: () => {
+          reportFrameError("revision_changed", "REVISION_CHANGED");
+          latestRef.current.onRevisionChanged();
+        },
+        onRpcFailed: (code) =>
+          reportFrameError("rpc_failed", SPACE_ERROR_CODES.has(code) ? code : "other"),
         onClosed: (reason) => {
           if (reason === "protocol_violations") {
             setClosedReason("protocol_violations");
+            reportFrameError("protocol_violations", "protocol_violations");
           }
         },
       });
@@ -925,6 +958,7 @@ export function SpaceFrame({
       preview,
       previewRpc,
       readPendingInput,
+      reportFrameError,
       requestAction,
       showPendingInput,
       showSelection,
@@ -948,6 +982,11 @@ export function SpaceFrame({
         stopLeavingFrame();
         return;
       }
+      if (isFrameErrorReportFor(data, mount)) {
+        // Only enumerated values pass; the reporter checks them and the throttle.
+        if (!preview) reporterRef.current?.report(data.category, data.detail);
+        return;
+      }
       if (handshakeDoneRef.current || !isHelloFor(data, mount.frameId, mount.nonce)) {
         return;
       }
@@ -959,7 +998,7 @@ export function SpaceFrame({
       pendingHelloRef.current = undefined;
       connect(frameWindow);
     },
-    [connect, mount, stopLeavingFrame],
+    [connect, mount, preview, stopLeavingFrame],
   );
 
   const handleFrameLoad = useCallback(
@@ -988,13 +1027,33 @@ export function SpaceFrame({
     });
   }, [appId, preview]);
 
-  // A new mount is a new document: start its handshake from scratch.
+  // A new mount is a new document: start its handshake from scratch, with its own reports.
   useEffect(() => {
     handshakeDoneRef.current = false;
     loadsRef.current = 0;
     frameWindowRef.current = HostFrame ? null : (iframeRef.current?.contentWindow ?? null);
     pendingHelloRef.current = undefined;
-  }, [HostFrame, mount]);
+    // A preview's frame reports nothing: its space is a template's, not a viewer's.
+    reporterRef.current = preview
+      ? null
+      : createFrameErrorReporter({
+          send: ({ category, detail }) => {
+            void reportSpaceFrameError(latestRef.current.app.id, {
+              category,
+              ...(detail !== undefined ? { detail } : {}),
+            }).catch(() => undefined);
+          },
+        });
+  }, [HostFrame, mount, preview]);
+
+  // A document whose hello never arrives within the connect budget: its SDK did not connect.
+  useEffect(() => {
+    if (preview) return undefined;
+    const timer = window.setTimeout(() => {
+      if (!handshakeDoneRef.current) reportFrameError("connect_timeout");
+    }, SPACE_LIMITS.connectTimeoutMs);
+    return () => window.clearTimeout(timer);
+  }, [mount, preview, reportFrameError]);
 
   // The default frame's messages; a host frame reports its own through `onMessage`.
   useEffect(() => {
@@ -1058,6 +1117,11 @@ export function SpaceFrame({
           onReply={() => quoteSelection("reply")}
           onAskInSideChat={() => quoteSelection("side_chat")}
           onAddComment={onAddComment && selection ? () => onAddComment(selection) : undefined}
+          note={
+            selection !== null && selection.text.length >= SELECTION_TEXT_LIMIT
+              ? "Quoted up to 4,000 characters; the end of a longer selection is left out."
+              : undefined
+          }
         />
       )}
       {closedReason === "protocol_violations" && (
@@ -1109,6 +1173,8 @@ export function SpaceFrame({
               ref={iframeRef}
               id={mount.frameId}
               title={title}
+              // A preview's frame is not a tab stop, so Tab moves on from the dialog's controls.
+              tabIndex={preview ? -1 : undefined}
               sandbox={SPACE_FRAME_SANDBOX}
               allow=""
               referrerPolicy="no-referrer"
@@ -1147,10 +1213,19 @@ export function SpaceFrame({
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => settleSessionsAccess(false)}>
+            <Button
+              variant="outline"
+              componentId="spaces.sessions_access.decline"
+              onClick={() => settleSessionsAccess(false)}
+            >
               Don’t allow
             </Button>
-            <Button onClick={() => settleSessionsAccess(true)}>Allow</Button>
+            <Button
+              componentId="spaces.sessions_access.allow"
+              onClick={() => settleSessionsAccess(true)}
+            >
+              Allow
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

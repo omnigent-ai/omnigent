@@ -64,11 +64,8 @@ the header menu), and each place is a separate entry point.
   marked, so a just-archived session leads the list; Find a session by name
   (⌘⌥S / Ctrl+Alt+S) lists active sessions only. Results show project and parent
   session breadcrumbs when available, including when the parent did not match
-  the search. Desktop and mobile search use the same context. With the tabs
-  sidebar on a desktop window, ⌘K's **Search in Sessions…** opens Go to File on
-  its **Sessions** tab, with or without an open session: the same search, with a
-  preview of the matching message beside the list; a failed search or page
-  shows with Retry. Ctrl-N and Ctrl-P step the palette's rows as the arrows do,
+  the search. Desktop and mobile search use the same context. Ctrl-N and Ctrl-P
+  step the palette's rows as the arrows do,
   in the Windows and Linux desktop app too: its menu's New Session accelerator
   yields Ctrl+N while the palette has focus (see `composer.md`'s new-session
   hotkey).
@@ -85,6 +82,10 @@ the header menu), and each place is a separate entry point.
   corners** still turns the floating off on a device). On touch devices, and for
   **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
   workspace API off, the picker says why the page won't show.
+  **Terminal theme colors** (`terminal_theme_colors`) gives terminal panes, split
+  panes and terminal-styled shell output the active theme's colors, custom themes
+  included, following theme changes without reconnecting; Off keeps the fixed
+  terminal palette.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
@@ -152,6 +153,17 @@ the header menu), and each place is a separate entry point.
   hands the chord over.
   The classic layout, a phone and a grid route don't offer them
   (`web/src/shell/AppShell.workspaceSidebarV2.test.tsx`,
+  `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
+- `workspace-tab-switch-app`: with the tabs sidebar (`workspace_sidebar_v2`), a
+  tab's right-click menu offers **Switch app**, and ⌘K offers **Switch app in
+  workspace tab** for the selected tab. It closes the tab as Close does and shows
+  a New tab in its spot; **Reopen closed tab** brings the tab back at its old
+  index, as after any close, with the New tab beside it. Pinned tabs, tabs bound
+  to a shell, web page, side chat or agent, New tabs, and every tab of a sidebar
+  that holds as many tabs as it can have no menu row; ⌘K shows them disabled with
+  why (`web/src/shell/workspaceCommands/model.test.ts`,
+  `web/src/shell/workspaceTabs/workspaceTabsStore.test.ts`,
+  `web/src/shell/workspaceSidebar/WorkspaceSidebarFrame.test.tsx`,
   `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
 - `palette-project-commands`: with `quick_pick_palette` on, ⌘K lists the project
   in view's folder actions under **Project**, each naming it: New session in it,
@@ -352,6 +364,9 @@ the header menu), and each place is a separate entry point.
   Closing the dialog mid-clone keeps the clone running: a toast reports it
   (with **Open** on success), and reopening the dialog shows it again.
   Dismissing that toast stops tracking the clone, so a new one can start.
+  A fork bound to another host or directory than its source tells its native
+  agent at launch that the source's uncommitted and local-only files stayed
+  behind, so it doesn't debug their absence.
 - `fork-custom-agent`: switch to one of your custom agents (installed, imported,
   or discovered from an existing session), as well as to a built-in agent; the
   fork uses the chosen agent.
@@ -545,8 +560,8 @@ the header menu), and each place is a separate entry point.
   burndown** approves the plan and starts the loop. **See an example** opens
   read-only sample data and **Leave example** returns to
   the picker. The person answers blocked bugs, approves behavior changes and
-  issue comments, and decides whether to merge. **Pick a different queue**
-  discards a pre-start queue after confirmation. **Pause**, **Resume**, and
+  issue comments, and decides whether to merge. **Delete this queue**
+  deletes a pre-start queue after confirmation. **Pause**, **Resume**, and
   **Stop** control the queue and its schedules; **Check for issues now** requests
   a check without waiting for the next scheduled pass. A copied running queue
   offers **Resume** to adopt it locally without controlling the original; a
@@ -1365,6 +1380,10 @@ feature overrides cannot enable unavailable ticket routes.
   `web/src/shell/FeatureFlagsPicker.test.tsx`, `web/src/shell/CommandPalette.test.tsx`,
   and `web/src/shell/ChatHeader.test.tsx`; storage and server gating are covered
   in `web/src/lib/uiFeatureOverrides.test.ts` and `tests/server/test_ui_feature_overrides.py`.
+  **Terminal theme colors**, on and off:
+  `tests/e2e_ui/sessions/test_terminal_theme.py` (`test_terminal_follows_a_custom_theme_and_changes_with_it`,
+  `test_terminal_keeps_its_fixed_colors_with_terminal_theme_colors_off`), with unit coverage in
+  `web/src/components/theme/useTerminalIsDark.test.ts` and `web/src/lib/terminalPalette.test.ts`.
   Manually: enable the preview from the old palette, choose an override in
   QuickPick, then use the amber header flag to restore Automatic. Each changed
   choice reloads; selecting the current choice returns without reloading.

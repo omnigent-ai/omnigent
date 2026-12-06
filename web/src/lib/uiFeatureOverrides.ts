@@ -76,6 +76,11 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     label: "Pull Requests v2",
     description: "Open pull requests on the new page and list, in the workspace sidebar's tabs.",
   },
+  {
+    feature: "terminal_theme_colors",
+    label: "Terminal theme colors",
+    description: "Color terminal panes from the active theme, including custom themes.",
+  },
 ];
 
 /**

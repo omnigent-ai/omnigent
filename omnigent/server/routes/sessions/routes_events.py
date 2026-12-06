@@ -197,8 +197,10 @@ from omnigent.server.routes._sessions.common import (
     _intentional_stop_sessions,
     _interrupt_fenced_sessions,
     _logger,
+    _next_status_intake,
     _pushed_model_options_cache,
     _session_active_response_cache,
+    _session_last_applied_intake,
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
@@ -2945,6 +2947,8 @@ def register_events_routes(
                 )
             return {"queued": False}
         if body.type in (_EXTERNAL_SESSION_STATUS_TYPE, _SUBAGENT_STATUS_TYPE):
+            status_intake = _next_status_intake()
+            status_at_intake = _session_status_cache.get(session_id)
             status = body.data.get("status")
             if body.type == _SUBAGENT_STATUS_TYPE:
                 if body.data.get("idle") is not True:
@@ -3006,6 +3010,7 @@ def register_events_routes(
                     session_id,
                     "idle",
                     None,
+                    status_intake=status_intake,
                     response_id=response_id,
                     background_task_count=bg_count,
                     background_tasks=bg_tasks,
@@ -3145,6 +3150,8 @@ def register_events_routes(
                 status,
                 status_error,
                 turn_completed=turn_completed,
+                status_intake=status_intake,
+                status_at_intake=status_at_intake,
                 failure_origin="external_session_status",
                 failure_intake=failure_intake,
                 failure_context=data.get("failure_context"),

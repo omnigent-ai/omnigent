@@ -739,13 +739,10 @@ class ManagedStartupInputs:
                     head = next((item for item in items if item.status != "failed"), None)
                     if head is None:
                         await self._finish(session_id)
-                        # Stop taking wakes before the last look, so an input saved
-                        # after it starts a new task instead of waking this one.
-                        if self._drains.get(key, (None, None))[1] is wake:
-                            self._drains.pop(key)
-                        if key in self._drains or not await self.has_undelivered(session_id):
+                        # Stay registered so shutdown can join this task. An input
+                        # saved after the last read wakes it for another pass.
+                        if not await self.has_undelivered(session_id) and not wake.is_set():
                             return
-                        self._drains[key] = (task, wake)
                         continue
                     if head.status == "in_progress" and key not in self._deliveries:
                         await self._deliver(app, session_id, head)

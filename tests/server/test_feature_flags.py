@@ -78,6 +78,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
         "factory": False,
+        "terminal_theme_colors": False,
     }
 
 
@@ -278,6 +279,16 @@ def test_pull_requests_v2_is_opt_in_and_does_not_follow_workspace_sidebar_v2() -
 
     assert flags.enabled(Feature.PULL_REQUESTS_V2)
     assert flags.frontend_dict()["pull_requests_v2"] is True
+
+
+def test_terminal_theme_colors_is_an_opt_in_frontend_feature() -> None:
+    assert not resolve_feature_flags({}).enabled(Feature.TERMINAL_THEME_COLORS)
+    assert resolve_feature_flags({}).frontend_dict()["terminal_theme_colors"] is False
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "terminal_theme_colors"})
+
+    assert flags.enabled(Feature.TERMINAL_THEME_COLORS)
+    assert flags.frontend_dict()["terminal_theme_colors"] is True
 
 
 def test_shared_session_updates_socket_is_an_opt_in_frontend_feature() -> None:

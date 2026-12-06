@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import threading
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import Connection, Engine, event, select, text
 from sqlalchemy.orm import Session
 
 from omnigent.entities import StoredFile
@@ -18,6 +18,41 @@ from omnigent.factory.file_lifecycle import FactoryFileLifecycle, scope
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore, merge_file_metadata
 from tests._helpers.factory_files import file_lifecycle_project, register_file
+from tests._helpers.polling import poll_until
+
+
+def _backend_id(connection: Connection) -> int:
+    query = (
+        "SELECT pg_backend_pid()"
+        if connection.dialect.name == "postgresql"
+        else "SELECT CONNECTION_ID()"
+    )
+    return int(connection.exec_driver_sql(query).scalar_one())
+
+
+def _wait_for_database_lock(
+    engine: Engine, backend: dict[str, int], contender: Future[Any]
+) -> None:
+    query = (
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = :pid AND NOT granted)"
+        if engine.dialect.name == "postgresql"
+        else "SELECT EXISTS (SELECT 1 FROM information_schema.innodb_trx "
+        "WHERE trx_mysql_thread_id = :pid AND trx_state = 'LOCK WAIT')"
+    )
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as observer:
+
+        def waiting() -> bool:
+            if "pid" in backend and observer.execute(text(query), backend).scalar_one():
+                return True
+            assert not contender.done(), (
+                "no contention: contender finished without waiting on a lock"
+            )
+            return False
+
+        try:
+            poll_until(waiting, timeout_s=5, interval_s=0.01)
+        except AssertionError as exc:
+            raise AssertionError("no contention: no database lock wait was observed") from exc
 
 
 @pytest.fixture
@@ -28,6 +63,7 @@ def lifecycle(
 
 
 def test_project_marker_waits_for_guarded_metadata_commit(lifecycle: Any) -> None:
+    """Critical data safety: the deletion marker waits for guarded metadata to commit."""
     service, files, blobs, project = lifecycle
     active = register_file(service, project)
     service.publish(project, active.id, b"notes", blobs)
@@ -82,6 +118,7 @@ def test_active_move_does_not_invert_publication_lock(
     monkeypatch: pytest.MonkeyPatch,
     transition: str,
 ) -> None:
+    """Critical concurrency grid: active moves do not invert the publication lock order."""
     service, files, blobs, project = lifecycle
     if files._engine.dialect.name == "sqlite":
         pytest.skip("Requires independent row locks; SQLite uses a database writer reservation")
@@ -176,6 +213,7 @@ def test_folder_duplicate_savepoint_keeps_later_ancestors(
     lifecycle: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Critical data safety: a duplicate folder savepoint preserves later ancestors."""
     from types import SimpleNamespace
 
     from omnigent.db.db_models import SqlFile
@@ -215,6 +253,7 @@ def test_drain_and_recovery_wait_for_publication_then_recheck_state(
     monkeypatch: pytest.MonkeyPatch,
     cleanup: str,
 ) -> None:
+    """Critical property: drain and recovery wait for publication then recheck state."""
     service, files, blobs, project = lifecycle
     now = file_lifecycle.now_epoch()
     with monkeypatch.context() as clock:
@@ -235,12 +274,34 @@ def test_drain_and_recovery_wait_for_publication_then_recheck_state(
     other = FactoryFileLifecycle(SqlAlchemyFileStore(db_uri), db_uri)
 
     delete_thread: int | None = None
+    publish_thread: int | None = None
+    publication_read = threading.Event()
+    contender_backend: dict[str, int] = {}
+
+    def publish() -> StoredFile:
+        nonlocal publish_thread
+        publish_thread = threading.get_ident()
+        return service.publish(project, pending.id, b"notes", blobs)
+
+    def after_sql(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if (
+            threading.get_ident() == publish_thread
+            and statement.lstrip().startswith("SELECT")
+            and "FROM files" in statement
+        ):
+            publication_read.set()
 
     def before_sql(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
         if threading.get_ident() == delete_thread and (
             statement == "BEGIN IMMEDIATE"
-            or ("FROM files" in statement and "FOR UPDATE" in statement)
+            or (
+                statement.lstrip().startswith("SELECT")
+                and "FROM files" in statement
+                and "files.filename" in statement
+            )
         ):
+            if files._engine.dialect.name in {"postgresql", "mysql"}:
+                contender_backend["pid"] = _backend_id(_conn)
             deleting.set()
 
     def drain() -> bool:
@@ -252,16 +313,21 @@ def test_drain_and_recovery_wait_for_publication_then_recheck_state(
         return other.drain(project, blobs, max_batches=3, batch_size=1)
 
     event.listen(files._engine, "before_cursor_execute", before_sql)
+    event.listen(files._engine, "after_cursor_execute", after_sql)
 
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            published = pool.submit(service.publish, project, pending.id, b"notes", blobs)
+            published = pool.submit(publish)
             try:
                 assert entered.wait(10)
+                assert publication_read.wait(10)
                 removed = pool.submit(drain)
                 assert deleting.wait(10)
-                with pytest.raises(TimeoutError):
-                    removed.result(timeout=0.2)
+                if files._engine.dialect.name in {"postgresql", "mysql"}:
+                    _wait_for_database_lock(files._engine, contender_backend, removed)
+                else:
+                    with pytest.raises(TimeoutError):
+                        removed.result(timeout=0.2)
             finally:
                 release.set()
             try:
@@ -271,6 +337,7 @@ def test_drain_and_recovery_wait_for_publication_then_recheck_state(
             assert removed.result(timeout=10)
     finally:
         event.remove(files._engine, "before_cursor_execute", before_sql)
+        event.remove(files._engine, "after_cursor_execute", after_sql)
     if cleanup == "recover":
         assert files.get(pending.id, session_id=scope(project)) is not None
         assert blobs.get(pending.id) == b"notes"
@@ -278,3 +345,159 @@ def test_drain_and_recovery_wait_for_publication_then_recheck_state(
         assert files.get(pending.id) is None and not blobs.exists(pending.id)
         with pytest.raises(OmnigentError, match="being removed"):
             register_file(service, project)
+
+
+def test_publication_rechecks_a_committed_deletion_marker(lifecycle: Any) -> None:
+    """Critical data safety: a committed deletion marker fences a waiting publication."""
+    service, files, blobs, project = lifecycle
+    if files._engine.dialect.name not in {"postgresql", "mysql"}:
+        pytest.skip("Requires PostgreSQL or MySQL row-lock semantics")
+    pending = register_file(service, project)
+    entered, put_allowed = threading.Event(), threading.Event()
+    marker_read, commit_allowed = threading.Event(), threading.Event()
+    marker_thread: int | None = None
+    publisher_thread: int | None = None
+    publisher_backend: dict[str, int] = {}
+
+    class PausedStorage(LocalArtifactStore):
+        def put(self, key: str, content: bytes) -> None:
+            entered.set()
+            assert put_allowed.wait(10)
+            super().put(key, content)
+
+    def after_sql(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if (
+            threading.get_ident() == marker_thread
+            and statement.lstrip().startswith("SELECT")
+            and "FROM projects" in statement
+        ):
+            marker_read.set()
+            assert commit_allowed.wait(10)
+
+    def before_sql(connection: Connection, _cursor: Any, statement: str, *_args: Any) -> None:
+        if (
+            threading.get_ident() == publisher_thread
+            and statement.lstrip().startswith("SELECT")
+            and "FROM projects" in statement
+        ):
+            publisher_backend["pid"] = _backend_id(connection)
+
+    def publish() -> StoredFile:
+        nonlocal publisher_thread
+        publisher_thread = threading.get_ident()
+        return service.publish(
+            project, pending.id, b"notes", PausedStorage(blobs.storage_location)
+        )
+
+    def mark() -> None:
+        nonlocal marker_thread
+        marker_thread = threading.get_ident()
+        service.mark_project_deleting(project)
+
+    event.listen(files._engine, "before_cursor_execute", before_sql)
+    event.listen(files._engine, "after_cursor_execute", after_sql)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            publishing = pool.submit(publish)
+            try:
+                assert entered.wait(10)
+                marking = pool.submit(mark)
+                assert marker_read.wait(10)
+                put_allowed.set()
+                _wait_for_database_lock(files._engine, publisher_backend, publishing)
+            finally:
+                put_allowed.set()
+                commit_allowed.set()
+            marking.result(timeout=10)
+            with pytest.raises(OmnigentError, match="being removed"):
+                publishing.result(timeout=10)
+    finally:
+        event.remove(files._engine, "before_cursor_execute", before_sql)
+        event.remove(files._engine, "after_cursor_execute", after_sql)
+    assert files.get(pending.id).session_id == scope(project, "pending")
+    assert blobs.get(pending.id) == b"notes"
+    assert service.drain(project, blobs, max_batches=2, batch_size=1)
+    assert files.get(pending.id) is None and not blobs.exists(pending.id)
+
+
+@pytest.mark.parametrize("operation", ["marker", "delete", "failed_delete"])
+def test_cleanup_reserves_its_row_until_commit_or_rollback(lifecycle: Any, operation: str) -> None:
+    """Critical dialect grid: cleanup reserves its durable retry row through external I/O."""
+    from omnigent.db.db_models import SqlFile, SqlProject, current_workspace_id
+    from omnigent.factory.file_lifecycle import FILES_DELETING
+    from omnigent.stores.project_store import FACTORY_CONFIG_KEY
+    from omnigent.stores.project_store.sqlalchemy_store import decode_config
+
+    service, files, blobs, project = lifecycle
+    if files._engine.dialect.name not in {"postgresql", "mysql"}:
+        pytest.skip("Requires PostgreSQL or MySQL row-lock semantics")
+    pending = register_file(service, project)
+    service.publish(project, pending.id, b"notes", blobs)
+    service.queue_delete(project, pending.id)
+    entered, release = threading.Event(), threading.Event()
+    worker_thread: int | None = None
+    contender_backend: dict[str, int] = {}
+
+    class PausedStorage(LocalArtifactStore):
+        def delete(self, key: str) -> None:
+            entered.set()
+            assert release.wait(10)
+            if operation == "failed_delete":
+                raise OSError("storage unavailable")
+            super().delete(key)
+
+    def after_sql(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if (
+            threading.get_ident() == worker_thread
+            and statement.lstrip().startswith("SELECT")
+            and "FROM projects" in statement
+        ):
+            entered.set()
+            assert release.wait(10)
+
+    def cleanup() -> Any:
+        nonlocal worker_thread
+        worker_thread = threading.get_ident()
+        if operation == "marker":
+            return service.mark_project_deleting(project)
+        return service.finish_delete(project, pending.id, PausedStorage(blobs.storage_location))
+
+    def contend() -> None:
+        model, row_id = (SqlProject, project) if operation == "marker" else (SqlFile, pending.id)
+        with Session(files._engine) as contender:
+            contender_backend["pid"] = _backend_id(contender.connection())
+            contender.execute(
+                select(model)
+                .where(model.workspace_id == current_workspace_id(), model.id == row_id)
+                .with_for_update()
+            ).scalar_one_or_none()
+
+    if operation == "marker":
+        event.listen(files._engine, "after_cursor_execute", after_sql)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cleaning = pool.submit(cleanup)
+            try:
+                assert entered.wait(10)
+                contending = pool.submit(contend)
+                _wait_for_database_lock(files._engine, contender_backend, contending)
+            finally:
+                release.set()
+            contending.result(timeout=10)
+            if operation == "failed_delete":
+                with pytest.raises(OSError, match="storage unavailable"):
+                    cleaning.result(timeout=10)
+            else:
+                cleaning.result(timeout=10)
+    finally:
+        if operation == "marker":
+            event.remove(files._engine, "after_cursor_execute", after_sql)
+    if operation == "marker":
+        with Session(files._engine) as session:
+            row = session.get(SqlProject, (current_workspace_id(), project))
+            assert decode_config(row.config)[FACTORY_CONFIG_KEY][FILES_DELETING]
+    if operation != "delete":
+        assert files.get(pending.id).session_id == scope(project, "deleting")
+        assert blobs.get(pending.id) == b"notes"
+        assert service.finish_delete(project, pending.id, blobs)
+    assert files.get(pending.id) is None and not blobs.exists(pending.id)
