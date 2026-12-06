@@ -253,7 +253,9 @@ def test_list_cursor_cli_model_options_runs_configured_binary(
 
     monkeypatch.setattr(cursor_native.subprocess, "run", run)
 
-    models = cursor_native.list_cursor_cli_model_options(env={"HOME": "/tmp/home"}, timeout_s=3.0)
+    models = cursor_native.list_cursor_cli_model_options(
+        env={"HOME": "/tmp/home", "CURSOR_CONFIG_DIR": "/tmp/session/cursor-config"}, timeout_s=3.0
+    )
 
     assert models[0]["id"] == "auto"
     assert calls == [
@@ -263,7 +265,7 @@ def test_list_cursor_cli_model_options_runs_configured_binary(
             "capture_output": True,
             "text": True,
             "timeout": 3.0,
-            "env": {"HOME": "/tmp/home"},
+            "env": {"HOME": "/tmp/home", "CURSOR_CONFIG_DIR": "/tmp/session/cursor-config"},
         }
     ]
 

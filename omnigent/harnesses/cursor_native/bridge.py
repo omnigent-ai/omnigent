@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -335,6 +336,7 @@ def write_mcp_config(
     bridge_dir: Path,
     *,
     python_executable: str | None = None,
+    config_dir: Path | None = None,
 ) -> Path:
     """Write the workspace-scoped Cursor MCP config for Omnigent tools.
 
@@ -365,7 +367,7 @@ def write_mcp_config(
     tmp.write_text(json.dumps(existing, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, path)
     enable_mcp_for_workspace(workspace)
-    allow_mcp_tools_in_cli_config()
+    allow_mcp_tools_in_cli_config(config_dir)
     return path
 
 
@@ -469,7 +471,9 @@ def write_hooks_config(
     return path
 
 
-def approve_mcp_server_for_workspace(workspace: Path) -> None:
+def approve_mcp_server_for_workspace(
+    workspace: Path, *, env: Mapping[str, str] | None = None
+) -> None:
     """Approve the workspace-scoped Omnigent MCP server in Cursor's state.
 
     Cursor stores per-workspace MCP approvals using a private hash of the
@@ -482,10 +486,11 @@ def approve_mcp_server_for_workspace(workspace: Path) -> None:
     try:
         from omnigent.harnesses.cursor_native.main import resolve_cursor_executable
 
-        cursor = resolve_cursor_executable()
+        cursor = resolve_cursor_executable(env=env)
         subprocess.run(
             [cursor, "mcp", "enable", _MCP_SERVER_NAME],
             cwd=workspace,
+            env=dict(env) if env is not None else None,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -518,9 +523,12 @@ def enable_mcp_for_workspace(workspace: Path) -> None:
     os.replace(tmp, disabled_path)
 
 
-def allow_mcp_tools_in_cli_config() -> None:
+def allow_mcp_tools_in_cli_config(config_dir: Path | None = None) -> None:
     """Allow Omnigent MCP tool calls in Cursor's CLI permission config."""
-    path = Path.home() / ".cursor" / "cli-config.json"
+    from omnigent.harnesses.cursor_native.config import cursor_config_dir
+    from omnigent.install_ledger import atomic_write_json
+
+    path = (config_dir if config_dir is not None else cursor_config_dir()) / "cli-config.json"
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -539,9 +547,7 @@ def allow_mcp_tools_in_cli_config() -> None:
         if entry not in existing:
             allow.append(entry)
             existing.add(entry)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_json(path, config)
 
 
 def write_tmux_target(
@@ -845,6 +851,7 @@ def inject_model_command(
     *,
     model: str,
     expected_display_name: str | None = None,
+    env: Mapping[str, str] | None = None,
     timeout_s: float = _TMUX_READY_TIMEOUT_S,
 ) -> None:
     """Switch the live Cursor model by driving the TUI ``/model`` picker.
@@ -875,7 +882,7 @@ def inject_model_command(
         try:
             expected_display_name = next(
                 option["displayName"]
-                for option in _live_cursor_model_options()
+                for option in _live_cursor_model_options(env=env)
                 if option.get("id") == model
             )
         except (click.ClickException, OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -941,11 +948,11 @@ def inject_model_command(
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
 
 
-def _live_cursor_model_options() -> list[CursorModelOption]:
+def _live_cursor_model_options(*, env: Mapping[str, str] | None = None) -> list[CursorModelOption]:
     """Read the same live catalog that supplies Cursor's Web picker."""
     from omnigent.harnesses.cursor_native.main import list_cursor_cli_model_options
 
-    return list_cursor_cli_model_options()
+    return list_cursor_cli_model_options(env=env)
 
 
 def _picker_highlighted_row(pane: str) -> str | None:
