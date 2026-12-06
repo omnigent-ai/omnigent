@@ -32,6 +32,7 @@ function installBridge(overrides: Record<string, unknown> = {}) {
     browserDisableDesignMode: vi.fn().mockResolvedValue({ ok: true }),
     browserDesignTools: vi.fn().mockResolvedValue({ ok: true }),
     onBrowserDesignToolsEvent: vi.fn().mockReturnValue(unsubscribe),
+    browserDesignToolsLiveEdit: true,
     ...overrides,
   };
 }
@@ -60,7 +61,7 @@ afterEach(() => {
 });
 
 describe("BrowserPane design tools", () => {
-  it("offers Annotate and Draw instead of design mode where the shell has them", async () => {
+  it("offers Annotate, Draw and Live Edit instead of design mode where the shell has them", async () => {
     installBridge();
     render(<BrowserPane conversationId="conv_dt1" />);
     const tools = await screen.findByRole("group", { name: "Design tools" });
@@ -68,8 +69,19 @@ describe("BrowserPane design tools", () => {
       within(tools)
         .getAllByRole("button")
         .map((button) => button.getAttribute("aria-label")),
-    ).toEqual(["Annotate an element", "Draw on the page"]);
+    ).toEqual(["Annotate an element", "Draw on the page", "Live Edit text"]);
     expect(screen.queryByRole("button", { name: /design mode/i })).toBeNull();
+  });
+
+  it("keeps Annotate and Draw, without Live Edit, in a shell that lacks it", async () => {
+    installBridge({ browserDesignToolsLiveEdit: undefined });
+    render(<BrowserPane conversationId="conv_dt1b" />);
+    const tools = await screen.findByRole("group", { name: "Design tools" });
+    expect(
+      within(tools)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label")),
+    ).toEqual(["Annotate an element", "Draw on the page"]);
   });
 
   it("keeps design mode in a shell without the tools", async () => {

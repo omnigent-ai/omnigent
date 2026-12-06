@@ -77,6 +77,8 @@ const designTools =
     ? {}
     : {
         browserDesignTools: (args) => ipcRenderer.invoke("omnigent:browser-design-tools", args),
+        // Live Edit's page operations: a shell without them still has Annotate and Draw.
+        browserDesignToolsLiveEdit: true,
         /** Main ended a view's opening (its page went): `{ viewId, type: "ended", session, reason }`. */
         onBrowserDesignToolsEvent: (callback) => {
           const listener = (_event, payload) => callback(payload);
