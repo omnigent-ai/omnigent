@@ -1131,8 +1131,12 @@ def test_claude_code_managed_mcp_presence_counts_unparseable_file(tmp_path, monk
         ("managed-settings.d/10-lock.json", {"allowManagedPermissionRulesOnly": True}, True),
         # Claude Code applies the lock for a mistyped value too.
         ("managed-settings.json", {"allowManagedPermissionRulesOnly": "yes"}, True),
+        ("managed-settings.json", {"allowManagedPermissionRulesOnly": 0}, True),
+        ("managed-settings.json", {"allowManagedPermissionRulesOnly": 0.0}, True),
+        ("managed-settings.json", {"allowManagedPermissionRulesOnly": None}, False),
         ("managed-settings.json", {"allowManagedPermissionRulesOnly": False}, False),
         ("managed-settings.json", {"allowManagedPermissionRulesOnly": "false"}, False),
+        ("managed-settings.d/.10-lock.json", {"allowManagedPermissionRulesOnly": True}, False),
         ("managed-settings.json", {"permissions": {"allow": ["Bash"]}}, False),
         ("managed-settings.json", "not json", False),
     ],
