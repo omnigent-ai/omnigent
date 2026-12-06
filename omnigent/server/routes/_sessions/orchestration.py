@@ -14421,7 +14421,7 @@ async def _create_session_from_existing_agent(
                 conv.id,
                 sandbox_profile,
                 conversation_store,
-                **({"run_delete_hooks": False} if role_session is not None else {}),
+                **({"cleanup_on_failure": False} if role_session is not None else {}),
             )
             if (
                 role_session is None
@@ -14465,7 +14465,7 @@ async def _create_session_from_existing_agent(
             try:
                 if role_session is not None:
                     await conversation_store.delete_conversation(
-                        persisted.id, run_delete_hooks=False
+                        persisted.id, run_delete_hooks=False, retain_id_until_cleanup=True
                     )
                 else:
                     await conversation_store.delete_conversation(persisted.id)

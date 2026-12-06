@@ -415,6 +415,7 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         "live",
         "deleted",
         "deleted-store",
+        "deleted-racing-start",
         "deleted-subtree",
         "deleted-off",
         "deleted-project-off",
@@ -482,6 +483,18 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 with recorded_statements(db_uri) as deletion_queries:
                     deleted = await off.delete(f"/v1/sessions/{claimed}", headers=HEADERS)
                 assert deleted.status_code == 200, deleted.text
+                if state == "deleted-off":
+                    ap_delete = next(
+                        i
+                        for i, sql in enumerate(deletion_queries)
+                        if "delete from conversations where" in sql.lower()
+                    )
+                    metadata_delete = next(
+                        i
+                        for i, sql in enumerate(deletion_queries)
+                        if "delete from omnigent_conversation_metadata where" in sql.lower()
+                    )
+                    assert ap_delete < metadata_delete
                 assert state == "deleted-project-off" or not [
                     sql
                     for sql in deletion_queries
@@ -497,6 +510,50 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 ]
                 assert (
                     identities.get_identity(project_id, identity_id).active_session_id == claimed
+                )
+                return
+            if state == "deleted-racing-start":
+                from omnigent.db.query_context import current_query_name
+
+                store = first._transport.app.state.factory.conversation_store
+                paused, release_delete = threading.Event(), threading.Event()
+
+                def after_row_delete(_session: Any) -> None:
+                    if not paused.is_set() and (current_query_name() or "").endswith(
+                        ".delete_conversation_rows"
+                    ):
+                        paused.set()
+                        assert release_delete.wait(10)
+
+                # A public delete and a second replica must not damage a returned replacement.
+                sa.event.listen(sa.orm.Session, "after_commit", after_row_delete)
+                deleting = asyncio.create_task(
+                    asyncio.to_thread(lambda: asyncio.run(store.delete_conversation(claimed)))
+                )
+                try:
+                    assert await asyncio.to_thread(paused.wait, 10)
+                    if store.get_conversation(claimed) is None:
+                        restarted = await _start(second, project_id, identity_id)
+                        release_delete.set()
+                    else:
+                        restarting = asyncio.create_task(_start(second, project_id, identity_id))
+                        release_delete.set()
+                        restarted = await restarting
+                    assert await deleting
+                finally:
+                    release_delete.set()
+                    await deleting
+                    sa.event.remove(sa.orm.Session, "after_commit", after_row_delete)
+                if restarted.status_code == 503:
+                    restarted = await _start(second, project_id, identity_id)
+                assert restarted.status_code == 200, restarted.text
+                replacement = restarted.json()["session_id"]
+                saved = store.get_conversation(replacement)
+                assert saved is not None and saved.project_id == project_id
+                assert store.get_session_owner(replacement, owner_only=True) == ALICE
+                assert (
+                    identities.get_identity(project_id, identity_id).active_session_id
+                    == replacement
                 )
                 return
             if state == "deleted":
@@ -721,7 +778,7 @@ async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri:
             assert not [sql for sql in statements if "project_identities" in sql.lower()]
 
 
-@pytest.mark.parametrize("interleaving", ["before-insert", "between-reads"])
+@pytest.mark.parametrize("interleaving", ["before-insert", "between-reads", "before-metadata"])
 async def test_public_create_cannot_replace_an_unfinished_role_claim(
     client_for: Any, db_uri: str, interleaving: str
 ) -> None:
@@ -761,6 +818,44 @@ async def test_public_create_cannot_replace_an_unfinished_role_claim(
             inserted.set()
             loop.call_soon_threadsafe(release.set)
             assert finished.wait(10)
+
+    if interleaving == "before-metadata":
+        from concurrent.futures import ThreadPoolExecutor
+
+        other = client_for("factory")
+        gap_responses = []
+
+        def public_after_row_commit(_session: Any) -> None:
+            if not gap_responses and (current_query_name() or "").endswith(".insert_conversation"):
+                # A separate replica enters while the claimed AP row has no filing metadata.
+                gap_responses.append(None)
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    gap_responses[0] = pool.submit(
+                        lambda: asyncio.run(
+                            other.post(
+                                "/v1/sessions",
+                                headers=HEADERS,
+                                json={
+                                    "project_id": project_id,
+                                    "project_identity_id": identity_id,
+                                },
+                            )
+                        )
+                    ).result(10)
+
+        sa.event.listen(sa.orm.Session, "after_commit", public_after_row_commit)
+        try:
+            release.set()
+            started = await pending
+        finally:
+            sa.event.remove(sa.orm.Session, "after_commit", public_after_row_commit)
+        assert started.status_code == 200, started.text
+        assert gap_responses[0].status_code == 409, gap_responses[0].text
+        assert (
+            app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
+            == claimed
+        )
+        return
 
     if interleaving == "between-reads":
         sa.event.listen(sa.Engine, "after_cursor_execute", insert_after_missing_read)

@@ -81,7 +81,7 @@ async def record_profile(
     snapshot: dict[str, Any] | None,
     conversation_store: ConversationStore,
     *,
-    run_delete_hooks: bool = True,
+    cleanup_on_failure: bool = True,
 ) -> None:
     if snapshot is not None:
         try:
@@ -91,12 +91,8 @@ async def record_profile(
             )
         except Exception:
             try:
-                if run_delete_hooks:
+                if cleanup_on_failure:
                     await conversation_store.delete_conversation(session_id)
-                else:
-                    await conversation_store.delete_conversation(
-                        session_id, run_delete_hooks=False
-                    )
             except Exception:
                 _logger.exception("Failed to remove session after sandbox profile binding failed")
             raise

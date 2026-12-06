@@ -704,6 +704,13 @@ class ConversationStore(ABC):
         self.conversation_storage_location = conversation_storage_location
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
+    def has_stored_conversation(self, conversation_id: str) -> bool:
+        """Whether a database id emitted to delete hooks exists again.
+
+        Stores with a separate public id form override this read at the storage boundary.
+        """
+        return self.get_conversation(conversation_id) is not None
+
     def on_delete(
         self, callback: Callable[[Sequence[DeletedConversation]], None]
     ) -> Callable[[], None]:
@@ -2872,6 +2879,7 @@ class ConversationStore(ABC):
         *,
         preserve_host_binding: str | None = None,
         run_delete_hooks: bool = True,
+        retain_id_until_cleanup: bool = False,
     ) -> bool:
         """
         Delete a conversation and all its items.
@@ -2885,6 +2893,8 @@ class ConversationStore(ABC):
             it is bound to this host, for replacement under the same session id.
         :param run_delete_hooks: Notify registered hooks after deletion. An internal
             create rollback can skip them to preserve its retry state.
+        :param retain_id_until_cleanup: Keep the AP row locked until related records
+            are cleaned up, so failed internal creation cannot damage a same-id retry.
         :returns: ``True`` if the conversation existed,
             ``False`` otherwise.
         """

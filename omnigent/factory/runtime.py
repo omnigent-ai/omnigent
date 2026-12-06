@@ -329,6 +329,8 @@ class FactoryRuntime:
                 project = self.project(project_id)
                 active_projects[project_id] = project is not None and self.project_active(project)
             if active_projects[project_id]:
+                if self._sessions is None or self._sessions.has_stored_conversation(deleted.id):
+                    continue
                 # Core emits database ids; the bounded compare-and-set accepts public ids.
                 self.identities.release_active_session(
                     project_id, identity_id, codec.to_public(deleted.id)
@@ -793,6 +795,8 @@ class FactoryRuntime:
             and pending == "1"
             and now_epoch() - session.created_at < IDENTITY_START_TIMEOUT_SECONDS
         ):
+            if missing_is_conflict:
+                raise IdentitySessionLive(identity.name, identity.active_session_id)
             return None
         if (
             session.archived

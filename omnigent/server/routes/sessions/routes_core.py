@@ -1006,7 +1006,9 @@ def register_core_routes(
         if run_delete_hooks:
             await conversation_store.delete_conversation(session_id)
         else:
-            await conversation_store.delete_conversation(session_id, run_delete_hooks=False)
+            await conversation_store.delete_conversation(
+                session_id, run_delete_hooks=False, retain_id_until_cleanup=True
+            )
 
     async def _undo_unreturned_create(unreturned: _UnreturnedCreate) -> None:
         """Undo what a failed create made: its runner session, session and worktree.
@@ -1054,6 +1056,10 @@ def register_core_routes(
         if unreturned.session_id is None and unreturned.remove_worktree is None:
             return
         await await_cleanup_task(asyncio.create_task(_undo_unreturned_create(unreturned)))
+        if not unreturned.run_delete_hooks:
+            # The internal error can cross two undo scopes; only its creator owns cleanup.
+            unreturned.session_id = None
+            unreturned.remove_worktree = None
 
     @contextlib.asynccontextmanager
     async def _create_undone_on_failure(
