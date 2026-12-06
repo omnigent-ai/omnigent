@@ -570,8 +570,9 @@ async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri:
             assert not [sql for sql in statements if "project_identities" in sql.lower()]
 
 
+@pytest.mark.parametrize("interleaving", ["before-insert", "between-reads"])
 async def test_public_create_cannot_replace_an_unfinished_role_claim(
-    client_for: Any, db_uri: str
+    client_for: Any, db_uri: str, interleaving: str
 ) -> None:
     # A real delayed HTTP crossing exposes the gap between claiming and inserting a session.
     client = client_for("factory")
@@ -579,12 +580,17 @@ async def test_public_create_cannot_replace_an_unfinished_role_claim(
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     internal = create_session_plane_app(app, auth=SharedTokenAuth("role-test-token"))
     entered, release = asyncio.Event(), asyncio.Event()
+    finished, inserted = threading.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
 
     class DelayedPlane(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             entered.set()
             await release.wait()
-            return await httpx.ASGITransport(app=internal).handle_async_request(request)
+            try:
+                return await httpx.ASGITransport(app=internal).handle_async_request(request)
+            finally:
+                finished.set()
 
     app.state.role_sessions = HttpRoleSessions(token="role-test-token", transport=DelayedPlane())
     pending = asyncio.create_task(_start(client, project_id, identity_id))
@@ -592,6 +598,30 @@ async def test_public_create_cannot_replace_an_unfinished_role_claim(
     identity = app.state.factory.identities.get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id is not None
     claimed = identity.active_session_id
+    from omnigent.db.query_context import current_query_name
+
+    def insert_after_missing_read(
+        _conn: Any, _cursor: Any, _sql: str, parameters: Any, *_args: Any
+    ) -> None:
+        # Finish the real internal create after the missing-row query, before its result is read.
+        if (
+            not inserted.is_set()
+            and (current_query_name() or "").endswith(".select_conversation_by_id")
+            and any(
+                value == claimed
+                or (
+                    isinstance(value, (bytes, bytearray, memoryview))
+                    and bytes(value).hex() == claimed
+                )
+                for value in (parameters.values() if isinstance(parameters, dict) else parameters)
+            )
+        ):
+            inserted.set()
+            loop.call_soon_threadsafe(release.set)
+            assert finished.wait(10)
+
+    if interleaving == "between-reads":
+        sa.event.listen(sa.Engine, "after_cursor_execute", insert_after_missing_read)
     try:
         public = await client.post(
             "/v1/sessions",
@@ -602,8 +632,11 @@ async def test_public_create_cannot_replace_an_unfinished_role_claim(
             },
         )
     finally:
+        if interleaving == "between-reads":
+            sa.event.remove(sa.Engine, "after_cursor_execute", insert_after_missing_read)
         release.set()
         started = await pending
+    assert inserted.is_set() == (interleaving == "between-reads")
     assert public.status_code == 409, public.text
     assert started.status_code == 200, started.text
     assert started.json()["session_id"] == claimed
