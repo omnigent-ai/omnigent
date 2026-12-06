@@ -760,10 +760,10 @@ async def test_worktree_sharing_includes_descendants(
     )
 
 
-async def test_windows_sharing_limit_preserves_worktree(
+async def test_windows_sharing_bound_ignores_unrelated_sessions(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A full Windows candidate batch cannot prove that later sessions do not share it."""
+    """Sessions in other directories on the host never keep a Windows worktree."""
     from omnigent.stores.conversation_store import sqlalchemy_store
 
     monkeypatch.setattr(sqlalchemy_store, "_WORKSPACE_SHARER_SCAN_LIMIT", 2)
@@ -771,6 +771,26 @@ async def test_windows_sharing_limit_preserves_worktree(
     for index in range(3):
         _make_worktree_conversation(db_uri, f"C:/unrelated/{index}")
     store = SqlAlchemyConversationStore(db_uri)
+    assert not store.has_other_live_session_in_workspace(
+        host_id=_HOST_ID,
+        workspace="C:/Wörk/Ärger",
+        exclude_conversation_id=mine,
+        include_subdirectories=True,
+    )
+
+
+async def test_windows_sharing_limit_preserves_worktree(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """More real Windows sharers than the bound answer "in use" without the archived check."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_WORKSPACE_SHARER_SCAN_LIMIT", 2)
+    mine = _make_worktree_conversation(db_uri, "C:/Wörk/Ärger")
+    store = SqlAlchemyConversationStore(db_uri)
+    for workspace in (r"c:\wörk\ärger\web", "C:/Wörk/Ärger"):
+        store.update_conversation(_make_worktree_conversation(db_uri, workspace), archived=True)
+    _make_worktree_conversation(db_uri, "C:/unrelated/0")
     assert store.has_other_live_session_in_workspace(
         host_id=_HOST_ID,
         workspace="C:/Wörk/Ärger",
