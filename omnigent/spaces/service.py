@@ -993,16 +993,26 @@ class SpaceService:
         Best effort: the draft is saved already, so a write that keeps losing to another upload
         of the viewer's (a few tries) is logged, and the banner misses that draft only.
         """
+        self._write_pending(space, revision_id)
+
+    def _clear_pending(self, space: Space, revision_id: str) -> None:
+        """Forget the viewer's pending draft once *revision_id*, that draft, is published. A
+        different newer draft stays pending. Best effort, as :meth:`_note_pending`."""
+        self._write_pending(space, revision_id, clear=True)
+
+    def _write_pending(self, space: Space, revision_id: str, *, clear: bool = False) -> None:
         if self._settings(space)["mode"] != "template":
             return
         store = ImmutableDocumentStore(
             self._own(space, writing=True), USER_SESSION_ROOT, limits=_STATE_STORE_LIMITS
         )
-        value = {"revision_id": revision_id}
-        operation_id = "pending-" + _digest([revision_id])
+        value = {"revision_id": None if clear else revision_id}
+        operation_id = ("pending-cleared-" if clear else "pending-") + _digest([revision_id])
         for _ in range(_PENDING_ATTEMPTS):
             try:
                 current = store.get("pending", "current")
+                if clear and (current is None or current.value.get("revision_id") != revision_id):
+                    return
                 if current is None:
                     store.create("pending", "current", value, operation_id, self.viewer.user_id)
                 else:
@@ -1019,13 +1029,13 @@ class SpaceService:
                 continue  # Another upload wrote it first: read it again.
             except (StoreError, OSError):
                 break
-        _log.warning("could not record a template's pending draft", exc_info=True)
+        _log.warning("could not update a template's pending draft", exc_info=True)
 
     def _pending_revision(self, space: Space, permissions: SpacePermissions) -> str | None:
         """The viewer's newest draft of a template they may publish, while it is unpublished;
         ``None`` otherwise, so a space's response reads the same for everyone else. Publishing
-        copies a revision into ``code/revisions/`` for good, so one ever published, even an older
-        one republished, is not pending."""
+        clears it (:meth:`_clear_pending`), so an older revision republished later doesn't bring
+        it back."""
         if not permissions.publish or self._settings(space)["mode"] != "template":
             return None
         current = ImmutableDocumentStore(
@@ -1034,11 +1044,6 @@ class SpaceService:
         revision_id = current.value.get("revision_id") if current is not None else None
         if not isinstance(revision_id, str):
             return None
-        try:
-            self._files(space).read_json(f"code/revisions/{_revision_id(revision_id)}.json")
-            return None  # Published before.
-        except NotFound:
-            pass
         try:
             self._own(space).read_json(f"{DRAFTS_ROOT}/{_revision_id(revision_id)}.json")
         except NotFound:
@@ -2357,6 +2362,7 @@ class SpaceService:
                 self.viewer.user_id,
                 outcome=outcome,
             )
+        self._clear_pending(space, value["revision_id"])
         return self._app(space, permissions)
 
     def _active(

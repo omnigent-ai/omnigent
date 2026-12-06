@@ -633,6 +633,36 @@ def test_a_publish_whose_copy_fails_changes_nothing_for_template_users(
     assert user.template(app["template_id"])["revision"]["id"] == app["published_revision"]
 
 
+def test_a_publish_that_fails_after_its_copy_keeps_the_draft_pending(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The copy is made before the publication is written: when the write then fails, the
+    publication is unchanged and the draft the copy came from is still pending."""
+    from omnigent.spaces.documents import ImmutableDocumentStore
+
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    first = revision(owner, app)
+    published = owner.publish(app["id"], {"revision_id": first["id"], "if_version": None})
+    newer = revision(owner, app, html="<main>v2</main>")
+    assert owner.get(app["id"])["pending_revision_id"] == newer["id"]
+
+    def failing_write(self, collection, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if collection == "publication":
+            raise OSError(5, "Input/output error")
+        return real_write(self, collection, *args, **kwargs)
+
+    real_write = ImmutableDocumentStore.replace
+    monkeypatch.setattr(ImmutableDocumentStore, "replace", failing_write)
+    with pytest.raises(OSError):
+        owner.publish(app["id"], {"revision_id": newer["id"], "if_version": published["version"]})
+    monkeypatch.undo()
+
+    current = owner.get(app["id"])
+    assert current["published_revision"] == first["id"]
+    assert current["pending_revision_id"] == newer["id"]
+
+
 def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
