@@ -101,6 +101,10 @@ with their own terminal retain the switcher.
 
 - Open a new shell from the workspace rail on desktop, or from the header menu
   on a phone.
+- In a session of an agent that declares no terminals, such as one made with
+  Create custom agent, the session owner gets the host's installed shells as
+  the rail's + menu Shell items and from Control+`. This needs a host-bound
+  session whose host runs a version with this support; collaborators get none.
 - In a sandboxed Claude SDK session, use that shell or an agent-launched
   terminal to run the Claude CLI; model access is available without entering a
   credential in the shell.
@@ -206,6 +210,8 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   `tests/e2e_ui/shells/test_new_shell.py::test_new_shell_accepts_typed_command`.
   A program's terminal queries get exactly one reply:
   `tests/e2e_ui/shells/test_new_shell.py::test_shell_program_gets_one_reply_to_a_cursor_position_query`.
+  A custom agent declaring no terminals opens its owner's host shell from the + menu and
+  Control+`: `tests/e2e_ui/shells/test_custom_agent_new_shell.py::test_custom_agent_session_offers_the_host_shell`.
   Closing a shell has no e2e coverage: close its tab, confirm, and expect the
   tab to disappear.
 - **`sandboxed-claude-inference`:**
@@ -233,7 +239,8 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   automated: with the flag on, drag a file from the file manager onto a shell and
   expect the drop cue, then the notice, and nothing typed.
 - **`agent-terminal-view`, `user-shell`, `split-panes`, keyboard:** no e2e
-  coverage; component tests `web/src/hooks/useViewModeToggleHotkey.test.tsx`,
+  coverage beyond Control+` in a custom-agent session (above); component tests
+  `web/src/hooks/useViewModeToggleHotkey.test.tsx`,
   `web/src/hooks/useNewShellHotkey.test.tsx`,
   `web/src/hooks/useTerminalSplitHotkey.test.tsx`,
   `web/src/hooks/usePaneCycleHotkey.test.tsx`,

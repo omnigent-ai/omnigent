@@ -4722,6 +4722,22 @@ async def test_host_shell_inventory_miss_returns_wrong_replica(
     assert custom_response.status_code == 200
     assert custom_response.json()["terminals"] == ["zsh"]
 
+    bare_agent = await create_test_agent(client, name="custom-agent-without-terminals")
+    bare_session = await _create_session(client, bare_agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        bare_session["id"], host_id=host_id, workspace="/tmp/bare"
+    )
+    bare_agent_response = await client.get(f"/v1/sessions/{bare_session['id']}/agent")
+    bare_terminal_response = await client.post(
+        f"/v1/sessions/{bare_session['id']}/resources/terminals",
+        json={"terminal": "bash", "session_key": "u-1"},
+    )
+
+    assert bare_agent_response.status_code == 400
+    assert bare_agent_response.json()["error"]["code"] == "wrong_replica"
+    assert bare_terminal_response.status_code == 400
+    assert bare_terminal_response.json()["error"]["code"] == "wrong_replica"
+
 
 async def test_claude_native_session_discoverable_with_terminal_metadata(
     client: httpx.AsyncClient,

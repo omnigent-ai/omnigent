@@ -107,6 +107,9 @@ CAP_LONG_SESSION_MESSAGES = "long_session_messages"
 # The host's runners ship the ``import-memory`` framework skill, so the server may
 # list it; an older runner cannot load its content:
 CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
+# The host's runners launch an installed shell for an agent declaring no
+# ``terminals:``; an older runner would run the request body's command instead:
+CAP_AGENT_HOST_SHELLS = "agent_host_shells"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -131,6 +134,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CLONE_REPOSITORY,
     CAP_LONG_SESSION_MESSAGES,
     CAP_MEMORY_IMPORT_SKILL,
+    CAP_AGENT_HOST_SHELLS,
 ]
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
