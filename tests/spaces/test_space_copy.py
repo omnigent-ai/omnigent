@@ -64,6 +64,25 @@ def test_a_copy_with_data_is_refused_without_the_data_read_approval(
     assert [item["id"] for item in reader.list_owned()["items"]] == [copied["id"]]
 
 
+def test_a_copy_with_data_is_refused_when_a_declared_data_read_is_not_approved(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = spaces.service(1)
+    # Published while this server does not approve data.read, so the revision declares it
+    # but the publication does not approve it.
+    monkeypatch.setattr(service_module, "_SUPPORTED_CAPABILITIES", frozenset({"data.write"}))
+    source = publish_board(owner)
+    spaces.access.share(source, 2, READ)
+    reader = spaces.service(2)
+
+    with pytest.raises(SpaceError) as refused:
+        reader.copy(source["id"], {"include_data": True})
+
+    assert refused.value.code == "PERMISSION_DENIED"
+    assert refused.value.status == 403
+    assert [item["id"] for item in reader.list_owned()["items"]] == []
+
+
 def test_a_copy_with_data_is_made_when_the_data_read_approval_is_given(spaces: Fixture) -> None:
     owner = spaces.service(1)
     source = _republished(owner, ["data.read"])
