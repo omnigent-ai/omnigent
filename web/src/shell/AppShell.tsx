@@ -623,6 +623,11 @@ function AppShellImpl() {
   const location = useLocation();
   const navigateTo = useNavigate();
   const rebasePath = useRebasePath();
+  // Opens a session on its own page, such as a pull request's sub-agent from a list.
+  const openSessionPage = useCallback(
+    (sessionId: string) => navigateTo(rebasePath(`/c/${encodeURIComponent(sessionId)}`)),
+    [navigateTo, rebasePath],
+  );
   const serverInfo = useServerInfo();
   const canvasMode =
     extensionId === undefined &&
@@ -3577,6 +3582,7 @@ function AppShellImpl() {
         filePath: selectedFilePath,
       }}
       fileViewer={fileViewerContextValue}
+      openSessionPage={openSessionPage}
     >
       <AppShellListObservers conversationId={conversationId} />
       {/* Covers the page until the user chooses to stay in the browser. */}
@@ -3603,13 +3609,12 @@ function AppShellImpl() {
         </Suspense>
       )}
       {/* The finder serves every window with the tabs sidebar, at any width: Go to File and Search
-        Text for its session, Sessions on any page. Its code, with the preview's editor, loads only
-        then. */}
+        Text for its session. Its code, with the preview's editor, loads only then. */}
       {tabsSidebar && (
         <Suspense fallback={null}>
           <LazyGoToFileHost
             key={serverConversationId ?? "no-session"}
-            // Files and Text only where the session's files can be browsed; Sessions always.
+            // Only where the session's files can be browsed.
             sessionId={showFilesPanel ? (serverConversationId ?? null) : null}
             openFile={openFileViewer}
             showTextSearch={() => showTabsPage("content-search")}

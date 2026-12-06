@@ -1,0 +1,900 @@
+"""Critical ticket privacy grids and database properties that review cannot establish."""
+
+import contextlib
+import uuid
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+
+from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, workspace_scope
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory import ticket_store, tickets
+from omnigent.factory.access import FactoryCaller
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.ticket_store import (
+    EventActor,
+    SqlAlchemyProjectTicketStore,
+    TicketStoreError,
+)
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
+from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
+from tests.server.test_project_access_provider import ALICE
+
+ACTOR = EventActor(user_id=ALICE)
+
+
+@pytest.fixture
+def store(db_uri: str, project: str) -> Any:
+    with workspace_scope(0):
+        SqlAlchemyProjectStore(db_uri).create(project, "Ticket contracts", ALICE)
+        yield SqlAlchemyProjectTicketStore(db_uri)
+
+
+@pytest.fixture
+def ticket(store: Any, project: str) -> Any:
+    return _create(store, project)
+
+
+@pytest.fixture
+def service(store: Any, db_uri: str, project: str) -> Any:
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _owner: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+    )
+    owner = factory.settings.update(project, actor_user_id=ALICE, changes={"enabled": True})
+    try:
+        yield factory, FactoryCaller(ALICE, owner, LEVEL_MANAGE)
+    finally:
+        factory.close()
+
+
+@contextlib.contextmanager
+def queries(store: Any) -> Any:
+    captured = []
+
+    def capture(
+        _conn: Any, _cursor: Any, _sql: Any, _params: Any, context: Any, _many: Any
+    ) -> None:
+        if isinstance(context.invoked_statement, sa.sql.Select):
+            captured.append(context.invoked_statement)
+
+    sa.event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        yield captured
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", capture)
+
+
+def _filter_columns(store: Any, ticket: Any, *columns: str) -> tuple[Any, ...]:
+    with store._session("read_test_filter_columns") as session:
+        return tuple(
+            session.execute(
+                sa.select(*(getattr(SqlProjectTicket, name) for name in columns)).where(
+                    SqlProjectTicket.workspace_id == 0,
+                    SqlProjectTicket.project_id == ticket.project_id,
+                    SqlProjectTicket.id == ticket.id,
+                )
+            ).one()
+        )
+
+
+def _seed_events(store: Any, ticket: Any, count: int, **columns: Any) -> None:
+    with store._engine.begin() as connection:
+        template = dict(
+            connection.execute(
+                sa.select(SqlProjectTicketEvent.__table__)
+                .where(SqlProjectTicketEvent.ticket_id == ticket.id)
+                .limit(1)
+            )
+            .mappings()
+            .one()
+        )
+        connection.execute(
+            sa.insert(SqlProjectTicketEvent.__table__),
+            [
+                {
+                    **template,
+                    "id": uuid.uuid4().hex,
+                    "position": index,
+                    **{
+                        name: value(index) if callable(value) else value
+                        for name, value in columns.items()
+                    },
+                }
+                for index in range(1, count + 1)
+            ],
+        )
+
+
+def test_service_permissions(db_uri: str) -> None:
+    """Guards caller and local owner permissions as a critical security grid."""
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _owner: True,
+        access_provider=DefaultProjectAccessProvider(),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+    )
+    try:
+        project = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(project, "Permissions", ALICE)
+        owned = factory.settings.update(project, actor_user_id=ALICE, changes={"enabled": True})
+        owner = FactoryCaller(ALICE, owned, LEVEL_MANAGE)
+        filed = tickets.create_ticket(factory, owner, title="Owned")
+        actions = [
+            (LEVEL_EDIT, tickets.create_ticket, {"title": "Refused"}),
+            (LEVEL_EDIT, tickets.comment_on_ticket, {"ticket_id": filed["id"], "text": "Refused"}),
+            (LEVEL_EDIT, tickets.update_ticket, {"ticket_id": filed["id"]}),
+            (LEVEL_EDIT, tickets.update_ticket, {"ticket_id": uuid.uuid4().hex}),
+            (
+                LEVEL_EDIT,
+                tickets.link_session,
+                {"ticket_id": filed["id"], "session_id": uuid.uuid4().hex},
+            ),
+            (
+                LEVEL_EDIT,
+                tickets.unlink_session,
+                {"ticket_id": filed["id"], "session_id": uuid.uuid4().hex},
+            ),
+            (LEVEL_READ, tickets.get_ticket, {"ticket_id": filed["id"]}),
+            (LEVEL_READ, tickets.list_tickets, {}),
+            (LEVEL_READ, tickets.list_events, {"ticket_id": filed["id"]}),
+            (LEVEL_READ, tickets.list_sessions, {"ticket_id": filed["id"]}),
+            (LEVEL_READ, tickets.related_tickets, {"ticket_id": filed["id"]}),
+            (LEVEL_READ, tickets.pull_requests, {"ticket_id": filed["id"]}),
+            (LEVEL_READ, tickets.search_tickets, {"query": "Owned"}),
+            (LEVEL_READ, tickets.ticket_summary, {}),
+            (LEVEL_READ, tickets.ticket_lanes, {"field": "owner"}),
+            (LEVEL_READ, tickets.ticket_counts, {"field": "owner", "values": [""]}),
+        ]
+        for user, level in (
+            ("viewer@example.test", LEVEL_READ),
+            (None, LEVEL_MANAGE),
+            ("visitor@example.test", 0),
+        ):
+            reader = FactoryCaller(user, owned, level)
+            for required, action, args in actions:
+                if user is not None and level >= required:
+                    action(factory, reader, **args)
+                    continue
+                with recorded_statements(engines=[factory.tickets._engine]) as statements:
+                    with pytest.raises(OmnigentError) as error:
+                        action(factory, reader, **args)
+                assert error.value.code == ErrorCode.FORBIDDEN
+                assert statements == []
+        local = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(local, "Local work", None)
+        local_project = factory.settings.update(
+            local, actor_user_id=None, changes={"enabled": True}
+        )
+        local_owner = FactoryCaller(None, local_project, LEVEL_MANAGE)
+        filed = tickets.create_ticket(factory, local_owner, title="Local ticket")
+        assert tickets.get_ticket(factory, local_owner, filed["id"])["id"] == filed["id"]
+        tickets.comment_on_ticket(factory, local_owner, filed["id"], text="Local comment")
+        before = tickets.list_events(factory, local_owner, filed["id"])
+        tickets.update_ticket(factory, local_owner, filed["id"])
+        assert tickets.list_events(factory, local_owner, filed["id"]) == before
+        session_id = uuid.uuid4().hex
+        tickets.link_session(factory, local_owner, filed["id"], session_id)
+        assert [
+            row["session_id"]
+            for row in tickets.list_sessions(factory, local_owner, filed["id"])["data"]
+        ] == [session_id]
+    finally:
+        factory.close()
+
+
+@pytest.mark.parametrize("field,limit", [("comment", 2000), ("title", 3), ("assignee", 256)])
+def test_scanner_failure_redacts(
+    field: str, limit: int, monkeypatch: pytest.MonkeyPatch, caplog: Any
+) -> None:
+    """Guards the critical fail-closed privacy grid when an external scanner fails."""
+
+    def unavailable(_text: str) -> Any:
+        raise RuntimeError("private scanner details")
+
+    monkeypatch.setattr(tickets.redaction, "redact_log_text_with_hits", unavailable)
+    caller = FactoryCaller(
+        ALICE, SimpleNamespace(id=uuid.uuid4().hex), LEVEL_MANAGE, uuid.uuid4().hex
+    )
+    found: list[Any] = []
+    if field == "assignee":
+        with pytest.raises(OmnigentError):
+            tickets._scanned_labels(caller, [{"key": "assignee", "value": "role"}], found)
+    else:
+        assert (
+            tickets._scanned(caller, field, "Private text", limit, found) == "[REDACTED]"[:limit]
+        )
+        assert found == [{"field": field, "rules": [tickets.SCAN_FAILED_RULE]}]
+    assert "private" not in caplog.text.lower()
+
+
+@pytest.mark.parametrize("workspace", [0, 99])
+@pytest.mark.parametrize("operation", ["append", "link", "ticket", "project", "interrupted"])
+def test_same_id_workspace_isolation(
+    store: Any,
+    project: str,
+    ticket: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    workspace: int,
+    operation: str,
+) -> None:
+    """Guards same-ID isolation and rollback, critical data-safety properties kept as a grid."""
+    with workspace_scope(99):
+        SqlAlchemyProjectStore(db_uri).create(project, "Other workspace", ALICE)
+        other = _create(store, project, "Private workspace")
+        with store._engine.begin() as connection:
+            for model, column in (
+                (SqlProjectTicket, SqlProjectTicket.id),
+                (SqlProjectTicketEvent, SqlProjectTicketEvent.ticket_id),
+            ):
+                assert (
+                    connection.execute(
+                        sa.update(model)
+                        .where(model.workspace_id == 99, column == other.id)
+                        .values({column.key: ticket.id})
+                    ).rowcount
+                    == 1
+                )
+    session_id = uuid.uuid4().hex
+
+    def snapshot() -> Any:
+        return (
+            store.get_ticket(project, ticket.id),
+            store.list_events(project, ticket.id),
+            store.ticket_sessions(project, ticket.id),
+        )
+
+    before = {}
+    for scope in (0, 99):
+        with workspace_scope(scope):
+            assert (
+                store.link_session(
+                    project, ticket.id, session_id, involvement=f"Workspace {scope}"
+                )
+                is not None
+            )
+            before[scope] = snapshot()
+    with workspace_scope(workspace):
+        if operation == "append":
+            event = store.append_event(
+                project, ticket.id, kind="comment", payload={"text": "Scoped comment"}, actor=ACTOR
+            )
+            assert event is not None and event.workspace_id == workspace
+            assert store.list_events(project, ticket.id).items[-1] == event
+            assert store.get_ticket(project, ticket.id).comment_count == 1
+        elif operation == "link":
+            link = store.link_session(project, ticket.id, session_id, involvement="Updated")
+            assert link is not None and link.involvement == "Updated"
+            assert store.ticket_sessions(project, ticket.id).items == [link]
+        else:
+            if operation == "interrupted":
+                monkeypatch.setattr(ticket_store, "DELETE_BATCH", 2)
+                for _ in range(2):
+                    store.append_event(project, ticket.id, kind="comment", payload={}, actor=ACTOR)
+                first = store.delete_project_ticket_batch(project)
+                assert first == {"deleted": 0, "removed_rows": 2, "remaining": 1}
+                committed = snapshot()
+
+                def interrupted(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+                    if (
+                        sql.lstrip().upper().startswith("SELECT")
+                        and "FROM project_ticket_sessions" in sql
+                    ):
+                        raise RuntimeError("Interrupted child cleanup")
+
+                sa.event.listen(store._engine, "before_cursor_execute", interrupted)
+                try:
+                    with pytest.raises(RuntimeError, match="Interrupted child cleanup"):
+                        store.delete_project_ticket_batch(project)
+                finally:
+                    sa.event.remove(store._engine, "before_cursor_execute", interrupted)
+                assert snapshot() == committed
+            if operation == "ticket":
+                assert store.delete_ticket(project, ticket.id)
+            else:
+                for _ in range(3):
+                    progress = store.delete_project_ticket_batch(project)
+                    if progress["remaining"] == 0:
+                        break
+                assert progress["remaining"] == 0
+            assert store.get_ticket(project, ticket.id) is None
+            assert store.list_events(project, ticket.id).items == []
+            assert store.ticket_sessions(project, ticket.id).items == []
+    with workspace_scope(99 - workspace):
+        assert snapshot() == before[99 - workspace]
+
+
+@pytest.mark.parametrize("outbox", [False, True])
+def test_mysql_range_plans(store: Any, project: str, ticket: Any, outbox: bool) -> None:
+    """Guards MySQL index work; source inspection cannot establish an actual execution plan."""
+    if store._dialect != "mysql":
+        pytest.skip("MySQL execution plans")
+    _seed_events(store, ticket, 1000, notification_state=lambda index: 0 if index >= 999 else 1)
+    plans = []
+
+    def explain(conn: Any, _cursor: Any, sql: str, args: Any, *_rest: Any) -> None:
+        if sql.lstrip().upper().startswith("SELECT") and "project_ticket_events" in sql:
+            with conn.connection.cursor() as probe:
+                probe.execute("EXPLAIN " + sql, args)
+                plans.extend(
+                    dict(zip([col[0] for col in probe.description], row, strict=True))
+                    for row in probe.fetchall()
+                )
+
+    sa.event.listen(store._engine, "before_cursor_execute", explain)
+    try:
+        if outbox:
+            first = store.pending_notifications((0,), limit=1)
+            continued = store.pending_notifications((0,), after=first.next_cursor, limit=1)
+        else:
+            first = store.list_events(project, ticket.id, newest_first=True, limit=1)
+            continued = store.list_events(
+                project, ticket.id, newest_first=True, after=first.next_cursor, limit=1
+            )
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", explain)
+    assert first.next_cursor and [event.position for event in continued.items] == [999]
+    assert len(plans) == 2
+    index = (
+        "ix_project_ticket_events_notification" if outbox else "ix_project_ticket_events_position"
+    )
+    assert all(
+        plan["key"] == plan["possible_keys"] == index and plan["type"] in ("ref", "range")
+        for plan in plans
+    )
+    assert all("filesort" not in (plan["Extra"] or "").lower() for plan in plans)
+
+
+def _create(store: Any, project: str, title: str = "Contract", **fields: Any) -> Any:
+    return store.create_ticket(
+        project, title=title, description="", stage_id="open", actor=ACTOR, **fields
+    )
+
+
+def _digest_event(store: Any, project: str, ticket: Any, **fields: Any) -> Any:
+    return store.append_event(
+        project,
+        ticket.id,
+        kind="execution",
+        actor=fields.pop("actor", ACTOR),
+        payload=fields.pop("payload", {}),
+        notification_state=ticket_store.NOTIFICATION_DIGEST_PENDING,
+        **fields,
+    )
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+@pytest.mark.parametrize("boundary", ["workspace", "author"])
+def test_singleton_recipient_on_retry(
+    store: Any, project: str, ticket: Any, reserved: bool, boundary: str
+) -> None:
+    """Guards critical workspace and author checks as a reservation-state grid."""
+    event = _digest_event(store, project, ticket)
+    recipient = uuid.uuid4().hex
+    if reserved:
+        store.reserve_notification_singleton(event, session_id=recipient)
+    if boundary == "workspace":
+        with workspace_scope(99), pytest.raises(ticket_store.EnvelopeWorkspaceError):
+            store.reserve_notification_singleton(event, session_id=recipient)
+    else:
+        forged = replace(event, actor=EventActor(user_id="other@example.test"))
+        assert store.reserve_notification_singleton(forged, session_id=recipient) is None
+
+
+@pytest.mark.parametrize("writer", ["create", "update", "edit", "move"])
+@pytest.mark.parametrize(
+    "kind,custom,expected",
+    [
+        ("bug", None, "bug"),
+        ("private prose", None, None),
+        ("private prose", ["private prose"], None),
+        ("Bug", None, None),
+        (" bug ", None, None),
+        ("a" * 65, None, None),
+        ("incident", ["incident"], "incident"),
+        ("b" * 64, ["b" * 64], "b" * 64),
+        ("bug", ["incident"], None),
+        ("none", ["none"], "none"),
+        ("none", ["incident"], None),
+    ],
+)
+def test_safe_filter_projections(
+    store: Any,
+    project: str,
+    writer: str,
+    kind: str,
+    custom: Any,
+    expected: Any,
+) -> None:
+    """Guards the critical writer-by-kind privacy grid across encrypted tags and ORM hooks."""
+    from omnigent.db.db_models import SqlProject, SqlProjectTicket
+    from omnigent.factory.session_ids import UUID_SESSION_IDS
+    from omnigent.stores.project_store.sqlalchemy_store import encode_config
+
+    role = "a" * 32
+    labels = [{"key": "assignee", "value": "identity:" + role}, {"key": "kind", "value": kind}]
+    if custom is not None:
+        with store._session_immediate("configure_test_kinds") as session:
+            row = session.get(SqlProject, (0, project))
+            row.config = encode_config(
+                {"factory": {"kinds": [{"id": value, "name": value} for value in custom]}}
+            )
+    ticket = None
+    if writer != "create":
+        ticket = _create(store, project, labels=labels, requested_by="BuildBot")
+        with store._session_immediate("seed_stale_filter_columns") as session:
+            row = session.get(SqlProjectTicket, (0, project, ticket.id))
+            row.owner_id = row.assignee_id = None
+            row.kind = None if expected is not None else "bug"
+    if writer == "create":
+        ticket = _create(store, project, labels=labels, requested_by="BuildBot")
+    elif writer == "update":
+        store.update_ticket(project, ticket.id, actor=ACTOR, title="Updated")
+    elif writer == "edit":
+        store.edit_ticket(
+            project,
+            ticket.id,
+            actor=ACTOR,
+            edit=lambda *_args: ticket_store.TicketChange(title="Edited"),
+        )
+    else:
+        with store._session_immediate("move_test_ticket") as session:
+            row = session.get(SqlProjectTicket, (0, project, ticket.id), with_for_update=True)
+            ticket_store.move_locked_ticket(
+                session,
+                row,
+                "done",
+                latest_update="Done",
+                payload={},
+                actor=ACTOR,
+                session_ids=UUID_SESSION_IDS,
+            )
+    assert _filter_columns(store, ticket, "owner_id", "assignee_id", "kind") == (
+        "BuildBot",
+        role,
+        expected,
+    )
+    assert store.get_ticket(project, ticket.id).labels == labels
+
+
+@pytest.mark.parametrize("assignee", ["Role name", "person@example.test"])
+def test_removed_filter_projections(store: Any, project: str, ticket: Any, assignee: str) -> None:
+    """Guards the critical privacy grid that excludes person data from plaintext role IDs."""
+    store.update_ticket(
+        project,
+        ticket.id,
+        actor=ACTOR,
+        labels=[{"key": "assignee", "value": "identity:" + "a" * 32}],
+    )
+    store.update_ticket(
+        project, ticket.id, actor=ACTOR, labels=[{"key": "assignee", "value": assignee}]
+    )
+    assert _filter_columns(store, ticket, "assignee_id") == (None,)
+
+
+@pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize("failed", [False, True])
+def test_card_summary_redaction(
+    early: bool, failed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards the critical summary privacy grid across clipping and external scanner failures."""
+    scan = tickets.redaction.redact_log_text_with_hits
+
+    def scan_summary(text: str, **kwargs: Any) -> Any:
+        if failed and kwargs.get("hit_prefix_chars") is not None:
+            raise RuntimeError("Summary scanner unavailable")
+        return scan(text, **kwargs)
+
+    monkeypatch.setattr(tickets.redaction, "redact_log_text_with_hits", scan_summary)
+    secret = "gh" + "p_" + "Example0123456789abcdef"
+    original = secret + "word " * 60 if early else "word " * 60 + secret
+    caller = FactoryCaller(
+        ALICE, SimpleNamespace(id=uuid.uuid4().hex), LEVEL_MANAGE, uuid.uuid4().hex
+    )
+    posted = tickets._comment(caller, original, "human", False)
+    summary = tickets._summary(posted, original)
+    assert len(summary) == 300 and secret not in summary
+    audits = {entry["field"]: entry["rules"] for entry in posted["redacted"]}
+    assert audits == (
+        {
+            "comment": ["github_token"],
+            "latest_update": [tickets.SCAN_FAILED_RULE if failed else "github_token"],
+        }
+        if early
+        else {"comment": ["github_token"]}
+    )
+
+
+@pytest.mark.parametrize(
+    "workspace,expected,allowed",
+    [(0, "queued", True), (0, "pending", False), (99, "queued", None)],
+)
+def test_outbox_pages_and_state_guards(
+    store: Any, project: str, ticket: Any, workspace: int, expected: str, allowed: bool | None
+) -> None:
+    """Guards critical outbox scope/state cells and the empty-read budget reviewers missed."""
+    pending, queued = ticket_store.NOTIFICATION_PENDING, ticket_store.NOTIFICATION_QUEUED
+    event = store.list_events(project, ticket.id).items[0]
+    with workspace_scope(99):
+        foreign = _create(store, project)
+        foreign_event = store.list_events(project, foreign.id).items[0]
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.notification_events([]) == {}
+        with pytest.raises(ticket_store.EnvelopeWorkspaceError):
+            store.notification_events([event, foreign_event])
+    assert statements == []
+    assert store.set_notification_state(event, queued, expected=pending)
+    with workspace_scope(workspace):
+        if allowed is None:
+            with pytest.raises(TicketStoreError, match="workspace"):
+                store.set_notification_state(
+                    event, ticket_store.NOTIFICATION_AWAITING_WORKER, expected=queued
+                )
+        else:
+            assert (
+                store.set_notification_state(
+                    event,
+                    ticket_store.NOTIFICATION_AWAITING_WORKER,
+                    expected=queued if expected == "queued" else pending,
+                )
+                is allowed
+            )
+
+
+@pytest.mark.parametrize("operation", ["manifests", "cleanup", "delete"])
+def test_bulk_reads_keep_their_project_scope(store: Any, project: str, operation: str) -> None:
+    """Guards critical project and workspace predicates as a bulk-operation security grid."""
+    for _ in range(3):
+        _create(store, project)
+    outside = _create(store, uuid.uuid4().hex)
+    with queries(store) as captured:
+        if operation == "manifests":
+            store.cleanup_notification_batches(project, writers_fenced=True, dry_run=True, limit=1)
+        elif operation == "cleanup":
+            store.delete_project_ticket_batch(project)
+        else:
+            store.delete_project_tickets(project, max_tickets=1)
+    assert store.get_ticket(outside.project_id, outside.id) == outside
+    names = {"project_tickets", "project_ticket_events", "project_ticket_sessions"}
+    scoped = []
+    for query in captured:
+        for select in sa.sql.visitors.iterate(query):
+            if isinstance(select, sa.sql.Select) and any(
+                getattr(table, "name", None) in names for table in select.get_final_froms()
+            ):
+                scoped.append(" AND ".join(map(str, select._where_criteria)))
+    assert scoped and all("workspace_id" in where and "project_id" in where for where in scoped)
+
+
+@pytest.mark.parametrize(
+    "url", ["https://git.example.com/team/repo", "https://me:pw@github.com/a/b/pull/1"]
+)
+def test_pull_request_link_path(url: str) -> None:
+    """Guards the critical URL privacy grid against credentials and unsupported link paths."""
+    from omnigent.factory.ticket_outputs import pull_request_url
+
+    with pytest.raises(OmnigentError) as error:
+        pull_request_url(url)
+    assert error.value.code == ErrorCode.INVALID_INPUT
+
+
+def test_ticket_cipher_failure_is_atomic(
+    store: Any, project: str, monkeypatch: pytest.MonkeyPatch, caplog: Any
+) -> None:
+    """Guards private decode logs; blind review missed the decoder text escaping into logs."""
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    store.create_ticket(
+        project,
+        title="Private title",
+        description="Private description",
+        stage_id="open",
+        actor=ACTOR,
+    )
+    cipher.damage = 0
+    caplog.clear()
+    with pytest.raises(envelope.EnvelopeDecodeError):
+        store.list_tickets(project)
+    assert "Unreadable stored content in project_tickets" in caplog.text
+    assert all(
+        value not in caplog.text
+        for value in ("Private title", "Private description", "damaged item")
+    )
+
+
+@pytest.mark.parametrize("source", ["refresh", "comment", "created_label", "updated_label"])
+def test_redacted_ask_boundaries(service: Any, db_uri: str, source: str) -> None:
+    """Guards the critical ask privacy grid; scanning and routing use different text views."""
+    factory, owner = service
+    session = uuid.uuid4().hex
+    SqlAlchemyConversationStore(db_uri).create_conversation(
+        conversation_id=session, project_id=owner.project.id
+    )
+    agent = replace(owner, source_session_id=session)
+    peer = "peer@example.test"
+    SqlProjectShareProvider(db_uri).grant(owner.project, peer, LEVEL_EDIT, actor=ALICE)
+    if source == "refresh":
+        secret = "gh" + "p_" + "Example0123456789abcdef"
+        filed = tickets.create_ticket(
+            factory,
+            agent,
+            title="Repeated ask",
+            labels=[{"key": "needs-human", "value": secret + "?"}],
+        )
+        for suffix in ("", "B", "B"):
+            previous = filed["ask"]["position"]
+            filed = tickets.update_ticket(
+                factory,
+                agent,
+                filed["id"],
+                add_labels=[{"key": "needs-human", "value": secret + suffix + "?"}],
+                comment="@peer please review.",
+            )
+            assert filed["ask"]["responders"] == [peer]
+            assert filed["ask"]["position"] > previous
+        previous = filed["ask"]["position"]
+        filed = tickets.update_ticket(
+            factory,
+            agent,
+            filed["id"],
+            add_labels=[{"key": "needs-human", "value": "sk-" + "TestKey123" * 2 + "?"}],
+        )
+        assert filed["ask"]["position"] > previous
+        latest = tickets.list_events(factory, owner, filed["id"])["data"][-1]
+        assert latest["kind"] == "ask"
+        assert latest["payload"]["redacted"] == [{"field": "label:0", "rules": ["sk_api_key"]}]
+        followup = tickets.comment_on_ticket(
+            factory, agent, filed["id"], text="Still checking " + secret
+        )
+        assert followup["comment"]["payload"]["audience"] == "human"
+        assert {entry["field"] for entry in followup["comment"]["payload"]["redacted"]} == {
+            "comment",
+            "latest_update",
+        }
+    else:
+        text = "Notes. " + "x " * (236 if source == "comment" else 116) + "token=x @peer"
+        labels = [{"key": "needs-human", "value": "Question" if source == "comment" else text}]
+        if source == "created_label":
+            filed = tickets.create_ticket(factory, agent, title="Question", labels=labels)
+        else:
+            ticket = tickets.create_ticket(factory, owner, title="Question")["id"]
+            filed = tickets.update_ticket(
+                factory,
+                agent,
+                ticket,
+                add_labels=labels,
+                comment=text if source == "comment" else None,
+            )
+        assert filed["ask"]["responders"] == [peer]
+        assert "token=[REDACTED]" in filed["ask"]["question"]
+    assert "token=x" not in repr(factory.tickets.get_ticket(owner.project.id, filed["id"]))
+
+
+def test_creation_retries_the_whole_transaction(
+    store: Any, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards whole-transaction replay; only a real rollback exposes duplicate or lost inserts."""
+
+    class SerializationFailure(Exception):
+        sqlstate = "40001"
+
+    commits = 0
+
+    def interrupted(_connection: Any) -> None:
+        nonlocal commits
+        commits += 1
+        if commits == 1:
+            raise sa.exc.DBAPIError(
+                "COMMIT", {}, SerializationFailure(1213, "concurrency conflict"), False
+            )
+
+    with monkeypatch.context() as driver:
+        if store._dialect != "mysql":
+            driver.setattr(store._engine.dialect, "name", "cockroachdb")
+        sa.event.listen(store._engine, "commit", interrupted)
+        try:
+            ticket = _create(store, project)
+        finally:
+            sa.event.remove(store._engine, "commit", interrupted)
+    assert commits == 2 and store.list_tickets(project).items == [ticket]
+    assert [(row.kind, row.position) for row in store.list_events(project, ticket.id).items] == [
+        ("created", 0)
+    ]
+
+
+@pytest.mark.parametrize("field", ["title", "description"])
+@pytest.mark.parametrize("changed", [False, True])
+def test_agent_audits_describe_only_changed_fields(
+    service: Any, db_uri: str, field: str, changed: bool
+) -> None:
+    """Guards the critical changed-field privacy grid across scanning, storage and audit views."""
+    factory, owner = service
+    session = uuid.uuid4().hex
+    SqlAlchemyConversationStore(db_uri).create_conversation(
+        conversation_id=session, project_id=owner.project.id
+    )
+    agent = replace(owner, source_session_id=session)
+    secret = "gh" + "p_" + "Example0123456789abcdef"
+    text = "Rotate " + secret
+    values = {"title": "Clean", "description": "Clean", field: "Original" if changed else text}
+    filed = tickets.create_ticket(factory, agent, **values)
+    tickets.update_ticket(
+        factory,
+        agent,
+        filed["id"],
+        **{field: text},
+        add_labels=[{"key": "area", "value": "login"}],
+    )
+    stored = factory.tickets.get_ticket(owner.project.id, filed["id"])
+    history = tickets.list_events(factory, owner, filed["id"])["data"]
+    assert secret not in repr(stored) and secret not in repr(history)
+    assert getattr(stored, field) == "Rotate [REDACTED]"
+    assert history[-1]["payload"].get("redacted", []) == (
+        [{"field": field, "rules": ["github_token"]}] if changed else []
+    )
+
+
+@pytest.mark.parametrize("view", ["ticket", "list", "stage", "owner"])
+def test_views_never_read_private_role_instructions(
+    service: Any, monkeypatch: pytest.MonkeyPatch, view: str
+) -> None:
+    """Guards the critical view privacy grid that must never read private role instructions."""
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    factory, owner = service
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    role = factory.identities.create_identity(
+        owner.project.id,
+        name="Builder",
+        actor_user_id=ALICE,
+        instructions="private-role-instructions",
+    )
+    filed = tickets.create_ticket(
+        factory, owner, title="Assigned", labels=[{"key": "assignee", "value": role.name}]
+    )
+    assert factory._stores["usage_delivery"].flush()
+    decrypted: list[Any] = []
+    decrypt = cipher.decrypt_many
+
+    def record(workspace: Any, items: Any) -> Any:
+        values = decrypt(workspace, items)
+        decrypted.extend(values)
+        return values
+
+    monkeypatch.setattr(cipher, "decrypt_many", record)
+    with recorded_statements(engines=[factory.tickets._engine]) as statements:
+        if view == "ticket":
+            tickets.get_ticket(factory, owner, filed["id"])
+        else:
+            filters = (
+                {"stage_id": filed["stage_id"]}
+                if view == "stage"
+                else {"owner": ALICE}
+                if view == "owner"
+                else {}
+            )
+            tickets.list_tickets(factory, owner, **filters)
+    assert not any(
+        isinstance(value, bytes) and b"private-role-instructions" in value for value in decrypted
+    )
+    assert all("project_identities.instructions" not in sql for sql in statements)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_sqlite_deep_activity_seek(store: Any, project: str, ticket: Any, reverse: bool) -> None:
+    """Guards SQLite seek work; source inspection cannot measure combined cursor predicates."""
+    if store._dialect != "sqlite":
+        pytest.skip("SQLite query-plan and work contract")
+    _seed_events(store, ticket, 1900)
+    first = store.list_events(project, ticket.id, since_position=1799, limit=1)
+    assert first.items[0].position == 1800 and first.next_cursor is not None
+    steps = 0
+    reads: list[tuple[str, Any]] = []
+    raw_connections: set[Any] = set()
+
+    def tick() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    def measure(conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any) -> None:
+        if sql.lstrip().upper().startswith("SELECT") and "FROM project_ticket_events" in sql:
+            reads.append((sql, params))
+            raw = conn.connection.driver_connection
+            raw_connections.add(raw)
+            raw.set_progress_handler(tick, 1)
+
+    costs = []
+    for since in (None, 0, 1800) if not reverse else (None, 0):
+        steps = 0
+        sa.event.listen(store._engine, "before_cursor_execute", measure)
+        try:
+            page = store.list_events(
+                project,
+                ticket.id,
+                after=first.next_cursor,
+                since_position=since,
+                limit=3,
+                newest_first=reverse,
+            )
+        finally:
+            sa.event.remove(store._engine, "before_cursor_execute", measure)
+            for raw in raw_connections:
+                raw.set_progress_handler(None, 0)
+        assert [row.position for row in page.items] == (
+            [1799, 1798, 1797] if reverse else [1801, 1802, 1803]
+        )
+        assert steps > 0
+        costs.append(steps)
+        sql, params = reads[-1]
+        with store._engine.connect() as connection:
+            plan = str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+        assert "ix_project_ticket_events_position" in plan
+    assert all(cost <= costs[0] * 2 + 200 for cost in costs[1:]), costs
+
+
+def test_cleanup_sees_committed_children(store: Any, project: str, db_uri: str) -> None:
+    """Guards MySQL cleanup snapshots; forced commits expose hidden private orphan rows."""
+    if store._engine.dialect.name == "sqlite":
+        pytest.skip("SQLite serializes writers before candidate selection.")
+    ticket = _create(store, project, "Concurrent children")
+    writer = SqlAlchemyProjectTicketStore(db_uri)
+    committed = False
+
+    def commit_children(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        nonlocal committed
+        if (
+            not committed
+            and "FROM project_tickets" in statement
+            and "ORDER BY project_tickets.id" in statement
+            and "FOR UPDATE" not in statement
+        ):
+            # This read has established the cleanup snapshot, but no ticket is locked yet.
+            assert conn.in_transaction()
+            committed = True
+            assert writer.link_session(project, ticket.id, uuid.uuid4().hex) is not None
+            assert (
+                writer.append_event(
+                    project,
+                    ticket.id,
+                    kind="comment",
+                    payload={"text": "Concurrent"},
+                    actor=ACTOR,
+                )
+                is not None
+            )
+
+    sa.event.listen(store._engine, "after_cursor_execute", commit_children)
+    try:
+        progress = store.delete_project_ticket_batch(project)
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", commit_children)
+    assert committed and progress["deleted"] == 1
+    assert store.get_ticket(project, ticket.id) is None
+    with store._session("check_cleanup_children") as session:
+        for model, _ in ticket_store._CHILDREN:
+            assert (
+                session.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(model)
+                    .where(*ticket_store._child_filter(model, (0, project, ticket.id)))
+                )
+                == 0
+            )
+    assert progress == {"deleted": 1, "removed_rows": 4, "remaining": 0}

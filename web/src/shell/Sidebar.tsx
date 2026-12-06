@@ -25,6 +25,7 @@ import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDr
 import { gridSessionIds, splitGrid } from "@/grid/gridLayout";
 import { getCurrentUserId } from "@/lib/identity";
 import { withBasePath } from "@/lib/basePath";
+import { attachBrowserView, detachBrowserViews } from "@/lib/browserViewAttachment";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
 import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
 import { PinCapacityContext, SidebarConfigContext } from "@/lib/sidebarConfig";
@@ -1112,11 +1113,11 @@ function SidebarImpl({
     const bridge = window as unknown as {
       omnigentDesktop?: { browserSetActive?: (id: string | null) => Promise<unknown> };
     };
-    const setActive = bridge.omnigentDesktop?.browserSetActive;
+    const canSetActive = bridge.omnigentDesktop?.browserSetActive !== undefined;
     const viewId = document
       .querySelector("[data-native-browser-view]")
       ?.getAttribute("data-native-browser-view");
-    if (!setActive || !viewId) return;
+    if (!canSetActive || !viewId) return;
     const replay = new window.MouseEvent("click", event.nativeEvent);
     event.preventDefault();
     event.stopPropagation();
@@ -1139,7 +1140,7 @@ function SidebarImpl({
                 .querySelector("[data-native-browser-view]")
                 ?.getAttribute("data-native-browser-view") === viewId
             )
-              return setActive(viewId);
+              return attachBrowserView(viewId);
             return undefined;
           })
           .catch((error) => console.warn("[Sidebar] native browser restore failed:", error));
@@ -1154,7 +1155,7 @@ function SidebarImpl({
         resolve();
       };
       void Promise.resolve()
-        .then(() => setActive(null))
+        .then(() => detachBrowserViews())
         .then(finish, (error) => {
           console.warn("[Sidebar] native browser detach failed:", error);
           finish();

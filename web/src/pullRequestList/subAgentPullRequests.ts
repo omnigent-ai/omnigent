@@ -3,7 +3,7 @@
 // listed as "Also in" on that row.
 
 import type { PullRequestAssociation } from "@/newPullRequestPage/hooks/usePullRequests";
-import { canonicalPullRequestUrl } from "@/lib/pullRequestReference";
+import { pullRequestIn, pullRequestKey } from "@/lib/pullRequestReference";
 
 /** A session a row can name: a sub-agent, by its id and the name the list shows for it. */
 export interface SourceSession {
@@ -69,7 +69,8 @@ export function alsoInNote(alsoIn: readonly SourceSession[]): string | null {
 }
 
 /**
- * The viewed session's own PRs with its sub-agents' PRs joined in, each PR listed once.
+ * The viewed session's own PRs with its sub-agents' PRs joined in, each PR listed once, however
+ * each link is written.
  *
  * @param own - The viewed session's linked PRs, in display order.
  * @param members - The sub-agents to read, in the order their rows came.
@@ -78,11 +79,11 @@ export function mergeSubAgentPullRequests(
   own: readonly PullRequestAssociation[],
   members: readonly SubAgentPullRequestLinks[],
 ): SessionPullRequestMerge {
-  const ownKeys = new Set(own.map((pr) => canonicalPullRequestUrl(pr.url)));
+  const ownKeys = new Set(own.map((pr) => pullRequestKey(pr.url)));
   const candidatesByKey = new Map<string, Candidate[]>();
   for (const member of members) {
     for (const association of member.prs) {
-      const key = canonicalPullRequestUrl(association.url);
+      const key = pullRequestKey(association.url);
       const list = candidatesByKey.get(key) ?? [];
       list.push({ session: member.session, depth: member.depth, association });
       candidatesByKey.set(key, list);
@@ -92,7 +93,7 @@ export function mergeSubAgentPullRequests(
   const prs: PullRequestAssociation[] = [];
   const listed = new Set<string>();
   for (const pr of own) {
-    const key = canonicalPullRequestUrl(pr.url);
+    const key = pullRequestKey(pr.url);
     if (listed.has(key)) continue;
     listed.add(key);
     prs.push(pr);
@@ -103,7 +104,7 @@ export function mergeSubAgentPullRequests(
   }
   for (const member of members) {
     for (const association of member.prs) {
-      const key = canonicalPullRequestUrl(association.url);
+      const key = pullRequestKey(association.url);
       if (ownKeys.has(key) || listed.has(key)) continue;
       listed.add(key);
       const [winner, ...others] = [...candidatesByKey.get(key)!].sort(compareLinks);
@@ -115,6 +116,20 @@ export function mergeSubAgentPullRequests(
     }
   }
   return { prs, sources };
+}
+
+/**
+ * The sub-agent whose link alone puts `prUrl` in the session's list, or null where the session
+ * links it itself or no sub-agent does. URLs match in any case and with a trailing slash.
+ *
+ * @param sources - The merge's sources, keyed by association URL.
+ * @param prUrl - The PR the view shows, e.g. `"https://github.com/acme/app/pull/7"`.
+ */
+export function subAgentLinkingPullRequest(
+  sources: ReadonlyMap<string, PullRequestSessionSource> | undefined,
+  prUrl: string,
+): SourceSession | null {
+  return (sources && pullRequestIn(sources, prUrl)?.session) ?? null;
 }
 
 /**
