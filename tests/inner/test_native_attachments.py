@@ -25,12 +25,14 @@ from omnigent.inner.native_attachments import (
     has_unresolved_file_id,
     inline_filesystem_attachment_name,
     materialize_attachment,
+    materialize_workspace_attachment,
     parse_data_uri,
     requires_filesystem,
     resize_notice,
     resolve_file_id_block,
     unresolved_attachment_marker,
     uses_filesystem_delivery,
+    workspace_attachment_reference_line,
 )
 
 # A 1x1 transparent PNG, base64-encoded — small but a real decodable image.
@@ -450,6 +452,72 @@ def test_attachment_cache_defaults_to_omnigent_folder(
     assert (
         attachment_cache_dir(tmp_path / "bridge").parent == tmp_path / ".omnigent" / "attachments"
     )
+
+
+def test_workspace_attachment_lands_in_uploads_folder_and_leaves_git_clean(tmp_path: Path) -> None:
+    """A workspace upload lands under the uploads folder, reused, and git-ignored."""
+    import subprocess
+
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+
+    path = materialize_workspace_attachment("../../export.csv", b"a,b\n1,2\n", tmp_path)
+
+    assert path is not None
+    assert path == tmp_path / ".omnigent" / "uploads" / "export.csv"
+    assert path.read_bytes() == b"a,b\n1,2\n"
+    assert path.stat().st_mode & 0o111 == 0
+    assert materialize_workspace_attachment("export.csv", b"a,b\n1,2\n", tmp_path) == path
+    status = subprocess.check_output(["git", "-C", str(tmp_path), "status", "--porcelain"])
+    assert status == b""
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [("tab\there.zip", "tab_here.zip"), ("y" * 300 + ".zip", "y" * 196 + ".zip")],
+)
+def test_materialize_cache_names_drop_control_characters_and_stay_short(
+    tmp_path: Path, filename: str, expected: str
+) -> None:
+    """Names that would break a marker line or exceed the name limit are reduced."""
+    path = materialize_attachment(_zip_block(filename), tmp_path)
+
+    assert path == attachment_cache_dir(tmp_path) / expected
+
+
+def test_unnamed_workspace_attachment_keeps_one_name_per_content(tmp_path: Path) -> None:
+    """Replaying an unnamed upload reuses its file instead of writing a new one."""
+    first = materialize_workspace_attachment(None, b"same", tmp_path)
+
+    assert first is not None
+    assert materialize_workspace_attachment(None, b"same", tmp_path) == first
+    assert materialize_workspace_attachment(None, b"other", tmp_path) != first
+
+
+def test_workspace_attachment_refuses_symlinked_omnigent_dir(tmp_path: Path) -> None:
+    """A repository cannot redirect the upload through a planted symlink."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (workspace / ".omnigent").symlink_to(elsewhere, target_is_directory=True)
+
+    assert materialize_workspace_attachment("export.csv", b"data", workspace) is None
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_workspace_attachment_reference_line_opens_with_the_attached_marker() -> None:
+    """The reference keeps the marker shape transcript consumers strip."""
+    line = workspace_attachment_reference_line(
+        Path("/repo/.omnigent/uploads/a.csv"),
+        filename="a[1].csv",
+        media_type="text/csv",
+        size_bytes=1_048_576,
+        line_count=20_000,
+    )
+
+    assert re.match(ATTACHMENT_MARKER_STRIP_PATTERN, line)
+    assert "a_1_.csv (text/csv, 1,048,576 bytes, 20,000 lines)" in line
+    assert "sys_os_read" in line
 
 
 @pytest.mark.parametrize(
