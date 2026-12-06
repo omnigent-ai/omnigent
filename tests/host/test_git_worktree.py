@@ -147,6 +147,23 @@ def git_repo(tmp_path: Path) -> Iterator[Path]:
     yield repo
 
 
+def test_create_worktree_refuses_a_critically_full_disk(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full disk would break the add halfway; refuse up front, leaving nothing behind."""
+    gib = 1024**3
+    usage = type(git_worktree_module.shutil.disk_usage(git_repo))
+    monkeypatch.setattr(
+        git_worktree_module.shutil,
+        "disk_usage",
+        lambda _path: usage(1000 * gib, 985 * gib, 15 * gib),
+    )
+    with pytest.raises(WorktreeError, match="only 15 GB free of 1000 GB"):
+        create_worktree(repo_path=str(git_repo), branch_name="feature/full")
+    assert _worktree_count(git_repo) == 1
+    assert not _branch_exists(git_repo, "feature/full")
+
+
 @pytest.mark.parametrize("base_branch", [None, "main", "master"])
 def test_create_worktree_places_sibling_of_repo_root(
     git_repo: Path, base_branch: str | None

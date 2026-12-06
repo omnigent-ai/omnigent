@@ -974,14 +974,6 @@ async def test_a_stale_report_or_another_users_host_warns_no_one(world) -> None:
     assert _disk_alerts(world) == ([], [])
 
 
-@pytest.mark.parametrize(
-    ("free_gib", "total_gib", "level"),
-    [(99, 1000, 1), (101, 1000, 0), (19, 1000, 2), (9, 100, 1), (11, 100, 0), (2, 100, 2)],
-)
-def test_disk_level_lines(free_gib: int, total_gib: int, level: int) -> None:
-    assert reliability.disk_level(free_gib * GIB, total_gib * GIB) == level
-
-
 def test_memory_review_is_off_unless_the_project_turns_it_on() -> None:
     assert not memory_review.review_settings({}).enabled
     assert not memory_review.review_settings({"memory_review": {"enabled": "yes"}}).enabled

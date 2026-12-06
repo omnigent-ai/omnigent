@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
 import subprocess
 import time
 from contextvars import ContextVar
@@ -416,6 +417,21 @@ def _local_branch_exists(repo_root: str, branch_name: str) -> bool:
     )
 
 
+def _require_disk_space(repo_root: str) -> None:
+    """Refuse a new worktree on a critically full disk, where every git write would fail."""
+    from omnigent.host.disk_status import DISK_CRITICAL, disk_level, format_size
+
+    try:
+        usage = shutil.disk_usage(Path(repo_root).parent)
+    except OSError:
+        return
+    if disk_level(usage.free, usage.total) == DISK_CRITICAL:
+        raise WorktreeError(
+            f"not enough disk space for a new worktree: only {format_size(usage.free)} free "
+            f"of {format_size(usage.total)} next to {repo_root}; free some space and try again"
+        )
+
+
 def _resolve_worktree_path(repo_root: str, branch_name: str) -> Path:
     """Compute a collision-free sibling worktree directory path.
 
@@ -589,6 +605,7 @@ def _create_worktree(
     # (``…/feature-worktrees/<branch>``); resolving to the main repo keeps
     # all worktrees as siblings (``…/myrepo-worktrees/<branch>``).
     repo_root = _main_work_tree(repo_path)
+    _require_disk_space(repo_root)
     prefix = _run_git(["rev-parse", "--show-prefix"], cwd=repo_path)
     if prefix.returncode != 0:
         raise _git_error("could not resolve selected repository directory", prefix)

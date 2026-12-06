@@ -107,6 +107,8 @@ def test_disk_status_frame_round_trip() -> None:
         [{"path": "/home", "free_bytes": True, "total_bytes": 10}],
         [{"path": "/home", "free_bytes": -1, "total_bytes": 10}],
         [{"path": "/home", "free_bytes": 0, "total_bytes": 0}],
+        [{"path": f"/v{n}", "free_bytes": 1, "total_bytes": 2} for n in range(17)],
+        [{"path": "/" + "a" * 4096, "free_bytes": 1, "total_bytes": 2}],
     ],
 )
 def test_disk_status_frame_rejects_malformed_volumes(volumes: object) -> None:

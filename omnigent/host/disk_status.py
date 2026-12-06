@@ -15,6 +15,31 @@ _logger = logging.getLogger(__name__)
 
 # How often a connected host reports; the server ignores reports much older than this.
 DISK_STATUS_INTERVAL_S = 300.0
+_GIB = 1024**3
+# A filesystem is critical below min(3%, 20 GiB) free and low below min(10%, 100 GiB),
+# so a big disk warns well before it fills.
+_DISK_LINES = ((0.03, 20 * _GIB), (0.10, 100 * _GIB))
+DISK_LOW = 1
+DISK_CRITICAL = 2
+
+
+def low_disk_line(total_bytes: int) -> float:
+    """Free bytes below which a filesystem of *total_bytes* is low on space."""
+    fraction, cap = _DISK_LINES[1]
+    return min(total_bytes * fraction, cap)
+
+
+def disk_level(free_bytes: int, total_bytes: int) -> int:
+    """0 when a filesystem has room, else :data:`DISK_LOW` or :data:`DISK_CRITICAL`."""
+    for level, (fraction, cap) in zip((DISK_CRITICAL, DISK_LOW), _DISK_LINES, strict=True):
+        if free_bytes < min(total_bytes * fraction, cap):
+            return level
+    return 0
+
+
+def format_size(size: int) -> str:
+    """A byte count for people, e.g. ``"62 GB"``."""
+    return f"{size / _GIB:.0f} GB" if size >= _GIB else f"{size / 1024**2:.0f} MB"
 
 
 def host_disk_paths() -> list[Path]:

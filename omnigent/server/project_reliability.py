@@ -65,6 +65,7 @@ from omnigent.entities.project_ticket import (
     review_stage_id,
     working_stage_ids,
 )
+from omnigent.host.disk_status import DISK_CRITICAL, disk_level, format_size, low_disk_line
 from omnigent.host.frames import HostDiskVolume
 from omnigent.server import project_memory_review as memory_review
 from omnigent.server import ticket_triage
@@ -97,10 +98,6 @@ _BOARD_TICKETS_MAX = 500
 # read only those changed since, reaching back a little for writes still committing.
 _FINISHED_TICKETS_MAX = 10_000
 _FINISHED_READ_OVERLAP_S = 120
-# A host filesystem is low below min(10%, 100 GiB) free and critical below min(3%, 20 GiB),
-# so a big disk warns well before it fills.
-_GIB = 1024**3
-_DISK_LINES = ((0.03, 20 * _GIB), (0.10, 100 * _GIB))
 # A warned filesystem is warned about again once it has climbed this far above the low line.
 _DISK_REARM_FACTOR = 1.25
 # Hosts report every 5 minutes; an older report is from a host that went away.
@@ -371,22 +368,6 @@ def _waited_roles(stages: list[dict[str, Any]], config: dict[str, Any]) -> dict[
     """Stages whose tickets wait on a role whatever their assignee: review on the Reviewer."""
     review = review_stage_id(stages, config)
     return {review: REVIEWER_NAME} if review else {}
-
-
-def _disk_line(total_bytes: int, fraction: float, cap: int) -> float:
-    return min(total_bytes * fraction, cap)
-
-
-def disk_level(free_bytes: int, total_bytes: int) -> int:
-    """0 when a filesystem has room, 1 when it's low, 2 when it's critically low."""
-    for level, line in zip((2, 1), _DISK_LINES, strict=True):
-        if free_bytes < _disk_line(total_bytes, *line):
-            return level
-    return 0
-
-
-def _gigabytes(size: int) -> str:
-    return f"{size / _GIB:.0f} GB" if size >= _GIB else f"{size / 1024**2:.0f} MB"
 
 
 def _when(timestamp: float) -> str:
@@ -841,6 +822,7 @@ class ReliabilityLoop:
         await self._check_review_stage(project, state)
         await self._retire_branches(project, now)
         await self._sweep_sessions(project, now)
+        # A filling disk breaks every session on the host, so it's reported even with nudges off.
         await self._check_disk(project, state, now)
         if not config.enabled:
             state.tickets.clear()
@@ -1299,9 +1281,7 @@ class ReliabilityLoop:
                 warned = state.disk_warnings.get(key)
                 level = disk_level(volume.free_bytes, volume.total_bytes)
                 if warned is not None and level == 0:
-                    if volume.free_bytes >= _DISK_REARM_FACTOR * _disk_line(
-                        volume.total_bytes, *_DISK_LINES[1]
-                    ):
+                    if volume.free_bytes >= _DISK_REARM_FACTOR * low_disk_line(volume.total_bytes):
                         state.disk_warnings.pop(key, None)
                     continue
                 if level == 0 or (warned is not None and level <= warned.level):
@@ -1320,8 +1300,8 @@ class ReliabilityLoop:
         level: int,
         since: float,
     ) -> None:
-        free = _gigabytes(volume.free_bytes)
-        total = _gigabytes(volume.total_bytes)
+        free = format_size(volume.free_bytes)
+        total = format_size(volume.total_bytes)
         percent = 100 * volume.free_bytes / volume.total_bytes
         where = f"`{volume.path}` on host {host_name}"
         space = f"{free} free of {total} ({percent:.0f}%)"
@@ -1331,7 +1311,7 @@ class ReliabilityLoop:
             await self._session(router) if router else None,
             title=(
                 f"Disk almost full on host {host_name}"
-                if level == 2
+                if level == DISK_CRITICAL
                 else f"Disk space is low on host {host_name}"
             ),
             body=(

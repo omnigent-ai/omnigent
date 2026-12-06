@@ -3180,11 +3180,16 @@ def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
     )
 
 
+# A host writes to a few filesystems; anything bigger isn't a disk report.
+_DISK_STATUS_MAX_VOLUMES = 16
+_DISK_STATUS_MAX_PATH_CHARS = 4096
+
+
 def _decode_disk_status(msg: _JsonObject) -> HostDiskStatusFrame:
     """Decode a host.disk_status frame."""
     raw = msg.get("volumes")
-    if not isinstance(raw, list):
-        raise ValueError("disk status frame requires a volumes list")
+    if not isinstance(raw, list) or len(raw) > _DISK_STATUS_MAX_VOLUMES:
+        raise ValueError(f"disk status frame requires at most {_DISK_STATUS_MAX_VOLUMES} volumes")
     volumes = []
     for entry in raw:
         if not isinstance(entry, dict):
@@ -3196,6 +3201,8 @@ def _decode_disk_status(msg: _JsonObject) -> HostDiskStatusFrame:
         )
         if volume.free_bytes < 0 or volume.total_bytes <= 0:
             raise ValueError("disk status volume sizes must be positive")
+        if len(volume.path) > _DISK_STATUS_MAX_PATH_CHARS:
+            raise ValueError("disk status volume path is too long")
         volumes.append(volume)
     return HostDiskStatusFrame(volumes=volumes)
 
