@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import uuid
@@ -26,6 +27,7 @@ from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.seen import seen_key
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
@@ -35,6 +37,7 @@ from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, UnifiedAuthPro
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
+    factory_enabled,
     resolve_feature_flags,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -856,3 +859,66 @@ async def test_post_delete_failure_keeps_success_and_removes_sql_read_markers(
         )
     assert "Post-delete Factory cleanup failed" in caplog.text
     assert "private failure details" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("flags", "started"),
+    [
+        (resolve_feature_flags({"OMNIGENT_FEATURES": ""}), False),
+        (_PilotOnlyFlags(), False),
+        (resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}), True),
+    ],
+    ids=["flag-off", "per-user-flag", "deployment-wide"],
+)
+async def test_beta_retention_starts_only_where_factory_is_on_deployment_wide(
+    db_uri: str, flags: FeatureFlags, started: bool
+) -> None:
+    runtime = FactoryRuntime(
+        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
+    )
+    task = runtime.start_beta_retention(enabled=lambda: factory_enabled(flags))
+    assert (task is not None) is started and runtime._stores == {}
+    if task is not None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_retention_asks_the_gate_before_each_run(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.beta import workers
+
+    runs: list[str] = []
+    gate_checked, swept = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    gate = {"on": False}
+
+    def enabled() -> bool:
+        loop.call_soon_threadsafe(gate_checked.set)
+        return gate["on"]
+
+    def sweep(store: Any, holder: str) -> int:
+        runs.append("sweep")
+        loop.call_soon_threadsafe(swept.set)
+        return 0
+
+    monkeypatch.setattr(workers, "run_purge", lambda store, holder: runs.append("purge") or 0)
+    monkeypatch.setattr(workers, "run_sweep", sweep)
+    runtime = FactoryRuntime(
+        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
+    )
+    task = asyncio.create_task(runtime.run_beta_retention(enabled=enabled, interval_seconds=0.01))
+    try:
+        await asyncio.wait_for(gate_checked.wait(), 2)
+        assert runs == [] and runtime._stores == {}
+        gate["on"] = True
+        await asyncio.wait_for(swept.wait(), 2)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        runtime.close()
+    assert runs[:2] == ["purge", "sweep"]

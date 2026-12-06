@@ -14,9 +14,12 @@ import pytest_asyncio
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
+from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
+from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -440,3 +443,166 @@ async def test_manager_shares_but_cannot_grant_to_or_revoke_the_owner(
             assert response.status_code == 400, response.text
         assert (await client.delete(f"{url}/{ALICE}", headers=headers)).status_code == 400
     assert (await client.delete(f"{url}/carol@example.com", headers=AS_BOB)).status_code == 204
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["commenter", "owner", "unknown", "Viewer", ""])
+async def test_unknown_share_names_are_bad_input(server: Any, db_uri: str, name: str) -> None:
+    client, provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    provider.calls.clear()
+    response = await client.put(
+        f"/v1/projects/{project_id}/factory/shares/{BOB}", json={"level": name}, headers=AS_ALICE
+    )
+    assert response.status_code == 400, response.text
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("level", "status"),
+    [(LEVEL_READ, 403), (LEVEL_EDIT, 403), (LEVEL_MANAGE, 200)],
+)
+async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner(
+    server: Any, db_uri: str, level: int, status: int
+) -> None:
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    _share(db_uri, project_id, level)
+    url = f"/v1/projects/{project_id}/factory/settings"
+    changed = await client.patch(url, json={"mandate": "Ship weekly."}, headers=AS_BOB)
+    assert changed.status_code == status, changed.text
+    view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
+    assert view["mandate"] == ("Ship weekly." if status == 200 else "")
+    assert view["permission_level"] == level and "board_readers" not in view
+    other = uuid.uuid4().hex
+    # The default stages' review stage, until the owner names another.
+    assert view["review_stage"] == "review"
+    for owner_only in ({"board_readers": [other]}, {"review_stage": "review"}):
+        refused = await client.patch(url, json=owner_only, headers=AS_BOB)
+        assert refused.status_code == 403
+
+    for from_agent in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
+        refused = await client.patch(url, json={"mandate": "x"}, headers=from_agent)
+        assert refused.status_code == 403, refused.text
+    owned = await client.patch(url, json={"board_readers": [other]}, headers=AS_ALICE)
+    assert owned.status_code == 200 and owned.json()["board_readers"] == [other]
+    reviewed = await client.patch(url, json={"review_stage": "in_progress"}, headers=AS_ALICE)
+    assert reviewed.status_code == 200 and reviewed.json()["review_stage"] == "in_progress"
+    invalid = await client.patch(url, json={"board_readers": [project_id]}, headers=AS_ALICE)
+    assert invalid.status_code == 400
+    removed = await client.patch(url, json={"mandate": None}, headers=AS_ALICE)
+    assert removed.status_code == 200 and removed.json()["mandate"] == ""
+    assert (await client.patch(url, json={"landing": {}}, headers=AS_ALICE)).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_an_editor_edits_stages_and_their_tickets_move_with_them(
+    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    tickets = SqlAlchemyProjectTicketStore(db_uri)
+    ticket = tickets.create_ticket(
+        project_id, title="Review me", description="", stage_id="review", actor=_actor()
+    )
+    url = f"/v1/projects/{project_id}/factory/stages"
+    edit = {
+        "stages": [{"id": "open", "name": "Open"}, {"id": "done", "name": "Done"}],
+        "moves": {"in_progress": "done", "review": "done"},
+    }
+    _share(db_uri, project_id, LEVEL_READ)
+    assert (await client.put(url, json=edit, headers=AS_BOB)).status_code == 403
+    monkeypatch.setattr(project_settings, "STAGE_EDIT_TICKET_MAX", 0)
+    assert (await client.put(url, json=edit, headers=AS_ALICE)).status_code == 400
+    monkeypatch.undo()
+    # An agent's request must name a session it owns, bound to the runner sending it.
+    spoofed = {**AS_BOB, ORCHESTRATION_SOURCE_HEADER: uuid.uuid4().hex}
+    _share(db_uri, project_id, LEVEL_EDIT)
+    for unverified in (spoofed, _token_only(BOB)):
+        assert (await client.put(url, json=edit, headers=unverified)).status_code == 403
+
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    sessions = SqlAlchemyConversationStore(db_uri)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identity = identities.create_identity(project_id, actor_user_id=ALICE, name="Reviewer")
+    role_id = _seed_session(db_uri, ALICE)
+    sessions.set_conversation_project(role_id, project_id)
+    sessions.set_labels(role_id, {PROJECT_IDENTITY_LABEL_KEY: identity.id})
+    identities.set_active_session(project_id, identity.id, role_id)
+    ancestor = role_id
+    side_chats = []
+    before = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
+    for _ in range(2):
+        side_chat = _from_agent(db_uri, BOB)
+        side_chats.append(side_chat)
+        source_id = side_chat[ORCHESTRATION_SOURCE_HEADER]
+        sessions.set_labels(source_id, {SIDE_CHAT_SOURCE_LABEL_KEY: ancestor})
+        refused = await client.put(url, json=edit, headers=side_chat)
+        assert refused.status_code == 403, refused.text
+        assert tickets.get_ticket(project_id, ticket.id) == ticket
+        assert tickets.latest_event(project_id, ticket.id, "updated") is None
+        assert (
+            await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
+        ).json() == before
+        ancestor = source_id
+
+    successor_id = _seed_session(db_uri, ALICE)
+    sessions.set_conversation_project(successor_id, project_id)
+    sessions.set_labels(successor_id, {PROJECT_IDENTITY_LABEL_KEY: identity.id})
+    assert identities.set_active_session(project_id, identity.id, successor_id)
+    for side_chat in side_chats:
+        refused = await client.put(url, json=edit, headers=side_chat)
+        assert refused.status_code == 403, refused.text
+        assert tickets.get_ticket(project_id, ticket.id) == ticket
+        assert tickets.latest_event(project_id, ticket.id, "updated") is None
+        assert (
+            await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
+        ).json() == before
+
+    # A verified agent of an Editor may edit stages, and is recorded as the actor.
+    from_agent = _from_agent(db_uri, BOB)
+    edited = await client.put(url, json=edit, headers=from_agent)
+    assert edited.status_code == 200, edited.text
+    assert [stage["id"] for stage in edited.json()["stages"]] == ["open", "done"]
+    moved = tickets.get_ticket(project_id, ticket.id)
+    assert moved is not None and moved.stage_id == "done"
+    event = tickets.latest_event(project_id, ticket.id, "updated")
+    assert event is not None and event.actor.user_id == BOB
+    assert event.actor.session_id == from_agent[ORCHESTRATION_SOURCE_HEADER]
+    view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
+    assert view["stages"] == edited.json()
+    stranded = {"stages": [{"id": "open", "name": "Open"}], "moves": {}}
+    assert (await client.put(url, json=stranded, headers=AS_ALICE)).status_code == 400
+    duplicate = {"stages": [{"id": "a", "name": "A"}, {"id": "a", "name": "B"}]}
+    assert (await client.put(url, json=duplicate, headers=AS_ALICE)).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_share_routes_apply_live_sharing_policy(server: Any, db_uri: str) -> None:
+    from omnigent.server.auth import SharingMode
+
+    client, provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}/factory/shares"
+    app.state.factory_sharing_mode = lambda: SharingMode.READ_ONLY
+    for name, status in (("viewer", 200), ("editor", 403), ("manager", 403)):
+        response = await client.put(f"{url}/{BOB}", json={"level": name}, headers=AS_ALICE)
+        assert response.status_code == status, response.text
+    # Managers' effective access is capped too, so they cannot write new grants.
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    response = await client.put(f"{url}/carol", json={"level": "viewer"}, headers=AS_BOB)
+    assert response.status_code == 403, response.text
+    app.state.factory_sharing_mode = lambda: SharingMode.OFF
+    provider.calls.clear()
+    response = await client.put(f"{url}/carol", json={"level": "viewer"}, headers=AS_ALICE)
+    assert response.status_code == 403, response.text
+    assert provider.calls == []
+    assert (await client.get("/v1/factory/shared-with-me", headers=AS_BOB)).json()["data"] == []
+    # The provider deliberately keeps listing and revocation available to the owner.
+    assert (await client.get(url, headers=AS_ALICE)).json()["data"][0]["user_id"] == BOB
+    assert (await client.delete(f"{url}/{BOB}", headers=AS_ALICE)).status_code == 204

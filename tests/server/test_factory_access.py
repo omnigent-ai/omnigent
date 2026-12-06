@@ -25,6 +25,7 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_PUBLIC,
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access, project_session_access_scope
@@ -401,3 +402,21 @@ async def test_a_session_a_project_shares_for_editing_counts_as_shared_for_agent
     )
     with project_session_access_scope(app.state.factory), refusal:
         require_owned_session(session_id, ALICE, conversations, permissions, private=True)
+
+
+@pytest.mark.asyncio
+async def test_no_caller_and_the_public_grantee_get_nothing_and_ask_nothing(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    app, provider = _app(db_uri, tmp_path, "factory")
+    async with _client(app) as client:
+        session_id, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_EDIT)
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert session is not None
+    runtime = app.state.factory
+    provider.calls.clear()
+    for caller in (None, "", RESERVED_USER_PUBLIC):
+        assert runtime.session_levels(caller, [session]) == {}
+        assert runtime.shared_projects(caller) == []
+        assert runtime.shared_projects(caller, [project_id]) == []
+    assert provider.calls == []
