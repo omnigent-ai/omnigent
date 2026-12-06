@@ -28,7 +28,11 @@ from omnigent.factory.slack_trigger import (
     PreparedManagerSession,
     manager_workspace_fields,
 )
-from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
+from omnigent.server.routes.scheduled_task_permissions import (
+    has_scheduled_task_grants,
+    owns_scheduled_task,
+    scheduled_task_owner_id,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import Project, ScheduledTask
@@ -171,7 +175,7 @@ def manager_state(
         if tasks and binding.get("manager_task_id")
         else None
     )
-    if task is None or task.user_id != project.user_id:
+    if task is None or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id)):
         if lead_started is None:
             lead_started = manager_lead_started(factory, project)
         return "needs_repair" if lead_started else "lead_not_started"
@@ -213,7 +217,7 @@ def pause_unbound_manager(
     if (
         project is not None
         and factory_settings(project.config).get("enabled") is True
-        and project.user_id == task.user_id
+        and owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
     ):
         if not factory.beta_ready():
             raise OmnigentError(
@@ -311,7 +315,11 @@ def prepare_manager_reset(
         return None
     project_id, binding_id = target
     project = factory.project(project_id)
-    if project is None or project.user_id != previous.user_id or not factory.beta_open(project_id):
+    if (
+        project is None
+        or not owns_scheduled_task(previous, scheduled_task_owner_id(project.user_id))
+        or not factory.beta_open(project_id)
+    ):
         raise OmnigentError("The Slack link is unavailable", code=ErrorCode.CONFLICT)
     binding = factory.beta.get_doc(project_id, BINDING_KIND, binding_id)
     if binding is None or binding.payload.get("v") != 1:
@@ -658,7 +666,9 @@ def _ensure_manager(
         task = None
         task_id = None
     if not reserved and (task is None or task.state == "deleted"):
-        allocated = tasks.allocate_scheduled_task_id(user_id=project.user_id, name="Slack manager")
+        allocated = tasks.allocate_scheduled_task_id(
+            user_id=scheduled_task_owner_id(project.user_id), name="Slack manager"
+        )
         if not store.update_claim_metadata(
             project.id,
             BINDING_KIND,
@@ -687,7 +697,7 @@ def _ensure_manager(
                 f"Slack manager: {binding.get('channel_name') or binding['channel_id']}",
                 configuration["prompt"],
                 configuration["rrule"],
-                project.user_id,
+                scheduled_task_owner_id(project.user_id),
                 agent_id,
                 "UTC",
                 session_mode=configuration["session_mode"],
@@ -702,7 +712,7 @@ def _ensure_manager(
             saved = tasks.get(task_id)
             if (
                 saved is None
-                or saved.user_id != project.user_id
+                or not owns_scheduled_task(saved, scheduled_task_owner_id(project.user_id))
                 or not matches(saved, project.id, binding)
             ):
                 raise
@@ -801,7 +811,7 @@ def _ensure_manager(
 
 
 def _require_owner(task: ScheduledTask, owner: str | None) -> None:
-    if task.user_id != owner:
+    if not owns_scheduled_task(task, scheduled_task_owner_id(owner), include_deleted=True):
         raise OmnigentError("The Slack manager belongs to another owner", code=ErrorCode.CONFLICT)
 
 

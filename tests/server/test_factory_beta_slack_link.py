@@ -50,7 +50,12 @@ async def make(
             app, client, project, session = await _base(*args, **kwargs)
             app.state.factory.start_beta_hooks()
             app.state.scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
-            host_id = _connect_manager_host(app, db_uri, monkeypatch)
+            host_id = _connect_manager_host(
+                app,
+                db_uri,
+                monkeypatch,
+                owner=app.state.factory.project(project).user_id or "local",
+            )
             seeded = await create_test_session(client)
             conversation = app.state.factory.conversation_store.get_conversation(seeded["id"])
             agent = app.state.agent_store.get(conversation.agent_id)
@@ -81,7 +86,9 @@ def test_link_lookup_budget_covers_the_binding_quota() -> None:
     assert kinds.DOC_KINDS[slack_link.BINDING_KIND].cap <= slack_link.LINK_LOOKUP_LIMIT
 
 
-def _connect_manager_host(app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> str:
+def _connect_manager_host(
+    app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch, *, owner: str = ALICE
+) -> str:
     """Use the existing host fixture and stub only its filesystem RPC."""
     from omnigent.server.routes import _workspace_validation
     from omnigent.stores.host_store import HostStore
@@ -90,7 +97,7 @@ def _connect_manager_host(app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyP
 
     host_id = uuid.uuid4().hex
     app.state.host_store = HostStore(db_uri)
-    _register_host(app, host_id, ALICE)
+    _register_host(app, host_id, owner)
     app.state.host_registry = FakeHostRegistry({host_id})
     # Keep the real routing classifier pointed at this test host registry and store.
     app.state.runner_router._host_registry = app.state.host_registry
@@ -528,12 +535,20 @@ async def test_gated_off_link_routes_run_no_beta_statement(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("durable", [False, True])
-async def test_link_provisions_one_private_continuing_manager(make: Any, durable: bool) -> None:
+@pytest.mark.parametrize(
+    ("people", "durable", "local_owner"),
+    [(True, False, False), (True, True, False), (False, False, False), (False, False, True)],
+)
+async def test_link_provisions_one_private_continuing_manager(
+    make: Any, durable: bool, people: bool, local_owner: bool
+) -> None:
+    """Local and authenticated owners must see and control their manager through Automations."""
     from omnigent.factory.beta.slack_forwarding import factory_target, trigger_config
     from omnigent.factory.beta.slack_manager import SLACK_MANAGER_INTERVAL_MINUTES
 
-    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    app, client, project, _ = await make(
+        "factory", opted_in=True, people=people, local_owner=local_owner
+    )
     app.state.picker_curation = replace(
         app.state.picker_curation, default_agent_name="slack-default"
     )
@@ -541,14 +556,21 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
     app.state.scheduled_task_dispatch_enabled = durable
     app.state.scheduled_task_store.configure_dispatch(durable)
     app.state.scheduled_task_scheduler = SimpleNamespace(
-        update=lambda task: scheduled.append(task.id), remove=removed.append
+        update=lambda task: scheduled.append(task.id),
+        remove=removed.append,
+        next_run_at=lambda _: None,
     )
     first = await _link(client, project)
     assert first.status_code == 200, first.text
     binding = first.json()
     tasks = app.state.scheduled_task_store
     task = tasks.get(binding["manager_task_id"])
-    assert task.user_id == ALICE and task.project_id is None
+    _mount_automations(app)
+    listed = await client.get("/v1/scheduled-tasks")
+    assert listed.status_code == 200, listed.text
+    assert [row["id"] for row in listed.json()["scheduled_tasks"]] == [task.id]
+    assert (await client.get(f"/v1/scheduled-tasks/{task.id}")).status_code == 200
+    assert task.user_id == (ALICE if people else None) and task.project_id is None
     assert app.state.agent_store.get(task.agent_id).name == "slack-default"
     assert task.session_mode == "continue" and task.session_id is not None
     from omnigent.factory.beta.slack_manager import _usable_manager_session
@@ -587,13 +609,26 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
     assert "at most 10 threads" in task.prompt
     assert binding["manager_state"] == "active"
     assert (await _link(client, project)).json() == binding
-    assert len(tasks.list(owner_user_id=ALICE)) == 1
+    assert len(tasks.list(owner_user_id=ALICE if people else None)) == 1
     audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
     assert [row["action"] for row in audit] == ["linked", "manager_created"]
 
     assert scheduled == ([] if durable else [task.id, task.id])
+    if not people:
+        task_path = f"/v1/scheduled-tasks/{task.id}"
+        assert (await client.patch(task_path, json={"state": "paused"})).status_code == 200
+        reset = await client.patch(task_path, json={"session_id": None})
+        assert reset.status_code == 200, reset.text
+        assert tasks.get(task.id).session_id not in (None, task.session_id)
+        repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
+        assert repaired.status_code == 200, repaired.text
+        assert repaired.json()["manager_state"] == "paused"
+        assert (await client.patch(task_path, json={"state": "active"})).status_code == 200
     assert (await client.delete(f"{_links(project)}/{binding['id']}")).status_code == 200
     assert removed == ([] if durable else [task.id])
+
+    assert (await client.get(f"/v1/scheduled-tasks/{task.id}")).status_code == 404
+    assert (await client.get("/v1/scheduled-tasks")).json()["scheduled_tasks"] == []
 
 
 @pytest.mark.asyncio
@@ -1306,7 +1341,9 @@ def _mount_automations(app: FastAPI) -> None:
             agent_cache=app.state.factory.agent_cache,
             conversation_store=app.state.factory.conversation_store,
             permission_store=app.state.permission_store,
-            auth_provider=UnifiedAuthProvider(source="header"),
+            auth_provider=(
+                UnifiedAuthProvider(source="header") if app.state.factory.authenticated else None
+            ),
         ),
         prefix="/v1",
     )

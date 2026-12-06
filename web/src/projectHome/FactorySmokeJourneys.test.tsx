@@ -121,6 +121,7 @@ function serve({
   repairFails = false,
   routingRefusals = 0,
 } = {}) {
+  let remainingRoutingRefusals = routingRefusals;
   const state = {
     enabled,
     ticket: newTicket(),
@@ -153,7 +154,7 @@ function serve({
       body,
       sliceKey: new Headers(init?.headers).get("x-databricks-omnigent-slice-key"),
     });
-    if (method === "POST" && path.startsWith(LINKS) && routingRefusals-- > 0)
+    if (method === "POST" && path.startsWith(LINKS) && remainingRoutingRefusals-- > 0)
       return json({ error: { code: "wrong_replica", slice_key: "owner-host" } }, 400);
     if (path === "/v1/me") return json({ user_id: OWNER });
     if (path === "/v1/info") return json(INFO);

@@ -45,6 +45,10 @@ from omnigent.factory.beta.store import (
 )
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
+from omnigent.server.routes.scheduled_task_permissions import (
+    owns_scheduled_task,
+    scheduled_task_owner_id,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -364,11 +368,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         task_id = binding.get("manager_task_id") if binding else None
         tasks = factory.slack_manager_tasks()
         task = await asyncio.to_thread(tasks.get, task_id) if task_id and tasks else None
-        if task is not None and task.user_id != caller.project.user_id:
+        if task is not None and not owns_scheduled_task(
+            task, scheduled_task_owner_id(caller.project.user_id)
+        ):
             raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
         host_id = task.host_id if task is not None else None
         return await check(
-            caller.user_id,
+            scheduled_task_owner_id(caller.user_id),
             host_id,
             caller.project.id,
             task.execution_target if task is not None else "connected_host",
@@ -662,7 +668,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if (
                 tasks is None
                 or task is None
-                or task.user_id != caller.project.user_id
+                or not owns_scheduled_task(task, scheduled_task_owner_id(caller.project.user_id))
                 or task.session_mode != "continue"
                 or task.kind != "automation"
                 or task.state == "deleted"

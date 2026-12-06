@@ -120,6 +120,7 @@ from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
 )
+from omnigent.server.routes.scheduled_task_permissions import scheduled_task_owner_id
 from omnigent.server.scheduled.dispatch_scheduler import (
     FireIdentity,
     FireIdentityRevoked,
@@ -2308,7 +2309,9 @@ async def check_private_manager_host(
     if factory is None or project_id is None:
         raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
     project = await asyncio.to_thread(factory.project, project_id, refresh_gate=False)
-    if project is None or project.user_id != owner:
+    if project is None or scheduled_task_owner_id(project.user_id) != scheduled_task_owner_id(
+        owner
+    ):
         raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
     lead = await asyncio.to_thread(factory.live_router_session, project)
     lead_host = (

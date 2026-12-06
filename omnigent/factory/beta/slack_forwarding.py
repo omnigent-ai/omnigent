@@ -18,6 +18,10 @@ from omnigent.factory.session_messaging import (
 )
 from omnigent.factory.slack_trigger import factory_target
 from omnigent.factory.slack_trigger import trigger_config as trigger_config
+from omnigent.server.routes.scheduled_task_permissions import (
+    owns_scheduled_task,
+    scheduled_task_owner_id,
+)
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
 if TYPE_CHECKING:
@@ -88,7 +92,7 @@ def forwarding_destination(
     project = factory.project(project_id, refresh_gate=False)
     if (
         project is None
-        or project.user_id != task.user_id
+        or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
         or not factory.enabled_for(project.user_id)
         or factory_settings(project.config).get("enabled") is not True
     ):

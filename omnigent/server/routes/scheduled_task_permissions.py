@@ -104,13 +104,21 @@ def request_from_agent(request: HTTPConnection) -> bool:
     )
 
 
-def owns_scheduled_task(task: ScheduledTask, owner_id: str | None) -> bool:
+def scheduled_task_owner_id(user_id: str | None) -> str | None:
+    """Use the scheduled-task routes' NULL owner for the local single-user identity."""
+    return None if user_id == RESERVED_USER_LOCAL else user_id
+
+
+def owns_scheduled_task(
+    task: ScheduledTask, owner_id: str | None, *, include_deleted: bool = False
+) -> bool:
     """Whether *owner_id* (``None`` for the local user) owns the live *task*.
 
     In accounts mode, a re-registered name does not own the old account's tasks.
+    Include deleted rows only when checking who may replace or retire them.
     """
     return (
-        task.state != "deleted"
+        (include_deleted or task.state != "deleted")
         and task.user_id == owner_id
         and (
             current_account_user() is None
@@ -292,7 +300,7 @@ async def automation_managing_session(
     if session is None or not task_id:
         return None
     task = await asyncio.to_thread(scheduled_task_store.get, task_id)
-    owner_id = None if viewer_id in (None, RESERVED_USER_LOCAL) else viewer_id
+    owner_id = scheduled_task_owner_id(viewer_id)
     if (
         task is None
         or not owns_scheduled_task(task, owner_id)

@@ -80,6 +80,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
     register_scheduled_task_permissions_routes,
     request_from_agent,
     require_agent_keeps_shared_target,
+    scheduled_task_owner_id,
     scheduled_task_shareable,
     scheduled_task_sharing_supported,
     scheduled_task_viewer_role,
@@ -888,7 +889,7 @@ def create_scheduled_tasks_router(
         an unconfigured server rejects the task at create instead of failing every
         fire.
         """
-        user_id = None if owner == RESERVED_USER_LOCAL else owner
+        user_id = scheduled_task_owner_id(owner)
         agent = await validate_session_agent(
             user_id=user_id,
             agent_id=agent_id,
@@ -1021,7 +1022,7 @@ def create_scheduled_tasks_router(
         Only read routes use this; every change stays owner-only.
         """
         owner = _owner(request)
-        caller_id = None if owner == RESERVED_USER_LOCAL else owner
+        caller_id = scheduled_task_owner_id(owner)
         task = await asyncio.to_thread(store.get, scheduled_task_id)
         # Proactive tasks stay hidden here too, as in ``_require_owned``.
         role = (
@@ -1579,7 +1580,7 @@ def create_scheduled_tasks_router(
     async def _target_agent(existing: ScheduledTask, fields: dict[str, Any], owner: str) -> Agent:
         """The agent an update leaves *existing* bound to."""
         return await validate_session_agent(
-            user_id=None if owner == RESERVED_USER_LOCAL else owner,
+            user_id=scheduled_task_owner_id(owner),
             agent_id=fields.get("agent_id") or existing.agent_id,
             agent_store=agent_store,
             permission_store=permission_store,
@@ -1618,7 +1619,7 @@ def create_scheduled_tasks_router(
                 code=ErrorCode.INVALID_INPUT,
             )
         owner = _owner(request)
-        task = _require_owned(scheduled_task_id, None if owner == RESERVED_USER_LOCAL else owner)
+        task = _require_owned(scheduled_task_id, scheduled_task_owner_id(owner))
         if task.kind != "automation":
             raise OmnigentError("Only an automation can be cloned", code=ErrorCode.INVALID_INPUT)
         if body is not None and body.host_id is not None and body.host_id != task.host_id:
@@ -1690,7 +1691,7 @@ def create_scheduled_tasks_router(
             )
         max_retries = _new_task_max_retries(request, body)
         _require_overlap_mode_support(request, body.overlap_mode)
-        owner_id = None if owner == RESERVED_USER_LOCAL else owner
+        owner_id = scheduled_task_owner_id(owner)
         timezone = await asyncio.to_thread(_resolve_create_timezone, body, store, owner_id)
         permission_mode = validate_scheduled_permission_mode(body.permission_mode)
         # A reminder runs where its session does, so one in a sandbox wakes that sandbox.
@@ -1886,7 +1887,7 @@ def create_scheduled_tasks_router(
         try:
             await asyncio.to_thread(
                 store.set_default_timezone,
-                None if owner == RESERVED_USER_LOCAL else owner,
+                scheduled_task_owner_id(owner),
                 body.timezone,
             )
         except NotImplementedError as exc:
@@ -1917,7 +1918,7 @@ def create_scheduled_tasks_router(
         here.
         """
         owner = _owner(request)
-        owner_id = None if owner == RESERVED_USER_LOCAL else owner
+        owner_id = scheduled_task_owner_id(owner)
         tasks = [
             t
             for t in store.list(
@@ -1956,7 +1957,7 @@ def create_scheduled_tasks_router(
     ) -> AutomationFailurePage:
         """Latest sessionless failures; session-linked failures use the session Inbox."""
         owner = _owner(request)
-        owner_id = None if owner == RESERVED_USER_LOCAL else owner
+        owner_id = scheduled_task_owner_id(owner)
         cursor = None
         if after is not None:
             try:
@@ -2401,7 +2402,7 @@ def create_scheduled_tasks_router(
         The database scheduler also returns ``run_id`` to identify the queued run.
         """
         owner = _owner(request)
-        owner_id = None if owner == RESERVED_USER_LOCAL else owner
+        owner_id = scheduled_task_owner_id(owner)
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
         restricted = await require_automation_scope(request, task.session_id, task.project_id)
@@ -2457,7 +2458,7 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
-        owner_id = None if owner == RESERVED_USER_LOCAL else owner
+        owner_id = scheduled_task_owner_id(owner)
         stored = _require_owned(scheduled_task_id, owner_id)
         await require_automation_scope(
             request, stored.session_id, stored.project_id, rrule=stored.rrule
@@ -2926,7 +2927,7 @@ def create_scheduled_tasks_router(
         The ownership lookup remains synchronous; remove the timer after deletion.
         """
         owner = _owner(request)
-        owner_id = None if owner == RESERVED_USER_LOCAL else owner
+        owner_id = scheduled_task_owner_id(owner)
         task = _require_owned(scheduled_task_id, owner_id)
         await require_automation_scope(request, task.session_id, task.project_id)
         from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
@@ -2972,7 +2973,7 @@ def create_scheduled_tasks_router(
 
     def _load_owned_by_caller(request: Request, scheduled_task_id: str) -> ScheduledTask:
         owner = _owner(request)
-        task = _require_owned(scheduled_task_id, None if owner == RESERVED_USER_LOCAL else owner)
+        task = _require_owned(scheduled_task_id, scheduled_task_owner_id(owner))
         # A grant would also share the timer's session.
         _refuse_timer(task)
         return task
@@ -3014,7 +3015,7 @@ def create_scheduled_tasks_router(
         )
         if conv is None:
             raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
-        return (None if user_id == RESERVED_USER_LOCAL else user_id), conv
+        return scheduled_task_owner_id(user_id), conv
 
     # A session remembers its running /loop in a label holding its timer's id,
     # changed by compare-and-swap, so clients arming or stopping at once, on any
