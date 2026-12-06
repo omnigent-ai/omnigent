@@ -173,6 +173,11 @@ async def test_authentication_precedes_body_and_workspace_queries(
             assert response.json()["code"] == "unauthorized"
             assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
             assert statements == []
+        response = await client.post(
+            "/internal/v1/missing", headers={"X-Omnigent-Plane-Token": TOKEN}
+        )
+        assert response.status_code == 404 and response.json()["code"] == "not_found"
+        assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
         app.state.feature_flags = FeatureFlags()
         with recorded_statements(db_uri) as statements:
             response = await client.post(
@@ -337,6 +342,12 @@ async def test_golden_requests_and_replies(
         ("timeout", None, 2),
         ("connection", None, 2),
         ("protocol", None, 2),
+        ("decoding", None, 2),
+        ("bare-404", None, 1),
+        ("bare-422", None, 1),
+        ("unknown-route", None, 1),
+        ("foreign-version", None, 1),
+        ("future-minor", False, 1),
         (503, None, 2),
         (401, None, 1),
         (403, None, 1),
@@ -364,11 +375,39 @@ async def test_transport_outcomes_are_bounded(
             raise httpx.ConnectError("unreachable", request=request)
         if failure == "protocol":
             raise httpx.RemoteProtocolError("Disconnected", request=request)
+        if failure == "decoding":
+            raise httpx.DecodingError("Invalid encoded response", request=request)
+        if failure == "bare-404":
+            return httpx.Response(404)
+        if failure == "bare-422":
+            return httpx.Response(422, json={"code": "invalid", "message": "test"})
+        if failure in ("unknown-route", "foreign-version", "future-minor"):
+            return httpx.Response(
+                404,
+                headers={
+                    "X-Omnigent-Plane-Api": "2.0"
+                    if failure == "foreign-version"
+                    else "1.1"
+                    if failure == "future-minor"
+                    else "1.0"
+                },
+                json={
+                    "code": "not_found" if failure == "unknown-route" else "gone",
+                    "message": "test",
+                },
+            )
         if failure == "invalid-reply":
             return httpx.Response(200, json={"result": "unknown"})
         if failure == 200:
             return httpx.Response(200, json={"result": "saved"})
-        return httpx.Response(int(failure), json={"code": "error", "message": "test"})
+        return httpx.Response(
+            int(failure),
+            headers={"X-Omnigent-Plane-Api": "1.0"},
+            json={
+                "code": "gone" if failure == 404 else "invalid" if failure == 422 else "error",
+                "message": "test",
+            },
+        )
 
     request = TurnDeliveryRequest(
         workspace_id=WORKSPACE,
