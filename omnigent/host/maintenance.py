@@ -84,6 +84,7 @@ class HostMaintenanceJanitor:
         startup_delay_s: float = _DEFAULT_STARTUP_DELAY_S,
         lock_retry_s: float = _DEFAULT_LOCK_RETRY_S,
         stage_skip_reasons: Mapping[str, Collection[str]] | None = None,
+        schedule_interval_s: float | None = None,
     ) -> None:
         self._stages = tuple(stages)
         self._lock_path = lock_path
@@ -94,6 +95,9 @@ class HostMaintenanceJanitor:
             for stage_name, reasons in (stage_skip_reasons or {}).items()
         }
         self._pending_reasons: set[str] = set()
+        # Also run on a timer, so time-based clean-up happens on a host with no other events.
+        self._schedule_interval_s = schedule_interval_s
+        self._schedule_task: asyncio.Task[None] | None = None
         self._startup_task: asyncio.Task[None] | None = None
         self._task: asyncio.Task[None] | None = None
         self._started = False
@@ -106,6 +110,7 @@ class HostMaintenanceJanitor:
         harness_tmp_parent: Path | None = None,
     ) -> HostMaintenanceJanitor:
         """Build the machine-global cleanup stages for a host daemon."""
+        from omnigent.host.worktree_cleanup import CLEANUP_INTERVAL_S
         from omnigent.process_logging import data_dir
         from omnigent.runtime.harnesses.paths import (
             absolute_harness_tmp_parent,
@@ -142,15 +147,26 @@ class HostMaintenanceJanitor:
 
             return await _run_sync_stage(reap_orphaned_native_bridge_dirs)
 
+        async def _clean_finished_worktrees() -> object:
+            from omnigent.host.worktree_cleanup import run_scheduled_cleanup
+
+            def _removed_count() -> int | None:
+                result = run_scheduled_cleanup()
+                return None if result is None else len(result.removed)
+
+            return await _run_sync_stage(_removed_count)
+
         return cls(
             stages=(
                 ("harness_process_orphans", _reap_harness_processes),
                 ("codex_process_registry", _reconcile_codex_processes),
                 ("terminal_orphans", _reap_terminals),
                 ("native_bridge_orphans", _reap_native_bridge_dirs),
+                ("finished_worktrees", _clean_finished_worktrees),
             ),
             lock_path=data_dir().resolve() / "locks" / "host-maintenance.lock",
             stage_skip_reasons={"native_bridge_orphans": {"runner_superseded"}},
+            schedule_interval_s=CLEANUP_INTERVAL_S,
         )
 
     def start(self) -> None:
@@ -162,6 +178,16 @@ class HostMaintenanceJanitor:
             self._trigger_after_startup_delay(),
             name="host-global-maintenance-startup-delay",
         )
+        if self._schedule_interval_s is not None:
+            self._schedule_task = asyncio.create_task(
+                self._trigger_on_schedule(self._schedule_interval_s),
+                name="host-global-maintenance-schedule",
+            )
+
+    async def _trigger_on_schedule(self, interval_s: float) -> None:
+        while not self._closing:
+            await asyncio.sleep(interval_s)
+            self.trigger("scheduled")
 
     def trigger(self, reason: str) -> None:
         """Request cleanup after a host-observed lifecycle event."""
@@ -181,6 +207,11 @@ class HostMaintenanceJanitor:
     async def shutdown(self) -> None:
         """Cancel delayed and active work during host shutdown."""
         self._closing = True
+        schedule_task, self._schedule_task = self._schedule_task, None
+        if schedule_task is not None:
+            schedule_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await schedule_task
         startup_task = self._startup_task
         if startup_task is not None:
             if not startup_task.done():
