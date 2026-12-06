@@ -439,7 +439,17 @@ async def test_transport_outcomes_are_bounded(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("base", ["", "/proxy/omni", "/internal"])
+@pytest.mark.parametrize(
+    "base,deployment,root",
+    [
+        ("", "direct", ""),
+        ("/proxy/omni", "direct", ""),
+        ("/internal", "direct", ""),
+        ("", "root", "/edge"),
+        ("", "root", "/internal"),
+        ("", "mounted", "/edge"),
+    ],
+)
 @pytest.mark.parametrize("paths", ["canonical", "raw", "public"])
 async def test_public_app_refuses_private_paths_with_spa_and_prefix(
     runtime_init: None,
@@ -448,6 +458,8 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
     monkeypatch: pytest.MonkeyPatch,
     base: str,
     paths: str,
+    deployment: str,
+    root: str,
 ) -> None:
     # A static mount can expose private-looking paths even without an API route.
     from omnigent.server import app as app_module
@@ -460,15 +472,22 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
     monkeypatch.setattr(app_module, "_WEB_UI_DIST", spa)
     from urllib.parse import unquote
 
+    from starlette.applications import Starlette
+    from starlette.routing import Mount
+
     for flags in ("", "factory"):
         public = _app(db_uri, tmp_path, flags, base_path=base)
+        server = Starlette(routes=[Mount(root, app=public)]) if deployment == "mounted" else public
+        scope_root = root if deployment == "root" else ""
         if paths == "public":
             # A reserved-looking deployment prefix must still serve public routes.
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=public), base_url="http://public"
+                transport=httpx.ASGITransport(app=server, root_path=scope_root),
+                base_url="http://public",
             ) as client:
-                assert (await client.get(base + "/")).status_code == 200
-                assert (await client.get(base + "/v1/projects")).status_code == 200
+                assert (await client.get(root + base + "/")).status_code == 200
+                response = await client.get(root + base + "/v1/projects")
+                assert response.status_code == 200 and response.json()["data"] == []
             continue
         variants = (
             ["/internal", "/internal/", "/internal/v1/sessions/x/turns", "/internal/existing.txt"]
@@ -484,15 +503,16 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
         )
         for prefix in {base} if base == "/internal" else {"", base}:
             for path in variants:
-                target = prefix + path
+                target = root + prefix + path
 
-                async def raw_app(scope, receive, send, *, target=target, public=public):
+                async def raw_app(scope, receive, send, *, target=target, server=server):
                     # Supply the decoded ASGI path directly, before a client can normalize it.
                     scope = dict(scope, path=unquote(target), raw_path=target.encode())
-                    await public(scope, receive, send)
+                    await server(scope, receive, send)
 
                 async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=raw_app), base_url="http://public"
+                    transport=httpx.ASGITransport(app=raw_app, root_path=scope_root),
+                    base_url="http://public",
                 ) as client:
                     for method in ("GET", "POST"):
                         with recorded_statements(db_uri) as statements:
