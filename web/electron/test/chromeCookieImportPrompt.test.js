@@ -21,7 +21,11 @@ Module["_load"] = function (request, ...rest) {
   return origLoad.call(this, request, ...rest);
 };
 
-const { buildCookieImportPrompt, askToImportChromeCookies } = require("../src/browserIpc");
+const {
+  buildCookieImportPrompt,
+  askToImportChromeCookies,
+  askToOpenLocalFile,
+} = require("../src/browserIpc");
 
 afterEach(() => mock.restoreAll());
 
@@ -148,5 +152,59 @@ describe("askToImportChromeCookies", () => {
     assert.equal(approved, false);
     assert.equal(calls[0].length, 1);
     assert.match(calls[0][0].detail, /example\.com/);
+  });
+});
+
+describe("askToOpenLocalFile", () => {
+  const grant = { filePath: "/work/site/index.html", root: "/work/site", scope: "folder" };
+
+  it("makes Cancel the default, so Enter declines the file", async () => {
+    const calls = [];
+    mock.method(electronStub.dialog, "showMessageBox", async (...args) => {
+      calls.push(args);
+      return { response: 0 };
+    });
+    assert.equal(await askToOpenLocalFile(grant), false);
+    const options = calls[0][0];
+    assert.deepEqual(options.buttons, ["Cancel", "Open"]);
+    assert.equal(options.type, "warning");
+    assert.equal(options.defaultId, 0);
+    assert.equal(options.cancelId, 0);
+  });
+
+  it("opens the file only on the Open button", async () => {
+    mock.method(electronStub.dialog, "showMessageBox", async () => ({ response: 1 }));
+    assert.equal(await askToOpenLocalFile(grant), true);
+  });
+
+  it("never shows a prompt that is already aborted, and passes the signal to a live one", async () => {
+    const calls = [];
+    mock.method(electronStub.dialog, "showMessageBox", async (...args) => {
+      calls.push(args);
+      return { response: 1 };
+    });
+    const aborted = new AbortController();
+    aborted.abort();
+    assert.equal(await askToOpenLocalFile({ ...grant, signal: aborted.signal }), false);
+    assert.equal(calls.length, 0, "an aborted prompt is never shown");
+    const live = new AbortController();
+    assert.equal(await askToOpenLocalFile({ ...grant, signal: live.signal }), true);
+    assert.equal(calls[0].at(-1).signal, live.signal);
+  });
+
+  it("parents the prompt to a live window, and falls back to an unparented one", async () => {
+    const calls = [];
+    mock.method(electronStub.dialog, "showMessageBox", async (...args) => {
+      calls.push(args);
+      return { response: 1 };
+    });
+    const parentWindow = { isDestroyed: () => false };
+    assert.equal(await askToOpenLocalFile({ ...grant, parentWindow }), true);
+    assert.equal(calls[0][0], parentWindow);
+    assert.equal(calls[0][1].defaultId, 0);
+    const goneWindow = { isDestroyed: () => true };
+    assert.equal(await askToOpenLocalFile({ ...grant, parentWindow: goneWindow }), true);
+    assert.equal(calls[1].length, 1, "the unparented overload takes only the options");
+    assert.equal(calls[1][0].defaultId, 0);
   });
 });

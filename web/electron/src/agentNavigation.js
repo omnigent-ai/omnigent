@@ -42,6 +42,8 @@ const DROP_SNAPSHOT_JS =
  * @param {(conversationId: string) => () => boolean} deps.beginAgentNavigation
  *   The registry's navigation generations: starts one, returning whether it's
  *   still the newest.
+ * @param {(conversationId: string, url: string) => string} [deps.displayUrl]
+ *   The address a view's URL is reported as (a local page's `file:` URL).
  */
 
 function createAgentNavigation({
@@ -50,6 +52,7 @@ function createAgentNavigation({
   checkAgentNavigationFor,
   historyLoadTimeoutMs,
   beginAgentNavigation,
+  displayUrl = (_conversationId, url) => url,
 }) {
   // An inactive view is never laid out (0x0), so agent input would find no
   // viewport. Size it off-screen; setActive re-applies the pane's real bounds.
@@ -164,7 +167,7 @@ function createAgentNavigation({
       /* the page is going away or has no script context: nothing to drop */
     }
     try {
-      return { ok: true, url: wc.getURL(), title: wc.getTitle() };
+      return { ok: true, url: displayUrl(conversationId, wc.getURL()), title: wc.getTitle() };
     } catch {
       return { ok: false, error: "browser view closed" };
     }

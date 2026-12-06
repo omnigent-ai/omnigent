@@ -376,7 +376,7 @@ describe("browser IPC Arca context", () => {
         },
       },
     );
-    assert.deepEqual(checks, [["source", "http://localhost", context]]);
+    assert.deepEqual(checks, [["source", "http://localhost", context, { requestedBy: "agent" }]]);
     assert.deepEqual(calls[0][3], { force: true, agent: true, agentContext: context });
   });
 
@@ -598,6 +598,7 @@ function setup({
   chromeCookieStore,
   platform = "darwin",
   confirmCookieImport = async () => true,
+  confirmLocalFile,
   getWindowForEvent = () => null,
   getAgentContextForEvent,
   showsServerForEvent,
@@ -614,6 +615,7 @@ function setup({
     chromeCookieStore,
     platform,
     confirmCookieImport,
+    confirmLocalFile,
     getWindowForEvent,
     getAgentContextForEvent,
     showsServerForEvent,
@@ -667,6 +669,251 @@ for (const initialUrl of ["", "about:blank"]) {
   }
 }
 
+describe("browser IPC local files", () => {
+  const PAGE = "omnigent-local://grant1/index.html";
+  const FILE = "file:///work/site/index.html";
+
+  // The session's host is this computer unless a test says otherwise.
+  function localSetup({
+    openLocalFile,
+    confirmLocalFile = async () => true,
+    agentContext = { hostIsThisMachine: true },
+  } = {}) {
+    const window = { id: "window-1" };
+    const ctx = setup({
+      conversationId: null,
+      confirmLocalFile,
+      getWindowForEvent: () => window,
+      getAgentContextForEvent: () => agentContext,
+    });
+    const navigated = [];
+    const checked = [];
+    const checkedBy = [];
+    let generation = 0;
+    Object.assign(ctx.registry, {
+      openLocalFile,
+      // A newer navigation supersedes an older one, as in the real registry.
+      beginAgentNavigation: () => {
+        const mine = ++generation;
+        return () => generation === mine;
+      },
+      displayUrl: (_id, url) => (url.startsWith("omnigent-local://grant1/") ? FILE : url),
+      checkAgentNavigation: async (_id, url, _context, opts) => {
+        checked.push(url);
+        checkedBy.push(opts?.requestedBy);
+        return { ok: true };
+      },
+    });
+    const open = ctx.registry.openOrNavigate;
+    ctx.registry.openOrNavigate = (id, url, ...rest) => {
+      navigated.push(url);
+      return open(id, url, ...rest);
+    };
+    const navigate = (url, opts) =>
+      ctx.ipcMain.invoke("omnigent:browser-open-or-navigate", ctx.event, {
+        conversationId: "conv_1",
+        url,
+        ...(opts && { opts }),
+      });
+    return { ...ctx, window, navigated, checked, checkedBy, navigate };
+  }
+
+  it("asks main's confirmation, then loads the local page and reports its file URL", async () => {
+    const prompts = [];
+    const ctx = localSetup({
+      openLocalFile: async (id, url, confirm) => {
+        assert.deepEqual([id, url], ["conv_1", FILE]);
+        const approved = await confirm({ filePath: "/work/site/index.html", scope: "folder" });
+        return approved ? { ok: true, url: PAGE } : { ok: false, error: "cancelled" };
+      },
+      confirmLocalFile: async (request) => {
+        prompts.push(request);
+        return true;
+      },
+    });
+    const result = await ctx.navigate(FILE);
+    assert.equal(result.ok, true);
+    assert.deepEqual(prompts, [
+      {
+        filePath: "/work/site/index.html",
+        scope: "folder",
+        requestedBy: "user",
+        parentWindow: ctx.window,
+      },
+    ]);
+    assert.deepEqual(ctx.checked, [PAGE], "the policy still judges the local page URL");
+    assert.deepEqual(ctx.navigated, [PAGE]);
+
+    const page = ctx.registry.get("conv_1").view.webContents;
+    page.emit("did-navigate", PAGE);
+    const changed = ctx.sent.filter((s) => s.channel === "browser-url-changed").at(-1);
+    assert.equal(changed.payload.url, FILE, "the URL bar shows the file address");
+    page.getURL = () => PAGE;
+    const restored = ctx.ipcMain.invoke("omnigent:browser-has-view", ctx.event, {
+      conversationId: "conv_1",
+    });
+    assert.equal(restored.url, FILE);
+  });
+
+  it("opens nothing when the user cancels or the file is refused", async () => {
+    const ctx = localSetup({
+      openLocalFile: async (_id, _url, confirm) =>
+        (await confirm({}))
+          ? { ok: true, url: PAGE }
+          : { ok: false, cancelled: true, error: "Opening was cancelled." },
+      confirmLocalFile: async () => false,
+    });
+    assert.deepEqual(await ctx.navigate(FILE), {
+      ok: false,
+      created: false,
+      cancelled: true,
+      error: "Opening was cancelled.",
+    });
+    assert.deepEqual(ctx.navigated, []);
+    assert.deepEqual(ctx.checked, []);
+  });
+
+  it("tells the user when the agent asks to open a file", async () => {
+    const prompts = [];
+    const ctx = localSetup({
+      openLocalFile: async (_id, _url, confirm) =>
+        (await confirm({ filePath: "/work/site/index.html" }))
+          ? { ok: true, url: PAGE }
+          : { ok: false, cancelled: true, error: "cancelled" },
+      confirmLocalFile: async (request) => {
+        prompts.push(request.requestedBy);
+        return true;
+      },
+    });
+    assert.equal((await ctx.navigate(FILE, { agent: true })).ok, true);
+    assert.deepEqual(prompts, ["agent"]);
+  });
+
+  it("shows the user why a file wasn't opened, without navigating", async () => {
+    const ctx = localSetup({
+      openLocalFile: async () => ({ ok: false, error: "File not found: /work/site/missing.html" }),
+      confirmLocalFile: async () => assert.fail("a missing file is not asked about"),
+    });
+    assert.deepEqual(await ctx.navigate(FILE), {
+      ok: false,
+      created: false,
+      error: "File not found: /work/site/missing.html",
+    });
+    assert.deepEqual(ctx.navigated, []);
+  });
+
+  // A file path resolves on this computer, so only a session on this machine reaches one. A
+  // tunneled localhost preview reaches its own host, not this disk.
+  for (const [label, agentContext] of [
+    ["another host", { hostIsThisMachine: false }],
+    ["an SSH preview", { hostIsSshPreview: true }],
+    ["a trusted remote host", { hostIsTrustedRemotePreview: true }],
+  ]) {
+    it(`refuses an agent's file from ${label}, without asking`, async () => {
+      const ctx = localSetup({
+        agentContext,
+        openLocalFile: async () =>
+          assert.fail("a session off this computer must not reach the file check"),
+        confirmLocalFile: async () => assert.fail("a session off this computer must not prompt"),
+      });
+      assert.deepEqual(await ctx.navigate(FILE, { agent: true }), {
+        ok: false,
+        created: false,
+        error: "The local file couldn't be opened in the Browser pane.",
+      });
+      assert.deepEqual(ctx.navigated, []);
+    });
+  }
+
+  it("still lets the user open a file from a session on another host", async () => {
+    const ctx = localSetup({
+      agentContext: { hostIsThisMachine: false },
+      openLocalFile: async (_id, _url, confirm) =>
+        (await confirm({ filePath: "/work/site/index.html" }))
+          ? { ok: true, url: PAGE }
+          : { ok: false, cancelled: true, error: "cancelled" },
+      confirmLocalFile: async () => true,
+    });
+    assert.equal((await ctx.navigate(FILE)).ok, true);
+    assert.deepEqual(ctx.navigated, [PAGE]);
+  });
+
+  it("tells the registry which requester a local page is for, so grants are judged per requester", async () => {
+    const ctx = localSetup({ agentContext: { hostIsThisMachine: false } });
+    await ctx.navigate(PAGE, { agent: true });
+    await ctx.navigate(PAGE);
+    assert.deepEqual(ctx.checkedBy, ["agent", "user"]);
+  });
+
+  it("gives the agent one error for every file that doesn't open", async () => {
+    const results = [
+      { ok: false, error: "File not found: /work/secret.html" },
+      { ok: false, cancelled: true, error: "Opening the local file was cancelled." },
+    ];
+    const ctx = localSetup({ openLocalFile: async () => results.shift() });
+    const generic = {
+      ok: false,
+      created: false,
+      error: "The local file couldn't be opened in the Browser pane.",
+    };
+    assert.deepEqual(await ctx.navigate(FILE, { agent: true }), generic);
+    assert.deepEqual(await ctx.navigate(FILE, { agent: true }), generic);
+  });
+
+  it("opens nothing when a newer navigation replaces the request during the prompt", async () => {
+    let stillWanted;
+    let replace;
+    const ctx = localSetup({
+      openLocalFile: async (_id, _url, confirm, opts) => {
+        await confirm({ filePath: "/work/site/index.html" });
+        stillWanted = opts.isCurrent();
+        return stillWanted ? { ok: true, url: PAGE } : { ok: false, cancelled: true, error: "x" };
+      },
+      confirmLocalFile: async () => {
+        await replace();
+        return true;
+      },
+    });
+    replace = () => ctx.navigate("https://example.com/");
+    const result = await ctx.navigate(FILE);
+    assert.equal(result.ok, false);
+    assert.equal(result.superseded, true);
+    assert.equal(stillWanted, false, "the registry is told before it records a grant");
+    assert.deepEqual(ctx.navigated, ["https://example.com/"]);
+  });
+
+  it("keeps an agent request's approval that arrives after its deadline, without navigating", async () => {
+    let stillWanted;
+    const ctx = localSetup({
+      openLocalFile: async (_id, _url, confirm, opts) => {
+        await confirm({ filePath: "/work/site/index.html" });
+        stillWanted = opts.isCurrent();
+        return { ok: true, url: PAGE };
+      },
+      confirmLocalFile: () =>
+        new Promise((resolve) => {
+          setTimeout(() => resolve(true), 40);
+        }),
+    });
+    const result = await ctx.navigate(FILE, { agent: true, deadlineAt: Date.now() + 10 });
+    assert.equal(stillWanted, true, "the registry records the user's approval");
+    assert.deepEqual(result, {
+      ok: false,
+      created: false,
+      error: "The local file couldn't be opened in the Browser pane.",
+    });
+    assert.deepEqual(ctx.navigated, [], "an expired call changes no page");
+  });
+
+  it("leaves web URLs to the URL policy without asking about files", async () => {
+    const ctx = localSetup({
+      openLocalFile: async () => assert.fail("a web URL is not a local file"),
+    });
+    assert.equal((await ctx.navigate("https://example.com/")).ok, true);
+    assert.deepEqual(ctx.navigated, ["https://example.com/"]);
+  });
+});
+
 it("does not mistake subframe loading for an initial main-frame navigation", () => {
   const webContents = makeWebContents({ url: "about:blank" });
   webContents.isLoadingMainFrame = () => false;
@@ -677,6 +924,43 @@ it("does not mistake subframe loading for an initial main-frame navigation", () 
     conversationId: "conv_1",
   });
   assert.equal("pendingUrl" in result, false);
+});
+
+describe("browser IPC agent reads of local pages", () => {
+  const LOCAL_PAGE = "omnigent-local://grant1/index.html";
+  const SCREENSHOT = { conversationId: "conv_1" };
+
+  // A page showing a local file, whose screenshot records each capture.
+  function localPageSetup(agentContext) {
+    const webContents = makeWebContents({ url: LOCAL_PAGE });
+    const captures = [];
+    webContents.capturePage = async () => {
+      captures.push(LOCAL_PAGE);
+      return { toPNG: () => Buffer.from("png") };
+    };
+    const ctx = setup({
+      conversationId: "conv_1",
+      webContents,
+      getAgentContextForEvent: () => agentContext,
+    });
+    return { ...ctx, captures };
+  }
+
+  it("refuses an agent's read of a local page from a session on another host", async () => {
+    const { ipcMain, event, captures } = localPageSetup({ hostIsSshPreview: true });
+    assert.deepEqual(await ipcMain.invoke("omnigent:browser-screenshot", event, SCREENSHOT), {
+      ok: false,
+      error: "The local page isn't available to this session's agent.",
+    });
+    assert.deepEqual(captures, [], "the page is not captured");
+  });
+
+  it("still lets an agent on this computer read a local page", async () => {
+    const { ipcMain, event, captures } = localPageSetup({ hostIsThisMachine: true });
+    const result = await ipcMain.invoke("omnigent:browser-screenshot", event, SCREENSHOT);
+    assert.equal(result.ok, true);
+    assert.deepEqual(captures, [LOCAL_PAGE]);
+  });
 });
 
 describe("browser IPC localhost previews from hosts reached over SSH", () => {
