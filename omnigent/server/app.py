@@ -6,6 +6,7 @@ import json
 import logging
 import mimetypes
 import os
+import posixpath
 import re
 import tarfile
 import time
@@ -29,6 +30,7 @@ from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import StatementError
+from starlette._utils import get_route_path
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
@@ -255,6 +257,7 @@ if TYPE_CHECKING:
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
+    from omnigent.planes.api import TurnDelivery
 
 _logger = logging.getLogger(__name__)
 
@@ -796,6 +799,59 @@ def _rewrite_web_ui_index(html: str, base_path: str) -> str:
     return rewritten
 
 
+def _scope_with_base_path(scope: Scope, base_path: str) -> Scope:
+    """Apply the public deployment prefix before Starlette resolves its route path."""
+    if base_path and scope["type"] in ("http", "websocket"):
+        path = scope.get("path", "")
+        if path == base_path or path.startswith(f"{base_path}/"):
+            scope = dict(scope)
+            scope["path"] = path[len(base_path) :] or "/"
+            raw_path = scope.get("raw_path")
+            if isinstance(raw_path, (bytes, bytearray)):
+                prefix = base_path.encode()
+                if raw_path.startswith(prefix):
+                    scope["raw_path"] = raw_path[len(prefix) :] or b"/"
+            scope["root_path"] = base_path
+    return scope
+
+
+class _RejectInternalPathsMiddleware:
+    """Keep the separate service API out of public routing and static fallback."""
+
+    def __init__(self, app: ASGIApp, base_path: str) -> None:
+        self.app = app
+        self.base_path = base_path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+        canonical = posixpath.normpath("/" + path.lstrip("/"))
+        private = False
+        # Match the base middleware and router in order, without rewriting their scope.
+        # Also check normalized input so dot segments cannot hide the private namespace.
+        for candidate in (path, canonical):
+            candidate_scope = dict(scope, path=candidate)
+            routed = _scope_with_base_path(candidate_scope, self.base_path)
+            route_paths = [get_route_path(routed)]
+            if routed is not candidate_scope:
+                # Inner middleware also sees the base-stripped path before routing.
+                route_paths.append(routed["path"])
+            for route_path in route_paths:
+                route_path = posixpath.normpath("/" + route_path.lstrip("/"))
+                private |= route_path == "/internal" or route_path.startswith("/internal/")
+        if private:
+            if scope["type"] == "http":
+                response = JSONResponse({"detail": "Not Found"}, status_code=404)
+                await response(scope, receive, send)
+                return
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
+        await self.app(scope, receive, send)
+
+
 class BasePathMiddleware:
     """Strip a configured public base path prefix from incoming request paths.
 
@@ -816,17 +872,7 @@ class BasePathMiddleware:
         self.base_path = base_path
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if self.base_path and scope["type"] in ("http", "websocket"):
-            path = scope.get("path", "")
-            if path == self.base_path or path.startswith(f"{self.base_path}/"):
-                scope = dict(scope)
-                scope["path"] = path[len(self.base_path) :] or "/"
-                raw_path = scope.get("raw_path")
-                if isinstance(raw_path, (bytes, bytearray)):
-                    prefix = self.base_path.encode()
-                    if raw_path.startswith(prefix):
-                        scope["raw_path"] = raw_path[len(prefix) :] or b"/"
-                scope["root_path"] = self.base_path
+        scope = _scope_with_base_path(scope, self.base_path)
         await self.app(scope, receive, send)
 
 
@@ -2040,6 +2086,7 @@ def create_app(
     space_store: SpaceStore | None = None,
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
+    turn_delivery: "TurnDelivery | None" = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2915,7 +2962,9 @@ def create_app(
 
     app.state.session_inputs = factory_inputs
     # Deployments can replace this session-side boundary before workers start.
-    app.state.turn_delivery = InProcessTurnDelivery(app, factory_inputs)
+    app.state.turn_delivery = (
+        turn_delivery if turn_delivery is not None else InProcessTurnDelivery(app, factory_inputs)
+    )
 
     async def deliver_factory_turn(
         session: "Conversation",
@@ -6576,6 +6625,8 @@ def create_app(
         # Only wired when a base path is configured: a root deployment pays
         # no per-request cost.
         app.add_middleware(BasePathMiddleware, base_path=resolved_base_path)
+
+    app.add_middleware(_RejectInternalPathsMiddleware, base_path=resolved_base_path)
 
     if plane != "all":
         # Retain the existing endpoints and dependencies; only their ownership changes.
