@@ -315,7 +315,7 @@ class FactoryRuntime:
         )
 
     def _sessions_deleted(self, conversations: Sequence[DeletedConversation]) -> None:
-        """Release deleted claims; moves to the session-events deleted event in Phase 2."""
+        """Release role bindings held by deleted sessions."""
         if not self.may_be_enabled() or not self.tables_ready():
             return
         codec = self._session_ids()

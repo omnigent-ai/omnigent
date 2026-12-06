@@ -3,13 +3,14 @@
 import asyncio
 import threading
 import time
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import Request
 from pydantic import ValidationError
 
-from omnigent.db.account_authority import account_authority_scope
+from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.db.db_models import current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_settings
@@ -70,8 +71,9 @@ _ROLE_START_LIMIT = 1024
 
 @dataclass
 class _RoleStart:
-    task: asyncio.Task[RoleSessionReply]
     request: RoleSessionRequest
+    task: asyncio.Task[RoleSessionReply] = field(init=False)
+    cleanup: Callable[[], Awaitable[None]] | None = None
     completed_at: float | None = None
     shared: bool = False
 
@@ -127,7 +129,8 @@ class InProcessRoleSessions:
             )
             if owner != request.user_id:
                 return
-        await self._conversations.delete_conversation(session_id, run_delete_hooks=False)
+        if entry.cleanup is not None:
+            await entry.cleanup()
 
     async def _join(self, request: RoleSessionRequest) -> RoleSessionReply:
         if request.workspace_id != current_workspace_id():
@@ -186,10 +189,10 @@ class InProcessRoleSessions:
                                 "Role starts are busy; retry the request",
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
                             )
-                    task = asyncio.create_task(self._create(request))
-                    entry = _RoleStart(task, request)
+                    entry = _RoleStart(request)
+                    entry.task = asyncio.create_task(self._create(request, entry))
                     self._starts[key] = entry
-                    task.add_done_callback(
+                    entry.task.add_done_callback(
                         lambda done, slot=entry: self._finished(key, slot, done)
                     )
                 else:
@@ -222,6 +225,13 @@ class InProcessRoleSessions:
                             del self._starts[key]
                     continue
             result = await asyncio.shield(entry.task)
+            if current_account_user() is not None:
+                permissions = self._app.state.permission_store
+                if permissions is None:
+                    raise OmnigentError(
+                        "Account authority is unavailable", code=ErrorCode.UNAUTHORIZED
+                    )
+                await asyncio.to_thread(permissions.validate_account_authority, request.user_id)
             return result.model_copy(update={"joined": joined})
 
     def _finished(
@@ -235,7 +245,7 @@ class InProcessRoleSessions:
                 else:
                     entry.completed_at = time.monotonic()
 
-    async def _create(self, request: RoleSessionRequest) -> RoleSessionReply:
+    async def _create(self, request: RoleSessionRequest, entry: _RoleStart) -> RoleSessionReply:
         if not request.fields.get("agent_id"):
             raise OmnigentError(
                 "agent_id is required to start this role", code=ErrorCode.INVALID_INPUT
@@ -256,6 +266,10 @@ class InProcessRoleSessions:
             raise OmnigentError(
                 "Invalid role session settings", code=ErrorCode.INVALID_INPUT
             ) from exc
+
+        def retain_cleanup(cleanup: Callable[[], Awaitable[None]]) -> None:
+            entry.cleanup = cleanup
+
         context = Request({"type": "http", "app": self._app, "headers": []})
         session = await self._app.state.session_create(
             context,
@@ -263,5 +277,6 @@ class InProcessRoleSessions:
             body,
             identity_source=request.identity_source,
             role_session=request,
+            on_role_discard=retain_cleanup,
         )
         return RoleSessionReply(session_id=session.id, joined=False)

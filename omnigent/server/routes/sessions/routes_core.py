@@ -2069,6 +2069,7 @@ def register_core_routes(
         identity_source: str | None = None,
         propagate_identity_race: bool = False,
         role_session: RoleSessionRequest | None = None,
+        on_role_discard: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
@@ -2350,10 +2351,16 @@ def register_core_routes(
                         "The role start changed; retry the request", code=ErrorCode.CONFLICT
                     )
                 resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
+                if conv is not None and resp.runner_id is not None:
+                    unreturned.runner_routing = dataclasses.replace(
+                        conv, runner_id=resp.runner_id, host_id=resp.host_id
+                    )
+                if on_role_discard is not None:
+                    on_role_discard(lambda: _finish_undo(unreturned))
             return resp
         except Exception:
             if role_session is not None:
-                # The internal caller can retry this id only after failed creation is undone.
+                # Undo failed internal creates before a retry can make another session.
                 await _finish_undo(unreturned)
             raise
 
@@ -2364,6 +2371,7 @@ def register_core_routes(
         *,
         identity_source: str | None = None,
         role_session: RoleSessionRequest | None = None,
+        on_role_discard: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
     ) -> SessionResponse:
         """Create a top-level session from *body* for *user_id*'s own request.
 
@@ -2387,6 +2395,7 @@ def register_core_routes(
                 identity_source=identity_source,
                 propagate_identity_race=True,
                 role_session=role_session,
+                on_role_discard=on_role_discard,
             ),
             name="create-session",
         )

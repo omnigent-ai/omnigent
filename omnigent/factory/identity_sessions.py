@@ -201,6 +201,7 @@ async def start_identity_session(
             if winner is None or winner.active_session_id is None:
                 raise OmnigentError("The role start changed; retry", code=ErrorCode.CONFLICT)
             started = RoleSessionReply(session_id=winner.active_session_id, joined=True)
+            await factory.wait_identity_session_ready(started.session_id)
     return {
         "object": "project.identity.session",
         "identity_id": api_identity_id(identity_id),

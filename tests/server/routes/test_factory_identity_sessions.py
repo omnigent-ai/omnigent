@@ -982,8 +982,9 @@ async def test_role_claim_materializes_artifacts_before_its_transaction(
 
 
 @pytest.mark.parametrize("captured", [None, "registered-generation"])
+@pytest.mark.parametrize("phase", ["fresh", "cached", "bind"])
 async def test_http_role_create_preserves_revoked_account_authority(
-    client_for: Any, db_uri: str, captured: str | None
+    client_for: Any, db_uri: str, captured: str | None, phase: str
 ) -> None:
     # An independently scoped receiver must reject authority revoked while HTTP is delayed.
     from omnigent.db.account_authority import account_authority_scope
@@ -1002,12 +1003,17 @@ async def test_http_role_create_preserves_revoked_account_authority(
         )
     internal = create_session_plane_app(app, auth=SharedTokenAuth("role-test-token"))
 
+    armed = phase == "fresh"
+
     class RevokedInTransit(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            with engine.begin() as connection:
-                connection.execute(
-                    sa.update(SqlUser).where(SqlUser.id == ALICE).values(account_generation=new)
-                )
+            if armed:
+                with engine.begin() as connection:
+                    connection.execute(
+                        sa.update(SqlUser)
+                        .where(SqlUser.id == ALICE)
+                        .values(account_generation=new)
+                    )
             with account_authority_scope(None, None):
                 return await httpx.ASGITransport(app=internal).handle_async_request(request)
 
@@ -1021,9 +1027,38 @@ async def test_http_role_create_preserves_revoked_account_authority(
         fields={"agent_id": IDENTITY_AGENT_ID},
     )
     async with HttpRoleSessions(token="role-test-token", transport=RevokedInTransit()) as plane:
+        primed = None
+        if phase != "fresh":
+            # Revocation after a ready create must fence both replay and adoption.
+            with account_authority_scope(ALICE, old):
+                primed = await plane.create(body)
+            armed = True
+        identities = SqlAlchemyProjectIdentityStore(db_uri)
+        if phase == "bind":
+            with engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlUser).where(SqlUser.id == ALICE).values(account_generation=new)
+                )
+            with account_authority_scope(ALICE, old), pytest.raises(OmnigentError) as error:
+                await asyncio.to_thread(
+                    identities.set_active_session,
+                    project_id,
+                    identity_id,
+                    primed.session_id,
+                    expected=None,
+                )
+            assert error.value.code == ErrorCode.UNAUTHORIZED
+            assert identities.get_identity(project_id, identity_id).active_session_id is None
+            return
         with account_authority_scope(ALICE, old), pytest.raises(OmnigentError) as error:
             await plane.create(body)
         assert error.value.code == ErrorCode.UNAUTHORIZED
+        assert identities.get_identity(project_id, identity_id).active_session_id is None
+        if primed is not None:
+            assert (
+                SqlAlchemyConversationStore(db_uri).get_conversation(primed.session_id) is not None
+            )
+            return
         assert SqlAlchemyConversationStore(db_uri).list_conversations(limit=1).data == []
         from omnigent.db.db_models import SqlSessionPermission
 
@@ -1620,6 +1655,7 @@ async def test_session_create_never_replaces_an_identitys_live_session(
         (True, "history"),
         (False, "input"),
         (False, "winner-failure"),
+        (False, "identity"),
         (False, "abandoned"),
         (False, "slow-winner"),
         (False, "archived-winner"),
@@ -1631,6 +1667,7 @@ async def test_session_create_never_replaces_an_identitys_live_session(
         "archived",
         "durable-input",
         "winner-failure",
+        "identity-result",
         "abandoned",
         "slow-winner",
         "archived-winner",
@@ -1648,6 +1685,74 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
 ) -> None:
     first, second = client_for("factory"), client_for("factory")
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
+    if race_kind == "identity":
+        # A public winner can still roll back after the role candidate is ready.
+        from omnigent.db.query_context import current_query_name
+
+        prepared, create_allowed = threading.Event(), threading.Event()
+        granting, fail_grant, redirecting = threading.Event(), threading.Event(), threading.Event()
+        grant_held = False
+        wait_ready = FactoryRuntime.wait_identity_session_ready
+
+        async def observe_redirect(self, session_id):
+            redirecting.set()
+            return await wait_ready(self, session_id)
+
+        def hold_snapshot(_session):
+            if (current_query_name() or "").endswith(".prepare_project_identity_session"):
+                prepared.set()
+                assert create_allowed.wait(10)
+
+        def hold_grant(_session, transaction):
+            nonlocal grant_held
+            if (
+                (current_query_name() or "").endswith(".grant_permission")
+                and not grant_held
+                and transaction.parent is None
+            ):
+                grant_held = True
+                granting.set()
+                assert fail_grant.wait(10)
+                raise OmnigentError("Owner grant failed", code=ErrorCode.CONFLICT)
+
+        monkeypatch.setattr(FactoryRuntime, "wait_identity_session_ready", observe_redirect)
+        sa.event.listen(sa.orm.Session, "after_commit", hold_snapshot)
+        sa.event.listen(sa.orm.Session, "after_transaction_create", hold_grant)
+        role = asyncio.create_task(_start(second, project_id, identity_id))
+        public = watching = None
+        try:
+            assert await asyncio.to_thread(prepared.wait, 10)
+            public = asyncio.create_task(
+                first.post(
+                    "/v1/sessions",
+                    headers=HEADERS,
+                    json={
+                        "project_id": project_id,
+                        "project_identity_id": identity_id,
+                        "title": "race-winner",
+                    },
+                )
+            )
+            assert await asyncio.to_thread(granting.wait, 10)
+            create_allowed.set()
+            watching = asyncio.create_task(asyncio.to_thread(redirecting.wait, 10))
+            await asyncio.wait({role, watching}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            fail_grant.set()
+            responses = await asyncio.gather(public, role)
+            assert [response.status_code for response in responses] == [409, 409], [
+                r.text for r in responses
+            ]
+        finally:
+            create_allowed.set()
+            fail_grant.set()
+            redirecting.set()
+            await asyncio.gather(
+                *(task for task in (role, public, watching) if task is not None),
+                return_exceptions=True,
+            )
+            sa.event.remove(sa.orm.Session, "after_commit", hold_snapshot)
+            sa.event.remove(sa.orm.Session, "after_transaction_create", hold_grant)
+        return
     if race_kind == "identity-deleted":
         from unittest.mock import AsyncMock, Mock
 

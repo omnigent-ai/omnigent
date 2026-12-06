@@ -947,6 +947,7 @@ class SqlAlchemyProjectIdentityStore:
                 return False
 
         def write(session: Session) -> bool:
+            require_active_account(session, None)
             row = get_envelope_row(session, SqlProjectIdentity, key, with_for_update=True)
             if row is None:
                 return False
