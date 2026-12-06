@@ -27,7 +27,6 @@ import type { OpenOptions } from "../planOpen";
 import type { TabLanding } from "../workspaceTabsStore";
 import {
   WORKSPACE_SIDEBAR_LAYOUT,
-  WORKSPACE_TOOLBAR_CLASS,
   WorkspaceSidebarLayout,
   WorkspaceSidebarToggle,
   useWorkspaceSidebarWidth,
@@ -213,12 +212,12 @@ function FilesPlaceView({
   const run = useRunAction(onNavigate, onOpen);
   const placePosition = usePosition(place.line);
   const shownPosition = position ?? placePosition;
-  // With no file open, a narrow Files tab is the tree itself rather than an empty page.
+  // With no file open, the tree always shows, and a narrow Files tab is the tree itself.
   const tree = useWorkspaceSidebar(FILES_TREE_VISIBLE_STORAGE_KEY, {
-    fillWhenNarrow: place.path === undefined,
+    alwaysShown: place.path === undefined,
   });
   const treeWidth = useWorkspaceSidebarWidth(tree, FILES_TREE_WIDTH);
-  useFilesTreeToggleCommand(tree, commandsActive);
+  useFilesTreeToggleCommand(tree, commandsActive && !tree.alwaysShown);
   const goToFileKeys = shortcutKeys("palette.files");
   const fileFinderAvailable = useFileFinderAvailable(conversationId);
   // ⌘K reveals the file and roots the tree from here, so both stay while it is hidden.
@@ -275,35 +274,34 @@ function FilesPlaceView({
       }
     >
       {place.path === undefined ? (
+        // The tree's own header is the page's toolbar; a tree across the page leaves no room
+        // for anything beside it.
         <div className={cn("flex flex-col bg-background", WORKSPACE_SIDEBAR_LAYOUT.page)}>
-          <div
-            className={cn(WORKSPACE_TOOLBAR_CLASS, "justify-end", WORKSPACE_SIDEBAR_LAYOUT.toolbar)}
-          >
-            {treeToggle}
-          </div>
-          <div
-            className={cn(
-              "flex flex-col items-center justify-center gap-1 px-6 text-center",
-              WORKSPACE_SIDEBAR_LAYOUT.content,
-            )}
-          >
-            <p className="text-ui font-medium text-foreground">Open a file</p>
-            <p className="text-ui text-muted-foreground">
-              Pick a file in the tree, or search for one.
-            </p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="mt-2"
-              disabled={!fileFinderAvailable}
-              onClick={() => requestFileFinder(conversationId)}
+          {!tree.fills && (
+            <div
+              className={cn(
+                "flex flex-col items-center justify-center gap-1 px-6 text-center",
+                WORKSPACE_SIDEBAR_LAYOUT.content,
+              )}
             >
-              <SearchIcon />
-              Go to file
-              {goToFileKeys.length > 0 ? <CompactShortcutKeys keys={goToFileKeys} /> : null}
-            </Button>
-          </div>
+              <p className="text-ui font-medium text-foreground">Open a file</p>
+              <p className="text-ui text-muted-foreground">
+                Pick a file in the tree, or search for one.
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-2"
+                disabled={!fileFinderAvailable}
+                onClick={() => requestFileFinder(conversationId)}
+              >
+                <SearchIcon />
+                Go to file
+                {goToFileKeys.length > 0 ? <CompactShortcutKeys keys={goToFileKeys} /> : null}
+              </Button>
+            </div>
+          )}
         </div>
       ) : (
         <FilesPageViewer
