@@ -9,14 +9,16 @@
 import { Loader2Icon } from "lucide-react";
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
-import { useTerminalIsDark } from "@/components/theme/useTerminalIsDark";
+import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { Button } from "@/components/ui/button";
+import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { toast } from "sonner";
 import {
   isTerminalClipboardWritePending,
@@ -36,7 +38,13 @@ import {
   type TerminalClipboardPreference,
 } from "@/lib/terminalClipboardPreferences";
 import { subscribeCodeFont } from "@/lib/codeFontPreferences";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { TERMINAL_FILE_DROP_LABEL } from "@/lib/terminalFileInput";
+import { useTerminalFileInput } from "./useTerminalFileInput";
 import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+import { CLAUDE_TERMINAL_ID, registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
+import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
 import {
   isTerminalLaunching,
   resolveInitialAttachUrl,
@@ -46,6 +54,7 @@ import {
   withAttachParams,
 } from "@/lib/terminals";
 import { getSessionHost, markHostKeyless, isHostKeyless } from "@/lib/sessionHost";
+import { noteTerminalInput } from "@/lib/terminalInputTimes";
 import {
   TerminalClipboardPrompt,
   type TerminalClipboardDecision,
@@ -59,7 +68,6 @@ import {
   isUnexpectedTerminalClose,
   resolveTerminalWorkspaceFileLink,
   TerminalSession,
-  terminalTheme,
   WS_CLOSE_WRONG_REPLICA,
 } from "./TerminalSession";
 
@@ -208,7 +216,21 @@ export function TerminalView({
     return true;
   }, []);
   const [state, setState] = useState<ConnectionState>({ kind: "connecting" });
+  const commandDrafts = useContext(ShellCommandDraftContext);
+  const draftKey = `${sessionId}:${terminalId}`;
+  const draft = commandDrafts?.drafts[draftKey];
+  const pastedCommandRef = useRef<string | null>(null);
+  const setDraft = commandDrafts?.setDraft;
   const [connectAttempt, setConnectAttempt] = useState(0);
+  // The pane around the engine: where file pastes and drops are taken and the drop cue shows.
+  const serverInfo = useServerInfo();
+  const [filePane, setFilePane] = useState<HTMLDivElement | null>(null);
+  const isFileDragActive = useTerminalFileInput({
+    pane: filePane,
+    enabled: isFeatureEnabled(serverInfo, "terminal_file_upload"),
+    readOnly,
+    noticeId: `terminal-files:${sessionId}:${terminalId}`,
+  });
   const [resumeError, setResumeError] = useState<string | null>(null);
   const clipboardServerIdentity = getOmnigentServerIdentity();
   const clipboardScope = JSON.stringify([clipboardServerIdentity, sessionId, terminalId, readOnly]);
@@ -292,14 +314,16 @@ export function TerminalView({
   // Lets the close handler tell "stable connection finally dropped"
   // (reset the budget) from "re-dial died straight away" (burn it).
   const connectedAtRef = useRef<number | null>(null);
-  // A Settings change re-themes a live terminal through the setTheme effect below.
-  const isDark = useTerminalIsDark();
-  const terminalBackground = terminalTheme(isDark).background;
+  // A Settings or theme change re-themes a live terminal through the setTheme effect below.
+  const { isDark, colors: terminalColors } = useTerminalSurfaceColors();
+  const terminalBackground = terminalColors.background;
   // Stable ref so the theme-update effect can reach the live session
   // without adding isDark to the attachSession deps (which would
   // reconnect the WebSocket on every theme change).
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
+  const terminalColorsRef = useRef(terminalColors);
+  terminalColorsRef.current = terminalColors;
   const sessionRef = useRef<TerminalSession | null>(null);
   // Stable refs so callback prop changes never recreate the WS session.
   const onStateChangeRef = useRef(onStateChange);
@@ -312,6 +336,28 @@ export function TerminalView({
   activeRef.current = active;
   const focusOnConnectRef = useRef(focusOnConnect);
   focusOnConnectRef.current = focusOnConnect;
+  useEffect(() => {
+    if (draft === undefined || !setDraft || !active || readOnly) return;
+    if (state.kind === "closed" || state.kind === "error") {
+      setDraft(draftKey, null);
+      return;
+    }
+    const session = sessionRef.current;
+    if (state.kind !== "connected" || !session || pastedCommandRef.current === draftKey) return;
+    return session.pasteCommand(draft, (error) => {
+      pastedCommandRef.current = draftKey;
+      setDraft(draftKey, null);
+      if (error) toast.error(error);
+      else session.focus();
+    });
+  }, [draft, draftKey, setDraft, active, readOnly, state.kind]);
+  useEffect(() => {
+    const session = sessionRef.current;
+    if (readOnly || terminalId !== CLAUDE_TERMINAL_ID || state.kind !== "connected" || !session) {
+      return;
+    }
+    return registerClaudeDraftTerminal(sessionId, session);
+  }, [sessionId, terminalId, readOnly, state.kind]);
   // Track whether this terminal has already tried a keyless re-dial after a
   // 4400 wrong-replica close. If keyless still fails with 4400, the host is
   // genuinely unreachable — stop retrying.
@@ -600,13 +646,14 @@ export function TerminalView({
         await Promise.resolve();
         if (superseded()) return;
         // Browser WebSockets carry the host ID in the query string so they
-        // reach the replica holding the runner tunnel. Hostless sessions
-        // and direct connections need no routing key.
-        const computedHostId = (() => {
-          if (!isHostRoutingEnabled()) return undefined;
-          if (isDatabricksWorkspace() && keylessRef.current) return undefined;
+        // reach the replica holding the runner tunnel. A host proven keyless
+        // dials unkeyed; a hostless session carries the client's own key.
+        const routing = ((): { hostId?: string; unkeyed?: boolean } => {
+          if (!isHostRoutingEnabled()) return {};
+          if (isDatabricksWorkspace() && keylessRef.current) return { unkeyed: true };
           const h = getSessionHost(sessionId);
-          return h && (!isDatabricksWorkspace() || !isHostKeyless(h)) ? h : undefined;
+          if (!h) return {};
+          return !isDatabricksWorkspace() || !isHostKeyless(h) ? { hostId: h } : { unkeyed: true };
         })();
         const awaitLaunch = isTerminalLaunching(terminalId);
         dialedDuringLaunchRef.current = awaitLaunch;
@@ -614,8 +661,9 @@ export function TerminalView({
           sessionId,
           terminalId,
           readOnly,
-          computedHostId,
+          routing.hostId,
           awaitLaunch,
+          routing.unkeyed,
         );
         const directUrl = directAttachUrl ? withAttachParams(directAttachUrl, readOnly) : undefined;
         // Never keep the user waiting on the direct path: this resolves
@@ -626,15 +674,23 @@ export function TerminalView({
         terminalSession = new TerminalSession(
           node,
           url,
-          notifyState,
+          // A session given up for a later attach, or this view unmounting, reports nothing more.
+          (next) => {
+            if (!superseded()) notifyState(next);
+          },
           isDarkRef.current,
           notifyActivity,
-          notifyInput,
+          // Typing makes an earlier "is this shell idle?" reading of this shell out of date.
+          () => {
+            noteTerminalInput(sessionId, terminalId);
+            notifyInput();
+          },
           !readOnly && activeRef.current,
           notifyClipboardRequest,
           focusOnConnectRef.current,
           terminalId === "terminal_codex_main",
           notifyFileLink,
+          terminalColorsRef.current,
         );
         sessionRef.current = terminalSession;
         // Relay-connected with a direct URL on offer: negotiate the
@@ -675,8 +731,8 @@ export function TerminalView({
 
   // Push theme changes into the live session without remounting.
   useEffect(() => {
-    sessionRef.current?.setTheme(isDark);
-  }, [isDark]);
+    sessionRef.current?.setTheme(isDark, terminalColors);
+  }, [isDark, terminalColors]);
 
   useEffect(() => {
     sessionRef.current?.setClipboardEnabled(!readOnly && active);
@@ -843,6 +899,7 @@ export function TerminalView({
         />
       )}
       <div
+        ref={setFilePane}
         className="relative min-h-0 flex-1 overflow-hidden p-3"
         style={{ backgroundColor: terminalBackground }}
       >
@@ -857,6 +914,9 @@ export function TerminalView({
             resumePending={resumePending}
             resumeError={resumeError}
           />
+        )}
+        {isFileDragActive && filePane !== null && (
+          <FileDropOverlay container={filePane} label={TERMINAL_FILE_DROP_LABEL} />
         )}
       </div>
     </div>
@@ -991,6 +1051,7 @@ export function buildAttachPath(
  * :param hostId: The session's host_id, forwarded as the routing key
  *     ``?omnigent_slice_key=``.
  * :param awaitLaunch: Wait for a terminal whose create is still in flight.
+ * :param unkeyed: Dial without a routing key (a host whose tunnels connected without one).
  * :returns: The fully-qualified ``ws(s)://`` URL.
  */
 function buildAttachUrl(
@@ -999,8 +1060,14 @@ function buildAttachUrl(
   readOnly: boolean,
   hostId?: string,
   awaitLaunch = false,
+  unkeyed = false,
 ): string {
   // Delegates origin/prefix resolution to the embed host when present
   // (standalone falls back to the current page's origin).
-  return resolveWebSocketUrl(buildAttachPath(sessionId, terminalId, readOnly, hostId, awaitLaunch));
+  return resolveWebSocketUrl(
+    buildAttachPath(sessionId, terminalId, readOnly, hostId, awaitLaunch),
+    {
+      unkeyed,
+    },
+  );
 }

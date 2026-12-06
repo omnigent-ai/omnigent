@@ -511,6 +511,17 @@ check_bubblewrap() {
   fi
 }
 
+python_request() {
+  # Rosetta reports x86_64 even on Apple Silicon. Pin the native interpreter
+  # so uv cannot reuse an Intel Python already installed on these machines.
+  if [ "$(uname -s)" = Darwin ] &&
+    { [ "$(uname -m)" = arm64 ] || [ "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" = 1 ]; }; then
+    printf 'cpython-%s-macos-aarch64\n' "$PYTHON_VERSION"
+  else
+    printf '%s\n' "$PYTHON_VERSION"
+  fi
+}
+
 install_omnigent() {
   # PyPI wheels bundle the web UI; --repo builds it from source with npm.
   # Extras apply to every install mode, including Databricks by default.
@@ -535,9 +546,9 @@ install_omnigent() {
     target="${PACKAGE_NAME}${extras_suffix}"
     step "Installing Omnigent${extras_suffix:+ $extras_suffix} (Python $PYTHON_VERSION)"
   fi
-  # --force so re-running upgrades instead of no-op'ing; -q hides uv's
-  # "Installed N executables" summary (the package also ships an `omni` alias).
-  if ! run_with_spinner "uv tool install" uv tool install --force -q --python "$PYTHON_VERSION" "$target"; then
+  # --reinstall replaces existing hard-linked packages with private copies.
+  # -q hides uv's executable summary (the package also ships an `omni` alias).
+  if ! run_with_spinner "uv tool install" uv tool install --force --reinstall -q --link-mode copy --python "$(python_request)" "$target"; then
     if [ -n "${UV_DEFAULT_INDEX:-}${UV_INDEX_URL:-}" ]; then
       fail "Omnigent could not be installed. Check the error above."
     fi
