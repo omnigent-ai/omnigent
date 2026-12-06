@@ -45,6 +45,11 @@ reattach when the session moves to another host.
   when it has one (e.g. Claude native), and its chat otherwise.
 - `split-panes`: behind `splittable_terminal_view_ui`, split the Terminal view
   into shell panes, resize them (each side stays within 25–75%), and close them.
+- `file-input`: behind `terminal_file_upload`, a file pasted or dropped on any
+  terminal is taken by the page instead of being lost or typed as its bare name.
+  For now it says the file wasn't added and points to the chat. Text pastes are
+  unchanged, including a copy that carries text beside an image (spreadsheet
+  cells, rich text). With the flag off every gesture behaves as before.
 
 ## How to get to it (user POV)
 
@@ -145,8 +150,8 @@ with their own terminal retain the switcher.
   close zsh and bash. They're still running."
 - Tabs as panes: in a terminal-first session's panes view, a session owner can show a
   workspace sidebar tab as a pane beside the chat and the agent's terminal. Right-click the tab
-  and choose **Open as pane**, or run ⌘K's **Open workspace tab as pane** for the selected tab;
-  an ended shell or a split with no room left says why it can't. Or drag the tab out of the
+  and choose **Move out of sidebar**, or run ⌘K's **Move workspace tab out of sidebar** for the
+  selected tab; an ended shell or a split with no room left says why it can't. Or drag the tab out of the
   strip onto the panes: a preview marks the spot under the pointer, the release opens it there,
   and Escape puts it back. A shell opens as the same running shell. While a tab is a pane it
   leaves the strip, All tabs and ⌘K's tab rows; its pane can close it or move it back to the
@@ -220,6 +225,13 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   `tests/e2e_ui/shells/test_sidebar_tab_as_pane.py` opens a sidebar shell as a pane from its
   tab menu, and drags a shell's tab over a split and over a lone chat, where it previews and
   opens beside them.
+- **`file-input`:** `tests/e2e_ui/shells/test_terminal_file_input.py` pastes a
+  file with its name as text, pastes cells beside an image, and drops a file on a
+  real shell with
+  the flag on and off, and reads what the shell received. Unit tests cover the drop
+  on the agent terminal not reaching the chat composer. A real OS drag isn't
+  automated: with the flag on, drag a file from the file manager onto a shell and
+  expect the drop cue, then the notice, and nothing typed.
 - **`agent-terminal-view`, `user-shell`, `split-panes`, keyboard:** no e2e
   coverage; component tests `web/src/hooks/useViewModeToggleHotkey.test.tsx`,
   `web/src/hooks/useNewShellHotkey.test.tsx`,

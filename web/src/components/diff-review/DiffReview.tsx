@@ -86,6 +86,11 @@ import {
 } from "./diffReviewCommands";
 import { useDiffFileOrder } from "./diffFileOrderPreference";
 import { useOwnedFilesOnly, writeOwnedFilesOnly } from "./ownedFilesPreference";
+import {
+  readReviewFilters,
+  rememberReviewFilters,
+  useReviewFilterMemoryKey,
+} from "./reviewFilterMemory";
 import { useDiffWorkers } from "./sharedDiffWorkers";
 import {
   type DiffReviewBase,
@@ -97,7 +102,6 @@ import { DiffReviewTree, OWNED_BY_YOU } from "./DiffReviewTree";
 import { useFocusedReviewFolder } from "./focusedReviewFolder";
 import {
   applyFilterAction,
-  DEFAULT_DIFF_REVIEW_FILTERS,
   effectiveReviewFilters,
   filterReviewPaths,
   hasActiveFilters,
@@ -111,7 +115,6 @@ import {
   visibleReviewFiles,
   type DiffFilterAction,
   type DiffReviewFile,
-  type DiffReviewFilters,
 } from "./diffReviewModel";
 import { MarkdownDiffPreview } from "./MarkdownDiffPreview";
 import { MARKDOWN_DIFF_SECTION_ATTRIBUTE } from "./markdownDiffSection";
@@ -440,7 +443,16 @@ export function DiffReview<A = undefined>({
   const [treeSearchFocusRequest, setTreeSearchFocusRequest] = useState(0);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [languagesOpen, setLanguagesOpen] = useState(false);
-  const [chosenFilters, setFilters] = useState<DiffReviewFilters>(DEFAULT_DIFF_REVIEW_FILTERS);
+  // The filters this review last showed in its tab, so leaving it and coming back keeps them.
+  const filterMemoryKey = useReviewFilterMemoryKey(reviewScope);
+  const [chosen, setChosen] = useState(() => ({
+    scope: filterMemoryKey,
+    filters: readReviewFilters(filterMemoryKey),
+  }));
+  // Another review shown in place starts from its own filters.
+  const chosenFilters =
+    chosen.scope === filterMemoryKey ? chosen.filters : readReviewFilters(filterMemoryKey);
+  useEffect(() => rememberReviewFilters(chosen.scope, chosen.filters), [chosen]);
   // The owned-only choice is remembered per review; it applies while the reader owns a file.
   const chosenOwnedOnly = useOwnedFilesOnly(reviewScope);
   const filters = useMemo(
@@ -678,9 +690,16 @@ export function DiffReview<A = undefined>({
       setPinnedPath(null);
       if (action.type === "setOwnedFilesOnly") writeOwnedFilesOnly(reviewScope, action.value);
       if (action.type === "clearFilters") writeOwnedFilesOnly(reviewScope, false);
-      setFilters((current) => applyFilterAction(current, action, files));
+      setChosen((current) => ({
+        scope: filterMemoryKey,
+        filters: applyFilterAction(
+          current.scope === filterMemoryKey ? current.filters : readReviewFilters(filterMemoryKey),
+          action,
+          files,
+        ),
+      }));
     },
-    [files, reviewScope],
+    [files, reviewScope, filterMemoryKey],
   );
   const ownedCount = ownedFileCount(files);
   const ownedFiles = useMemo(

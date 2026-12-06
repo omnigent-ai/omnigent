@@ -47,8 +47,6 @@ from omnigent.factory.ticket_outputs import pull_request_url
 from omnigent.factory.ticket_store import EventActor
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.session_pull_requests import parse_reports
-from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.session_pull_request_store import (
     FetchedState,
@@ -66,6 +64,7 @@ from tests.factory._beta_helpers import (
     _docs,
     _project,
     _session,
+    opt_in_runtime,
     record_doc_reads,
     recorded_build_budget,
     snapshot_key,
@@ -80,17 +79,8 @@ SHA = "a" * 40
 def runtime(
     db_uri: str, store: SqlAlchemyBetaFactoryStore, project: str
 ) -> Iterator[FactoryRuntime]:
-    SqlAlchemyProjectStore(db_uri).create(project, "PR board", None)
-    factory = FactoryRuntime(
-        db_uri,
-        enabled_for=lambda _: True,
-        access_provider=DefaultProjectAccessProvider(),
-        conversation_store=SqlAlchemyConversationStore(db_uri),
-    )
-    factory.settings.update(project, actor_user_id=None, changes={"enabled": True})
-    factory._stores["beta"] = store
-    yield factory
-    factory.close()
+    with opt_in_runtime(db_uri, project, store) as factory:
+        yield factory
 
 
 def _ticket(

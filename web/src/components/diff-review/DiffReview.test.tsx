@@ -38,6 +38,7 @@ import {
   resetUnsavedOwnedFilesOnly,
   writeOwnedFilesOnly,
 } from "./ownedFilesPreference";
+import { resetRememberedReviewFilters, ReviewFilterMemoryScope } from "./reviewFilterMemory";
 import { computeFileDiff } from "./fileDiffComputation";
 import type { ReviewRevealTarget, ReviewScrollAnchor } from "./reviewNavigation";
 import type { DiffReviewContent } from "./reviewItems";
@@ -226,6 +227,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   // Tree widths, viewed files and rich choices persist; a case's choices aren't the next one's.
   window.localStorage.clear();
+  resetRememberedReviewFilters();
   resetRememberedPaneWidthForTesting(CHANGES_REVIEW_TREE_WIDTH);
   resetRememberedPaneWidthForTesting(PULL_REQUEST_REVIEW_TREE_WIDTH);
 });
@@ -1378,6 +1380,50 @@ describe("the current file's actions in ⌘K", () => {
         .run(),
     );
     expect(ran).toEqual([FIRST, TEST]);
+  });
+
+  describe("filters kept by the review's tab", () => {
+    const TEST = "src/b.test.ts";
+    const listed = () => codeView.props!.items.map((item) => pathFromReviewItemId(item.id));
+    const reviewIn = (tab: string | null, reviewScope: string) => (
+      <ReviewFilterMemoryScope.Provider value={tab}>
+        <DiffReview {...filteredReview([FIRST, TEST])} reviewScope={reviewScope} />
+      </ReviewFilterMemoryScope.Provider>
+    );
+
+    it("shows a review again with the filters it last showed, apart from other reviews", () => {
+      const first = render(reviewIn("tab-1", "pull-request:one"));
+      showTestFiles("Only test files");
+      expect(listed()).toEqual([TEST]);
+
+      // Leaving the review, as for its Overview, and coming back keeps the test files alone.
+      first.unmount();
+      const again = render(reviewIn("tab-1", "pull-request:one"));
+      expect(listed()).toEqual([TEST]);
+
+      // Another review shown in its place starts from its own filters, and keeps the first's.
+      again.rerender(reviewIn("tab-1", "pull-request:two"));
+      expect(listed()).toEqual([FIRST, TEST]);
+      again.rerender(reviewIn("tab-1", "pull-request:one"));
+      expect(listed()).toEqual([TEST]);
+    });
+
+    it("starts the same review unfiltered in another tab", () => {
+      const first = render(reviewIn("tab-1", "pull-request:one"));
+      showTestFiles("Only test files");
+      first.unmount();
+      render(reviewIn("tab-2", "pull-request:one"));
+      expect(listed()).toEqual([FIRST, TEST]);
+    });
+
+    it("keeps nothing outside a tab that remembers filters", () => {
+      const first = render(reviewIn(null, "pull-request:one"));
+      showTestFiles("Only test files");
+      expect(listed()).toEqual([TEST]);
+      first.unmount();
+      render(reviewIn(null, "pull-request:one"));
+      expect(listed()).toEqual([FIRST, TEST]);
+    });
   });
 
   it("withdraws the file's actions when the filters list no file", () => {

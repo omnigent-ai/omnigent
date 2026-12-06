@@ -2333,6 +2333,12 @@ describe("PermissionsModal", () => {
       expect(screen.getAllByText("Can use as template").length).toBeGreaterThan(0);
       expect(screen.getByRole("button", { name: "Copy template link" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Copy link" })).toBeNull();
+      // Template sharing grants only template use, so the copy names no other level.
+      expect(screen.queryByText(/Can view lets people use it/)).toBeNull();
+      expect(screen.queryByText(/Can manage also lets/)).toBeNull();
+      expect(
+        screen.getByText(/make a space of their own from its page and defaults/),
+      ).toBeInTheDocument();
       fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
         target: { value: "carol@example.com" },
       });

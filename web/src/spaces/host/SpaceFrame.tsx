@@ -45,7 +45,7 @@ import type {
   SpacePendingInputShowRequest,
   SpaceSelection,
 } from "./spaceBridge";
-import { BridgeError, startSpaceBridge } from "./spaceBridge";
+import { BridgeError, SELECTION_TEXT_LIMIT, startSpaceBridge } from "./spaceBridge";
 import { SPACE_CACHED_READS_MAX_BYTES, spaceWatchCache } from "./spaceWatchCache";
 import {
   composeSpaceContextPrompt,
@@ -1117,6 +1117,11 @@ export function SpaceFrame({
           onReply={() => quoteSelection("reply")}
           onAskInSideChat={() => quoteSelection("side_chat")}
           onAddComment={onAddComment && selection ? () => onAddComment(selection) : undefined}
+          note={
+            selection !== null && selection.text.length >= SELECTION_TEXT_LIMIT
+              ? "Quoted up to 4,000 characters; the end of a longer selection is left out."
+              : undefined
+          }
         />
       )}
       {closedReason === "protocol_violations" && (

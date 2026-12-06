@@ -86,6 +86,9 @@ the header menu), and each place is a separate entry point.
   panes and terminal-styled shell output the active theme's colors, custom themes
   included, following theme changes without reconnecting; Off keeps the fixed
   terminal palette.
+  **Files in terminals** (`terminal_file_upload`) has terminals take files pasted
+  or dropped on them instead of losing them or typing a bare name; see
+  `terminals.md`'s `file-input`. Off leaves every paste and drop as before.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
@@ -560,8 +563,8 @@ the header menu), and each place is a separate entry point.
   burndown** approves the plan and starts the loop. **See an example** opens
   read-only sample data and **Leave example** returns to
   the picker. The person answers blocked bugs, approves behavior changes and
-  issue comments, and decides whether to merge. **Pick a different queue**
-  discards a pre-start queue after confirmation. **Pause**, **Resume**, and
+  issue comments, and decides whether to merge. **Delete this queue**
+  deletes a pre-start queue after confirmation. **Pause**, **Resume**, and
   **Stop** control the queue and its schedules; **Check for issues now** requests
   a check without waiting for the next scheduled pass. A copied running queue
   offers **Resume** to adopt it locally without controlling the original; a

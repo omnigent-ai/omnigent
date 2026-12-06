@@ -399,7 +399,7 @@ export const TAB_NOT_CLOSABLE_REASON = "You need edit access to close this shell
 export const NO_TABS_REASON = "No workspace tabs are open.";
 export const SEARCH_TABS_LABEL = "Search tabs…";
 export const PINNED_EDGE_REASON = "Pinned tabs stay before the other tabs.";
-export const OPEN_AS_PANE_LABEL = "Open as pane";
+export const MOVE_OUT_OF_SIDEBAR_LABEL = "Move out of sidebar";
 /** Swaps a tab for a New tab in its spot, from its menu; ⌘K names the tab it acts on. */
 export const SWITCH_APP_LABEL = "Switch app";
 export const SWITCH_APP_COMMAND_LABEL = `${SWITCH_APP_LABEL} in workspace tab`;
@@ -574,9 +574,9 @@ export function workspaceTabActionCommands(
     // Shown beside the chat and terminals, the tab leaves the sidebar until its pane closes.
     command(
       "open-as-pane",
-      "Open workspace tab as pane",
-      OPEN_AS_PANE_LABEL,
-      ["pane", "split", "beside", "side by side", "window"],
+      "Move workspace tab out of sidebar",
+      MOVE_OUT_OF_SIDEBAR_LABEL,
+      ["move", "sidebar", "pane", "open as pane", "split", "beside", "side by side", "window"],
       selectedTabAvailability(selected, facts.selectedPaneRefusal),
     ),
   ];

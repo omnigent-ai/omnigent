@@ -81,6 +81,11 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     label: "Terminal theme colors",
     description: "Color terminal panes from the active theme, including custom themes.",
   },
+  {
+    feature: "terminal_file_upload",
+    label: "Files in terminals",
+    description: "Take files pasted or dropped on a terminal instead of losing them.",
+  },
 ];
 
 /**

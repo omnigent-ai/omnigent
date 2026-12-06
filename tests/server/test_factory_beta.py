@@ -11,9 +11,11 @@ import logging
 import random
 import re
 import threading
+import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -27,7 +29,17 @@ from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta import cost, hooks, kinds, kpis, routes, tools, workers
+from omnigent.factory.beta import (
+    attribution_snapshot,
+    cost,
+    hooks,
+    kinds,
+    kpi_values,
+    kpis,
+    routes,
+    tools,
+    workers,
+)
 from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.memory import (
@@ -1512,6 +1524,20 @@ async def test_kpi_definitions_routes_and_numeric_history(make: Any) -> None:
     )
     assert replaced.status_code == 200 and replaced.json()["revision"] == 4
 
+    runtime = app.state.factory
+    # A newer definition head is neither an empty configuration nor writable.
+    runtime.beta.put_doc(project, "kpi_head", "project", {"v": 2, "revision": 1})
+    unreadable = {
+        "revision": None,
+        "kpis": [],
+        "readable": False,
+        "unreadable_reason": "unsupported_head",
+    }
+    assert (await client.get(f"/v1/projects/{project}/kpis")).json() == unreadable
+    response = await client.put(f"/v1/projects/{project}/kpis", json={"kpis": [KPI_DEFINITION]})
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "kpi_definitions_unreadable"
+
 
 @pytest.mark.asyncio
 async def test_kpi_size_refusal_is_clear_and_keeps_the_current_revision(
@@ -1783,3 +1809,204 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
         assert app.state.factory._turn_callbacks == []
     finally:
         app.state.factory.close()
+
+
+@pytest.mark.asyncio
+async def test_kpi_values_and_attribution_are_viewer_reads(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frozen = int(time.time() // 86_400) * 86_400 + 43_200
+    monkeypatch.setattr(
+        kpi_values, "time", SimpleNamespace(time=lambda: frozen, monotonic=time.monotonic)
+    )
+    monkeypatch.setattr(
+        attribution_snapshot,
+        "time",
+        SimpleNamespace(time=lambda: frozen, monotonic=time.monotonic),
+    )
+    monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: frozen)
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    paths = [
+        f"/v1/projects/{project}/kpis/values",
+        f"/v1/projects/{project}/factory/beta/spend/attribution",
+    ]
+    assert (
+        await client.put(
+            f"/v1/projects/{project}/kpis",
+            json={
+                "kpis": [
+                    {
+                        "name": "Spend",
+                        "metric": "spend_usd",
+                        "why": "Stay within budget.",
+                        "target": 10,
+                        "direction": "at_most",
+                    }
+                ]
+            },
+        )
+    ).status_code == 200
+    attribution_args = {"dimension": "ticket"}
+    refresh_path = f"/v1/projects/{project}/factory/beta/kpis/attribution/refresh"
+    missing = await client.get(paths[1], params=attribution_args)
+    assert missing.status_code == 409
+    assert missing.json() == {
+        "error": {
+            "code": "conflict",
+            "message": "This hasn't been calculated yet; an Editor can refresh it",
+        }
+    }
+
+    async def refresh(days: int = 30) -> dict[str, Any]:
+        for _ in range(100):
+            response = await client.post(refresh_path, params={"days": days})
+            assert response.status_code == 200, response.text
+            progress = response.json()
+            if progress["complete"]:
+                assert progress["generation"] is not None
+                assert progress["building_generation"] is None
+                return progress
+            assert progress["building"] is True
+            assert progress["progress"] is not None
+        pytest.fail("The attribution refresh did not finish")
+
+    await refresh()
+    for path in paths:
+        assert (await client.get(path, params=attribution_args)).status_code == 200
+        for days in (0, 401):
+            assert (
+                await client.get(path, params={**attribution_args, "days": days})
+            ).status_code == 422
+        assert (
+            await client.get(path, params=attribution_args, headers={"X-Forwarded-Email": BOB})
+        ).status_code in {
+            403,
+            404,
+        }
+    runtime = app.state.factory
+    entity = runtime.project(project)
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    assert (await client.post(refresh_path, headers={"X-Forwarded-Email": BOB})).status_code in {
+        403,
+        404,
+    }
+    for path in paths:
+        response = await client.get(
+            path, params=attribution_args, headers={"X-Forwarded-Email": BOB}
+        )
+        assert response.status_code == 200, response.text
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.create_conversation(project_id=project)
+    provider = BetaToolProvider(runtime)
+    reply = await provider.call(conversation, "kpi_values_get", {"days": 7}, {"run_as": BOB})
+    assert not reply["isError"], reply
+    assert json.loads(reply["result"]["output"])["kpis"][0]["value"] == 0
+    spend = await provider.call(
+        conversation, "spend_attribution_get", attribution_args, {"run_as": BOB}
+    )
+    assert not spend["isError"], spend
+    assert json.loads(spend["result"]["output"])["total_micros"] == 0
+    assert (await provider.call(conversation, "kpi_values_get", {"days": True}, {"run_as": BOB}))[
+        "isError"
+    ]
+    # Exercise cursor and alias wiring; allocation matrices live in component tests.
+    ticket_ids = []
+    for index, amount in enumerate((3, 5)):
+        root = conversations.create_conversation(
+            project_id=project,
+            labels={PROJECT_IDENTITY_LABEL_KEY: "1" * 32 if index == 0 else LEAD_IDENTITY_UUID},
+        )
+        response = await client.post(
+            f"/v1/projects/{project}/tickets", json={"title": f"Bounded ticket {index}"}
+        )
+        assert response.status_code == 200, response.text
+        ticket_id = response.json()["id"]
+        ticket_ids.append(ticket_id)
+        runtime.tickets.link_session(project, ticket_id, root.id)
+        runtime.beta.add_to_totals(
+            project, "cost_day", {total_key(frozen // 86_400, root.id): amount}, field="micros"
+        )
+    assert (await client.get(paths[1])).status_code == 422
+    await refresh(1)
+    args = {"dimension": "ticket", "days": 1, "limit": 1}
+    first = (await client.get(paths[1], params=args)).json()
+    assert first["next_cursor"]
+    canonical = await client.get(
+        f"/v1/projects/{project}/factory/beta/kpis/attribution", params=args
+    )
+    assert canonical.status_code == 200 and canonical.json() == first
+    continuation = {**args, "after": first["next_cursor"]}
+    second = (await client.get(paths[1], params=continuation)).json()
+    assert second["next_cursor"] is None
+    assert [row["ticket_id"] for row in first["items"] + second["items"]] == sorted(ticket_ids)
+    for options, expected_page in ((args, first), (continuation, second)):
+        reply = await provider.call(
+            conversation, "spend_attribution_get", options, {"run_as": BOB}
+        )
+        assert not reply["isError"], reply
+        assert json.loads(reply["result"]["output"]) == expected_page
+    role_args = {"dimension": "role", "days": 1, "limit": 1}
+    role_page = (await client.get(paths[1], params=role_args)).json()
+    assert role_page["items"][0]["identity_id"] == "1" * 32
+    reply = await provider.call(conversation, "spend_attribution_get", role_args, {"run_as": BOB})
+    assert not reply["isError"] and json.loads(reply["result"]["output"]) == role_page
+
+    bad = {"dimension": "ticket", "days": 1, "after": "broken"}
+    response = await client.get(paths[1], params=bad)
+    assert response.status_code == 400, response.text
+    assert (await provider.call(conversation, "spend_attribution_get", bad, {"run_as": BOB}))[
+        "isError"
+    ]
+
+    group_key = f"{first['generation']}:t:{sorted(ticket_ids)[0]}"
+    saved_group = runtime.beta.get_doc(project, "spend_attribution", group_key)
+    assert saved_group is not None
+    runtime.beta.put_doc(project, "spend_attribution", group_key, {"v": 2, "micros": 7})
+    partial_args = {"dimension": "ticket", "days": 1, "limit": 1}
+    response = await client.get(paths[1], params=partial_args, headers={"X-Forwarded-Email": BOB})
+    assert response.status_code == 200, response.text
+    partial_page = response.json()
+    assert partial_page["items"] == [] and partial_page["page_skipped"] == 1
+    assert partial_page["partial"] is True and partial_page["next_cursor"] is not None
+    assert partial_page["totals_scope"] == "generation" and partial_page["total_micros"] == 8
+    reply = await provider.call(
+        conversation, "spend_attribution_get", partial_args, {"run_as": BOB}
+    )
+    assert not reply["isError"] and json.loads(reply["result"]["output"]) == partial_page
+    runtime.beta.put_doc(project, "spend_attribution", group_key, saved_group.payload)
+
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_EDIT, actor=ALICE)
+    assert (await client.post(refresh_path, headers={"X-Forwarded-Email": BOB})).status_code == 200
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
+
+    SqlProjectShareProvider(db_uri).revoke(entity, BOB, actor=ALICE)
+    assert (await provider.call(conversation, "kpi_values_get", {}, {"run_as": BOB}))["isError"]
+
+    # KPI values keep the lifetime-history refusal; attribution pages use
+    # stored generations and remain readable without scanning that history.
+    assert (
+        await client.put(f"/v1/projects/{project}/kpis", json={"kpis": [KPI_DEFINITION]})
+    ).status_code == 200
+    runtime.beta.add_to_totals(
+        project,
+        "cost_day",
+        {total_key(int(frozen // 86_400), conversation.id): 1},
+        field="micros",
+    )
+    monkeypatch.setattr(kpi_values, "EVENT_MAX", 1)
+    response = await client.get(paths[0], params={"days": 1})
+    assert response.status_code == 409
+    assert response.json() == {
+        "error": {
+            "code": "kpi_history_limit",
+            "message": "This project's full history is too large for KPI values yet.",
+        }
+    }
+    cached = await client.get(paths[1], params={**attribution_args, "days": 1})
+    assert cached.status_code == 200
+    assert cached.json()["total_micros"] == 8
+    monkeypatch.setattr(kpi_values, "EVENT_MAX", 10_000)
+    monkeypatch.setattr(kpi_values, "SOURCE_MAX", 1)
+    response = await client.get(paths[0])
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "conflict"

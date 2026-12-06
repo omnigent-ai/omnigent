@@ -44,7 +44,7 @@ import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePage
 import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
-import { SpaceStartDialog } from "./SpaceStart";
+import { SPACE_INTRO, SpaceStartDialog } from "./SpaceStart";
 import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { IN_APP_SPACE_OPEN, appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
 import {
@@ -356,8 +356,7 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
       <PanelsTopLeftIcon className="size-8 text-muted-foreground/50" />
       <p className="text-ui font-medium">No spaces yet</p>
       <p className="max-w-sm text-sm text-muted-foreground">
-        A space is a small app an agent builds for you: a board, a tracker, a report. Describe one
-        and a session builds it, or start from a template.
+        {SPACE_INTRO} Describe one and a session builds it, or start from a template.
       </p>
       <Button className="mt-2" componentId="spaces.empty.create" onClick={onCreate}>
         Create space
