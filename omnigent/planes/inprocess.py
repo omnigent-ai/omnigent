@@ -379,7 +379,14 @@ class InProcessRoleSessions:
                 "Invalid role session settings", code=ErrorCode.INVALID_INPUT
             ) from exc
 
-        context = Request({"type": "http", "app": self._app, "headers": []})
+        headers = []
+        if request.client_surface is not None:
+            headers.append((b"x-omnigent-client", request.client_surface.encode("ascii")))
+        if request.browser_agent_tools is not None:
+            headers.append(
+                (b"x-omnigent-browser-agent-tools", request.browser_agent_tools.encode("ascii"))
+            )
+        context = Request({"type": "http", "app": self._app, "headers": headers})
         session = await self._app.state.session_create(
             context,
             request.user_id,

@@ -138,6 +138,10 @@ class RoleSessionRequest(BaseModel):
     fields: dict[str, Any] = Field(default_factory=dict)
     identity_source: str | None = None
     authority: RoleSessionAuthority | None = None
+    client_surface: str | None = Field(
+        default=None, pattern=r"^(web|desktop|ios|android|mobile|cli|unknown)$"
+    )
+    browser_agent_tools: str | None = Field(default=None, pattern=r"^(on|trusted)$")
 
 
 class RoleSessionReply(BaseModel):

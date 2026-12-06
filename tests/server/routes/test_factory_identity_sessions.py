@@ -1187,7 +1187,7 @@ async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri:
             assert not [sql for sql in statements if "project_identities" in sql.lower()]
 
 
-@pytest.mark.parametrize("changed", [None, "role", "agent", "project"])
+@pytest.mark.parametrize("changed", [None, "role", "agent", "project", "agent-session"])
 async def test_role_claim_materializes_artifacts_before_its_transaction(
     client_for: Any, db_uri: str, tmp_path: Path, changed: str | None
 ) -> None:
@@ -1198,9 +1198,29 @@ async def test_role_claim_materializes_artifacts_before_its_transaction(
     app = client._transport.app
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     reads: list[str | None] = []
+    shared_agent = None
+    sibling = None
+    sibling_started = False
+    if changed == "agent-session":
+        agents = app.state.factory.agent_store
+        shared_id = uuid.uuid4().hex
+        shared_bundle = f"{shared_id}/bundle"
+        app.state.factory.artifact_store.put(
+            shared_bundle, app.state.factory.artifact_store.get(f"{IDENTITY_AGENT_ID}/bundle")
+        )
+        shared_agent = agents.create_user_agent(
+            shared_id, "Shared role agent", shared_bundle, ALICE
+        )
+        app.state.factory.identities.update_identity(
+            project_id, identity_id, actor_user_id=ALICE, agent_id=shared_agent.id
+        )
+        sibling = app.state.factory.identities.create_identity(
+            project_id, actor_user_id=ALICE, name="Sibling", agent_id=shared_agent.id
+        )
 
     class ObservedArtifacts(LocalArtifactStore):
         def get(self, key: str) -> bytes:
+            nonlocal sibling_started
             reads.append(current_query_name())
             if changed == "role":
                 app.state.factory.identities.update_identity(
@@ -1221,16 +1241,40 @@ async def test_role_claim_materializes_artifacts_before_its_transaction(
                     user_id=ALICE,
                     config={**project.config, "workspace": "/work/changed"},
                 )
+            elif (
+                changed == "agent-session"
+                and shared_agent is not None
+                and key == shared_agent.bundle_location
+                and not sibling_started
+            ):
+                assert sibling is not None
+                sibling_started = True
+                conversations = SqlAlchemyConversationStore(db_uri)
+                first = conversations.create_conversation(
+                    agent_id=shared_agent.id,
+                    project_id=project_id,
+                    labels={PROJECT_IDENTITY_LABEL_KEY: sibling.id},
+                )
+                SqlAlchemyPermissionStore(db_uri).grant(ALICE, first.id, LEVEL_OWNER)
+                assert app.state.factory.identities.set_active_session(
+                    project_id, sibling.id, first.id
+                )
             return super().get(key)
 
     app.state.factory.agent_cache = AgentCache(
         ObservedArtifacts(str(tmp_path / "artifacts")), tmp_path / "cold-role-cache"
     )
     response = await _start(client, project_id, identity_id)
-    assert response.status_code == (409 if changed else 200), response.text
+    settings_changed = changed is not None and changed != "agent-session"
+    assert response.status_code == (409 if settings_changed else 200), response.text
     assert reads
     assert not any(name and "prepare_project_identity_session" in name for name in reads)
-    if changed:
+    if changed == "agent-session":
+        assert shared_agent is not None
+        assert (
+            app.state.factory.agent_store.get_for_factory(shared_agent.id).session_id is not None
+        )
+    if settings_changed:
         assert (
             app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
             is None
@@ -1438,23 +1482,43 @@ async def test_http_role_create_routes_to_the_saved_host(
         )
 
 
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+@pytest.mark.parametrize(
+    "browser_tools,surface", [(None, "web"), ("on", "desktop"), ("trusted", "desktop")]
+)
 async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_resume_it(
-    client_for: Any, db_uri: str
+    client_for: Any, db_uri: str, form: str, browser_tools: str | None, surface: str
 ) -> None:
     client = client_for("factory")
+    _use_role_form(client, form)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     conversations = SqlAlchemyConversationStore(db_uri)
-    started = await _start(client, project_id, identity_id)
+    headers = {**HEADERS, "X-Omnigent-Client": surface}
+    if browser_tools is not None:
+        headers["X-Omnigent-Browser-Agent-Tools"] = f" {browser_tools.upper()} "
+    started = await _start(client, project_id, identity_id, headers)
     assert started.status_code == 200, started.text
     assert started.json()["created"] is True and started.json()["identity_id"] == identity_id
     session = conversations.get_conversation(started.json()["session_id"])
     assert session is not None and session.title == "Reviewer"
     assert (session.agent_id, session.workspace) == (IDENTITY_AGENT_ID, "/work/reviewer")
     assert session.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
+    from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY
+    from omnigent.tools.browser_agent_tools import (
+        BROWSER_AGENT_TOOLS_LABEL,
+        browser_agent_tools_turn_flag,
+    )
+
+    assert session.labels.get(CLIENT_SURFACE_LABEL_KEY) == surface
+    assert session.labels.get(BROWSER_AGENT_TOOLS_LABEL) == browser_tools
+    assert browser_agent_tools_turn_flag(session.labels) == {
+        "browser_agent_tools": browser_tools == "on",
+        "browser_trusted_input": browser_tools in {"on", "trusted"},
+    }
     identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id == session.id
 
-    resumed = await _start(client, project_id, identity_id)
+    resumed = await _start(client, project_id, identity_id.upper())
     assert resumed.json() == {**started.json(), "created": False}
     conversations.update_conversation(session.id, archived=True)
     replaced = (await _start(client, project_id, identity_id)).json()
@@ -1526,8 +1590,9 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
     SqlAlchemyProjectStore(db_uri).update(
         project_id, user_id=ALICE, config={"agent_id": NATIVE_AGENT_ID}
     )
-    started = await _start(client, project_id, "orchestrator")
+    started = await _start(client, project_id, str(uuid.UUID(LEAD_IDENTITY_UUID)))
     assert started.status_code == 200, started.text
+    assert started.json()["identity_id"] == "orchestrator"
     conversations = SqlAlchemyConversationStore(db_uri)
     session = conversations.get_conversation(started.json()["session_id"])
     assert session is not None and (session.agent_id, session.title) == (NATIVE_AGENT_ID, "Lead")

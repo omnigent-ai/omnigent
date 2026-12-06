@@ -160,7 +160,13 @@ class HttpRoleSessions(_HttpPlaneClient):
                     try:
                         response = await self._client.post(
                             "/internal/v1/role-sessions",
-                            json=request.model_dump(),
+                            json=request.model_dump(
+                                exclude={
+                                    field
+                                    for field in ("client_surface", "browser_agent_tools")
+                                    if getattr(request, field) is None
+                                }
+                            ),
                             headers=headers,
                         )
                     except httpx.RequestError:

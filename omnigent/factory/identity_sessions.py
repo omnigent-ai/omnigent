@@ -32,11 +32,33 @@ from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
+from omnigent.telemetry.surface import resolve_session_surface
+from omnigent.tools.browser_agent_tools import (
+    BROWSER_AGENT_TOOLS_LABEL,
+    browser_agent_tools_creation_labels,
+)
 from omnigent.util.session_lifecycle import is_session_closed
 
 _logger = logging.getLogger(__name__)
 
 _ID_MAX_CHARS = 64
+
+
+def _agent_launch_settings(agent: Agent | None) -> tuple[object, ...] | None:
+    """Compare launch configuration and authority without the derived session pointer."""
+    return (
+        (
+            agent.id,
+            agent.name,
+            agent.bundle_location,
+            agent.version,
+            agent.kind,
+            agent.created_by,
+            agent.project_id,
+        )
+        if agent is not None
+        else None
+    )
 
 
 async def start_identity_session(
@@ -117,6 +139,8 @@ async def start_identity_session(
     # Artifact reads can block on remote storage. Only database revalidation belongs
     # inside the start snapshot transaction, after the selected artifact has been checked.
     validated = await asyncio.to_thread(resolve_settings)
+    client_surface = resolve_session_surface(request.headers)
+    browser_labels = browser_agent_tools_creation_labels(request.headers)
 
     def prepare(
         identity: ProjectIdentity,
@@ -158,7 +182,7 @@ async def start_identity_session(
             validated is None
             or identity.agent_id != snapshot.agent_id
             or identity.session_overrides != snapshot.session_overrides
-            or agent != validated[1]
+            or _agent_launch_settings(agent) != _agent_launch_settings(validated[1])
         ):
             raise OmnigentError("The role settings changed; retry", code=ErrorCode.CONFLICT)
         fields = dict(validated[0].fields)
@@ -189,6 +213,8 @@ async def start_identity_session(
             fields=fields,
             identity_source=caller.source_session_id,
             authority=RoleSessionAuthority.capture(),
+            client_surface=client_surface,
+            browser_agent_tools=browser_labels.get(BROWSER_AGENT_TOOLS_LABEL),
         )
 
     expected, create_request = await asyncio.to_thread(
@@ -266,7 +292,7 @@ async def start_identity_session(
         raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
     return {
         "object": "project.identity.session",
-        "identity_id": api_identity_id(identity_id),
+        "identity_id": api_identity_id(snapshot.id),
         "session_id": started.session_id,
         "created": not started.joined,
     }
