@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import shutil
 import uuid
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -465,3 +466,46 @@ async def test_delete_session_bounds_the_wait_on_a_slow_init_unwind(
             create_request.cancel()
             with contextlib.suppress(BaseException):
                 await create_request
+
+
+async def test_delete_session_keeps_codex_state_a_tampered_label_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session's bridge id label can't make its teardown delete another session's state."""
+    from omnigent.harnesses.codex_native.bridge import (
+        CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+        CodexNativeBridgeState,
+        write_bridge_state,
+    )
+    from omnigent.runner.native import orchestration
+
+    victim_id = f"conv_{uuid.uuid4().hex}"
+    attacker_id = f"conv_{uuid.uuid4().hex}"
+    victim = codex_bridge_dir(victim_id)
+    own = codex_bridge_dir(attacker_id)
+    for directory, serving in ((victim, victim_id), (own, attacker_id)):
+        (directory / "codex-home").mkdir(parents=True)
+        write_bridge_state(
+            directory,
+            CodexNativeBridgeState(
+                session_id=serving,
+                socket_path="ws://127.0.0.1:1",
+                thread_id="thread",
+                codex_home=str(directory / "codex-home"),
+            ),
+        )
+
+    async def labels(**_kwargs: object) -> dict[str, str]:
+        return {CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: victim_id}
+
+    monkeypatch.setattr(orchestration, "_session_labels_for_runner_spawn", labels)
+    try:
+        await orchestration._delete_native_bridge_dirs(
+            server_client=NullServerClient(),  # type: ignore[arg-type]
+            session_id=attacker_id,
+        )
+        assert victim.exists()
+        assert not own.exists()
+    finally:
+        shutil.rmtree(victim, ignore_errors=True)
+        shutil.rmtree(own, ignore_errors=True)

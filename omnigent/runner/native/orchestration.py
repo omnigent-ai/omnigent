@@ -10472,6 +10472,9 @@ async def _delete_native_bridge_dirs(
     from omnigent.harnesses.codex_native.bridge import (
         bridge_dir_for_bridge_id as codex_bridge_dir,
     )
+    from omnigent.harnesses.codex_native.bridge import (
+        bridge_serves_session as codex_bridge_serves_session,
+    )
     from omnigent.harnesses.cursor_native.bridge import (
         bridge_dir_for_session_id as cursor_bridge_dir,
     )
@@ -10513,8 +10516,16 @@ async def _delete_native_bridge_dirs(
         antigravity_bridge_dir(session_id),
         claude_bridge_dir(labels.get(BRIDGE_ID_LABEL_KEY) or session_id),
         claude_bridge_dir(session_id),
-        codex_bridge_dir(labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
-        codex_bridge_dir(session_id),
+        # Only a Codex bridge still serving this session: a ``/clear`` replacement
+        # keeps using its predecessor's, and a label could name another session's.
+        *(
+            directory
+            for directory in {
+                codex_bridge_dir(labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
+                codex_bridge_dir(session_id),
+            }
+            if codex_bridge_serves_session(directory, session_id)
+        ),
         cursor_bridge_dir(session_id),
         goose_bridge_dir(session_id),
         hermes_bridge_dir(session_id),

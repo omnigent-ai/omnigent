@@ -1190,6 +1190,8 @@ async def test_a_new_session_cannot_claim_to_be_a_rolled_over_lead(
         # A rolled-over Lead's links: the web locks a session with a successor.
         "omnigent.project.successor_session",
         "omnigent.project.predecessor_session",
+        # Names the Codex state archiving or deleting this session removes.
+        "omnigent.codex_native.bridge_id",
     ],
 )
 async def test_patch_rejects_forged_server_owned_labels(

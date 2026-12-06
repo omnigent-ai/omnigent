@@ -1789,6 +1789,16 @@ def test_an_archived_session_loses_only_its_own_unowned_codex_state(
 
     own = bridge("conv_archived", 999999)
     rotated = bridge("bridge_rotated", 999999)
+    # A rotated bridge is the session's once it has run there.
+    write_bridge_state(
+        rotated,
+        CodexNativeBridgeState(
+            session_id="conv_archived",
+            socket_path="ws://127.0.0.1:1",
+            thread_id="thread",
+            codex_home=str(rotated / "codex-home"),
+        ),
+    )
     other = bridge("conv_other", 999999)
     removed = codex_native_bridge.remove_archived_session_bridge("conv_archived", "bridge_rotated")
     assert removed == 2
@@ -1797,3 +1807,46 @@ def test_an_archived_session_loses_only_its_own_unowned_codex_state(
     running = bridge("conv_running", live_pid)
     assert codex_native_bridge.remove_archived_session_bridge("conv_running") == 0
     assert running.exists()
+
+
+def test_an_archive_never_removes_codex_state_serving_another_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tampered bridge id label names nothing; a /clear replacement keeps its bridge."""
+    root = tmp_path / "codex-native"
+    root.mkdir(parents=True)
+    monkeypatch.setattr("omnigent.harnesses.codex_native.bridge._BRIDGE_ROOT", root)
+    monkeypatch.setattr("omnigent.inner.terminal._process_alive", lambda _pid: False)
+
+    def bridge(key: str, serving: str | None) -> Path:
+        directory = codex_native_bridge.bridge_dir_for_bridge_id(key)
+        (directory / "codex-home").mkdir(parents=True)
+        (directory / "owner.pid").write_text(owner_claim_text(999999), encoding="utf-8")
+        if serving is not None:
+            write_bridge_state(
+                directory,
+                CodexNativeBridgeState(
+                    session_id=serving,
+                    socket_path="ws://127.0.0.1:1",
+                    thread_id="thread",
+                    codex_home=str(directory / "codex-home"),
+                ),
+            )
+        return directory
+
+    victim = bridge("conv_victim", "conv_victim")
+    stray = bridge("bridge_unstarted", None)
+    # The attacker's label points at the victim's state and at a bridge no session ran in.
+    assert codex_native_bridge.remove_archived_session_bridge("conv_attacker", "conv_victim") == 0
+    assert (
+        codex_native_bridge.remove_archived_session_bridge("conv_attacker", "bridge_unstarted")
+        == 0
+    )
+    assert victim.exists() and stray.exists()
+
+    # After /clear, B runs in A's bridge: archiving A keeps it, archiving B removes it.
+    shared = bridge("conv_a", "conv_b")
+    assert codex_native_bridge.remove_archived_session_bridge("conv_a") == 0
+    assert codex_native_bridge.remove_archived_session_bridge("conv_b", "conv_a") == 1
+    assert not shared.exists()

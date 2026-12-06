@@ -298,18 +298,37 @@ def prune_orphaned_bridge_dirs() -> int:
     )
 
 
+def bridge_serves_session(bridge_dir: Path, session_id: str) -> bool:
+    """Whether *bridge_dir* holds *session_id*'s own Codex state, so removing it harms no other.
+
+    The bridge's state names the session that last ran in it: after a ``/clear`` that is
+    the replacement session, which keeps using its predecessor's bridge. Without readable
+    state, only the session's own default dir counts, so a bridge id label pointing at
+    another session's dir never names it.
+    """
+    result = read_bridge_state_result(bridge_dir)
+    if result.state is not None:
+        return result.state.session_id == session_id
+    return (
+        result.status == "missing" and bridge_dir.name == bridge_dir_for_bridge_id(session_id).name
+    )
+
+
 def remove_archived_session_bridge(session_id: str, bridge_id: str | None = None) -> int:
     """Remove an archived session's Codex bridge dirs, unless a live runner still owns one.
 
     The same dirs a live runner deletes on its session teardown; this covers an
     archive after the session's runner already exited. Unarchiving later resumes
-    Codex in a fresh thread, without its local rollout.
+    Codex in a fresh thread, without its local rollout. A dir serving another
+    session is kept (see :func:`bridge_serves_session`).
 
     :returns: The number of dirs removed.
     """
     names = {bridge_dir_for_bridge_id(key).name for key in (session_id, bridge_id) if key}
     return native_bridge_common.prune_orphaned_dirs(
-        bridge_root(), should_prune=lambda _entry: True, only=names
+        bridge_root(),
+        should_prune=lambda entry: bridge_serves_session(entry, session_id),
+        only=names,
     )
 
 

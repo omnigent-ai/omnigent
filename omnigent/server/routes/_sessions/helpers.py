@@ -11626,6 +11626,16 @@ def _reject_server_reserved_label_seed(
             " and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
+    # Names the local Codex state a session's archive or delete removes, so it is fixed at
+    # creation: a later change could point it at another session's state.
+    from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
+
+    if not at_creation and CODEX_NATIVE_BRIDGE_ID_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {CODEX_NATIVE_BRIDGE_ID_LABEL_KEY!r} is set only when a session is created"
+            " and cannot be changed by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
     # The archive timestamp is stamped by the server on the archive transition
     # only; a client write would forge the retention clock, including on shared
     # sessions the caller does not own.
