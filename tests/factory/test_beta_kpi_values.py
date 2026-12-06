@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 import time
 import uuid
 from collections import Counter
@@ -892,10 +893,11 @@ def test_stage_move_cache_fallback(
     assert values(runtime, project, now=NOW)["kpis"][0]["value"] == 1
 
 
+@pytest.mark.parametrize("interruption", ["none", "replay", "legacy", "legacy-checkpoint"])
 def test_completed_links_and_future_links_do_not_take_daily_spend(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, interruption: str
 ) -> None:
-    """Daily fallback includes completion at midnight, but excludes earlier completion."""
+    """Closed days stay excluded across reopening, checkpoint replay and staging upgrades."""
     conversations = runtime.conversation_store
     root = conversations.create_conversation(project_id=project)
     finished = ticket(
@@ -923,11 +925,100 @@ def test_completed_links_and_future_links_do_not_take_daily_spend(
         )
         if offset >= 0:
             included.append(boundary_ticket)
-    build_attribution(runtime, project, days=1, now=NOW)
-    result = kpi_values.attribution(runtime, project, dimension="ticket", days=1)
-    assert result["items"] == [{"ticket_id": key, "micros": 11} for key in sorted(included)]
-    assert result["total_micros"] == 44
-    assert result["unattributed_ticket_micros"] == 22
+    from omnigent.factory.beta import attribution_snapshot as snapshots
+
+    reopened_root = conversations.create_conversation(project_id=project)
+    reopened = ticket(
+        runtime,
+        project,
+        monkeypatch,
+        [
+            ((TODAY - 5) * DAY, OPEN),
+            ((TODAY - 4) * DAY, DONE),
+            ((TODAY - 1) * DAY, OPEN),
+            (TODAY * DAY, DONE),
+        ],
+    )
+    monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: (TODAY - 5) * DAY)
+    runtime.tickets.link_session(project, reopened, reopened_root.id)
+    runtime.beta.add_to_totals(
+        project,
+        "cost_day",
+        {
+            total_key(TODAY - offset, reopened_root.id): amount
+            for offset, amount in enumerate((11, 7, 5, 3, 2))
+        },
+        field="micros",
+    )
+    if interruption != "none":
+        name = f"spend:{current_workspace_id()}:{project}"
+        first = snapshots.refresh_snapshot(runtime, project, days=5, now=NOW)
+        assert first["progress"]["phase"] == "events"
+        with workspace_scope(DEFAULT_WORKSPACE_ID):
+            before = runtime.beta.acquire_lease(name, "inspect", 60)
+            runtime.beta.release_lease(name, "inspect")
+        progressed = snapshots.refresh_snapshot(runtime, project, days=5, now=NOW)
+        if interruption == "legacy-checkpoint":
+            for _ in range(20):
+                if progressed["progress"]["phase"] == "switch":
+                    break
+                progressed = snapshots.refresh_snapshot(runtime, project, days=5, now=NOW)
+            else:
+                pytest.fail("The build did not reach publication")
+            # A v1 build may have frozen every allocation before an upgrade.
+            with workspace_scope(DEFAULT_WORKSPACE_ID):
+                before = runtime.beta.acquire_lease(name, "inspect", 60)
+                runtime.beta.release_lease(name, "inspect")
+            assert before is not None
+            before["v"] = 1
+        key = f"{first['building_generation']}:c:{reopened}"
+        row = runtime.beta.get_doc(project, snapshots.ROWS_KIND, key)
+        assert row is not None and row.payload["complete"]
+        if interruption == "legacy":
+            runtime.beta.put_doc(
+                project,
+                snapshots.ROWS_KIND,
+                key,
+                {
+                    "v": 1,
+                    "applied": row.payload["applied"],
+                    "at": row.payload["at"],
+                    "complete": True,
+                },
+            )
+        # Simulate rows committed just before the events checkpoint was lost.
+        if interruption == "replay":
+            assert before is not None
+            before["ticket"] = reopened
+            before["ticket_after"] = f"{(TODAY - 5) * DAY}:{reopened}"
+        with workspace_scope(DEFAULT_WORKSPACE_ID):
+            assert runtime.beta.acquire_lease(name, "rewind", 60, state=before) is not None
+            runtime.beta.release_lease(name, "rewind")
+        if interruption == "replay":
+            # Stop after replaying the older open, before the newer completion.
+            with monkeypatch.context() as patch:
+                patch.setattr(snapshots, "STEP_READ_MAX", 24)
+                snapshots.refresh_snapshot(runtime, project, days=5, now=NOW)
+            unchanged = runtime.beta.get_doc(project, snapshots.ROWS_KIND, key)
+            assert unchanged is not None and unchanged.payload == row.payload
+        elif interruption == "legacy":
+            with pytest.raises(snapshots.SnapshotUnavailable, match="building snapshot"):
+                snapshots.refresh_snapshot(runtime, project, days=5, now=NOW)
+            head = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "5")
+            assert head is not None and head.payload.get("building_generation") is None
+        elif interruption == "legacy-checkpoint":
+            recovered = snapshots.refresh_snapshot(runtime, project, days=5, now=NOW)
+            assert recovered["generation"] is None
+            assert recovered["building_generation"] != first["building_generation"]
+    build_attribution(runtime, project, days=5, now=NOW)
+    result = kpi_values.attribution(runtime, project, dimension="ticket", days=5)
+    expected = dict.fromkeys(included, 11)
+    expected[reopened] = 20
+    assert result["items"] == [
+        {"ticket_id": key, "micros": amount} for key, amount in sorted(expected.items())
+    ]
+    assert result["total_micros"] == 72
+    assert result["unattributed_ticket_micros"] == 30
 
 
 def test_missing_or_foreign_sessions_stay_unattributed(
@@ -1281,13 +1372,19 @@ def test_source_cipher_outages_remain_failures(
             (
                 "c",
                 "at",
-                {"v": 1, "applied": {"events": "source"}, "at": NOW - 30, "complete": True},
+                {
+                    "v": 2,
+                    "applied": {"events": "source"},
+                    "at": NOW - 30,
+                    "complete": True,
+                    "eligible": "1",
+                },
             ),
         )
         for required in ("complete" if kind == "c" else field,)
         for name, payload in (
             ("valid", valid),
-            ("version", {**valid, "v": 2}),
+            ("version", {**valid, "v": 3}),
             ("boolean-version", {**valid, "v": True}),
             ("missing-version", {key: value for key, value in valid.items() if key != "v"}),
             (
@@ -1328,7 +1425,13 @@ def test_snapshot_staging_payloads_skip_conservatively(
     generation = uuid.uuid4().hex
     activity = {"v": 1, "applied": {"events": "source"}, "n": 2}
     linked = {"v": 1, "applied": {}, "at": NOW - 60}
-    completion = {"v": 1, "applied": {"events": "source"}, "at": NOW - 30, "complete": True}
+    completion = {
+        "v": 2,
+        "applied": {"events": "source"},
+        "at": NOW - 30,
+        "complete": True,
+        "eligible": "1",
+    }
     rows = {
         f"{generation}:l:{root.id}:{identifier}": linked,
         f"{generation}:l:{root.id}:{peer}": linked,
@@ -1348,7 +1451,7 @@ def test_snapshot_staging_payloads_skip_conservatively(
     key = f"{generation}:{suffix}"
     valid = rows[key]
     faults = [
-        {**valid, "v": 2},
+        {**valid, "v": 3},
         sa.type_coerce(b"damaged staging envelope", sa.LargeBinary),
     ]
     state = snapshots.BuildState(
@@ -1394,7 +1497,9 @@ def test_snapshot_staging_payloads_skip_conservatively(
     if kind != "a":
         assert " IN " in reads[-1] and "LIMIT" in reads[-1]
     if kind == "c":
-        runtime.beta.put_doc(project, snapshots.ROWS_KIND, key, {**valid, "at": TODAY * DAY - 1})
+        runtime.beta.put_doc(
+            project, snapshots.ROWS_KIND, key, {**valid, "at": TODAY * DAY - 1, "eligible": "0"}
+        )
         assert step.weights(root.id, TODAY) == {peer: 1}
         runtime.beta.delete_doc_by_raw_key(project, snapshots.ROWS_KIND, key.encode())
         assert step.weights(root.id, TODAY) == expected
@@ -1439,7 +1544,7 @@ def test_snapshot_staging_skips_freeze_until_the_next_build(
         }
         prefix = f"{step.state.generation}:{kind}:"
         [row] = runtime.beta.list_docs(project, snapshots.ROWS_KIND, prefix=prefix).items
-        put(project, snapshots.ROWS_KIND, row.key, {**row.payload, "v": 2}, lease=step.lease)
+        put(project, snapshots.ROWS_KIND, row.key, {**row.payload, "v": 3}, lease=step.lease)
         damaged.append((row.key, row.payload))
         return original(step, root_id, day)
 
@@ -1689,7 +1794,15 @@ def test_snapshot_cursor_rejects_other_shapes_and_scopes(dimension: str, wrong: 
 @pytest.mark.parametrize("workspace", [0, 7])
 @pytest.mark.parametrize(
     "closing",
-    ["before-refresh", "first-checkpoint", "reset-checkpoint", "step-checkpoint", "release"],
+    [
+        "before-refresh",
+        "first-checkpoint",
+        "reset-checkpoint",
+        "step-checkpoint",
+        "release",
+        "original-and-final-error",
+        "final-error",
+    ],
 )
 def test_snapshot_refresh_stops_lease_queries_when_factory_closes(
     runtime: FactoryRuntime,
@@ -1699,55 +1812,90 @@ def test_snapshot_refresh_stops_lease_queries_when_factory_closes(
     clock: FakeClock,
     workspace: int,
     closing: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from omnigent.factory.beta import attribution_snapshot as snapshots
+    from omnigent.stores.project_store.access import DefaultProjectAccessProvider
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
-    with workspace_scope(workspace):
-        if workspace:
-            SqlAlchemyProjectStore(db_uri).create(project, "Snapshot board", None)
-            runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
-        active = True
-        closed_at: list[int] = []
+    # Keep the real settings cache and beta gate; pause only at its check boundary.
+    factory = FactoryRuntime(
+        db_uri, enabled_for=lambda _: True, access_provider=DefaultProjectAccessProvider()
+    )
+    try:
+        with workspace_scope(workspace):
+            if workspace:
+                SqlAlchemyProjectStore(db_uri).create(project, "Snapshot board", None)
+                factory.settings.update(project, actor_user_id=None, changes={"enabled": True})
+            monkeypatch.setattr(factory.beta, "_clock", clock)
+            real_gate = factory.beta_open
+            assert real_gate(project)
+            closed_at: list[int] = []
+            error_started = False
 
-        def enabled(_owner: Any) -> bool:
-            return active or current_workspace_id() != workspace
-
-        monkeypatch.setattr(runtime, "_enabled_for", enabled)
-        monkeypatch.setattr(runtime.beta, "_gate", runtime.beta_open)
-        assert runtime.beta_open(project)
-        with recorded_statements(engines=[runtime.beta._engine]) as statements:
-            if closing == "before-refresh":
-                active = False
+            def close_factory() -> None:
+                factory.settings.update(project, actor_user_id=None, changes={"enabled": False})
+                assert factory.project(project) is not None
+                assert not real_gate(project)
                 closed_at.append(len(statements))
-            else:
-                owner, method = {
-                    "first-checkpoint": (runtime.beta, "list_docs"),
-                    "reset-checkpoint": (snapshots, "reset_step"),
-                    "step-checkpoint": (snapshots.BuildStep, "run"),
-                    "release": (snapshots, "finish_build"),
-                }[closing]
-                original = getattr(owner, method)
 
-                def close_after(*args: Any, **kwargs: Any) -> Any:
-                    nonlocal active
-                    result = original(*args, **kwargs)
-                    if not closed_at:
-                        active = False
-                        closed_at.append(len(statements))
-                    return result
+            def pause_at_gate(scope: str) -> bool:
+                nonlocal error_started
+                caller = sys._getframe(1)
+                checkpoint = caller.f_code.co_name == "save_checkpoint"
+                phase = caller.f_locals["state"].phase if checkpoint else None
+                release = caller.f_code.co_name == "refresh_snapshot" and (
+                    caller.f_locals.get("completed") is True or error_started
+                )
+                if closing == "original-and-final-error":
+                    if checkpoint and not error_started:
+                        error_started = True
+                        raise RuntimeError("Original refresh failure")
+                    if release:
+                        raise ValueError("Final gate failure")
+                elif closing == "final-error" and release:
+                    raise ValueError("Final gate failure")
+                elif not closed_at and (
+                    (closing == "first-checkpoint" and phase == "reset")
+                    or (closing == "reset-checkpoint" and phase == "events")
+                    or (closing == "step-checkpoint" and phase == "links")
+                    or (closing == "release" and release)
+                ):
+                    close_factory()
+                return real_gate(scope)
 
-                monkeypatch.setattr(owner, method, close_after)
-            if closing == "release":
-                assert build_attribution(runtime, project, days=1, now=NOW)["complete"]
-            else:
-                with pytest.raises(BetaStoreError, match="Factory is off"):
-                    build_attribution(runtime, project, days=1, now=NOW)
-        assert len(closed_at) == 1
-        assert not any("beta_factory_" in sql for sql in statements[closed_at[0] :])
-        active = True
-        clock.now += snapshots.LEASE_SECONDS + 1
-        assert build_attribution(runtime, project, days=1, now=NOW)["total_micros"] == 0
+            monkeypatch.setattr(factory, "beta_open", pause_at_gate)
+            with recorded_statements(engines=[factory.beta._engine]) as statements:
+                if closing == "before-refresh":
+                    close_factory()
+                if closing == "release":
+                    assert build_attribution(factory, project, days=1, now=NOW)["complete"]
+                else:
+                    error, message = (
+                        (RuntimeError, "Original refresh failure")
+                        if closing == "original-and-final-error"
+                        else (ValueError, "Final gate failure")
+                        if closing == "final-error"
+                        else (BetaStoreError, "Factory is off")
+                    )
+                    with pytest.raises(error, match=message):
+                        # A caller's handled error must not hide a gate-only failure.
+                        try:
+                            raise LookupError("Already handled by the caller")
+                        except LookupError:
+                            build_attribution(factory, project, days=1, now=NOW)
+            if closing == "original-and-final-error":
+                assert "Final gate failure" in caplog.text
+            if "error" not in closing:
+                assert len(closed_at) == 1
+                assert not any("beta_factory_" in sql for sql in statements[closed_at[0] :])
+                factory.settings.update(project, actor_user_id=None, changes={"enabled": True})
+                assert factory.project(project) is not None and real_gate(project)
+            monkeypatch.setattr(factory, "beta_open", real_gate)
+            clock.now += snapshots.LEASE_SECONDS + 1
+            assert build_attribution(factory, project, days=1, now=NOW)["total_micros"] == 0
+    finally:
+        factory.close()
 
 
 def test_snapshot_refresh_pages_and_cleanup(
