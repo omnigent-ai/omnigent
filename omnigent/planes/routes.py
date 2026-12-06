@@ -186,6 +186,11 @@ TARGET_ROUTE_GROUPS: tuple[tuple[str, Plane, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        "omnigent.factory.ticket_updates:create_updates_router",
+        "project",
+        ("factory_updates",),
+    ),
+    (
         "omnigent.factory.ticket_routes:create_ticket_router",
         "project",
         (
