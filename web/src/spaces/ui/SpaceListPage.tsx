@@ -163,7 +163,7 @@ function SpaceRow({
         className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:content-['']"
       >
         <span className="truncate text-[15px] font-semibold">{space.name}</span>
-        <span className="truncate text-ui text-muted-foreground/80">{subtitle}</span>
+        <span className="truncate text-ui text-muted-foreground">{subtitle}</span>
       </button>
       {hasMenu && (
         // Hidden until the row is hovered or focused on desktop, as on automation rows.

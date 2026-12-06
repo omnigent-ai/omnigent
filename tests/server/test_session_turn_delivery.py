@@ -4,6 +4,7 @@ with the session access projects confer."""
 from __future__ import annotations
 
 import asyncio
+import linecache
 import sys
 import threading
 import time
@@ -48,18 +49,64 @@ def _input_wait(
     try:
         yield
     except (AssertionError, TimeoutError) as error:
-        details: list[str] = []
+        details = [f"failure_monotonic={time.monotonic():.6f}"]
         try:
+            trace = error.__traceback__
+            while trace is not None:
+                if trace.tb_frame.f_code is poll_until_async.__code__:
+                    timing = trace.tb_frame.f_locals
+                    started = timing["deadline"] - timing["timeout_s"]
+                    details.append(f"wait_started_monotonic={started:.6f}")
+                trace = trace.tb_next
             state = {
                 name: list(getattr(inputs, name))
                 for name in ("_drains", "_deliveries", "_receipt_watches", "_runner_workers")
             }
             details.extend([f"{state=}", f"{sent=}"])
+            # Show what each remaining drain is awaiting when a delivery assertion fails.
+            for task, _wake in inputs._drains.values():
+                awaiting: list[Any] = [task]
+                seen: set[int] = set()
+                frames_seen: set[int] = set()
+                while awaiting and len(frames_seen) < 20:
+                    current = awaiting.pop()
+                    if current is None or id(current) in seen:
+                        continue
+                    seen.add(id(current))
+                    if isinstance(current, asyncio.Task):
+                        details.append(f"Drain task: {current!r}")
+                        frames = current.get_stack(limit=20 - len(frames_seen))
+                        awaiting.extend(
+                            [getattr(current, "_fut_waiter", None), current.get_coro()]
+                        )
+                    else:
+                        frame = getattr(current, "cr_frame", None) or getattr(
+                            current, "gi_frame", None
+                        )
+                        frames = [frame] if frame is not None else []
+                        awaiting.append(
+                            getattr(current, "cr_await", None)
+                            or getattr(current, "gi_yieldfrom", None)
+                        )
+                    for frame in frames:
+                        if id(frame) in frames_seen:
+                            continue
+                        frames_seen.add(id(frame))
+                        if frame.f_code.co_name == "_drain":
+                            statement = linecache.getline(
+                                frame.f_code.co_filename, frame.f_lineno
+                            ).strip()
+                            details.append(
+                                f"Drain backoff={frame.f_locals.get('delay')!r}; "
+                                f"current_statement={statement}"
+                            )
+                        details.extend(traceback.format_stack(frame, limit=1))
             pending = [
                 (item.status, item.id)
                 for item in inputs.conversations.list_pending_inputs(session_id)
             ]
-            details.append(f"{pending=}")
+            failed_stable_ids = [item_id for status, item_id in pending if status == "failed"]
+            details.extend([f"{pending=}", f"{failed_stable_ids=}"])
             names = {thread.ident: thread.name for thread in threading.enumerate()}
             for ident, frame in sys._current_frames().items():
                 details.append(f"Thread {ident} ({names.get(ident, 'unknown')}):")
@@ -329,21 +376,77 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         with _input_wait(inputs, session.id, sent):
             await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
         await _settled(inputs, session.id, sent)
+        with _input_wait(inputs, session.id, sent):
+            assert sent == [
+                "One",
+                "Two",
+                "After Stop",
+                "Submitted",
+                "After receipt",
+                "Before disconnect",
+                "After reconnect",
+            ]
+            pending = conversations.list_pending_inputs(session.id)
+            assert [(item.id, item.status) for item in pending] == (
+                [("3" * 32, "failed")] if recovery == "restart-no-receipt" else []
+            )
     finally:
         await inputs.shutdown()
-    assert sent == [
-        "One",
-        "Two",
-        "After Stop",
-        "Submitted",
-        "After receipt",
-        "Before disconnect",
-        "After reconnect",
-    ]
-    pending = conversations.list_pending_inputs(session.id)
-    assert [(item.id, item.status) for item in pending] == (
-        [("3" * 32, "failed")] if recovery == "restart-no-receipt" else []
-    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["shutdown", "enqueue"])
+async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """Guard shutdown and late saves while a completed database read is waiting to resume."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    loop = asyncio.get_running_loop()
+    read_ready, release_read = asyncio.Event(), threading.Event()
+    list_pending = conversations.list_pending_inputs
+    reads = 0
+    sent: list[str] = []
+
+    def pause_final_read(session_id: str):
+        nonlocal reads
+        items = list_pending(session_id)
+        reads += 1
+        if reads == 2:
+            loop.call_soon_threadsafe(read_ready.set)
+            release_read.wait()
+        return items
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        assert await context.claim(conversations, session_id)
+        sent.append(event.data["content"][0]["text"])
+        return {"queued": True}
+
+    monkeypatch.setattr(conversations, "list_pending_inputs", pause_final_read)
+    inputs.dispatch = dispatch
+    assert await inputs.deliver_pending(app, session.id)
+    drain = next(iter(inputs._drains.values()))[0]
+    drains = {drain}
+    try:
+        await read_ready.wait()
+        if action == "shutdown":
+            await inputs.shutdown()
+            assert drain.done()
+        else:
+            assert await deliver_turn(
+                app, inputs, session, "Two", user_id=None, stable_id="b" * 32
+            )
+            drains.update(task for task, _wake in inputs._drains.values())
+            release_read.set()
+            await asyncio.gather(*drains)
+            assert sent == ["Two"]
+            assert conversations.list_pending_inputs(session.id) == []
+    finally:
+        release_read.set()
+        await inputs.shutdown()
+        await asyncio.gather(*drains, return_exceptions=True)
 
 
 @pytest.mark.asyncio

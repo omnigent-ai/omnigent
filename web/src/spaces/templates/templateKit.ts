@@ -533,7 +533,8 @@ export const SPACE_INTERACTION_HELPERS = `
         });
         if (!match) continue;
         unresolved.delete(key); unresolvedTargets.delete(key); unresolvedRequests.delete(key);
-        errs.set(key, { message: recoveredMessage });
+        // The earlier request finished: a status note, not an error.
+        errs.set(key, { message: recoveredMessage, neutral: true });
         changed = true;
       }
       return changed;

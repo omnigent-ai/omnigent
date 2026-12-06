@@ -334,6 +334,8 @@ describe("a space beside a session", () => {
       />,
     );
     expect(screen.getByText("Loading space…")).toBeVisible();
+    // The wait is announced to screen readers, not only drawn.
+    expect(screen.getByText("Loading space…")).toHaveAttribute("role", "status");
     expect(screen.queryByTestId("space-frame")).toBeNull();
   });
 
@@ -371,6 +373,7 @@ describe("a space beside a session", () => {
 
     await waitFor(() => expect(createSpaceComment).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.getByText(/The server is unreachable/)).toBeInTheDocument());
+    expect(screen.getByRole("alert")).toHaveTextContent("The server is unreachable");
     // The text and the selection it was on are still there.
     expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Move it to Done");
     expect(screen.getByText("Ship it")).toBeInTheDocument();

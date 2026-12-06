@@ -2004,6 +2004,21 @@ describe("PermissionsModal", () => {
   });
 
   describe("workspace-files toggle", () => {
+    it("names the switch after its setting", async () => {
+      listMock.mockResolvedValue(grantList([]));
+      useSessionMock.mockReturnValue({
+        session: sessionWith({ workspace: "/tmp/workspace" }),
+        isLoading: false,
+        error: null,
+      });
+
+      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({}),
+      });
+
+      expect(await screen.findByRole("switch", { name: "Workspace files" })).toBeInTheDocument();
+    });
+
     it("is hidden for a session with no workspace", async () => {
       listMock.mockResolvedValue(grantList([]));
       useSessionMock.mockReturnValue({

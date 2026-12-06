@@ -200,7 +200,7 @@ input[type='text']:focus-visible { outline: 2px solid var(--focus); outline-offs
 .idea .question { margin: 0; }
 .idea .why { margin: 0; color: var(--muted); font-size: 13px; }
 .idea .chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.chip { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; background: var(--faint); color: var(--muted); }
+.chip { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; background: var(--faint); color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip[data-effort='quick'] { background: var(--done-soft); color: var(--done); }
 .chip[data-effort='deep'] { background: var(--waiting-soft); color: var(--waiting); }
 .idea .cited { font-size: 12.5px; color: var(--muted); }
@@ -594,7 +594,7 @@ ${SPACE_KIT_HELPERS}
     if (!data) return el('p', { class: 'muted', text: 'No data for this chart yet.' });
     var width = chartWidth(options);
     var height = (options && options.height) || Math.round(Math.max(180, Math.min(300, width * 0.42)));
-    var pad = { l: 46, r: 16, t: 16, b: 28 };
+    var unit = data.unit || '';
     var visible = data.series.filter(function (entry) { return !hiddenSeries[chartId + '/' + entry.name]; });
     var xs = [];
     data.series.forEach(function (entry) { entry.points.forEach(function (point) { if (xs.indexOf(point.x) === -1) xs.push(point.x); }); });
@@ -607,21 +607,48 @@ ${SPACE_KIT_HELPERS}
     if (bars || (lo > 0 && lo < hi * 0.35)) lo = Math.min(0, lo);
     if (bars) hi = Math.max(0, hi);
     if (hi === lo) hi = lo + 1;
+    // The axes carry the unit on every value tick, and the chart's own axis labels when it has them.
+    // Tick labels get at most 40% of the width, so the plot keeps room whatever the values are.
+    var ticks = [0, 0.5, 1].map(function (step) { return lo + (hi - lo) * step; });
+    var tickRoom = Math.floor(width * 0.4);
+    var maxChars = Math.max(7, Math.floor((tickRoom - (data.y_label ? 30 : 12)) / 6.5));
+    // A tick keeps its magnitude: the unit goes first, then the number's compact or exponent form.
+    // When the unit does not fit on a tick, it moves to the axis title.
+    var fullTexts = ticks.map(function (value) { return format(value, unit); });
+    var unitOnTicks = fullTexts.every(function (text) { return text.length <= maxChars; });
+    var tickText = unitOnTicks ? fullTexts : ticks.map(function (value) {
+      var bare = format(value);
+      return bare.length <= maxChars ? bare : value.toExponential(1).replace('+', '');
+    });
+    var widest = Math.max.apply(null, tickText.map(function (text) { return text.length; }));
+    // The axis title is the y label plus the unit when the unit is off the ticks. A title too long for
+    // the plot's height keeps the unit and drops the label, since the unit is what reads the numbers.
+    var titleRoom = Math.floor((height - 16 - (data.x_label ? 42 : 28)) / 5.5);
+    var unitTitle = !unitOnTicks && unit ? '(' + unit + ')' : '';
+    var fullTitle = [data.y_label || '', unitTitle].filter(Boolean).join(' ');
+    var axisTitle = fullTitle.length <= titleRoom || !unitTitle ? fullTitle : unitTitle;
+    var pad = { l: Math.min(tickRoom, Math.max(40, Math.ceil(widest * 6.5) + 8) + (axisTitle ? 24 : 6)), r: 16, t: 16, b: data.x_label ? 42 : 28 };
     var y = scale(lo, hi, height - pad.b, pad.t);
     var band = (width - pad.l - pad.r) / Math.max(1, xs.length);
     var x = function (key) { return pad.l + band * xs.indexOf(key) + band / 2; };
     var node = svg('svg', { class: 'chart', viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': data.title || 'Chart' });
-    [0, 0.5, 1].forEach(function (step) {
-      var value = lo + (hi - lo) * step;
+    ticks.forEach(function (value, index) {
       node.appendChild(svg('line', { class: 'grid', x1: pad.l, x2: width - pad.r, y1: y(value), y2: y(value) }));
-      node.appendChild(svg('text', { class: 'axis-label', x: pad.l - 6, y: y(value) + 4, 'text-anchor': 'end', text: format(value) }));
+      node.appendChild(svg('text', { class: 'axis-label', x: pad.l - 6, y: y(value) + 4, 'text-anchor': 'end', text: tickText[index] }));
     });
+    if (axisTitle) {
+      var titleText = axisTitle.length > titleRoom ? axisTitle.slice(0, titleRoom - 1) + '…' : axisTitle;
+      node.appendChild(svg('text', { class: 'axis-label', transform: 'translate(12 ' + ((pad.t + height - pad.b) / 2) + ') rotate(-90)', 'text-anchor': 'middle', text: titleText }));
+    }
     var every = Math.max(1, Math.ceil(xs.length / Math.max(2, Math.floor(width / 90))));
+    var keyY = height - (data.x_label ? 22 : 8);
     xs.forEach(function (key, index) {
       if (index % every) return;
-      node.appendChild(svg('text', { class: 'axis-label', x: x(key), y: height - 8, 'text-anchor': 'middle', text: String(key).slice(0, 12) }));
+      node.appendChild(svg('text', { class: 'axis-label', x: x(key), y: keyY, 'text-anchor': 'middle', text: String(key).slice(0, 12) }));
     });
-    var unit = data.unit || '';
+    if (data.x_label) {
+      node.appendChild(svg('text', { class: 'axis-label', x: (pad.l + width - pad.r) / 2, y: height - 4, 'text-anchor': 'middle', text: String(data.x_label).slice(0, 60) }));
+    }
     visible.forEach(function (entry) {
       var stroke = color(data.series.indexOf(entry));
       if (bars) {
@@ -890,7 +917,7 @@ ${SPACE_KIT_HELPERS}
   }
 
   function ideaCard(idea, picked, disabled) {
-    var chips = (idea.sources || []).slice(0, 3).map(function (source) { return el('span', { class: 'chip', title: source.detail || null, text: source.name }); });
+    var chips = (idea.sources || []).slice(0, 3).map(function (source) { return el('span', { class: 'chip', title: source.detail ? source.name + ': ' + source.detail : source.name, text: source.name }); });
     if (idea.effort) chips.unshift(el('span', { class: 'chip', 'data-effort': idea.effort, text: idea.effort === 'quick' ? 'Quick' : idea.effort === 'deep' ? 'Deep dive' : 'A few minutes' }));
     return el('article', { class: 'idea', 'data-picked': picked ? 'true' : null, 'data-omnigent-ref': 'ideas/current#' + idea.id, 'data-omnigent-label': idea.title }, [
       el('h3', { text: idea.title }),
