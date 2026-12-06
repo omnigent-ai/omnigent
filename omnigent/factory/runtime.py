@@ -34,7 +34,7 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker, now_epoch
-from omnigent.entities import Conversation, Project
+from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
     find_agent,
@@ -67,6 +67,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    DeletedConversation,
 )
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectStore
 from omnigent.stores.project_store.access import (
@@ -314,6 +315,33 @@ class FactoryRuntime:
         # Set while the server shuts down, so a late cost callback can't start a new buffer.
         self._cost_buffer_closed = False
         self._session_event_sender: SessionEventSender | None = None
+        self._unregister_delete = (
+            conversation_store.on_delete(self._sessions_deleted)
+            if conversation_store is not None and self.may_be_enabled()
+            else None
+        )
+
+    def _sessions_deleted(self, conversations: Sequence[DeletedConversation]) -> None:
+        """Release role bindings held by deleted sessions."""
+        if not self.may_be_enabled() or not self.tables_ready():
+            return
+        codec = self._session_ids()
+        active_projects: dict[str, bool] = {}
+        for deleted in conversations:
+            identity_id = deleted.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            project_id = deleted.project_id
+            if identity_id is None or project_id is None:
+                continue
+            if project_id not in active_projects:
+                project = self.project(project_id, refresh_gate=False)
+                active_projects[project_id] = project is not None and self.project_active(project)
+            if active_projects[project_id]:
+                if self._sessions is None or self._sessions.has_stored_conversation(deleted.id):
+                    continue
+                # Core emits database ids; the bounded compare-and-set accepts public ids.
+                self.identities.release_active_session(
+                    project_id, identity_id, codec.to_public(deleted.id)
+                )
 
     @property
     def conversation_store(self) -> ConversationStore | None:
@@ -905,7 +933,11 @@ class FactoryRuntime:
         deadline = asyncio.get_running_loop().time() + 10
         while self._sessions is not None:
             session = await asyncio.to_thread(self._sessions.get_conversation, session_id)
-            if session is None or session.archived:
+            if (
+                session is None
+                or session.archived
+                or is_session_closed(session.labels, session.title)
+            ):
                 break
             if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
                 return session
@@ -1044,8 +1076,42 @@ class FactoryRuntime:
         source_session_id: str | None = None,
         from_agent: bool = False,
         managed: bool = False,
+        identity: ProjectIdentity | None = None,
+        check_live: bool = True,
     ) -> IdentityStart:
-        """The identity to start a session as in *project*, and the create fields it sets.
+        """Resolve role settings and check the selected agent's approval policy."""
+        if not self.project_active(project):
+            raise OmnigentError(
+                "This project hasn't turned Factory on", code=ErrorCode.INVALID_INPUT
+            )
+        identity = identity or self.identities.get_identity(project.id, identity_id)
+        start, agent = self.identity_session_settings(
+            project,
+            identity_id,
+            explicit=explicit,
+            source_session_id=source_session_id,
+            from_agent=from_agent,
+            managed=managed,
+            identity=identity,
+            check_live=check_live,
+        )
+        if agent is not None:
+            require_agent_keeps_approval(self, agent, identity.name if identity else "This role")
+        return start
+
+    def identity_session_settings(
+        self,
+        project: Project,
+        identity_id: str,
+        *,
+        explicit: Collection[str],
+        source_session_id: str | None = None,
+        from_agent: bool = False,
+        managed: bool = False,
+        identity: ProjectIdentity | None = None,
+        check_live: bool = True,
+    ) -> tuple[IdentityStart, Agent | None]:
+        """Return the identity's create fields and agent without loading the agent artifact.
 
         The caller has already loaded *project* as its owner. An ``agent_id`` the
         project's identities may not run is ignored, so the project's agent applies.
@@ -1060,9 +1126,12 @@ class FactoryRuntime:
         :param from_agent: Whether a runner sent the request, verified or not.
         :param managed: Whether the session gets a new managed host rather than a
             connected one, so it takes none of the project's placement.
+        :param identity: A snapshot already read under the role's row lock.
+        :param check_live: Whether to reject a live binding here. The role claim
+            checks it while holding its own lock.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
-            on, the identity is retired, the overrides can't apply, or the agent opts
-            into skipping approval or can't be read; ``FORBIDDEN`` for a start the
+            on, the identity is retired, or the overrides can't apply;
+            ``FORBIDDEN`` for a start the
             caller may not make; :class:`IdentitySessionLive` (``CONFLICT``) when the
             identity is already working; ``NOT_FOUND`` without the identity.
         """
@@ -1070,14 +1139,14 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This project hasn't turned Factory on", code=ErrorCode.INVALID_INPUT
             )
-        identity = self.identities.get_identity(project.id, identity_id)
+        identity = identity or self.identities.get_identity(project.id, identity_id)
         if identity is None:
             raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
         self.check_identity_start(
             project, identity, source_session_id=source_session_id, from_agent=from_agent
         )
         # Whoever asks, the owner in person too: session create never replaces a live one.
-        if (live := self.live_identity_session(project, identity)) is not None:
+        if check_live and (live := self.live_identity_session(project, identity)) is not None:
             raise IdentitySessionLive(identity.name, live.id)
         if self.agent_store is None:
             raise OmnigentError(
@@ -1095,9 +1164,7 @@ class FactoryRuntime:
         if agent_id is None and "agent_id" not in explicit:
             agent_id = project.config.get("agent_id")
         agent = find_agent(self, agent_id) if isinstance(agent_id, str) else None
-        if agent is not None:
-            require_agent_keeps_approval(self, agent, identity.name)
-        return IdentityStart(identity.id, fields, identity.active_session_id)
+        return IdentityStart(identity.id, fields, identity.active_session_id), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
         """Whether *user_id* may get access through others' projects. Runs no query."""
@@ -1667,6 +1734,9 @@ class FactoryRuntime:
         if self._session_event_sender is not None:
             self._session_event_sender.close()
             self._session_event_sender = None
+        unregister_delete, self._unregister_delete = self._unregister_delete, None
+        if unregister_delete is not None:
+            unregister_delete()
         stop_beta, self._stop_beta_hooks = self._stop_beta_hooks, None
         if stop_beta is not None:
             stop_beta()
