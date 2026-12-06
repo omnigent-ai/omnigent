@@ -132,6 +132,7 @@ import {
   setAppPaneTitle,
   setPendingAppPaneDrop,
   useAppPaneHosts,
+  useHiddenAppPanes,
 } from "../appPanes";
 import { paneDividerDrag } from "../paneDividerDrag";
 import { usePaneSplit } from "../paneSplitStore";
@@ -168,6 +169,7 @@ import { NewTabPage, type NewTabRecent } from "./NewTabPage";
 import { useMountedShellKeys } from "./shellTabBudget";
 import {
   knownPullRequestStatus,
+  knownPullRequestTitle,
   recentPullRequestRows,
   recentPullRequestUrl,
 } from "./recentPullRequestRow";
@@ -189,6 +191,8 @@ import {
   workspaceTabsSession,
 } from "./workspaceTabsSessions";
 import { WORKSPACE_TEXT_SEARCH_COPY } from "@/lib/workspaceTextSearchCopy";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { usePullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TasksPanel } from "../TasksPanel";
 import { WORKSPACE_PANEL_TABS } from "../workspacePanelTabs";
@@ -414,6 +418,7 @@ function WorkspaceTabsPanelImpl({
   const paneAgentKey = shellSplitsAllowed ? appPaneAgentKey : null;
   // Tabs shown as panes beside the chat: they leave the strip, and render in their panes.
   const appPaneHosts = useAppPaneHosts(conversationId);
+  const hiddenAppPanes = useHiddenAppPanes(conversationId);
   // The session's main split, whose panes may be shells and tabs moved out of the sidebar.
   const mainSplit = usePaneSplit(conversationId);
   const splitKeys = mainSplit ? terminalLayoutKeys(mainSplit.layout) : [];
@@ -686,6 +691,10 @@ function WorkspaceTabsPanelImpl({
   const openPullRequestUrls = [
     ...new Set(knownTabs.flatMap((tab) => tabPullRequestUrl(tab) ?? [])),
   ];
+  // A PR tab is named by its title only where the new page shows: the flag on and the session's
+  // route serving it. An empty session asks for no route while the flag is off.
+  const pullRequestPageRoute = usePullRequestPageRoute(usePullRequestsV2() ? conversationId : "");
+  const newPullRequestPage = pullRequestPageRoute !== null && pullRequestPageRoute !== "loading";
   const pullRequestFacts = useRecentPullRequestFacts(conversationId, [
     ...new Set([...recentPullRequestUrls, ...openPullRequestUrls]),
   ]);
@@ -717,6 +726,14 @@ function WorkspaceTabsPanelImpl({
       // Side chats are numbered in strip order, as the classic strip numbers them.
       chatTitle: place.kind === "chat" ? `Side chat ${chatTabs.indexOf(tab) + 1}` : undefined,
       page: page ? { url: page.url, title: page.title } : undefined,
+      // The classic pull request page keeps its tabs' numbered names.
+      pullRequest:
+        place.kind === "pull" && newPullRequestPage
+          ? {
+              number: pullRequestFacts.details.get(place.url)?.number,
+              title: knownPullRequestTitle(place.url, pullRequestFacts),
+            }
+          : undefined,
       // An attached shell shows its terminal, so its icon follows that, not the list.
       connecting:
         binding?.kind === "terminal" &&
@@ -1006,6 +1023,14 @@ function WorkspaceTabsPanelImpl({
       showToast("Open the session's terminal first, then try again.");
     }
   };
+  // The web pages the sidebar shows itself, not those shown as panes.
+  const sidebarBrowserViewIds = new Set(
+    knownTabs.flatMap((tab) =>
+      tab.binding?.kind === "browser-view" && !isShownAsPane(tab.id)
+        ? [browserViewId(conversationId, tab.binding.viewKey)]
+        : [],
+    ),
+  );
   const actions = useWorkspaceSidebarTabActions({
     store,
     scopeId: commandsActive ? conversationId : null,
@@ -1052,6 +1077,11 @@ function WorkspaceTabsPanelImpl({
     pinning: {
       refusalFor: (tabId) => (groupEntryOf.has(tabId) ? SPLIT_PIN_REASON : undefined),
     },
+    // The desktop app's ⌘W closes the tab while the sidebar, or a web page it shows, has focus.
+    ownsDesktopClose: (event) =>
+      event.browserViewId !== null
+        ? sidebarBrowserViewIds.has(event.browserViewId)
+        : railRef.current?.contains(document.activeElement) === true,
     tabGroups: {
       groupOf: tabGroupOf,
       merged: (tab) => {
@@ -1349,7 +1379,7 @@ function WorkspaceTabsPanelImpl({
         : dropTabAsPane(conversationId, tabId, drop, paneAgentKey);
     },
   };
-  // A pane's Close and Move to Sidebar act on its tab as the strip would.
+  // A pane's Close and Move to sidebar act on its tab as the strip would.
   const paneTabActions = useRef({ closeTab, onReveal });
   paneTabActions.current = { closeTab, onReveal };
   useEffect(() => {
@@ -1410,8 +1440,8 @@ function WorkspaceTabsPanelImpl({
       : sidebarSelectedTabId;
 
   const renderTabContent = (tab: WorkspaceTab, selected: boolean, inPane = false): ReactNode => {
-    // A pane beside the chat is on screen whether or not the sidebar is.
-    const active = inPane || (selected && open && !inert);
+    // A pane beside the chat is on screen whether or not the sidebar is, unless it's hidden.
+    const active = inPane ? !hiddenAppPanes.has(tab.id) : selected && open && !inert;
     const { place } = tab;
     switch (place.kind) {
       case "new":
@@ -1469,6 +1499,7 @@ function WorkspaceTabsPanelImpl({
           <PaletteCommandScope enabled={ownsKeyboard}>
             <WorkspacePlaceView
               conversationId={conversationId}
+              tabId={tab.id}
               place={place}
               filesTab={tab.role === "files"}
               active={active}

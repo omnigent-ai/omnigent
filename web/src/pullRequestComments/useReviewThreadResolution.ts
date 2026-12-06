@@ -12,8 +12,8 @@ import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import type { ReviewThread } from "@/lib/pullRequestReviewThreads";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
 
-export const RESOLVE_CONVERSATION = "Resolve Conversation";
-export const UNRESOLVE_CONVERSATION = "Unresolve Conversation";
+export const RESOLVE_CONVERSATION = "Resolve conversation";
+export const UNRESOLVE_CONVERSATION = "Unresolve conversation";
 
 export interface ThreadResolutionCommand {
   /** True when the command resolves the conversation, false when it unresolves it. */
@@ -55,7 +55,7 @@ function useSendingVersion(): number {
 const ALREADY = new Set(["already_resolved", "already_unresolved"]);
 
 /**
- * The thread's Resolve or Unresolve, or null where the session's host can't make that change:
+ * The thread's resolve or unresolve, or null where the session's host can't make that change:
  * GitHub doesn't let the viewer, the read predates the permission, or the host doesn't serve it.
  */
 export function useReviewThreadResolution(

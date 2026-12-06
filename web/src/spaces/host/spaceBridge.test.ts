@@ -122,6 +122,66 @@ describe("startSpaceBridge", () => {
     );
   });
 
+  it("sends a change check with its cursor and answers with the moved collections", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({
+      cursor: "c1.app-1.3.0",
+      changed: ["cards"],
+      resync: false,
+      more: true,
+    });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(request("r1", "data.v1.changes", { since: "c1.app-1.2.0" }));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toEqual({
+        v: 1,
+        kind: "response",
+        id: "r1",
+        ok: true,
+        result: { cursor: "c1.app-1.3.0", changed: ["cards"], resync: false, more: true },
+      }),
+    );
+    expect(callRpc).toHaveBeenCalledWith(
+      "data.v1.changes",
+      { since: "c1.app-1.2.0" },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("sends a first change check with no cursor, and refuses unknown parameters", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({
+      cursor: "c1.app-1.0.0",
+      changed: [],
+      resync: true,
+      more: false,
+    });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(request("r1", "data.v1.changes", {}));
+    port.fromFrame(request("r2", "data.v1.changes", { collection: "cards" }));
+
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+    expect(callRpc).toHaveBeenCalledWith("data.v1.changes", {}, expect.any(AbortSignal));
+    expect(port.responseFor("r2")).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_ARGUMENT" },
+    });
+  });
+
+  it("answers a malformed change check as an internal error rather than passing it on", async () => {
+    const callRpc = vi
+      .fn<CallRpc>()
+      .mockResolvedValue({ cursor: "c1.app-1.0.0", changed: "cards" });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(request("r1", "data.v1.changes", {}));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "INTERNAL" } }),
+    );
+  });
+
   it("sends a replace with its expected version and operation ID in the route shape", async () => {
     const callRpc = vi.fn<CallRpc>().mockResolvedValue(serverDocument);
     const { port } = start({ callRpc });
@@ -1122,6 +1182,38 @@ describe("startSpaceBridge", () => {
     ).toHaveLength(2);
   });
 
+  it("sends the app's look once with the context, then only when it changes", () => {
+    const theme = { colorScheme: "dark" as const, tokens: { "--omni-bg": "#0e0b19" } };
+    const { port, bridge } = start({ context: { ...CONTEXT, theme } });
+    const themeEvents = () =>
+      port.posted.filter((message) => (message as { event?: string }).event === "ui.theme");
+    expect(port.posted).toContainEqual(
+      expect.objectContaining({ kind: "init", context: expect.objectContaining({ theme }) }),
+    );
+    // A scheme change is sent once; its duplicate is not.
+    bridge.setTheme(theme);
+    bridge.setTheme({ ...theme, colorScheme: "light" });
+    bridge.setTheme({ ...theme, colorScheme: "light" });
+    expect(themeEvents()).toEqual([
+      {
+        v: 1,
+        kind: "event",
+        event: "ui.theme",
+        theme: { colorScheme: "light", tokens: { "--omni-bg": "#0e0b19" } },
+      },
+    ]);
+    // A palette change with the scheme unchanged is a new look, sent once.
+    bridge.setTheme({ colorScheme: "light", tokens: { "--omni-bg": "#1e1a2b" } });
+    bridge.setTheme({ colorScheme: "light", tokens: { "--omni-bg": "#1e1a2b" } });
+    expect(themeEvents()).toHaveLength(2);
+    expect(themeEvents()[1]).toMatchObject({
+      theme: { colorScheme: "light", tokens: { "--omni-bg": "#1e1a2b" } },
+    });
+    bridge.dispose();
+    bridge.setTheme(theme);
+    expect(themeEvents()).toHaveLength(2);
+  });
+
   describe("watch cache", () => {
     const listPage = { items: [serverDocument], next_cursor: null };
     const watchList = (id: string, extra: Record<string, unknown> = {}) => ({
@@ -1327,5 +1419,76 @@ describe("startSpaceBridge", () => {
       await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
       expect(cache.readsFor(cacheContext)).toEqual([]);
     });
+  });
+});
+
+describe("bridge reports", () => {
+  it("reports the wire code of a data call the server refused", async () => {
+    const onRpcFailed = vi.fn<(code: string) => void>();
+    const callRpc = vi
+      .fn<CallRpc>()
+      .mockRejectedValue(
+        new SpaceApiError({ status: 404, code: "NOT_FOUND", message: "Not found" }),
+      );
+    const { port } = start({ callRpc, onRpcFailed });
+
+    port.fromFrame(request("r1", "data.v1.get", { collection: "cards", id: "c1" }));
+
+    await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
+    expect(onRpcFailed).toHaveBeenCalledExactlyOnceWith("NOT_FOUND");
+  });
+
+  it("reports a call that never got an answer as UNAVAILABLE", async () => {
+    const onRpcFailed = vi.fn<(code: string) => void>();
+    const callRpc = vi.fn<CallRpc>().mockRejectedValue(new TypeError("Failed to fetch"));
+    const { port } = start({ callRpc, onRpcFailed });
+
+    port.fromFrame(request("r1", "data.v1.get", { collection: "cards", id: "c1" }));
+
+    await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
+    expect(onRpcFailed).toHaveBeenCalledExactlyOnceWith("UNAVAILABLE");
+  });
+
+  it("does not report a call whose deadline ended", async () => {
+    const onRpcFailed = vi.fn<(code: string) => void>();
+    // Answers only when the bridge aborts it, as a real request does at its deadline.
+    const callRpc = vi.fn<CallRpc>(
+      (_method, _params, signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () =>
+            reject(new DOMException("The call was aborted.", "AbortError")),
+          );
+        }),
+    );
+    const { port } = start({ callRpc, onRpcFailed });
+
+    port.fromFrame({
+      ...request("r1", "data.v1.get", { collection: "cards", id: "c1" }),
+      deadlineMs: 100,
+    });
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({ error: { code: "DEADLINE_EXCEEDED" } }),
+    );
+    expect(onRpcFailed).not.toHaveBeenCalled();
+  });
+
+  it("does not report a revision change as a failed call", async () => {
+    const onRpcFailed = vi.fn<(code: string) => void>();
+    const onRevisionChanged = vi.fn<() => void>();
+    const callRpc = vi.fn<CallRpc>().mockRejectedValue(
+      new SpaceApiError({
+        status: 409,
+        code: "CONFLICT",
+        message: "The app was republished",
+        details: { reason: "REVISION_CHANGED", published_revision: "rev-2" },
+      }),
+    );
+    const { port } = start({ callRpc, onRpcFailed, onRevisionChanged });
+    port.fromFrame(request("r1", "data.v1.get", { collection: "cards", id: "c1" }));
+    await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
+
+    expect(onRevisionChanged).toHaveBeenCalledOnce();
+    expect(onRpcFailed).not.toHaveBeenCalled();
   });
 });

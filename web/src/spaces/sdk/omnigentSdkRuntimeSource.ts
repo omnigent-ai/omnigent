@@ -7,6 +7,7 @@
 // Keep this source free of backticks, `${`, backslashes, and the sequence `</script`:
 // it is embedded in a template literal and then in an HTML script element.
 
+import { SPACE_THEME_TOKEN_NAMES } from "./spaceDesignKit";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
   SPACE_HELLO_MESSAGE_TYPE,
@@ -15,6 +16,7 @@ import {
   SPACE_METHOD_CAPABILITY,
   SPACE_MUTATING_METHODS,
   SPACE_PROTOCOL_VERSION,
+  SPACE_REPORT_MESSAGE_TYPE,
 } from "./spaceProtocol";
 
 export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
@@ -129,6 +131,37 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return Promise.reject(new OmnigentError(code, message, false, operationId));
   }
 
+  // Values keep non-ASCII text (font family names) but no control characters, escapes, braces,
+  // semicolons or angle brackets, and no url(), so a value cannot end its declaration or name a resource.
+  function themeValueAllowed(value) {
+    if (typeof value !== 'string' || value.length === 0 || value.length > 300) return false;
+    for (var index = 0; index < value.length; index += 1) {
+      var code = value.charCodeAt(index);
+      if (code < 32 || code === 127 || code === 92 || ';{}<>'.indexOf(value.charAt(index)) !== -1) return false;
+    }
+    return value.toLowerCase().indexOf('url(') === -1;
+  }
+
+  // The token values sit in a stylesheet before the page's own styles, so a page's :root rule wins.
+  // A live change also updates client.ui.colorScheme; the connect-time scheme is the host's own.
+  function applyTheme(theme, changesScheme) {
+    var scheme = theme.colorScheme === 'dark' ? 'dark' : 'light';
+    var tokens = theme.tokens && typeof theme.tokens === 'object' ? theme.tokens : {};
+    var declarations = '';
+    config.themeTokens.forEach(function (name) {
+      if (themeValueAllowed(tokens[name])) {
+        declarations += name + ':' + tokens[name] + ';';
+      }
+    });
+    if (changesScheme && initContext !== null) {
+      initContext.colorScheme = scheme;
+    }
+    var style = typeof document !== 'undefined' && document.getElementById ? document.getElementById('omni-theme') : null;
+    if (style) {
+      style.textContent = ':root{' + declarations + '--omni-scheme:' + scheme + ';}';
+    }
+  }
+
   function onPortMessage(event) {
     var data = event.data;
     if (!data || typeof data !== 'object' || data.v !== PROTOCOL) {
@@ -137,6 +170,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (data.kind === 'init' && initContext === null && data.context && typeof data.context === 'object') {
       initContext = data.context;
       seeds = Array.isArray(data.context.cachedReads) ? data.context.cachedReads.slice() : [];
+      if (data.context.theme) {
+        applyTheme(data.context.theme, false);
+      }
       startPermissionGuards(initContext);
       var waiters = connectWaiters;
       connectWaiters = [];
@@ -147,6 +183,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     if (data.kind === 'event' && data.event === 'agent.starting' && typeof data.starting === 'boolean') {
       setAgentStarting(data.starting);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'ui.theme' && data.theme && typeof data.theme === 'object') {
+      applyTheme(data.theme, true);
       return;
     }
     if (data.kind === 'event' && data.event === 'sessions.pendingInput' && Array.isArray(data.items)) {
@@ -503,6 +543,117 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return null;
   }
 
+  // One change check per frame, shared by its collection watches. A watch re-reads when its own
+  // collection moved, and otherwise only at the safety interval. Until the first answer, watches
+  // hold their first read, so that read follows the cursor it is compared with.
+  var CHANGE_CHECK_MS = 3000;
+  var CHANGE_SAFETY_MS = 60000;
+  var changeFeed = { state: 'idle', cursor: null, timer: null, controller: null, failures: 0, generation: 0 };
+  var feedWatchers = new Set();
+
+  function scheduleChangeCheck(delay) {
+    clearTimeout(changeFeed.timer);
+    changeFeed.timer = null;
+    if (feedWatchers.size === 0 || changeFeed.state === 'unsupported') {
+      return;
+    }
+    var hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    changeFeed.timer = setTimeout(checkChanges, hidden ? Math.min(delay * 5, LIMITS.maxWatchIntervalMs) : delay);
+  }
+
+  // Re-reads the watches that are waiting for their first read, and those whose collection moved.
+  function rearmWatches() {
+    feedWatchers.forEach(function (record) {
+      record.rearm();
+    });
+  }
+
+  function releaseWatches(changed, resync) {
+    feedWatchers.forEach(function (record) {
+      if (record.deferred || resync || (changed && changed.indexOf(record.collection) !== -1)) {
+        record.deferred = false;
+        record.poll();
+      }
+    });
+  }
+
+  function checkChanges() {
+    changeFeed.timer = null;
+    if (changeFeed.controller !== null || feedWatchers.size === 0 || changeFeed.state === 'unsupported') {
+      return;
+    }
+    var generation = changeFeed.generation;
+    var controller = new AbortController();
+    changeFeed.controller = controller;
+    var params = changeFeed.cursor === null ? {} : { since: changeFeed.cursor };
+    call('data.v1.changes', params, { signal: controller.signal }).then(
+      function (answer) {
+        if (generation !== changeFeed.generation) {
+          return;
+        }
+        changeFeed.controller = null;
+        changeFeed.failures = 0;
+        changeFeed.state = 'live';
+        changeFeed.cursor = answer.cursor;
+        releaseWatches(answer.changed, answer.resync);
+        feedWatchers.forEach(function (record) {
+          record.safetyDue();
+        });
+        scheduleChangeCheck(answer.more ? 0 : CHANGE_CHECK_MS);
+      },
+      function (error) {
+        if (generation !== changeFeed.generation) {
+          return;
+        }
+        changeFeed.controller = null;
+        if (error && (error.code === 'DISPOSED' || error.code === 'CANCELLED')) {
+          return;
+        }
+        if (error && TERMINAL_WATCH_CODES.indexOf(error.code) !== -1) {
+          // Unsupported, or refused for good: stop checking, and watches use their own intervals.
+          changeFeed.state = 'unsupported';
+          releaseWatches(null, false);
+          rearmWatches();
+          return;
+        }
+        changeFeed.failures += 1;
+        changeFeed.state = 'failing';
+        releaseWatches(null, false);
+        rearmWatches();
+        scheduleChangeCheck(Math.min(CHANGE_CHECK_MS * Math.pow(2, changeFeed.failures), LIMITS.maxWatchBackoffMs));
+      }
+    );
+  }
+
+  function startWatchRead(record) {
+    feedWatchers.add(record);
+    if (changeFeed.state === 'idle') {
+      changeFeed.state = 'unknown';
+      checkChanges();
+    }
+    if (changeFeed.state === 'unknown') {
+      record.deferred = true;
+    } else {
+      record.poll();
+    }
+  }
+
+  function stopChangeFeedIfIdle() {
+    if (feedWatchers.size > 0) {
+      return;
+    }
+    clearTimeout(changeFeed.timer);
+    changeFeed.timer = null;
+    if (changeFeed.controller !== null) {
+      changeFeed.controller.abort();
+      changeFeed.controller = null;
+    }
+    changeFeed.generation += 1;
+    if (changeFeed.state !== 'unsupported') {
+      changeFeed.state = 'idle';
+    }
+  }
+
   function makeCollection(name) {
     requireString(name, 'Collection name');
     var collection = {
@@ -573,7 +724,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var active = true;
         var failures = 0;
         var timer = null;
+        // When the pending timer fires, and when the last successful read finished.
+        var dueAt = null;
+        var lastReadAt = null;
         var controller = null;
+        var inFlight = false;
+        var dirty = false;
+        // Set by a terminal error: the watch stops for good, and no later notice restarts it.
+        var stopped = false;
         var snapshot = { status: 'loading', items: [], nextCursor: null, updatedAt: null, error: null };
         // A page an earlier frame of this app read with the same arguments shows at once, live
         // and marked cached, until this watch's own first read replaces or discards it.
@@ -591,24 +749,53 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             }, 0);
           }
         }
-        function schedule(delay) {
+        function armAt(dueMs) {
           if (!active) {
             return;
           }
+          clearTimeout(timer);
+          timer = setTimeout(poll, Math.max(0, dueMs - Date.now()));
+          dueAt = dueMs;
+        }
+        // Moves the pending read earlier, never later, so a failure cannot postpone a read that is due.
+        function armAtOrEarlier(dueMs) {
+          if (!active || stopped || inFlight) {
+            return;
+          }
+          if (timer !== null && dueAt <= dueMs) {
+            return;
+          }
+          armAt(dueMs);
+        }
+        function schedule(delay) {
           var hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-          timer = setTimeout(poll, hidden ? Math.min(delay * 5, LIMITS.maxWatchIntervalMs) : delay);
+          armAt(Date.now() + (hidden ? Math.min(delay * 5, LIMITS.maxWatchIntervalMs) : delay));
+        }
+        // While the change feed answers, a watch reads on a change, and at least every CHANGE_SAFETY_MS
+        // of its last read, whatever its interval or the tab's visibility.
+        function scheduleSafetyRead() {
+          armAt(Date.now() + CHANGE_SAFETY_MS);
         }
         function poll() {
-          if (!active) {
+          timer = null;
+          if (!active || stopped) {
             return;
           }
+          if (inFlight) {
+            dirty = true;
+            return;
+          }
+          dirty = false;
+          inFlight = true;
           controller = new AbortController();
           call('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, undefined, true).then(
             function (page) {
+              inFlight = false;
               if (!active) {
                 return;
               }
               failures = 0;
+              lastReadAt = Date.now();
               snapshot = {
                 status: 'live',
                 items: page.items,
@@ -617,9 +804,19 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
                 error: null,
               };
               emit();
-              schedule(intervalMs);
+              if (dirty) {
+                dirty = false;
+                poll();
+              } else if (changeFeed.state === 'unsupported') {
+                // A peer without the feed polls at the watch's own interval.
+                schedule(intervalMs);
+              } else {
+                // Live, or failing: the safety read still applies, whatever the interval.
+                scheduleSafetyRead();
+              }
             },
             function (error) {
+              inFlight = false;
               if (!active || (error && (error.code === 'DISPOSED' || error.code === 'CANCELLED'))) {
                 return;
               }
@@ -637,12 +834,54 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
                 error: error instanceof OmnigentError ? error : new OmnigentError('INTERNAL', String(error)),
               };
               emit();
-              if (!terminal) {
+              if (terminal) {
+                stopAfterTerminalError();
+              } else {
+                // A change that arrived meanwhile is read at the retry, not before it.
                 schedule(Math.min(intervalMs * Math.pow(2, failures), LIMITS.maxWatchBackoffMs));
               }
             }
           );
         }
+        function stopAfterTerminalError() {
+          stopped = true;
+          dirty = false;
+          clearTimeout(timer);
+          feedWatchers.delete(record);
+          stopChangeFeedIfIdle();
+        }
+        var record = {
+          collection: name,
+          deferred: false,
+          poll: function () {
+            if (stopped) {
+              return;
+            }
+            // A failing watch reads at its retry, so a change only marks it to be read then.
+            if (failures > 0) {
+              dirty = true;
+              return;
+            }
+            clearTimeout(timer);
+            poll();
+          },
+          // The watch's own interval, counted from its last read, once the feed stops answering.
+          rearm: function () {
+            // A watch whose own reads are failing keeps its retry backoff.
+            if (record.deferred || failures > 0) {
+              return;
+            }
+            var fallbackMs = changeFeed.state === 'unsupported' ? intervalMs : CHANGE_SAFETY_MS;
+            armAtOrEarlier((lastReadAt === null ? Date.now() : lastReadAt) + fallbackMs);
+          },
+          // The safety deadline, counted from the last read, once the feed answers again.
+          safetyDue: function () {
+            if (record.deferred || lastReadAt === null || failures > 0) {
+              return;
+            }
+            armAtOrEarlier(lastReadAt + CHANGE_SAFETY_MS);
+          },
+        };
         var handle = {
           dispose: function () {
             if (!active) {
@@ -654,11 +893,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               controller.abort();
             }
             watches.delete(handle);
+            feedWatchers.delete(record);
+            stopChangeFeedIfIdle();
           },
         };
         watches.add(handle);
         emit();
-        poll();
+        startWatchRead(record);
         return Object.freeze(handle);
       },
     };
@@ -1282,7 +1523,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         },
       }),
       ui: Object.freeze({
-        colorScheme: context.colorScheme === 'dark' ? 'dark' : 'light',
+        // Live: a theme change the host sends updates it.
+        get colorScheme() {
+          return context.colorScheme === 'dark' ? 'dark' : 'light';
+        },
         blockedReason: function (requirement) {
           return blockedReason(context, requirement);
         },
@@ -1341,6 +1585,33 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   window.addEventListener('beforeunload', function () {
     window.parent.postMessage({ type: config.leavingType, frameId: config.frameId, nonce: config.nonce }, '*');
   }, true);
+  // Errors in this document are reported to the host by enumerated value only: never a message,
+  // stack, URL or source text. The host checks each value again before it reaches the server.
+  var errorNames = ['Error', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError'];
+  var policyDirectives = ['default-src', 'script-src', 'style-src', 'img-src', 'font-src', 'media-src', 'connect-src', 'frame-src', 'child-src', 'worker-src', 'object-src', 'form-action', 'manifest-src', 'base-uri'];
+  var reportsSent = 0;
+  function reportFrameError(category, detail) {
+    if (reportsSent >= 5) return;
+    reportsSent += 1;
+    var message = { type: config.reportType, frameId: config.frameId, nonce: config.nonce, category: category };
+    if (detail !== undefined) message.detail = detail;
+    window.parent.postMessage(message, '*');
+  }
+  function errorDetail(value) {
+    var name = value && typeof value.name === 'string' ? value.name : '';
+    return errorNames.indexOf(name) >= 0 ? name : 'other';
+  }
+  window.addEventListener('error', function (event) {
+    reportFrameError('script_error', errorDetail(event.error));
+  });
+  window.addEventListener('unhandledrejection', function (event) {
+    reportFrameError('script_error', errorDetail(event.reason));
+  });
+  window.addEventListener('securitypolicyviolation', function (event) {
+    // The directive's base name only, never the blocked URI.
+    var directive = String(event.violatedDirective || '').split(' ')[0].replace(/-(elem|attr)$/, '');
+    reportFrameError('policy_blocked', policyDirectives.indexOf(directive) >= 0 ? directive : 'other');
+  });
   window.parent.postMessage({ type: config.helloType, frameId: config.frameId, nonce: config.nonce }, '*');
 })`;
 
@@ -1373,10 +1644,12 @@ export function buildOmnigentSdkBootstrapScript({
     protocol: SPACE_PROTOCOL_VERSION,
     helloType: SPACE_HELLO_MESSAGE_TYPE,
     leavingType: SPACE_LEAVING_MESSAGE_TYPE,
+    reportType: SPACE_REPORT_MESSAGE_TYPE,
     connectType: SPACE_CONNECT_MESSAGE_TYPE,
     limits: SPACE_LIMITS,
     methodCapability: SPACE_METHOD_CAPABILITY,
     mutatingMethods: Array.from(SPACE_MUTATING_METHODS),
+    themeTokens: SPACE_THEME_TOKEN_NAMES,
   };
   return `${OMNIGENT_SDK_RUNTIME_SOURCE}(${toInlineScriptJson(config)});`;
 }

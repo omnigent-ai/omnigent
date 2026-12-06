@@ -10,6 +10,7 @@ import threading
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -20,11 +21,13 @@ from fastapi import FastAPI
 from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Conversation
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import tools as beta_tools
-from omnigent.factory.notifications import FactoryNotifications
+from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
+from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_hooks
@@ -550,7 +553,13 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
     runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-    from omnigent.factory.ticket_store import EventActor
+    from omnigent.factory.ticket_store import (
+        NOTIFICATION_BATCH_PENDING,
+        NOTIFICATION_PENDING,
+        NOTIFICATION_QUEUED,
+        EventActor,
+        notification_batch,
+    )
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
     class OwnerFlags(FeatureFlags):
@@ -563,14 +572,18 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
             return super().enabled_for(feature, user_id)
 
     workers: list[FactoryNotifications] = []
-    delivered: list[str] = []
+    delivered: list[tuple[str, str | None, str, str]] = []
 
     async def idle(worker: FactoryNotifications) -> None:
         workers.append(worker)
 
-    async def deliver(session: Conversation, text: str, **kwargs: Any) -> bool:
-        delivered.append(session.id)
-        return True
+    outcome: list[bool | None] = [True]
+
+    async def deliver(session_id: str, request: TurnDeliveryRequest) -> bool | None:
+        assert request.user_id is None and request.project_id == project_id
+        assert request.workspace_id == current_workspace_id()
+        delivered.append((session_id, request.automatic, request.text, request.stable_id))
+        return outcome[0]
 
     monkeypatch.setattr(FactoryNotifications, "_run", idle)
     app = _app(db_uri, tmp_path, "")
@@ -579,22 +592,50 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
     async with app.router.lifespan_context(app):
         await asyncio.sleep(0)
         [worker] = workers
-        monkeypatch.setattr(worker, "_deliver", deliver)
+        actual_deliver = worker._deliver
+        default_delivery = getattr(app.state, "turn_delivery", None)
+        app.state.turn_delivery = SimpleNamespace(deliver=deliver)
         factory = app.state.factory
         project_id = "1234567890abcdef1234567890abcdef"
         SqlAlchemyProjectStore(db_uri).create(project_id, "Board", None)
         factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
         store = SqlAlchemyConversationStore(db_uri)
         session = store.create_conversation(
-            project_id=project_id, labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+            project_id=project_id,
+            labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+            agent_id=uuid.uuid4().hex,
+            runner_id="factory-runner",
         )
+        request = TurnDeliveryRequest(
+            workspace_id=current_workspace_id(),
+            project_id="e" * 32,
+            stable_id="c" * 32,
+            text="Wrong project",
+            user_id=None,
+        )
+        assert await default_delivery.deliver(session.id, request) is False
+        with recorded_statements(db_uri) as wrong_workspace:
+            assert (
+                await default_delivery.deliver(
+                    session.id,
+                    request.model_copy(
+                        update={
+                            "workspace_id": current_workspace_id() + 1,
+                            "project_id": project_id,
+                        }
+                    ),
+                )
+                is False
+            )
+        assert wrong_workspace == [] and store.get_item(session.id, request.stable_id) is None
         assert factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, session.id)
-        factory.tickets.create_ticket(
+        ticket = factory.tickets.create_ticket(
             project_id,
             title="Check the fix",
             description="",
             stage_id="open",
             actor=EventActor(None),
+            payload={"title": "Check the fix"},
             events=[("comment", {"text": "@Lead please check"})],
         )
         assert factory_enabled(app.state.feature_flags) is False
@@ -605,4 +646,148 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         assert statements == [] and delivered == []
         app.state.factory_background_gate = True
         await worker.run_pass()
-        assert delivered == [session.id]
+        assert len(delivered) == 1 and delivered[0][1] is None
+        assert "@Lead please check" in delivered[0][2]
+        assert all(
+            "notification_batch" not in event.payload
+            for event in factory.tickets.list_events(project_id, ticket.id).items
+        )
+        app.state.feature_flags = OwnerFlags(frozenset({Feature.FACTORY_DIGEST_WRITES}))
+        await worker.run_pass()
+        mention_handoff, creation_digest = delivered
+        assert mention_handoff[:2] == (session.id, None)
+        assert "@Lead please check" in mention_handoff[2]
+        assert creation_digest[:2] == (session.id, "ticket_update")
+        assert "Ticket activity for you as the project's router" in creation_digest[2]
+        assert "Check the fix" in creation_digest[2]
+        assert mention_handoff[3] and creation_digest[3]
+        assert mention_handoff[3] != creation_digest[3]
+        await worker.run_pass()
+        replica = FactoryNotifications(factory, actual_deliver)
+        await replica.run_pass()
+        assert delivered == [mention_handoff, creation_digest]
+
+        outcome[0] = False
+        assert (
+            await actual_deliver(
+                session,
+                "Drop this turn",
+                actor=TurnActor(None),
+                stable_id="f" * 32,
+                automatic=None,
+            )
+            is False
+        )
+        outcome[0] = None
+        through_interface = factory.tickets.append_event(
+            project_id,
+            ticket.id,
+            kind="comment",
+            actor=EventActor(None),
+            payload={"text": "@Lead injected delivery"},
+            notification_state=NOTIFICATION_PENDING,
+        )
+        assert through_interface is not None
+        await worker.run_pass()
+        assert (
+            factory.tickets.notification_event(through_interface).notification_state
+            == NOTIFICATION_PENDING
+        )
+        outcome[0] = True
+        retry_interface = FactoryNotifications(
+            factory, actual_deliver, batch_writes_enabled=lambda: True
+        )
+        await retry_interface.run_pass()
+        assert (
+            factory.tickets.notification_event(through_interface).notification_state
+            == NOTIFICATION_QUEUED
+        )
+
+        # Keep the adapter's retry contract here; real capacity is tested at the service layer.
+        app.state.turn_delivery = default_delivery
+        monkeypatch.setattr(app.state, "tunnel_registry", {"factory-runner": object()})
+        inputs = app.state.session_inputs
+        assert inputs is not None
+        enqueue = inputs.enqueue
+
+        async def refuse(*_args, **_kwargs):
+            raise OmnigentError("Input was not saved", code=ErrorCode.CONFLICT)
+
+        monkeypatch.setattr(inputs, "enqueue", refuse)
+        waiting = factory.tickets.create_ticket(
+            project_id,
+            title="Wait for acceptance",
+            description="",
+            stage_id="open",
+            actor=EventActor(None),
+            payload={"title": "Wait for acceptance"},
+        )
+        await worker.run_pass()
+        [event] = factory.tickets.list_events(project_id, waiting.id).items
+        assert event.notification_state == NOTIFICATION_BATCH_PENDING
+        batch = notification_batch(event)
+        assert store.get_item(session.id, batch.input_id) is None
+
+        async def hold(*_args):
+            await asyncio.Future()
+
+        monkeypatch.setattr(inputs, "enqueue", enqueue)
+        monkeypatch.setattr(inputs, "dispatch", hold)
+        retry = FactoryNotifications(factory, actual_deliver, batch_writes_enabled=lambda: True)
+        await retry.run_pass()
+        [settled] = factory.tickets.list_events(project_id, waiting.id).items
+        assert settled.notification_state == NOTIFICATION_QUEUED
+        saved = store.get_item(session.id, batch.input_id)
+        assert saved is not None and saved.data.startup_options.automatic == "ticket_update"
+
+        # A lost HTTP acknowledgement must not settle the real outbox event.
+        from omnigent.planes.http_client import HttpTurnDelivery
+
+        def timeout(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("Reply lost", request=request)
+
+        async with HttpTurnDelivery(
+            token="test-plane-token", transport=httpx.MockTransport(timeout)
+        ) as remote:
+            app.state.turn_delivery = remote
+            unconfirmed = factory.tickets.create_ticket(
+                project_id,
+                title="Unconfirmed remote input",
+                description="",
+                stage_id="open",
+                actor=EventActor(None),
+                payload={"title": "Unconfirmed remote input"},
+            )
+            await retry.run_pass()
+            [pending] = factory.tickets.list_events(project_id, unconfirmed.id).items
+            assert pending.notification_state == NOTIFICATION_BATCH_PENDING
+
+        # Owner eligibility must survive the real HTTP boundary, not just a timeout fake.
+        from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
+
+        internal = create_session_plane_app(app, auth=SharedTokenAuth("test-plane-token"))
+        async with HttpTurnDelivery(
+            token="test-plane-token", transport=httpx.ASGITransport(app=internal)
+        ) as remote:
+            scoped = TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                stable_id="2" * 32,
+                text="Owner-scoped delivery",
+                user_id=None,
+            )
+            assert await remote.deliver(session.id, scoped) is True
+            assert store.get_item(session.id, scoped.stable_id) is not None
+            factory.settings.update(project_id, actor_user_id=None, changes={"enabled": False})
+            refused = scoped.model_copy(update={"stable_id": "3" * 32})
+            assert await remote.deliver(session.id, refused) is False
+            assert store.get_item(session.id, refused.stable_id) is None
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=internal), base_url="http://plane"
+            ) as raw:
+                response = await raw.post(
+                    f"/internal/v1/sessions/{session.id}/turns",
+                    headers={"X-Omnigent-Plane-Token": "test-plane-token"},
+                    json=refused.model_dump(),
+                )
+                assert response.status_code == 404 and response.json()["code"] == "gone"

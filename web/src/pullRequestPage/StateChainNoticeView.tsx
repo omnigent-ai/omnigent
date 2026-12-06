@@ -1,4 +1,4 @@
-// What a Close or Reopen came to, with its Try Again, Check Again, Open on GitHub and Dismiss,
+// What a Close or Reopen came to, with its Try again, Check again, Open on GitHub and Dismiss,
 // however it was started: the PR page shows it once, under its header, on every tab.
 
 import { ExternalLinkIcon, RefreshCwIcon, RotateCcwIcon, XIcon } from "lucide-react";
@@ -33,7 +33,7 @@ export function StateChainNoticeView({
 }: {
   notice: StateChainNotice;
   prUrl: string;
-  /** A change for this PR is running, so Try Again waits. */
+  /** A change for this PR is running, so Try again waits. */
   running: boolean;
   checking: boolean;
   checkFailed: boolean;

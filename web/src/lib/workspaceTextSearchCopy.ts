@@ -3,7 +3,7 @@
 
 export const WORKSPACE_TEXT_SEARCH_COPY = {
   /** The command, in ⌘K and the file viewer's menu. */
-  command: "Search Text in Workspace…",
+  command: "Search text in workspace…",
   /** The shortcut list's description of what the chord does. */
   shortcut: "Search text in the open session's files",
   /** Its row among the New tab page's apps. */

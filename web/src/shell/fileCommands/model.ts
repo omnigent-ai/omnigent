@@ -96,8 +96,8 @@ export function fileShareAvailability(facts: FileShareFacts): CommandAvailabilit
 
 /** ⌘K's names for the viewed file's actions, matching VS Code's commands. */
 export const ACTIVE_FILE_PALETTE_LABELS: Partial<Record<FileCommandId, string>> = {
-  "copy-path": "Copy Path of Active File",
-  "copy-relative-path": "Copy Relative Path of Active File",
+  "copy-path": "Copy path of active file",
+  "copy-relative-path": "Copy relative path of active file",
 };
 
 /** The "Open in" action for each code editor. */

@@ -1137,6 +1137,23 @@ describe("task and conversation helpers", () => {
     },
   );
 
+  it.each([
+    { session_id: "w1", line: "Open its session to see what it needs." },
+    { session_id: undefined, line: "No question was recorded for this task." },
+  ])("explains a waiting task that has no ask text", ({ session_id, line }) => {
+    const task: TaskRecord = {
+      id: "t1",
+      value: { title: "Task 90", status: "needs_input", ask: "", session_id },
+    };
+    const panel = taskCardsFor(
+      [task],
+      taskKit.createPendingInput(null, new Map(), () => {}, String),
+    ).needsPanel([task]);
+    document.body.append(panel);
+    expect(panel.textContent).toContain("Task 90");
+    expect(panel.textContent).toContain(line);
+  });
+
   it("offers Answer only for a task whose session Omnigent reports waiting", async () => {
     const sessions = fakeSessions();
     const render = vi.fn();
@@ -1261,7 +1278,7 @@ describe("task and conversation helpers", () => {
 describe("task guide sections", () => {
   it("preserves the full Hill climber guide byte-for-byte", () => {
     expect(createHash("sha256").update(HILL_CLIMBER_GUIDE).digest("hex")).toBe(
-      "31c454cd9d57d86cb6a8b0a280cf03a9db7590544669307bd2ce18f741cb86ea",
+      "b67cf5b6ef2e0514a0ff24dc45ce0d6f1865b0902d3ee7c34c4534e759b8b6b9",
     );
   });
 

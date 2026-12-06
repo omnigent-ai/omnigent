@@ -21,6 +21,7 @@ import type { FilePosition } from "@/shell/FileViewerContext";
 import { PullRequestPanel } from "@/shell/PullRequestPanel";
 import { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 
 import type { OpenOptions } from "../planOpen";
 import type { TabLanding } from "../workspaceTabsStore";
@@ -81,6 +82,8 @@ export interface PlaceViewFileSettings {
 
 export interface WorkspacePlaceViewProps {
   conversationId: string;
+  /** The tab showing this place. */
+  tabId: string;
   place: FilesPlace | ChangesPlace | PullRequestPlace;
   /** How the tab last landed on `place`, by a step, a link or an open. */
   landing?: TabLanding;
@@ -151,6 +154,18 @@ function usePosition(line: LineRange | undefined): FilePosition | undefined {
 }
 
 export function WorkspacePlaceView(props: WorkspacePlaceViewProps) {
+  // With Pull Requests v2, each tab's reviews keep their filters as the tab moves away and back.
+  const filterMemoryScope = usePullRequestsV2()
+    ? `${props.conversationId}\u0000${props.tabId}`
+    : null;
+  return (
+    <ReviewFilterMemoryScope.Provider value={filterMemoryScope}>
+      <PlaceView {...props} />
+    </ReviewFilterMemoryScope.Provider>
+  );
+}
+
+function PlaceView(props: WorkspacePlaceViewProps) {
   switch (props.place.kind) {
     case "files":
       return <FilesPlaceView {...props} place={props.place} />;

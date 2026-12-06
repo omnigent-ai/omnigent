@@ -30,6 +30,7 @@ import {
   sessionPullRequestReads,
 } from "@/lib/pullRequestRecord";
 import { removalIncludes, removalPendingReason } from "@/pullRequestList/removalProgress";
+import { subAgentLinkingPullRequest } from "@/pullRequestList/subAgentPullRequests";
 import { listRemovalOf, unlinkPlan } from "@/pullRequestList/subAgentRemoval";
 import { useOwnsSessionTree } from "@/pullRequestList/useOwnsSessionTree";
 import { toast } from "sonner";
@@ -210,6 +211,7 @@ import {
   githubRecovery,
   githubRecoveryCopy,
   type RecoverySurface,
+  NO_REMOTE_COPY,
   unsupportedRemoteRecovery,
 } from "@/lib/codeHostRecovery";
 import { gitProviderCopy, type GitProviderCopy, hostedOnGitHub } from "@/lib/gitProviders";
@@ -395,7 +397,10 @@ import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestReadSession } from "@/newPullRequestPage/hooks/pullRequestReadSession";
 import { headerAccountFor } from "@/pullRequestPage/PullRequestAccountTrigger";
-import { SessionFreePullRequestState } from "./SessionFreePullRequestState";
+import {
+  SessionFreePullRequestState,
+  subAgentPullRequestTitle,
+} from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
 
 // Upstream's pull request page imports these from the panel.
@@ -557,6 +562,7 @@ export type PullRequestPanelState =
   | { kind: "host-outdated" }
   | { kind: "unavailable" }
   | { kind: "not-a-git-repo" }
+  | { kind: "no-remote" }
   | { kind: "unsupported-remote"; remoteHost: string | undefined }
   | { kind: "no-cli"; cli: string }
   | { kind: "repo-unresolved" }
@@ -624,6 +630,8 @@ export function derivePullRequestPanelState(info: {
   }
   // Git repo present; the provider CLI layers PR/repo metadata on top of it.
   const { auth, repo, pr, branch } = normalizePullRequestInfo(data);
+  // No remote means no repository to resolve, whatever the CLI or sign-in.
+  if (data.reason === "no_remote") return { kind: "no-remote" };
   // A provider can authenticate with a token without installing its CLI.
   if (auth.cli?.available === false && !auth.authenticated) {
     return { kind: "no-cli", cli: auth.cli.name };
@@ -1654,12 +1662,11 @@ export type PullRequestTabsMode =
       kind: "overview";
       /**
        * `background`: behind the overview, as a browser's ⌘-click opens a link; `foreground`:
-       * in its own tab in front, as ⇧⌘-click does. `linkedCount`: how many PRs the list shows
-       * for the session, live or stored, or its branch's alone.
+       * in its own tab in front, as ⇧⌘-click does.
        */
       onOpenPullRequest: (
         url: string,
-        options?: { background?: boolean; foreground?: true; linkedCount?: number },
+        options?: { background?: boolean; foreground?: true },
       ) => void;
     }
   | {
@@ -1973,6 +1980,14 @@ export function PullRequestPanel({
   const openable = subAgentView?.merge.prs ?? cachedSubAgents?.prs ?? linked;
   // Resolving: the PR's sub-agent reads haven't answered, so it is neither linked nor unlinked yet.
   const openResolving = openNeeded && !!subAgentView && !subAgentView.settled;
+  // A PR only a sub-agent links: this session's host won't read it, so the panel points there.
+  const linkingSubAgent =
+    pageV2 && selected
+      ? subAgentLinkingPullRequest(
+          subAgentView?.merge.sources ?? cachedSubAgents?.sources,
+          selected,
+        )
+      : null;
   const associations: Associations | undefined =
     linked === undefined
       ? live
@@ -2620,6 +2635,12 @@ export function PullRequestPanel({
               <span>You need edit access to link pull requests to this session.</span>
             )}
           </PanelMessage>
+        ) : !showsList && linkingSubAgent && selected ? (
+          <SessionFreePullRequestState
+            linkingSession={linkingSubAgent}
+            title={subAgentPullRequestTitle(linkingSubAgent)}
+            githubUrl={selected}
+          />
         ) : showsList ? (
           <PullRequestListLayout
             conversationId={conversationId}
@@ -2648,7 +2669,6 @@ export function PullRequestPanel({
                 tabsMode.onOpenPullRequest(prUrl, {
                   background: intent === "background",
                   ...(intent === "foreground" ? { foreground: true as const } : {}),
-                  linkedCount: listSource.length,
                 });
                 return;
               }
@@ -2980,7 +3000,7 @@ export function PullRequestPanelDetails({
   const shownPair = useShownChangesPair(fileReadSession, prUrl, revision, changes, prDiff, {
     keepPrevious: sharedReview,
   });
-  // The new page's Try Again on a failed Changes read asks both reads again.
+  // The new page's Try again on a failed Changes read asks both reads again.
   const retryChanges = useCallback(() => {
     void changes.refetch();
     void prDiff.refetch();
@@ -3749,6 +3769,16 @@ export function PullRequestPanelDetails({
           {emptyStateAction}
         </PullRequestEmptyState>
       );
+    case "no-remote":
+      return (
+        <PullRequestEmptyState
+          icon={GitBranchIcon}
+          title={NO_REMOTE_COPY.title}
+          hint={codeSpans(NO_REMOTE_COPY.hint)}
+        >
+          {emptyStateAction}
+        </PullRequestEmptyState>
+      );
     case "unsupported-remote": {
       const remote = unsupportedRemoteRecovery(panelState.remoteHost);
       if (remote.kind === "named-host-remote") {
@@ -3990,7 +4020,7 @@ export function PullRequestPanelDetails({
         title="Changes Unavailable"
         actions={
           <Button variant="outline" size="sm" onClick={retryChanges}>
-            Try Again
+            Try again
           </Button>
         }
       >

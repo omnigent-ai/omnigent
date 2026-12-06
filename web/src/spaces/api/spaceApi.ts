@@ -702,6 +702,20 @@ export async function recordSpaceActionDelivery(
   });
 }
 
+/**
+ * Sends one in-frame error report for the space. Only enumerated values go out; the server
+ * accepts nothing else and records the report with no content.
+ */
+export async function reportSpaceFrameError(
+  appId: string,
+  report: { category: string; detail?: string },
+): Promise<void> {
+  await spaceRequest(appPath(appId, "/frame-errors"), {
+    method: "POST",
+    body: JSON.stringify(report),
+  });
+}
+
 /** Renames the space for everyone; needs edit access to the space. */
 export async function renameSpace(appId: string, name: string): Promise<Space> {
   return parseSpace(
@@ -878,6 +892,42 @@ export async function getSessionSpaces(sessionId: string, signal?: AbortSignal):
     { limit: SESSION_SPACES_PAGE_SIZE },
   );
   return items.map(parseSpace);
+}
+
+/** A space the viewer can show beside a session, and whether it is shown there now. */
+export interface SessionSpaceChoice extends Space {
+  shown: boolean;
+}
+
+/**
+ * Every space the viewer can show beside a session: the shown ones, then the ones hidden from it.
+ * Hidden ones are kept so the viewer can bring them back. A server from before hidden spaces
+ * were kept has no such list: then only the spaces shown beside the session are offered.
+ */
+export async function getSessionSpaceChoices(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionSpaceChoice[]> {
+  let items: unknown[];
+  try {
+    ({ items } = await everyPage(
+      `${SPACES_PATH}/sessions/${encodeURIComponent(sessionId)}/choices`,
+      {},
+      signal,
+      "session space choices",
+      { limit: SESSION_SPACES_PAGE_SIZE },
+    ));
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) {
+      const shown = await getSessionSpaces(sessionId, signal);
+      return shown.map((space) => ({ ...space, shown: true }));
+    }
+    throw error;
+  }
+  return items.map((item) => ({
+    ...parseSpace(item),
+    shown: isRecord(item) && item.shown === true,
+  }));
 }
 
 /**

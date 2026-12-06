@@ -14,7 +14,6 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable
-from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -48,6 +47,16 @@ TELEMETRY_MAX_PAGES = 20
 #: Pending usage events per runtime; further submissions are dropped.
 USAGE_QUEUE_MAX = 1_000
 
+#: Usage events dropped before delivery, by the bounded collection failure.
+DROPPED: Counter[str] = Counter()
+_drop_lock = threading.Lock()
+
+
+def count_dropped(reason: str) -> None:
+    """Count a usage event lost to a busy runtime lock or a full delivery queue."""
+    with _drop_lock:
+        DROPPED[reason] += 1
+
 
 class UsageDelivery:
     """Deliver optional usage on one worker with a bounded, lossy queue."""
@@ -64,8 +73,10 @@ class UsageDelivery:
         """Capture the caller's workspace and authority without sharing SQL sessions."""
         context = contextvars.copy_context()
         context.run(db_utils._shared_read_sessions.set, None)
-        with suppress(queue.Full):
+        try:
             self._queue.put_nowait((context, call))
+        except queue.Full:
+            count_dropped("full_queue")
 
     def flush(self, timeout: float = 5.0) -> bool:
         """Wait up to *timeout* seconds for queued events to finish."""
