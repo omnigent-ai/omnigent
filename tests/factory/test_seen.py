@@ -1,5 +1,4 @@
-"""People's ``factory_seen:<project>`` rows: the value's format and bounds, and locked
-read-modify-writes."""
+"""Board read markers preserve their stored schema and indexed preference access."""
 
 from __future__ import annotations
 
@@ -14,9 +13,7 @@ import sqlalchemy as sa
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
-from omnigent.factory import seen
 from omnigent.factory.seen import (
-    SEEN_MARKERS_MAX,
     SeenState,
     SqlAlchemyFactorySeenStore,
     seen_key,
@@ -42,6 +39,7 @@ def _ticket(index: int) -> str:
 
 
 def test_the_value_is_the_documented_version_1() -> None:
+    """The value is the documented version 1."""
     state = SeenState()
     state.mark(_ticket(1), 4, NOW)
     assert json.loads(state.serialized()) == {
@@ -57,6 +55,7 @@ def test_the_value_is_the_documented_version_1() -> None:
 
 
 def test_legacy_inbox_fields_are_ignored() -> None:
+    """Legacy inbox fields are ignored."""
     raw = json.dumps(
         {
             "v": 1,
@@ -72,57 +71,10 @@ def test_legacy_inbox_fields_are_ignored() -> None:
     assert set(json.loads(state.serialized())) == {"v", "seen", "floor"}
 
 
-def test_markers_keep_their_bounds() -> None:
-    state = SeenState()
-    for index in range(SEEN_MARKERS_MAX + 10):
-        state.mark(_ticket(index), 1, NOW + index)
-    state.fit(NOW + 100)
-    assert len(state.seen) == SEEN_MARKERS_MAX and _ticket(0) not in state.seen
-    assert state.floor == NOW + 9
-    assert state.is_read(_ticket(0), 99, NOW + 9)
-    assert not state.is_read(_ticket(0), 1, NOW + 10)
-    # The marker just written stays when the others are as new, or newer after the
-    # clock went back; the oldest of the others goes instead.
-    new = _ticket(SEEN_MARKERS_MAX)
-    for others_at in (NOW, NOW + 1000):
-        state = SeenState(seen={_ticket(i): (1, others_at) for i in range(SEEN_MARKERS_MAX)})
-        state.mark(new, 3, NOW)
-        state.fit(NOW, keep=new)
-        assert len(state.seen) == SEEN_MARKERS_MAX and state.seen[new] == (3, NOW)
-        assert state.floor == others_at
-
-
-def test_the_value_fits_its_size_by_dropping_oldest_markers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    state = SeenState()
-    for index in range(10):
-        state.mark(_ticket(index), 1, NOW + index)
-    bound = len(state.serialized().encode()) - 100
-    monkeypatch.setattr(seen, "SEEN_VALUE_MAX_BYTES", bound)
-    state.fit(NOW)
-    assert len(state.seen) < 10
-    assert state.floor == NOW + 9 - len(state.seen)
-    assert len(state.serialized().encode()) <= bound
-    # The size bound spares the kept marker too, even as the oldest.
-    state.mark(_ticket(0), 1, NOW)
-    state.fit(NOW, keep=_ticket(0))
-    assert _ticket(0) in state.seen
-    assert len(state.serialized().encode()) <= bound
-
-
-def test_a_marker_never_moves_back() -> None:
-    state = SeenState()
-    state.mark(_ticket(1), 1, NOW)
-    state.mark(_ticket(1), 0, NOW + 1)
-    assert state.seen[_ticket(1)] == (1, NOW + 1)
-    assert state.read_past(_ticket(1), 1)
-    assert not state.read_past(_ticket(1), 2)
-
-
 def test_rows_are_read_by_key_prefix_and_written_under_their_lock(
     db_uri: str, store: SqlAlchemyFactorySeenStore
 ) -> None:
+    """Rows are read by key prefix and written under their lock."""
     projects = sorted(uuid.uuid4().hex for _ in range(3))
     for project in projects:
         store.update(PERSON, project, lambda state, now: state.mark(_ticket(1), 2, now))

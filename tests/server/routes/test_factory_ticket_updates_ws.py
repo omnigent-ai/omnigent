@@ -135,6 +135,7 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
 def test_idle_watch_revokes_without_leaking_positions(
     board: Any, db_uri: str, revoke: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Idle watch revokes without leaking positions."""
     app, client, project, ticket = board
     _shares(db_uri, project, LEVEL_READ)
     watch = {

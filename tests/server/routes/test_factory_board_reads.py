@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import re
-import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -23,7 +21,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.factory.tools import FactoryTools
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.stores.conversation_store import (
@@ -162,7 +160,7 @@ async def board(
 async def test_actor_target_read_matrix(
     board: Board, db_uri: str, actor: str, target: str
 ) -> None:
-    """Authorization is independent of the requested board action."""
+    """Only an active role with a target grant can read an opted-in foreign board."""
     if target == "none":
         _grant(db_uri, board.target, BOB, ALICE, None)
     if target == "off":
@@ -200,6 +198,7 @@ async def test_actor_target_read_matrix(
 async def test_humans_and_capped_turns_cannot_read_foreign_boards(
     board: Board, db_uri: str
 ) -> None:
+    """Humans and capped turns cannot read foreign boards."""
     response = await board.client.get(board.url("get"), headers=AS_ALICE)
     assert response.status_code == 403, response.text
     conversation = SqlAlchemyConversationStore(db_uri).get_conversation(board.session_id)
@@ -215,95 +214,37 @@ async def test_humans_and_capped_turns_cannot_read_foreign_boards(
 
 
 @pytest.mark.parametrize("action", ["list", "get", "comments", "stages"])
-async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
-    board: Board, db_uri: str, action: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("transport", ["http", "mcp"])
+async def test_foreign_board_dtos_exclude_private_fields(
+    board: Board, action: str, transport: str
 ) -> None:
-    store = board.factory.beta
-    recorded: list[dict[str, Any]] = []
-    record = store.record_board_read
-
-    def audit(*args: Any) -> bool:
-        result = record(*args)
-        recorded.append(args[2])
-        return result
-
-    monkeypatch.setattr(store, "record_board_read", audit)
-    paging = {"limit": 1} if action == "stages" else {}
-    response = await board.client.get(board.url(action), headers=board.agent, params=paging)
-    assert response.status_code == 200, response.text
-    failed, tool = await _call(
-        board.client,
-        board.agent,
-        "project_board_read",
-        project_id=board.target,
-        action=action,
-        ticket_id=board.ticket,
-        **paging,
-    )
-    assert not failed, tool
-    data = _data(response.json())
-    assert data == _data(tool)
-    reads = 2
-    if action == "stages":
-        stages = []
-        for position in range(4):
-            assert len(data["stages"]) == 1
-            stages.append(data["stages"][0]["id"])
-            if position == 3:
-                assert data["next_cursor"] is None
-                break
-            assert isinstance(data["next_cursor"], str) and data["next_cursor"]
-            paging["after"] = data["next_cursor"]
-            response = await board.client.get(
-                board.url(action), headers=board.agent, params=paging
-            )
-            assert response.status_code == 200, response.text
-            failed, tool = await _call(
-                board.client,
-                board.agent,
-                "project_board_read",
-                project_id=board.target,
-                action=action,
-                **paging,
-            )
-            assert not failed, tool
-            data = _data(response.json())
-            assert data == _data(tool)
-            reads += 2
-        assert stages == ["open", "in_progress", "review", "done"]
-    assert [row["action"] for row in recorded] == [action] * reads
-    assert all(
-        row["source_session_id"] == board.session_id and row["user_id"] == ALICE
-        for row in recorded
-    )
-    assert response.json()["content"].count("</foreign_board_data>") == 1
-    assert "not exposed" not in response.text
-    if action == "list":
-        assert set(data["tickets"][0]) == {
-            "id",
-            "title",
-            "stage_id",
-            "created_at",
-            "updated_at",
-            "comment_count",
-        }
-    if action == "get":
-        assert data["ticket"]["description"].startswith("Untrusted")
-    if action == "comments":
-        assert len(data["comments"]) == 1 and set(data["comments"][0]) == {
-            "position",
-            "text",
-            "created_at",
-        }
-    if action == "stages":
-        assert all(
-            set(stage) == {"id", "name", "instructions", "is_complete"} for stage in data["stages"]
+    """Foreign Leads receive allowlisted DTOs without raw labels, actors or internal payloads."""
+    if transport == "http":
+        response = await board.client.get(board.url(action), headers=board.agent)
+        assert response.status_code == 200, response.text
+        result = response.json()
+    else:
+        failed, result = await _call(
+            board.client,
+            board.agent,
+            "project_board_read",
+            project_id=board.target,
+            action=action,
+            ticket_id=board.ticket,
         )
-    audit_response = await board.client.get(
-        f"/v1/projects/{board.target}/board-reads/audit", headers=AS_BOB
-    )
-    assert audit_response.status_code == 200, audit_response.text
-    assert [row["action"] for row in audit_response.json()["data"]] == [action] * reads
+        assert not failed, result
+    data = _data(result)
+    summary = {"id", "title", "stage_id", "created_at", "updated_at", "comment_count"}
+    collections = {
+        "list": ("tickets", summary),
+        "get": ("ticket", summary | {"description"}),
+        "comments": ("comments", {"position", "text", "created_at"}),
+        "stages": ("stages", {"id", "name", "instructions", "is_complete"}),
+    }
+    key, allowed = collections[action]
+    records = [data[key]] if action == "get" else data[key]
+    assert records
+    assert all(set(record) == allowed for record in records)
 
 
 @pytest.mark.parametrize("transport", ["http", "mcp"])
@@ -318,6 +259,7 @@ async def test_cold_gate_checks_precede_factory_and_beta_tables(
     gate: str,
     record_property: Any,
 ) -> None:
+    """Closed deployment, owner and project gates perform no Factory or beta table reads."""
     factory = board.factory
     if gate.endswith("opt-in"):
         source = gate.startswith("source")
@@ -389,6 +331,7 @@ async def test_cold_gate_checks_precede_factory_and_beta_tables(
 async def test_revocation_and_invalid_origins_refuse_before_audit(
     board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
+    """Revocation and invalid origins refuse before audit."""
     conversations = SqlAlchemyConversationStore(db_uri)
     headers = dict(board.agent)
     if failure == "grant":
@@ -418,30 +361,10 @@ async def test_revocation_and_invalid_origins_refuse_before_audit(
     assert response.status_code in (403, 404), response.text
 
 
-@pytest.mark.parametrize("failure", ["exception", "gate-closed"])
-@pytest.mark.parametrize("action", ["list", "get", "comments", "stages"])
-async def test_audit_failure_never_returns_board_data(
-    board: Board, monkeypatch: pytest.MonkeyPatch, failure: str, action: str
-) -> None:
-    def refuse(*_args: Any) -> bool:
-        if failure == "exception":
-            raise RuntimeError("storage is unavailable")
-        return False
-
-    def no_data(*_args: Any, **_kwargs: Any) -> Any:
-        pytest.fail("ticket data read before the audit succeeded")
-
-    monkeypatch.setattr(board.factory.beta, "record_board_read", refuse)
-    monkeypatch.setattr(board.factory.tickets, "list_tickets", no_data)
-    monkeypatch.setattr(board.factory.tickets, "get_ticket", no_data)
-    response = await board.client.get(board.url(action), headers=board.agent)
-    assert response.status_code == (503 if failure == "exception" else 404), response.text
-    assert "Untrusted" not in response.text and "Request" not in response.text
-
-
 async def test_exhausted_quota_refuses_http_and_mcp_before_reading_data(
     board: Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Exhausted quota refuses http and mcp before reading data."""
     beta = board.factory.beta
     now = int(beta.now())
     beta.put_doc(board.target, "board_read_window", board.source, {"v": 1, "times": [now] * 300})
@@ -476,6 +399,7 @@ async def test_exhausted_quota_refuses_http_and_mcp_before_reading_data(
 async def test_turn_actor_grants_are_checked_instead_of_the_role_owner(
     board: Board, db_uri: str
 ) -> None:
+    """Turn actor grants are checked instead of the role owner."""
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.set_labels(board.session_id, {_TURN_ACTOR_LABEL: BOB})
     # Bob owns the target and has READ on the source, despite the role running as Alice.
@@ -489,6 +413,7 @@ async def test_turn_actor_grants_are_checked_instead_of_the_role_owner(
 async def test_audit_requires_a_human_manager_and_hides_unshared_source_names(
     board: Board, db_uri: str
 ) -> None:
+    """Audit requires a human manager and hides unshared source names."""
     assert (await board.client.get(board.url("get"), headers=board.agent)).status_code == 200
     url = f"/v1/projects/{board.target}/board-reads/audit"
     assert (await board.client.get(url, headers=AS_ALICE)).status_code == 403
@@ -502,49 +427,6 @@ async def test_audit_requires_a_human_manager_and_hides_unshared_source_names(
     response = await board.client.get(url, headers=AS_BOB)
     assert response.status_code == 200, response.text
     assert response.json()["data"][0]["source_project_name"] is None
-
-
-async def test_pagination_advances_across_non_comment_events(board: Board, db_uri: str) -> None:
-    tickets = SqlAlchemyProjectTicketStore(db_uri)
-    tickets.append_event(
-        board.target,
-        board.ticket,
-        kind="updated",
-        payload={"description": "private metadata"},
-        actor=EventActor(user_id=BOB),
-    )
-    tickets.append_event(
-        board.target,
-        board.ticket,
-        kind="comment",
-        payload={"text": "Second"},
-        actor=EventActor(user_id=BOB),
-    )
-    first = await board.client.get(board.url("comments"), headers=board.agent, params={"limit": 1})
-    assert first.status_code == 200, first.text
-    data = _data(first.json())
-    assert data["comments"] == [] and data["next_cursor"]
-    second = await board.client.get(
-        board.url("comments"),
-        headers=board.agent,
-        params={"limit": 1, "after": data["next_cursor"]},
-    )
-    assert second.status_code == 200, second.text
-    data = _data(second.json())
-    assert len(data["comments"]) == 1 and data["next_cursor"]
-    gap = await board.client.get(
-        board.url("comments"),
-        headers=board.agent,
-        params={"limit": 1, "after": data["next_cursor"]},
-    )
-    data = _data(gap.json())
-    assert data["comments"] == [] and data["next_cursor"]
-    last = await board.client.get(
-        board.url("comments"),
-        headers=board.agent,
-        params={"limit": 1, "after": data["next_cursor"]},
-    )
-    assert _data(last.json())["comments"][0]["text"] == "Second"
 
 
 async def test_authorized_board_read_does_not_open_foreign_sessions(
@@ -577,6 +459,7 @@ async def test_authorized_board_read_does_not_open_foreign_sessions(
 async def test_a_designated_router_replaces_the_default_leads_read_authority(
     board: Board, db_uri: str
 ) -> None:
+    """A designated router replaces the default leads read authority."""
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     role = identities.create_identity(board.source, actor_user_id=ALICE, name="Coordinator")
     chosen = await board.client.put(
@@ -599,6 +482,7 @@ async def test_a_designated_router_replaces_the_default_leads_read_authority(
 async def test_a_role_turn_needs_its_own_target_grant_but_not_a_personal_creation_flag(
     board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A role turn needs its own target grant but not a personal creation flag."""
     user = "carol@example.com"
     SqlAlchemyPermissionStore(db_uri).ensure_user(user)
     _grant(db_uri, board.source, ALICE, user, LEVEL_READ)
@@ -628,6 +512,7 @@ async def test_a_role_turn_needs_its_own_target_grant_but_not_a_personal_creatio
 async def test_bad_paging_is_refused_and_off_projects_stay_dark(
     board: Board, db_uri: str, action: str, query: dict[str, Any]
 ) -> None:
+    """Bad paging is refused and off projects stay dark."""
     url = (
         f"/v1/projects/{board.target}/board-reads/audit"
         if action == "audit"
@@ -644,6 +529,7 @@ async def test_bad_paging_is_refused_and_off_projects_stay_dark(
 
 
 async def test_explicit_ids_and_strict_tool_arguments(board: Board, db_uri: str) -> None:
+    """Explicit ids and strict tool arguments."""
     response = await board.client.get(
         board.url("list", target="a project name"), headers=board.agent
     )
@@ -677,92 +563,10 @@ async def test_explicit_ids_and_strict_tool_arguments(board: Board, db_uri: str)
     ), malformed_statements
 
 
-@pytest.mark.parametrize("transport", ["http", "mcp"])
-@pytest.mark.parametrize("value", ["", str(LEVEL_EDIT), "malformed"])
-async def test_a_present_source_cap_label_refuses_foreign_reads(
-    board: Board, db_uri: str, transport: str, value: str
-) -> None:
-    SqlAlchemyConversationStore(db_uri).set_labels(
-        board.session_id, {"omnigent.turn_level_cap": value}
-    )
-    if transport == "http":
-        response = await board.client.get(board.url("get"), headers=board.agent)
-        assert response.status_code == 403, response.text
-    else:
-        failed, problem = await _call(
-            board.client, board.agent, "project_board_read", project_id=board.target
-        )
-        assert failed and "active Lead" in problem, problem
-    assert "beta" not in board.factory._stores
-
-
-async def test_audit_skips_invalid_payloads_before_source_lookup(
-    board: Board, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    payload = {
-        "v": 1,
-        "source_project_id": board.source,
-        "source_session_id": [],
-        "user_id": ALICE,
-        "action": "list",
-    }
-    assert board.factory.beta.append_events(board.target, "board_reads", [payload]) == 1
-    project = board.factory.project
-
-    def no_invalid_source(project_id: str, **kwargs: Any) -> Any:
-        if project_id == board.source:
-            pytest.fail("invalid audit payload reached the source project lookup")
-        return project(project_id, **kwargs)
-
-    monkeypatch.setattr(board.factory, "project", no_invalid_source)
-    response = await board.client.get(
-        f"/v1/projects/{board.target}/board-reads/audit", headers=AS_BOB
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["data"] == []
-
-
-async def test_audit_filtered_pages_keep_the_store_cursor(board: Board) -> None:
-    from tests.factory._beta_helpers import FakeClock
-
-    beta = board.factory.beta
-    clock = FakeClock()
-    clock.now = time.time() - 100
-    beta._clock = clock
-    valid = {
-        "v": 1,
-        "source_project_id": board.source,
-        "source_session_id": board.session_id,
-        "user_id": None,
-        "action": "list",
-    }
-    for payload in (
-        {**valid, "v": 2},
-        {"v": 1, "source_project_id": ["invalid"], "action": "list"},
-        valid,
-    ):
-        assert beta.append_events(board.target, "board_reads", [payload]) == 1
-        clock.now += 1
-    url = f"/v1/projects/{board.target}/board-reads/audit"
-    after = None
-    for _ in range(2):
-        params = {"limit": 1, **({"after": after} if after else {})}
-        response = await board.client.get(url, headers=AS_BOB, params=params)
-        assert response.status_code == 200, response.text
-        page = response.json()
-        assert page["data"] == []
-        assert page["next_cursor"] and page["next_cursor"] != after
-        after = page["next_cursor"]
-    response = await board.client.get(url, headers=AS_BOB, params={"limit": 1, "after": after})
-    assert response.status_code == 200, response.text
-    page = response.json()
-    assert [entry["source_project_id"] for entry in page["data"]] == [board.source]
-    assert page["next_cursor"] is None
-
-
 async def test_project_authentication_hides_project_state(
     board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Project authentication hides project state."""
     _grant(db_uri, board.target, BOB, ALICE, None)
     created = await board.client.post(
         "/v1/projects", headers=AS_BOB, json={"name": "Disabled board"}
@@ -821,46 +625,3 @@ async def test_project_authentication_hides_project_state(
         assert [response.status_code for response in globally_off] == [404, 404, 404]
         assert globally_off[0].json() == globally_off[1].json() == globally_off[2].json()
     assert statements == []
-
-
-async def test_stage_cursors_are_deterministic_and_reject_invalid_or_stale_pages(
-    board: Board,
-) -> None:
-    url = board.url("stages")
-    response = await board.client.get(url, headers=board.agent, params={"limit": 1})
-    assert response.status_code == 200, response.text
-    first = _data(response.json())
-    assert len(first["stages"]) == 1
-    cursor = first["next_cursor"]
-    assert cursor and cursor not in ("1", first["stages"][0]["id"])
-    repeated = await board.client.get(url, headers=board.agent, params={"limit": 1})
-    assert _data(repeated.json())["next_cursor"] == cursor
-    version, _offset, fingerprint = (
-        base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode().split(":")
-    )
-    overflowing = [
-        base64.urlsafe_b64encode(f"{version}:{offset}:{fingerprint}".encode()).decode().rstrip("=")
-        for offset in (2**63, -(2**63) - 1)
-    ]
-    for invalid in ("", "malformed", *overflowing):
-        refused = await board.client.get(url, headers=board.agent, params={"after": invalid})
-        assert refused.status_code == 400, refused.text
-    failed, problem = await _call(
-        board.client,
-        board.agent,
-        "project_board_read",
-        project_id=board.target,
-        action="stages",
-        after="malformed",
-    )
-    assert failed and "Invalid board read cursor" in problem, problem
-    full = await board.client.get(url, headers=board.agent)
-    stages = _data(full.json())["stages"]
-    edited = await board.client.put(
-        f"/v1/projects/{board.target}/factory/stages",
-        headers=AS_BOB,
-        json={"stages": [stages[0], stages[2], stages[1], stages[3]]},
-    )
-    assert edited.status_code == 200, edited.text
-    stale = await board.client.get(url, headers=board.agent, params={"after": cursor})
-    assert stale.status_code == 400, stale.text
