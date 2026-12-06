@@ -2295,6 +2295,11 @@ def create_app(
     """
     if plane not in ("all", "session", "project"):
         raise ValueError("plane must be session, project or all")
+    from omnigent.planes.guards import CONVERSATION_READS, guard_store
+
+    conversation_store = guard_store(
+        conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
+    )
     schema_kwargs: SchemaOptions = {"schema_policy": "verify"} if plane != "all" else {}
     if permission_store is not None and auth_provider is None:
         raise ValueError("auth_provider is required when permission_store is provided")
