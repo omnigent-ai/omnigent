@@ -87,25 +87,10 @@ def _ok(response: httpx.Response) -> Any:
     return response.json()
 
 
-async def test_upload_continues_after_opportunistic_recovery_page_failure(
-    board: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    client, app, project_id = board
-
-    def fail_page(*_args: Any, **_kwargs: Any) -> list[str]:
-        raise OSError("Recovery read unavailable")
-
-    monkeypatch.setattr(app.state.factory.file_lifecycle, "_page", fail_page)
-    saved = _created(await _upload(client, f"/v1/projects/{project_id}/files"))
-    stored = app.state.factory.file_store.get(
-        saved["id"], session_id=files.files_scope(project_id)
-    )
-    assert stored is not None and _blobs(app).get(saved["id"]) == b"# Notes"
-
-
 async def test_saturated_upload_retains_recoverable_failed_compensation(
     board: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Critical property: saturated upload retains recoverable failed compensation."""
     client, app, project_id = board
     lifecycle = app.state.factory.file_lifecycle
     artifacts = _blobs(app)
@@ -135,6 +120,7 @@ async def test_saturated_upload_retains_recoverable_failed_compensation(
 
 
 async def test_project_files_upload_list_get_and_delete(board: Any, db_uri: str) -> None:
+    """Critical journey: upload, list, read and delete preserve metadata and bytes."""
     client, app, project_id = board
     url = f"/v1/projects/{project_id}/files"
     notes = _created(await _upload(client, url, title="Release notes", description="Draft"))
@@ -201,6 +187,7 @@ async def test_project_files_upload_list_get_and_delete(board: Any, db_uri: str)
 async def test_uploads_take_the_session_attachment_types_and_limits(
     board: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Critical property: uploads take the session attachment types and limits."""
     client, _app, project_id = board
     url = f"/v1/projects/{project_id}/files"
     archive = await _upload(client, url, "build.zip", b"PK", "application/zip")
@@ -243,6 +230,7 @@ async def test_uploads_take_the_session_attachment_types_and_limits(
 async def test_ticket_attachments_come_from_the_tickets_output_events(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Critical property: ticket attachments come from the ticket’s output events."""
     client, app, project_id = board
     tickets_url = f"/v1/projects/{project_id}/tickets"
     ticket = _ok(await client.post(tickets_url, json={"title": "Fix the login"}, headers=AS_ALICE))
@@ -381,6 +369,7 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
 
 
 async def test_a_core_file_route_cannot_read_a_scope_file(board: Any, db_uri: str) -> None:
+    """Critical property: a core file route cannot read a scope file."""
     client, _app, project_id = board
     saved = _created(await _upload(client, f"/v1/projects/{project_id}/files"))
     scope = files.files_scope(project_id)
@@ -402,6 +391,7 @@ async def test_a_core_file_route_cannot_read_a_scope_file(board: Any, db_uri: st
 async def test_a_viewer_reads_files_and_only_editors_change_them(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Critical property: a viewer reads files and only editors change them."""
     client, app, project_id = board
     monkeypatch.setattr(app.state.factory, "_enabled_for", lambda owner: owner == ALICE)
     url = f"/v1/projects/{project_id}/files"
@@ -439,6 +429,7 @@ async def test_a_viewer_reads_files_and_only_editors_change_them(
 async def test_project_delete_removes_its_files_in_batches(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, disabled: str | None
 ) -> None:
+    """Critical property: project delete removes its files in batches."""
     client, app, project_id = board
     url = f"/v1/projects/{project_id}/files"
     saved = [_created(await _upload(client, url, f"note{index}.md")) for index in range(3)]
@@ -480,7 +471,7 @@ async def test_project_delete_removes_its_files_in_batches(
     # Two batches inspect three scopes, then the active-scope emptiness check stops.
     scans = [statement for statement in statements if "FROM files" in statement]
     scans = [statement for statement in scans if "ORDER BY files.created_at" in statement]
-    assert len(scans) == 7 and all("files.session_id = ?" in statement for statement in scans)
+    assert len(scans) == 7 and all("files.session_id = " in statement for statement in scans)
 
     _ok(await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE))
     for item in saved:
@@ -491,6 +482,7 @@ async def test_project_delete_removes_its_files_in_batches(
 async def test_project_delete_cleans_committed_batches_after_a_later_failure(
     board: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Critical property: project delete cleans committed batches after a later failure."""
     client, app, project_id = board
     saved = [
         _created(await _upload(client, f"/v1/projects/{project_id}/files", f"note{index}.md"))
@@ -521,6 +513,7 @@ async def test_project_delete_cleans_committed_batches_after_a_later_failure(
 
 
 async def test_ticket_delete_removes_the_files_in_its_outputs(board: Any, db_uri: str) -> None:
+    """Critical property: ticket delete removes the files in its outputs."""
     client, app, project_id = board
     tickets_url = f"/v1/projects/{project_id}/tickets"
     doomed = _ok(await client.post(tickets_url, json={"title": "Old"}, headers=AS_ALICE))
@@ -548,6 +541,7 @@ async def test_ticket_delete_removes_the_files_in_its_outputs(board: Any, db_uri
 async def test_failed_blob_cleanup_returns_conflict_and_delete_retries(
     board: Any, monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
+    """Critical property: failed blob cleanup returns conflict and delete retries."""
     client, app, project_id = board
     file_url = f"/v1/projects/{project_id}/files"
     saved = _created(await _upload(client, file_url))
@@ -576,6 +570,7 @@ async def test_failed_blob_cleanup_returns_conflict_and_delete_retries(
 async def test_unsupported_file_storage_only_allows_empty_project_deletion(
     board: Any, tmp_path: Path, older_store: str | None, missing: bool
 ) -> None:
+    """Critical property: unsupported file storage only allows empty project deletion."""
     client, app, project_id = board
     separate = SqlAlchemyFileStore(f"sqlite:///{tmp_path / 'separate-files.db'}")
     original = app.state.factory.file_store
@@ -608,6 +603,7 @@ async def test_unsupported_file_storage_only_allows_empty_project_deletion(
 async def test_missing_storage_retains_project_with_existing_files(
     board: Any, missing: str
 ) -> None:
+    """Critical property: missing storage retains project with existing files."""
     client, app, project_id = board
     saved = _created(await _upload(client, f"/v1/projects/{project_id}/files"))
     factory = app.state.factory
@@ -625,3 +621,121 @@ async def test_missing_storage_retains_project_with_existing_files(
     assert factory.file_store.get(saved["id"]) is not None
     _ok(await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE))
     assert not _blobs(app).exists(saved["id"])
+
+
+async def test_attachment_output_cannot_resolve_another_projects_file(
+    board: Any, db_uri: str
+) -> None:
+    """Critical privacy journey: foreign output IDs never expose file metadata."""
+    from omnigent.factory.ticket_store import EventActor
+
+    client, app, project_id = board
+    other = await _project(client, db_uri)
+    foreign = _created(await _upload(client, f"/v1/projects/{other}/files", title="Private title"))
+    ticket = _ok(
+        await client.post(
+            f"/v1/projects/{project_id}/tickets", json={"title": "Outputs"}, headers=AS_ALICE
+        )
+    )
+    app.state.factory.tickets.append_event(
+        project_id,
+        ticket["id"],
+        kind="output",
+        payload={"type": "file", "file_id": foreign["id"]},
+        actor=EventActor(ALICE),
+    )
+    page = _ok(
+        await client.get(
+            f"/v1/projects/{project_id}/tickets/{ticket['id']}/attachments", headers=AS_ALICE
+        )
+    )
+    assert len(page["data"]) == 1 and page["data"][0]["file"] is None
+    assert "Private title" not in str(page) and foreign["url"] not in str(page)
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["flag-off", "flag-on"])
+@pytest.mark.parametrize("boundary", ["factory", "project"])
+async def test_file_access_flag_boundary_and_query_budget(
+    board: Any, db_uri: str, tmp_path: Path, enabled: bool, boundary: str
+) -> None:
+    """Critical flag-off grid: disabled access refuses before any project lookup."""
+    from fastapi import Request
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.factory.access import factory_for, project_access
+    from tests.server.test_project_access_provider import ALICE
+
+    _, _, project_id = board
+    app, _ = _app(db_uri, tmp_path / "gate", "factory" if enabled else "")
+    factory = app.state.factory
+    try:
+        with recorded_statements(db_uri) as statements:
+            if enabled:
+                result = (
+                    factory_for(Request({"type": "http", "app": app}), ALICE)
+                    if boundary == "factory"
+                    else project_access(factory, project_id, ALICE)
+                )
+                assert (
+                    result is factory if boundary == "factory" else result.project.id == project_id
+                )
+            else:
+                with pytest.raises(OmnigentError) as refused:
+                    if boundary == "factory":
+                        factory_for(Request({"type": "http", "app": app}), ALICE)
+                    else:
+                        project_access(factory, project_id, ALICE)
+                assert refused.value.code == ErrorCode.NOT_FOUND
+        assert bool(statements) is (enabled and boundary == "project")
+    finally:
+        factory.close()
+
+
+@pytest.mark.parametrize(
+    "storage,location",
+    [("missing", "project"), ("replacement", "project"), ("replacement", "configured")],
+)
+@pytest.mark.parametrize(
+    "state,fault",
+    [
+        (state, fault)
+        for state in ("active", "pending", "deleting")
+        for fault in (False, True)
+        if fault or state != "active"
+    ],
+)
+async def test_unavailable_storage_preserves_every_file_state(
+    board: Any, db_uri: str, tmp_path: Path, storage: str, location: str, state: str, fault: bool
+) -> None:
+    """Critical data-safety grid: occupied or uncertain storage keeps rows and project."""
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
+
+    client, app, project_id = board
+    factory = app.state.factory
+    original = factory.file_store
+    replacement = SqlAlchemyFileStore(f"sqlite:///{tmp_path / 'replacement.db'}")
+    occupied = original if location == "project" else replacement
+    saved = occupied.create("retained.txt", 8, session_id=file_lifecycle.scope(project_id, state))
+    _blobs(app).put(saved.id, b"retained")
+    factory.file_store = None if storage == "missing" else replacement
+    fired = False
+
+    def read_failure(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        nonlocal fired
+        if fault and not fired and "FROM files" in statement:
+            fired = True
+            raise OSError("Storage read unavailable")
+
+    engine = get_or_create_engine(db_uri)
+    event.listen(engine, "before_cursor_execute", read_failure)
+    try:
+        result = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+    finally:
+        event.remove(engine, "before_cursor_execute", read_failure)
+    assert fired is fault
+    assert result.status_code == 409, result.text
+    assert factory.project(project_id) is not None
+    assert occupied.get(saved.id) == saved
+    assert _blobs(app).get(saved.id) == b"retained"

@@ -2004,6 +2004,21 @@ describe("PermissionsModal", () => {
   });
 
   describe("workspace-files toggle", () => {
+    it("names the switch after its setting", async () => {
+      listMock.mockResolvedValue(grantList([]));
+      useSessionMock.mockReturnValue({
+        session: sessionWith({ workspace: "/tmp/workspace" }),
+        isLoading: false,
+        error: null,
+      });
+
+      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({}),
+      });
+
+      expect(await screen.findByRole("switch", { name: "Workspace files" })).toBeInTheDocument();
+    });
+
     it("is hidden for a session with no workspace", async () => {
       listMock.mockResolvedValue(grantList([]));
       useSessionMock.mockReturnValue({
@@ -2318,6 +2333,12 @@ describe("PermissionsModal", () => {
       expect(screen.getAllByText("Can use as template").length).toBeGreaterThan(0);
       expect(screen.getByRole("button", { name: "Copy template link" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Copy link" })).toBeNull();
+      // Template sharing grants only template use, so the copy names no other level.
+      expect(screen.queryByText(/Can view lets people use it/)).toBeNull();
+      expect(screen.queryByText(/Can manage also lets/)).toBeNull();
+      expect(
+        screen.getByText(/make a space of their own from its page and defaults/),
+      ).toBeInTheDocument();
       fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
         target: { value: "carol@example.com" },
       });

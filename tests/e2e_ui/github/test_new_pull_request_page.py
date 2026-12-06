@@ -11,9 +11,9 @@ shown in that tab, which keeps it. A PR link in the chat opens a menu that shows
 sidebar tab. A push while Changes is open keeps the previous push's changes, marked Outdated,
 until the new ones load, and a narrow rail gathers its toolbar's filters and view toggles into
 Diff options. With ``pull_requests_v2`` off, the same host's session shows the classic page in
-the tabs sidebar. On a server with
-sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes,
-and Automatic turns them off again.
+the tabs sidebar, and a checkout with no remote says so there instead of pointing at sign-in.
+On a server with sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on,
+with floating panes, and Automatic turns them off again.
 
 All pull requests in a PR tab opened from a chat link steps that same tab to the list.
 """
@@ -103,6 +103,7 @@ def _pull_request_stack(
     stats: dict[int, dict[str, Any]] | None = None,
     login: str = "contributor",
     other_logins: list[str] | None = None,
+    remote: bool = True,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -114,6 +115,7 @@ def _pull_request_stack(
     :param stats: What the list's stats read answers, by PR number.
     :param login: gh's active github.com account on the host.
     :param other_logins: More github.com accounts gh is signed in to, not active.
+    :param remote: Whether the checkout has its ``origin`` remote on github.com.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -133,6 +135,8 @@ def _pull_request_stack(
         ],
         ["-C", str(workspace), "remote", "add", "origin", f"https://github.com/{_REPO}.git"],
     ):
+        if args[2] == "remote" and not remote:
+            continue
         subprocess.run(["git", *args], check=True, capture_output=True)
     binary = tmp_path / "gh-bin"
     config = pull_request_config(
@@ -452,8 +456,8 @@ def test_a_pull_request_opened_from_the_list_shows_full_width_until_its_tab_show
         _open_listed_pull_request(sidebar, _NUMBER)
         expect(beside.filter(visible=True)).to_have_count(0)
 
-        # The first tab still shows its list.
-        sidebar.get_by_role("tab", name=re.compile(r"#9\b")).click()
+        # The first tab, named by its pull request's title, still shows its list.
+        sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(others[9])}")).click()
         expect(beside).to_be_visible()
         _assert_no_gh_call_failed(session.gh_binary)
 
@@ -799,20 +803,16 @@ def test_a_sub_agents_pr_points_to_the_sub_agent_that_linked_it(
     expect(page).to_have_url(re.compile(rf"/c/{session.sub_agent_id}(?:[/?#]|$)"), timeout=30_000)
 
 
-def test_the_classic_page_shows_with_pull_requests_v2_off(
-    page: Page, pull_request_session: PullRequestSession
-) -> None:
-    """The tabs sidebar stays, but its PR tab is the classic page, even on a capable host."""
+def _without_pull_requests_v2(route: Route) -> None:
+    """Answer ``/v1/info`` as a server with ``pull_requests_v2`` off."""
+    response = route.fetch()
+    info = response.json()
+    info["features"] = {**(info.get("features") or {}), "pull_requests_v2": False}
+    route.fulfill(response=response, json=info)
 
-    def without_pull_requests_v2(route: Route) -> None:
-        response = route.fetch()
-        info = response.json()
-        info["features"] = {**(info.get("features") or {}), "pull_requests_v2": False}
-        route.fulfill(response=response, json=info)
 
-    page.route("**/v1/info", without_pull_requests_v2)
-    page.set_viewport_size({"width": 1440, "height": 900})
-    page.goto(f"{pull_request_session.base_url}/c/{pull_request_session.session_id}")
+def _open_classic_pull_requests_app(page: Page) -> Locator:
+    """Open the Pull Requests app in a new sidebar tab of the session on screen; return it."""
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
@@ -820,6 +820,17 @@ def test_the_classic_page_shows_with_pull_requests_v2_off(
     picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
     expect(picker).to_be_focused(timeout=10_000)
     sidebar.get_by_role("option", name=re.compile(r"^Pull Requests Review")).click()
+    return sidebar
+
+
+def test_the_classic_page_shows_with_pull_requests_v2_off(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """The tabs sidebar stays, but its PR tab is the classic page, even on a capable host."""
+    page.route("**/v1/info", _without_pull_requests_v2)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(f"{pull_request_session.base_url}/c/{pull_request_session.session_id}")
+    sidebar = _open_classic_pull_requests_app(page)
     # The classic list shows the PR as a button in a list; the new list shows it as a row.
     name = f"{_REPO} #{_NUMBER} — {_TITLE}"
     classic_list = sidebar.get_by_role("list", name="Pull requests")
@@ -827,6 +838,25 @@ def test_the_classic_page_shows_with_pull_requests_v2_off(
     expect(sidebar.get_by_role("row", name=name, exact=True)).to_have_count(0)
     expect(sidebar.locator(".pr-page-header[data-sections]")).to_have_count(0)
     _assert_no_gh_call_failed(pull_request_session.gh_binary)
+
+
+def test_a_checkout_without_a_remote_says_so_instead_of_pointing_at_sign_in(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """With no remote there's no repository to look up, so the panel says that, not sign-in."""
+    page.route("**/v1/info", _without_pull_requests_v2)
+    with _pull_request_stack(tmp_path, linked=False, remote=False) as session:
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.goto(f"{session.base_url}/c/{session.session_id}")
+        sidebar = _open_classic_pull_requests_app(page)
+        expect(sidebar.get_by_text("This checkout has no remote", exact=True)).to_be_visible(
+            timeout=60_000
+        )
+        expect(sidebar.get_by_text("git remote add origin <url>", exact=True)).to_be_visible()
+        expect(sidebar.get_by_role("combobox", name=re.compile("GitHub account"))).to_have_count(0)
+        # The host skipped gh's sign-in check, which no account choice could change.
+        calls = gh_calls(session.gh_binary)
+        assert not [call for call in calls if call["args"][:2] == ["auth", "status"]]
 
 
 def _override_ui_flag(page: Page, label: str, choice: str) -> None:

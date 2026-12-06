@@ -169,6 +169,7 @@ import { NewTabPage, type NewTabRecent } from "./NewTabPage";
 import { useMountedShellKeys } from "./shellTabBudget";
 import {
   knownPullRequestStatus,
+  knownPullRequestTitle,
   recentPullRequestRows,
   recentPullRequestUrl,
 } from "./recentPullRequestRow";
@@ -190,6 +191,8 @@ import {
   workspaceTabsSession,
 } from "./workspaceTabsSessions";
 import { WORKSPACE_TEXT_SEARCH_COPY } from "@/lib/workspaceTextSearchCopy";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { usePullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TasksPanel } from "../TasksPanel";
 import { WORKSPACE_PANEL_TABS } from "../workspacePanelTabs";
@@ -688,6 +691,10 @@ function WorkspaceTabsPanelImpl({
   const openPullRequestUrls = [
     ...new Set(knownTabs.flatMap((tab) => tabPullRequestUrl(tab) ?? [])),
   ];
+  // A PR tab is named by its title only where the new page shows: the flag on and the session's
+  // route serving it. An empty session asks for no route while the flag is off.
+  const pullRequestPageRoute = usePullRequestPageRoute(usePullRequestsV2() ? conversationId : "");
+  const newPullRequestPage = pullRequestPageRoute !== null && pullRequestPageRoute !== "loading";
   const pullRequestFacts = useRecentPullRequestFacts(conversationId, [
     ...new Set([...recentPullRequestUrls, ...openPullRequestUrls]),
   ]);
@@ -719,6 +726,14 @@ function WorkspaceTabsPanelImpl({
       // Side chats are numbered in strip order, as the classic strip numbers them.
       chatTitle: place.kind === "chat" ? `Side chat ${chatTabs.indexOf(tab) + 1}` : undefined,
       page: page ? { url: page.url, title: page.title } : undefined,
+      // The classic pull request page keeps its tabs' numbered names.
+      pullRequest:
+        place.kind === "pull" && newPullRequestPage
+          ? {
+              number: pullRequestFacts.details.get(place.url)?.number,
+              title: knownPullRequestTitle(place.url, pullRequestFacts),
+            }
+          : undefined,
       // An attached shell shows its terminal, so its icon follows that, not the list.
       connecting:
         binding?.kind === "terminal" &&

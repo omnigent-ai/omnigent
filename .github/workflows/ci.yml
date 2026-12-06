@@ -424,7 +424,7 @@ jobs:
         env:
           OMNIGENT_TEST_DB_URI: postgresql+psycopg://postgres:omnigent@localhost:5432/omnigent_root
         run: |
-          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py \
+          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py tests/server/test_plane_processes.py \
             -m "not databricks" \
             -n 4 \
             --dist=loadfile \

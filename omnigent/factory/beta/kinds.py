@@ -134,6 +134,10 @@ class HeldBy:
         return f"{self.kind}.{self.key_field}"
 
 
+#: Most documents one project keeps across its kinds.
+PROJECT_DOC_CAP = 50_000
+
+
 @dataclass(frozen=True)
 class DocKind:
     """A document kind.
@@ -149,6 +153,8 @@ class DocKind:
     :param burst: Per-pod token-bucket size.
     :param ttl_days: Days a document lives after its last write; ``None`` lives with
         its scope.
+    :param project_total_cap: Shared total allowed when this kind inserts a new key.
+        Build rows stop at 40,000 so ordinary writes retain headroom.
     :param held_by: For a workspace-wide claim, the project documents that hold it.
         The retention sweep renews a held claim, so only one whose holder is gone, or
         that the sweep can't check for *ttl_days*, expires.
@@ -162,6 +168,7 @@ class DocKind:
     burst: int = 20
     ttl_days: int | None = None
     held_by: HeldBy | None = None
+    project_total_cap: int = PROJECT_DOC_CAP
 
     def __post_init__(self) -> None:
         if self.held_by is not None and self.scope is not Scope.WORKSPACE:
@@ -210,7 +217,14 @@ DOC_KINDS: dict[str, DocKind] = {
     # Rebuilt from ticket events: ticket, then position.
     "stage_moves": DocKind(code=102, cap=20_000, key=key_format(ID, REVISION)),
     # Keyed by the sha256 of the PR's canonical URL; the URL is in the payload.
-    "merged_prs": DocKind(code=103, cap=2_000, key=key_format(HASH)),
+    "merged_prs": DocKind(
+        code=103,
+        cap=4_000,
+        key=key_format(ID, HASH),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
     "line_stats": DocKind(code=104, cap=5_000, key=key_format(GIT_SHA)),
     # A project's link to one Slack channel; its payload names the channel.
     "slack_binding": DocKind(code=105, cap=50, key=key_format(ID)),
@@ -249,6 +263,17 @@ DOC_KINDS: dict[str, DocKind] = {
     # One rolling read window per source project, retained through a short outage.
     "board_read_window": DocKind(code=115, cap=500, key=key_format(ID), ttl_days=2),
     "ticket_intake_window": DocKind(code=116, cap=500, key=key_format(ID), ttl_days=2),
+    "merged_prs_cursor": DocKind(
+        code=120, cap=2_000, key=key_format(HASH), writes_per_second=10, burst=50, ttl_days=1
+    ),
+    "merged_prs_staging": DocKind(
+        code=119,
+        cap=2_000,
+        key=key_format(ID, ID, HASH),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
 }
 
 

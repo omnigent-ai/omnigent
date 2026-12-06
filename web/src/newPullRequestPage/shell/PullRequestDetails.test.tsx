@@ -1065,7 +1065,7 @@ describe("on the new pull request page", () => {
     typeAtEnd(" draft");
     fireEvent.keyDown(composer(), { key: "Escape" });
     const dialog = await screen.findByRole("dialog", { name: "Discard your description changes?" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Keep Editing" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep editing" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(composer().value).toBe("Old body draft");
     fireEvent.keyDown(composer(), { key: "Escape" });

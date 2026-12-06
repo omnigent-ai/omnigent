@@ -137,6 +137,8 @@ describe("Space page", () => {
     renderWithSpaces(<SpaceListPage />, { path: "/space" });
 
     expect(await screen.findByText("No spaces yet")).toBeInTheDocument();
+    // The empty state uses the same definition of a space as the New space dialog.
+    expect(screen.getByText(/A space is a small app you build with an agent/)).toBeInTheDocument();
     expect(
       screen.getByText("Nothing yet. Spaces people share with you or your groups show up here."),
     ).toBeInTheDocument();
