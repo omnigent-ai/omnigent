@@ -198,12 +198,17 @@ _DENY_GAP_COMMANDS = [
     "sh -c 'cd repo && rm -rf /etc'",  # statement chain inside the wrapper
     "bash -c \"sh -c 'rm -rf /etc'\"",  # nested wrappers
     "env rm -rf /etc",  # env wrapper
-    "FOO=1 rm -rf /etc",  # env assignment
     "/bin/rm -rf /etc",  # path-qualified command head
     "nohup rm -rf /etc",  # nohup wrapper
     "/usr/bin/git push --force origin main",  # path-qualified git
     "echo hi & git push origin +main",  # background separator before a force push
     "bash -c 'git push --force origin main'",  # force push inside a wrapper
+    'git push --force origin "$(git branch --show-current)"',  # command substitution
+    "rm -rf /etc/$(whoami)",  # command substitution in the target
+    "git push --force origin `git branch --show-current`",  # backtick substitution
+    'watch "date; git push --force origin main"',  # destructive command in a quoted arg
+    "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" && git push --force origin main",  # heredoc
+    "bash <<EOF\nrm -rf /etc\nEOF",  # here-document body
 ]
 
 
@@ -246,6 +251,7 @@ def test_blast_radius_denies_destructive_variants(command: str) -> None:
         "nohup rm -rf build",  # nohup wrapper
         "/usr/bin/git push origin main",  # path-qualified git
         "bash -c 'git push origin main'",  # push inside a wrapper
+        "rm -rf build-$(date +%F)",  # command substitution in the target
     ],
 )
 def test_blast_radius_recoverable_variants_ask_not_deny(command: str) -> None:

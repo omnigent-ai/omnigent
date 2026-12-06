@@ -145,6 +145,33 @@ _ENV_ASSIGNMENT_RE: re.Pattern[str] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _SHELL_TOOLS: frozenset[str] = SHELL_TOOLS
 
 
+def _quote_blind_statements(command: str) -> list[list[str]]:
+    """
+    Split a command line on ``;`` ``&&`` ``||`` ``|`` and newlines, ignoring quotes.
+
+    Each piece is tokenized with :func:`shlex.split`, falling back to a
+    whitespace split on a quoting error. Unlike the shared parser, this split
+    still reaches text inside command substitutions, here-documents and quoted
+    command strings (``watch "date; git push --force"``).
+
+    :param command: A shell command string, e.g. ``"cd repo && rm -rf build"``.
+    :returns: One token list per piece, e.g.
+        ``[["cd", "repo"], ["rm", "-rf", "build"]]``.
+    """
+    statements: list[list[str]] = []
+    for piece in re.split(r"&&|\|\||[;|\n]", command):
+        piece = piece.strip()
+        if not piece:
+            continue
+        try:
+            argv = shlex.split(piece)
+        except ValueError:
+            argv = piece.split()
+        if argv:
+            statements.append(argv)
+    return statements
+
+
 def _shell_statements(command: str, _depth: int = 0) -> list[list[str]]:
     """
     Best-effort split of a shell command line into per-statement token lists.
@@ -154,22 +181,24 @@ def _shell_statements(command: str, _depth: int = 0) -> list[list[str]]:
     env-assignment and wrapper prefixes (``sudo``, ``env``, ``nohup`` ...) are
     stripped, the command head is reduced to its
     basename (``/bin/rm`` -> ``rm``), and ``bash -c`` / ``eval`` / ``env -S``
-    bodies are unwrapped recursively up to ``MAX_SHELL_NESTING``. This is a
-    heuristic safety net against accidental or obvious damage, not a security
-    boundary (that is sandboxing).
+    bodies are unwrapped recursively up to ``MAX_SHELL_NESTING``. The
+    :func:`_quote_blind_statements` split is always included as well, so syntax
+    the shared parser skips (``$(...)``, here-documents) is classified no more
+    leniently than by that split alone. This is a heuristic safety net against
+    accidental or obvious damage, not a security boundary (that is sandboxing).
 
     :param command: A shell command string, e.g. ``"cd repo && rm -rf build"``.
     :param _depth: Internal recursion guard for nested shell wrappers.
     :returns: One token list per statement, e.g.
         ``[["cd", "repo"], ["rm", "-rf", "build"]]``.
     """
+    statements = _quote_blind_statements(command)
     if _depth > MAX_SHELL_NESTING:
-        return []
+        return statements
     try:
         segments = split_command_segments(command)
     except UnsupportedShellSyntax as exc:
         segments = exc.completed_segments
-    statements: list[list[str]] = []
     for segment in segments:
         try:
             argv = shlex.split(segment)
