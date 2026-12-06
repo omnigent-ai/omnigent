@@ -244,12 +244,17 @@ class HeadMoved(Exception):
 
 
 async def capture(
-    checkout: GitRepository, store: GitRepository, deadline: Deadline
+    checkout: GitRepository,
+    store: GitRepository,
+    deadline: Deadline,
+    previous: WorkingCopySnapshot | None = None,
 ) -> WorkingCopySnapshot | None:
     """Capture the checkout's working copy into the store, or ``None`` without a first commit.
 
     :param checkout: Discovered at its top level, so status covers the whole working tree.
     :param store: :meth:`GitRepository.for_store` for this checkout.
+    :param previous: The last snapshot in this store; when nothing changed since, its commit
+        is the result again, so listings made from it stay current.
     :raises HeadMoved: When HEAD moved during the capture.
     :raises GitError: When Git fails or the budget runs out.
     """
@@ -294,6 +299,8 @@ async def capture(
     )
     commit = None
     if tree != head_tree:
+        commit = await _unchanged_commit(store, previous, head, tree, deadline)
+    if tree != head_tree and commit is None:
         commit = (
             (
                 await store.run(
@@ -319,6 +326,24 @@ async def capture(
         skipped_files=paths.skipped + (1 if status.overflowed else 0),
         index_state=index_state,
     )
+
+
+async def _unchanged_commit(
+    store: GitRepository,
+    previous: WorkingCopySnapshot | None,
+    head: str,
+    tree: str,
+    deadline: Deadline,
+) -> str | None:
+    """``previous``'s commit, if it has the same parent and tree as a new one would."""
+    if previous is None or previous.commit is None or previous.head != head:
+        return None
+    found = await store.run_unchecked(
+        ["rev-parse", "--verify", "-q", "--end-of-options", f"{previous.commit}^{{tree}}"],
+        deadline=deadline,
+        background=True,
+    )
+    return previous.commit if found.success and found.stdout.decode().strip() == tree else None
 
 
 # Snapshots kept readable after a newer one is published, for listings a client still shows.
@@ -508,7 +533,7 @@ class WorkingCopySnapshots:
                 repository = await GitRepository.for_store(
                     checkout, store.path, store.index, deadline
                 )
-                snapshot = await capture(checkout, repository, deadline)
+                snapshot = await capture(checkout, repository, deadline, state.snapshot)
                 if snapshot is not None:
                     state.kept = await publish(
                         repository, snapshot, state.snapshot, deadline, state.kept

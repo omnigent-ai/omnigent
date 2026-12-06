@@ -903,3 +903,29 @@ async def test_a_sha256_checkout_is_captured_in_a_store_of_the_same_format(
 
     assert commit is not None and len(commit) == 64
     assert set(await _tree(store, commit)) == {"a.txt", "new.txt"}
+
+
+async def test_a_capture_with_nothing_changed_keeps_the_same_commit(
+    stores: SnapshotStores, tmp_path: Path
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    checkout = await GitRepository.discover(root, Deadline(10))
+    assert checkout is not None
+    snapshots = WorkingCopySnapshots(stores)
+    await _settled(snapshots, checkout, root)
+    first = snapshots.published(checkout)
+    await asyncio.sleep(1.1)  # a commit made a second later has another name
+
+    snapshots.mark_stale(checkout)
+    await _settled(snapshots, checkout, root)
+    unchanged = snapshots.published(checkout)
+    (root / "a.txt").write_text("edited again\n")
+    snapshots.mark_stale(checkout)
+    await _settled(snapshots, checkout, root)
+    changed = snapshots.published(checkout)
+
+    assert first is not None and unchanged is not None and changed is not None
+    # The same commit, so a listing made from it, and its comparison, stay current.
+    assert unchanged.commit == first.commit and unchanged.captured_at >= first.captured_at
+    assert changed.commit not in (None, first.commit)
