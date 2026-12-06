@@ -4,7 +4,7 @@
 
 ### The open-source meta-harness for all your AI agents.
 
-Omnigent is an open-source **meta-harness** that gives you a common orchestration layer over Claude Code, Codex, Cursor, OpenCode, Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok Build, Jcode, Hermes, Pi, OpenAI Agents / Open Responses, and the agents you write yourself: swap or combine harnesses without rewriting, enforce policies and sandboxing, and collaborate in real time from any device — terminal, browser, phone, or the native desktop app.
+Omnigent is an open-source **meta-harness** that gives you a common orchestration layer over Claude Code, Codex, Cursor, OpenCode, Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok Build, Jcode, Qoder, Hermes, Pi, OpenAI Agents / Open Responses, and the agents you write yourself: swap or combine harnesses without rewriting, enforce policies and sandboxing, and collaborate in real time from any device — terminal, browser, phone, or the native desktop app.
 
 [![PyPI version](https://img.shields.io/pypi/v/omnigent.svg)](https://pypi.org/project/omnigent/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/omnigent-ai/omnigent/blob/main/LICENSE)
@@ -31,7 +31,7 @@ Omnigent lets you:
 
 - **🤖 Supervise multiple agents.** Mix Claude Code, Codex, Cursor, OpenCode,
   Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok
-  Build, Jcode, Hermes, Pi, OpenAI Agents / Open Responses, and custom agents
+  Build, Jcode, Qoder, Hermes, Pi, OpenAI Agents / Open Responses, and custom agents
   (defined in YAML) together in the same session. Ask one agent to review another's work, or split a task across
   agents that are each good at different things.
 
@@ -58,6 +58,16 @@ Omnigent lets you:
   [policies](#6-govern-your-agents-with-policies) to pause for your approval
   before risky actions, cap spend, or limit which tools an agent reaches.
   They apply to the whole server, one agent, or a single chat.
+
+---
+
+## Extensions in this branch
+
+This branch extends Omnigent’s harness support in two directions:
+
+- **Qoder CLI harness (ACP).** Adds `qoder` (alias `qodercli`) as a built-in ACP harness (`qoder --acp`), with install/login metadata, `QODER_PERSONAL_ACCESS_TOKEN` env passthrough, and docs/spec updates (`omnigent/acp_cli_harnesses.py`, `docs/AGENT_YAML_SPEC.md`).
+- **Community native harness plugin support.** Hardens the harness plugin/provider seam so community packages can register native terminal harnesses via entry points (`native_harnesses`/`native_agents`/`native_providers`), with load-time validation (one-to-one agent↔provider, required native hooks, community-namespace import paths, and declared harness ids) (`omnigent/harness_plugins.py`, `designs/harness-plugin-interface.md`).
+- **Docker harness install image support (local).** Extends the optional extra-harness installer to include `qoder` (`deploy/docker/install-harness-cli.sh`, `deploy/docker/README.md`).
 
 ---
 
@@ -805,7 +815,8 @@ executor:
                                # antigravity-native, copilot, devin-native,
                                # qwen, qwen-native, kimi, kimi-native, hermes,
                                # hermes-native, pi, pi-native, grok, jcode,
-                               # openai-agents, open-responses, acp:<slug>
+                               # qoder, openai-agents, open-responses,
+                               # acp:<slug>
 
 tools:
   # A local Python function (schema auto-generated from the signature)

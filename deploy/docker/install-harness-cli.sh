@@ -48,6 +48,12 @@
 #   cursor    → vendor installer (cursor.com/install) — always fetches the
 #               latest agent build, so VERSION pins are rejected
 #   kimi      → vendor installer (code.kimi.com/kimi-code/install.sh)
+#   qoder     → vendor installer (qoder.com/install) — always fetches the
+#               latest build, and it is HOME-bound (writes $HOME/.qoder and
+#               links $HOME/.local/bin), so it gets the cursor treatment:
+#               install with HOME=QODER_HOME, then link onto the shared PATH.
+#               Exposed as both `qodercli` (the vendor binary) and `qoder`
+#               (the name omnigent/acp_cli_harnesses.py launches).
 #   agy       → pinned per-arch GitHub release asset + sha256 (AGY_VERSION +
 #               the two AGY_SHA256_* values) — the same control as the default
 #               image, exposed as a row because UBI does not bake agy by default
@@ -59,9 +65,9 @@
 #
 # Supply-chain note: only agy here (and kiro-cli baked in the Dockerfile) is
 # pinned to an immutable asset + sha256. The vendor-installer rows (goose,
-# jcode, cursor, kimi) run the harness's own curl-piped install script off
-# mutable refs and are checked only with `--version`; cursor cannot be
-# pinned at all.
+# jcode, cursor, kimi, qoder) run the harness's own curl-piped install script
+# off mutable refs and are checked only with `--version`; cursor and qoder
+# cannot be pinned at all.
 # Off-by-default bounds this, but a deployment needing kiro-cli-grade integrity
 # should pin + verify in its own image rather than rely on a name here.
 #
@@ -83,6 +89,7 @@ BIN_DIR="${BIN_DIR:-/usr/local/bin}"
 # (see install_jcode / install_cursor).
 JCODE_HOME="${JCODE_HOME:-/opt/jcode}"
 CURSOR_HOME="${CURSOR_HOME:-/opt/cursor}"
+QODER_HOME="${QODER_HOME:-/opt/qoder}"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -227,6 +234,24 @@ install_kimi() { # <version|"">
     verify kimi
 }
 
+install_qoder() {
+    # qoder's installer is HOME-bound: it drops the binary under $HOME/.qoder
+    # and links $HOME/.local/bin/qodercli. Redirect HOME to a shared location
+    # (the cursor/jcode treatment), relax perms, then link onto the shared
+    # PATH. The vendor binary is `qodercli`; the harness catalog launches
+    # `qoder`, so expose both names to the same target.
+    mkdir -p "$QODER_HOME"
+    echo ">> installing qoder <latest> via qoder.com installer"
+    curl -fsSL https://qoder.com/install | HOME="$QODER_HOME" bash
+    chmod -R a+rX "$QODER_HOME"
+    local bin="$QODER_HOME/.local/bin/qodercli"
+    [ -e "$bin" ] || bin="$QODER_HOME/.local/bin/qoder"
+    [ -e "$bin" ] || die "qoder installer did not produce a binary under $QODER_HOME/.local/bin"
+    ln -sf "$bin" "$BIN_DIR/qodercli"
+    ln -sf "$bin" "$BIN_DIR/qoder"
+    verify qodercli
+}
+
 [ $# -gt 0 ] || die "usage: install-harness-cli.sh NAME[@VERSION]... | npm:<pkg-spec>..."
 
 for spec in "$@"; do
@@ -266,6 +291,11 @@ for spec in "$@"; do
             install_cursor
             ;;
         kimi)     install_kimi "$version" ;;
+        qoder)
+            [ -z "$version" ] \
+                || die "qoder's installer always fetches the latest build — qoder@VERSION pins are not supported"
+            install_qoder
+            ;;
         hermes)
             die "hermes needs Node >= 26 at runtime and the host image ships Node 22 — its installer's managed Node lands in the build user's home. Raise the image's Node baseline first; no EXTRA_HARNESS_CLIS row until then" ;;
         claude)   die "claude ships in the host image by default (unpinned npm install) — pin a different version via the npm: escape hatch: npm:@anthropic-ai/claude-code@<version>" ;;
@@ -274,6 +304,6 @@ for spec in "$@"; do
         kiro | kiro-cli)
             die "$name ships in the host image by default, version-pinned via the KIRO_CLI_VERSION build ARG — override with --build-arg instead" ;;
         *)
-            die "unknown harness CLI '$name' — supported names: opencode, qwen, goose, agy, jcode, cursor, kimi (or npm:<pkg-spec> for a package with no row)" ;;
+            die "unknown harness CLI '$name' — supported names: opencode, qwen, goose, agy, jcode, cursor, kimi, qoder (or npm:<pkg-spec> for a package with no row)" ;;
     esac
 done
