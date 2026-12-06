@@ -94,6 +94,9 @@ ENV PYTHONUNBUFFERED=1 \
 
 USER 0
 
+# Enable hybrid ML-KEM key exchange (with classical fallback) on top of the RHEL DEFAULT crypto policy.
+RUN update-crypto-policies --set DEFAULT:PQ
+
 # curl-minimal and ca-certificates are preinstalled in UBI9. bzip2 ships on
 # every host so the goose EXTRA_HARNESS_CLIS row works without another
 # package-list edit (goose's release archive is .tar.bz2).
@@ -209,6 +212,9 @@ ENV PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:${PATH}"
 
 USER 0
+
+# Enable hybrid ML-KEM key exchange (with classical fallback) on top of the RHEL DEFAULT crypto policy.
+RUN update-crypto-policies --set DEFAULT:PQ
 
 # curl-minimal and ca-certificates are preinstalled in UBI9;
 # installing full curl would conflict with curl-minimal.
