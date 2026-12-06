@@ -333,8 +333,8 @@ function AskQuestion({ text }: { text: string }) {
 const NO_PENDING_SIGN_OFFS: TicketPendingSignOff[] = [];
 
 /**
- * The ticket's open ask. For someone it waits on: the full question, options as
- * buttons, "Answer in a comment" and the ask's evidence. For anyone else: one grey line.
+ * The ticket's open ask. For someone it waits on: the full question, options as buttons,
+ * a Reply action and the ask's evidence. For anyone else: one grey line.
  */
 export function TicketDecisionBox({
   projectId,
@@ -394,6 +394,8 @@ export function TicketDecisionBox({
   const isQuestion = waitingOn.ask_kind === "question";
   // A sign-off ask is answered by its label; a plain question keeps its choices.
   const options = signOffOffered && !isQuestion ? [] : decisionOptions(askText || question);
+  // Something to pick: option buttons, or on a sign-off ask the sign-off above.
+  const hasChoices = options.length > 0 || (signOffOffered && !isQuestion);
   const evidence = askEvidence(askText);
   const recommendation = askRecommendation(askText || question, options);
   // The server's question stops at 500 characters; the ask's own comment has all of it.
@@ -480,15 +482,16 @@ export function TicketDecisionBox({
       )}
       <Evidence items={evidence} onShowAsk={showAsk} />
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+        {/* Writing a reply is the alternative only when there's something to pick. */}
         <Button
           type="button"
-          variant="link"
+          variant={hasChoices ? "link" : "default"}
           size="sm"
-          className="h-auto px-0"
+          className={cn(hasChoices && "h-auto px-0")}
           data-testid="ticket-decision-comment"
           onClick={() => onAnswerInComment(persona ? `@${persona} ` : "")}
         >
-          {isQuestion ? "Or reply in your own words" : "Answer in a comment"}
+          {hasChoices ? "Or reply in your own words" : "Reply"}
         </Button>
         {typeof waitingOn.ask_position === "number" && (
           <Button

@@ -202,6 +202,22 @@ describe("TicketDecisionBox", () => {
     renderBox("owner@example.com", waiting({ question: "Product OK, yes or no?" }), true);
     expect(screen.queryByTestId("ticket-decision-options")).toBeNull();
     expect(screen.getByTestId("ticket-decision-sign-off")).toHaveTextContent("sign-off above");
+    expect(screen.getByTestId("ticket-decision-comment")).toHaveTextContent(
+      "Or reply in your own words",
+    );
+  });
+
+  it("offers one plain Reply when there's nothing to pick", () => {
+    renderBox(
+      "owner@example.com",
+      waiting({ question: "Which date works for the launch?", ask_kind: "question" }),
+    );
+    expect(screen.queryByTestId("ticket-decision-options")).toBeNull();
+    expect(screen.getByTestId("ticket-decision-comment")).toHaveTextContent(/^Reply$/);
+    cleanup();
+    // A decision the viewer can't sign off above has nothing to pick either.
+    renderBox("owner@example.com", waiting({ question: "Ship the new copy as written." }));
+    expect(screen.getByTestId("ticket-decision-comment")).toHaveTextContent(/^Reply$/);
   });
 
   const PDF_QUESTION = [
