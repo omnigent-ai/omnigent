@@ -1,0 +1,175 @@
+"""Take one file sent to a terminal, in memory, for forwarding to the session's own runner.
+
+The runner tunnel carries a request as one frame, so the server reads the whole
+file first. It reads only through ``request.stream()`` against the declared
+length and the file's cap, and holds at most one file per session and a few per
+process, so a body can't grow memory without bound. Nothing is written to disk.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Iterator
+from typing import TYPE_CHECKING
+
+from fastapi import HTTPException
+from starlette.requests import ClientDisconnect
+
+from omnigent.terminals.file_names import TERMINAL_FILE_MAX_BYTES
+
+if TYPE_CHECKING:
+    from fastapi import Request
+
+    from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
+
+# Answered to the page, which words each one; never carries a name or a path.
+REFUSAL_MESSAGES = {
+    "feature_off": "Files can't be added to terminals on this server.",
+    "invalid_name": "This file's name can't be used in a terminal.",
+    "unsupported_type": "This type of file can't be added to a terminal.",
+    "length_required": "The file's size wasn't sent.",
+    "too_large": "The file is too large to add to a terminal.",
+    "incomplete": "The file didn't arrive in full.",
+    "busy": "Another file is still being added.",
+    "not_found": "The terminal isn't running.",
+    "runner_unavailable": "The terminal's computer isn't connected.",
+    "runner_outdated": "Update Omnigent on the terminal's computer to add files to terminals.",
+    "agent_request": "Agents can't send files to terminals.",
+    "sandbox_unsupported": "Files can't be added to this sandboxed terminal.",
+    "unsupported_platform": "Files can only be added to terminals on macOS and Linux for now.",
+    "terminal_quota": "This terminal holds too many added files. Close it to remove them.",
+    "runner_quota": "The terminal's computer holds too many added files.",
+    "unsafe_anchor": "The terminal's computer has no safe place for the file.",
+    "changed": "The terminal's files changed while adding this one. Try again.",
+    "failed": "The file couldn't be added to the terminal.",
+}
+# Codes a runner may answer that the page is told about as they are.
+RUNNER_REFUSALS = frozenset(
+    {
+        "not_found",
+        "invalid_name",
+        "too_large",
+        "sandbox_unsupported",
+        "unsupported_platform",
+        "terminal_quota",
+        "runner_quota",
+        "unsafe_anchor",
+        "changed",
+        "failed",
+    }
+)
+
+
+def refused(
+    status_code: int, code: str, *, headers: dict[str, str] | None = None
+) -> HTTPException:
+    """The route's refusal, as ``{"detail": {"code", "message"}}``."""
+    return HTTPException(
+        status_code=status_code,
+        detail={"code": code, "message": REFUSAL_MESSAGES[code]},
+        headers=headers,
+    )
+
+
+def terminal_file_cap(name: str, policy: FilesystemAttachmentPolicy) -> int | None:
+    """The largest file of this name a terminal takes, or ``None`` when its type is refused.
+
+    The composer's type policy, from the name alone: a client-sent type or the
+    bytes are never consulted.
+
+    :param name: The file's name, already parsed, e.g. ``"shot.png"``.
+    :param policy: The deployment's filesystem attachment policy.
+    :returns: The byte cap, at most :data:`TERMINAL_FILE_MAX_BYTES`.
+    """
+    from omnigent.runtime.content_resolver import (
+        _resolve_content_type,
+        attachment_delivery,
+        attachment_text_type_for_extension,
+        attachment_upload_limit,
+    )
+
+    if attachment_delivery(name, None, policy) is None:
+        return None
+    type_limit = attachment_upload_limit(_resolve_content_type("application/octet-stream", name))
+    if type_limit is None:
+        text_type = attachment_text_type_for_extension(name)
+        type_limit = attachment_upload_limit(text_type) if text_type is not None else None
+    return min(type_limit or TERMINAL_FILE_MAX_BYTES, TERMINAL_FILE_MAX_BYTES)
+
+
+def declared_length(request: Request, cap: int) -> int:
+    """The body's declared length, refused when missing, malformed or over *cap*.
+
+    :raises HTTPException: 411 without ``Content-Length``, 400 when it isn't a
+        number or comes with a chunked body, 413 over *cap*.
+    """
+    raw = request.headers.get("content-length")
+    if raw is None:
+        raise refused(411, "length_required")
+    if not raw.isdigit() or "transfer-encoding" in request.headers:
+        raise refused(400, "incomplete")
+    length = int(raw)
+    if length > cap:
+        raise refused(413, "too_large")
+    return length
+
+
+async def read_body(request: Request, length: int) -> bytes:
+    """Read exactly *length* bytes through the body stream, never more.
+
+    :raises HTTPException: 413 once more than *length* arrive, 400 when the body
+        ends short or the client goes away; nothing read is kept.
+    """
+    buffer = bytearray(length)
+    received = 0
+    try:
+        async for chunk in request.stream():
+            if received + len(chunk) > length:
+                raise refused(413, "too_large")
+            buffer[received : received + len(chunk)] = chunk
+            received += len(chunk)
+    except ClientDisconnect as exc:
+        raise refused(400, "incomplete") from exc
+    if received != length:
+        raise refused(400, "incomplete")
+    content = bytes(buffer)
+    del buffer
+    return content
+
+
+class UploadSlots:
+    """At most one file in flight per session, and *limit* per process.
+
+    :param limit: Files this process holds at once.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._sessions: set[str] = set()
+
+    @contextlib.contextmanager
+    def hold(self, session_id: str) -> Iterator[None]:
+        """Hold a slot for *session_id* while one file is read and forwarded.
+
+        :raises HTTPException: 429 with ``Retry-After: 1`` when none is free.
+        """
+        if session_id in self._sessions or len(self._sessions) >= self._limit:
+            raise refused(429, "busy", headers={"Retry-After": "1"})
+        self._sessions.add(session_id)
+        try:
+            yield
+        finally:
+            self._sessions.discard(session_id)
+
+
+_slots: UploadSlots | None = None
+
+
+def upload_slots() -> UploadSlots:
+    """This process's slots, sized from the server config on first use."""
+    global _slots
+    if _slots is None:
+        from omnigent.server.server_config import terminal_file_upload_concurrency
+
+        _slots = UploadSlots(terminal_file_upload_concurrency())
+    return _slots
