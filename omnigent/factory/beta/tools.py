@@ -34,6 +34,7 @@ from omnigent.factory.beta.memory import (
     in_prefix,
     validate_path,
 )
+from omnigent.factory.beta.pr_metrics import RecordLineStats, record_tool
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
@@ -84,6 +85,14 @@ class BetaTool:
 
 #: Beta tools by the name sessions call them by.
 TOOLS: dict[str, BetaTool] = {
+    "line_stats_record": BetaTool(
+        "Record line counts computed on your checkout for up to 50 full commit SHAs. "
+        "Existing counts are kept. A rate limit may leave a committed prefix: honor "
+        "Retry-After and resend the same batch. Needs Editor access.",
+        RecordLineStats.model_json_schema(),
+        record_tool,
+        min_level=LEVEL_EDIT,
+    ),
     "kpis_get": BetaTool(
         "Read this project's KPI definitions, or a role's with identity_id.",
         {

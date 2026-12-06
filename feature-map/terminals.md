@@ -145,8 +145,8 @@ with their own terminal retain the switcher.
   close zsh and bash. They're still running."
 - Tabs as panes: in a terminal-first session's panes view, a session owner can show a
   workspace sidebar tab as a pane beside the chat and the agent's terminal. Right-click the tab
-  and choose **Open as pane**, or run ⌘K's **Open workspace tab as pane** for the selected tab;
-  an ended shell or a split with no room left says why it can't. Or drag the tab out of the
+  and choose **Move out of sidebar**, or run ⌘K's **Move workspace tab out of sidebar** for the
+  selected tab; an ended shell or a split with no room left says why it can't. Or drag the tab out of the
   strip onto the panes: a preview marks the spot under the pointer, the release opens it there,
   and Escape puts it back. A shell opens as the same running shell. While a tab is a pane it
   leaves the strip, All tabs and ⌘K's tab rows; its pane can close it or move it back to the

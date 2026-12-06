@@ -16,7 +16,7 @@ import { openChatPullRequestInSidebar, useShowsPullRequestTabsFor } from "./link
 import { chatPullRequestTarget } from "./model";
 
 /**
- * What a PR link's hover card offers, from the commands its menu has: Open in Sidebar where the
+ * What a PR link's hover card offers, from the commands its menu has: Open in sidebar where the
  * chat shows PR tabs, else Open on its host, so a card is never without a way on. Null where
  * neither applies.
  */

@@ -154,6 +154,12 @@ export function accountCheckLabel(check: AccountCheck): string {
  */
 export type RecoverySurface = { kind: "web" } | { kind: "desktop"; device: string };
 
+/** A checkout with no git remote has no repository to read, whichever account is signed in. */
+export const NO_REMOTE_COPY = {
+  title: "This checkout has no remote",
+  hint: "Add a GitHub remote (`git remote add origin <url>`) to see this branch’s pull request.",
+};
+
 const SSO_HINT = "For an organization with SSO, authorize the account for that organization.";
 const REPO_CHECK_FAILED_TITLE = "Couldn’t open this repository";
 const CHECK_TIMED_OUT = {

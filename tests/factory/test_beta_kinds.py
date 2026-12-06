@@ -17,13 +17,13 @@ from omnigent.factory.beta.kinds import DocKind, HeldBy, KeyFormat, Scope
 # here; changing a limit edits its line on purpose; a code never changes.
 # Fields: code, cap, key, scope, writes_per_second, burst, ttl_days.
 DOC_KINDS = {
-    "kpi_rev": (100, 1000, "revision", "project", 2.0, 20, None),
-    "role_kpi_rev": (101, 5000, "id:revision", "project", 2.0, 20, None),
-    "stage_moves": (102, 20000, "id:revision", "project", 2.0, 20, None),
-    "merged_prs": (103, 2000, "hash", "project", 2.0, 20, None),
-    "line_stats": (104, 5000, "git_sha", "project", 2.0, 20, None),
-    "slack_binding": (105, 50, "id", "project", 2.0, 20, None),
-    "slack_thread": (106, 10000, "id:slack_ts", "project", 2.0, 20, 30),
+    "kpi_rev": (100, 1000, "revision", "project", 2.0, 20, None, 50000),
+    "role_kpi_rev": (101, 5000, "id:revision", "project", 2.0, 20, None, 50000),
+    "stage_moves": (102, 20000, "id:revision", "project", 2.0, 20, None, 50000),
+    "merged_prs": (103, 4000, "id:hash", "project", 100, 200, None, 40000),
+    "line_stats": (104, 5000, "git_sha", "project", 2.0, 20, None, 50000),
+    "slack_binding": (105, 50, "id", "project", 2.0, 20, None, 50000),
+    "slack_thread": (106, 10000, "id:slack_ts", "project", 2.0, 20, 30, 50000),
     "slack_msg": (
         107,
         30000,
@@ -32,15 +32,18 @@ DOC_KINDS = {
         2.0,
         20,
         30,
+        50000,
     ),
-    "mandate_proposal": (108, 50, "id", "project", 2.0, 20, None),
-    "memory": (110, 1000, "hash", "project", 2.0, 20, None),
-    "cost_day": (111, 20000, "day:session_id", "project", 2.0, 20, 400),
-    "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None),
-    "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None),
-    "slack_channel": (114, 10000, "slack_id", "workspace", 2.0, 20, 30),
-    "board_read_window": (115, 500, "id", "project", 2.0, 20, 2),
-    "ticket_intake_window": (116, 500, "id", "project", 2.0, 20, 2),
+    "mandate_proposal": (108, 50, "id", "project", 2.0, 20, None, 50000),
+    "memory": (110, 1000, "hash", "project", 2.0, 20, None, 50000),
+    "cost_day": (111, 20000, "day:session_id", "project", 2.0, 20, 400, 50000),
+    "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None, 50000),
+    "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None, 50000),
+    "slack_channel": (114, 10000, "slack_id", "workspace", 2.0, 20, 30, 50000),
+    "board_read_window": (115, 500, "id", "project", 2.0, 20, 2, 50000),
+    "ticket_intake_window": (116, 500, "id", "project", 2.0, 20, 2, 50000),
+    "merged_prs_cursor": (120, 2000, "hash", "project", 10, 50, 1, 50000),
+    "merged_prs_staging": (119, 2000, "id:id:hash", "project", 100, 200, None, 40000),
 }
 # Each workspace-wide claim, and the project document field that holds it.
 HELD_BY = {"slack_channel": "slack_binding.channel_id"}

@@ -154,6 +154,17 @@ the header menu), and each place is a separate entry point.
   The classic layout, a phone and a grid route don't offer them
   (`web/src/shell/AppShell.workspaceSidebarV2.test.tsx`,
   `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
+- `workspace-tab-switch-app`: with the tabs sidebar (`workspace_sidebar_v2`), a
+  tab's right-click menu offers **Switch app**, and ⌘K offers **Switch app in
+  workspace tab** for the selected tab. It closes the tab as Close does and shows
+  a New tab in its spot; **Reopen closed tab** brings the tab back at its old
+  index, as after any close, with the New tab beside it. Pinned tabs, tabs bound
+  to a shell, web page, side chat or agent, New tabs, and every tab of a sidebar
+  that holds as many tabs as it can have no menu row; ⌘K shows them disabled with
+  why (`web/src/shell/workspaceCommands/model.test.ts`,
+  `web/src/shell/workspaceTabs/workspaceTabsStore.test.ts`,
+  `web/src/shell/workspaceSidebar/WorkspaceSidebarFrame.test.tsx`,
+  `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
 - `palette-project-commands`: with `quick_pick_palette` on, ⌘K lists the project
   in view's folder actions under **Project**, each naming it: New session in it,
   Project settings, Rename project and Delete project. The project in view is the
@@ -549,8 +560,8 @@ the header menu), and each place is a separate entry point.
   burndown** approves the plan and starts the loop. **See an example** opens
   read-only sample data and **Leave example** returns to
   the picker. The person answers blocked bugs, approves behavior changes and
-  issue comments, and decides whether to merge. **Pick a different queue**
-  discards a pre-start queue after confirmation. **Pause**, **Resume**, and
+  issue comments, and decides whether to merge. **Delete this queue**
+  deletes a pre-start queue after confirmation. **Pause**, **Resume**, and
   **Stop** control the queue and its schedules; **Check for issues now** requests
   a check without waiting for the next scheduled pass. A copied running queue
   offers **Resume** to adopt it locally without controlling the original; a

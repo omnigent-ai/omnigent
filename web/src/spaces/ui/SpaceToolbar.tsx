@@ -150,7 +150,8 @@ export function SpacePinButton({ space }: { space: Pick<Space, "id"> }) {
   const shelf = useSpaceShelf();
   const pin = usePinSpace();
   const pinned = shelf.data?.pinned.some((item) => item.id === space.id) ?? false;
-  const label = pinned ? "Unpin from sidebar" : "Pin to sidebar";
+  // The name stays fixed and aria-pressed carries the state, so it is announced once.
+  const label = "Pin to sidebar";
   return (
     <Tooltip>
       <TooltipTrigger asChild>

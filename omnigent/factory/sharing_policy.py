@@ -159,7 +159,7 @@ class SharingPolicyProvider:
         }
         if mode == SharingMode.RESTRICTED_READ_ONLY and levels:
             found = (
-                self._conversations.get_conversations(list(levels))
+                self._conversations.get_conversations(list(levels), label_keys=())
                 if self._conversations is not None
                 else {}
             )
