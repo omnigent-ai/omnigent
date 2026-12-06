@@ -983,16 +983,11 @@ class SpaceService:
             "share_mode": self._reconciled_settings(space)["mode"],
             "template_id": self.store.template_id(space.id),
             "draft": self._draft(space, publication),
-            "pending_revision_id": self._pending_revision(space, permissions),
+            "pending_revision_id": self._pending_revision(space, permissions, publication),
         }
 
     def _note_pending(self, space: Space, revision_id: str) -> None:
-        """Remember the viewer's newest draft of a template, the one its owner reviews. The caller
-        is writing the draft in the viewer's own folder. Ordinary spaces keep no pending draft.
-
-        Best effort: the draft is saved already, so a write that keeps losing to another upload
-        of the viewer's (a few tries) is logged, and the banner misses that draft only.
-        """
+        """Record the viewer's pending template revision; failures are logged."""
         self._write_pending(space, revision_id)
 
     def _clear_pending(self, space: Space, revision_id: str) -> None:
@@ -1031,7 +1026,9 @@ class SpaceService:
                 break
         _log.warning("could not update a template's pending draft", exc_info=True)
 
-    def _pending_revision(self, space: Space, permissions: SpacePermissions) -> str | None:
+    def _pending_revision(
+        self, space: Space, permissions: SpacePermissions, publication: dict | None
+    ) -> str | None:
         """The viewer's newest draft of a template they may publish, while it is unpublished;
         ``None`` otherwise, so a space's response reads the same for everyone else. Publishing
         clears it (:meth:`_clear_pending`), so an older revision republished later doesn't bring
@@ -1043,6 +1040,9 @@ class SpaceService:
         ).get("pending", "current")
         revision_id = current.value.get("revision_id") if current is not None else None
         if not isinstance(revision_id, str):
+            return None
+        # Also when clearing it failed after its publication was written.
+        if publication is not None and publication["value"]["revision_id"] == revision_id:
             return None
         try:
             self._own(space).read_json(f"{DRAFTS_ROOT}/{_revision_id(revision_id)}.json")
@@ -1109,17 +1109,18 @@ class SpaceService:
         return self._app(space, self.access.permissions(self.viewer.user_id, space))
 
     def _make_template(self, space: Space) -> None:
-        """Save a new space's template mode. Until it is saved the space reads as a space, so a
-        grant of an ordinary level can land meanwhile. Under the lifecycle lock, grants take
-        their mode check and save in one step, so after the save any such grant is found and
-        the new space removed with it.
+        """Save a new space's template mode under its lifecycle lock. Until then the space is
+        discoverable and reads as a space, so an ordinary grant or an agent's publish can land
+        meanwhile. After the save, the space is removed if it was published or an ordinary grant
+        was found.
 
-        :raises Conflict: ``busy`` when such a grant was found.
+        :raises Conflict: ``busy`` when either was found.
         """
         try:
             with self._lifecycle(space):
                 self._save_settings(space, mode="template", name=space.name)
-                if not self.access.has_grants_outside_mode(space.id, "template"):
+                published = self._publication(space) is not None
+                if not published and not self.access.has_grants_outside_mode(space.id, "template"):
                     return
         except BaseException:
             # Unchecked, so the space can't be left as a template with ordinary grants.
@@ -1127,7 +1128,7 @@ class SpaceService:
             raise
         self._discard_new_space(space)
         raise Conflict(
-            "Someone was given access while the space was being created; try again",
+            "Someone changed the space while it was being created; try again",
             reason="busy",
         )
 
@@ -2240,13 +2241,14 @@ class SpaceService:
         call: a template is published only by its owner, so that is refused for one."""
         space, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
-        if from_agent and self._settings(space)["mode"] == "template":
-            raise SpaceError(
-                "PERMISSION_DENIED",
-                "An agent cannot publish a template; its owner publishes it",
-                403,
-            )
         with self._lifecycle(space):
+            # Under the lock, so a template's mode saved meanwhile is the one checked.
+            if from_agent and self._settings(space)["mode"] == "template":
+                raise SpaceError(
+                    "PERMISSION_DENIED",
+                    "An agent cannot publish a template; its owner publishes it",
+                    403,
+                )
             return self._publish(space, permissions, body, outcome=outcome)
 
     def _promote_draft(self, space: Space, revision: dict) -> None:

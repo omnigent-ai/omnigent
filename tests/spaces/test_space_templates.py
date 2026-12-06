@@ -663,6 +663,68 @@ def test_a_publish_that_fails_after_its_copy_keeps_the_draft_pending(
     assert current["pending_revision_id"] == newer["id"]
 
 
+def test_a_publish_before_or_after_a_template_is_created_leaves_no_agent_published_template(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A space is discoverable before its template mode is saved. An agent that publishes in
+    that window (the space still reads as a space) must not leave a template it published: the
+    new space is removed instead, and an agent's publish after the mode is saved is refused."""
+    from omnigent.spaces import service as service_module
+
+    owner = spaces.service(1)
+    real_make = service_module.SpaceService._make_template
+    published_meanwhile: list[str] = []
+
+    def agent_publishes_first(self, space):  # type: ignore[no-untyped-def]
+        # The window: the space exists, its mode isn't saved yet.
+        created = self.create_revision(
+            space.id, {"html": "<main/>", "sdk_version": 1, "capabilities": []}
+        )
+        published = self.publish(
+            space.id, {"revision_id": created["id"], "if_version": None}, from_agent=True
+        )
+        published_meanwhile.append(published["published_revision"])
+        return real_make(self, space)
+
+    monkeypatch.setattr(service_module.SpaceService, "_make_template", agent_publishes_first)
+    with pytest.raises(Conflict) as refused:
+        owner.create("Synthetic course", as_template=True)
+    assert refused.value.reason == "busy" and published_meanwhile
+    assert owner.list_owned()["items"] == []
+
+    monkeypatch.undo()
+    app = owner.create("Synthetic course", as_template=True)
+    created = revision(owner, app)
+    with pytest.raises(SpaceError) as after:
+        owner.publish(
+            app["id"], {"revision_id": created["id"], "if_version": None}, from_agent=True
+        )
+    assert after.value.status == 403
+
+
+def test_a_publish_that_fails_only_in_clearing_its_pending_draft_still_succeeds(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.spaces.documents import ImmutableDocumentStore
+
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    draft = revision(owner, app)
+    real_replace = ImmutableDocumentStore.replace
+
+    def failing_pending(self, collection, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if collection == "pending":
+            raise OSError(5, "Input/output error")
+        return real_replace(self, collection, *args, **kwargs)
+
+    monkeypatch.setattr(ImmutableDocumentStore, "replace", failing_pending)
+    published = owner.publish(app["id"], {"revision_id": draft["id"], "if_version": None})
+    monkeypatch.undo()
+
+    assert published["published_revision"] == draft["id"]
+    assert owner.get(app["id"])["pending_revision_id"] is None
+
+
 def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
