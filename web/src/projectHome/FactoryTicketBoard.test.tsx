@@ -14,7 +14,7 @@ import {
   type TicketGroupLane,
 } from "@/lib/factoryApi";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
-import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
+import { factoryUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
@@ -350,7 +350,7 @@ async function openTicketCard() {
 
 function captureSessionFrames() {
   const listeners = new Set<(frame: SessionUpdatesFrame) => void>();
-  vi.spyOn(sessionUpdatesSocket, "subscribe").mockImplementation((listener) => {
+  vi.spyOn(factoryUpdatesSocket, "subscribe").mockImplementation((listener) => {
     listeners.add(listener);
     return () => {
       listeners.delete(listener);

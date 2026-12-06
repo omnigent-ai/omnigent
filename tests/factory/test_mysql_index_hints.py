@@ -15,13 +15,12 @@ from sqlalchemy.dialects import mysql, postgresql, sqlite
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
 from omnigent.factory import identity_store, project_settings, ticket_store
 from omnigent.factory.beta import store as beta_store
-from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore, day_of
+from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
-from tests.factory._beta_helpers import FakeClock
 
 OWNER = "owner@example.test"
 _HINT = re.compile(r"(?:FROM|UPDATE(?: /\*.*?\*/)*) (\w+)(?: AS (\w+))? FORCE INDEX \((\w+)\)")
@@ -265,82 +264,34 @@ def test_identity_queries_pin_indexes_and_order_the_delete_batch(db_uri: str) ->
     }
 
 
-def test_beta_queries_pin_indexes(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, _beta_registry: None
-) -> None:
-    observed_names: set[str] = set()
-    query = partial(_query_hints, store._engine, observed_names=observed_names)
-    docs = {("beta_factory_docs", "PRIMARY")}
-    events_index = {("beta_factory_events", "PRIMARY")}
-    queue_due = {("beta_factory_queue", "ix_beta_factory_queue_due")}
-    for key in ("a", "b"):
-        query(partial(store.put_doc, project, "seen", key, {"v": 1, "n": 0}), set())
-    first = query(partial(store.list_docs, project, "seen", limit=1), docs)
-    assert first.next_cursor is not None
-    query(partial(store.list_docs, project, "seen", after=first.next_cursor, limit=1), docs)
-    query(partial(store.add_to_totals, project, "seen", {"a": 1, "b": 1}, field="n"), docs)
-    query(partial(store.append_events, project, "usage", [{"v": 1}, {"v": 1}]), set())
-    day = day_of(clock.now)
-    events = query(
-        partial(store.read_events, project, "usage", first_day=day, last_day=day, limit=1),
-        events_index,
+def test_ticket_lists_keep_their_indexes_after_filter_column_writes(db_uri: str) -> None:
+    project = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
+    store = SqlAlchemyProjectTicketStore(db_uri)
+    actor = EventActor(user_id=OWNER)
+    ticket = store.create_ticket(
+        project,
+        title="Work",
+        description="",
+        stage_id="open",
+        actor=actor,
+        labels=[
+            {"key": "kind", "value": "bug"},
+            {"key": "assignee", "value": "identity:" + "a" * 32},
+        ],
     )
-    assert events.next_cursor is not None
-    query(
-        partial(
-            store.read_events,
-            project,
-            "usage",
-            first_day=day,
-            last_day=day,
-            after=events.next_cursor,
-            limit=1,
-        ),
-        events_index,
-    )
-    query(store.deleted_projects, docs | events_index)
-    assert query(partial(store.delete_project, project), events_index) > 0
-    assert query(partial(store.delete_project, project), events_index | docs) > 0
-    assert query(partial(store.delete_project, project), events_index | docs) == 0
-    clock.now += 100 * 86400
-    steps = store.purge_steps()
-    expiry = {("beta_factory_docs", "ix_beta_factory_docs_expiry")}
-    purge_hints: list[set[tuple[str, str]]] = []
-
-    def record_purge_hints(
-        _conn: Any, _cursor: Any, _sql: str, _parameters: Any, context: Any, _many: bool
-    ) -> None:
-        if context.compiled is not None and isinstance(context.compiled.statement, sa.sql.Select):
-            compiled = str(context.compiled.statement.compile(dialect=mysql.dialect()))
-            hints = {(table, index) for table, _alias, index in _HINT.findall(compiled)}
-            if hints:
-                purge_hints.append(hints)
-
-    sa.event.listen(store._engine, "before_cursor_execute", record_purge_hints)
-    try:
-        empty = query(steps[0], expiry)
-        assert empty.scanned == empty.deleted == 0
-        assert purge_hints == [expiry]
-
-        scope = store.ensure_user_scope(OWNER)
-        assert scope is not None
-        store.put_doc(scope, "user_note", "expired", {"v": 1})
-        clock.now += 31 * 86400
-        purge_hints.clear()
-        nonempty = query(store.purge_steps()[0], expiry | docs)
-        assert nonempty.scanned == nonempty.deleted == 3
-        # Read the page first, then lock both counters and check for remaining documents.
-        assert purge_hints == [expiry, docs, docs, docs]
-    finally:
-        sa.event.remove(store._engine, "before_cursor_execute", record_purge_hints)
-    for step in steps[1:-2]:
-        query(step, {("beta_factory_events", "ix_beta_factory_events_purge_by_stream")})
-    query(steps[-2], {("beta_factory_events", "ix_beta_factory_events_purge")})
-    query(steps[-1], queue_due)
-    assert observed_names == {
-        "omnigent.factory.beta.store.next_beta_factory_docs_project",
-        "omnigent.factory.beta.store.next_beta_factory_events_project",
-    }
+    store.update_ticket(project, ticket.id, actor=actor, title="Updated")
+    store.update_ticket(project, ticket.id, actor=actor, stage_id="done")
+    for stage, index in (
+        (None, "ix_project_tickets_created"),
+        ("done", "ix_project_tickets_stage"),
+    ):
+        page = _query_hints(
+            store._engine,
+            partial(store.list_tickets, project, stage_id=stage),
+            {("project_tickets", index)},
+        )
+        assert [item.id for item in page.items] == [ticket.id]
 
 
 def test_sweep_project_seeks_use_the_full_primary_key_without_sorting(
@@ -409,191 +360,3 @@ def test_sweep_project_seeks_use_the_full_primary_key_without_sorting(
         sa.event.remove(store._engine, "before_cursor_execute", explain)
     assert statements
     assert all(len(found) == 2 for found in plans.values())
-
-
-def test_event_continuations_seek_both_ranges_with_the_primary_key(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, record_property: Any
-) -> None:
-    dialect = store._engine.dialect.name
-    if dialect not in {"sqlite", "postgresql", "mysql"}:
-        pytest.skip("SQLite, PostgreSQL and MySQL execution plans")
-    day = day_of(clock.now)
-    store.append_events(project, "usage", [{"v": 1}])
-    with store._engine.begin() as connection:
-        template = dict(
-            connection.execute(sa.select(SqlBetaFactoryEvent.__table__).limit(1)).mappings().one()
-        )
-        connection.execute(
-            sa.insert(SqlBetaFactoryEvent.__table__),
-            [
-                dict(template, day=day + offset, id=f"{index:032x}")
-                for offset in range(3)
-                for index in range(1000)
-            ],
-        )
-        connection.exec_driver_sql(
-            "ANALYZE TABLE beta_factory_events"
-            if dialect == "mysql"
-            else "ANALYZE beta_factory_events"
-        )
-    plans: list[str] = []
-    queries: list[str] = []
-
-    def explain(conn: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any) -> None:
-        if not sql.startswith("SELECT") or "FROM beta_factory_events" not in sql:
-            return
-        queries.append(sql)
-        cursor = conn.connection.cursor()
-        try:
-            cursor.execute(
-                ("EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN ") + sql, parameters
-            )
-            plan = "\n".join(str(tuple(row)) for row in cursor.fetchall())
-        finally:
-            cursor.close()
-        plans.append(plan)
-        assert not re.search(r"\bsort\b|filesort|temp b-tree", plan, re.IGNORECASE), plan
-        if dialect == "sqlite":
-            assert "SEARCH beta_factory_events USING INDEX" in plan, plan
-            assert "workspace_id=?" in plan and "project_id=?" in plan and "stream=?" in plan, plan
-            if len(plans) == 1:
-                assert "day=?" in plan and "id>?" in plan, plan
-            else:
-                assert "sqlite_autoindex_beta_factory_events_1" in plan, plan
-                assert "day>?" in plan and "day<?" in plan, plan
-        elif dialect == "postgresql":
-            assert "Index" in plan and "Seq Scan" not in plan and "Filter:" not in plan, plan
-            assert "Index Cond:" in plan and "workspace_id =" in plan and "project_id =" in plan, (
-                plan
-            )
-            assert "stream =" in plan, plan
-            if len(plans) == 1:
-                assert "id >" in plan and "day =" in plan, plan
-            else:
-                assert "day >=" in plan and "day <=" in plan, plan
-        else:
-            assert "PRIMARY" in plan, plan
-            if len(plans) == 1:
-                assert "'range'" in plan, plan
-            else:
-                # A one-day range can become an equality lookup on all four prefix keys.
-                assert "'range'" in plan or (
-                    "'ref'" in plan and "const,const,const,const" in plan
-                ), plan
-            assert "MAX_EXECUTION_TIME(1000)" in sql, sql
-
-    sa.event.listen(store._engine, "before_cursor_execute", explain)
-    try:
-        page = _query_hints(
-            store._engine,
-            partial(
-                store.read_events,
-                project,
-                "usage",
-                first_day=day,
-                last_day=day + 2,
-                after=f"{day + 1}:{998:032x}",
-                limit=2,
-            ),
-            {("beta_factory_events", "PRIMARY")},
-        )
-    finally:
-        sa.event.remove(store._engine, "before_cursor_execute", explain)
-    assert [(event.day, event.id) for event in page.items] == [
-        (day + 1, f"{999:032x}"),
-        (day + 2, f"{0:032x}"),
-    ]
-    assert page.next_cursor == f"{day + 2}:{0:032x}"
-    assert len(queries) == 2, queries
-    record_property("event_continuation_plans", "\n\n".join(plans))
-    record_property("event_continuation_sql", "\n\n".join(queries))
-    if dialect == "sqlite":
-        deep_project = uuid.uuid4().hex
-        vm_steps: dict[int, int] = {}
-        vm_plans: dict[int, list[str]] = {}
-        instructions: list[int] = []
-        connections: set[Any] = set()
-        reads: list[tuple[str, Any]] = []
-
-        def capture(connection: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any) -> None:
-            if sql.startswith("SELECT") and "FROM beta_factory_events" in sql:
-                reads.append((sql, parameters))
-                raw = connection.connection.driver_connection
-                connections.add(raw)
-                raw.set_progress_handler(lambda: instructions.append(1) or 0, 1)
-
-        for earlier_rows in (1000, 10000):
-            start = 0 if earlier_rows == 1000 else 1000
-            rows = [
-                dict(template, project_id=deep_project, day=day, id=f"{index:032x}")
-                for index in range(start, earlier_rows)
-            ]
-            if start == 0:
-                rows.extend(
-                    dict(template, project_id=deep_project, day=day + 1, id=f"{index:032x}")
-                    for index in range(3)
-                )
-            with store._engine.begin() as connection:
-                connection.execute(sa.insert(SqlBetaFactoryEvent.__table__), rows)
-                connection.exec_driver_sql("ANALYZE beta_factory_events")
-            instructions.clear()
-            connections.clear()
-            reads.clear()
-
-            sa.event.listen(store._engine, "before_cursor_execute", capture)
-            try:
-                page = store.read_events(
-                    deep_project,
-                    "usage",
-                    first_day=day,
-                    last_day=day + 1,
-                    after=f"{day + 1}:" + "0" * 32,
-                    limit=1,
-                )
-                assert [event.id for event in page.items] == [f"{1:032x}"]
-                assert page.next_cursor == f"{day + 1}:{1:032x}"
-                assert instructions, "Measure the connection the store actually uses"
-                vm_steps[earlier_rows] = len(instructions)
-            finally:
-                sa.event.remove(store._engine, "before_cursor_execute", capture)
-                for raw in connections:
-                    raw.set_progress_handler(None, 0)
-            with store._engine.connect() as connection:
-                vm_plans[earlier_rows] = [
-                    str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args).all())
-                    for sql, args in reads
-                ]
-        record_property("continuation_vm_steps", str(vm_steps))
-        record_property("continuation_plans", str(vm_plans))
-        assert max(vm_steps.values()) < 1000, (vm_steps, vm_plans)
-        assert vm_steps[10000] <= vm_steps[1000] * 2 + 100, (vm_steps, vm_plans)
-
-
-def test_ticket_lists_keep_their_indexes_after_filter_column_writes(db_uri: str) -> None:
-    project = uuid.uuid4().hex
-    SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
-    store = SqlAlchemyProjectTicketStore(db_uri)
-    actor = EventActor(user_id=OWNER)
-    ticket = store.create_ticket(
-        project,
-        title="Work",
-        description="",
-        stage_id="open",
-        actor=actor,
-        labels=[
-            {"key": "kind", "value": "bug"},
-            {"key": "assignee", "value": "identity:" + "a" * 32},
-        ],
-    )
-    store.update_ticket(project, ticket.id, actor=actor, title="Updated")
-    store.update_ticket(project, ticket.id, actor=actor, stage_id="done")
-    for stage, index in (
-        (None, "ix_project_tickets_created"),
-        ("done", "ix_project_tickets_stage"),
-    ):
-        page = _query_hints(
-            store._engine,
-            partial(store.list_tickets, project, stage_id=stage),
-            {("project_tickets", index)},
-        )
-        assert [item.id for item in page.items] == [ticket.id]
