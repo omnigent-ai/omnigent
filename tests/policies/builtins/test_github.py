@@ -515,7 +515,7 @@ def test_shell_gh_pr_create_gates_repo_and_base() -> None:
         "/usr/bin/git push --force origin main",
         "/usr/bin/git push https://github.com/octo/secret main",
         "git.exe push https://github.com/octo/secret main",
-        "'C:\Program Files\Git\cmd\git.exe' push https://github.com/octo/secret main",
+        r"'C:\Program Files\Git\cmd\git.exe' push https://github.com/octo/secret main",
         "GIT push https://github.com/octo/secret main",
         "/usr/bin/gh repo delete octo/hello --yes",
         "/usr/local/bin/gh pr create --repo octo/secret --base main",
@@ -530,6 +530,12 @@ def test_shell_path_qualified_git_and_gh_are_gated_like_the_bare_name(command: s
     policy = github_policy(write_repos=[])
     result = policy(_sh(command))
     assert result is not None and result["result"] == "DENY"
+
+
+def test_shell_path_qualified_git_push_to_an_allowed_repo_is_allowed() -> None:
+    """A path-qualified git push to a write_repos repo is allowed like the bare name."""
+    policy = github_policy(write_repos=[_REPO])
+    assert _action(policy(_sh("/usr/bin/git push https://github.com/octo/hello main"))) == "ALLOW"
 
 
 def test_shell_gh_pr_view_is_read() -> None:
