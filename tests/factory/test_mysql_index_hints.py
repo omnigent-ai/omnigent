@@ -1,0 +1,362 @@
+"""Factory queries carry MySQL hints and sweep in primary-key order."""
+
+from __future__ import annotations
+
+import re
+import uuid
+from collections.abc import Callable
+from functools import partial
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import mysql, postgresql, sqlite
+
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
+from omnigent.factory import identity_store, project_settings, ticket_store
+from omnigent.factory.beta import store as beta_store
+from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
+
+OWNER = "owner@example.test"
+_HINT = re.compile(r"(?:FROM|UPDATE(?: /\*.*?\*/)*) (\w+)(?: AS (\w+))? FORCE INDEX \((\w+)\)")
+_QUERY_NAME = re.compile(r"/\* queryName=([\w.]+) \*/")
+_TICKET_NAMES = {
+    "watch_ticket_activity": ticket_store.ACTIVITY_COUNTER_MAX_EXECUTION_MS,
+    "select_ticket_notification_page": ticket_store.NOTIFICATION_PAGE_MAX_EXECUTION_MS,
+    "select_linked_ticket_sessions": ticket_store.SESSION_LOOKUP_MAX_EXECUTION_MS,
+    "update_ticket_notification_state": None,
+    "delete_ticket_events": None,
+    "delete_ticket_sessions": None,
+}
+_QUERY_LIMITS = {
+    **{f"omnigent.factory.ticket_store.{name}": budget for name, budget in _TICKET_NAMES.items()},
+    "omnigent.factory.identity_store.delete_project_identities": None,
+    "omnigent.factory.project_settings.select_projects_with_lead": (
+        project_settings.LEAD_LOOKUP_MAX_EXECUTION_MS
+    ),
+    **{
+        f"omnigent.factory.beta.store.next_beta_factory_{table}_project": (
+            beta_store.SWEEP_SEEK_MAX_EXECUTION_MS
+        )
+        for table in ("docs", "events")
+    },
+}
+
+
+def _query_hints(
+    engine: sa.Engine,
+    operation: Callable[[], Any],
+    expected: set[tuple[str, str]],
+    *,
+    observed_names: set[str] | None = None,
+) -> Any:
+    found: set[tuple[str, str]] = set()
+    named: set[str] = set()
+    emitted: set[str] = set()
+
+    def check(
+        _connection: Any, _cursor: Any, statement: str, _parameters: Any, context: Any, _many: bool
+    ) -> None:
+        if context.compiled is None or not isinstance(
+            context.compiled.statement, sa.sql.Select | sa.sql.Update | sa.sql.Delete
+        ):
+            return
+        query = context.compiled.statement
+        compiled = str(query.compile(dialect=mysql.dialect()))
+        hints = {(table, index) for table, _alias, index in _HINT.findall(compiled)}
+        found.update(hints)
+        name = _QUERY_NAME.search(compiled)
+        if name is not None:
+            query_name = name[1]
+            named.add(query_name)
+            budget = _QUERY_LIMITS[query_name]
+            if isinstance(query, sa.sql.Select):
+                assert budget is not None and 0 < budget <= 1000
+                assert compiled.startswith(f"SELECT /*+ MAX_EXECUTION_TIME({budget}) */")
+            else:
+                assert budget is None and "MAX_EXECUTION_TIME" not in compiled
+            rendered = str(
+                query.compile(dialect=mysql.dialect(), compile_kwargs={"render_postcompile": True})
+            )
+            if rendered not in emitted:
+                print(f"FACTORY_MYSQL_SQL {query_name}\n{rendered}\nEND_FACTORY_MYSQL_SQL")
+                emitted.add(rendered)
+            if engine.dialect.name == "mysql":
+                assert name[0] in statement
+                assert ("MAX_EXECUTION_TIME" in statement) == (budget is not None)
+        for dialect in (sqlite.dialect(), postgresql.dialect()):
+            other = str(query.compile(dialect=dialect))
+            assert "FORCE INDEX" not in other
+            assert "queryName=" not in other
+            if name is not None:
+                assert "MAX_EXECUTION_TIME" not in other
+        if engine.dialect.name == "mysql":
+            assert hints == {(table, index) for table, _alias, index in _HINT.findall(statement)}
+
+    sa.event.listen(engine, "before_cursor_execute", check)
+    try:
+        with recorded_statements(engines=[engine]) as statements:
+            result = operation()
+        assert statements
+        assert found == expected
+        if observed_names is not None:
+            observed_names.update(named)
+        return result
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", check)
+
+
+def test_ticket_queries_pin_their_range_and_batch_indexes(db_uri: str) -> None:
+    project = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
+    store = SqlAlchemyProjectTicketStore(db_uri)
+    actor = EventActor(user_id=OWNER)
+    tickets = [
+        store.create_ticket(
+            project, title=f"Ticket {index}", description="", stage_id="open", actor=actor
+        )
+        for index in range(2)
+    ]
+    ticket = tickets[0]
+    store.append_event(project, ticket.id, kind="comment", payload={}, actor=actor)
+    for _ in range(2):
+        store.link_session(project, ticket.id, uuid.uuid4().hex)
+    observed_names: set[str] = set()
+    query = partial(_query_hints, store._engine, observed_names=observed_names)
+    primary = {("project_tickets", "PRIMARY")}
+    created = {("project_tickets", "ix_project_tickets_created")}
+    stage_index = {("project_tickets", "ix_project_tickets_stage")}
+    identities = {("project_identities", "PRIMARY")}
+    event_position = {("project_ticket_events", "ix_project_ticket_events_position")}
+    event_kind = {("project_ticket_events", "ix_project_ticket_events_kind")}
+    notifications = {("project_ticket_events", "ix_project_ticket_events_notification")}
+    session_created = {("project_ticket_sessions", "ix_project_ticket_sessions_created")}
+    session_primary = {("project_ticket_sessions", "PRIMARY")}
+    for stage in (None, "open"):
+        expected = created if stage is None else stage_index
+        first = query(partial(store.list_tickets, project, stage_id=stage, limit=1), expected)
+        assert first.next_cursor is not None
+        query(
+            partial(store.list_tickets, project, stage_id=stage, after=first.next_cursor, limit=1),
+            expected,
+        )
+    query(partial(store.list_tickets_with_roles, project), created | identities)
+    query(partial(store.get_ticket_with_context, project, ticket.id), identities | event_kind)
+    query(partial(store.newest_positions, project, [item.id for item in tickets]), primary)
+    assert query(partial(store.stage_counts, project, ["open"], cap=5), stage_index) == {"open": 2}
+    for reverse in (False, True):
+        first = query(
+            partial(store.list_events, project, ticket.id, limit=1, newest_first=reverse),
+            event_position,
+        )
+        assert first.next_cursor is not None
+        query(
+            partial(
+                store.list_events,
+                project,
+                ticket.id,
+                after=first.next_cursor,
+                limit=1,
+                newest_first=reverse,
+            ),
+            event_position,
+        )
+        sessions_index = session_created if reverse else session_primary
+        links = query(
+            partial(store.ticket_sessions, project, ticket.id, limit=1, newest_first=reverse),
+            sessions_index,
+        )
+        assert links.next_cursor is not None
+        query(
+            partial(
+                store.ticket_sessions,
+                project,
+                ticket.id,
+                after=links.next_cursor,
+                limit=1,
+                newest_first=reverse,
+            ),
+            sessions_index,
+        )
+    links = query(partial(store.ticket_sessions, project, ticket.id), session_primary).items
+    query(
+        partial(
+            store.linked_ticket_sessions, project, ticket.id, [link.session_id for link in links]
+        ),
+        session_primary,
+    )
+    query(partial(store.latest_event, project, ticket.id, "created"), event_kind)
+    query(partial(store.recent_events, project, ticket.id, "created", before=100), event_kind)
+    pending = query(
+        partial(store.pending_notifications, (ticket_store.NOTIFICATION_PENDING,)), notifications
+    )
+    query(
+        partial(store.notification_events, pending.items), {("project_ticket_events", "PRIMARY")}
+    )
+    assert pending.items
+    query(
+        partial(store.set_notification_state, pending.items[0], ticket_store.NOTIFICATION_QUEUED),
+        {("project_ticket_events", "PRIMARY")},
+    )
+    assert query(
+        partial(
+            store.set_notification_state,
+            pending.items[0],
+            ticket_store.NOTIFICATION_QUEUED,
+            expected=ticket_store.NOTIFICATION_QUEUED,
+        ),
+        {("project_ticket_events", "PRIMARY")},
+    )
+    query(partial(store.awaiting_worker, project, ticket.id), notifications)
+    with store._session("test_lock_stage") as session:
+        query(
+            partial(ticket_store.lock_stage_tickets, session, project, "open", limit=5),
+            stage_index,
+        )
+    assert query(partial(store.count_project_tickets, project), primary) == 2
+    assert (
+        query(
+            partial(store.delete_project_ticket_batch, project),
+            primary | session_primary | {("project_ticket_events", "PRIMARY")},
+        )["deleted"]
+        == 2
+    )
+    assert observed_names == {f"omnigent.factory.ticket_store.{name}" for name in _TICKET_NAMES}
+
+
+def test_identity_queries_pin_indexes_and_order_the_delete_batch(db_uri: str) -> None:
+    project = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=OWNER, changes={"enabled": True}
+    )
+    store = SqlAlchemyProjectIdentityStore(db_uri)
+    observed_names: set[str] = set()
+    query = partial(_query_hints, store._engine, observed_names=observed_names)
+    primary = {("project_identities", "PRIMARY")}
+    created = {("project_identities", "ix_project_identities_created")}
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    assert query(
+        partial(settings.projects_turned_on, {project: {"factory": {"enabled": True}}}), primary
+    ) == {project}
+    for index in range(2):
+        query(
+            partial(store.create_identity, project, actor_user_id=OWNER, name=f"Role {index}"),
+            primary,
+        )
+    first = query(partial(store.list_identities, project, limit=1), created)
+    assert first.next_cursor is not None
+    query(partial(store.list_identities, project, after=first.next_cursor, limit=1), created)
+    with store._session("test_identity_ids") as session:
+        assert query(partial(identity_store.identity_ids, session, project), created)
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert query(partial(store.delete_project_identities, project), primary) == 3
+    batches = [sql for sql in statements if sql.startswith("SELECT")]
+    assert batches and all("ORDER BY project_identities.id" in sql for sql in batches)
+    assert observed_names == {
+        "omnigent.factory.project_settings.select_projects_with_lead",
+        "omnigent.factory.identity_store.delete_project_identities",
+    }
+
+
+def test_ticket_lists_keep_their_indexes_after_filter_column_writes(db_uri: str) -> None:
+    project = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
+    store = SqlAlchemyProjectTicketStore(db_uri)
+    actor = EventActor(user_id=OWNER)
+    ticket = store.create_ticket(
+        project,
+        title="Work",
+        description="",
+        stage_id="open",
+        actor=actor,
+        labels=[
+            {"key": "kind", "value": "bug"},
+            {"key": "assignee", "value": "identity:" + "a" * 32},
+        ],
+    )
+    store.update_ticket(project, ticket.id, actor=actor, title="Updated")
+    store.update_ticket(project, ticket.id, actor=actor, stage_id="done")
+    for stage, index in (
+        (None, "ix_project_tickets_created"),
+        ("done", "ix_project_tickets_stage"),
+    ):
+        page = _query_hints(
+            store._engine,
+            partial(store.list_tickets, project, stage_id=stage),
+            {("project_tickets", index)},
+        )
+        assert [item.id for item in page.items] == [ticket.id]
+
+
+def test_sweep_project_seeks_use_the_full_primary_key_without_sorting(
+    store: SqlAlchemyBetaFactoryStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dialect = store._engine.dialect.name
+    if dialect not in {"sqlite", "postgresql", "mysql"}:
+        pytest.skip("SQLite, PostgreSQL and MySQL execution plans")
+    tables = (SqlBetaFactoryDoc, SqlBetaFactoryEvent)
+    with store._engine.begin() as connection:
+        for model in tables:
+            rows = []
+            for index in range(1000):
+                values: dict[str, Any] = {
+                    "workspace_id": 0,
+                    "project_id": f"{index:032x}",
+                    "payload": {"v": 1},
+                }
+                if model is SqlBetaFactoryDoc:
+                    values.update(kind=901, doc_key=b"k", updated_at=0)
+                else:
+                    values.update(stream=901, day=0, id=f"{index:032x}", created_at=0)
+                rows.append(values)
+            connection.execute(sa.insert(model), rows)
+            if dialect != "sqlite":
+                connection.exec_driver_sql(
+                    f"ANALYZE TABLE {model.__tablename__}"
+                    if dialect == "mysql"
+                    else f"ANALYZE {model.__tablename__}"
+                )
+    plans: dict[str, list[str]] = {model.__tablename__: [] for model in tables}
+
+    def explain(conn: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any) -> None:
+        for model in tables:
+            table = model.__tablename__
+            if not sql.startswith("SELECT") or f"FROM {table}" not in sql:
+                continue
+            order = ", ".join(f"{table}.{col.name}" for col in model.__table__.primary_key)
+            assert f"ORDER BY {order}" in sql
+            cursor = conn.connection.cursor()
+            try:
+                cursor.execute(
+                    ("EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN ") + sql,
+                    parameters,
+                )
+                plan = "\n".join(str(tuple(row)) for row in cursor.fetchall())
+            finally:
+                cursor.close()
+            plans[table].append(plan)
+            assert not re.search(r"\bsort\b|filesort|temp b-tree", plan, re.IGNORECASE), plan
+            if dialect == "sqlite":
+                assert f"sqlite_autoindex_{table}_1" in plan, plan
+            elif dialect == "postgresql":
+                assert "Index" in plan and "pkey" in plan and "Seq Scan" not in plan, plan
+            else:
+                assert "PRIMARY" in plan, plan
+            print(f"SWEEP_PLAN {dialect} {table}\n{plan}\nEND_SWEEP_PLAN")
+
+    monkeypatch.setattr(beta_store, "SWEEP_PAGE_MAX", 2)
+    sa.event.listen(store._engine, "before_cursor_execute", explain)
+    try:
+        with recorded_statements(engines=[store._engine]) as statements:
+            for index in range(2):
+                store.deleted_projects([index])
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", explain)
+    assert statements
+    assert all(len(found) == 2 for found in plans.values())

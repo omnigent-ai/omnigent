@@ -1,0 +1,344 @@
+"""Real memory/KPI journeys preserve shared hook-registration and lifespan contracts."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+
+from omnigent.factory.beta import (
+    hooks,
+)
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.runner.identity import token_bound_runner_id
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import session_hooks
+from omnigent.server.app import create_app
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.helpers import create_test_session
+from tests.server.test_factory_lifecycle import _PilotOnlyFlags
+from tests.server.test_factory_tools_and_hooks import TOKEN
+
+ALICE, BOB = "alice@example.com", "bob@example.com"
+KPI_DEFINITION = {
+    "name": "Weekly deliveries",
+    "metric": "tickets_shipped",
+    "why": "Ship useful work.",
+    "target": 3,
+    "direction": "at_least",
+}
+ROLE_KPI_DEFINITION = {**KPI_DEFINITION, "name": "Builder deliveries", "target": 5}
+
+
+def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False) -> FastAPI:
+    """A server with Factory's stores; *people* signs callers in by header, with permissions."""
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    accounts: dict[str, Any] = (
+        {
+            "permission_store": SqlAlchemyPermissionStore(db_uri),
+            "auth_provider": UnifiedAuthProvider(source="header"),
+        }
+        if people
+        else {}
+    )
+    return create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+        project_store=SqlAlchemyProjectStore(db_uri),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+        project_access_provider=SqlProjectShareProvider(db_uri),
+        **accounts,
+    )
+
+
+@pytest_asyncio.fixture
+async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator[Any]:
+    """Build a server and a project in it, with a session bound to the test runner
+    (on a server for one person; with *people*, there's no session)."""
+    opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
+
+    async def build(
+        features: str, *, opted_in: bool, people: bool = False
+    ) -> tuple[FastAPI, httpx.AsyncClient, str, str]:
+        app = beta_app(db_uri, tmp_path, features, people=people)
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"X-Forwarded-Email": ALICE} if people else {},
+        )
+        opened.append((app, client))
+        project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
+        if opted_in:
+            settings = SqlAlchemyFactorySettingsStore(db_uri)
+            owner = ALICE if people else None
+            settings.update(project, actor_user_id=owner, changes={"enabled": True})
+        if people:
+            return app, client, project, ""
+        session_id = (await create_test_session(client))["id"]
+        conversations = SqlAlchemyConversationStore(db_uri)
+        conversations.set_conversation_project(session_id, project)
+        conversations.set_runner_id(session_id, token_bound_runner_id(TOKEN))
+        return app, client, project, session_id
+
+    yield build
+    for app, client in opened:
+        await client.aclose()
+        app.state.factory.close()
+    assert session_hooks._worker is None
+
+
+@pytest.fixture
+def turn_ends(monkeypatch: pytest.MonkeyPatch) -> list[SessionTurnEnd]:
+    seen: list[SessionTurnEnd] = []
+    monkeypatch.setattr(hooks, "TURN_END", [lambda _runtime, event: seen.append(event)])
+    monkeypatch.setattr(hooks, "COST_DELTA", [lambda _runtime, event: None])
+    return seen
+
+
+def _registered(runtime: FactoryRuntime) -> tuple[int, int, bool]:
+    joined = runtime in session_hooks._hooks
+    return len(runtime._turn_callbacks), len(runtime._cost_callbacks), joined
+
+
+@pytest.mark.asyncio
+async def test_beta_hooks_join_whatever_the_gates_and_only_once(
+    make: Any, turn_ends: list[SessionTurnEnd]
+) -> None:
+    """Hook registration stays idempotent while the project gates are closed."""
+    app, _, _, _ = await make("", opted_in=False)
+    runtime = app.state.factory
+    runtime.start_beta_hooks()
+    runtime.start_beta_hooks()
+    assert _registered(runtime) == (1, 1, True)
+    # Closing stops them, and a restarted server joins them again, once.
+    runtime.close()
+    assert _registered(runtime) == (0, 0, False)
+    runtime.start_beta_hooks()
+    assert _registered(runtime) == (1, 1, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["", "factory"])
+async def test_the_server_starts_and_stops_beta_hooks_whatever_the_flag(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    turn_ends: list[SessionTurnEnd],
+    features: str,
+) -> None:
+    """Server lifespan registers and releases hooks with Factory either on or off."""
+    app = beta_app(db_uri, tmp_path, features)
+    async with app.router.lifespan_context(app):
+        assert _registered(app.state.factory)[2]
+    assert session_hooks._hooks == [] and session_hooks._worker is None
+
+
+@pytest.mark.asyncio
+async def test_with_no_listed_callbacks_nothing_joins(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty callback registries add no shared session-hook dispatcher."""
+    monkeypatch.setattr(hooks, "TURN_END", [])
+    monkeypatch.setattr(hooks, "COST_DELTA", [])
+    app, _, _, _ = await make("factory", opted_in=True)
+    app.state.factory.start_beta_hooks()
+    assert session_hooks._hooks == [] and session_hooks._worker is None
+
+
+@pytest.fixture
+def marks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Sessions marked by a test callback using a temporary document kind."""
+    from omnigent.factory.beta.kinds import DOC_KINDS, SESSION_ID, DocKind, Scope, key_format
+
+    monkeypatch.setitem(
+        DOC_KINDS,
+        "hook_test",
+        DocKind(code=999, cap=500, key=key_format(SESSION_ID), scope=Scope.USER, ttl_days=30),
+    )
+    marked: list[str] = []
+
+    def mark(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
+        marked.append(event.conversation.id)
+        scope = runtime.beta.ensure_user_scope(event.owner_id)
+        assert scope is not None
+        runtime.beta.put_doc(scope, "hook_test", event.conversation.id, {"v": 1})
+
+    monkeypatch.setattr(hooks, "TURN_END", [mark])
+    monkeypatch.setattr(hooks, "COST_DELTA", [])
+    return marked
+
+
+async def _turn_end(session_id: str, db_uri: str) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.get_conversation(session_id)
+    assert conversation is not None
+    await session_hooks.notify_stored_turn_end(
+        session_id, "completed", conversations, before_position=conversation.next_position
+    )
+    assert session_hooks.flush_session_hooks()
+
+
+@pytest.mark.asyncio
+async def test_hooks_joined_with_factory_off_write_once_it_turns_on(
+    make: Any, marks: list[str], db_uri: str
+) -> None:
+    """Hooks registered while Factory is off begin delivering after the gate opens."""
+    app, _, _, session_id = await make("", opted_in=True)
+    # Booted with Factory off, so the background gate is closed too.
+    assert app.state.factory_background_gate() is False
+    async with app.router.lifespan_context(app):
+        await _turn_end(session_id, db_uri)
+        assert marks == []
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        await _turn_end(session_id, db_uri)
+        assert marks == [session_id]
+        assert app.state.factory.beta.get_doc(
+            app.state.factory.beta.get_user_scope(None), "hook_test", session_id
+        )
+
+
+@pytest.mark.asyncio
+async def test_memory_routes_round_trip_and_share_levels(make: Any, db_uri: str) -> None:
+    """Memory CRUD runs through real storage and preserves viewer versus editor access."""
+    _, client, project, _ = await make("factory", opted_in=True, people=True)
+    base = f"/v1/projects/{project}/memory"
+    body = {"path": "/project/notes", "text": "Saved knowledge"}
+    assert (await client.put(f"{base}/entry", json=body)).json() == body
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    shares = SqlProjectShareProvider(db_uri)
+    shares.grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    bob = {"X-Forwarded-Email": BOB}
+    assert (
+        await client.get(f"{base}/entry", params={"path": body["path"]}, headers=bob)
+    ).json() == body
+    listed = (await client.get(f"{base}/entries", headers=bob)).json()
+    assert listed == {
+        "entries": [{"path": body["path"], "snippet": body["text"]}],
+        "next_page_token": None,
+    }
+    searched = (
+        await client.post(f"{base}/search", json={"query": "KNOWLEDGE"}, headers=bob)
+    ).json()
+    assert searched == {"hits": listed["entries"], "next_page_token": None}
+    assert (await client.put(f"{base}/entry", json=body, headers=bob)).status_code == 403
+    assert (
+        await client.delete(f"{base}/entry", params={"path": body["path"]}, headers=bob)
+    ).status_code == 403
+    shares.grant(entity, BOB, LEVEL_EDIT, actor=ALICE)
+    assert (await client.put(f"{base}/entry", json=body, headers=bob)).status_code == 200
+    assert (
+        await client.delete(f"{base}/entry", params={"path": body["path"]}, headers=bob)
+    ).json() == {"deleted": True}
+    assert (await client.get(f"{base}/entry", params={"path": body["path"]})).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_kpi_definitions_routes_and_numeric_history(make: Any) -> None:
+    """KPI revisions and role heads retain numeric history and recover unreadable definitions."""
+    app, client, project, _ = await make("factory", opted_in=True)
+    path = f"/v1/projects/{project}/kpis"
+    assert (await client.get(path)).json() == {"revision": 0, "kpis": []}
+    for revision in range(1, 4):
+        response = await client.put(
+            path, json={"kpis": [KPI_DEFINITION], "base_revision": revision - 1}
+        )
+        assert response.status_code == 200, response.text
+        saved = response.json()
+        assert saved["revision"] == revision
+        assert saved["kpis"] == [{**KPI_DEFINITION, "not_measured_reason": None}]
+        assert saved["created_by_user_id"] is None
+        assert saved["created_by_session_id"] is None
+        assert isinstance(saved["created_at"], int)
+        assert (await client.get(path)).json() == saved
+        if revision == 1:
+            # Storage tests force the first-save race; keep its stale-base HTTP response here.
+            conflict = await client.put(path, json={"kpis": [], "base_revision": 0})
+            assert conflict.status_code == 409, conflict.text
+            assert "KPIs changed" in conflict.json()["error"]["message"]
+            assert (await client.get(path)).json() == response.json()
+    assert (await client.put(path, json={"kpis": [], "base_revision": 1})).status_code == 409
+    page = (await client.get(path + "/revisions", params={"limit": 2})).json()
+    assert [row["revision"] for row in page["items"]] == [3, 2]
+    last = (await client.get(path + "/revisions", params={"before": page["next_before"]})).json()
+    assert [row["revision"] for row in last["items"]] == [1]
+    assert last["next_before"] is None
+    role = app.state.factory.identities.create_identity(
+        project, actor_user_id=None, name="Builder"
+    )
+    response = await client.put(
+        path, params={"identity_id": role.id}, json={"kpis": [ROLE_KPI_DEFINITION]}
+    )
+    assert response.status_code == 200 and response.json()["revision"] == 1
+    assert response.json()["kpis"] == [{**ROLE_KPI_DEFINITION, "not_measured_reason": None}]
+    assert (await client.get(path, params={"identity_id": role.id})).json() == response.json()
+    role_page = (await client.get(path + "/revisions", params={"identity_id": role.id})).json()
+    assert role_page["items"] == [response.json()]
+    assert (await client.get(path)).json()["revision"] == 3
+    assert (await client.put(path, json={"kpis": [{"name": "bad"}]})).status_code == 422
+    assert (await client.get(path + "/revisions", params={"limit": 101})).status_code == 422
+    app.state.factory.beta.put_doc(project, "kpi_rev", "3", {"v": 2, "revision": 3})
+    assert (await client.get(path)).json() == {"revision": 3, "kpis": [], "readable": False}
+    refused = await client.put(path, json={"kpis": [], "base_revision": 3})
+    assert refused.status_code == 409
+    assert "replace_unreadable" in refused.json()["error"]["message"]
+    replaced = await client.put(
+        path, json={"kpis": [], "base_revision": 3, "replace_unreadable": True}
+    )
+    assert replaced.status_code == 200 and replaced.json()["revision"] == 4
+
+    runtime = app.state.factory
+    # A newer definition head is neither an empty configuration nor writable.
+    runtime.beta.put_doc(project, "kpi_head", "project", {"v": 2, "revision": 1})
+    unreadable = {
+        "revision": None,
+        "kpis": [],
+        "readable": False,
+        "unreadable_reason": "unsupported_head",
+    }
+    assert (await client.get(f"/v1/projects/{project}/kpis")).json() == unreadable
+    response = await client.put(f"/v1/projects/{project}/kpis", json={"kpis": [KPI_DEFINITION]})
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "kpi_definitions_unreadable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["", "factory"])
+async def test_usage_callback_is_registered_only_where_factory_may_be_enabled(
+    make: Any, features: str
+) -> None:
+    """Usage callback registration follows deployment-wide Factory availability."""
+    app, _, _, _ = await make(features, opted_in=bool(features))
+    app.state.factory.start_beta_hooks()
+    assert bool(app.state.factory._turn_callbacks) is bool(features)
+
+
+def test_usage_callback_does_not_register_for_a_per_user_flag(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """A per-user flag alone does not register deployment-wide usage collection."""
+    app = beta_app(db_uri, tmp_path, "")
+    app.state.feature_flags = _PilotOnlyFlags()
+    app.state.factory.start_beta_hooks()
+    try:
+        assert app.state.factory.may_be_enabled()
+        assert app.state.factory._turn_callbacks == []
+    finally:
+        app.state.factory.close()

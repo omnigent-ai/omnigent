@@ -29,6 +29,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import postcss from "postcss";
 import { defineConfig, transformWithOxc, type Plugin } from "vite";
+import { workerBuildOptions } from "./vite.workerExports";
 
 const SCOPE = ".omnigent-app";
 
@@ -51,6 +52,13 @@ function splitTopLevel(selectorList: string): string[] {
   return parts;
 }
 
+// The app's own `::highlight()` names (see index.css). Scoped, each element would walk its ancestors to match them.
+const APP_HIGHLIGHTS = new Set([
+  "::highlight(md-preview-search)",
+  "::highlight(md-preview-search-current)",
+  "::highlight(diff-review-find-current)",
+]);
+
 function prefixSelector(selector: string): string {
   // Tailwind's dark variants must not inherit a dark ancestor from the host.
   const s = selector.trim().replaceAll(":is(.dark *)", `:is(${SCOPE} .dark *)`);
@@ -60,6 +68,7 @@ function prefixSelector(selector: string): string {
   if (rootMatch) {
     return `${SCOPE}${rootMatch[1]}`;
   }
+  if (APP_HIGHLIGHTS.has(s)) return s;
   return `${SCOPE} ${s}`;
 }
 
@@ -317,6 +326,8 @@ export default defineConfig({
     forceMonacoBrowserPlatform(),
     inlineWorkerUrlForHost(),
   ],
+  // Workers have no DOM, so they take a package's worker entry over its browser one.
+  worker: workerBuildOptions,
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),

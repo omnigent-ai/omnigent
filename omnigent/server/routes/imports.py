@@ -8,7 +8,7 @@ import json
 import logging
 import secrets
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, cast, get_args
 
@@ -22,6 +22,7 @@ from omnigent.entities import CompactionData, NewConversationItem, parse_item_da
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostImportLocalByIdFrame, HostImportLocalFrame, encode_host_frame
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access, require_user
@@ -41,6 +42,7 @@ from omnigent.stores.conversation_store import ConversationAlreadyExistsError
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
+from omnigent.tools.browser_agent_tools import browser_agent_tools_creation_labels
 
 _logger = logging.getLogger(__name__)
 
@@ -374,9 +376,11 @@ def create_imports_router(
         user_id: str | None,
         native_title: str | None = None,
         project_id: str | None = None,
+        project_explicit: bool = True,
         host_id: str | None = None,
         archived: bool = False,
         replace_conversation_id: str | None = None,
+        request_headers: Mapping[str, str] | None = None,
     ) -> tuple[str, str | None]:
         """Create the conversation, append items, stamp import labels, grant owner.
 
@@ -389,7 +393,9 @@ def create_imports_router(
         resuming defaults to the machine the workspace lives on; bound only
         alongside a workspace (the ``ck_conversations_workspace_required_for_host``
         check constraint). ``archived`` files the session under Archived
-        sessions when the harness had archived it. Caller authorizes any
+        sessions when the harness had archived it. ``request_headers`` are the
+        import request's; the desktop app's browser-tool header labels the
+        session as on a create. Caller authorizes any
         ``replace_conversation_id``; replacement waits until validation
         succeeds. Returns ``(conversation id, title)``.
         """
@@ -425,8 +431,11 @@ def create_imports_router(
                 create_kwargs["host_id"] = host_id
         if project_id is not None:
             create_kwargs["project_id"] = project_id
+        create_body = SessionCreateRequest(**create_kwargs)
+        if not project_explicit:
+            create_body.model_fields_set.discard("project_id")
         resolved_create = await resolve_project_session_create(
-            body=SessionCreateRequest(**create_kwargs),
+            body=create_body,
             user_id=user_id,
             project_store=project_store,
         )
@@ -467,6 +476,7 @@ def create_imports_router(
                 **native_agent.presentation_labels,
                 IMPORT_SOURCE_LABEL_KEY: source,
                 IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY: external_session_id,
+                **browser_agent_tools_creation_labels(request_headers or {}),
             }
             await asyncio.to_thread(conversation_store.set_labels, conversation.id, labels)
             if archived:
@@ -511,6 +521,7 @@ def create_imports_router(
             body.external_session_id,
         )
         if existing is not None:
+            await require_session_scope(request, existing.id)
             await require_access(
                 user_id,
                 existing.id,
@@ -526,6 +537,15 @@ def create_imports_router(
                     code=ErrorCode.CONFLICT,
                 )
 
+        project_explicit = "project_id" in body.model_fields_set
+        if agent_scope_enabled(request):
+            body.project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                existing.id if existing is not None else None,
+                body.project_id,
+                project_explicit,
+            )
         session_id, _title = await _persist_import(
             source=body.source,
             external_session_id=body.external_session_id,
@@ -534,9 +554,11 @@ def create_imports_router(
             user_id=user_id,
             native_title=body.title,
             project_id=body.project_id,
+            project_explicit=project_explicit,
             host_id=body.host_id,
             archived=body.archived,
             replace_conversation_id=existing.id if existing is not None else None,
+            request_headers=request.headers,
         )
 
         response.status_code = 201
@@ -578,6 +600,8 @@ def create_imports_router(
         host_conn: HostConnection,
         counts: dict[str, int],
         failures: list[ImportFailureRef],
+        request_headers: Mapping[str, str],
+        project_id: str | None = None,
     ) -> AsyncIterator[ImportedSessionRef]:
         """Import the host's requested sessions, one at a time.
 
@@ -666,8 +690,11 @@ def create_imports_router(
                     workspace=workspace if isinstance(workspace, str) else None,
                     user_id=user_id,
                     native_title=native_title if isinstance(native_title, str) else None,
+                    project_id=project_id,
+                    project_explicit=False,
                     host_id=body.host_id,
                     archived=session.get("archived") is True,
+                    request_headers=request_headers,
                 )
             except OmnigentError as exc:
                 # A create that lost the dedup race collides on the deterministic
@@ -729,12 +756,23 @@ def create_imports_router(
         mid-stream this raises after the sessions read so far are already
         committed; a retry is idempotent (they come back as already-imported).
         """
+        project_id = None
+        if agent_scope_enabled(request):
+            project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                None,
+                None,
+                False,
+            )
         user_id, host_conn = _resolve_import_target(request, body)
         counts: dict[str, int] = {}
         sessions: list[ImportedSessionRef] = []
         failures: list[ImportFailureRef] = []
         try:
-            async for ref in _import_local_core(body, user_id, host_conn, counts, failures):
+            async for ref in _import_local_core(
+                body, user_id, host_conn, counts, failures, request.headers, project_id
+            ):
                 sessions.append(ref)
         except OmnigentError as exc:
             error_id, message = _record_local_import_failure(exc)
@@ -781,6 +819,15 @@ def create_imports_router(
         retry is idempotent). Request validation still fails ahead of the stream
         with the usual HTTP error.
         """
+        project_id = None
+        if agent_scope_enabled(request):
+            project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                None,
+                None,
+                False,
+            )
         user_id, host_conn = _resolve_import_target(request, body)
 
         async def _events() -> AsyncIterator[bytes]:
@@ -788,7 +835,9 @@ def create_imports_router(
             failures: list[ImportFailureRef] = []
             error: tuple[str, str] | None = None
             try:
-                async for ref in _import_local_core(body, user_id, host_conn, counts, failures):
+                async for ref in _import_local_core(
+                    body, user_id, host_conn, counts, failures, request.headers, project_id
+                ):
                     yield _import_event_line(
                         {"event": "session", "session_id": ref.session_id, "title": ref.title}
                     )
