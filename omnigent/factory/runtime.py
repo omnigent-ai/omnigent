@@ -32,7 +32,7 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker, now_epoch
-from omnigent.entities import Conversation, Project
+from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
     find_agent,
@@ -977,7 +977,41 @@ class FactoryRuntime:
         identity: ProjectIdentity | None = None,
         check_live: bool = True,
     ) -> IdentityStart:
-        """The identity to start a session as in *project*, and the create fields it sets.
+        """Resolve role settings and check the selected agent's approval policy."""
+        if not self.project_active(project):
+            raise OmnigentError(
+                "This project hasn't turned Factory on", code=ErrorCode.INVALID_INPUT
+            )
+        identity = identity or self.identities.get_identity(project.id, identity_id)
+        start, agent = self.identity_session_settings(
+            project,
+            identity_id,
+            explicit=explicit,
+            source_session_id=source_session_id,
+            from_agent=from_agent,
+            managed=managed,
+            identity=identity,
+            check_live=check_live,
+        )
+        if agent is not None:
+            require_agent_keeps_approval(self, agent, identity.name if identity else "This role")
+        return start
+
+    def identity_session_settings(
+        self,
+        project: Project,
+        identity_id: str,
+        *,
+        explicit: Collection[str],
+        source_session_id: str | None = None,
+        from_agent: bool = False,
+        managed: bool = False,
+        identity: ProjectIdentity | None = None,
+        check_live: bool = True,
+    ) -> tuple[IdentityStart, Agent | None]:
+        """Resolve database settings without reading the agent artifact.
+
+        The identity to start a session as in *project*, and the create fields it sets.
 
         The caller has already loaded *project* as its owner. An ``agent_id`` the
         project's identities may not run is ignored, so the project's agent applies.
@@ -996,8 +1030,8 @@ class FactoryRuntime:
         :param check_live: Whether to reject a live binding here. The role claim
             checks it while holding its own lock.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
-            on, the identity is retired, the overrides can't apply, or the agent opts
-            into skipping approval or can't be read; ``FORBIDDEN`` for a start the
+            on, the identity is retired, or the overrides can't apply;
+            ``FORBIDDEN`` for a start the
             caller may not make; :class:`IdentitySessionLive` (``CONFLICT``) when the
             identity is already working; ``NOT_FOUND`` without the identity.
         """
@@ -1012,8 +1046,15 @@ class FactoryRuntime:
             project, identity, source_session_id=source_session_id, from_agent=from_agent
         )
         # Whoever asks, the owner in person too: session create never replaces a live one.
-        if check_live and (live := self.live_identity_session(project, identity)) is not None:
-            raise IdentitySessionLive(identity.name, live.id)
+        if check_live:
+            if (live := self.live_identity_session(project, identity)) is not None:
+                raise IdentitySessionLive(identity.name, live.id)
+            if (
+                identity.active_session_id is not None
+                and self._sessions is not None
+                and self._sessions.get_conversation(identity.active_session_id) is None
+            ):
+                raise IdentitySessionLive(identity.name, identity.active_session_id)
         if self.agent_store is None:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
@@ -1030,9 +1071,7 @@ class FactoryRuntime:
         if agent_id is None and "agent_id" not in explicit:
             agent_id = project.config.get("agent_id")
         agent = find_agent(self, agent_id) if isinstance(agent_id, str) else None
-        if agent is not None:
-            require_agent_keeps_approval(self, agent, identity.name)
-        return IdentityStart(identity.id, fields, identity.active_session_id)
+        return IdentityStart(identity.id, fields, identity.active_session_id), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
         """Whether *user_id* may get access through others' projects. Runs no query."""

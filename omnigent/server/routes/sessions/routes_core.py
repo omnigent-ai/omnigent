@@ -2065,6 +2065,7 @@ def register_core_routes(
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
         # A create that stops before it is seeded leaves no session. Only a child
         # create stops with its request; a cancelled top-level create runs to its end.
+        unreturned = _UnreturnedCreate()
         try:
             async with _create_undone_on_failure(
                 undo_cancelled=body.parent_session_id is not None
@@ -2263,6 +2264,30 @@ def register_core_routes(
                 liveness_lookup=liveness_lookup,
                 request=request,
             )
+
+        except Exception:
+            if (
+                role_session is None
+                and unreturned.session_id is not None
+                and (identity_id := getattr(body, "project_identity_id", None)) is not None
+                and body.project_id is not None
+                and (factory := getattr(request.app.state, "factory", None)) is not None
+                and factory.may_be_enabled()
+            ):
+                try:
+                    remaining = await asyncio.to_thread(
+                        conversation_store.get_conversation, unreturned.session_id
+                    )
+                    if remaining is None:
+                        await asyncio.to_thread(
+                            factory.identities.release_active_session,
+                            body.project_id,
+                            identity_id,
+                            unreturned.session_id,
+                        )
+                except Exception:
+                    _logger.warning("Failed to clear a rolled-back role binding", exc_info=True)
+            raise
 
         try:
             # Host launch: if a host is targeted (caller-supplied or

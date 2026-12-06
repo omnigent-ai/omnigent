@@ -6,8 +6,10 @@ from typing import Any
 from fastapi import Request
 from pydantic import ValidationError
 
+from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.project_settings import factory_settings
 from omnigent.planes.api import RoleSessionReply, RoleSessionRequest, TurnDeliveryRequest
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
@@ -68,12 +70,31 @@ class InProcessRoleSessions:
         self._conversations = conversations
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
+        if request.authority is not None:
+            with account_authority_scope(request.authority.user_id, request.authority.generation):
+                return await self._create(request)
+        return await self._create(request)
+
+    async def _create(self, request: RoleSessionRequest) -> RoleSessionReply:
         if request.workspace_id != current_workspace_id():
             raise OmnigentError("Role session not found", code=ErrorCode.NOT_FOUND)
         if not self._app.state.factory_enabled_for(request.user_id):
             raise OmnigentError(
                 "Role session creation is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
             )
+        factory = self._app.state.factory
+        projects = factory._project_store if factory is not None else None
+        project = (
+            await asyncio.to_thread(projects.get, request.project_id, user_id=request.user_id)
+            if projects is not None
+            else None
+        )
+        if project is None or factory_settings(project.config).get("enabled") is not True:
+            raise OmnigentError(
+                "Role session creation is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+            )
+        if request.user_id is not None and self._app.state.permission_store is not None:
+            await asyncio.to_thread(self._app.state.permission_store.ensure_user, request.user_id)
         deadline = asyncio.get_running_loop().time() + 15
         while True:
             if asyncio.get_running_loop().time() >= deadline:

@@ -11,8 +11,9 @@ from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
+from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import workspace_scope
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.planes.api import (
     PLANE_API_HEADER,
     PLANE_API_VERSION,
@@ -123,14 +124,25 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
             return TurnDeliveryReply(result=result)
 
     @app.post("/internal/v1/role-sessions")
-    async def role_session(body: RoleSessionRequest) -> Any:
-        with workspace_scope(body.workspace_id):
-            if not factory_enabled(session_app.state.feature_flags):
+    async def role_session(request: Request, body: RoleSessionRequest) -> Any:
+        with (
+            workspace_scope(body.workspace_id),
+            account_authority_scope(
+                body.authority.user_id if body.authority else None,
+                body.authority.generation if body.authority else None,
+            ),
+        ):
+            if not factory_may_be_enabled(session_app.state.feature_flags):
                 return _error(503, "retry", "Role session creation is unavailable")
             try:
                 return await session_app.state.role_session_create.create(body)
+            except WrongReplicaError as exc:
+                from omnigent.server.app import _wrong_replica_error_body
+
+                return JSONResponse(_wrong_replica_error_body(request, exc), status_code=400)
             except OmnigentError as exc:
                 status, code = {
+                    ErrorCode.UNAUTHORIZED: (401, "account_revoked"),
                     ErrorCode.NOT_FOUND: (404, "gone"),
                     ErrorCode.CONFLICT: (409, "conflict"),
                     ErrorCode.INVALID_INPUT: (422, "invalid"),

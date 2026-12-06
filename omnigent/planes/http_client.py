@@ -10,10 +10,12 @@ from urllib.parse import quote
 import httpx
 from pydantic import ValidationError
 
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.planes.api import (
     PLANE_TOKEN_HEADER,
     PlaneError,
+    RoleSessionAuthority,
     RoleSessionReply,
     RoleSessionRequest,
     TurnDeliveryReply,
@@ -111,17 +113,59 @@ class HttpRoleSessions(_HttpPlaneClient):
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
         if self._clock() < self._auth_retry_at:
             raise OmnigentError("Plane authentication failed", code=ErrorCode.FORBIDDEN)
+        if request.authority is None:
+            request = request.model_copy(update={"authority": RoleSessionAuthority.capture()})
+        slice_key = request.fields.get("host_id")
+        headers = {OMNIGENT_SLICE_KEY_HEADER: slice_key} if isinstance(slice_key, str) else {}
         try:
             async with asyncio.timeout(self._timeout):
                 for attempt in range(2):
                     try:
                         response = await self._client.post(
-                            "/internal/v1/role-sessions", json=request.model_dump()
+                            "/internal/v1/role-sessions",
+                            json=request.model_dump(),
+                            headers=headers,
                         )
                     except (httpx.TimeoutException, httpx.NetworkError):
                         if attempt == 0:
                             continue
                         break
+                    if response.status_code == 400:
+                        try:
+                            remedy = response.json()
+                        except ValueError:
+                            break
+                        if (
+                            isinstance(remedy, dict)
+                            and remedy.get("code") == ErrorCode.WRONG_REPLICA
+                            and remedy.get("slice_key_header") == OMNIGENT_SLICE_KEY_HEADER
+                            and "slice_key" in remedy
+                            and (
+                                remedy["slice_key"] is None or isinstance(remedy["slice_key"], str)
+                            )
+                        ):
+                            headers = (
+                                {OMNIGENT_SLICE_KEY_HEADER: remedy["slice_key"]}
+                                if remedy["slice_key"] is not None
+                                else {}
+                            )
+                            if attempt == 0:
+                                continue
+                            raise WrongReplicaError(
+                                "The role session's host is on another replica",
+                                host_id=str(request.fields.get("host_id", "")),
+                            )
+                        break
+                    if response.status_code == 401:
+                        try:
+                            error = PlaneError.model_validate(response.json())
+                            account_revoked = error.code == "account_revoked"
+                        except ValueError:
+                            account_revoked = False
+                        if account_revoked:
+                            raise OmnigentError(
+                                "Account authority has been revoked", code=ErrorCode.UNAUTHORIZED
+                            )
                     if response.status_code in (401, 403):
                         self._auth_retry_at = self._clock() + 60.0
                         _logger.error(

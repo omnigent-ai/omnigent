@@ -918,6 +918,30 @@ class SqlAlchemyProjectIdentityStore:
             self._session_immediate, "claim_project_identity_session", write
         )
 
+    def release_active_session(self, project_id: str, identity_id: str, session_id: str) -> bool:
+        """Clear a rolled-back public create's binding only while it still owns it."""
+        key = self._key(project_id, identity_id)
+        active = self._session_ids.to_stored(session_id)
+        if key is None or active is None:
+            return False
+
+        def write(session: Session) -> bool:
+            changed = session.execute(
+                update(SqlProjectIdentity)
+                .where(
+                    SqlProjectIdentity.workspace_id == key[0],
+                    SqlProjectIdentity.project_id == key[1],
+                    SqlProjectIdentity.id == key[2],
+                    SqlProjectIdentity.active_session_id == active,
+                )
+                .values(active_session_id=None)
+            )
+            return cast(CursorResult[Any], changed).rowcount == 1
+
+        return run_write_transaction(
+            self._session_immediate, "release_project_identity_session", write
+        )
+
     def set_active_session(
         self,
         project_id: str,

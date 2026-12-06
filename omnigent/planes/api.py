@@ -46,6 +46,22 @@ class TurnDelivery(Protocol):
         ...
 
 
+class RoleSessionAuthority(BaseModel):
+    """The account generation captured when the caller authenticated."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    user_id: str
+    generation: str | None
+
+    @classmethod
+    def capture(cls) -> "RoleSessionAuthority | None":
+        from omnigent.db.account_authority import account_generation, current_account_user
+
+        user_id = current_account_user()
+        return cls(user_id=user_id, generation=account_generation(user_id)) if user_id else None
+
+
 class RoleSessionRequest(BaseModel):
     """A role start whose settings and session id the project plane selected."""
 
@@ -59,6 +75,7 @@ class RoleSessionRequest(BaseModel):
     title: str
     fields: dict[str, Any] = Field(default_factory=dict)
     identity_source: str | None = None
+    authority: RoleSessionAuthority | None = None
 
 
 class RoleSessionReply(BaseModel):

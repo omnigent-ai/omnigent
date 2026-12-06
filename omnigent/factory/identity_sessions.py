@@ -19,12 +19,14 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Path, Request
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
+from omnigent.factory.agent_rules import require_agent_keeps_approval
 from omnigent.factory.identity_store import ProjectIdentity, api_identity_id
 from omnigent.factory.module import gate
-from omnigent.factory.runtime import FactoryRuntime
-from omnigent.planes.api import RoleSessionReply, RoleSessionRequest
+from omnigent.factory.runtime import FactoryRuntime, IdentityStart
+from omnigent.planes.api import RoleSessionAuthority, RoleSessionReply, RoleSessionRequest
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -57,7 +59,7 @@ async def start_identity_session(
     )
     project = caller.project
 
-    def check_existing_start() -> None:
+    def check_existing_start() -> ProjectIdentity:
         identity = factory.identities.get_identity(project.id, identity_id)
         if identity is None:
             raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
@@ -70,8 +72,39 @@ async def start_identity_session(
         # Legacy public creates and continuations share pending-start cleanup.
         # Finish it outside the role lock because it may write the session store.
         factory.live_identity_session(project, identity)
+        return identity
 
-    await asyncio.to_thread(check_existing_start)
+    snapshot = await asyncio.to_thread(check_existing_start)
+
+    def resolve_settings() -> tuple[IdentityStart, Agent | None] | None:
+        existing = (
+            factory._sessions.get_conversation(snapshot.active_session_id)
+            if factory._sessions is not None and snapshot.active_session_id is not None
+            else None
+        )
+        if (
+            existing is not None
+            and not existing.archived
+            and not is_session_closed(existing.labels, existing.title)
+            and existing.project_id == project.id
+            and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == snapshot.id
+        ):
+            return None
+        settings = factory.identity_session_settings(
+            project,
+            snapshot.id,
+            explicit={"project_id", "project_identity_id", "title"},
+            source_session_id=caller.source_session_id,
+            identity=snapshot,
+            check_live=False,
+        )
+        if settings[1] is not None:
+            require_agent_keeps_approval(factory, settings[1], snapshot.name)
+        return settings
+
+    # Artifact reads can block on remote storage. Only database revalidation belongs
+    # inside the claim transaction, after the selected artifact has been checked.
+    validated = await asyncio.to_thread(resolve_settings)
 
     def prepare(identity: ProjectIdentity) -> tuple[str, RoleSessionRequest | RoleSessionReply]:
         factory.check_identity_start(
@@ -101,7 +134,13 @@ async def start_identity_session(
         if live and existing is not None:
             session_id = existing.id
         else:
-            start = factory.identity_session_fields(
+            if factory._project_store is not None:
+                current = factory._project_store.get(project.id, user_id=project.user_id)
+                if current is None or current.config != project.config:
+                    raise OmnigentError(
+                        "The project settings changed; retry", code=ErrorCode.CONFLICT
+                    )
+            _, agent = factory.identity_session_settings(
                 project,
                 identity.id,
                 explicit={"project_id", "project_identity_id", "title"},
@@ -109,7 +148,14 @@ async def start_identity_session(
                 identity=identity,
                 check_live=False,
             )
-            fields = start.fields
+            if (
+                validated is None
+                or identity.agent_id != snapshot.agent_id
+                or identity.session_overrides != snapshot.session_overrides
+                or agent != validated[1]
+            ):
+                raise OmnigentError("The role settings changed; retry", code=ErrorCode.CONFLICT)
+            fields = dict(validated[0].fields)
             for field in ("agent_id", "workspace", "git"):
                 if field not in fields and field in project.config:
                     fields[field] = project.config[field]
@@ -132,6 +178,7 @@ async def start_identity_session(
             title=identity.name,
             fields=fields,
             identity_source=caller.source_session_id,
+            authority=RoleSessionAuthority.capture(),
         )
 
     create_request = await asyncio.to_thread(

@@ -675,6 +675,8 @@ async def test_identity_start_inherits_project_launch_defaults(
     assert len(bytes.fromhex(inherited.git.branch_name.removeprefix("worktree-"))) == 6
     assert (inherited.model_override, inherited.reasoning_effort) == ("identity-model", "high")
 
+    # The create fake persists a different id, so release its claim before checking defaults.
+    assert app.state.factory.identities.set_active_session(project_id, identity_id, None)
     explicit = await resolve_project_session_create(
         body=ProjectSessionCreateRequest(
             project_id=project_id,

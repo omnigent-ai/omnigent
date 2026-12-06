@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 from fastapi import FastAPI, Request
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -35,7 +36,7 @@ from omnigent.runner.identity import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, UnifiedAuthProvider
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -448,7 +449,10 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     assert role.get("starting", False) is False
 
 
-@pytest.mark.parametrize("case", ["ready", "invalid", "invalid-type", "conflict", "flag-off"])
+@pytest.mark.parametrize(
+    "case",
+    ["ready", "invalid", "invalid-type", "conflict", "flag-off", "owner-enabled", "project-off"],
+)
 @pytest.mark.parametrize("form", ["inprocess", "http"])
 async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
     client_for: Any, db_uri: str, case: str, form: str
@@ -456,8 +460,24 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
     # Real creates guard the plane boundary and retry cleanup, which method reviews miss.
     client = client_for("" if case == "flag-off" else "factory")
     _use_role_form(client, form)
-    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    project_id, identity_id = await _project_with_identity(
+        client, db_uri, factory_on=case != "project-off"
+    )
     app = client._transport.app
+    if case == "owner-enabled":
+
+        class OwnerFlags(FeatureFlags):
+            def enabled(self, feature: Feature) -> bool:
+                return False if feature is Feature.FACTORY else super().enabled(feature)
+
+            def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+                return (
+                    user_id == ALICE
+                    if feature is Feature.FACTORY
+                    else super().enabled_for(feature, user_id)
+                )
+
+        app.state.feature_flags = OwnerFlags()
     session_id = uuid.uuid4().hex
     conversations = SqlAlchemyConversationStore(db_uri)
     if case == "conflict":
@@ -481,7 +501,7 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
         fields=fields,
     )
     with recorded_statements(db_uri) as statements:
-        if case != "ready":
+        if case not in {"ready", "owner-enabled"}:
             with pytest.raises(OmnigentError) as error:
                 await app.state.role_sessions.create(body)
             assert (
@@ -491,6 +511,7 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
                     "invalid-type": ErrorCode.INVALID_INPUT,
                     "conflict": ErrorCode.CONFLICT,
                     "flag-off": ErrorCode.RUNNER_UNAVAILABLE,
+                    "project-off": ErrorCode.RUNNER_UNAVAILABLE,
                 }[case]
             )
         else:
@@ -527,6 +548,12 @@ async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri:
             wire = json.loads(file.read_text())
             reply = json.loads(file.with_name(file.name.replace(".request", ".reply")).read_text())
             body = RoleSessionRequest.model_validate(wire)
+            projects = SqlAlchemyProjectStore(db_uri)
+            if projects.get(body.project_id, user_id=body.user_id) is None:
+                projects.create(body.project_id, "Wire project", body.user_id)
+                app.state.factory.settings.update(
+                    body.project_id, actor_user_id=body.user_id, changes={"enabled": True}
+                )
             if not reply["created"]:
                 await app.state.role_session_create.create(body)
             with recorded_statements(db_uri) as statements:
@@ -541,6 +568,217 @@ async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri:
                 retried = await client.create(body)
                 assert retried.session_id == body.session_id and not retried.created
             assert not [sql for sql in statements if "project_identities" in sql.lower()]
+
+
+async def test_public_create_cannot_replace_an_unfinished_role_claim(
+    client_for: Any, db_uri: str
+) -> None:
+    # A real delayed HTTP crossing exposes the gap between claiming and inserting a session.
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    internal = create_session_plane_app(app, auth=SharedTokenAuth("role-test-token"))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class DelayedPlane(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            entered.set()
+            await release.wait()
+            return await httpx.ASGITransport(app=internal).handle_async_request(request)
+
+    app.state.role_sessions = HttpRoleSessions(token="role-test-token", transport=DelayedPlane())
+    pending = asyncio.create_task(_start(client, project_id, identity_id))
+    await asyncio.wait_for(entered.wait(), 10)
+    identity = app.state.factory.identities.get_identity(project_id, identity_id)
+    assert identity is not None and identity.active_session_id is not None
+    claimed = identity.active_session_id
+    try:
+        public = await client.post(
+            "/v1/sessions",
+            headers=HEADERS,
+            json={
+                "project_id": project_id,
+                "project_identity_id": identity_id,
+            },
+        )
+    finally:
+        release.set()
+        started = await pending
+    assert public.status_code == 409, public.text
+    assert started.status_code == 200, started.text
+    assert started.json()["session_id"] == claimed
+    assert (
+        app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
+        == claimed
+    )
+
+
+@pytest.mark.parametrize("changed", [None, "role", "agent", "project"])
+async def test_role_claim_materializes_artifacts_before_its_transaction(
+    client_for: Any, db_uri: str, tmp_path: Path, changed: str | None
+) -> None:
+    # Cold artifact reads expose lock-held network I/O that warm-cache journeys conceal.
+    from omnigent.db.query_context import current_query_name
+
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    reads: list[str | None] = []
+
+    class ObservedArtifacts(LocalArtifactStore):
+        def get(self, key: str) -> bytes:
+            reads.append(current_query_name())
+            if changed == "role":
+                app.state.factory.identities.update_identity(
+                    project_id,
+                    identity_id,
+                    actor_user_id=ALICE,
+                    session_overrides={"workspace": "/work/changed"},
+                )
+            elif changed == "agent":
+                store = app.state.factory.agent_store
+                agent = store.get_for_factory(IDENTITY_AGENT_ID)
+                store.update(agent.id, agent.bundle_location)
+            elif changed == "project":
+                store = app.state.factory._project_store
+                project = store.get(project_id, user_id=ALICE)
+                store.update(
+                    project_id,
+                    user_id=ALICE,
+                    config={**project.config, "workspace": "/work/changed"},
+                )
+            return super().get(key)
+
+    app.state.factory.agent_cache = AgentCache(
+        ObservedArtifacts(str(tmp_path / "artifacts")), tmp_path / "cold-role-cache"
+    )
+    response = await _start(client, project_id, identity_id)
+    assert response.status_code == (409 if changed else 200), response.text
+    assert reads
+    assert not any(name and "claim_project_identity_session" in name for name in reads)
+    if changed:
+        assert (
+            app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
+            is None
+        )
+        retry = await _start(client, project_id, identity_id)
+        assert retry.status_code == 200, retry.text
+
+
+@pytest.mark.parametrize("captured", [None, "registered-generation"])
+async def test_http_role_create_preserves_revoked_account_authority(
+    client_for: Any, db_uri: str, captured: str | None
+) -> None:
+    # An independently scoped receiver must reject authority revoked while HTTP is delayed.
+    from omnigent.db.account_authority import account_authority_scope
+    from omnigent.db.db_models import SqlUser
+    from omnigent.db.utils import get_or_create_engine
+
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyPermissionStore(db_uri).ensure_user(ALICE)
+    engine = get_or_create_engine(db_uri)
+    old, new = captured, uuid.uuid4().hex
+    with engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlUser).where(SqlUser.id == ALICE).values(account_generation=old)
+        )
+    internal = create_session_plane_app(app, auth=SharedTokenAuth("role-test-token"))
+
+    class RevokedInTransit(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            with engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlUser).where(SqlUser.id == ALICE).values(account_generation=new)
+                )
+            with account_authority_scope(None, None):
+                return await httpx.ASGITransport(app=internal).handle_async_request(request)
+
+    session_id = uuid.uuid4().hex
+    body = RoleSessionRequest(
+        workspace_id=0,
+        project_id=project_id,
+        identity_id=identity_id,
+        session_id=session_id,
+        user_id=ALICE,
+        title="Role",
+        fields={"agent_id": IDENTITY_AGENT_ID},
+    )
+    async with HttpRoleSessions(token="role-test-token", transport=RevokedInTransit()) as plane:
+        with account_authority_scope(ALICE, old), pytest.raises(OmnigentError) as error:
+            await plane.create(body)
+        assert error.value.code == ErrorCode.UNAUTHORIZED
+        assert SqlAlchemyConversationStore(db_uri).get_conversation(session_id) is None
+        assert SqlAlchemyPermissionStore(db_uri).list_for_session(session_id)[0] == []
+        with account_authority_scope(ALICE, new):
+            reply = await plane.create(body)
+        assert reply.session_id == session_id and reply.created
+
+
+@pytest.mark.parametrize("routing", ["keyed", "unkeyed", "changed"])
+async def test_http_role_create_routes_to_the_saved_host(
+    client_for: Any, db_uri: str, routing: str
+) -> None:
+    # Separate replica registries expose loss of structured host-affinity recovery.
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from tests.server.routes.test_factory_identity_routes import _alice_host
+
+    left, right = client_for("factory"), client_for("factory")
+    project_id, identity_id = await _project_with_identity(left, db_uri, factory_on=True)
+    apps = [
+        create_session_plane_app(c._transport.app, auth=SharedTokenAuth("role-test-token"))
+        for c in (left, right)
+    ]
+    keys: list[str | None] = []
+    async with _alice_host(right._transport.app, db_uri) as (host_id, _worktrees):
+
+        class RoutedPlane(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                key = request.headers.get(OMNIGENT_SLICE_KEY_HEADER)
+                keys.append(key)
+                if routing == "changed" and len(keys) == 1:
+                    del request.headers[OMNIGENT_SLICE_KEY_HEADER]
+                    target = apps[0]
+                else:
+                    on_host = key is None if routing == "unkeyed" else key == host_id
+                    target = apps[1] if on_host else apps[0]
+                return await httpx.ASGITransport(app=target).handle_async_request(request)
+
+        body = RoleSessionRequest(
+            workspace_id=0,
+            project_id=project_id,
+            identity_id=identity_id,
+            session_id=uuid.uuid4().hex,
+            user_id=ALICE,
+            title="Role",
+            fields={"agent_id": IDENTITY_AGENT_ID, "host_id": host_id, "workspace": "/work/repo"},
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=apps[0]), base_url="http://plane"
+        ) as raw:
+            refusal = await raw.post(
+                "/internal/v1/role-sessions",
+                json=body.model_dump(),
+                headers={
+                    "X-Omnigent-Plane-Token": "role-test-token",
+                    OMNIGENT_SLICE_KEY_HEADER: host_id,
+                },
+            )
+        assert refusal.status_code == 400, refusal.text
+        assert refusal.json()["code"] == ErrorCode.WRONG_REPLICA
+        assert refusal.json()["slice_key"] is None
+        async with HttpRoleSessions(token="role-test-token", transport=RoutedPlane()) as plane:
+            reply = await plane.create(body)
+        assert reply.session_id == body.session_id
+        assert (
+            keys
+            == {
+                "keyed": [host_id],
+                "unkeyed": [host_id, None],
+                "changed": [host_id, host_id],
+            }[routing]
+        )
 
 
 async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_resume_it(
