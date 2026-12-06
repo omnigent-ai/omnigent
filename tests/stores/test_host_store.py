@@ -56,7 +56,7 @@ def _set_updated_at(db_uri: str, host_id: str, value: int) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("archived", [False, True, "rollback", "retry"])
+@pytest.mark.parametrize("archived", [False, True, "batches"])
 @pytest.mark.parametrize("split_database", [False, True])
 async def test_session_delete_keeps_shared_sandbox_until_last_binding(
     host_store: HostStore, db_uri: str, archived: bool | str, split_database, tmp_path, monkeypatch
@@ -72,19 +72,6 @@ async def test_session_delete_keeps_shared_sandbox_until_last_binding(
         token_expires_at=now_epoch() + 1000,
     )
     ap_uri = f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None
-    if archived == "retry":
-        from sqlalchemy.engine import make_url
-
-        if get_or_create_engine(db_uri).dialect.name != "mysql":
-            pytest.skip("Requires a real retryable MySQL deadlock")
-        # Separate pools keep AP and metadata commits independent without a new server.
-        ap_uri = (
-            make_url(db_uri)
-            .update_query_dict({"charset": "utf8mb4"})
-            .render_as_string(hide_password=False)
-            if split_database
-            else None
-        )
     conversations = SqlAlchemyConversationStore(db_uri, ap_uri)
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -96,132 +83,36 @@ async def test_session_delete_keeps_shared_sandbox_until_last_binding(
         labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32, **{f"unrelated-{i}": "x" for i in range(7)}},
     )
     other = conversations.create_conversation(host_id=host_id, workspace="/work")
-    if archived in {"rollback", "retry"}:
-        from omnigent.server.auth import LEVEL_OWNER
-        from omnigent.stores.conversation_store import ConversationAlreadyExistsError
-        from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    if archived == "batches":
+        # Real commit boundaries guard lock growth hidden by individually bounded statements.
+        from omnigent.stores.conversation_store import sqlalchemy_store
 
-        # Two stores expose old cleanup deleting the metadata and grant of a same-id replacement.
-        replica = SqlAlchemyConversationStore(db_uri, conversations.conversation_storage_location)
-        permissions = SqlAlchemyPermissionStore(db_uri)
-        permissions.grant("alice", first.id, LEVEL_OWNER)
-        paused, release = threading.Event(), threading.Event()
-
-        from omnigent.db.query_context import current_query_name
-
-        def pause_cleanup(_session):
-            if (current_query_name() or "").endswith(
-                ".delete_conversation_rows"
-            ) and not paused.is_set():
-                paused.set()
-                assert release.wait(10)
-
-        if archived == "retry":
-            from sqlalchemy import text
-
-            failed, replaced = threading.Event(), threading.Event()
-
-            def fail_commit(session):
-                if not failed.is_set() and (current_query_name() or "").endswith(
-                    ".delete_conversation_rows"
-                ):
-                    failed.set()
-                    # The database itself supplies the retryable driver error.
-                    session.execute(
-                        text(
-                            "SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, "
-                            "MESSAGE_TEXT = 'Retry deletion'"
-                        )
-                    )
-
-            def replace_after_rollback(_connection, _record):
-                if (
-                    not failed.is_set()
-                    or replaced.is_set()
-                    or not (current_query_name() or "").endswith(".delete_conversation_rows")
-                ):
-                    return
-                replaced.set()
-
-                def replace_generation():
-                    assert asyncio.run(
-                        replica.delete_conversation(
-                            first.id, run_delete_hooks=False, retain_id_until_cleanup=True
-                        )
-                    )
-                    replica.create_conversation(
-                        conversation_id=first.id, host_id=host_id, workspace="/replacement"
-                    )
-                    permissions.grant("alice", first.id, LEVEL_OWNER)
-
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    pool.submit(replace_generation).result(15)
-
-            event.listen(Session, "before_commit", fail_commit)
-            event.listen(conversations._conv_engine.pool, "checkin", replace_after_rollback)
-            try:
-                await conversations.delete_conversation(
-                    first.id, run_delete_hooks=False, retain_id_until_cleanup=True
-                )
-            finally:
-                event.remove(Session, "before_commit", fail_commit)
-                event.remove(conversations._conv_engine.pool, "checkin", replace_after_rollback)
-            assert failed.is_set() and replaced.is_set()
-            saved = replica.get_conversation(first.id)
-            assert (
-                saved is not None
-                and saved.workspace == "/replacement"
-                and saved.host_id == host_id
+        monkeypatch.setattr(sqlalchemy_store, "_DELETE_METADATA_BATCH_SIZE", 2)
+        for _ in range(4):
+            conversations.create_conversation(
+                parent_conversation_id=first.id, host_id=host_id, workspace="/work"
             )
-            assert (
-                grant := permissions.get("alice", first.id)
-            ) is not None and grant.level == LEVEL_OWNER
-            assert captured == []
-            return
+        committed, pending = [], {}
 
-        event.listen(Session, "after_commit", pause_cleanup)
+        def record_delete(connection, cursor, statement, *_args):
+            if statement.startswith("DELETE FROM omnigent_conversation_metadata"):
+                pending[connection] = pending.get(connection, 0) + cursor.rowcount
+
+        def record_commit(connection):
+            removed = pending.pop(connection, 0)
+            if removed:
+                committed.append(removed)
+
+        event.listen(conversations._engine, "after_cursor_execute", record_delete)
+        event.listen(conversations._engine, "commit", record_commit)
         try:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                undo = pool.submit(
-                    lambda: asyncio.run(
-                        conversations.delete_conversation(
-                            first.id, run_delete_hooks=False, retain_id_until_cleanup=True
-                        )
-                    )
-                )
-                assert await asyncio.to_thread(paused.wait, 10)
-                replacement = None
-                try:
-                    replacement = await asyncio.to_thread(
-                        replica.create_conversation,
-                        conversation_id=first.id,
-                        host_id=host_id,
-                        workspace="/replacement",
-                    )
-                    permissions.grant("alice", first.id, LEVEL_OWNER)
-                except ConversationAlreadyExistsError:
-                    pass
-                finally:
-                    release.set()
-                await asyncio.to_thread(undo.result, 10)
-            if replacement is None:
-                replacement = replica.create_conversation(
-                    conversation_id=first.id, host_id=host_id, workspace="/replacement"
-                )
-                permissions.grant("alice", first.id, LEVEL_OWNER)
-            saved = replica.get_conversation(first.id)
-            assert (
-                saved is not None
-                and saved.workspace == "/replacement"
-                and saved.host_id == host_id
-            )
-            assert (
-                grant := permissions.get("alice", first.id)
-            ) is not None and grant.level == LEVEL_OWNER
-            assert captured == []
+            assert await conversations.delete_conversation(first.id)
         finally:
-            release.set()
-            event.remove(Session, "after_commit", pause_cleanup)
+            event.remove(conversations._engine, "after_cursor_execute", record_delete)
+            event.remove(conversations._engine, "commit", record_commit)
+        assert committed == [2, 2, 1]
+        assert len(captured) == 5
+        assert conversations.get_conversation(other.id) is not None
         return
     if archived:
         conversations.update_conversation(other.id, archived=True)

@@ -41,7 +41,6 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import parse_id
-from omnigent.planes.reads import existing_session_ids
 from omnigent.server.auth import LEVEL_MANAGE
 
 
@@ -96,7 +95,6 @@ def identity_view(
     router_id: str | None,
     *,
     owner: bool,
-    starting: bool = False,
 ) -> dict[str, Any]:
     """An identity as the API shows it; ``instructions`` are its project-specific ones.
 
@@ -127,7 +125,6 @@ def identity_view(
         "owner_set": sorted(owner_set),
         **({"agent_id": identity.agent_id} if owner else {}),
         "active_session_id": None if retired else identity.active_session_id,
-        **({"starting": True} if starting and not retired else {}),
         "created_by_session_id": identity.created_by_session_id,
         "created_at": identity.created_at,
         "updated_at": identity.updated_at,
@@ -135,19 +132,6 @@ def identity_view(
         "reviewer": identity.id in reviewer_identities(settings),
         "retired": retired,
     }
-
-
-def _starting_session_ids(
-    factory: FactoryRuntime, identities: Sequence[ProjectIdentity], owner_id: str | None
-) -> set[str]:
-    if not factory.enabled_for(owner_id) or factory._sessions is None:
-        return set()
-    claimed = list(
-        dict.fromkeys(
-            identity.active_session_id for identity in identities if identity.active_session_id
-        )
-    )
-    return set(claimed) - existing_session_ids(factory._sessions, claimed)
 
 
 def _view(
@@ -163,8 +147,6 @@ def _view(
         factory_settings(project.config),
         router_identity(factory, project),
         owner=caller.is_owner,
-        starting=identity.active_session_id
-        in _starting_session_ids(factory, [identity], project.user_id),
     )
 
 
@@ -184,7 +166,6 @@ def list_identities(
     )
     router_id = router_identity(factory, project, all_identities)
     settings = factory_settings(project.config)
-    starting = _starting_session_ids(factory, page.items, project.user_id)
     return {
         "object": "list",
         "data": [
@@ -193,7 +174,6 @@ def list_identities(
                 settings,
                 router_id,
                 owner=caller.is_owner,
-                starting=item.active_session_id in starting,
             )
             for item in page.items
         ],

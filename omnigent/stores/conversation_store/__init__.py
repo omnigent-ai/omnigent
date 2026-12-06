@@ -2879,7 +2879,6 @@ class ConversationStore(ABC):
         *,
         preserve_host_binding: str | None = None,
         run_delete_hooks: bool = True,
-        retain_id_until_cleanup: bool = False,
     ) -> bool:
         """
         Delete a conversation and all its items.
@@ -2891,10 +2890,8 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param preserve_host_binding: Keep the root's metadata reservation when
             it is bound to this host, for replacement under the same session id.
-        :param run_delete_hooks: Notify registered hooks after deletion. An internal
-            create rollback can skip them to preserve its retry state.
-        :param retain_id_until_cleanup: Keep the AP row locked until related records
-            are cleaned up, so failed internal creation cannot damage a same-id retry.
+        :param run_delete_hooks: Notify registered hooks after deletion. Internal
+            creates that fail or lose the binding can skip these notifications.
         :returns: ``True`` if the conversation existed,
             ``False`` otherwise.
         """

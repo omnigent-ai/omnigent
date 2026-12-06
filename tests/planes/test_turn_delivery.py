@@ -33,13 +33,13 @@ PROJECT = "a" * 32
 WORKSPACE = 41
 FIXTURE_HASHES = {
     "role-created.request.json": (
-        "85c1433c153340e4007e4eb57dc80040cec3232d5ccba8d12896557df259c777"
+        "397e35a491590ba6418c75e688239dd33b5fa5a5228b6159de34f3bd5391e85a"
     ),
-    "role-created.reply.json": "fdd67d0e6128a910f388dfe560df8acfbd533f295a7a825bf6cce432d1450c4f",
+    "role-created.reply.json": "e89db14908e40f0cbec12af6680d82651c7377f5fbb1f6f29acf0327e400a7f4",
     "role-existing.request.json": (
-        "51701350c6b47dd7bdcf3fec0ca0baa7a89e9ff8f9af86f4cc3c582cd69d560c"
+        "f48f7dd6f17160744028f2e30903d8a2ff7b45c89ce20b27a117c2d56f5e103e"
     ),
-    "role-existing.reply.json": "6d7ab25ae1732fe37ebf7023e928967e27007e32dc154ede2b06a0b210739767",
+    "role-existing.reply.json": "aa34328c44b4a70786b4c189aeddb3a071fda964afc23b7af68680e77391ddf0",
     "turn-delivering.reply.json": (
         "744a8a80d3788412cbbca4c665e200ef481fffedc629c760c022899d9acae381"
     ),
@@ -221,7 +221,7 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
                     "stable_id": "c" * 32,
                     "text": "Disabled workspace",
                     "identity_id": "b" * 32,
-                    "session_id": "c" * 32,
+                    "start_key": "b" * 32 + ":none",
                     "title": "Role",
                     "user_id": None,
                 },
@@ -517,7 +517,7 @@ def test_v1_wire_fixtures_are_immutable() -> None:
         (422, 1),
         (503, 2),
         ("timeout", 2),
-        ("wrong-id", 1),
+        ("invalid-reply", 1),
         ("bare-404", 1),
         ("bare-422", 1),
         ("bare-409", 1),
@@ -539,11 +539,11 @@ async def test_role_transport_failure_grid_preserves_the_claim(
     attempts: list[str] = []
 
     def server(request: httpx.Request) -> httpx.Response:
-        attempts.append(json.loads(request.content)["session_id"])
+        attempts.append(json.loads(request.content)["start_key"])
         if failure == "timeout":
             raise httpx.ReadTimeout("Acknowledgement lost", request=request)
-        if failure == "wrong-id":
-            return httpx.Response(200, json={"session_id": "e" * 32, "created": True})
+        if failure == "invalid-reply":
+            return httpx.Response(200, json={"unexpected": True})
         if failure == "request-error":
             raise httpx.DecodingError("Proxy decoding failed", request=request)
         status = failure if isinstance(failure, int) else int(failure.rsplit("-", 1)[-1])
@@ -567,7 +567,7 @@ async def test_role_transport_failure_grid_preserves_the_claim(
         workspace_id=WORKSPACE,
         project_id=PROJECT,
         identity_id="b" * 32,
-        session_id="c" * 32,
+        start_key="b" * 32 + ":none",
         user_id="owner@example.com",
         title="Role",
     )
@@ -585,4 +585,4 @@ async def test_role_transport_failure_grid_preserves_the_claim(
         if failure in (401, 403):
             with pytest.raises(OmnigentError):
                 await client.create(request)
-    assert attempts == [request.session_id] * budget
+    assert attempts == [request.start_key] * budget

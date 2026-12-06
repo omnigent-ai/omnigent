@@ -774,30 +774,16 @@ class FactoryRuntime:
                 _logger.exception("A Factory session hook failed")
 
     def live_identity_session(
-        self, project: Project, identity: ProjectIdentity, *, missing_is_conflict: bool = False
+        self, project: Project, identity: ProjectIdentity
     ) -> Conversation | None:
-        """Return the identity's open, unarchived session in its project under its label.
-
-        Public creation treats a missing claimed session as an unfinished start.
-        Other callers retain the existing cleanup and recovery behavior.
-        """
+        """The identity's active session while it still works as the identity: not
+        deleted, archived or closed, and still in the project under its label."""
         if identity.active_session_id is None or self._sessions is None:
             return None
         session = self._sessions.get_conversation(identity.active_session_id)
         if session is None:
-            if missing_is_conflict:
-                raise IdentitySessionLive(identity.name, identity.active_session_id)
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
-        # The session row can commit before its filing metadata.
-        if (
-            session.project_id is None
-            and pending == "1"
-            and now_epoch() - session.created_at < IDENTITY_START_TIMEOUT_SECONDS
-        ):
-            if missing_is_conflict:
-                raise IdentitySessionLive(identity.name, identity.active_session_id)
-            return None
         if (
             session.archived
             or is_session_closed(session.labels, session.title)
@@ -1081,11 +1067,7 @@ class FactoryRuntime:
             project, identity, source_session_id=source_session_id, from_agent=from_agent
         )
         # Whoever asks, the owner in person too: session create never replaces a live one.
-        if (
-            check_live
-            and (live := self.live_identity_session(project, identity, missing_is_conflict=True))
-            is not None
-        ):
+        if check_live and (live := self.live_identity_session(project, identity)) is not None:
             raise IdentitySessionLive(identity.name, live.id)
         if self.agent_store is None:
             raise OmnigentError(

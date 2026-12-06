@@ -14222,8 +14222,7 @@ async def _create_session_from_existing_agent(
                 git_branch = created_worktree.branch
                 created_worktree_path = created_worktree.worktree_path
 
-    if role_session is None:
-        await prepare_git_worktree()
+    await prepare_git_worktree()
 
     native_agent = native_coding_agent_for_agent_name(agent.name)
     initial_labels = dict(body.labels) if body.labels else {}
@@ -14342,7 +14341,6 @@ async def _create_session_from_existing_agent(
         )
         with creation_stage("create_persistence_ms"):
             conv = conversation_store.create_conversation(
-                conversation_id=role_session.session_id if role_session is not None else None,
                 agent_id=agent.id,
                 title=_created_session_title(body, workflow),
                 parent_conversation_id=body.parent_session_id,
@@ -14365,39 +14363,6 @@ async def _create_session_from_existing_agent(
             persisted = conv
             if on_persisted is not None:
                 on_persisted(conv.id, conv, remove_created_worktree)
-            if role_session is not None and body.git is not None:
-                # The primary key must arbitrate retries before a host creates a worktree.
-                if body.host_id is None:
-                    raise OmnigentError(
-                        "git worktree creation requires host_id", code=ErrorCode.INVALID_INPUT
-                    )
-                await prepare_git_worktree()
-                await to_thread_joined(
-                    conversation_store.set_host_id,
-                    conv.id,
-                    body.host_id,
-                    workspace=canonical_workspace,
-                    git_branch=git_branch,
-                )
-                if created_worktree_path is not None:
-                    from omnigent.server.routes._host_worktree import (
-                        WORKTREE_ROOT_LABEL_KEY,
-                        worktree_root_fingerprint,
-                    )
-
-                    await to_thread_joined(
-                        conversation_store.set_labels,
-                        conv.id,
-                        {
-                            WORKTREE_ROOT_LABEL_KEY: worktree_root_fingerprint(
-                                created_worktree_path
-                            )
-                        },
-                    )
-                refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
-                if refreshed is None:
-                    raise OmnigentError("The role session was deleted", code=ErrorCode.NOT_FOUND)
-                conv = refreshed
             if workflow is not None:
                 # Joined like the create's other writes: the journal entry and its marker
                 # land before an undo after a cancellation.
@@ -14465,7 +14430,7 @@ async def _create_session_from_existing_agent(
             try:
                 if role_session is not None:
                     await conversation_store.delete_conversation(
-                        persisted.id, run_delete_hooks=False, retain_id_until_cleanup=True
+                        persisted.id, run_delete_hooks=False
                     )
                 else:
                     await conversation_store.delete_conversation(persisted.id)

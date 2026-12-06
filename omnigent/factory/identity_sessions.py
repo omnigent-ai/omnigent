@@ -13,7 +13,6 @@ replaces a live identity session; this route resumes it.
 # No ``from __future__ import annotations``: FastAPI must see the route's dependency
 # annotations, which are local to the router factory, as real objects.
 import asyncio
-import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path, Request
@@ -29,7 +28,6 @@ from omnigent.factory.runtime import FactoryRuntime, IdentityStart
 from omnigent.planes.api import RoleSessionAuthority, RoleSessionReply, RoleSessionRequest
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
-    PROJECT_IDENTITY_PENDING_LABEL_KEY,
 )
 from omnigent.util.session_lifecycle import is_session_closed
 
@@ -103,10 +101,12 @@ async def start_identity_session(
         return settings
 
     # Artifact reads can block on remote storage. Only database revalidation belongs
-    # inside the claim transaction, after the selected artifact has been checked.
+    # inside the start snapshot transaction, after the selected artifact has been checked.
     validated = await asyncio.to_thread(resolve_settings)
 
-    def prepare(identity: ProjectIdentity) -> tuple[str, RoleSessionRequest | RoleSessionReply]:
+    def prepare(
+        identity: ProjectIdentity,
+    ) -> tuple[str | None, RoleSessionRequest | RoleSessionReply]:
         factory.check_identity_start(
             project,
             identity,
@@ -118,62 +118,50 @@ async def start_identity_session(
             if factory._sessions is not None and identity.active_session_id is not None
             else None
         )
-        pending = (
-            existing is not None and existing.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY) == "1"
-        )
-        live = (
+        if (
             existing is not None
             and not existing.archived
             and not is_session_closed(existing.labels, existing.title)
+            and existing.project_id == project.id
             and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity.id
-            and (existing.project_id == project.id or (pending and existing.project_id is None))
+        ):
+            return identity.active_session_id, RoleSessionReply(
+                session_id=existing.id, joined=True
+            )
+        if factory._project_store is not None:
+            current = factory._project_store.get(project.id, user_id=project.user_id)
+            if current is None or current.config != project.config:
+                raise OmnigentError("The project settings changed; retry", code=ErrorCode.CONFLICT)
+        _, agent = factory.identity_session_settings(
+            project,
+            identity.id,
+            explicit={"project_id", "project_identity_id", "title"},
+            source_session_id=caller.source_session_id,
+            identity=identity,
+            check_live=False,
         )
-        if live and existing is not None and not pending:
-            return existing.id, RoleSessionReply(session_id=existing.id, created=False)
-        fields: dict[str, Any] = {}
-        if live and existing is not None:
-            session_id = existing.id
-        else:
-            if factory._project_store is not None:
-                current = factory._project_store.get(project.id, user_id=project.user_id)
-                if current is None or current.config != project.config:
-                    raise OmnigentError(
-                        "The project settings changed; retry", code=ErrorCode.CONFLICT
-                    )
-            _, agent = factory.identity_session_settings(
-                project,
-                identity.id,
-                explicit={"project_id", "project_identity_id", "title"},
-                source_session_id=caller.source_session_id,
-                identity=identity,
-                check_live=False,
-            )
-            if (
-                validated is None
-                or identity.agent_id != snapshot.agent_id
-                or identity.session_overrides != snapshot.session_overrides
-                or agent != validated[1]
-            ):
-                raise OmnigentError("The role settings changed; retry", code=ErrorCode.CONFLICT)
-            fields = dict(validated[0].fields)
-            for field in ("agent_id", "workspace", "git"):
-                if field not in fields and field in project.config:
-                    fields[field] = project.config[field]
-            if not fields.get("agent_id"):
-                raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
-            from omnigent.factory.role_launch import require_role_launch_flags
+        if (
+            validated is None
+            or identity.agent_id != snapshot.agent_id
+            or identity.session_overrides != snapshot.session_overrides
+            or agent != validated[1]
+        ):
+            raise OmnigentError("The role settings changed; retry", code=ErrorCode.CONFLICT)
+        fields = dict(validated[0].fields)
+        for field in ("agent_id", "workspace", "git"):
+            if field not in fields and field in project.config:
+                fields[field] = project.config[field]
+        if not fields.get("agent_id"):
+            raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
+        from omnigent.factory.role_launch import require_role_launch_flags
 
-            require_role_launch_flags(project.config.get("terminal_launch_args"))
-            session_id = (
-                identity.active_session_id
-                if identity.active_session_id is not None and existing is None
-                else uuid.uuid4().hex
-            )
-        return session_id, RoleSessionRequest(
+        require_role_launch_flags(project.config.get("terminal_launch_args"))
+        expected = identity.active_session_id
+        return expected, RoleSessionRequest(
             workspace_id=current_workspace_id(),
             project_id=project.id,
             identity_id=identity.id,
-            session_id=session_id,
+            start_key=f"{identity.id}:{expected if expected is not None else 'none'}",
             user_id=caller.user_id,
             title=identity.name,
             fields=fields,
@@ -181,11 +169,12 @@ async def start_identity_session(
             authority=RoleSessionAuthority.capture(),
         )
 
-    create_request = await asyncio.to_thread(
-        factory.identities.claim_active_session, project.id, identity_id, prepare
+    expected, create_request = await asyncio.to_thread(
+        factory.identities.prepare_session_start, project.id, identity_id, prepare
     )
     if isinstance(create_request, RoleSessionReply):
         started = create_request
+        await factory.wait_identity_session_ready(started.session_id)
     else:
         try:
             async with asyncio.timeout(15):
@@ -195,11 +184,30 @@ async def start_identity_session(
                 "The role session is still starting; retry the request",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from exc
+        bound = await asyncio.to_thread(
+            factory.identities.set_active_session,
+            project.id,
+            identity_id,
+            started.session_id,
+            expected=expected,
+        )
+        if not bound:
+            # Another process may have created a different session for the same start.
+            if factory._sessions is not None:
+                await factory._sessions.delete_conversation(
+                    started.session_id, run_delete_hooks=False
+                )
+            winner = await asyncio.to_thread(
+                factory.identities.get_identity, project.id, identity_id
+            )
+            if winner is None or winner.active_session_id is None:
+                raise OmnigentError("The role start changed; retry", code=ErrorCode.CONFLICT)
+            started = RoleSessionReply(session_id=winner.active_session_id, joined=True)
     return {
         "object": "project.identity.session",
         "identity_id": api_identity_id(identity_id),
         "session_id": started.session_id,
-        "created": started.created,
+        "created": not started.joined,
     }
 
 

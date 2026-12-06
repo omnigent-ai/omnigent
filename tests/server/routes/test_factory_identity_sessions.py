@@ -107,7 +107,12 @@ HEADERS = {"X-Forwarded-Email": ALICE}
 async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator[Any]:
     clients: list[httpx.AsyncClient] = []
 
-    def make(features: str) -> httpx.AsyncClient:
+    def make(
+        features: str,
+        *,
+        conversations: SqlAlchemyConversationStore | None = None,
+        permissions: SqlAlchemyPermissionStore | None = None,
+    ) -> httpx.AsyncClient:
         artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
         agents = SqlAlchemyAgentStore(db_uri)
         for agent_id, (name, executor) in AGENT_SPECS.items():
@@ -122,10 +127,10 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         app: FastAPI = create_app(
             agent_store=agents,
             file_store=SqlAlchemyFileStore(db_uri),
-            conversation_store=SqlAlchemyConversationStore(db_uri),
+            conversation_store=conversations or SqlAlchemyConversationStore(db_uri),
             artifact_store=artifacts,
             agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-            permission_store=SqlAlchemyPermissionStore(db_uri),
+            permission_store=permissions or SqlAlchemyPermissionStore(db_uri),
             project_store=SqlAlchemyProjectStore(db_uri),
             host_store=HostStore(db_uri),
             auth_provider=UnifiedAuthProvider(source="header"),
@@ -410,12 +415,14 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
     "state",
     [
         "normal",
+        "two-processes",
         "timed-out",
-        "pending-rollback",
         "live",
         "deleted",
         "deleted-store",
-        "deleted-racing-start",
+        "deleted-moved",
+        "deleted-unlabelled",
+        "deleted-owner",
         "deleted-subtree",
         "deleted-off",
         "deleted-project-off",
@@ -425,52 +432,26 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
 async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     client_for: Any, db_uri: str, state: str, form: str
 ) -> None:
-    # Real transactions guard claim-before-create ordering and retry identity across replicas.
-    first, second = client_for("factory"), client_for("factory")
+    # Real starts guard joined retries and cleanup after processes independently create sessions.
+    first = client_for("factory")
+    second = client_for("factory") if state == "two-processes" else first
     _use_role_form(first, form)
-    _use_role_form(second, form)
+    if second is not first:
+        _use_role_form(second, form)
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
-    claimed = uuid.uuid4().hex if state == "timed-out" else None
-    if state == "pending-rollback":
-        from omnigent.db.query_context import current_query_name
-
-        store = first._transport.app.state.factory.conversation_store
-        pending = store.create_conversation(
-            agent_id=IDENTITY_AGENT_ID,
-            project_id=project_id,
-            labels={
-                PROJECT_IDENTITY_LABEL_KEY: identity_id,
-                PROJECT_IDENTITY_PENDING_LABEL_KEY: "1",
-            },
-        )
-        assert identities.set_active_session(project_id, identity_id, pending.id, expected=None)
-        rolled_back = threading.Event()
-        loop = asyncio.get_running_loop()
-
-        def undo_after_claim(_session: Any) -> None:
-            # Commit the real rollback after preparation saw pending, before the receiver reads it.
-            if not rolled_back.is_set() and (current_query_name() or "").endswith(
-                ".claim_project_identity_session"
-            ):
-                rolled_back.set()
-                assert asyncio.run_coroutine_threadsafe(
-                    store.delete_conversation(pending.id, run_delete_hooks=False), loop
-                ).result(10)
-
-        sa.event.listen(sa.orm.Session, "after_commit", undo_after_claim)
-        try:
-            response = await _start(first, project_id, identity_id)
-        finally:
-            sa.event.remove(sa.orm.Session, "after_commit", undo_after_claim)
-        assert rolled_back.is_set()
-        assert response.status_code == 503, response.text
-        assert store.get_conversation(pending.id) is None
-        assert identities.get_identity(project_id, identity_id).active_session_id == pending.id
-        retried = await _start(first, project_id, identity_id)
-        assert retried.status_code == 200, retried.text
-        assert retried.json()["session_id"] == pending.id
-        return
+    claimed = None
+    if state == "timed-out":
+        # Cancel the waiting request after the receiver registered its background create.
+        pending = asyncio.create_task(_start(first, project_id, identity_id))
+        async with asyncio.timeout(10):
+            while not first._transport.app.state.role_session_create._starts:
+                await asyncio.sleep(0)
+        assert not pending.done()
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert identities.get_identity(project_id, identity_id).active_session_id is None
     if state == "live" or state.startswith("deleted"):
         claimed = (await _start(first, project_id, identity_id)).json()["session_id"]
         if state.startswith("deleted"):
@@ -512,45 +493,24 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     identities.get_identity(project_id, identity_id).active_session_id == claimed
                 )
                 return
-            if state == "deleted-racing-start":
-                from omnigent.db.query_context import current_query_name
-
+            if state in {"deleted-moved", "deleted-unlabelled", "deleted-owner"}:
                 store = first._transport.app.state.factory.conversation_store
-                paused, release_delete = threading.Event(), threading.Event()
-
-                def after_row_delete(_session: Any) -> None:
-                    if not paused.is_set() and (current_query_name() or "").endswith(
-                        ".delete_conversation_rows"
-                    ):
-                        paused.set()
-                        assert release_delete.wait(10)
-
-                # A public delete and a second replica must not damage a returned replacement.
-                sa.event.listen(sa.orm.Session, "after_commit", after_row_delete)
-                deleting = asyncio.create_task(
-                    asyncio.to_thread(lambda: asyncio.run(store.delete_conversation(claimed)))
-                )
-                try:
-                    assert await asyncio.to_thread(paused.wait, 10)
-                    if store.get_conversation(claimed) is None:
-                        restarted = await _start(second, project_id, identity_id)
-                        release_delete.set()
-                    else:
-                        restarting = asyncio.create_task(_start(second, project_id, identity_id))
-                        release_delete.set()
-                        restarted = await restarting
-                    assert await deleting
-                finally:
-                    release_delete.set()
-                    await deleting
-                    sa.event.remove(sa.orm.Session, "after_commit", after_row_delete)
-                if restarted.status_code == 503:
-                    restarted = await _start(second, project_id, identity_id)
+                if state == "deleted-moved":
+                    store.set_conversation_project(claimed, None)
+                elif state == "deleted-unlabelled":
+                    store.replace_label_if(
+                        claimed, PROJECT_IDENTITY_LABEL_KEY, expected=identity_id, value=None
+                    )
+                else:
+                    permissions = SqlAlchemyPermissionStore(db_uri)
+                    assert permissions.revoke(ALICE, claimed)
+                    permissions.ensure_user(BOB)
+                    permissions.grant(BOB, claimed, LEVEL_OWNER)
+                assert identities.release_active_session(project_id, identity_id, claimed)
+                restarted = await _start(first, project_id, identity_id)
                 assert restarted.status_code == 200, restarted.text
                 replacement = restarted.json()["session_id"]
-                saved = store.get_conversation(replacement)
-                assert saved is not None and saved.project_id == project_id
-                assert store.get_session_owner(replacement, owner_only=True) == ALICE
+                assert replacement != claimed and store.get_conversation(claimed) is not None
                 assert (
                     identities.get_identity(project_id, identity_id).active_session_id
                     == replacement
@@ -590,37 +550,65 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 headers=HEADERS,
                 json={"project_id": project_id, "project_identity_id": identity_id},
             )
-            # Deleting a completed session must differ from an unfinished create's absent row.
+            # A completed delete releases the role before another public create binds it.
             assert (public.status_code, role.get("starting", False)) == (201, False), public.text
             assert public.json()["id"] != claimed
             claimed = public.json()["id"]
-    elif claimed:
-        assert identities.set_active_session(project_id, identity_id, claimed, expected=None)
-        assert identities.set_active_session(project_id, LEAD_IDENTITY_UUID, uuid.uuid4().hex)
     roles_url = f"/v1/projects/{project_id}/identities"
     with recorded_statements(db_uri) as reads:
         before = await first.get(roles_url, headers=HEADERS)
     assert before.status_code == 200, before.text
     role = next(item for item in before.json()["data"] if item["id"] == identity_id)
-    assert role.get("starting", False) == (state == "timed-out")
+    assert "starting" not in role
     assert len([sql for sql in reads if "from conversations " in sql.lower()]) <= 1
-    with recorded_statements(db_uri) as statements:
-        responses = await asyncio.gather(
-            _start(first, project_id, identity_id), _start(second, project_id, identity_id)
+    from omnigent.db.query_context import current_query_name
+    from omnigent.db.utils import get_or_create_engine
+
+    prepared = threading.Barrier(2)
+    operations = []
+
+    def align_prepared(_session):
+        if state == "two-processes" and (current_query_name() or "").endswith(
+            ".prepare_project_identity_session"
+        ):
+            prepared.wait(10)
+
+    def record_operation(*_args):
+        operations.append(current_query_name())
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(sa.orm.Session, "after_commit", align_prepared)
+    sa.event.listen(engine, "before_cursor_execute", record_operation)
+    try:
+        with recorded_statements(db_uri) as statements:
+            responses = await asyncio.gather(
+                _start(first, project_id, identity_id), _start(second, project_id, identity_id)
+            )
+    finally:
+        sa.event.remove(sa.orm.Session, "after_commit", align_prepared)
+        sa.event.remove(engine, "before_cursor_execute", record_operation)
+    if state == "two-processes":
+        assert sum("INSERT INTO conversations " in sql for sql in statements) == 2
+        assert sum("DELETE FROM conversations " in sql for sql in statements) >= 1
+        assert not any(
+            name and name.endswith(".release_project_identity_session") for name in operations
         )
+        assert len(SqlAlchemyConversationStore(db_uri).list_conversations(limit=10).data) == 1
     assert [response.status_code for response in responses] == [200, 200]
     sessions = {response.json()["session_id"] for response in responses}
     assert len(sessions) == 1
     if claimed:
         assert sessions == {claimed}
-    else:
+    elif state in {"normal", "two-processes"}:
         writes = [statement.lower() for statement in statements]
         claim_at = next(i for i, sql in enumerate(writes) if "update project_identities" in sql)
         create_at = next(i for i, sql in enumerate(writes) if "insert into conversations " in sql)
-        assert claim_at < create_at
+        assert create_at < claim_at
     after = await first.get(roles_url, headers=HEADERS)
     role = next(item for item in after.json()["data"] if item["id"] == identity_id)
     assert role.get("starting", False) is False
+    if state in {"normal", "timed-out", "two-processes"}:
+        assert len(SqlAlchemyConversationStore(db_uri).list_conversations(limit=10).data) == 1
 
 
 @pytest.mark.parametrize(
@@ -629,16 +617,17 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         "ready",
         "invalid",
         "invalid-type",
-        "conflict",
         "flag-off",
         "owner-enabled",
         "project-off",
         "stored-decode",
+        "limit-completed",
+        "limit-inflight",
     ],
 )
 @pytest.mark.parametrize("form", ["inprocess", "http"])
 async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
-    client_for: Any, db_uri: str, case: str, form: str
+    client_for: Any, db_uri: str, case: str, form: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Real creates guard the plane boundary and retry cleanup, which method reviews miss.
     client = client_for("" if case == "flag-off" else "factory")
@@ -663,12 +652,6 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
         app.state.feature_flags = OwnerFlags()
     session_id = uuid.uuid4().hex
     conversations = SqlAlchemyConversationStore(db_uri)
-    if case == "conflict":
-        conversations.create_conversation(
-            conversation_id=session_id,
-            project_id=project_id,
-            labels={PROJECT_IDENTITY_LABEL_KEY: "0" * 32},
-        )
     fields: dict[str, Any] = {"agent_id": IDENTITY_AGENT_ID, "workspace": "/work/reviewer"}
     if case == "invalid":
         fields["terminal_launch_args"] = ["--yolo"]
@@ -678,16 +661,86 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
         workspace_id=0,
         project_id=project_id,
         identity_id=identity_id,
-        session_id=session_id,
+        start_key=f"{identity_id}:none",
         user_id=ALICE,
         title="Role",
         fields=fields,
     )
+    if case.startswith("limit-"):
+        # Bounded caching must admit completed-key eviction without interrupting a shared create.
+        from omnigent.planes import inprocess
+        from tests.server.routes.test_factory_identity_routes import _alice_host
+
+        monkeypatch.setattr(inprocess, "_ROLE_START_LIMIT", 2 if case == "limit-completed" else 1)
+        with recorded_statements(db_uri) as statements:
+            if case == "limit-completed":
+                first = await app.state.role_sessions.create(body)
+                next_body = body.model_copy(update={"start_key": body.start_key + ":second"})
+                second = await app.state.role_sessions.create(next_body)
+                third = await app.state.role_sessions.create(
+                    body.model_copy(update={"start_key": body.start_key + ":third"})
+                )
+                kept = await app.state.role_sessions.create(next_body)
+                replay = await app.state.role_sessions.create(body)
+                assert kept.joined and kept.session_id == second.session_id
+                assert (
+                    not third.joined
+                    and not replay.joined
+                    and replay.session_id != first.session_id
+                )
+                assert conversations.get_conversation(first.session_id) is not None
+            else:
+                release = asyncio.Event()
+                async with _alice_host(app, db_uri, release_worktrees=release) as (
+                    host_id,
+                    worktrees,
+                ):
+                    hosted = body.model_copy(
+                        update={
+                            "fields": {
+                                **body.fields,
+                                "host_id": host_id,
+                                "git": {"branch_name": "feature/capacity"},
+                            }
+                        }
+                    )
+                    creating = asyncio.create_task(app.state.role_sessions.create(hosted))
+                    joining = None
+                    try:
+                        async with asyncio.timeout(10):
+                            while not worktrees:
+                                await asyncio.sleep(0)
+                        joining = asyncio.create_task(app.state.role_sessions.create(hosted))
+                        with pytest.raises(OmnigentError) as error:
+                            await asyncio.wait_for(
+                                app.state.role_sessions.create(
+                                    hosted.model_copy(
+                                        update={"start_key": hosted.start_key + ":new"}
+                                    )
+                                ),
+                                10,
+                            )
+                        assert error.value.code == ErrorCode.RUNNER_UNAVAILABLE
+                    finally:
+                        release.set()
+                        result = await creating
+                        if joining is not None:
+                            joined = await joining
+                    assert joined.joined and joined.session_id == result.session_id
+                    assert len(worktrees) == 1
+        assert not [sql for sql in statements if "project_identities" in sql.lower()]
+        assert (
+            SqlAlchemyProjectIdentityStore(db_uri)
+            .get_identity(project_id, identity_id)
+            .active_session_id
+            is None
+        )
+        return
     if case == "stored-decode":
         from omnigent.db.db_models import SqlConversation
         from omnigent.db.utils import get_or_create_engine
 
-        await app.state.role_sessions.create(body)
+        session_id = (await app.state.role_sessions.create(body)).session_id
 
         def stored_overrides(raw: str) -> None:
             with get_or_create_engine(db_uri).begin() as connection:
@@ -719,10 +772,12 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
                     }[case]
                 )
         else:
-            made = await app.state.role_sessions.create(body)
-            again = await app.state.role_sessions.create(body)
-            assert made.created and not again.created
-            assert made.session_id == again.session_id == session_id
+            made, again = await asyncio.gather(
+                app.state.role_sessions.create(body), app.state.role_sessions.create(body)
+            )
+            assert {made.joined, again.joined} == {False, True}
+            assert made.session_id == again.session_id
+            assert conversations.get_conversation(made.session_id) is not None
     assert not [sql for sql in statements if "project_identities" in sql.lower()]
     if case == "flag-off":
         assert statements == []
@@ -731,11 +786,11 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
     if case == "stored-decode":
         stored_overrides("{}")
         retried = await app.state.role_sessions.create(body)
-        assert retried.session_id == session_id and not retried.created
+        assert retried.session_id == session_id and retried.joined
     if case.startswith("invalid"):
-        assert conversations.get_conversation(session_id) is None
+        assert conversations.list_conversations(limit=1).data == []
         fixed = body.model_copy(update={"fields": {"agent_id": IDENTITY_AGENT_ID}})
-        assert (await app.state.role_sessions.create(fixed)).session_id == session_id
+        assert (await app.state.role_sessions.create(fixed)).joined is False
 
 
 async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri: str) -> None:
@@ -762,7 +817,7 @@ async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri:
                 app.state.factory.settings.update(
                     body.project_id, actor_user_id=body.user_id, changes={"enabled": True}
                 )
-            if not reply["created"]:
+            if reply["joined"]:
                 await app.state.role_session_create.create(body)
             with recorded_statements(db_uri) as statements:
                 response = await raw.post(
@@ -771,116 +826,11 @@ async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri:
                     headers={"X-Omnigent-Plane-Token": "role-test-token", "X-Workspace-Id": "999"},
                 )
                 assert response.status_code == 200, response.text
-                assert response.json() == reply
+                assert {**response.json(), "session_id": "<allocated>"} == reply
                 assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
                 retried = await client.create(body)
-                assert retried.session_id == body.session_id and not retried.created
+                assert retried.session_id == response.json()["session_id"] and retried.joined
             assert not [sql for sql in statements if "project_identities" in sql.lower()]
-
-
-@pytest.mark.parametrize("interleaving", ["before-insert", "between-reads", "before-metadata"])
-async def test_public_create_cannot_replace_an_unfinished_role_claim(
-    client_for: Any, db_uri: str, interleaving: str
-) -> None:
-    # A real delayed HTTP crossing exposes the gap between claiming and inserting a session.
-    client = client_for("factory")
-    app = client._transport.app
-    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    internal = create_session_plane_app(app, auth=SharedTokenAuth("role-test-token"))
-    entered, release = asyncio.Event(), asyncio.Event()
-    finished, inserted = threading.Event(), threading.Event()
-    loop = asyncio.get_running_loop()
-
-    class DelayedPlane(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            entered.set()
-            await release.wait()
-            try:
-                return await httpx.ASGITransport(app=internal).handle_async_request(request)
-            finally:
-                finished.set()
-
-    app.state.role_sessions = HttpRoleSessions(token="role-test-token", transport=DelayedPlane())
-    pending = asyncio.create_task(_start(client, project_id, identity_id))
-    await asyncio.wait_for(entered.wait(), 10)
-    identity = app.state.factory.identities.get_identity(project_id, identity_id)
-    assert identity is not None and identity.active_session_id is not None
-    claimed = identity.active_session_id
-    from omnigent.db.query_context import current_query_name
-
-    def insert_after_missing_read(
-        _conn: Any, _cursor: Any, _sql: str, _parameters: Any, *_args: Any
-    ) -> None:
-        # Finish the real internal create after the missing-row query, before its result is read.
-        if not inserted.is_set() and (current_query_name() or "").endswith(
-            ".select_conversation_by_id"
-        ):
-            inserted.set()
-            loop.call_soon_threadsafe(release.set)
-            assert finished.wait(10)
-
-    if interleaving == "before-metadata":
-        from concurrent.futures import ThreadPoolExecutor
-
-        other = client_for("factory")
-        gap_responses = []
-
-        def public_after_row_commit(_session: Any) -> None:
-            if not gap_responses and (current_query_name() or "").endswith(".insert_conversation"):
-                # A separate replica enters while the claimed AP row has no filing metadata.
-                gap_responses.append(None)
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    gap_responses[0] = pool.submit(
-                        lambda: asyncio.run(
-                            other.post(
-                                "/v1/sessions",
-                                headers=HEADERS,
-                                json={
-                                    "project_id": project_id,
-                                    "project_identity_id": identity_id,
-                                },
-                            )
-                        )
-                    ).result(10)
-
-        sa.event.listen(sa.orm.Session, "after_commit", public_after_row_commit)
-        try:
-            release.set()
-            started = await pending
-        finally:
-            sa.event.remove(sa.orm.Session, "after_commit", public_after_row_commit)
-        assert started.status_code == 200, started.text
-        assert gap_responses[0].status_code == 409, gap_responses[0].text
-        assert (
-            app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
-            == claimed
-        )
-        return
-
-    if interleaving == "between-reads":
-        sa.event.listen(sa.Engine, "after_cursor_execute", insert_after_missing_read)
-    try:
-        public = await client.post(
-            "/v1/sessions",
-            headers=HEADERS,
-            json={
-                "project_id": project_id,
-                "project_identity_id": identity_id,
-            },
-        )
-    finally:
-        if interleaving == "between-reads":
-            sa.event.remove(sa.Engine, "after_cursor_execute", insert_after_missing_read)
-        release.set()
-        started = await pending
-    assert inserted.is_set() == (interleaving == "between-reads")
-    assert public.status_code == 409, public.text
-    assert started.status_code == 200, started.text
-    assert started.json()["session_id"] == claimed
-    assert (
-        app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
-        == claimed
-    )
 
 
 @pytest.mark.parametrize("changed", [None, "role", "agent", "project"])
@@ -925,7 +875,7 @@ async def test_role_claim_materializes_artifacts_before_its_transaction(
     response = await _start(client, project_id, identity_id)
     assert response.status_code == (409 if changed else 200), response.text
     assert reads
-    assert not any(name and "claim_project_identity_session" in name for name in reads)
+    assert not any(name and "prepare_project_identity_session" in name for name in reads)
     if changed:
         assert (
             app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
@@ -965,12 +915,11 @@ async def test_http_role_create_preserves_revoked_account_authority(
             with account_authority_scope(None, None):
                 return await httpx.ASGITransport(app=internal).handle_async_request(request)
 
-    session_id = uuid.uuid4().hex
     body = RoleSessionRequest(
         workspace_id=0,
         project_id=project_id,
         identity_id=identity_id,
-        session_id=session_id,
+        start_key=f"{identity_id}:none",
         user_id=ALICE,
         title="Role",
         fields={"agent_id": IDENTITY_AGENT_ID},
@@ -979,11 +928,24 @@ async def test_http_role_create_preserves_revoked_account_authority(
         with account_authority_scope(ALICE, old), pytest.raises(OmnigentError) as error:
             await plane.create(body)
         assert error.value.code == ErrorCode.UNAUTHORIZED
-        assert SqlAlchemyConversationStore(db_uri).get_conversation(session_id) is None
-        assert SqlAlchemyPermissionStore(db_uri).list_for_session(session_id)[0] == []
+        assert SqlAlchemyConversationStore(db_uri).list_conversations(limit=1).data == []
+        from omnigent.db.db_models import SqlSessionPermission
+
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    sa.select(SqlSessionPermission.conversation_id)
+                    .where(
+                        SqlSessionPermission.workspace_id == 0,
+                        SqlSessionPermission.user_id == ALICE,
+                    )
+                    .limit(1)
+                ).first()
+                is None
+            )
         with account_authority_scope(ALICE, new):
             reply = await plane.create(body)
-        assert reply.session_id == session_id and reply.created
+        assert reply.session_id and not reply.joined
 
 
 @pytest.mark.parametrize("routing", ["keyed", "unkeyed", "changed"])
@@ -1019,7 +981,7 @@ async def test_http_role_create_routes_to_the_saved_host(
             workspace_id=0,
             project_id=project_id,
             identity_id=identity_id,
-            session_id=uuid.uuid4().hex,
+            start_key=f"{identity_id}:none",
             user_id=ALICE,
             title="Role",
             fields={"agent_id": IDENTITY_AGENT_ID, "host_id": host_id, "workspace": "/work/repo"},
@@ -1040,7 +1002,7 @@ async def test_http_role_create_routes_to_the_saved_host(
         assert refusal.json()["slice_key"] is None
         async with HttpRoleSessions(token="role-test-token", transport=RoutedPlane()) as plane:
             reply = await plane.create(body)
-        assert reply.session_id == body.session_id
+        assert reply.session_id and not reply.joined
         assert (
             keys
             == {

@@ -194,7 +194,6 @@ _logger = logging.getLogger(__name__)
 
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
-_DELETE_GENERATION_LABEL_KEY = RECOVERY_LABEL_PREFIX + "delete_generation"
 _FAMILY_READ_BATCH_SIZE = 10
 _RECOVERY_LABEL_KEYS = tuple(
     RECOVERY_LABEL_PREFIX + field.name for field in fields(SessionRecovery)
@@ -1833,7 +1832,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return self._child_conversation_ids_by_parent(ap_sess, parent_conversation_ids)
 
     def _child_conversation_ids_by_parent(
-        self, ap_sess: Session, parent_conversation_ids: list[str], *, lock_rows: bool = False
+        self, ap_sess: Session, parent_conversation_ids: list[str]
     ) -> dict[str, list[str]]:
         unique_ids = list(dict.fromkeys(parent_conversation_ids))
         result: dict[str, list[str]] = {parent_id: [] for parent_id in unique_ids}
@@ -1849,8 +1848,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 desc(self._tiebreaker_col),
             )
         )
-        if lock_rows:
-            stmt = stmt.with_for_update()
         rows = ap_sess.execute(stmt).all()
         for parent_id, child_id in rows:
             if parent_id is not None:
@@ -7869,7 +7866,6 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         preserve_host_binding: str | None = None,
         run_delete_hooks: bool = True,
-        retain_id_until_cleanup: bool = False,
     ) -> bool:
         """
         Delete a conversation and all of its descendants, cleaning up
@@ -7885,10 +7881,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             e.g. ``"conv_abc123"``.
         :param preserve_host_binding: Keep the root's metadata reservation for
             same-host replacement. Creation consumes it under the host lock.
-        :param run_delete_hooks: Run post-commit hooks unless an internal create
-            rollback needs to keep its retry state.
-        :param retain_id_until_cleanup: Retain the AP key until synchronous database
-            cleanup finishes, reserving it against a cross-replica same-id retry.
+        :param run_delete_hooks: Notify lifecycle hooks unless an internal create
+            failed or lost the role's compare-and-set.
         :returns: ``True`` if the conversation existed,
             ``False`` otherwise.
         """
@@ -7896,66 +7890,26 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Omnigent-side rows (metadata/comments/policies/permissions) are cleaned up
         # second. A failure of the second transaction leaves orphaned Omnigent rows
         # for a conversation that no longer exists — an acceptable best-effort tradeoff.
-        # Internal rollback can retain the AP key until all related database cleanup commits.
         # Agent rows are never deleted here: agents outlive the sessions using them
         # and only an explicit agent removal deletes one.
 
         from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 
         notify_deleted = run_delete_hooks and bool(self._delete_hooks)
-        retain_ap_key = retain_id_until_cleanup or notify_deleted
-        generation: str | None = None
-
-        def capture_generation(session: Session) -> str | None:
-            row = session.get(
-                SqlConversation, (current_workspace_id(), conversation_id), with_for_update=True
-            )
-            if row is None:
-                return None
-            label = session.get(
-                SqlConversationLabel,
-                (current_workspace_id(), conversation_id, _DELETE_GENERATION_LABEL_KEY),
-            )
-            if label is not None:
-                return label.value
-            token = uuid.uuid4().hex
-            # Recovery labels are private, client-immutable and never copied to a fork.
-            _upsert_prepared_labels(
-                session, conversation_id, {_DELETE_GENERATION_LABEL_KEY: token}, now_epoch()
-            )
-            return token
 
         def delete_ap(
             ap_sess: Session,
-        ) -> (
-            tuple[list[str], dict[str, str], dict[str, dict[str, str]], list[DeletedConversation]]
-            | None
-        ):
-            row = ap_sess.get(
-                SqlConversation,
-                (current_workspace_id(), conversation_id),
-                with_for_update=retain_ap_key,
-            )
+        ) -> tuple[list[str], dict[str, str], dict[str, dict[str, str]]] | None:
+            row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if not row:
                 return None
-            if retain_ap_key:
-                label = ap_sess.get(
-                    SqlConversationLabel,
-                    (current_workspace_id(), conversation_id, _DELETE_GENERATION_LABEL_KEY),
-                )
-                if label is None or label.value != generation:
-                    return None
             # One query per tree level, not a recursive CTE: MySQL 8.4 fails a recursive
             # CTE with error 1146 when its temporary table has to be created on disk.
             subtree_ids = [conversation_id]
             seen_ids = {conversation_id}
             level_ids = [conversation_id]
             while level_ids:
-                children_by_parent = (
-                    self._child_conversation_ids_by_parent(ap_sess, level_ids, lock_rows=True)
-                    if retain_ap_key
-                    else self._child_conversation_ids_by_parent(ap_sess, level_ids)
-                )
+                children_by_parent = self._child_conversation_ids_by_parent(ap_sess, level_ids)
                 level_ids = [
                     child_id
                     for child_ids in children_by_parent.values()
@@ -7967,43 +7921,42 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Keep origin capture in the same snapshot as the existing subtree deletion.
             deleted_labels: dict[str, dict[str, str]] = {}
             retained_tasks: dict[str, str] = {}
-            capture_batches = (
-                batched(subtree_ids, _DELETE_METADATA_BATCH_SIZE)
-                if notify_deleted
-                else (tuple(subtree_ids),)
-            )
-            for capture_ids in capture_batches:
-                label_rows = ap_sess.execute(
-                    select(
-                        SqlConversationLabel.conversation_id,
-                        SqlConversationLabel.key,
-                        SqlConversationLabel.value,
-                    ).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id.in_(capture_ids),
-                        SqlConversationLabel.key.in_(
-                            (SCHEDULED_TASK_ORIGIN_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
+            if notify_deleted:
+                for capture_ids in batched(subtree_ids, _DELETE_METADATA_BATCH_SIZE):
+                    label_rows = ap_sess.execute(
+                        select(
+                            SqlConversationLabel.conversation_id,
+                            SqlConversationLabel.key,
+                            SqlConversationLabel.value,
+                        ).where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id.in_(capture_ids),
+                            SqlConversationLabel.key.in_(
+                                (SCHEDULED_TASK_ORIGIN_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
+                            ),
                         )
-                        if notify_deleted
-                        else SqlConversationLabel.key == SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+                    ).all()
+                    for deleted_id, key, value in label_rows:
+                        if value is not None:
+                            if key == PROJECT_IDENTITY_LABEL_KEY:
+                                deleted_labels.setdefault(deleted_id, {})[key] = value
+                            if key == SCHEDULED_TASK_ORIGIN_LABEL_KEY:
+                                retained_tasks[
+                                    continued_sandbox_host_id(value, current_workspace_id())
+                                ] = value
+            else:
+                origin_task_ids = ap_sess.scalars(
+                    select(SqlConversationLabel.value).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id.in_(subtree_ids),
+                        SqlConversationLabel.key == SCHEDULED_TASK_ORIGIN_LABEL_KEY,
                     )
                 ).all()
-                for deleted_id, key, value in label_rows:
-                    if value is not None:
-                        if notify_deleted and key == PROJECT_IDENTITY_LABEL_KEY:
-                            deleted_labels.setdefault(deleted_id, {})[key] = value
-                        if key == SCHEDULED_TASK_ORIGIN_LABEL_KEY:
-                            retained_tasks[
-                                continued_sandbox_host_id(value, current_workspace_id())
-                            ] = value
-            deleted_conversations: list[DeletedConversation] = []
-            if retain_ap_key:
-                # AP first, then metadata: create takes these locks in the same order.
-                shared_session = ap_sess if self._conv_engine is self._engine else None
-                deleted_conversations = cleanup_metadata(
-                    subtree_ids, retained_tasks, deleted_labels, shared_session
-                )
-                self._delete_session_journals(subtree_ids, session=shared_session)
+                retained_tasks = {
+                    continued_sandbox_host_id(task_id, current_workspace_id()): task_id
+                    for task_id in origin_task_ids
+                    if task_id is not None
+                }
             delete_fts_by_conversation_ids(ap_sess, list(subtree_ids))
             ap_sess.execute(
                 delete(SqlConversationItem).where(
@@ -8025,7 +7978,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
             ap_sess.delete(row)
-            return subtree_ids, retained_tasks, deleted_labels, deleted_conversations
+            return subtree_ids, retained_tasks, deleted_labels
 
         def delete_metadata(
             session: Session,
@@ -8137,33 +8090,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             subtree_ids: list[str],
             retained_tasks: dict[str, str],
             deleted_labels: dict[str, dict[str, str]],
-            shared_session: Session | None = None,
         ) -> list[DeletedConversation]:
             deleted_conversations: list[DeletedConversation] = []
             for batch_ids in batched(subtree_ids, _DELETE_METADATA_BATCH_SIZE):
-                if shared_session is not None:
-                    deleted_conversations.extend(
-                        delete_metadata(shared_session, batch_ids, retained_tasks, deleted_labels)
+                deleted_conversations.extend(
+                    run_write_transaction(
+                        self._session_immediate,
+                        "delete_conversation_metadata",
+                        lambda session, batch=batch_ids: delete_metadata(
+                            session, batch, retained_tasks, deleted_labels
+                        ),
                     )
-                else:
-                    deleted_conversations.extend(
-                        run_write_transaction(
-                            self._session_immediate,
-                            "delete_conversation_metadata",
-                            lambda session, batch=batch_ids: delete_metadata(
-                                session, batch, retained_tasks, deleted_labels
-                            ),
-                        )
-                    )
+                )
             return deleted_conversations
 
-        if retain_ap_key:
-            generation = run_write_transaction(
-                self._conv_session_immediate, "capture_delete_generation", capture_generation
-            )
-            if generation is None:
-                return False
-        # A retry keeps targeting this generation even after split metadata commits.
         ap_result = run_write_transaction(
             self._conv_session_immediate,
             "delete_conversation_rows",
@@ -8171,28 +8111,20 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if ap_result is None:
             return False
-        subtree_ids, retained_tasks, deleted_labels, deleted_conversations = ap_result
-        if not retain_ap_key:
-            deleted_conversations = cleanup_metadata(subtree_ids, retained_tasks, deleted_labels)
-            self._delete_session_journals(subtree_ids)
+        subtree_ids, retained_tasks, deleted_labels = ap_result
+        deleted_conversations = cleanup_metadata(subtree_ids, retained_tasks, deleted_labels)
+        self._delete_session_journals(subtree_ids)
         if notify_deleted:
             await asyncio.to_thread(self._notify_deleted, tuple(deleted_conversations))
 
         return True
 
-    def _delete_session_journals(
-        self, conversation_ids: list[str], *, session: Session | None = None
-    ) -> None:
-        """Delete journals in bounded statements, optionally in the undo transaction.
+    def _delete_session_journals(self, conversation_ids: list[str]) -> None:
+        """Delete journals in bounded transactions.
 
         Heads go first, so an append racing the deletion finds its session gone.
         """
         for batch_ids in batched(conversation_ids, _DELETE_METADATA_BATCH_SIZE):
-            if session is not None:
-                delete_journal_heads(session, batch_ids)
-                while delete_journal_entries_batch(session, batch_ids) == JOURNAL_DELETE_BATCH:
-                    pass
-                continue
             run_write_transaction(
                 self._session_immediate,
                 "delete_session_journal_heads",

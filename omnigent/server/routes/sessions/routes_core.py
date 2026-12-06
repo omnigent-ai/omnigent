@@ -1006,9 +1006,7 @@ def register_core_routes(
         if run_delete_hooks:
             await conversation_store.delete_conversation(session_id)
         else:
-            await conversation_store.delete_conversation(
-                session_id, run_delete_hooks=False, retain_id_until_cleanup=True
-            )
+            await conversation_store.delete_conversation(session_id, run_delete_hooks=False)
 
     async def _undo_unreturned_create(unreturned: _UnreturnedCreate) -> None:
         """Undo what a failed create made: its runner session, session and worktree.

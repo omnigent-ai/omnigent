@@ -124,7 +124,7 @@ class HttpTurnDelivery(_HttpPlaneClient):
 
 
 class HttpRoleSessions(_HttpPlaneClient):
-    """Create the claimed session, preserving its id across bounded retries."""
+    """Start a role session, preserving its join key across bounded retries."""
 
     _timeout = 15.0
 
@@ -196,8 +196,6 @@ class HttpRoleSessions(_HttpPlaneClient):
                         try:
                             reply = RoleSessionReply.model_validate(response.json())
                         except ValueError:
-                            break
-                        if reply.session_id != request.session_id:
                             break
                         return reply
                     if response.status_code == 503 and attempt == 0:

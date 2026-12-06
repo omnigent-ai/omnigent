@@ -63,14 +63,14 @@ class RoleSessionAuthority(BaseModel):
 
 
 class RoleSessionRequest(BaseModel):
-    """A role start whose settings and session id the project plane selected."""
+    """A role start whose settings and retry key the project plane selected."""
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     workspace_id: int
     project_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     identity_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    session_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    start_key: str = Field(min_length=1, max_length=512)
     user_id: str | None
     title: str
     fields: dict[str, Any] = Field(default_factory=dict)
@@ -84,7 +84,7 @@ class RoleSessionReply(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     session_id: str
-    created: bool
+    joined: bool
 
 
 class RoleSessions(Protocol):
