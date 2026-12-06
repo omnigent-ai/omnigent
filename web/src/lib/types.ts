@@ -362,6 +362,12 @@ export interface Session {
    * {@link status} is ``"waiting"``. Absent otherwise.
    */
   backgroundAgents?: BackgroundTaskInfo[];
+  /**
+   * Why a running session's agent is parked on a terminal prompt, e.g.
+   * ``"permission prompt"``; ``null`` when it is not parked. Absent on older
+   * servers that do not report it.
+   */
+  blockedOn?: string | null;
   createdAt: number;
   /** Unix seconds of the last persisted change (the sidebar's sort key); absent on older servers. */
   updatedAt?: number | null;
