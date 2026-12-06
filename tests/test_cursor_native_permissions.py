@@ -6,13 +6,15 @@ HTTP boundaries faked:
 * **Transcript detection** — reading pending tool calls out of the chat
   ``store.db`` (incl. binary checkpoint frames), suppressing resolved/auto-run
   calls, and the stable elicitation-id format.
-* **Supervisor** — surfacing a settled pending call, the debounce that drops
-  auto-approved calls, the TUI-resolved release, and the yolo auto-accept path
+* **Supervisor** — surfacing a settled pending call only while cursor shows
+  its gate, the debounce that drops auto-approved calls, the TUI-resolved
+  release, and the yolo auto-accept path
   that sends ``y`` without parking a web card — including every way that path
   refuses to type (no gate on screen, dead pane, undelivered keystroke, retry
   budget spent), suppressing stale markers and surfacing real failures.
 * **Verdict delivery** — ``_run_one_approval`` (park → verdict → keystroke,
-  incl. the reject → reason-prompt → Enter two-step) and ``_run_one_question``
+  incl. the reject → reason-prompt → Enter two-step, sent only to a visible
+  gate) and ``_run_one_question``
   (AskQuestion form → picker keystrokes).
 * **Bridge helpers** — ``capture_cursor_pane`` / ``send_cursor_pane_keys`` with
   the tmux primitives monkeypatched.
@@ -86,7 +88,7 @@ async def test_run_one_approval_posts_then_sends_verdict_keystroke(
 
     The hook POST always carries the renderable fields; a keystroke is sent ONLY
     for a concrete accept (``accept_key``) or decline/cancel (``decline_key`` +
-    ``Enter`` to submit the empty rejection reason) verdict — an empty 2xx
+    ``Enter`` once the rejection-reason prompt opens) verdict — an empty 2xx
     (answered in the TUI / timeout), a rejection, a non-JSON body, or an unknown
     action sends nothing.
     """
@@ -99,6 +101,14 @@ async def test_run_one_approval_posts_then_sends_verdict_keystroke(
     )
     sent: list[tuple[Path, tuple[str, ...]]] = []
     monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda d, *keys: sent.append((d, keys)))
+    monkeypatch.setattr(
+        cnp,
+        "capture_cursor_pane",
+        lambda _bridge: (
+            _REJECTION_REASON_PANE if (tmp_path, ("Escape",)) in sent else _ACCEPT_PANE
+        ),
+    )
+    monkeypatch.setattr(cnp, "_POLL_INTERVAL_S", 0.0)
     client = _QueueClient([response])
 
     await cnp._run_one_approval(
@@ -373,6 +383,7 @@ async def test_supervise_transcript_parks_new_call_then_releases_on_resolve(
     monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", lambda _s: list(pending_now))
     # Keystroke + park boundaries faked.
     monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda *_a, **_k: None)
+    monkeypatch.setattr(cnp, "capture_cursor_pane", lambda _bridge: _ACCEPT_PANE)
 
     class _Resp:
         status_code = 200
@@ -451,6 +462,7 @@ async def test_supervise_transcript_parks_call_in_cold_resumed_chat(
     assert cnf.preseed_resume_state(bridge_dir, workspace, "chat_resumed", launch_epoch_ms)
     # Recency-filtered discovery alone cannot see the resumed chat.
     assert cnf._discover_store(workspace, launch_epoch_ms) is None
+    monkeypatch.setattr(cnp, "capture_cursor_pane", lambda _bridge: _ACCEPT_PANE)
 
     posts: list[tuple[str, dict]] = []
     parked = asyncio.Event()
@@ -510,6 +522,7 @@ async def test_supervise_transcript_debounces_autoapproved_call(
     (tmp_path / "store.db").write_bytes(b"")
     monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", lambda _s: list(pending_now))
     monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda *_a, **_k: None)
+    monkeypatch.setattr(cnp, "capture_cursor_pane", lambda _bridge: _ACCEPT_PANE)
 
     class _Resp:
         status_code = 200
@@ -595,11 +608,24 @@ _ACCEPT_PANE = (
 # A live pane with no gate on screen — the stale-marker case, where a keystroke
 # would land in cursor's composer instead of answering anything.
 _IDLE_PANE = "  ~/ws\n  Ask me anything…\n"
+# The sub-prompt cursor opens after Escape on a tool gate, e.g. the server's decline interrupt.
+_REJECTION_REASON_PANE = (
+    " $  docker pull example in .\n Reason for rejection (Enter to submit, Esc to cancel)\n"
+)
 
 _SHELL_CALL = CursorPendingToolCall(
     tool_call_id="call_shell\nfc",
     tool_name="Shell",
     args={"command": "docker pull example"},
+)
+_DOCKER_CALL = CursorPendingToolCall(
+    tool_call_id="call_docker\nfc", tool_name="Shell", args={"command": "docker pull"}
+)
+_NPM_CALL = CursorPendingToolCall(
+    tool_call_id="call_npm\nfc", tool_name="Shell", args={"command": "npm test"}
+)
+_GREP_CALL = CursorPendingToolCall(
+    tool_call_id="call_grep\nfc", tool_name="Grep", args={"pattern": "TODO"}
 )
 
 
@@ -837,22 +863,35 @@ async def test_yolo_auto_accept_capture_gap_preserves_retry_deadline(
     assert keys_sent == [("y",)] * (2 if expected is cnp._YoloAccept.SENT else 1)
 
 
-async def test_supervise_transcript_yolo_never_types_when_no_prompt_on_screen(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("auto_accept_approvals", "pane"),
+    [
+        pytest.param(True, _IDLE_PANE, id="yolo"),
+        pytest.param(False, _IDLE_PANE, id="interactive"),
+        pytest.param(False, None, id="interactive-dead-pane"),
+    ],
+)
+async def test_supervise_transcript_never_types_or_surfaces_without_prompt_on_screen(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    auto_accept_approvals: bool,
+    pane: str | None,
 ) -> None:
     """A pending marker with no gate rendered produces no keys or cards.
 
-    This is the stale-marker case the feature exists for. ``tmux send-keys y``
-    against an idle pane types a literal ``y`` into cursor's composer, which
-    then prepends itself to whatever the user types next — so the accept only
-    fires while cursor is actually advertising its accept key.
+    Stale markers, and every in-flight call on newer cursor-agent builds, look
+    gated in the store while cursor runs them without asking. A card there is a
+    false approval, and ``tmux send-keys y`` types a literal ``y`` into cursor's
+    composer — so both need cursor to be advertising its accept key.
     """
     monkeypatch.setattr(cnp, "_YOLO_ACCEPT_RETRY_S", 0.0)
     posts, keys_sent = _install_supervisor_fakes(
-        monkeypatch, tmp_path, pending=[_SHELL_CALL], pane=_IDLE_PANE
+        monkeypatch, tmp_path, pending=[_SHELL_CALL], pane=pane
     )
 
-    task = _start_supervisor(tmp_path, session_id="conv_yolo_idle", auto_accept_approvals=True)
+    task = _start_supervisor(
+        tmp_path, session_id="conv_idle", auto_accept_approvals=auto_accept_approvals
+    )
     await asyncio.sleep(0.1)
     await _stop(task)
 
@@ -910,24 +949,129 @@ async def test_supervise_transcript_without_yolo_never_auto_accepts(
 ) -> None:
     """Without the yolo stance a gate is only ever mirrored, never answered.
 
-    Even with cursor's accept prompt on screen, the default launch must not
-    send a verdict of its own initiative — the card is the only channel.
+    The card waits for cursor to render the gate. Even with cursor's accept
+    prompt on screen, the default launch must not send a verdict of its own
+    initiative — the card is the only channel.
     """
+    panes = [_IDLE_PANE]
+    captured: list[str] = []
     posts, keys_sent = _install_supervisor_fakes(
-        monkeypatch, tmp_path, pending=[_SHELL_CALL], pane=_ACCEPT_PANE
+        monkeypatch, tmp_path, pending=[_SHELL_CALL], pane=_IDLE_PANE
     )
 
+    def _capture(_bridge: Path) -> str:
+        captured.append(panes[-1])
+        return panes[-1]
+
+    monkeypatch.setattr(cnp, "capture_cursor_pane", _capture)
+
     task = _start_supervisor(tmp_path, session_id="conv_plain", auto_accept_approvals=False)
+    assert await _wait_for(lambda: len(captured) >= 2)
+    assert _hook_posts(posts) == []
+    panes.append(_ACCEPT_PANE)
     assert await _wait_for(lambda: bool(_hook_posts(posts)))
     await _stop(task)
 
     assert keys_sent == []
 
 
-async def test_supervise_transcript_yolo_still_parks_askquestion(
+def _count_polls(monkeypatch: pytest.MonkeyPatch) -> list[None]:
+    """Record one entry per supervisor store poll."""
+    polls: list[None] = []
+    original_read = cnp.read_cursor_pending_tool_calls
+
+    def _read(store: Path) -> list[CursorPendingToolCall]:
+        polls.append(None)
+        return original_read(store)
+
+    monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", _read)
+    return polls
+
+
+def _park_cards(monkeypatch: pytest.MonkeyPatch, posts: list[tuple[str, dict]]) -> None:
+    """Keep every surfaced card open, as the server does until the user answers."""
+
+    class _ParkingClient:
+        async def post(self, url: str, json: dict | None = None, **_k):
+            posts.append((url, json or {}))
+            if "hooks/cursor-permission-request" in url:
+                await asyncio.Event().wait()
+            return httpx.Response(200, json={})
+
+    monkeypatch.setattr(cnp.httpx, "AsyncClient", lambda **_k: _FakeAsyncCM(_ParkingClient()))
+
+
+@pytest.mark.parametrize(
+    ("pending", "expected_previews"),
+    [
+        pytest.param([_GREP_CALL, _SHELL_CALL], ["docker pull example"], id="gate-names-call"),
+        pytest.param([_GREP_CALL, _NPM_CALL], [], id="gate-names-no-call"),
+        pytest.param([_SHELL_CALL, _DOCKER_CALL], [], id="gate-names-several-calls"),
+    ],
+)
+async def test_supervise_transcript_without_yolo_ties_card_to_gate_on_screen(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pending: list[CursorPendingToolCall],
+    expected_previews: list[str],
+) -> None:
+    """With several calls pending, the card goes only to the call the gate names."""
+    posts, keys_sent = _install_supervisor_fakes(
+        monkeypatch, tmp_path, pending=pending, pane=_ACCEPT_PANE
+    )
+    _park_cards(monkeypatch, posts)
+    polls = _count_polls(monkeypatch)
+
+    task = _start_supervisor(tmp_path, session_id="conv_attrib", auto_accept_approvals=False)
+    assert await _wait_for(lambda: len(polls) >= 5)
+    await _stop(task)
+
+    assert [body["content_preview"] for _url, body in _hook_posts(posts)] == expected_previews
+    assert keys_sent == []
+
+
+async def test_supervise_transcript_without_yolo_surfaces_one_card_at_a_time(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """AskQuestion still mirrors under yolo — that is deliberate human input."""
+    """A second gate waits until the open card's call leaves the store."""
+    pending = [_SHELL_CALL]
+    posts, keys_sent = _install_supervisor_fakes(
+        monkeypatch, tmp_path, pending=pending, pane=_ACCEPT_PANE
+    )
+    _park_cards(monkeypatch, posts)
+    polls = _count_polls(monkeypatch)
+
+    task = _start_supervisor(tmp_path, session_id="conv_parallel", auto_accept_approvals=False)
+    assert await _wait_for(lambda: bool(_hook_posts(posts)))
+    pending.append(_NPM_CALL)
+    monkeypatch.setattr(
+        cnp,
+        "capture_cursor_pane",
+        lambda _bridge: _ACCEPT_PANE.replace("docker pull example", "npm test"),
+    )
+    polls_at_second_gate = len(polls)
+    assert await _wait_for(lambda: len(polls) >= polls_at_second_gate + 3)
+    assert len(_hook_posts(posts)) == 1, posts
+
+    pending.remove(_SHELL_CALL)
+    assert await _wait_for(lambda: len(_hook_posts(posts)) == 2)
+    await _stop(task)
+
+    assert [body["content_preview"] for _url, body in _hook_posts(posts)] == [
+        "docker pull example",
+        "npm test",
+    ]
+    assert [body["type"] for url, body in posts if url.endswith("/events")] == [
+        "external_elicitation_resolved"
+    ]
+    assert keys_sent == []
+
+
+@pytest.mark.parametrize("auto_accept_approvals", [True, False], ids=["yolo", "interactive"])
+async def test_supervise_transcript_parks_askquestion_without_accept_hint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, auto_accept_approvals: bool
+) -> None:
+    """AskQuestion always mirrors: its picker has no accept hint and needs a human."""
     question_call = CursorPendingToolCall(
         tool_call_id="call_q\nfc",
         tool_name="AskQuestion",
@@ -943,10 +1087,12 @@ async def test_supervise_transcript_yolo_still_parks_askquestion(
         },
     )
     posts, keys_sent = _install_supervisor_fakes(
-        monkeypatch, tmp_path, pending=[question_call], pane=_ACCEPT_PANE
+        monkeypatch, tmp_path, pending=[question_call], pane=_IDLE_PANE
     )
 
-    task = _start_supervisor(tmp_path, session_id="conv_yolo_q", auto_accept_approvals=True)
+    task = _start_supervisor(
+        tmp_path, session_id="conv_question", auto_accept_approvals=auto_accept_approvals
+    )
     assert await _wait_for(lambda: bool(_hook_posts(posts)))
     await _stop(task)
 
@@ -968,6 +1114,65 @@ async def test_supervise_transcript_yolo_still_parks_askquestion(
 def test_pane_shows_accept_prompt(pane: str, expected: bool) -> None:
     """Only cursor's parenthesised accept hint counts as a gate on screen."""
     assert cnp._pane_shows_accept_prompt(pane) is expected
+
+
+@pytest.mark.parametrize(
+    ("action", "panes", "expected_keys"),
+    [
+        pytest.param("accept", [_IDLE_PANE], [], id="accept-after-gate-closed"),
+        pytest.param("decline", [_IDLE_PANE], [], id="decline-after-gate-closed"),
+        pytest.param("accept", [None], [], id="accept-dead-pane"),
+        pytest.param("accept", ["", _ACCEPT_PANE], ["y"], id="accept-after-capture-gap"),
+        pytest.param("accept", [_IDLE_PANE, _ACCEPT_PANE], ["y"], id="accept-after-redraw"),
+        pytest.param("accept", [""], [], id="accept-blank-pane"),
+        pytest.param(
+            "decline", [_REJECTION_REASON_PANE], ["Enter"], id="decline-after-server-interrupt"
+        ),
+        pytest.param(
+            "decline",
+            [_ACCEPT_PANE, _REJECTION_REASON_PANE],
+            ["Enter"],
+            id="decline-before-interrupt-redraw",
+        ),
+        pytest.param(
+            "decline", [_ACCEPT_PANE], ["Escape"], id="decline-reason-prompt-never-opens"
+        ),
+        pytest.param(
+            "cancel", [_REJECTION_REASON_PANE], ["Enter"], id="cancel-on-rejection-reason"
+        ),
+        pytest.param("accept", [_REJECTION_REASON_PANE], [], id="accept-on-rejection-reason"),
+    ],
+)
+async def test_run_one_approval_sends_verdict_only_to_visible_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    action: str,
+    panes: list[str | None],
+    expected_keys: list[str],
+) -> None:
+    """A web verdict is typed only while cursor still shows the gate it answers."""
+    sent: list[tuple[str, ...]] = []
+    captures: list[str | None] = []
+    remaining = list(panes)
+    monkeypatch.setattr(cnp, "send_cursor_pane_keys", lambda _d, *keys: sent.append(keys))
+
+    def _capture(_bridge: Path) -> str | None:
+        captures.append(remaining.pop(0) if len(remaining) > 1 else remaining[0])
+        return captures[-1]
+
+    monkeypatch.setattr(cnp, "capture_cursor_pane", _capture)
+    monkeypatch.setattr(cnp, "_POLL_INTERVAL_S", 0.0)
+
+    await cnp._run_one_approval(
+        _QueueClient([httpx.Response(200, json={"action": action})]),  # type: ignore[arg-type]
+        session_id="conv_gone",
+        bridge_dir=tmp_path,
+        prompt=cnp._prompt_from_pending(_SHELL_CALL),
+        elicitation_id="elic_gone",
+    )
+
+    assert sent == [(key,) for key in expected_keys]
+    assert len(captures) <= 3 * cnp._VERDICT_CAPTURE_ATTEMPTS
 
 
 async def test_send_cursor_keys_reports_undelivered_keystroke(
