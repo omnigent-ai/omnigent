@@ -8,6 +8,7 @@ import base64
 import binascii
 import contextlib
 import json
+import re
 import time
 import uuid
 from typing import TYPE_CHECKING, Any, Literal
@@ -247,11 +248,10 @@ def read_snapshot(
 
 def _staging_session(runtime: "FactoryRuntime", session_id: str, *, activity: bool) -> str:
     # Preserve existing keys; activity and link rows leave 53 and 60 bytes.
-    if len(session_id) > (53 if activity else 60):
-        stored = runtime._session_ids().to_stored(session_id)
-        if stored is not None:
-            return f"i:{stored}"
-    return session_id
+    if len(session_id) <= (53 if activity else 60) and re.fullmatch(r"[0-9A-Za-z_-]+", session_id):
+        return session_id
+    stored = runtime._session_ids().to_stored(session_id)
+    return f"i:{stored}" if stored is not None else session_id
 
 
 class SnapshotRefreshConflict(BetaStoreError):
@@ -648,7 +648,7 @@ class BuildStep:
                     )
                     role = api_identity_id(stored_role) if stored_role is not None else None
                     skipped_before = dict(self.state.skips)
-                    weights = self.weights(root, int(day))
+                    weights = self.weights(root, int(day)) if session is not None else {}
                     shares = {}
                     if weights:
                         total = sum(weights.values())
@@ -1145,7 +1145,13 @@ def refresh_snapshot(
                     progress["progress"]["phase"] = "cleanup"
                     return progress
                 victim = min(
-                    valid_heads, key=lambda head: (head.payload.get("as_of", 0), head.key)
+                    valid_heads,
+                    key=lambda head: (
+                        served.as_of
+                        if (served := _finished_head(head.payload, int(head.key))) is not None
+                        else 0,
+                        head.key,
+                    ),
                 )
                 protector = next(head for head in valid_heads if head.key != victim.key)
                 queued = _cleanup_generations(protector.payload)

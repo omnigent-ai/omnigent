@@ -205,16 +205,26 @@ def _tickets(
                 )
             except BetaCapError as exc:
                 raise KpiHistoryLimitError() from exc
-            # Only complete histories are reusable. The current ticket inventory
-            # invalidates them as soon as another committed event is appended.
-            if len(events) == ticket.next_event_position and skipped["ticket_events"] == before:
-                weight = _history_size(events)
-                if weight <= HISTORY_CACHE_BYTES:
-                    _ticket_history_cache[key] = (weight, events)
         elif len(events) > remaining:
             raise KpiHistoryLimitError()
-        remaining -= len(events) + skipped["ticket_events"] - before
-        histories[ticket.id] = events
+        unreadable = skipped["ticket_events"] - before
+        committed = {
+            event.position for event in events if event.position < ticket.next_event_position
+        }
+        missing = ticket.next_event_position - len(committed)
+        # Later appends need not match the inventory count, but every known
+        # committed position must be present or reported unreadable.
+        histories[ticket.id] = [] if missing > unreadable else events
+        if (
+            cached is None
+            and not missing
+            and not unreadable
+            and len(events) == ticket.next_event_position
+        ):
+            weight = _history_size(events)
+            if weight <= HISTORY_CACHE_BYTES:
+                _ticket_history_cache[key] = (weight, events)
+        remaining -= len(events) + unreadable
     return tickets, histories
 
 

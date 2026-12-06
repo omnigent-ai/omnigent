@@ -916,8 +916,14 @@ def test_missing_or_foreign_sessions_stay_unattributed(
     runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = runtime.conversation_store.create_conversation(
-        project_id=uuid.uuid4().hex, labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
+        project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
     )
+    child = runtime.conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, project_id=project
+    )
+    ticket(runtime, project, monkeypatch, [(TODAY * DAY, OPEN)], session=child.id)
+    assert runtime.conversation_store.set_conversation_project(root.id, uuid.uuid4().hex)
+    assert runtime.conversation_store.get_conversation(child.id).project_id == project
     runtime.beta.add_to_totals(
         project,
         "cost_day",
@@ -1127,22 +1133,30 @@ def test_unreadable_rows_still_consume_the_source_budget(
     assert skipped == {"records": 3}
 
 
-@pytest.mark.parametrize("fault", ["missing", "unreadable"])
+@pytest.mark.parametrize("fault", ["missing", "interior", "unreadable", "concurrent"])
 def test_incomplete_ticket_history_does_not_hide_other_tickets(
     runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
-    moves = [((TODAY - 2) * DAY, OPEN), ((TODAY - 1) * DAY, DONE)]
+    moves = [
+        ((TODAY - 2) * DAY, OPEN),
+        ((TODAY - 1) * DAY, DONE),
+        ((TODAY - 1) * DAY + 3600, OPEN),
+    ]
     damaged = ticket(runtime, project, monkeypatch, moves)
     ticket(runtime, project, monkeypatch, moves)
     if fault == "unreadable":
         runtime.tickets.append_event(
             project, damaged, kind="comment", actor=EventActor(), payload={"text": "Activity"}
         )
-    define(runtime, project, "tickets_shipped")
+    define(runtime, project, "tickets_shipped", "rework_tickets")
     read = runtime.tickets.list_events
     damaged_reads = []
 
     def missing_history(project_id: str, ticket_id: str, **kwargs: Any) -> Any:
+        if ticket_id == damaged and fault == "concurrent":
+            runtime.tickets.append_event(
+                project, damaged, kind="comment", actor=EventActor(), payload={"text": "Activity"}
+            )
         page = read(project_id, ticket_id, **kwargs)
         if ticket_id != damaged:
             return page
@@ -1150,16 +1164,23 @@ def test_incomplete_ticket_history_does_not_hide_other_tickets(
         if fault == "missing":
             # An explicitly incomplete core ticket page has no beta unreadable count.
             return replace(page, items=[])
+        if fault == "interior":
+            return replace(page, items=[event for event in page.items if event.position != 1])
+        if fault == "concurrent":
+            return page
         # Drop a damaged comment while preserving the complete stage history.
         return SimpleNamespace(items=page.items[:-1], next_cursor=page.next_cursor, unreadable=1)
 
     monkeypatch.setattr(runtime.tickets, "list_events", missing_history)
     for _ in range(2):
         result = values(runtime, project, now=NOW)
-        assert result["kpis"][0]["value"] == (1 if fault == "missing" else 2)
-        assert result["partial"] is True and result["skipped"] == 1
-        source = "ticket_history" if fault == "missing" else "ticket_events"
-        assert result["skipped_by_source"] == {source: 1}
+        assert [row["value"] for row in result["kpis"]] == (
+            [1, 1] if fault in {"missing", "interior"} else [2, 2]
+        )
+        assert result["partial"] is (fault != "concurrent")
+        source = "ticket_history" if fault in {"missing", "interior"} else "ticket_events"
+        assert result["skipped"] == (0 if fault == "concurrent" else 1)
+        assert result["skipped_by_source"] == ({} if fault == "concurrent" else {source: 1})
     assert damaged_reads == [damaged, damaged]
 
 
@@ -1732,6 +1753,39 @@ def test_snapshot_refresh_pages_and_cleanup(
             assert tail["items"] == mixed["items"] and tail["page_skipped"] == 0
             assert tail["total_micros"] == 33 and tail["next_cursor"] is None
         runtime.beta.put_doc(project, snapshots.ROWS_KIND, damaged.key, damaged.payload)
+        malformed_key = f"{old_generation}:{code}:".encode() + b"\x00\xff"
+        with runtime.beta._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlBetaFactoryDoc)
+                .where(
+                    SqlBetaFactoryDoc.workspace_id == current_workspace_id(),
+                    SqlBetaFactoryDoc.project_id == project,
+                    SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[snapshots.ROWS_KIND].code,
+                    SqlBetaFactoryDoc.doc_key == damaged.key.encode(),
+                )
+                .values(doc_key=malformed_key)
+            )
+        empty = snapshots.read_snapshot(runtime, project, dimension=dimension, days=1, limit=1)
+        assert empty["items"] == [] and empty["partial"] and empty["page_skipped"] == 1
+        assert empty["next_cursor"] is not None
+        assert json.loads(base64.urlsafe_b64decode(empty["next_cursor"]))[0] == 2
+        tail = snapshots.read_snapshot(
+            runtime, project, dimension=dimension, days=1, limit=1, after=empty["next_cursor"]
+        )
+        assert tail["items"] == mixed["items"] and tail["page_skipped"] == 0
+        assert tail["next_cursor"] is None
+        assert empty["total_micros"] == tail["total_micros"] == 33
+        with runtime.beta._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlBetaFactoryDoc)
+                .where(
+                    SqlBetaFactoryDoc.workspace_id == current_workspace_id(),
+                    SqlBetaFactoryDoc.project_id == project,
+                    SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[snapshots.ROWS_KIND].code,
+                    SqlBetaFactoryDoc.doc_key == malformed_key,
+                )
+                .values(doc_key=damaged.key.encode())
+            )
     assert runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1") == served_head
 
     # The next refresh drains staging before starting a new generation.
@@ -2084,16 +2138,31 @@ def test_snapshot_cap_abandons_only_the_building_generation(
         ).raw_keys
 
 
+@pytest.mark.parametrize("malformed_timestamp", [False, True])
 def test_snapshot_fourth_window_evicts_the_oldest(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    malformed_timestamp: bool,
 ) -> None:
     from omnigent.factory.beta import attribution_snapshot as snapshots
 
     _snapshot_sources(runtime, project, monkeypatch)
     # Three window heads are retained. A fourth durably queues the oldest
     # before evicting it, and cleans that generation before building new rows.
-    for days in (1, 2, 3, 4):
+    for days in (1, 2, 3):
         assert build_attribution(runtime, project, days=days, now=NOW)["total_micros"] == 33
+    if malformed_timestamp:
+        saved = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1")
+        assert saved is not None
+        runtime.beta.put_doc(
+            project,
+            snapshots.HEAD_KIND,
+            "1",
+            {key: value for key, value in saved.payload.items() if key != "generation"}
+            | {"building": False, "as_of": "invalid"},
+        )
+    assert build_attribution(runtime, project, days=4, now=NOW)["total_micros"] == 33
     heads = runtime.beta.list_docs(project, "spend_attribution_head", limit=3)
     assert {row.key for row in heads.items} == {"2", "3", "4"}
     with pytest.raises(snapshots.SnapshotUnavailable):

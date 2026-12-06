@@ -26,18 +26,20 @@ OWNER = "owner@example.com"
 
 
 class DecimalSessionIds:
-    """Session ids that are decimal numbers, stored as their 16 bytes."""
+    """Decimal session ids with public padding or a prefix, stored as 16 bytes."""
 
-    def __init__(self, public_width: int = 0) -> None:
+    def __init__(self, public_width: int = 0, public_prefix: str = "") -> None:
         self.public_width = public_width
+        self.public_prefix = public_prefix
 
     def to_stored(self, session_id: str | None) -> str | None:
+        session_id = session_id.removeprefix(self.public_prefix) if session_id else None
         if not session_id or not session_id.isdigit() or int(session_id) >= 1 << 128:
             return None
         return f"{int(session_id):032x}"
 
     def to_public(self, stored: str) -> str:
-        return str(int(stored, 16)).zfill(self.public_width)
+        return self.public_prefix + str(int(stored, 16)).zfill(self.public_width)
 
 
 DECIMAL = DecimalSessionIds()
@@ -158,9 +160,11 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(
     assert identities.get_identity(project_id, made.id).active_session_id is None
 
 
-@pytest.mark.parametrize("public_width", [0, 53, 54, 60, 61, 64])
+@pytest.mark.parametrize(
+    "public_width,public_prefix", [(width, "") for width in (0, 53, 54, 60, 61, 64)] + [(0, ".")]
+)
 def test_attribution_preserves_deployment_session_id_widths(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, public_width: int
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, public_width: int, public_prefix: str
 ) -> None:
     """Attribution's composite keys must retain deployment ids across their size boundaries."""
     import time
@@ -173,7 +177,7 @@ def test_attribution_preserves_deployment_session_id_widths(
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 
-    codec = DecimalSessionIds(public_width)
+    codec = DecimalSessionIds(public_width, public_prefix)
     project_id = _project(db_uri)
     tickets = SqlAlchemyProjectTicketStore(db_uri, session_ids=codec)
     made = SqlAlchemyProjectIdentityStore(db_uri, session_ids=codec).create_identity(
@@ -227,12 +231,14 @@ def test_attribution_preserves_deployment_session_id_widths(
         tickets.link_session(project_id, fallback.id, "3")
         monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: yesterday + 60)
         tickets.link_session(project_id, fallback.id, "17")
-        runtime.beta.add_to_totals(
-            project_id, "cost_day", {total_key(day_of(yesterday), root.id): 11}, field="micros"
-        )
-        runtime.beta.add_to_totals(
-            project_id, "cost_day", {total_key(day_of(now), root.id): 17}, field="micros"
-        )
+        # Non-raw public spellings can occur in ticket activity without cost rows.
+        if not public_prefix:
+            runtime.beta.add_to_totals(
+                project_id, "cost_day", {total_key(day_of(yesterday), root.id): 11}, field="micros"
+            )
+            runtime.beta.add_to_totals(
+                project_id, "cost_day", {total_key(day_of(now), root.id): 17}, field="micros"
+            )
         for _ in range(100):
             result = attribution_snapshot.refresh_snapshot(runtime, project_id, days=2, now=now)
             if result["complete"]:
@@ -240,8 +246,12 @@ def test_attribution_preserves_deployment_session_id_widths(
         else:
             pytest.fail("The decimal-id attribution build did not finish")
         generation = result["generation"]
-        activity_token = root_id if public_width <= 53 else "i:" + "0" * 30 + "2a"
-        link_token = root_id if public_width <= 60 else "i:" + "0" * 30 + "2a"
+        activity_token = (
+            root_id if not public_prefix and public_width <= 53 else "i:" + "0" * 30 + "2a"
+        )
+        link_token = (
+            root_id if not public_prefix and public_width <= 60 else "i:" + "0" * 30 + "2a"
+        )
         activity_rows = runtime.beta.list_docs(
             project_id, attribution_snapshot.ROWS_KIND, prefix=f"{generation}:a:"
         ).items
@@ -252,16 +262,17 @@ def test_attribution_preserves_deployment_session_id_widths(
             project_id, attribution_snapshot.ROWS_KIND, prefix=f"{generation}:l:"
         ).items
         assert f"{generation}:l:{link_token}:{fallback.id}" in {row.key for row in link_rows}
-        assert result["total_micros"] == 28
+        assert result["total_micros"] == (0 if public_prefix else 28)
         roles = attribution_snapshot.read_snapshot(runtime, project_id, dimension="role", days=2)
-        assert roles["items"] == [{"identity_id": made.id, "micros": 28}]
+        assert roles["items"] == (
+            [] if public_prefix else [{"identity_id": made.id, "micros": 28}]
+        )
         groups = attribution_snapshot.read_snapshot(
             runtime, project_id, dimension="ticket", days=2
         )
-        assert {row["ticket_id"]: row["micros"] for row in groups["items"]} == {
-            ticket.id: 17,
-            fallback.id: 11,
-        }
+        assert {row["ticket_id"]: row["micros"] for row in groups["items"]} == (
+            {} if public_prefix else {ticket.id: 17, fallback.id: 11}
+        )
         assert groups["unattributed_role_micros"] == groups["unattributed_ticket_micros"] == 0
     finally:
         runtime.close()
