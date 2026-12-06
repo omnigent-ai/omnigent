@@ -7,9 +7,11 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from omnigent.entities import Conversation, ErrorData
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.helpers import (
     _NativeTerminalEnsureOutcome,
     _RunnerForwardResult,
@@ -163,6 +165,65 @@ async def test_failed_model_switch_keeps_previous_selection(
     assert store.get_conversation(session_id).model_override == "gpt-5.6-luna"
     if failure not in ("forward", "refused"):
         controls["_forward_session_change_to_runner"].assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("host_state", "status", "code"),
+    [
+        ("other_replica", 400, "wrong_replica"),
+        ("offline", 503, "runner_unavailable"),
+        ("managed_running_elsewhere", 400, "wrong_replica"),
+        ("managed_paused", 503, "runner_unavailable"),
+    ],
+)
+async def test_model_switch_re_addresses_a_host_live_on_another_replica(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    model_session: tuple[str, SqlAlchemyConversationStore],
+    controls: dict[str, AsyncMock],
+    host_state: str,
+    status: int,
+    code: str,
+) -> None:
+    session_id, store = model_session
+    host_id = store.get_conversation(session_id).host_id
+    host_store = HostStore(db_uri)
+    if host_state == "offline":
+        host_store.set_offline(host_id)
+    if host_state.startswith("managed"):
+        host_id = host_store.register_managed_host(
+            host_id="9d4f2a1c7e3b48d6a5f0c2e1b7d39a84",
+            name="managed-model-switch",
+            user_id="owner@example.com",
+            token="tok-model-switch",
+            provider="modal",
+            sandbox_id="sb-model-switch",
+            token_expires_at=2**31 - 1,
+        ).host_id
+        # The row reads live for a while after the sandbox pauses and its tunnel drops.
+        host_store.upsert_on_connect(host_id, "managed-model-switch", "owner@example.com")
+        store.set_host_id(session_id, host_id=host_id, workspace="/tmp/model-switch")
+        running = host_state == "managed_running_elsewhere"
+        monkeypatch.setattr(orchestration, "host_sandbox_is_running", lambda _host, _cfg: running)
+    monkeypatch.setattr(app.state, "host_store", host_store)
+    controls["ensure_runner_connected"].return_value = (None, store.get_conversation(session_id))
+
+    response = await client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "gpt-5.6-sol"}
+    )
+
+    assert response.status_code == status, response.text
+    error = response.json()["error"]
+    assert error["code"] == code
+    if code == "wrong_replica":
+        assert error["slice_key"] == host_id
+        controls["ensure_runner_connected"].assert_not_awaited()
+    else:
+        controls["ensure_runner_connected"].assert_awaited_once()
+    assert store.get_conversation(session_id).model_override == "gpt-5.6-luna"
+    controls["_forward_session_change_to_runner"].assert_not_awaited()
 
 
 async def test_connected_model_switch_does_not_reinitialize(
