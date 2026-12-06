@@ -162,7 +162,7 @@ def _resolve_effective_base_path() -> str:
     return _read_local_server_base_path()
 
 
-def server_config_signature(*, include_features: bool = True) -> str:
+def server_config_signature(*, include_features: bool = True, two_process: bool = False) -> str:
     """
     Compute a signature of the server-affecting config for one invocation.
 
@@ -236,6 +236,8 @@ def server_config_signature(*, include_features: bool = True) -> str:
         },
         sort_keys=True,
     )
+    if include_features and two_process:
+        payload += "\nserver-two-process"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -606,7 +608,7 @@ class LocalServerStartup:
     log_path: Path | None = None
 
 
-def ensure_local_omnigent_server() -> LocalServerStartup:
+def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerStartup:
     """Ensure a persistent background local Omnigent server is running.
 
     Reuses a healthy server recorded in the pidfile; otherwise spawns a
@@ -629,11 +631,24 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
         within the startup timeout, or if port contention persists after
         a free-port respawn.
     """
-    desired_sig = server_config_signature()
+    desired_sig = (
+        server_config_signature(two_process=True) if two_process else server_config_signature()
+    )
     desired_base_path = _resolve_effective_base_path()
     reused = local_server_url_if_healthy()
     if reused is not None:
-        if _read_local_server_sig() == desired_sig:
+        current_sig = _read_local_server_sig()
+        reuse_pair = False
+        if (
+            not two_process
+            and (_local_data_dir() / "plane-pair.json").exists()
+            and current_sig == server_config_signature(two_process=True)
+        ):
+            from omnigent.planes.supervisor import reusable
+
+            # Reusing a live pair does not select pair mode for a later fresh start.
+            reuse_pair = reusable(_local_data_dir(), "", canonical=True) == reused
+        if current_sig == desired_sig or reuse_pair:
             return LocalServerStartup(
                 url=reused, spawned=False, log_path=_read_local_server_log_path()
             )
@@ -650,13 +665,21 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
     port = pick_local_port()
     retried = False
     while True:
-        spawned = _spawn_local_server(port, desired_base_path)
+        spawned = (
+            _spawn_local_server(port, desired_base_path, two_process=True)
+            if two_process
+            else _spawn_local_server(port, desired_base_path)
+        )
         startup_error: click.ClickException | None = None
         try:
             _wait_for_local_omnigent_server(spawned.base_url, spawned.proc, spawned.log_path)
         except click.ClickException as exc:
             startup_error = exc
-        foreign_owner = _foreign_port_owner(port, spawned.proc.pid)
+        foreign_owner = (
+            _foreign_port_owner(port, spawned.proc.pid, two_process=True)
+            if two_process
+            else _foreign_port_owner(port, spawned.proc.pid)
+        )
         if foreign_owner is None:
             if startup_error is not None:
                 raise startup_error
@@ -736,7 +759,7 @@ def _await_doomed_child_exit(proc: subprocess.Popen[bytes]) -> None:
     _terminate_pid(proc.pid)
 
 
-def _foreign_port_owner(port: int, own_pid: int) -> int | None:
+def _foreign_port_owner(port: int, own_pid: int, *, two_process: bool = False) -> int | None:
     """Return the pid of a foreign process listening on *port*, if any.
 
     Best-effort via ``lsof`` (:func:`_pid_listening_on_port`): when ``lsof``
@@ -751,10 +774,16 @@ def _foreign_port_owner(port: int, own_pid: int) -> int | None:
     owner = _pid_listening_on_port(port)
     if owner is None or owner == own_pid:
         return None
+    if two_process:
+        with contextlib.suppress(psutil.Error):
+            if psutil.Process(owner).ppid() == own_pid:
+                return None
     return owner
 
 
-def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
+def _spawn_local_server(
+    port: int, base_path: str, *, two_process: bool = False
+) -> _SpawnedLocalServer:
     """Spawn the detached background server subprocess on *port*.
 
     Deliberately does NOT write the pidfile record: the caller
@@ -810,6 +839,8 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
         PROCESS_LOG_FILE_ENV_VAR: str(log_path),
         "OMNIGENT_WEB_BASE_PATH": base_path,
     }
+    if two_process:
+        child_env["OMNIGENT_PLANE_LOCAL_PAIR"] = "1"
     # Mirror create_auth_provider's resolution via the shared helper so the
     # daemon-owned server agrees with the server's own auth wiring: header is
     # the env-unset default; OMNIGENT_AUTH_ENABLED=1 opts into accounts (or
@@ -847,6 +878,7 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
                     "-m",
                     "omnigent.cli",
                     "server",
+                    *(["--two-process"] if two_process else []),
                     "--host",
                     "127.0.0.1",
                     "--port",
@@ -1025,7 +1057,7 @@ def stop_untracked_local_server(port: int = _DEFAULT_LOCAL_PORT) -> int | None:
     return pid
 
 
-def register_local_server(port: int) -> None:
+def register_local_server(port: int, *, two_process: bool = False) -> None:
     """Record THIS process as the canonical local server in the pidfile.
 
     Lets a foreground ``omnigent server`` advertise itself in the same
@@ -1041,7 +1073,10 @@ def register_local_server(port: int) -> None:
     :param port: The port this server bound, e.g. ``6767``.
     """
     _write_local_server_record(
-        os.getpid(), port, server_config_signature(), _resolve_effective_base_path()
+        os.getpid(),
+        port,
+        server_config_signature(two_process=True) if two_process else server_config_signature(),
+        _resolve_effective_base_path(),
     )
 
 

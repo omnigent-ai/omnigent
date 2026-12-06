@@ -4715,6 +4715,19 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 
 @cli.group("server", invoke_without_command=True)
 @click.option(
+    "--plane-child",
+    is_flag=True,
+    hidden=True,
+    allow_from_autoenv=False,
+    help="Internal: run a child started by the two-process supervisor.",
+)
+@click.option(
+    "--two-process",
+    is_flag=True,
+    hidden=True,
+    help="Advanced: supervise a session process and a project process.",
+)
+@click.option(
     "--plane",
     type=click.Choice(["all", "session", "project"]),
     default="all",
@@ -4838,6 +4851,8 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 @click.pass_context
 def server(
     ctx: click.Context,
+    plane_child: bool,
+    two_process: bool,
     plane: str,
     host: str,
     port: int,
@@ -4866,6 +4881,7 @@ def server(
     :param host: Interface to bind, e.g. ``"127.0.0.1"``.
     :param ctx: Click invocation context used to tell whether
         ``--port`` came from the command line or from the default.
+    :param two_process: Explicitly supervise one child for each plane.
     :param port: TCP port to listen on, e.g. ``6767``.
     :param database_uri: Optional database URI, e.g.
         ``"sqlite:///omnigent.db"``.
@@ -4893,6 +4909,10 @@ def server(
         var that ``create_app`` reads; ``None`` leaves the env var untouched.
     :returns: None.
     """
+    if two_process and plane != "all":
+        raise click.UsageError("--two-process cannot be combined with a non-all --plane.")
+    if plane_child and (plane == "all" or two_process or background or ctx.invoked_subcommand):
+        raise click.UsageError("--plane-child requires a foreground session or project plane.")
     if plane != "all" and (background or ctx.invoked_subcommand is not None):
         raise click.UsageError("A non-all --plane is supported only for a foreground server.")
 
@@ -4900,6 +4920,30 @@ def server(
         # A subcommand (stop/status) handles this invocation; the body
         # below is the server path for the bare ``server`` group.
         return
+
+    from omnigent.planes import supervisor
+
+    child_transport = supervisor.consume_child_transport(supervised=plane_child)
+    if child_transport is not None:
+        supervisor.watch_parent(child_transport.parent_fd)
+    pair_lease = None
+    if two_process and not background:
+        from omnigent.host.local_server import _local_data_dir
+
+        pair_signature = supervisor.signature(ctx.params)
+        canonical_request = (
+            host in ("127.0.0.1", "localhost")
+            and database_uri is None
+            and artifact_location is None
+            and ctx.get_parameter_source("port") is not click.core.ParameterSource.COMMANDLINE
+        )
+        pair_url = supervisor.reusable(
+            _local_data_dir(), pair_signature, canonical=canonical_request
+        )
+        if pair_url is not None:
+            click.echo(f"A two-process server is already running at {pair_url} — reusing it.")
+            return
+        pair_lease = ctx.with_resource(supervisor.PairLease(_local_data_dir(), pair_signature))
 
     if plane == "project" and agent_dirs:
         raise click.UsageError("Agent registration is unavailable with --plane project")
@@ -4930,19 +4974,26 @@ def server(
         # `omnigent server --background` is the canonical spelling for the
         # detached server; the deprecated ``server start`` alias routes to the
         # same helper so both spellings can never drift.
-        _run_background_server()
+        if two_process:
+            _run_background_server(two_process=True)
+        else:
+            _run_background_server()
         return
 
     port_source = ctx.get_parameter_source("port")
     port_was_explicit = port_source is click.core.ParameterSource.COMMANDLINE
     listener = None
+    inherited_listener = child_transport.public_fd if child_transport is not None else None
+    supervised_child = plane_child
     if listen_fd is not None:
         from omnigent.server_listener import inherited_server_listener
 
         listener = ctx.with_resource(inherited_server_listener(listen_fd))
         if listener.getsockname()[:2] != (host, port):
             raise click.UsageError("Inherited listener does not match --host and --port")
-    elif port_was_explicit:
+    elif inherited_listener is not None:
+        listener = ctx.with_resource(socket.socket(fileno=int(inherited_listener)))
+    elif port_was_explicit and not (supervised_child and plane == "project"):
         listener = ctx.with_resource(_bind_server_listener(host, port))
         if port == 0:
             port = int(listener.getsockname()[1])
@@ -5001,6 +5052,11 @@ def server(
         )
 
         _existing = local_server_url_if_healthy()
+        if _existing is not None and pair_lease is not None:
+            raise click.ClickException(
+                "A local server is already running with different settings. Stop it before "
+                "starting the two-process server."
+            )
         if _existing is not None:
             click.echo(
                 f"A local server is already running at {_existing} — reusing it.\n"
@@ -5015,6 +5071,9 @@ def server(
                 err=True,
             )
         port = _picked
+
+    if pair_lease is not None and listener is None:
+        listener = ctx.with_resource(_bind_server_listener(host, port))
 
     import uvicorn
     import uvicorn.server
@@ -5118,6 +5177,39 @@ def server(
     space_store = LocalSpaceStore(
         space_location, maintain=resolve_feature_flags().enabled(Feature.SPACES)
     )
+
+    if pair_lease is not None:
+        arguments = [
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--database-uri",
+            db_uri,
+            "--artifact-location",
+            str(art_loc),
+        ]
+        for flag, value in (
+            ("--conversation-database-uri", conv_db_uri),
+            ("--config", config_path),
+            ("--memory-backend", memory_backend),
+            ("--execution-timeout", execution_timeout),
+        ):
+            if value is not None:
+                arguments.extend([flag, str(value)])
+        for agent_dir in agent_dirs:
+            arguments.extend(["--agent", agent_dir])
+        if not auto_open:
+            arguments.append("--no-open")
+        supervisor.run_pair(
+            pair_lease,
+            arguments=arguments,
+            host=host,
+            port=port,
+            listener=listener,
+            canonical=_is_canonical_local_server,
+        )
+        return
 
     # Initialize the runtime with store references so workflow code
     # can access them via getter functions (get_agent_cache(), etc.).
@@ -5413,6 +5505,14 @@ def server(
         timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
     try:
+        if supervised_child:
+            import asyncio
+
+            from omnigent.planes.listeners import serve
+
+            assert child_transport is not None
+            asyncio.run(serve(app, _config, plane, listener, child_transport))
+            return
         server_instance = ShutdownSignalingServer(_config)
         if listener is not None:
             server_instance.run(sockets=[listener])
@@ -5458,7 +5558,7 @@ def _stop_local_server_and_daemon(*, force: bool) -> bool:
     return was_running or orphan_pid is not None
 
 
-def _run_background_server() -> None:
+def _run_background_server(*, two_process: bool = False) -> None:
     """Ensure (or reuse) the managed detached local server and report it.
 
     The shared body of ``omnigent server --background`` and its deprecated
@@ -5468,7 +5568,11 @@ def _run_background_server() -> None:
 
     :returns: None.
     """
-    startup = ensure_local_omnigent_server()
+    startup = (
+        ensure_local_omnigent_server(two_process=True)
+        if two_process
+        else ensure_local_omnigent_server()
+    )
     verb = (
         "Started background server at"
         if startup.spawned
