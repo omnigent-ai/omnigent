@@ -7922,27 +7922,28 @@ class SqlAlchemyConversationStore(ConversationStore):
             deleted_labels: dict[str, dict[str, str]] = {}
             retained_tasks: dict[str, str] = {}
             if notify_deleted:
-                label_rows = ap_sess.execute(
-                    select(
-                        SqlConversationLabel.conversation_id,
-                        SqlConversationLabel.key,
-                        SqlConversationLabel.value,
-                    ).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id.in_(subtree_ids),
-                        SqlConversationLabel.key.in_(
-                            (SCHEDULED_TASK_ORIGIN_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
-                        ),
+                for label_ids in batched(subtree_ids, _DELETE_LABEL_BATCH_SIZE):
+                    label_rows = ap_sess.execute(
+                        select(
+                            SqlConversationLabel.conversation_id,
+                            SqlConversationLabel.key,
+                            SqlConversationLabel.value,
+                        ).where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id.in_(label_ids),
+                            SqlConversationLabel.key.in_(
+                                (SCHEDULED_TASK_ORIGIN_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
+                            ),
+                        )
                     )
-                ).all()
-                for deleted_id, key, value in label_rows:
-                    if value is not None:
-                        if key == PROJECT_IDENTITY_LABEL_KEY:
-                            deleted_labels.setdefault(deleted_id, {})[key] = value
-                        if key == SCHEDULED_TASK_ORIGIN_LABEL_KEY:
-                            retained_tasks[
-                                continued_sandbox_host_id(value, current_workspace_id())
-                            ] = value
+                    for deleted_id, key, value in label_rows:
+                        if value is not None:
+                            if key == PROJECT_IDENTITY_LABEL_KEY:
+                                deleted_labels.setdefault(deleted_id, {})[key] = value
+                            if key == SCHEDULED_TASK_ORIGIN_LABEL_KEY:
+                                retained_tasks[
+                                    continued_sandbox_host_id(value, current_workspace_id())
+                                ] = value
             else:
                 origin_task_ids = ap_sess.scalars(
                     select(SqlConversationLabel.value).where(

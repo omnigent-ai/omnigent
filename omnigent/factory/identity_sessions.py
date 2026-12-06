@@ -202,7 +202,10 @@ async def start_identity_session(
             start_key=identity_start_key(
                 identity.id,
                 expected,
-                fields,
+                {
+                    **fields,
+                    "agent_revision": (agent.bundle_location, agent.version) if agent else None,
+                },
                 generated_worktree=with_project_defaults(
                     identity.session_overrides, project.config
                 ).get("use_worktree")
@@ -231,27 +234,8 @@ async def start_identity_session(
                 "The role session is still starting; retry the request",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from exc
-        bound = await asyncio.to_thread(
-            factory.identities.set_active_session,
-            project.id,
-            identity_id,
-            started.session_id,
-            expected=expected,
-        )
-        if not bound:
-            current = await asyncio.to_thread(
-                factory.identities.get_identity, project.id, identity_id
-            )
-            if current is not None and current.active_session_id is None:
-                bound = await asyncio.to_thread(
-                    factory.identities.set_active_session,
-                    project.id,
-                    identity_id,
-                    started.session_id,
-                    expected=None,
-                )
-        if not bound:
-            # Another process may have created a different session for the same start.
+
+        async def discard_candidate() -> None:
             if not started.joined:
                 try:
                     await request.app.state.role_sessions.discard(started.session_id)
@@ -262,6 +246,34 @@ async def start_identity_session(
                         started.session_id,
                         exc_info=True,
                     )
+
+        try:
+            bound = await asyncio.to_thread(
+                factory.identities.set_active_session,
+                project.id,
+                identity_id,
+                started.session_id,
+                expected=expected,
+            )
+            if not bound:
+                current = await asyncio.to_thread(
+                    factory.identities.get_identity, project.id, identity_id
+                )
+                if current is not None and current.active_session_id is None:
+                    bound = await asyncio.to_thread(
+                        factory.identities.set_active_session,
+                        project.id,
+                        identity_id,
+                        started.session_id,
+                        expected=None,
+                    )
+        except OmnigentError as exc:
+            if exc.code == ErrorCode.UNAUTHORIZED:
+                await discard_candidate()
+            raise
+        if not bound:
+            # Another process may have created a different session for the same start.
+            await discard_candidate()
             winner = await asyncio.to_thread(
                 factory.identities.get_identity, project.id, identity_id
             )

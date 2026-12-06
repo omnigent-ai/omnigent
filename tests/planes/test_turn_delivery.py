@@ -518,6 +518,7 @@ def test_v1_wire_fixtures_are_immutable() -> None:
         ("future-major-409", 1),
         ("unexpected-code-409", 1),
         ("unknown-route-404", 1),
+        ("unknown-route-405", 1),
         ("invalid-json-422", 1),
         ("future-major-404", 1),
         ("future-minor-422", 1),
@@ -548,7 +549,7 @@ async def test_role_transport_failure_grid_preserves_the_claim(
             headers = {}
         elif failure == "unexpected-code-409":
             code = "error"
-        elif failure == "unknown-route-404":
+        elif failure in {"unknown-route-404", "unknown-route-405"}:
             code = "not_found"
         elif failure == "invalid-json-422":
             return httpx.Response(status, content=b"invalid json", headers=headers)
@@ -601,7 +602,11 @@ async def test_role_transport_failure_grid_preserves_the_claim(
             409: ErrorCode.CONFLICT,
             422: ErrorCode.INVALID_INPUT,
             "future-minor-422": ErrorCode.INVALID_INPUT,
+            "unknown-route-404": ErrorCode.INVALID_INPUT,
+            "unknown-route-405": ErrorCode.INVALID_INPUT,
         }.get(failure, ErrorCode.RUNNER_UNAVAILABLE)
+        if failure in {"unknown-route-404", "unknown-route-405"}:
+            assert "too old to start role sessions" in str(error.value)
         if failure in (401, 403):
             with pytest.raises(OmnigentError):
                 await client.create(request)

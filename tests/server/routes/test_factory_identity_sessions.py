@@ -821,6 +821,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         "discard-unrelated",
         "discard-changed-label",
         "changed-model",
+        "changed-bundle",
         "limit-completed",
         "limit-inflight",
         "shutdown",
@@ -944,8 +945,8 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
         finally:
             provider.shutdown()
         return
-    if case == "changed-model":
-        # A retained unbound create joins unchanged settings, but never a different model.
+    if case in {"changed-model", "changed-bundle"}:
+        # A retained unbound create joins unchanged settings, but never a changed model or bundle.
         from omnigent.db.query_context import current_query_name
 
         projects = SqlAlchemyProjectStore(db_uri)
@@ -978,16 +979,30 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
         identities = SqlAlchemyProjectIdentityStore(db_uri)
         assert identities.release_active_session(project_id, identity_id, original.id)
         project = projects.get(project_id, user_id=ALICE)
-        projects.update(
-            project_id, user_id=ALICE, config={**project.config, "model": "identity-model"}
-        )
+        if case == "changed-model":
+            projects.update(
+                project_id, user_id=ALICE, config={**project.config, "model": "identity-model"}
+            )
+        else:
+            location = f"{IDENTITY_AGENT_ID}/new-bundle"
+            app.state.factory.artifact_store.put(
+                location,
+                bundle_files(
+                    {
+                        "config.yaml": _spec(
+                            "updated-role-agent",
+                            "harness: claude-sdk\n    permission_mode: default",
+                        )
+                    }
+                ),
+            )
+            app.state.factory.agent_store.update(IDENTITY_AGENT_ID, location)
         changed = await _start(client, project_id, identity_id)
         assert changed.status_code == 200, changed.text
         assert changed.json()["session_id"] != original.id and changed.json()["created"]
-        assert (
-            conversations.get_conversation(changed.json()["session_id"]).model_override
-            == "identity-model"
-        )
+        changed_session = conversations.get_conversation(changed.json()["session_id"])
+        if case == "changed-model":
+            assert changed_session.model_override == "identity-model"
         assert not conversations.get_conversation(original.id).archived
         return
     if case == "discard-changed-label":
@@ -1284,9 +1299,11 @@ async def test_role_claim_materializes_artifacts_before_its_transaction(
 
 
 @pytest.mark.parametrize("captured", [None, "registered-generation"])
-@pytest.mark.parametrize("phase", ["fresh", "cached", "bind", "after-create"])
+@pytest.mark.parametrize(
+    "phase", ["fresh", "cached", "bind", "after-create", "adopt-inprocess", "adopt-http"]
+)
 async def test_http_role_create_preserves_revoked_account_authority(
-    client_for: Any, db_uri: str, captured: str | None, phase: str
+    client_for: Any, db_uri: str, captured: str | None, phase: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # An independently scoped receiver must reject authority revoked while HTTP is delayed.
     from omnigent.db.account_authority import account_authority_scope
@@ -1328,6 +1345,76 @@ async def test_http_role_create_preserves_revoked_account_authority(
         title="Role",
         fields={"agent_id": IDENTITY_AGENT_ID},
     )
+    if phase.startswith("adopt-"):
+        from opentelemetry import metrics
+        from opentelemetry.sdk.metrics import MeterProvider
+        from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+        from omnigent.db.query_context import current_query_name
+        from omnigent.factory.access import FactoryCaller
+        from omnigent.factory.identity_sessions import start_identity_session
+
+        _use_role_form(client, phase.removeprefix("adopt-"))
+        reader = InMemoryMetricReader()
+        provider = MeterProvider(metric_readers=[reader])
+        monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
+        monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
+        rotated = False
+
+        def rotate_before_adoption(_session, transaction):
+            nonlocal rotated
+            if (
+                not rotated
+                and transaction.parent is None
+                and (current_query_name() or "").endswith(".set_project_identity_session")
+            ):
+                rotated = True
+                with engine.begin() as connection:
+                    connection.execute(
+                        sa.update(SqlUser)
+                        .where(SqlUser.id == ALICE)
+                        .values(account_generation=new)
+                    )
+
+        sa.event.listen(sa.orm.Session, "after_transaction_create", rotate_before_adoption)
+        try:
+            context = Request({"type": "http", "app": app, "headers": []})
+            project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+            assert project is not None
+            caller = FactoryCaller(ALICE, project, LEVEL_MANAGE)
+            with account_authority_scope(ALICE, old), pytest.raises(OmnigentError) as rejection:
+                await start_identity_session(context, app.state.factory, caller, identity_id)
+            assert rejection.value.code == ErrorCode.UNAUTHORIZED and rotated
+            assert (
+                app.state.factory.identities.get_identity(
+                    project_id, identity_id
+                ).active_session_id
+                is None
+            )
+            [candidate] = (
+                SqlAlchemyConversationStore(db_uri)
+                .list_conversations(limit=10, include_archived=True)
+                .data
+            )
+            assert candidate.archived is (phase == "adopt-inprocess")
+            data = reader.get_metrics_data()
+            kept = (
+                sum(
+                    point.value
+                    for resource in data.resource_metrics
+                    for scope in resource.scope_metrics
+                    for metric in scope.metrics
+                    if metric.name == "omnigent.planes.role_sessions.kept"
+                    for point in metric.data.data_points
+                )
+                if data is not None
+                else 0
+            )
+            assert kept == (1 if phase == "adopt-http" else 0)
+        finally:
+            sa.event.remove(sa.orm.Session, "after_transaction_create", rotate_before_adoption)
+            provider.shutdown()
+        return
     async with HttpRoleSessions(token="role-test-token", transport=RevokedInTransit()) as plane:
         primed = None
         if phase == "after-create":
@@ -2015,6 +2102,7 @@ async def test_session_create_never_replaces_an_identitys_live_session(
         (False, "input"),
         (False, "winner-failure"),
         (False, "identity"),
+        (False, "identity-success"),
         (False, "abandoned"),
         (False, "slow-winner"),
         (False, "archived-winner"),
@@ -2027,6 +2115,7 @@ async def test_session_create_never_replaces_an_identitys_live_session(
         "durable-input",
         "winner-failure",
         "identity-result",
+        "identity-committed",
         "abandoned",
         "slow-winner",
         "archived-winner",
@@ -2044,8 +2133,8 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
 ) -> None:
     first, second = client_for("factory"), client_for("factory")
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
-    if race_kind == "identity":
-        # A public winner can still roll back after the role candidate is ready.
+    if race_kind in {"identity", "identity-success"}:
+        # A role start waits for a public winner to commit or roll back.
         from omnigent.db.query_context import current_query_name
 
         prepared, create_allowed = threading.Event(), threading.Event()
@@ -2072,7 +2161,8 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
                 grant_held = True
                 granting.set()
                 assert fail_grant.wait(10)
-                raise OmnigentError("Owner grant failed", code=ErrorCode.CONFLICT)
+                if race_kind == "identity":
+                    raise OmnigentError("Owner grant failed", code=ErrorCode.CONFLICT)
 
         monkeypatch.setattr(FactoryRuntime, "wait_identity_session_ready", observe_redirect)
         sa.event.listen(sa.orm.Session, "after_commit", hold_snapshot)
@@ -2096,11 +2186,25 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             create_allowed.set()
             watching = asyncio.create_task(asyncio.to_thread(redirecting.wait, 10))
             await asyncio.wait({role, watching}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            assert not role.done()
             fail_grant.set()
             responses = await asyncio.gather(public, role)
-            assert [response.status_code for response in responses] == [409, 409], [
+            expected = [409, 409] if race_kind == "identity" else [201, 200]
+            assert [response.status_code for response in responses] == expected, [
                 r.text for r in responses
             ]
+            if race_kind == "identity-success":
+                winner = responses[0].json()["id"]
+                assert responses[1].json()["session_id"] == winner
+                assert responses[1].json()["created"] is False
+                rows = (
+                    SqlAlchemyConversationStore(db_uri)
+                    .list_conversations(limit=10, include_archived=True)
+                    .data
+                )
+                [loser] = [row for row in rows if row.id != winner]
+                assert loser.archived and loser.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
+                assert not next(row for row in rows if row.id == winner).archived
         finally:
             create_allowed.set()
             fail_grant.set()
@@ -2332,11 +2436,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             "workspace": None,
             "initial_input": _message("From the second"),
         }
-    losing = (
-        _start(second, project_id, identity_id, HEADERS)
-        if race_kind == "identity"
-        else second.post("/v1/sessions", json=losing_body, headers=HEADERS)
-    )
+    losing = second.post("/v1/sessions", json=losing_body, headers=HEADERS)
     responses = await asyncio.gather(
         first.post(
             "/v1/sessions",
@@ -2367,19 +2467,14 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         ]
         assert texts == ["From the second"]
         return
-    assert [response.status_code for response in responses] == [
-        201,
-        200 if race_kind == "identity" else 201,
-    ], [r.text for r in responses]
+    assert [response.status_code for response in responses] == [201, 201], [
+        r.text for r in responses
+    ]
     identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id is not None
     winner = identity.active_session_id
     assert responses[0].json()["id"] == winner
-    if race_kind == "identity":
-        assert responses[1].json()["session_id"] == winner
-        assert responses[1].json()["created"] is False
-    else:
-        assert responses[1].json()["id"] == winner
+    assert responses[1].json()["id"] == winner
     conversations = SqlAlchemyConversationStore(db_uri)
     [loser] = [session_id for session_id in made if session_id != winner]
     retired = conversations.get_conversation(loser)

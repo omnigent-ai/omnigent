@@ -225,6 +225,20 @@ class HttpRoleSessions(_HttpPlaneClient):
                         return reply
                     if response.status_code == 503 and attempt == 0:
                         continue
+                    if response.status_code in (404, 405) and response.headers.get(
+                        PLANE_API_HEADER
+                    ):
+                        try:
+                            unknown_route = (
+                                PlaneError.model_validate(response.json()).code == "not_found"
+                            )
+                        except ValueError:
+                            unknown_route = False
+                        if response.status_code == 405 or unknown_route:
+                            raise OmnigentError(
+                                "The session plane is too old to start role sessions",
+                                code=ErrorCode.INVALID_INPUT,
+                            )
                     if response.status_code in (404, 409, 422):
                         major, separator, minor = response.headers.get(
                             PLANE_API_HEADER, ""

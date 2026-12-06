@@ -154,11 +154,23 @@ async def test_session_delete_keeps_shared_sandbox_until_last_binding(
         from omnigent.stores.conversation_store import sqlalchemy_store
 
         monkeypatch.setattr(sqlalchemy_store, "_DELETE_METADATA_BATCH_SIZE", 2)
+        monkeypatch.setattr(sqlalchemy_store, "_DELETE_LABEL_BATCH_SIZE", 2)
         for _ in range(4):
             conversations.create_conversation(
                 parent_conversation_id=first.id, host_id=host_id, workspace="/work"
             )
         committed, pending = [], {}
+        capture_sizes = []
+
+        def record_capture(_connection, _cursor, statement, _parameters, context, _many):
+            plain = statement.replace('"', "").replace("`", "")
+            if statement.startswith("SELECT") and "conversation_labels.key" in plain:
+                capture_sizes.append(
+                    sum(
+                        name.startswith("conversation_id_")
+                        for name in context.compiled_parameters[0]
+                    )
+                )
 
         def record_delete(connection, cursor, statement, *_args):
             if statement.startswith("DELETE FROM omnigent_conversation_metadata"):
@@ -171,12 +183,15 @@ async def test_session_delete_keeps_shared_sandbox_until_last_binding(
 
         event.listen(conversations._engine, "after_cursor_execute", record_delete)
         event.listen(conversations._engine, "commit", record_commit)
+        event.listen(conversations._conv_engine, "before_cursor_execute", record_capture)
         try:
             assert await conversations.delete_conversation(first.id)
         finally:
             event.remove(conversations._engine, "after_cursor_execute", record_delete)
             event.remove(conversations._engine, "commit", record_commit)
+            event.remove(conversations._conv_engine, "before_cursor_execute", record_capture)
         assert committed == [2, 2, 1]
+        assert capture_sizes == [2, 2, 1]
         assert len(captured) == 5
         assert conversations.get_conversation(other.id) is not None
         return
