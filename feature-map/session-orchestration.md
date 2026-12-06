@@ -106,7 +106,10 @@ MCP independent creation.
   `session_create_workflow_id`, the tool refuses it before creating anything.
   With `sibling_sessions` enabled they share one sidebar family and do not appear
   as child agents; with it disabled they remain standalone.
-  Managed creation uses the server's configured default sandbox provider. A
+  Managed creation uses the server's configured default sandbox provider. An
+  optional `repositories` list (`managed` only) names the repository URLs the new
+  sandbox checks out, sent as the create's `workspaces`; without it the provider's
+  default checkout applies. A
   sibling stays in its creator's project, and an unavailable source project is
   rejected before creation; a different requested project makes a standalone
   session in that project. Without a requested project, a standalone session is
