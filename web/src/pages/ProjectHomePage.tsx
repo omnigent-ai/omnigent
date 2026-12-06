@@ -575,7 +575,11 @@ function ProjectHomeMain({
               <>
                 <ProjectEditStagesButton projectName={projectName} />
                 {!searching && (
-                  <BoardGroupMenu grouping={boardGrouping} onChange={setBoardGrouping} />
+                  <BoardGroupMenu
+                    projectId={projectId ?? null}
+                    grouping={boardGrouping}
+                    onChange={setBoardGrouping}
+                  />
                 )}
               </>
             }

@@ -384,6 +384,25 @@ class TicketLabel(BaseModel):
         return value.strip()
 
 
+#: The most label keys one listing returns; a key past this is rare enough to type as a link.
+LABEL_KEYS_MAX = 200
+
+
+class TicketLabelKeyCount(BaseModel):
+    key: str = Field(description="A label key used on at least one of the project's tickets.")
+    value_count: int = Field(
+        description="How many distinct values it has on unfinished tickets, in any letter case: "
+        "the lanes grouping the board by it makes."
+    )
+
+
+class TicketLabelKeys(BaseModel):
+    """The label keys a project's tickets use, by key."""
+
+    data: list[TicketLabelKeyCount]
+    has_more: bool = Field(description="More keys exist past the page's limit.")
+
+
 _ARTIFACT_PATH = re.compile(
     r"/v1/projects/([0-9a-fA-F-]{32,36})/files/([0-9a-fA-F-]{32,36})(?:/content)?"
 )

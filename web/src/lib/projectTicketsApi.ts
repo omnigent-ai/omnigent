@@ -464,6 +464,18 @@ export function getTicketStages(projectId: string, includeUsage = false) {
   return request<TicketStages>(`${path(projectId)}/stages?include_usage=${includeUsage}`);
 }
 
+/** A label key the project's tickets use. */
+export interface TicketLabelKey {
+  key: string;
+  /** Its distinct values on unfinished tickets: the lanes grouping by it makes. */
+  value_count: number;
+}
+
+/** The label keys the project's tickets use, by key; the most used 200 when there are more. */
+export function listTicketLabelKeys(projectId: string) {
+  return request<{ data: TicketLabelKey[]; has_more: boolean }>(`${path(projectId)}/label-keys`);
+}
+
 export function updateTicketStages(projectId: string, body: TicketStageChanges) {
   return request<TicketStages>(`${path(projectId)}/stages`, "PUT", body);
 }

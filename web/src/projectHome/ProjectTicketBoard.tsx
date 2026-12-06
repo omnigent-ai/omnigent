@@ -290,7 +290,7 @@ function TicketBoard({
       {ticketIds.length === 0 && !requesterFilterInHeader && (
         <div className="flex shrink-0 items-center gap-2 px-4 pb-2">
           <TicketBoardRequesterFilter mine={mine} onChange={setMine} />
-          <BoardGroupMenu grouping={grouping} onChange={setGrouping} />
+          <BoardGroupMenu projectId={projectId} grouping={grouping} onChange={setGrouping} />
         </div>
       )}
       {(update.error || shownLoadError(configuration.error, configuration.data !== undefined)) && (

@@ -18,6 +18,7 @@ import {
   getTicketSummary,
   getTicketStages,
   listTicketEvents,
+  listTicketLabelKeys,
   listTickets,
   listTicketSessions,
   listRelatedTickets,
@@ -51,6 +52,16 @@ export function useTicketInvolvementEnabled() {
 export function useTicketStagesEnabled() {
   const info = useServerInfo();
   return info !== "loading" && info.project_ticket_stages === true;
+}
+
+/** The project's label keys, fetched while *enabled*, such as while a menu listing them is open. */
+export function useTicketLabelKeys(projectId: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: ["project-tickets", projectId, "label-keys"],
+    queryFn: () => listTicketLabelKeys(projectId!),
+    enabled: projectId !== null && enabled,
+    staleTime: 30_000,
+  });
 }
 
 export function useTicketStages(projectId: string | null, includeUsage = false) {

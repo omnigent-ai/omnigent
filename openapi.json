@@ -19815,6 +19815,50 @@
         "title": "TicketLabel",
         "type": "object"
       },
+      "TicketLabelKeyCount": {
+        "properties": {
+          "key": {
+            "description": "A label key used on at least one of the project's tickets.",
+            "title": "Key",
+            "type": "string"
+          },
+          "value_count": {
+            "description": "How many distinct values it has on unfinished tickets, in any letter case: the lanes grouping the board by it makes.",
+            "format": "int64",
+            "title": "Value Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "key",
+          "value_count"
+        ],
+        "title": "TicketLabelKeyCount",
+        "type": "object"
+      },
+      "TicketLabelKeys": {
+        "description": "The label keys a project's tickets use, by key.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/TicketLabelKeyCount"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "has_more": {
+            "description": "More keys exist past the page's limit.",
+            "title": "Has More",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "data",
+          "has_more"
+        ],
+        "title": "TicketLabelKeys",
+        "type": "object"
+      },
       "TicketOutput": {
         "additionalProperties": false,
         "properties": {
@@ -30684,6 +30728,61 @@
           }
         },
         "summary": "File Intake Ticket",
+        "tags": [
+          "project tickets"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/tickets/label-keys": {
+      "get": {
+        "description": "The label keys the project's tickets use, by key, each with its value count.",
+        "operationId": "ticket_label_keys_v1_projects__project_id__tickets_label_keys_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketLabelKeys"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ticket Label Keys",
         "tags": [
           "project tickets"
         ]

@@ -1,5 +1,6 @@
-// How the ticket board splits into swim lanes: one row per owner, assignee or kind,
-// across the usual stage columns. Remembered per person and project, and carried in the link.
+// How the ticket board splits into swim lanes: one row per owner, assignee, kind or value of
+// another label, across the usual stage columns. Remembered per person and project, and carried
+// in the link.
 
 import { useEffect, useState } from "react";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
@@ -8,12 +9,59 @@ import { needsWhom } from "./ticketWaitingOn";
 import { personFirstName } from "./TicketActor";
 
 export const BOARD_GROUPINGS = ["none", "owner", "assignee", "kind"] as const;
-export type BoardGrouping = (typeof BOARD_GROUPINGS)[number];
+type BuiltInGrouping = (typeof BOARD_GROUPINGS)[number];
+/** Lanes by the values of one label key, such as `label:epic`. */
+export type LabelGrouping = `label:${string}`;
+export type BoardGrouping = BuiltInGrouping | LabelGrouping;
+
+const LABEL_PREFIX = "label:";
+const LABEL_KEY_MAX = 64;
+
+/** The grouping that makes lanes from a label key's values. */
+export function labelGrouping(key: string): LabelGrouping {
+  return `${LABEL_PREFIX}${key}`;
+}
+
+/** The label key a grouping makes lanes from, or null for a built-in grouping. */
+export function groupingLabelKey(grouping: BoardGrouping): string | null {
+  return grouping.startsWith(LABEL_PREFIX) ? grouping.slice(LABEL_PREFIX.length) : null;
+}
+
+/** A grouping's name in the toolbar: "Owner", or a label grouping's key as written. */
+export function groupingTitle(grouping: BoardGrouping): string {
+  return groupingLabelKey(grouping) ?? GROUPING_LABELS[grouping as BuiltInGrouping];
+}
+
+/**
+ * Label keys the Label list leaves out: workflow and sign-off labels, whose values aren't
+ * categories, and the keys Assignee and Kind already group by.
+ */
+const UNLISTED_LABEL_KEYS = new Set([
+  "assignee",
+  "kind",
+  "needs-human",
+  "waiting",
+  "approved",
+  "verified",
+  "risk",
+  "risk-ok",
+  "product-ok",
+  "owner-ok",
+  "push-ok",
+  "reverted-by",
+  "pr",
+  "source",
+]);
+
+/** Whether the Label list offers *key*; an approval for another repository is `approved-<repo>`. */
+export function isListedLabelKey(key: string): boolean {
+  return !UNLISTED_LABEL_KEYS.has(key) && !key.startsWith("approved-");
+}
 
 /** Saved choices and links from before Owner replaced Requester. They now mean Owner. */
 const RENAMED_GROUPINGS = new Map<string, BoardGrouping>([["requester", "owner"]]);
 
-export const GROUPING_LABELS: Record<BoardGrouping, string> = {
+export const GROUPING_LABELS: Record<BuiltInGrouping, string> = {
   none: "None",
   owner: "Owner",
   assignee: "Assignee",
@@ -26,7 +74,7 @@ export const GROUP_PARAM = "group";
 /** Past this many lanes, the rest start collapsed so a big board stays scannable. */
 export const OPEN_LANE_LIMIT = 8;
 
-const NO_VALUE_LABELS: Record<Exclude<BoardGrouping, "none">, string> = {
+const NO_VALUE_LABELS: Record<Exclude<BuiltInGrouping, "none">, string> = {
   owner: "No owner",
   assignee: "Unassigned",
   kind: "No kind",
@@ -70,10 +118,14 @@ export function ticketLane(
       return { key, label, userId: owner, empty: false };
     }
   } else {
-    const value = labelValue(ticket, grouping);
+    const value = labelValue(ticket, groupingLabelKey(grouping) ?? grouping);
     if (value) return { key: value.toLowerCase(), label: value, userId: null, empty: false };
   }
-  return { key: "", label: NO_VALUE_LABELS[grouping], userId: null, empty: true };
+  const labelKey = groupingLabelKey(grouping);
+  const label = labelKey
+    ? `No ${labelKey}`
+    : NO_VALUE_LABELS[grouping as keyof typeof NO_VALUE_LABELS];
+  return { key: "", label, userId: null, empty: true };
 }
 
 /**
@@ -117,7 +169,11 @@ function groupingKey(projectId: string) {
 function parseGrouping(value: string | null | undefined): BoardGrouping | null {
   const renamed = value ? RENAMED_GROUPINGS.get(value) : undefined;
   if (renamed) return renamed;
-  return BOARD_GROUPINGS.includes(value as BoardGrouping) ? (value as BoardGrouping) : null;
+  if (value?.startsWith(LABEL_PREFIX)) {
+    const key = value.slice(LABEL_PREFIX.length).trim();
+    return key && key.length <= LABEL_KEY_MAX ? labelGrouping(key) : null;
+  }
+  return BOARD_GROUPINGS.includes(value as BuiltInGrouping) ? (value as BuiltInGrouping) : null;
 }
 
 function readGrouping(projectId: string | null): BoardGrouping {

@@ -25,6 +25,7 @@ from omnigent.db.utils import shared_read_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.project_routing import LEAD_NAME
 from omnigent.entities.project_ticket import (
+    LABEL_KEYS_MAX,
     TICKET_EVENT_POSITION_MAX,
     TICKET_PAGE_MAX,
     CommentOnTicket,
@@ -40,6 +41,7 @@ from omnigent.entities.project_ticket import (
     TicketActor,
     TicketEventKind,
     TicketLabel,
+    TicketLabelKeys,
     TicketStageId,
     UpdateTicket,
     UpdateTicketStages,
@@ -1688,6 +1690,23 @@ def create_project_tickets_router(
             )
         wake(request)
         return {**ticket, "imported": True}
+
+    @router.get("/label-keys", response_model=TicketLabelKeys)
+    async def ticket_label_keys(
+        request: Request,
+        project_id: str,
+        limit: int = Query(LABEL_KEYS_MAX, ge=1, le=LABEL_KEYS_MAX),
+    ) -> dict[str, Any]:
+        """The label keys the project's tickets use, by key, each with its value count."""
+        who = await actor(request, project_id)
+        with _storage_errors():
+            keys, has_more = await asyncio.to_thread(
+                store.label_keys, project_id, user_id=who.user_id, limit=limit
+            )
+        return {
+            "data": [{"key": key, "value_count": count} for key, count in keys],
+            "has_more": has_more,
+        }
 
     @router.get("/stages")
     async def ticket_stages(

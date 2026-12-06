@@ -58,6 +58,24 @@ describe("ticketLane", () => {
     expect(lanes.map((lane) => [lane.label, lane.tickets.length])).toEqual([["Bob", 2]]);
   });
 
+  it("makes lanes from any label key's values, with a No-key lane last", () => {
+    const lanes = boardLanes(
+      [
+        ticket("1", { labels: [{ key: "epic", value: "Payments" }] }),
+        ticket("2", { labels: [{ key: "epic", value: "payments" }] }),
+        ticket("3", { labels: [{ key: "epic", value: "search" }] }),
+        ticket("4", { labels: [{ key: "team", value: "web" }] }),
+      ],
+      "label:epic",
+      null,
+    );
+    expect(lanes.map((lane) => [lane.label, lane.tickets.length, lane.empty])).toEqual([
+      ["Payments", 2, false],
+      ["search", 1, false],
+      ["No epic", 1, true],
+    ]);
+  });
+
   it("reads assignee and kind labels, case-insensitively", () => {
     const fix = ticket("a", { labels: [{ key: "kind", value: "Fix" }] });
     expect(ticketLane(fix, "kind", null)).toMatchObject({ key: "fix", label: "Fix" });

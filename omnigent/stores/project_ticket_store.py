@@ -8,7 +8,7 @@ import re
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -1605,6 +1605,40 @@ class ProjectTicketStore:
                 if values:
                     found[ticket_id] = (stage_id, values)
             return found
+
+    def label_keys(
+        self, project_id: str, *, user_id: str | None, limit: int
+    ) -> tuple[builtins.list[tuple[str, int]], bool]:
+        """The label keys the project's tickets use, by key, each with how many distinct values
+        it has on unfinished tickets: the lanes grouping by it makes. At most *limit* of the
+        most used keys, and whether more exist."""
+        tickets: Counter[str] = Counter()
+        values: dict[str, set[str]] = {}
+        with self._session("list_ticket_label_keys") as session:
+            project = self._project(session, project_id, user_id)
+            finished = {stage.id for stage in _stages(project).stages if stage.is_complete}
+            rows = session.execute(
+                select(SqlProjectTicket.stage_id, SqlProjectTicket.labels).where(
+                    SqlProjectTicket.workspace_id == current_workspace_id(),
+                    SqlProjectTicket.project_id == _identifier(project_id),
+                )
+            )
+            for stage_id, labels in rows:
+                open_ticket = (stage_id or "open") not in finished
+                keys: set[str] = set()
+                for label in labels or ():
+                    if not isinstance(label, dict) or not isinstance(label.get("key"), str):
+                        continue
+                    key = label["key"]
+                    keys.add(key)
+                    found = values.setdefault(key, set())
+                    # The board makes one lane per value, matched in any letter case.
+                    value = str(label.get("value") or "").strip().lower()
+                    if open_ticket and value:
+                        found.add(value)
+                tickets.update(keys)
+        most_used = sorted(tickets, key=lambda key: (-tickets[key], key))[:limit]
+        return [(key, len(values[key])) for key in sorted(most_used)], len(tickets) > limit
 
     def ticket_commit_shas(self, project_id: str, *, user_id: str | None) -> builtins.set[str]:
         """Full commit SHAs in the project's tickets' ``verified`` and ``approved`` labels."""
