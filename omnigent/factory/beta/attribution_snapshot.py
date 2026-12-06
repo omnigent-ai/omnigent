@@ -1095,12 +1095,17 @@ def refresh_snapshot(
         # At most three heads, independent of source history. This also lets
         # refresh reclaim rows left by a completed build for another window.
         heads = runtime.beta.list_docs(project, HEAD_KIND, limit=HEAD_MAX, require_enabled=True)
+        protected: set[str] = set()
+        for head in heads.items:
+            if head.key.isascii() and head.key.isdigit():
+                served = _finished_head(head.payload, int(head.key))
+                if served is not None:
+                    protected.add(served.generation)
         valid_heads = [
             head for head in heads.items if _named_generations(head.key, head.payload) is not None
         ]
-        protected = set().union(
-            *(_named_generations(head.key, head.payload) or set() for head in valid_heads)
-        )
+        for head in valid_heads:
+            protected.update(_named_generations(head.key, head.payload) or set())
         if finished is not None:
             # Cleanup metadata damage must not make readable groups orphaned.
             protected.add(finished.generation)

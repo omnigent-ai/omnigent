@@ -239,6 +239,19 @@ def test_attribution_preserves_deployment_session_id_widths(
                 break
         else:
             pytest.fail("The decimal-id attribution build did not finish")
+        generation = result["generation"]
+        activity_token = root_id if public_width <= 53 else "i:" + "0" * 30 + "2a"
+        link_token = root_id if public_width <= 60 else "i:" + "0" * 30 + "2a"
+        activity_rows = runtime.beta.list_docs(
+            project_id, attribution_snapshot.ROWS_KIND, prefix=f"{generation}:a:"
+        ).items
+        assert f"{generation}:a:{activity_token}:{day_of(now):06d}:{ticket.id}" in {
+            row.key for row in activity_rows
+        }
+        link_rows = runtime.beta.list_docs(
+            project_id, attribution_snapshot.ROWS_KIND, prefix=f"{generation}:l:"
+        ).items
+        assert f"{generation}:l:{link_token}:{fallback.id}" in {row.key for row in link_rows}
         assert result["total_micros"] == 28
         roles = attribution_snapshot.read_snapshot(runtime, project_id, dimension="role", days=2)
         assert roles["items"] == [{"identity_id": made.id, "micros": 28}]

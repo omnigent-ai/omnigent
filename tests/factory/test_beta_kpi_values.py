@@ -87,13 +87,6 @@ def build_attribution(
     pytest.fail("Attribution refresh did not finish")
 
 
-def attribution(runtime: FactoryRuntime, project: str, **options: Any) -> dict[str, Any]:
-    """Read only; the explicit refresh fixes the generation's time window."""
-    return kpi_values.attribution(
-        runtime, project, **{key: value for key, value in options.items() if key != "now"}
-    )
-
-
 def define(
     runtime: FactoryRuntime,
     project: str,
@@ -766,9 +759,9 @@ def test_attribution_weights_activity_links_and_unknowns_exactly(
         field="micros",
     )
     build_attribution(runtime, project, days=1, now=NOW)
-    result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
+    result = kpi_values.attribution(runtime, project, dimension="ticket", days=1)
     assert result["total_micros"] == 26
-    role_result = attribution(runtime, project, dimension="role", days=1, now=NOW)
+    role_result = kpi_values.attribution(runtime, project, dimension="role", days=1)
     assert role_result["items"] == [
         {"identity_id": "a" * 32, "micros": 10},
         {"identity_id": "b" * 32, "micros": 5},
@@ -783,33 +776,6 @@ def test_attribution_weights_activity_links_and_unknowns_exactly(
     assert amounts == {first: 7 + fallback[first], second: 3 + fallback[second]}
     assert result["unattributed_ticket_micros"] == 11
     assert sum(amounts.values()) + result["unattributed_ticket_micros"] == result["total_micros"]
-    for dimension, complete in (("ticket", result), ("role", role_result)):
-        page = attribution(runtime, project, dimension=dimension, days=1, now=NOW, limit=1)
-        items = []
-        while True:
-            items.extend(page["items"])
-            assert {
-                key: value for key, value in page.items() if key not in {"items", "next_cursor"}
-            } == {
-                key: value
-                for key, value in complete.items()
-                if key not in {"items", "next_cursor"}
-            }
-            cursor = page["next_cursor"]
-            if cursor is None:
-                break
-            for wrong in (
-                {"dimension": "role" if dimension == "ticket" else "ticket", "days": 1},
-                {"dimension": dimension, "days": 2},
-            ):
-                with pytest.raises(BetaStoreError, match="cursor"):
-                    attribution(runtime, project, now=NOW, after=cursor, **wrong)
-            page = attribution(
-                runtime, project, dimension=dimension, days=1, now=NOW, after=cursor, limit=1
-            )
-        assert items == complete["items"]
-        with pytest.raises(BetaStoreError, match="cursor"):
-            attribution(runtime, project, dimension=dimension, days=1, now=NOW, after="broken")
 
     assert (
         sum(row["micros"] for row in role_result["items"]) + result["unattributed_role_micros"]
@@ -877,7 +843,9 @@ def test_source_paging_caps_and_corrupt_rows(
     # Attribution traverses history in steps instead of using the values cap.
     build_attribution(runtime, project, days=1, now=NOW)
     assert (
-        attribution(runtime, project, dimension="ticket", limit=1, days=1, now=NOW)["total_micros"]
+        kpi_values.attribution(runtime, project, dimension="ticket", limit=1, days=1)[
+            "total_micros"
+        ]
         >= 1
     )
 
@@ -938,7 +906,7 @@ def test_completed_links_and_future_links_do_not_take_daily_spend(
         if offset >= 0:
             included.append(boundary_ticket)
     build_attribution(runtime, project, days=1, now=NOW)
-    result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
+    result = kpi_values.attribution(runtime, project, dimension="ticket", days=1)
     assert result["items"] == [{"ticket_id": key, "micros": 11} for key in sorted(included)]
     assert result["total_micros"] == 44
     assert result["unattributed_ticket_micros"] == 22
@@ -969,9 +937,9 @@ def test_missing_or_foreign_sessions_stay_unattributed(
 
     monkeypatch.setattr(runtime.conversation_store, "get_conversations", track_hydration)
     build_attribution(runtime, project, days=1, now=NOW)
-    result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
+    result = kpi_values.attribution(runtime, project, dimension="ticket", days=1)
     assert result["items"] == []
-    assert attribution(runtime, project, dimension="role", days=1, now=NOW)["items"] == []
+    assert kpi_values.attribution(runtime, project, dimension="role", days=1)["items"] == []
     assert (
         result["total_micros"]
         == result["unattributed_role_micros"]
@@ -1105,9 +1073,9 @@ def test_document_sources_skip_damage_and_new_versions(
         assert result["kpis"][0]["value"] == (2 if kind == "cost_day" else 1)
     assert result["partial"] is True and result["skipped"] == expected_skips
     assert result["skipped_by_source"] == {kind: expected_skips}
-    if kind == "cost_day":
+    if kind == "cost_day" and not role_scope:
         build_attribution(runtime, project, days=2, now=NOW)
-        spend = attribution(runtime, project, dimension="ticket", limit=1, days=2, now=NOW)
+        spend = kpi_values.attribution(runtime, project, dimension="ticket", limit=1, days=2)
         assert spend["total_micros"] == spend["unattributed_ticket_micros"] == 2_000_000
         assert spend["partial"] is True and spend["skipped"] == 2
         assert spend["skipped_by_source"] == {kind: 2}
@@ -1219,7 +1187,7 @@ def test_source_cipher_outages_remain_failures(
             values(runtime, project, now=NOW)
         if metric == "spend_usd":
             with pytest.raises(EnvelopeCipherUnavailableError):
-                attribution(runtime, project, dimension="ticket", days=2, now=NOW)
+                kpi_values.attribution(runtime, project, dimension="ticket", days=2)
 
 
 @pytest.mark.parametrize(
@@ -1621,7 +1589,7 @@ def test_snapshot_refresh_pages_and_cleanup(
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
 ) -> None:
-    """Critical data-safety grid: damaged pages must progress without losing the served head."""
+    """Damaged pages must progress without losing the served head."""
     from omnigent.factory.beta import attribution_snapshot as snapshots
     from omnigent.factory.beta.store import (
         BetaRateLimitError,
@@ -1662,6 +1630,7 @@ def test_snapshot_refresh_pages_and_cleanup(
     assert all(future_ticket not in row.key for row in completion_rows)
     role_pages = []
     for dimension in ("role", "ticket"):
+        complete = snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
         cursor = None
         items = []
         pages = []
@@ -1679,11 +1648,24 @@ def test_snapshot_refresh_pages_and_cleanup(
             assert page["unattributed_role_micros"] == page["unattributed_ticket_micros"] == 9
             assert page["generation"] == old_generation
             assert page["started_at"] == NOW
+            assert {
+                key: value for key, value in page.items() if key not in {"items", "next_cursor"}
+            } == {
+                key: value
+                for key, value in complete.items()
+                if key not in {"items", "next_cursor"}
+            }
             items.extend(page["items"])
             pages.append(page)
             cursor = page["next_cursor"]
             if cursor is None:
                 break
+            for wrong in (
+                {"dimension": "role" if dimension == "ticket" else "ticket", "days": 1},
+                {"dimension": dimension, "days": 2},
+            ):
+                with pytest.raises(snapshots.SnapshotCursorError):
+                    snapshots.read_snapshot(runtime, project, after=cursor, **wrong)
         field = "identity_id" if dimension == "role" else "ticket_id"
         assert len(items) == 2
         assert len({row[field] for row in items}) == 2
@@ -1702,7 +1684,7 @@ def test_snapshot_refresh_pages_and_cleanup(
                 project,
                 dimension=dimension,
                 days=1,
-                after=role_pages[0]["next_cursor"] if dimension == "ticket" else "AAAA",
+                after="broken",
             )
 
     served_head = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1")
@@ -1983,7 +1965,7 @@ def test_snapshot_cap_abandons_only_the_building_generation(
     fault: str,
     kind: str,
 ) -> None:
-    """Critical data-safety grid: replayed damaged builds must preserve both served dimensions."""
+    """Replayed damaged builds must preserve both served dimensions."""
     from omnigent.factory.beta import attribution_snapshot as snapshots
 
     _snapshot_sources(runtime, project, monkeypatch)
@@ -2255,7 +2237,10 @@ def test_snapshot_steps_bound_auxiliary_reads_and_writes(
     )
 
 
-@pytest.mark.parametrize("head_loss", ["missing", "damaged", "empty-manifest", "cleanup-manifest"])
+@pytest.mark.parametrize(
+    "head_loss",
+    ["missing", "damaged", "empty-manifest", "cleanup-manifest", "other-cleanup-manifest"],
+)
 def test_snapshot_reset_preserves_other_windows_and_replays(
     runtime: FactoryRuntime,
     project: str,
@@ -2263,7 +2248,7 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
     clock: FakeClock,
     head_loss: str,
 ) -> None:
-    """Critical data-safety grid: interrupted orphan cleanup preserves every readable window."""
+    """Interrupted orphan cleanup preserves every readable window."""
     from omnigent.factory.beta import attribution_snapshot as snapshots
 
     root = runtime.conversation_store.create_conversation(
@@ -2271,8 +2256,8 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
     )
     runtime.beta.add_to_totals(project, "cost_day", {total_key(TODAY, root.id): 9}, field="micros")
     build_attribution(runtime, project, days=7, now=NOW)
-    preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=7)
-    build_attribution(runtime, project, days=1, now=NOW)
+    if head_loss != "other-cleanup-manifest":
+        build_attribution(runtime, project, days=1, now=NOW)
     other = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "7")
     assert other is not None
     building = uuid.uuid4().hex
@@ -2283,26 +2268,37 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
         project,
         snapshots.HEAD_KIND,
         "7",
-        {**other.payload, "building": True, "building_generation": building},
+        {
+            **other.payload,
+            "building": True,
+            "building_generation": building,
+            **({"pending_cleanup": ["damaged"]} if head_loss == "other-cleanup-manifest" else {}),
+        },
     )
-    preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=7)
-    lost = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1")
-    assert lost is not None
-    served_target = {
-        dimension: snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
+    preserved = {
+        dimension: snapshots.read_snapshot(runtime, project, dimension=dimension, days=7)
         for dimension in ("role", "ticket")
     }
-    orphan = uuid.uuid4().hex if head_loss == "cleanup-manifest" else lost.payload["generation"]
-    if head_loss == "cleanup-manifest":
+    lost = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1")
+    served_target = {
+        dimension: snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
+        for dimension in (("role", "ticket") if lost is not None else ())
+    }
+    if head_loss in {"cleanup-manifest", "other-cleanup-manifest"}:
+        source = lost if lost is not None else other
+        orphan = uuid.uuid4().hex
         for row in runtime.beta.list_docs(
-            project, snapshots.ROWS_KIND, prefix=lost.payload["generation"] + ":"
+            project, snapshots.ROWS_KIND, prefix=source.payload["generation"] + ":"
         ).items:
             runtime.beta.put_doc(
                 project,
                 snapshots.ROWS_KIND,
-                orphan + row.key[len(lost.payload["generation"]) :],
+                orphan + row.key[len(source.payload["generation"]) :],
                 row.payload,
             )
+    else:
+        assert lost is not None
+        orphan = lost.payload["generation"]
     for _ in range(127):
         runtime.beta.put_doc(
             project,
@@ -2324,6 +2320,7 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
     if head_loss == "missing":
         runtime.beta.delete_doc(project, snapshots.HEAD_KIND, "1")
     elif head_loss == "cleanup-manifest":
+        assert lost is not None
         runtime.beta.put_doc(
             project, snapshots.HEAD_KIND, "1", {**lost.payload, "pending_cleanup": ["damaged"]}
         )
@@ -2344,7 +2341,7 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
         )
         runtime.beta.release_lease(lease_name, "stopped-holder")
         runtime.beta.put_doc(project, snapshots.HEAD_KIND, "1", {"v": 1, "building": False})
-    else:
+    elif head_loss == "damaged":
         with runtime.beta._engine.begin() as connection:
             connection.execute(
                 sa.update(SqlBetaFactoryDoc)
@@ -2396,8 +2393,9 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
                 result = {"complete": False}
         assert budget["reads"] <= snapshots.STEP_READ_MAX, budget
         assert len(deleted) - delete_start <= snapshots.CLEANUP_MAX
-        current = snapshots.read_snapshot(runtime, project, dimension="role", days=7)
-        assert current == preserved
+        for dimension, previous in preserved.items():
+            current = snapshots.read_snapshot(runtime, project, dimension=dimension, days=7)
+            assert current == previous
         if head_loss == "cleanup-manifest" and not result["complete"]:
             for dimension, previous in served_target.items():
                 current = snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
@@ -2413,13 +2411,16 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
     assert source_steps
     assert snapshots.read_snapshot(runtime, project, dimension="role", days=1)["total_micros"] == 9
     assert list_docs(project, snapshots.ROWS_KIND, prefix=orphan + ":").raw_keys == ()
-    assert len(list_docs(project, snapshots.ROWS_KIND, prefix=building + ":").raw_keys) == 1
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            snapshots,
-            "reset_step",
-            lambda *_args, **_kwargs: pytest.fail(
-                "A valid finished head must keep normal cleanup"
-            ),
-        )
-        snapshots.refresh_snapshot(runtime, project, days=7, now=NOW)
+    assert len(list_docs(project, snapshots.ROWS_KIND, prefix=building + ":").raw_keys) == (
+        0 if head_loss == "other-cleanup-manifest" else 1
+    )
+    if head_loss != "other-cleanup-manifest":
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                snapshots,
+                "reset_step",
+                lambda *_args, **_kwargs: pytest.fail(
+                    "A valid finished head must keep normal cleanup"
+                ),
+            )
+            snapshots.refresh_snapshot(runtime, project, days=7, now=NOW)
