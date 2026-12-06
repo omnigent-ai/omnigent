@@ -16,6 +16,12 @@ MCP_SELECTION_HEADER = "X-Omnigent-MCP-Selection"
 #: stored session selection may use the name.
 FACTORY_MCP_SERVICE = "_omnigent_factory"
 FACTORY_MCP_SELECTION = MCP_SELECTION_PREFIX + FACTORY_MCP_SERVICE
+FACTORY_MCP_PATH = "/v1/factory/mcp"
+
+
+def mcp_service_path(service: str) -> str:
+    """Keep Factory's tool namespace while routing it to its own endpoint."""
+    return FACTORY_MCP_PATH if service == FACTORY_MCP_SERVICE else f"/v1/mcp/{service}"
 
 
 def mcp_selection_revision(bundle_location: str, labels: dict[str, str]) -> str:

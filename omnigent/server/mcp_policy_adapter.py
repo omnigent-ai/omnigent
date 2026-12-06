@@ -81,7 +81,12 @@ class McpPolicyAdapter:
         )
 
     async def authorize(
-        self, request: Request, session_id: str, service_id: str
+        self,
+        request: Request,
+        session_id: str,
+        service_id: str,
+        *,
+        bound_runner_only: bool = False,
     ) -> McpPolicyContext:
         caller = require_user(request, self.auth_provider)
         await require_access(
@@ -91,7 +96,9 @@ class McpPolicyAdapter:
         if conv is None or conv.archived:
             raise HTTPException(404, "MCP session is unavailable")
         if service_id == FACTORY_MCP_SERVICE:
-            return await self._authorize_factory(request, conv, caller)
+            return await self._authorize_factory(
+                request, conv, caller, bound_runner_only=bound_runner_only
+            )
         spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, self.agent_store)
         config = (
             next(
@@ -120,7 +127,12 @@ class McpPolicyAdapter:
         )
 
     async def _authorize_factory(
-        self, request: Request, conv: Conversation, caller: str | None
+        self,
+        request: Request,
+        conv: Conversation,
+        caller: str | None,
+        *,
+        bound_runner_only: bool = False,
     ) -> McpPolicyContext:
         """Only the session's runner may reach Factory tools, and only while its gate is open.
 
@@ -130,7 +142,7 @@ class McpPolicyAdapter:
         factory = getattr(request.app.state, "factory", None)
         if factory is None or not factory.has_tool_providers():
             raise HTTPException(404, "MCP service is unavailable")
-        if not runner_authorized(request, conv):
+        if not runner_authorized(request, conv, bound_only=bound_runner_only):
             raise HTTPException(403, "Factory tools require the session's runner")
         actor = mcp_policy_actor(request, conv, caller)
         tool_error = await factory.preflight_tool_request(request, conv, actor)
