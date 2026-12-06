@@ -120,6 +120,34 @@ describe("a template's link", () => {
     );
   });
 
+  it("keeps the name and choices the viewer made when a try fails, and retries with them", async () => {
+    vi.mocked(getSpaceTemplate).mockResolvedValue(SUMMARY);
+    vi.mocked(createSpaceFromTemplate)
+      .mockRejectedValueOnce(new Error("The server is unavailable."))
+      .mockResolvedValueOnce(spaceFixture({ id: "mine" }));
+    renderWithSpaces(<SpaceTemplatePage />, {
+      path: "/space/template/tpl-1",
+      route: "/space/template/:templateId",
+    });
+
+    fireEvent.change(await screen.findByRole("textbox", { name: "Name" }), {
+      target: { value: "My course" },
+    });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Start with sample data" }));
+    fireEvent.click(screen.getByRole("button", { name: "Use this template" }));
+    expect(await screen.findByText(/The server is unavailable/)).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("My course");
+    expect(screen.getByRole("checkbox", { name: "Start with sample data" })).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(createSpaceFromTemplate).toHaveBeenLastCalledWith("tpl-1", {
+        name: "My course",
+        sampleData: false,
+      }),
+    );
+  });
+
   it("doesn't make a space with a blank name", async () => {
     vi.mocked(getSpaceTemplate).mockResolvedValue(SUMMARY);
     renderWithSpaces(<SpaceTemplatePage />, {

@@ -1,7 +1,7 @@
 /**
  * A template's link (`/space/template/:templateId`): what the template is, and **Use this
  * template**, which makes the viewer's own space from its published code and defaults. Opening
- * it also lists the template under New space's Your templates.
+ * it also lists another person's template under New space's Shared with you.
  */
 import { useId, useState } from "react";
 import { Loader2Icon } from "lucide-react";

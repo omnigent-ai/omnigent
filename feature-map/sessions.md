@@ -586,15 +586,16 @@ the header menu), and each place is a separate entry point.
   A space's collections are shared, or per viewer (`collection_scopes`): in a
   per-viewer collection each viewer, even one who can only view, keeps their own
   records, which no one else sees and a copy never takes.
-  A space is shared **as a space** (Can view, Can edit, Can manage) or **as a template**,
-  chosen at the top of its share dialog; switching is refused while it is shared with anyone.
-  Under the read-only sharing modes (`read_only`, `restricted_read_only`) the dialog still
-  offers **Share as** → Template and template invitations, while Can edit and Can manage stay
-  unavailable.
-  A template's recipients get **Copy template link** (`/space/template/<id>`), whose page
-  offers **Use this template**, and find it under New space's **Shared with you**; either
-  makes their own space from its published code and the records its revision defines as
-  defaults, never the original's data. A space that asks to
+  A space is shared **as a space** (Can view, Can edit, Can manage) or **as a template**
+  (Can use); the mode is set when the space is made and cannot change. A template's share
+  dialog offers **Copy template link** (`/space/template/<id>`). Under the read-only sharing
+  modes (`read_only`, `restricted_read_only`) a template still offers Can use, while Can edit
+  and Can manage stay unavailable.
+  That link's page offers **Use this template**, with a name for the new space, **Start with
+  sample data** (shown when the template has records; unchecked, the new space has none) and
+  **Start the space’s session now** (unchecked, the viewer lands on the Spaces list). The
+  original's data never comes with it. The link's viewers find the template under New space's
+  **Shared with you**; the owner finds their own under **Your templates**. A space that asks to
   read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
   that navigated itself stops with **Reload space**, after which it asks again.
   With that allowed, a space can show which of the viewer's sessions wait for an answer
