@@ -605,3 +605,28 @@ def test_stage_text_and_moved_ticket_activity_use_the_scanned_values(
             assert projects.get(project_id, user_id=OWNER) == project
             assert tickets.get_ticket(project_id, ticket_id) == moved
             assert not any("Stored redacted" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"ids": []},
+        {"first": "wrong", "ids": ["b" * 32]},
+        {"first": "a" * 32, "ids": ["b" * 32] * 2},
+        {"first": "a" * 32, "ids": ["a" * 32]},
+        {"first": "a" * 32, "ids": [str(n) * 32 for n in range(5)]},
+        {"first": "a" * 32, "ids": ["invalid"]},
+        {"first": "a" * 32, "ids": "b" * 32},
+    ],
+)
+def test_malformed_extra_reviewers_fail_closed(extra: object) -> None:
+    # A valid extra reviewer is recognized; a malformed replacement grants nothing.
+    stored: dict[str, Any] = {
+        "reviewer_identity": "a" * 32,
+        "extra_reviewer_identities": {"first": "a" * 32, "ids": ["b" * 32]},
+    }
+    assert identity_store.reviewer_identities(stored) == ("a" * 32, "b" * 32)
+    assert identity_store.reviewer_identities(stored, present=["a" * 32]) == ("a" * 32,)
+    stored["extra_reviewer_identities"] = extra
+    assert identity_store.reviewer_identities(stored) == ("a" * 32,)

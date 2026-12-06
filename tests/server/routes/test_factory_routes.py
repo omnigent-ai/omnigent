@@ -22,7 +22,7 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import FeatureFlags
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -418,3 +418,25 @@ async def test_end_stages_and_outcomes_round_trip_and_an_edit_leaving_them_out_k
     ]
     later = await client.get(tickets_url, params={"completed_since": since + 1}, headers=AS_ALICE)
     assert later.json()["data"] == []
+
+
+@pytest.mark.asyncio
+async def test_manager_shares_but_cannot_grant_to_or_revoke_the_owner(
+    server: Any, db_uri: str
+) -> None:
+    client, _, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    url = f"/v1/projects/{project_id}/factory/shares"
+    for name in ("viewer", "editor"):
+        response = await client.put(
+            f"{url}/carol@example.com", json={"level": name}, headers=AS_BOB
+        )
+        assert response.status_code == 200, response.text
+    assert (await client.get(url, headers=AS_BOB)).status_code == 200
+    for headers in (AS_ALICE, AS_BOB):
+        for name in ("viewer", "manager"):
+            response = await client.put(f"{url}/{ALICE}", json={"level": name}, headers=headers)
+            assert response.status_code == 400, response.text
+        assert (await client.delete(f"{url}/{ALICE}", headers=headers)).status_code == 400
+    assert (await client.delete(f"{url}/carol@example.com", headers=AS_BOB)).status_code == 204
