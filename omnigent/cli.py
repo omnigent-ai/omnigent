@@ -4734,6 +4734,12 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
     help="Port to listen on.",
 )
 @click.option(
+    "--listen-fd",
+    type=int,
+    default=None,
+    hidden=True,
+)
+@click.option(
     "--database-uri",
     default=None,
     help="Database URI for stores.  [default: sqlite at <data-dir>/chat.db, "
@@ -4833,6 +4839,7 @@ def server(
     plane: str,
     host: str,
     port: int,
+    listen_fd: int | None,
     database_uri: str | None,
     conversation_database_uri: str | None,
     artifact_location: str | None,
@@ -4927,7 +4934,13 @@ def server(
     port_source = ctx.get_parameter_source("port")
     port_was_explicit = port_source is click.core.ParameterSource.COMMANDLINE
     listener = None
-    if port_was_explicit:
+    if listen_fd is not None:
+        from omnigent.server_listener import inherited_server_listener
+
+        listener = ctx.with_resource(inherited_server_listener(listen_fd))
+        if listener.getsockname()[:2] != (host, port):
+            raise click.UsageError("Inherited listener does not match --host and --port")
+    elif port_was_explicit:
         listener = ctx.with_resource(_bind_server_listener(host, port))
         if port == 0:
             port = int(listener.getsockname()[1])
