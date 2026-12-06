@@ -18,6 +18,7 @@ from fastapi import FastAPI
 
 from omnigent import debug_logging as dl
 from omnigent.runner.identity import (
+    OMNIGENT_INTERNAL_WS_ORIGIN,
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
@@ -367,6 +368,57 @@ async def test_the_frame_learns_when_the_published_revision_changed(
         "reason": "REVISION_CHANGED",
         "published_revision": newer.json()["published_revision"],
     }
+
+
+async def test_share_changes_refuse_an_untrusted_origin(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", "https://omnigent.example")
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+    foreign = {"Origin": "https://evil.example"}
+
+    refused = await client.put(
+        f"{base}/permissions",
+        json={"user_id": BOB, "level": 1},
+        headers={**_as(ALICE), **foreign},
+    )
+    assert refused.status_code == 403, refused.text
+    assert (await client.get(base, headers=_as(BOB))).status_code == 404
+
+    granted = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+    )
+    assert granted.status_code == 200, granted.text
+    revoke_refused = await client.delete(
+        f"{base}/permissions/{BOB}", headers={**_as(ALICE), **foreign}
+    )
+    assert revoke_refused.status_code == 403, revoke_refused.text
+    assert (await client.get(base, headers=_as(BOB))).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "origin_header",
+    [{"Origin": "https://omnigent.example"}, {"Origin": OMNIGENT_INTERNAL_WS_ORIGIN}],
+    ids=["allowlisted-origin", "first-party-sentinel"],
+)
+async def test_share_changes_accept_first_party_origins(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, origin_header: dict[str, str]
+) -> None:
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", "https://omnigent.example")
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+
+    granted = await client.put(
+        f"{base}/permissions",
+        json={"user_id": BOB, "level": 1},
+        headers={**_as(ALICE), **origin_header},
+    )
+    assert granted.status_code == 200, granted.text
+    revoked = await client.delete(
+        f"{base}/permissions/{BOB}", headers={**_as(ALICE), **origin_header}
+    )
+    assert revoked.status_code == 204, revoked.text
 
 
 async def test_sharing_follows_the_grant_levels(client: httpx.AsyncClient) -> None:
