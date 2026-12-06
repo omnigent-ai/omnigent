@@ -8,7 +8,9 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.factory.beta.memory import (
     MAX_TEXT_BYTES,
     SCAN_FACTOR,
@@ -80,7 +82,7 @@ def test_round_trip_keeps_shared_roles_and_projects_separate(
 
 
 def test_utf8_text_limit_and_unreadable_versions(
-    store: SqlAlchemyBetaFactoryStore, project: str
+    store: SqlAlchemyBetaFactoryStore, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     memory = ProjectMemory(store, project)
     text = "é" * (MAX_TEXT_BYTES // 2)
@@ -102,6 +104,21 @@ def test_utf8_text_limit_and_unreadable_versions(
     assert memory.search(MemorySearch(query="skip"))["hits"] == []
     for payload in unreadable:
         assert memory.read(payload["path"]) is None
+    memory.write("/project/damaged", "unreadable envelope")
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(
+                SqlBetaFactoryDoc.workspace_id == 0,
+                SqlBetaFactoryDoc.project_id == project,
+                SqlBetaFactoryDoc.doc_key == memory_key("/project/damaged").encode(),
+            )
+            .values(payload=sa.bindparam("damaged", type_=sa.LargeBinary)),
+            {"damaged": b"not-an-envelope"},
+        )
+    reads = record_doc_reads(store, monkeypatch)
+    assert len(memory.list_entries(MemoryList())["entries"]) == 1
+    assert reads == [5]  # The terminal page includes the unreadable envelope.
 
 
 def test_search_and_list_scan_pages_and_keep_snippets_bounded(
@@ -112,10 +129,10 @@ def test_search_and_list_scan_pages_and_keep_snippets_bounded(
 ) -> None:
     memory = ProjectMemory(store, project)
     area, rare = set(), set()
-    for index in range(220):
+    for index in range(520):
         clock.now += 1
         path = f"/project/area/{index}"
-        text = "x" * 300 + "Straße NEEDLE " + "y" * 300
+        text = "ß" * 100 + "x" * 200 + "Straße NEEDLE " + "y" * 300
         if index % 11 == 0:
             text += " rare-term"
             rare.add(path)
@@ -174,16 +191,26 @@ def test_search_and_list_scan_pages_and_keep_snippets_bounded(
         3,
     )
     assert len(hits) == len(rare) and {hit["path"] for hit in hits} == rare
-    # A term that's nowhere: each request reads only its own budget and continues
-    # where the previous one stopped, so the walk ends after one pass. The last row
-    # of each budget only shows that more follow, so each request checks nine new entries.
-    hits, requests, empty = walk(
-        lambda token: memory.search(MemorySearch(query="no match", limit=1, page_token=token)),
-        "hits",
-        1,
-    )
-    assert hits == [] and requests == math.ceil(total / (SCAN_FACTOR - 1))
-    assert empty == requests - 1
+    # Absent results consume one budget per request, including each lookahead row.
+    for size in (1, 50):
+        for request, results in (
+            (
+                lambda token, size=size: memory.search(
+                    MemorySearch(query="no match", limit=size, page_token=token)
+                ),
+                "hits",
+            ),
+            (
+                lambda token, size=size: memory.list_entries(
+                    MemoryList(path_prefix="/project/absent", page_size=size, page_token=token)
+                ),
+                "entries",
+            ),
+        ):
+            found, requests, empty = walk(request, results, size)
+            checked = size * SCAN_FACTOR - math.ceil(size * SCAN_FACTOR / (SCAN_PAGE + 1))
+            assert found == [] and requests == math.ceil(total / checked)
+            assert empty == requests - 1
     # A sparse prefix: empty pages still return a token, and the one entry is found once.
     entries, requests, empty = walk(
         lambda token: memory.list_entries(

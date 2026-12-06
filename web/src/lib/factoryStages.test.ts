@@ -4,6 +4,7 @@ import type { FactoryStage } from "./factoryApi";
 import {
   activeStages,
   endStages,
+  finishedSummary,
   isEndStage,
   stageOutcome,
   supportsOutcomes,
@@ -37,5 +38,23 @@ describe("Factory end stages", () => {
     ];
     expect(ids(endStages(plain))).toEqual(["done"]);
     expect(isEndStage(plain, undefined)).toBe(false);
+  });
+
+  it("sums Finished from each end stage's count, in stage order, once every one is counted", () => {
+    const ends: FactoryStage[] = [
+      { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
+      { id: "dropped", name: "Dropped", is_complete: true, outcome: "cancelled" },
+    ];
+    const counted = new Map([
+      ["dropped", { count: 1, more: false }],
+      ["merged", { count: 100, more: true }],
+    ]);
+    expect(finishedSummary(ends, counted)).toEqual({
+      total: "101+",
+      label: "100+ Merged, 1 Dropped",
+    });
+    // A stage not yet counted shows only its name, and the total waits for it.
+    const partly = new Map([["merged", { count: 2, more: false }]]);
+    expect(finishedSummary(ends, partly)).toEqual({ total: undefined, label: "2 Merged, Dropped" });
   });
 });

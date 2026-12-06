@@ -6,18 +6,20 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import asc, desc, func, or_, select
+from sqlalchemy import Engine, asc, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
 from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
+    SchemaPolicy,
     generate_file_id,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import PagedList, StoredFile
 from omnigent.stores.file_store import FileStore
@@ -116,7 +118,7 @@ class SqlAlchemyFileStore(FileStore):
     SQLAlchemy ORM.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
         Initialize the SQLAlchemy file store.
 
@@ -124,7 +126,7 @@ class SqlAlchemyFileStore(FileStore):
             e.g. ``"sqlite:///files.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.file_store",
@@ -134,6 +136,11 @@ class SqlAlchemyFileStore(FileStore):
             query_name_prefix="omnigent.file_store",
             immediate=True,
         )
+
+    @property
+    def transaction_engine(self) -> Engine:
+        """Expose the engine for coordinated writes to core file rows."""
+        return self._engine
 
     def create(
         self,
@@ -302,24 +309,6 @@ class SqlAlchemyFileStore(FileStore):
                 last_id=entities[-1].id if entities else None,
                 has_more=has_more,
             )
-
-    def merge_source_metadata(
-        self,
-        file_id: str,
-        session_id: str,
-        key: str,
-        changes: dict[str, Any],
-        *,
-        max_bytes: int,
-    ) -> StoredFile | None:
-        """Merge *changes* into a session file's metadata dict. See base class for contract."""
-
-        def write(session: Session) -> StoredFile | None:
-            return merge_file_metadata(
-                session, file_id, session_id, key, changes, max_bytes=max_bytes
-            )
-
-        return run_write_transaction(self._session_immediate, "merge_file_metadata", write)
 
     def delete(
         self,

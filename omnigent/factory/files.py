@@ -39,6 +39,7 @@ from omnigent.factory.ticket_store import (
     TicketEventCapError,
     TicketStoreError,
     parse_id,
+    public_event_payload,
 )
 from omnigent.factory.tickets import require_level
 from omnigent.runtime.content_resolver import (
@@ -414,7 +415,7 @@ def list_attachments(
         if since is not None and event.created_at < since:
             cursor = None
             break
-        output = dict(event.payload)
+        output = public_event_payload(event)
         if kind is not None and output.get("kind") != kind:
             continue
         file_id = parse_id(output.get("file_id"))

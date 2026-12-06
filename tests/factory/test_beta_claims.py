@@ -13,7 +13,7 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.db import envelope
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryQueue
 from omnigent.db.db_models import SqlProject, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import background
@@ -438,17 +438,8 @@ def test_damaged_workspace_counters_do_not_stop_claim_renewals(
             )
             .values(payload=sa.literal(b"\x01\x00not a compression frame", sa.LargeBinary))
         )
-    queue_states = []
-    sweep_queue = store.sweep_queue
-
-    def queue_swept(state: dict[str, Any]) -> Any:
-        queue_states.append(dict(state))
-        return sweep_queue(state)
-
-    monkeypatch.setattr(store, "sweep_queue", queue_swept)
     clock.now += 86_400
     assert _sweep(store) == 0
-    assert queue_states and all(state["claims_complete"] for state in queue_states)
     for workspace in (4, 9):
         assert _expiry(db_uri, "C0HELD", workspace) == day_of(clock.now) + CLAIM_TTL_DAYS
     with get_or_create_engine(db_uri).connect() as connection:
@@ -462,6 +453,14 @@ def test_damaged_workspace_counters_do_not_stop_claim_renewals(
     assert all(
         row[1] == b"\x01\x00not a compression frame" for row in rows if row.workspace_id == 4
     )
+
+    with store._engine.connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(SqlBetaFactoryQueue.id).where(*beta_store._lease_pk("sweep"))
+            ).first()
+            is None
+        )
 
 
 @pytest.mark.parametrize("down", [None, "decrypt", "encrypt", "create", "enter"])
@@ -517,15 +516,6 @@ def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
     monkeypatch.setattr(
         cipher, "decrypt", lambda *args: require_principal(decrypt, "decrypt", *args)
     )
-    queue_states = []
-    sweep_queue = store.sweep_queue
-
-    def queue_swept(state: dict[str, Any]) -> Any:
-        result = sweep_queue(state)
-        queue_states.append(dict(state))
-        return result
-
-    monkeypatch.setattr(store, "sweep_queue", queue_swept)
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
     pages = []
     sweep_claims = store.sweep_claims
@@ -547,6 +537,7 @@ def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
     def release_without_principal(*args: Any, **kwargs: Any) -> Any:
         assert principal.get() is None
         assert beta_store.current_workspace_id() == 0
+        assert kwargs.get("completed") is True
         lease_operations.append("release")
         return release(*args, **kwargs)
 
@@ -562,7 +553,6 @@ def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
         expected = original_expiry + (workspace == 9 or down is None)
         assert _expiry(db_uri, "C0HELD", workspace) == expected
     assert set(visited) == {4, 9} and principal.get() is None
-    assert queue_states[-1]["queue_complete"] is True
     if down in ("create", "enter"):
         assert "Background principal unavailable in workspace 4" in caplog.text
         assert "private principal details" not in caplog.text

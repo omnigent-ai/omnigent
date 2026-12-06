@@ -44,7 +44,7 @@ import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePage
 import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
-import { SpaceStartDialog } from "./SpaceStart";
+import { SPACE_INTRO, SpaceStartDialog } from "./SpaceStart";
 import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { IN_APP_SPACE_OPEN, appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
 import {
@@ -163,7 +163,7 @@ function SpaceRow({
         className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:content-['']"
       >
         <span className="truncate text-[15px] font-semibold">{space.name}</span>
-        <span className="truncate text-ui text-muted-foreground/80">{subtitle}</span>
+        <span className="truncate text-ui text-muted-foreground">{subtitle}</span>
       </button>
       {hasMenu && (
         // Hidden until the row is hovered or focused on desktop, as on automation rows.
@@ -356,8 +356,7 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
       <PanelsTopLeftIcon className="size-8 text-muted-foreground/50" />
       <p className="text-ui font-medium">No spaces yet</p>
       <p className="max-w-sm text-sm text-muted-foreground">
-        A space is a small app an agent builds for you: a board, a tracker, a report. Describe one
-        and a session builds it, or start from a template.
+        {SPACE_INTRO} Describe one and a session builds it, or start from a template.
       </p>
       <Button className="mt-2" componentId="spaces.empty.create" onClick={onCreate}>
         Create space

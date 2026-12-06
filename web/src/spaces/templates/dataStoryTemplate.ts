@@ -200,7 +200,7 @@ input[type='text']:focus-visible { outline: 2px solid var(--focus); outline-offs
 .idea .question { margin: 0; }
 .idea .why { margin: 0; color: var(--muted); font-size: 13px; }
 .idea .chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.chip { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; background: var(--faint); color: var(--muted); }
+.chip { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; background: var(--faint); color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip[data-effort='quick'] { background: var(--done-soft); color: var(--done); }
 .chip[data-effort='deep'] { background: var(--waiting-soft); color: var(--waiting); }
 .idea .cited { font-size: 12.5px; color: var(--muted); }
@@ -226,12 +226,16 @@ input[type='text']:focus-visible { outline: 2px solid var(--focus); outline-offs
 .headline-card .delta[data-tone='good'] { color: var(--up); }
 .headline-card .delta[data-tone='bad'] { color: var(--down); }
 .headline-card .context { color: var(--muted); font-size: 13px; }
-.summary-text { font-size: 16px; line-height: 1.6; max-width: 720px; margin: 0; }
-.section { display: grid; gap: 10px; }
+.summary-text { font-size: 16px; line-height: 1.6; max-width: var(--story-column); margin: 0; }
+.section { display: grid; gap: 10px; max-width: var(--story-column); }
+/* One reading column: the text, charts, cards and sources share it. A narrower page fills its width. */
+main { --story-column: 720px; }
+.headline-card, .about, .building { max-width: var(--story-column); }
+.column { height: 0; max-width: var(--story-column); }
 .section h2 { font-size: 18px; margin: 0; }
-.section .body { margin: 0; max-width: 720px; line-height: 1.6; }
-.takeaway { margin: 0; padding: 8px 12px; border-left: 3px solid var(--accent); background: var(--accent-soft); border-radius: 0 8px 8px 0; max-width: 720px; }
-.chart-box { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px 8px; }
+.section .body { margin: 0; max-width: var(--story-column); line-height: 1.6; }
+.takeaway { margin: 0; padding: 8px 12px; border-left: 3px solid var(--accent); background: var(--accent-soft); border-radius: 0 8px 8px 0; max-width: var(--story-column); }
+.chart-box { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px 8px; max-width: var(--story-column); }
 .chart-box h3 { font-size: 13px; margin: 0 0 6px; color: var(--muted); font-weight: 600; }
 .chart.chart { width: 100%; height: auto; display: block; overflow: visible; }
 .chart .grid { stroke: var(--faint); stroke-width: 1; }
@@ -574,14 +578,23 @@ ${SPACE_KIT_HELPERS}
     return node;
   }
 
+  // The width a chart's drawing is laid out at: the story column less the chart box's own padding and
+  // border, so the SVG is drawn at its CSS size and its labels keep their size.
+  var CHART_BOX_CHROME = 30;
+  function chartWidth(options) {
+    if (options && options.width) return Math.max(280, Math.min(900, options.width));
+    var column = $('column').clientWidth || $('view').clientWidth || 640;
+    return Math.max(280, column - CHART_BOX_CHROME);
+  }
+
   // A chart for one series record: line, area, bar or column, with annotations, a legend that
   // hides and shows series, and each point's value on hover or focus.
   function chart(chartId, options) {
     var data = seriesById()[chartId];
     if (!data) return el('p', { class: 'muted', text: 'No data for this chart yet.' });
-    var width = Math.max(280, Math.min(900, (options && options.width) || $('view').clientWidth || 640));
+    var width = chartWidth(options);
     var height = (options && options.height) || Math.round(Math.max(180, Math.min(300, width * 0.42)));
-    var pad = { l: 46, r: 16, t: 16, b: 28 };
+    var unit = data.unit || '';
     var visible = data.series.filter(function (entry) { return !hiddenSeries[chartId + '/' + entry.name]; });
     var xs = [];
     data.series.forEach(function (entry) { entry.points.forEach(function (point) { if (xs.indexOf(point.x) === -1) xs.push(point.x); }); });
@@ -594,21 +607,48 @@ ${SPACE_KIT_HELPERS}
     if (bars || (lo > 0 && lo < hi * 0.35)) lo = Math.min(0, lo);
     if (bars) hi = Math.max(0, hi);
     if (hi === lo) hi = lo + 1;
+    // The axes carry the unit on every value tick, and the chart's own axis labels when it has them.
+    // Tick labels get at most 40% of the width, so the plot keeps room whatever the values are.
+    var ticks = [0, 0.5, 1].map(function (step) { return lo + (hi - lo) * step; });
+    var tickRoom = Math.floor(width * 0.4);
+    var maxChars = Math.max(7, Math.floor((tickRoom - (data.y_label ? 30 : 12)) / 6.5));
+    // A tick keeps its magnitude: the unit goes first, then the number's compact or exponent form.
+    // When the unit does not fit on a tick, it moves to the axis title.
+    var fullTexts = ticks.map(function (value) { return format(value, unit); });
+    var unitOnTicks = fullTexts.every(function (text) { return text.length <= maxChars; });
+    var tickText = unitOnTicks ? fullTexts : ticks.map(function (value) {
+      var bare = format(value);
+      return bare.length <= maxChars ? bare : value.toExponential(1).replace('+', '');
+    });
+    var widest = Math.max.apply(null, tickText.map(function (text) { return text.length; }));
+    // The axis title is the y label plus the unit when the unit is off the ticks. A title too long for
+    // the plot's height keeps the unit and drops the label, since the unit is what reads the numbers.
+    var titleRoom = Math.floor((height - 16 - (data.x_label ? 42 : 28)) / 5.5);
+    var unitTitle = !unitOnTicks && unit ? '(' + unit + ')' : '';
+    var fullTitle = [data.y_label || '', unitTitle].filter(Boolean).join(' ');
+    var axisTitle = fullTitle.length <= titleRoom || !unitTitle ? fullTitle : unitTitle;
+    var pad = { l: Math.min(tickRoom, Math.max(40, Math.ceil(widest * 6.5) + 8) + (axisTitle ? 24 : 6)), r: 16, t: 16, b: data.x_label ? 42 : 28 };
     var y = scale(lo, hi, height - pad.b, pad.t);
     var band = (width - pad.l - pad.r) / Math.max(1, xs.length);
     var x = function (key) { return pad.l + band * xs.indexOf(key) + band / 2; };
     var node = svg('svg', { class: 'chart', viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': data.title || 'Chart' });
-    [0, 0.5, 1].forEach(function (step) {
-      var value = lo + (hi - lo) * step;
+    ticks.forEach(function (value, index) {
       node.appendChild(svg('line', { class: 'grid', x1: pad.l, x2: width - pad.r, y1: y(value), y2: y(value) }));
-      node.appendChild(svg('text', { class: 'axis-label', x: pad.l - 6, y: y(value) + 4, 'text-anchor': 'end', text: format(value) }));
+      node.appendChild(svg('text', { class: 'axis-label', x: pad.l - 6, y: y(value) + 4, 'text-anchor': 'end', text: tickText[index] }));
     });
+    if (axisTitle) {
+      var titleText = axisTitle.length > titleRoom ? axisTitle.slice(0, titleRoom - 1) + '…' : axisTitle;
+      node.appendChild(svg('text', { class: 'axis-label', transform: 'translate(12 ' + ((pad.t + height - pad.b) / 2) + ') rotate(-90)', 'text-anchor': 'middle', text: titleText }));
+    }
     var every = Math.max(1, Math.ceil(xs.length / Math.max(2, Math.floor(width / 90))));
+    var keyY = height - (data.x_label ? 22 : 8);
     xs.forEach(function (key, index) {
       if (index % every) return;
-      node.appendChild(svg('text', { class: 'axis-label', x: x(key), y: height - 8, 'text-anchor': 'middle', text: String(key).slice(0, 12) }));
+      node.appendChild(svg('text', { class: 'axis-label', x: x(key), y: keyY, 'text-anchor': 'middle', text: String(key).slice(0, 12) }));
     });
-    var unit = data.unit || '';
+    if (data.x_label) {
+      node.appendChild(svg('text', { class: 'axis-label', x: (pad.l + width - pad.r) / 2, y: height - 4, 'text-anchor': 'middle', text: String(data.x_label).slice(0, 60) }));
+    }
     visible.forEach(function (entry) {
       var stroke = color(data.series.indexOf(entry));
       if (bars) {
@@ -877,7 +917,7 @@ ${SPACE_KIT_HELPERS}
   }
 
   function ideaCard(idea, picked, disabled) {
-    var chips = (idea.sources || []).slice(0, 3).map(function (source) { return el('span', { class: 'chip', title: source.detail || null, text: source.name }); });
+    var chips = (idea.sources || []).slice(0, 3).map(function (source) { return el('span', { class: 'chip', title: source.detail ? source.name + ': ' + source.detail : source.name, text: source.name }); });
     if (idea.effort) chips.unshift(el('span', { class: 'chip', 'data-effort': idea.effort, text: idea.effort === 'quick' ? 'Quick' : idea.effort === 'deep' ? 'Deep dive' : 'A few minutes' }));
     return el('article', { class: 'idea', 'data-picked': picked ? 'true' : null, 'data-omnigent-ref': 'ideas/current#' + idea.id, 'data-omnigent-label': idea.title }, [
       el('h3', { text: idea.title }),
@@ -1147,6 +1187,7 @@ const KIT_BODY = `
   </section>
 
   <div id="content" hidden>
+    <div id="column" class="column" aria-hidden="true"></div>
     <div id="view" class="view"></div>
     <section id="about" class="about" hidden></section>
   </div>
@@ -1221,6 +1262,10 @@ scale(d0, d1, r0, r1) is a linear scale; color(index) is a series color; tip(nod
 hover and focus tooltip; openSession(id); ref(path) for data-omnigent-ref; ago(iso);
 wrap(text, maxChars, maxLines) splits text for SVG; plain(text) drops Markdown marks; calm is
 true when the viewer prefers reduced motion; canAct, canWrite.
+
+The story has one reading column, 720px wide at most (the full width in a narrow page): its text,
+charts and cards use it. Size any wide element of your own, such as a table, to var(--story-column)
+so it lines up with them.
 
 Colors: var(name) with name one of text, muted, line, faint, surface, bg, accent, accent-soft,
 s1 to s6 (series), up, down, and done, waiting, blocked with their -soft forms; the kit switches

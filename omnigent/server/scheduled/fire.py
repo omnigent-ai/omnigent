@@ -1518,27 +1518,9 @@ _APPROVAL_SKIPPING_VALUE_OPTIONS = frozenset(
 )
 
 
-def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
-    """Whether *launch_args* start a native CLI without an approval gate."""
-    return any(
-        launch_args_contain(list(launch_args), needle) for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS
-    )
-
-
-def session_approval_skipping_mode(conv: Conversation) -> str | None:
-    """The approval-skipping permission mode *conv* is running in, or ``None``.
-
-    The Claude label tracks the live mode, including switches made inside the
-    CLI, so it wins over the launch flags it may have replaced. Without a live
-    label, check every original argument first, then permission options using
-    the equals spelling, without inferring CLI-specific parsing rules.
-    """
-    claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-    if claude_mode:
-        return claude_mode if claude_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
-    if conv.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
-        return "bypass"
-    options = list(getattr(conv, "terminal_launch_args", None) or ())
+def _launch_args_approval_skipping_mode(launch_args: Sequence[str]) -> str | None:
+    """Check original arguments first, then permission options using equals spellings."""
+    options = list(launch_args)
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(options, needle):
             return " ".join(needle)
@@ -1556,6 +1538,27 @@ def session_approval_skipping_mode(conv: Conversation) -> str | None:
         if launch_args_contain(launch_args, needle):
             return " ".join(needle)
     return None
+
+
+def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
+    """Whether *launch_args* start a native CLI without an approval gate."""
+    return _launch_args_approval_skipping_mode(launch_args) is not None
+
+
+def session_approval_skipping_mode(conv: Conversation) -> str | None:
+    """The approval-skipping permission mode *conv* is running in, or ``None``.
+
+    The Claude label tracks the live mode, including switches made inside the
+    CLI, so it wins over the launch flags it may have replaced. Without a live
+    label, check every original argument first, then permission options using
+    the equals spelling, without inferring CLI-specific parsing rules.
+    """
+    claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+    if claude_mode:
+        return claude_mode if claude_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
+    if conv.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
+        return "bypass"
+    return _launch_args_approval_skipping_mode(getattr(conv, "terminal_launch_args", None) or ())
 
 
 def _asks_for_approval(task: ScheduledTask) -> bool:
