@@ -192,6 +192,18 @@ _DENY_GAP_COMMANDS = [
     "sudo -n git push -d origin main",  # deletion through sudo wrapper
     "CI=1 git push -d origin main",  # env assignment before git push
     "cd repo && rm -rf /etc",  # destructive statement after a separator
+    "echo hi & rm -rf /etc",  # background separator
+    "(rm -rf /etc)",  # subshell
+    "bash -c 'rm -rf /etc'",  # interpreter wrapper
+    "sh -c 'cd repo && rm -rf /etc'",  # statement chain inside the wrapper
+    "bash -c \"sh -c 'rm -rf /etc'\"",  # nested wrappers
+    "env rm -rf /etc",  # env wrapper
+    "FOO=1 rm -rf /etc",  # env assignment
+    "/bin/rm -rf /etc",  # path-qualified command head
+    "nohup rm -rf /etc",  # nohup wrapper
+    "/usr/bin/git push --force origin main",  # path-qualified git
+    "echo hi & git push origin +main",  # background separator before a force push
+    "bash -c 'git push --force origin main'",  # force push inside a wrapper
 ]
 
 
@@ -226,6 +238,14 @@ def test_blast_radius_denies_destructive_variants(command: str) -> None:
         "git push -o=fast origin main",  # attached push-option value must not over-match `f`
         "CI=1 rm -rf build",  # env assignment does not make scoped cleanup catastrophic
         "CI=1 git push origin main",  # env assignment preserves ordinary-push ASK tier
+        "echo hi & rm -rf build",  # background separator
+        "(rm -rf build)",  # subshell
+        "bash -c 'rm -rf build'",  # interpreter wrapper
+        "env rm -rf build",  # env wrapper
+        "/bin/rm -rf build",  # path-qualified command head
+        "nohup rm -rf build",  # nohup wrapper
+        "/usr/bin/git push origin main",  # path-qualified git
+        "bash -c 'git push origin main'",  # push inside a wrapper
     ],
 )
 def test_blast_radius_recoverable_variants_ask_not_deny(command: str) -> None:
