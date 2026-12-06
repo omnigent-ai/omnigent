@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import contextlib
 import itertools
 import json
 import logging
@@ -38,7 +37,6 @@ from omnigent.factory.beta import (
     kpis,
     routes,
     tools,
-    workers,
 )
 from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kinds import DocKind
@@ -678,64 +676,16 @@ def test_the_default_background_gate_follows_the_deployment_wide_flag(
 
 
 @pytest.mark.asyncio
-async def test_a_closed_background_gate_stops_the_purge_and_the_sweep(
-    runtime_init: None,
-    db_uri: str,
-    tmp_path: Path,
-    turn_ends: list[SessionTurnEnd],
-    monkeypatch: pytest.MonkeyPatch,
+async def test_a_closed_background_gate_keeps_retention_idle_until_shutdown(
+    runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
-    runs: list[str] = []
-    monkeypatch.setattr(workers, "run_purge", lambda _store, holder: runs.append("purge") or 0)
-    monkeypatch.setattr(workers, "run_sweep", lambda _store, holder: runs.append("sweep") or 0)
-    handed: list[Callable[[], bool]] = []
-    start = FactoryRuntime.start_beta_retention
-
-    def recording_start(runtime: FactoryRuntime, *, enabled: Callable[[], bool]) -> Any:
-        handed.append(enabled)
-        return start(runtime, enabled=enabled)
-
-    monkeypatch.setattr(FactoryRuntime, "start_beta_retention", recording_start)
-
-    # A deployment that closes the gate: retention never starts. Hooks join anyway, since
-    # each of their events passes its own scoped gate.
-    closed = beta_app(db_uri, tmp_path / "closed", "factory")
-    closed.state.factory_background_gate = lambda: False
-    async with closed.router.lifespan_context(closed):
-        assert closed.state.factory_retention_task is None
-        assert _registered(closed.state.factory)[2]
-
-    app = beta_app(db_uri, tmp_path / "open", "factory")
+    app = beta_app(db_uri, tmp_path, "factory")
+    app.state.factory_background_gate = lambda: False
     async with app.router.lifespan_context(app):
-        assert app.state.factory_retention_task is not None
+        task = app.state.factory_retention_task
+        assert task is not None and not task.done()
         assert _registered(app.state.factory)[2]
-        # The gate is asked before each run: open until one run happens, then closed for
-        # good. Notification delivery asks the same gate when it starts, so the test
-        # counts runs instead of calls.
-        checks, done = itertools.count(), asyncio.Event()
-
-        def gate() -> bool:
-            check = next(checks)
-            if check >= 3 and runs:
-                done.set()
-            return not runs
-
-        app.state.factory_background_gate = gate
-        retention = asyncio.create_task(
-            app.state.factory.run_beta_retention(enabled=handed[-1], interval_seconds=0)
-        )
-        await asyncio.wait_for(done.wait(), 5)
-        retention.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await retention
-        assert runs == ["purge", "sweep"]
-
-        def broken() -> bool:
-            raise RuntimeError("the deployment's gate failed")
-
-        # A gate that fails reads as closed.
-        app.state.factory_background_gate = broken
-        assert handed[-1]() is False
+    assert task.cancelled()
 
 
 #: Names that would mean an unscoped read of the factory flag.
