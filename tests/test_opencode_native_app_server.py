@@ -22,10 +22,12 @@ from omnigent.harnesses.opencode_native.app_server import (
     check_opencode_version,
     filtered_server_env,
     find_opencode_cli,
+    loopback_no_proxy_env,
     opencode_terminal_env,
     parse_opencode_version,
 )
 from omnigent.process_logging import HARNESS_STDERR_ENABLED_ENV_VAR
+from tests._helpers.proxy_env import dead_proxy_url, loopback_json_stub, set_proxy_env
 
 
 class _FakeStdin:
@@ -212,6 +214,44 @@ def test_filtered_server_env_drops_global_opencode_config(
     assert env["XDG_CONFIG_HOME"] == str(tmp_path / "xdg-config")
 
 
+@pytest.mark.parametrize(
+    ("base_env", "expected"),
+    [
+        ({"NO_PROXY": "corp.example, 127.0.0.1"}, "corp.example,127.0.0.1,localhost"),
+        ({"no_proxy": "corp.example"}, "corp.example,127.0.0.1,localhost"),
+        (
+            {"NO_PROXY": "corp.example", "no_proxy": "other.example"},
+            "corp.example,other.example,127.0.0.1,localhost",
+        ),
+    ],
+    ids=["uppercase-only", "lowercase-only", "differing"],
+)
+def test_loopback_no_proxy_env_merges_existing_exceptions(
+    base_env: dict[str, str], expected: str
+) -> None:
+    # Both spellings carry the union so neither can un-exempt the other's hosts.
+    assert loopback_no_proxy_env("127.0.0.1", base_env) == {
+        "NO_PROXY": expected,
+        "no_proxy": expected,
+    }
+
+
+def test_filtered_server_env_exempts_loopback_from_proxy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+    monkeypatch.setenv("NO_PROXY", "corp.example")
+    monkeypatch.delenv("no_proxy", raising=False)
+    env = filtered_server_env(
+        bridge_dir=tmp_path, auth_secret="pw", extra_env={"NO_PROXY": "gateway.example"}
+    )
+    # Remote traffic keeps the proxy; loopback (the runner relay) bypasses it even
+    # when a caller's extra_env supplies its own NO_PROXY.
+    assert env["HTTPS_PROXY"] == "http://proxy.example:3128"
+    assert env["NO_PROXY"] == "gateway.example,127.0.0.1,localhost"
+    assert env["no_proxy"] == env["NO_PROXY"]
+
+
 @pytest.mark.parametrize("host_layout", ["home_config", "xdg_config_home", "gh_config_dir"])
 def test_filtered_server_env_keeps_host_gh_login_visible(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, host_layout: str
@@ -322,22 +362,33 @@ def test_base_url_and_auth_headers(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert server.auth_headers["Authorization"].startswith("Basic ")
 
 
-def test_terminal_env_carries_password_under_both_names(tmp_path: Path) -> None:
+def test_terminal_env_carries_password_under_both_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("NO_PROXY", "corp.example")
+    monkeypatch.delenv("no_proxy", raising=False)
     env = opencode_terminal_env(
         "pw", xdg_data_home=tmp_path / "data", xdg_config_home=tmp_path / "config"
     )
+    # The TUI pane inherits the runner's proxy env; the serve host must be exempt.
     assert env == {
         "OPENCODE_PASSWORD": "pw",
         "OPENCODE_SERVER_PASSWORD": "pw",
         "XDG_DATA_HOME": str(tmp_path / "data"),
         "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "NO_PROXY": "corp.example,127.0.0.1,localhost",
+        "no_proxy": "corp.example,127.0.0.1,localhost",
     }
 
 
-def test_terminal_env_without_xdg_dirs() -> None:
-    assert opencode_terminal_env("pw") == {
+def test_terminal_env_without_xdg_dirs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    assert opencode_terminal_env("pw", hostname="::1") == {
         "OPENCODE_PASSWORD": "pw",
         "OPENCODE_SERVER_PASSWORD": "pw",
+        "NO_PROXY": "::1,127.0.0.1,localhost",
+        "no_proxy": "::1,127.0.0.1,localhost",
     }
 
 
@@ -680,3 +731,37 @@ async def test_close_terminates_when_stdin_close_is_ignored(
     assert process.stdin.closed is True
     assert process.terminated is True
     assert server.process is None
+
+
+async def test_wait_until_ready_bypasses_proxy_env_for_loopback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A proxy that cannot route 127.0.0.1 must not black-hole the readiness
+    # probe; the loopback opencode serve is reachable without any proxy.
+    info = b'{"version": "2.0.18", "pid": 1, "urls": [], "paths": {"tmp": "/tmp"}}'
+    with loopback_json_stub(info) as stub, dead_proxy_url() as proxy:
+        set_proxy_env(monkeypatch, proxy)
+        server = _server(monkeypatch, tmp_path)
+        server.port = stub.port
+        await server._wait_until_ready(attempts=5, delay=0.05)
+    assert stub.paths == ["/api/info"]
+    assert server.version == "2.0.18"
+
+
+async def test_wait_until_ready_keeps_proxy_env_for_remote_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A remote server is still probed through the configured proxy: the stub
+    # plays the proxy and must receive the absolute-form readiness request.
+    monkeypatch.setattr(appsrv.shutil, "which", lambda name: f"/usr/bin/{name}")
+    server = OpenCodeNativeServer(
+        bridge_dir=tmp_path,
+        workspace=tmp_path,
+        hostname="opencode.internal.test",
+        port=4096,
+        verify_version=False,
+    )
+    with loopback_json_stub(b"{}") as proxy:
+        set_proxy_env(monkeypatch, proxy.url)
+        await server._wait_until_ready(attempts=1, delay=0)
+    assert proxy.paths == ["http://opencode.internal.test:4096/api/info"]
