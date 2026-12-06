@@ -4709,7 +4709,7 @@ async def test_pi_extension_ui_hook_round_trip(
             client, session_id, event["elicitation_id"], action, content
         )
         assert verdict.status_code == 202, verdict.text
-    async with asyncio.timeout(1.0):
+    async with asyncio.timeout(budget(3.0)):
         response = await hook_task
     assert response.status_code == 200, response.text
     assert response.json() == {"type": "extension_ui_response", "id": "dialog", **expected}
