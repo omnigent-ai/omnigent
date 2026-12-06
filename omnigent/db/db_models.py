@@ -2231,6 +2231,7 @@ class SqlScheduledTask(OmnigentBase):
     overlap_mode: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
     created_at: Mapped[int] = mapped_column(BigInteger)
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    github_poll_cursor: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
         CheckConstraint("state IN (1, 2, 3, 4)", name="ck_scheduled_tasks_lifecycle_state"),
@@ -2348,6 +2349,9 @@ class SqlScheduledTaskRun(OmnigentBase):
     trigger_kind: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     # Stable int code: not_started=1, started=2.
     prompt_dispatch: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    github_issue: Mapped[dict[str, Any] | None] = mapped_column(
+        EnvelopedJSON(12000), nullable=True
+    )
 
     __table_args__ = (
         CheckConstraint(
