@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_KEY_MAX_BYTES
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
 from omnigent.factory.beta.cost import SPEND_DAYS_MAX
 from omnigent.factory.beta.kinds import DOC_KINDS
@@ -125,7 +126,7 @@ def _plan(payload: dict[str, Any]) -> CostPlan:
 
 def _cursor(project: str, dimension: str, head: SnapshotHead, last: str) -> str:
     return base64.urlsafe_b64encode(
-        json.dumps([1, project, dimension, head.days, head.generation, last]).encode()
+        json.dumps([2, project, dimension, head.days, head.generation, last]).encode()
     ).decode()
 
 
@@ -140,13 +141,26 @@ def _after(project: str, dimension: str, days: int, cursor: str | None) -> tuple
             not isinstance(decoded, list)
             or len(decoded) != 6
             or [type(value) for value in decoded] != [int, str, str, int, str, str]
-            or decoded[:4] != [1, project, dimension, days]
+            or decoded[1:4] != [project, dimension, days]
             or _generation(decoded[4]) is None
-            or identity_key(decoded[5]) is None
-            or (dimension == "ticket" and decoded[5] == "orchestrator")
         ):
             raise ValueError()
-        return decoded[4], decoded[5]
+        prefix = f"{decoded[4]}:{'r' if dimension == 'role' else 't'}:"
+        if decoded[0] == 1:
+            if identity_key(decoded[5]) is None or (
+                dimension == "ticket" and decoded[5] == "orchestrator"
+            ):
+                raise ValueError()
+            physical_key = (prefix + decoded[5]).encode()
+        elif decoded[0] == 2:
+            physical_key = bytes.fromhex(decoded[5])
+            if not physical_key.startswith(prefix.encode()) or not (
+                len(prefix) < len(physical_key) <= BETA_FACTORY_DOC_KEY_MAX_BYTES
+            ):
+                raise ValueError()
+        else:
+            raise ValueError()
+        return decoded[4], physical_key.hex()
     except (ValueError, TypeError, UnicodeError, binascii.Error) as exc:
         raise SnapshotCursorError("Invalid attribution cursor for this snapshot") from exc
 
@@ -164,6 +178,8 @@ def read_snapshot(
 
     A replaced or missing head refuses a page, including replacement during its
     group read. Midnight does not change a completed snapshot's fixed window.
+    Totals and source skips describe the generation; page_skipped counts only
+    damaged groups omitted from this page. Either kind of damage marks it partial.
     """
     if (
         dimension not in {"role", "ticket"}
@@ -186,12 +202,11 @@ def read_snapshot(
     prefix = f"{head.generation}:{'r' if dimension == 'role' else 't'}:"
     if continuation is not None and continuation[0] != head.generation:
         raise SnapshotCursorError("Invalid attribution cursor for this snapshot")
-    last = continuation[1] if continuation is not None else None
     page = runtime.beta.list_docs(
         project,
         ROWS_KIND,
         prefix=prefix,
-        after=(prefix + last).encode().hex() if last is not None else None,
+        after=continuation[1] if continuation is not None else None,
         limit=limit,
         require_enabled=True,
     )
@@ -202,12 +217,9 @@ def read_snapshot(
         raise SnapshotUnavailable("The attribution snapshot changed; restart from page 1") from exc
     if latest_head is None or latest_head.generation != head.generation:
         raise SnapshotUnavailable("The attribution snapshot changed; restart from page 1")
-    if page.unreadable:
-        raise SnapshotUnavailable(
-            "The attribution snapshot cannot be read; an Editor can refresh it"
-        )
     field = "identity_id" if dimension == "role" else "ticket_id"
     items: list[dict[str, Any]] = []
+    skipped = page.unreadable
     for row in page.items:
         key = row.key.removeprefix(prefix)
         if (
@@ -218,17 +230,28 @@ def read_snapshot(
             or row.payload["v"] != 1
             or type(row.payload.get("micros")) is not int
         ):
-            raise SnapshotUnavailable(
-                "The attribution snapshot cannot be read; an Editor can refresh it"
-            )
+            skipped += 1
+            continue
         items.append({field: key, "micros": row.payload["micros"]})
     return {
         **head.model_dump(exclude={"v", "days"}),
+        "partial": head.partial or bool(skipped),
+        "page_skipped": skipped,
+        "totals_scope": "generation",
         "items": items,
-        "next_cursor": _cursor(project, dimension, head, items[-1][field])
-        if page.next_cursor is not None and items
+        "next_cursor": _cursor(project, dimension, head, page.next_cursor)
+        if page.next_cursor is not None
         else None,
     }
+
+
+def _staging_session(runtime: "FactoryRuntime", session_id: str, *, activity: bool) -> str:
+    # Preserve existing keys; activity and link rows leave 53 and 60 bytes.
+    if len(session_id) > (53 if activity else 60):
+        stored = runtime._session_ids().to_stored(session_id)
+        if stored is not None:
+            return f"i:{stored}"
+    return session_id
 
 
 class SnapshotRefreshConflict(BetaStoreError):
@@ -451,8 +474,11 @@ class BuildStep:
                     sessions = self.sessions({event.actor.session_id})
                     actor = sessions.get(event.actor.session_id)
                     if actor is not None:
+                        session = _staging_session(
+                            self.runtime, actor.root_conversation_id, activity=True
+                        )
                         self.apply(
-                            f"a:{actor.root_conversation_id}:{day:06d}:{self.state.ticket}",
+                            f"a:{session}:{day:06d}:{self.state.ticket}",
                             source,
                             additions={"n": 1},
                         )
@@ -497,10 +523,10 @@ class BuildStep:
                 found = self.sessions({link.session_id})
                 session = found.get(link.session_id)
                 if session is not None:
-                    key = (
-                        f"{self.state.generation}:l:"
-                        f"{session.root_conversation_id}:{self.state.ticket}"
+                    link_session = _staging_session(
+                        self.runtime, session.root_conversation_id, activity=False
                     )
+                    key = f"{self.state.generation}:l:{link_session}:{self.state.ticket}"
                     saved: dict[str, Any] | None = self.pending.get(key)
                     if saved is None:
                         try:
@@ -526,7 +552,8 @@ class BuildStep:
                 self.state.ticket = None
 
     def weights(self, root: str, day: int) -> dict[str, int]:
-        prefix = f"{self.state.generation}:a:{root}:{day:06d}:"
+        activity_session = _staging_session(self.runtime, root, activity=True)
+        prefix = f"{self.state.generation}:a:{activity_session}:{day:06d}:"
         page = self.runtime.beta.list_docs(
             self.project, ROWS_KIND, prefix=prefix, limit=20, require_enabled=True
         )
@@ -539,7 +566,8 @@ class BuildStep:
             return {}
         if page.items:
             return {row.key.removeprefix(prefix): row.payload["n"] for row in page.items}
-        prefix = f"{self.state.generation}:l:{root}:"
+        link_session = _staging_session(self.runtime, root, activity=False)
+        prefix = f"{self.state.generation}:l:{link_session}:"
         page = self.runtime.beta.list_docs(
             self.project, ROWS_KIND, prefix=prefix, limit=20, require_enabled=True
         )

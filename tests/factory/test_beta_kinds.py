@@ -152,6 +152,10 @@ def test_spend_snapshot_keys_keep_roles_tickets_and_opaque_sessions_distinct() -
         f"t:{ticket}",
         f"a:conv_opaque-root:020790:{ticket}",
         f"l:conv_opaque-root:{ticket}",
+        f"a:{'s' * 53}:020790:{ticket}",
+        f"l:{'s' * 60}:{ticket}",
+        f"a:i:{'c' * 32}:020790:{ticket}",
+        f"l:i:{'c' * 32}:{ticket}",
         f"c:{ticket}",
         f"s:020790:{'s' * 64}",
     ):
@@ -163,6 +167,8 @@ def test_spend_snapshot_keys_keep_roles_tickets_and_opaque_sessions_distinct() -
         "r:engineer",
         f"a:root:20790:{ticket}",
         f"l:docs/plan.md:{ticket}",
+        f"a:{'s' * 54}:020790:{ticket}",
+        f"l:{'s' * 61}:{ticket}",
         "s:020790:" + "s" * 65,
     ):
         assert not rows.matches(f"{generation}:{suffix}")

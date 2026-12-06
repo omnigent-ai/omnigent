@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import time
 import uuid
 from collections import Counter
@@ -1599,6 +1601,7 @@ def test_snapshot_refresh_pages_and_cleanup(
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
 ) -> None:
+    """Critical data-safety grid: damaged pages must progress without losing the served head."""
     from omnigent.factory.beta import attribution_snapshot as snapshots
     from omnigent.factory.beta.store import (
         BetaRateLimitError,
@@ -1665,16 +1668,69 @@ def test_snapshot_refresh_pages_and_cleanup(
         assert len(items) == 2
         assert len({row[field] for row in items}) == 2
         assert sum(row["micros"] for row in items) == 24
+        legacy = base64.urlsafe_b64encode(
+            json.dumps([1, project, dimension, 1, old_generation, items[0][field]]).encode()
+        ).decode()
+        assert snapshots.read_snapshot(
+            runtime, project, dimension=dimension, days=1, limit=1, after=legacy
+        )["items"] == [items[1]]
         if dimension == "role":
             role_pages = pages
-        for invalid in (
-            "broken",
-            role_pages[0]["next_cursor"] if dimension == "ticket" else "AAAA",
+        with pytest.raises(snapshots.SnapshotCursorError):
+            snapshots.read_snapshot(
+                runtime,
+                project,
+                dimension=dimension,
+                days=1,
+                after=role_pages[0]["next_cursor"] if dimension == "ticket" else "AAAA",
+            )
+
+    served_head = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1")
+    assert served_head is not None
+    for dimension, code in (("role", "r"), ("ticket", "t")):
+        rows = runtime.beta.list_docs(
+            project, snapshots.ROWS_KIND, prefix=f"{old_generation}:{code}:"
+        ).items
+        damaged, readable = rows
+        for fault in (
+            {"v": 2, "micros": 7},
+            {"v": 1, "micros": True},
+            sa.type_coerce(b"damaged served envelope", sa.LargeBinary),
         ):
-            with pytest.raises(snapshots.SnapshotCursorError):
-                snapshots.read_snapshot(
-                    runtime, project, dimension=dimension, days=1, after=invalid
+            with runtime.beta._engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlBetaFactoryDoc)
+                    .where(
+                        SqlBetaFactoryDoc.workspace_id == current_workspace_id(),
+                        SqlBetaFactoryDoc.project_id == project,
+                        SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[snapshots.ROWS_KIND].code,
+                        SqlBetaFactoryDoc.doc_key == damaged.key.encode(),
+                    )
+                    .values(payload=fault)
                 )
+            mixed = snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
+            field = "identity_id" if dimension == "role" else "ticket_id"
+            assert mixed["items"] == [
+                {field: readable.key.rsplit(":", 1)[1], "micros": readable.payload["micros"]}
+            ]
+            assert mixed["partial"] is True and mixed["page_skipped"] == 1
+            assert mixed["totals_scope"] == "generation" and mixed["total_micros"] == 33
+            assert mixed["skipped"] == served_head.payload["skipped"]
+            empty = snapshots.read_snapshot(runtime, project, dimension=dimension, days=1, limit=1)
+            assert empty["items"] == [] and empty["page_skipped"] == 1
+            assert empty["next_cursor"] is not None
+            tail = snapshots.read_snapshot(
+                runtime,
+                project,
+                dimension=dimension,
+                days=1,
+                limit=1,
+                after=empty["next_cursor"],
+            )
+            assert tail["items"] == mixed["items"] and tail["page_skipped"] == 0
+            assert tail["total_micros"] == 33 and tail["next_cursor"] is None
+        runtime.beta.put_doc(project, snapshots.ROWS_KIND, damaged.key, damaged.payload)
+    assert runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1") == served_head
 
     # The next refresh drains staging before starting a new generation.
     refreshed = snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)

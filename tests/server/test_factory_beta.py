@@ -1947,6 +1947,23 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
         "isError"
     ]
 
+    group_key = f"{first['generation']}:t:{sorted(ticket_ids)[0]}"
+    saved_group = runtime.beta.get_doc(project, "spend_attribution", group_key)
+    assert saved_group is not None
+    runtime.beta.put_doc(project, "spend_attribution", group_key, {"v": 2, "micros": 7})
+    partial_args = {"dimension": "ticket", "days": 1, "limit": 1}
+    response = await client.get(paths[1], params=partial_args, headers={"X-Forwarded-Email": BOB})
+    assert response.status_code == 200, response.text
+    partial_page = response.json()
+    assert partial_page["items"] == [] and partial_page["page_skipped"] == 1
+    assert partial_page["partial"] is True and partial_page["next_cursor"] is not None
+    assert partial_page["totals_scope"] == "generation" and partial_page["total_micros"] == 8
+    reply = await provider.call(
+        conversation, "spend_attribution_get", partial_args, {"run_as": BOB}
+    )
+    assert not reply["isError"] and json.loads(reply["result"]["output"]) == partial_page
+    runtime.beta.put_doc(project, "spend_attribution", group_key, saved_group.payload)
+
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_EDIT, actor=ALICE)
     assert (await client.post(refresh_path, headers={"X-Forwarded-Email": BOB})).status_code == 200
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)

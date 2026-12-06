@@ -28,13 +28,16 @@ OWNER = "owner@example.com"
 class DecimalSessionIds:
     """Session ids that are decimal numbers, stored as their 16 bytes."""
 
+    def __init__(self, public_width: int = 0) -> None:
+        self.public_width = public_width
+
     def to_stored(self, session_id: str | None) -> str | None:
         if not session_id or not session_id.isdigit() or int(session_id) >= 1 << 128:
             return None
         return f"{int(session_id):032x}"
 
     def to_public(self, stored: str) -> str:
-        return str(int(stored, 16))
+        return str(int(stored, 16)).zfill(self.public_width)
 
 
 DECIMAL = DecimalSessionIds()
@@ -50,9 +53,11 @@ def _project(db_uri: str, *, enabled: bool = True) -> str:
     return project_id
 
 
+@pytest.mark.parametrize("public_width", [0, 53, 54, 60, 61, 64])
 def test_a_deployments_session_ids_round_trip_through_every_factory_store(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, public_width: int
 ) -> None:
+    """A codec's public spelling must not change attribution or overflow composite keys."""
     project_id = _project(db_uri)
     tickets = SqlAlchemyProjectTicketStore(db_uri, session_ids=DECIMAL)
     settings = SqlAlchemyFactorySettingsStore(db_uri, session_ids=DECIMAL)
@@ -166,9 +171,11 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 
+    codec = DecimalSessionIds(public_width)
+    root_id = codec.to_public("0" * 30 + "2a")
     root = SimpleNamespace(
-        id="42",
-        root_conversation_id="42",
+        id=root_id,
+        root_conversation_id=root_id,
         project_id=project_id,
         labels={PROJECT_IDENTITY_LABEL_KEY: made.id},
     )
@@ -178,7 +185,7 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(
             key: SimpleNamespace(
                 id=key, root_conversation_id=root.id, project_id=project_id, labels={}
             )
-            for key in ("3", "17")
+            for key in (codec.to_public("0" * 31 + "3"), codec.to_public("0" * 30 + "11"))
         }
     )
     conversations = SimpleNamespace(
@@ -187,7 +194,7 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(
     runtime = FactoryRuntime(
         db_uri,
         enabled_for=lambda _: True,
-        session_ids=lambda: DECIMAL,
+        session_ids=lambda: codec,
         conversation_store=conversations,
         access_provider=DefaultProjectAccessProvider(),
     )
