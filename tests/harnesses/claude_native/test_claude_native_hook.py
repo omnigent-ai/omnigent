@@ -1817,6 +1817,32 @@ def test_build_hook_settings_registers_policy_hooks_when_omnigent_server_url_set
     assert any("evaluate-policy" not in cmd for cmd in user_prompt_cmds)
 
 
+def test_build_hook_settings_policy_hooks_wait_for_a_human_verdict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Every evaluate-policy hook carries the day-long timeout.
+
+    A policy ASK parks until a human answers, and Claude Code treats a timed-out
+    command hook as non-blocking. Without an explicit timeout the default
+    (600s) lets the tool run when the approval is left pending.
+    """
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
+    bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_test", workspace=tmp_path)
+    hooks = build_hook_settings(bridge_dir, ap_server_url="http://127.0.0.1:8787")["hooks"]
+    policy_hooks = [
+        hook
+        for groups in hooks.values()
+        for group in groups
+        for hook in group["hooks"]
+        if "evaluate-policy" in hook.get("command", "")
+    ]
+    assert len(policy_hooks) >= 4  # PreToolUse, PostToolUse, PostToolUseFailure, UserPromptSubmit
+    assert {hook.get("timeout") for hook in policy_hooks} == {86400}
+
+
 def test_build_hook_settings_captures_observer_stderr(tmp_path: Path) -> None:
     """Observer process failures are persisted where the forwarder can log them."""
     bridge_dir = prepare_bridge_dir("conv_abc", workspace=tmp_path)
