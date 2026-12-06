@@ -179,7 +179,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
         session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id}
     )
     listed = await _rpc(client, agent, "tools/list")
-    # The real gateway and runner must agree on namespaces; separate reviews can miss duplicates.
+    # Gateway and runner agree on Factory tool namespaces.
     legacy = await _rpc(client, agent, "tools/list", endpoint=f"/v1/mcp/{FACTORY_MCP_SERVICE}")
     assert listed.json() == legacy.json()
     runner_paths: list[str] = []
@@ -434,7 +434,7 @@ async def test_the_identity_start_tool_works_like_its_route(
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         )
         assert response.status_code == status, response.text
-    # Target refusals must not bypass runner auth; ordinary discovery misses this early return.
+    # Target refusals must not bypass runner auth.
     refused = []
     for endpoint, token, status in (
         ("/v1/factory/mcp", None, 403),

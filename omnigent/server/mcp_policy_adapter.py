@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import HTTPException, Request, Response
 
 from omnigent.entities import Conversation
+from omnigent.errors import OmnigentError
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.mcp_gateway import gateway_backend
@@ -21,6 +22,7 @@ from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._sessions.helpers import (
     _build_actor,
     _load_agent_spec_for_session,
+    _mcp_error_response,
     _mcp_ok_response,
 )
 from omnigent.server.routes._sessions.orchestration import _handle_mcp_tools_call
@@ -68,15 +70,33 @@ class McpPolicyAdapter:
             return None
         require_user(request, self.auth_provider)
         tool_error = await factory.preflight_tool_request(request, gate_only=bound_runner_only)
-        if tool_error is None:
+        if tool_error is None and not bound_runner_only:
             return None
-        body = await request.json()
-        rpc_id = body.get("id")
-        params = body["params"]
-        # Keep the gateway's protocol errors without resolving a disabled target's caller.
-        error = validate_rpc_header(body) or validate_tool_call(params, rpc_id)
+        try:
+            body = await request.json()
+        except ValueError:
+            return _mcp_error_response(None, -32700, "Parse error: invalid JSON")
+        error = validate_rpc_header(body)
         if error is not None:
             return error
+        rpc_id = body.get("id")
+        params = body.get("params", {})
+        if not isinstance(params, dict):
+            return _mcp_error_response(rpc_id, -32602, "Expected object params")
+        if bound_runner_only and body.get("method") != "tools/call":
+            return None
+        error = validate_tool_call(params, rpc_id)
+        if error is not None:
+            return error
+        if bound_runner_only:
+            from omnigent.factory.tools import parse_tool_arguments
+
+            try:
+                parse_tool_arguments(params["name"], params.get("arguments", {}))
+            except OmnigentError as exc:
+                tool_error = exc.message
+        if tool_error is None:
+            return None
         return _mcp_ok_response(
             rpc_id,
             {"content": [{"type": "text", "text": tool_error}], "isError": True},
