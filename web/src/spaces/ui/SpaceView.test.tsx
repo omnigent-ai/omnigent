@@ -10,6 +10,7 @@ import {
   listSpaceComments,
 } from "@/spaces/api/spaceApi";
 import type { SpaceFrameProps } from "@/spaces/host/SpaceFrame";
+import { stubMatchMedia } from "@/test-helpers/matchMedia";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceView } from "./SpaceView";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
@@ -78,15 +79,21 @@ afterEach(() => vi.clearAllMocks());
 
 describe("a space beside a session", () => {
   it("closes its comments from their panel and hands focus back to the Comments button", async () => {
-    renderView();
-    const commentsButton = screen.getByRole("button", { name: "Comments" });
-    fireEvent.click(commentsButton);
-    expect(screen.getByText("No open comments.")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
-    expect(screen.queryByText("No open comments.")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Close comments" })).toBeNull();
-    await waitFor(() => expect(commentsButton).toHaveFocus());
-    expect(commentsButton).toHaveAttribute("aria-pressed", "false");
+    // The panel's close control shows below md, where comments stack under the space.
+    const restoreMatchMedia = stubMatchMedia({ width: 390 });
+    try {
+      renderView();
+      const commentsButton = screen.getByRole("button", { name: "Comments" });
+      fireEvent.click(commentsButton);
+      expect(screen.getByText("No open comments.")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
+      expect(screen.queryByText("No open comments.")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Close comments" })).toBeNull();
+      await waitFor(() => expect(commentsButton).toHaveFocus());
+      expect(commentsButton).toHaveAttribute("aria-pressed", "false");
+    } finally {
+      restoreMatchMedia();
+    }
   });
 
   it("runs its published page, sending its work to the session beside it", async () => {
