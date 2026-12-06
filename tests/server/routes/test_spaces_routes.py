@@ -111,7 +111,11 @@ def _as(user: str, **extra: str) -> dict[str, str]:
 
 
 async def _published(
-    client: httpx.AsyncClient, *, actions: list | None = None, as_template: bool = False
+    client: httpx.AsyncClient,
+    *,
+    actions: list | None = None,
+    as_template: bool = False,
+    defaults: dict | None = None,
 ) -> dict:
     body = {"name": "Board", **({"as_template": True} if as_template else {})}
     created = await client.post("/v1/spaces", json=body, headers=_as(ALICE))
@@ -125,6 +129,7 @@ async def _published(
             "capabilities": ["data.read", "data.write"],
             "collections": _CARDS,
             "actions": actions or [],
+            **({"collection_defaults": defaults} if defaults is not None else {}),
         },
         headers=_as(ALICE),
     )
@@ -1212,16 +1217,23 @@ async def test_an_agent_still_publishes_a_space(
 async def test_a_template_is_used_with_or_without_its_sample_data(
     client: httpx.AsyncClient,
 ) -> None:
-    space = await _published(client, as_template=True)
+    seeded = {"cards": [{"id": "c1", "value": {"title": "Sample"}}]}
+    space = await _published(client, as_template=True, defaults=seeded)
     use = f"/v1/spaces/templates/{space['template_id']}/use"
+
+    async def card_count(made: dict) -> int:
+        listed = await client.post(
+            f"/v1/spaces/{made['id']}/rpc", json=_rpc(made, "list"), headers=_as(ALICE)
+        )
+        assert listed.status_code == 200, listed.text
+        return len(listed.json()["result"]["items"])
+
+    with_samples = await client.post(use, json={}, headers=_as(ALICE))
+    assert await card_count(with_samples.json()) == 1
     bare = await client.post(use, json={"sample_data": False}, headers=_as(ALICE))
     assert bare.status_code == 201, bare.text
     assert bare.json()["published_revision"]
-    listed = await client.post(
-        f"/v1/spaces/{bare.json()['id']}/rpc", json=_rpc(bare.json(), "list"), headers=_as(ALICE)
-    )
-    assert listed.status_code == 200, listed.text
-    assert listed.json()["result"]["items"] == []
+    assert await card_count(bare.json()) == 0
     invalid = await client.post(use, json={"sample_data": "no"}, headers=_as(ALICE))
     assert invalid.status_code == 400, invalid.text
 

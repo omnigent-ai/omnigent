@@ -774,6 +774,8 @@ def _page_limit(value: Any, most: int) -> int:
     return value
 
 
+# Prefix of the cursor that continues the viewer's own templates (see ``templates``).
+_OWNER_CURSOR = "owner:"
 # Shelf lists keep their order in one document, so a page cursor is a position in it.
 _POSITION_CURSOR = re.compile(r"p([0-9]{1,4})")
 
@@ -1016,7 +1018,10 @@ class SpaceService:
         )
         self._after_owned_write()
         # The name, mode and owner a template reads from code/ alone.
-        self._save_settings(space, mode="template" if as_template else "space", name=space.name)
+        if as_template:
+            self._make_template(space)
+        else:
+            self._save_settings(space, mode="space", name=space.name)
         if text:
             try:
                 with self._writing_own_files():
@@ -1035,6 +1040,29 @@ class SpaceService:
                     self._forget_own(space.id)
                 raise
         return self._app(space, self.access.permissions(self.viewer.user_id, space))
+
+    def _make_template(self, space: Space) -> None:
+        """Save a new space's template mode. Until it is saved the space reads as a space, so a
+        grant of an ordinary level can land meanwhile. Under the lifecycle lock, grants take
+        their mode check and save in one step, so after the save any such grant is found and
+        the new space removed with it.
+
+        :raises Conflict: ``busy`` when such a grant was found.
+        """
+        with self._lifecycle(space):
+            self._save_settings(space, mode="template", name=space.name)
+            if not self.access.has_grants_outside_mode(space.id, "template"):
+                return
+        with contextlib.suppress(Exception):
+            self.access.forget(space.id)
+        with contextlib.suppress(Exception):
+            self.store.delete(space.id)
+        with contextlib.suppress(Exception):
+            self._forget_own(space.id)
+        raise Conflict(
+            "Someone was given access while the space was being created; try again",
+            reason="busy",
+        )
 
     def _after_owned_write(self) -> None:
         """A write for the viewer's registration that lands after that account was deleted
@@ -1501,13 +1529,18 @@ class SpaceService:
         self._shelve_template(found[0], found[1])
         return self._template_item(*found)
 
-    def _owned_templates(self) -> list[dict]:
-        """The viewer's own published templates, each as :meth:`template` answers it with
-        ``shared_via`` ``"owner"``. Unpublished ones are left out: they have nothing to use."""
+    def _owned_templates(self, limit: int, cursor: str | None) -> tuple[list[dict], str | None]:
+        """One page of the viewer's own spaces, the published templates among them as
+        :meth:`template` answers them with ``shared_via`` ``"owner"``, and the cursor of the next
+        page of spaces. Unpublished templates are left out: they have nothing to use."""
+        spaces, next_cursor = self.store.list_owned_page(
+            self.viewer.user_id,
+            limit=limit,
+            after=cursor,
+            owner_registration=self.viewer.registration,
+        )
         owned: list[dict] = []
-        for space in self.store.iter_owned(
-            self.viewer.user_id, owner_registration=self.viewer.registration
-        ):
+        for space in spaces:
             if self._settings(space)["mode"] != "template":
                 continue
             try:
@@ -1515,20 +1548,38 @@ class SpaceService:
             except (NotFound, Conflict, CorruptData):
                 continue
             owned.append({**self._template_item(*found), "shared_via": "owner"})
-        return owned
+        return owned, next_cursor
 
     def templates(self, limit: Any = MAX_SHARED_SPACES, cursor: Any = None) -> dict:
-        """One page of the templates shared with the viewer, for New space, each as
-        :meth:`template` answers it with ``shared_via``. From their grants where shares can be
-        listed, else from the template links they opened, each checked again (ones they can no
-        longer use are forgotten). A page can be short and continue.
+        """One page of the templates for New space, each as :meth:`template` answers it with
+        ``shared_via``: first the viewer's own published templates, paged over their spaces,
+        then the templates shared with them (see :meth:`_shared_templates`). Each page holds at
+        most *limit* templates and can be short; follow ``next_cursor`` until it is null.
 
-        The viewer's own published templates (``shared_via`` ``"owner"``) come first, on the
-        first page, whatever *limit* is; they are not counted in it."""
+        The cursor ``owner:<cursor>`` continues the viewer's own spaces from *cursor*, and
+        ``owner:`` alone means they are all listed; any other cursor continues the shared list.
+        """
         if cursor is not None and not isinstance(cursor, str):
             raise InvalidInput("Invalid cursor")
         limit = _page_limit(limit, MAX_SHARED_SPACES)
-        owned = self._owned_templates() if cursor is None else []
+        if cursor is not None and not cursor.startswith(_OWNER_CURSOR):
+            return self._shared_templates(limit, cursor)
+        owned: list[dict] = []
+        if cursor != _OWNER_CURSOR:
+            token = None if cursor is None else cursor[len(_OWNER_CURSOR) :]
+            owned, next_owned = self._owned_templates(limit, token)
+            if next_owned is not None:
+                return {"items": owned, "next_cursor": _OWNER_CURSOR + next_owned}
+        left = limit - len(owned)
+        if left == 0:
+            return {"items": owned, "next_cursor": _OWNER_CURSOR}
+        shared = self._shared_templates(left, None)
+        return {"items": owned + shared["items"], "next_cursor": shared["next_cursor"]}
+
+    def _shared_templates(self, limit: int, cursor: str | None) -> dict:
+        """One page of the templates shared with the viewer, from their grants where shares can
+        be listed, else from the template links they opened, each checked again (ones they can
+        no longer use are forgotten). A page can be short and continue."""
         items: list[dict] = []
         if self.access.lists_shared:
             page = self.access.shared_with(self.viewer.user_id, limit=limit, cursor=cursor)
@@ -1540,7 +1591,7 @@ class SpaceService:
                 except (NotFound, Conflict, CorruptData):
                     continue
                 items.append({**self._template_item(*found), "shared_via": item.shared_via})
-            return {"items": owned + items, "next_cursor": page.next_cursor}
+            return {"items": items, "next_cursor": page.next_cursor}
         current = self._shelf.get("templates", "all")
         listed = current.value.get("items") if current is not None else None
         entries = [
@@ -1592,7 +1643,7 @@ class SpaceService:
         for item in items:
             item.pop("_position", None)
         return {
-            "items": owned + items,
+            "items": items,
             "next_cursor": _encode_template_cursor(last) if more and last is not None else None,
         }
 

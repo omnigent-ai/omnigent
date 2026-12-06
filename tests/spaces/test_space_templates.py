@@ -232,6 +232,57 @@ def test_using_a_template_without_sample_data_starts_with_no_records(spaces: Fix
         user.use_template(app["template_id"], {"sample_data": "no"})
 
 
+def test_a_grant_landing_while_a_template_is_created_removes_the_new_space(
+    spaces: Fixture,
+) -> None:
+    from omnigent.spaces import service as service_module
+
+    owner = spaces.service(1)
+    real = service_module.SpaceService._save_settings
+
+    def grant_first(self, space, **changes):  # type: ignore[no-untyped-def]
+        # An ordinary grant lands in the window before the template mode is saved.
+        if changes.get("mode") == "template":
+            spaces.access.share({"id": space.id}, 2, READ)
+        return real(self, space, **changes)
+
+    service_module.SpaceService._save_settings = grant_first  # type: ignore[method-assign]
+    try:
+        with pytest.raises(Conflict) as refused:
+            owner.create("Synthetic course", as_template=True)
+    finally:
+        service_module.SpaceService._save_settings = real  # type: ignore[method-assign]
+
+    assert refused.value.reason == "busy"
+    assert owner.list_owned()["items"] == []
+    assert spaces.access.grants == {}
+
+
+def test_a_viewers_templates_page_through_their_own_and_then_the_shared_ones(
+    spaces: Fixture,
+) -> None:
+    shared = publish_template(spaces)  # Its owner's, shared with person 2 as a template.
+    user = spaces.service(2)
+    for number in range(2):
+        made = user.create(f"Mine {number}", as_template=True)
+        created = revision(user, made)
+        user.publish(made["id"], {"revision_id": created["id"], "if_version": None})
+
+    seen: list[tuple[str, str]] = []
+    cursor = None
+    for _ in range(10):
+        page = user.templates(limit=1, cursor=cursor)
+        assert len(page["items"]) <= 1
+        seen += [(item["name"], item["shared_via"]) for item in page["items"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert cursor is None
+    assert sorted(seen) == sorted(
+        [("Mine 0", "owner"), ("Mine 1", "owner"), ("Synthetic course", "user")]
+    ), shared["template_id"]
+
+
 def test_owners_list_their_own_published_templates(spaces: Fixture) -> None:
     owner = spaces.service(1)
     app = publish_template(spaces)

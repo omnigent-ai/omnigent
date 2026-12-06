@@ -422,8 +422,12 @@ async def test_an_agent_makes_a_template_that_only_its_owner_publishes(
 @pytest.mark.asyncio
 async def test_a_template_request_is_checked_before_and_after_the_create() -> None:
     bodies: list[dict] = []
+    methods: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"id": "a" * 32, "deleted": True})
         bodies.append(json.loads(request.content))
         # A server from before templates ignores as_template and makes a space.
         return httpx.Response(201, json={"id": "a" * 32, "share_mode": "space"})
@@ -436,7 +440,10 @@ async def test_a_template_request_is_checked_before_and_after_the_create() -> No
         assert bodies == []
         older = await _call(client, "sys_space_create", name="Course", as_template=True)
     assert bodies == [{"name": "Course", "as_template": True}]
+    # The space the older server made is removed, so a retry leaves none behind.
+    assert methods == ["POST", "DELETE"]
     assert "doesn't support template spaces" in older["error"]
+    assert "the space it made was removed" in older["error"]
 
 
 @pytest.mark.asyncio

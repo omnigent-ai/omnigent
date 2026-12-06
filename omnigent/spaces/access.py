@@ -30,13 +30,15 @@ from typing import Literal
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
-from omnigent.server.session_sharing import LEVEL_SPACE_TEMPLATE
+from omnigent.server.session_sharing import LEVEL_SPACE_TEMPLATE, SPACE_GRANT_LEVELS_BY_MODE
 from omnigent.stores.permission_store import MAX_SHARED_SPACES_PAGE_SIZE, PermissionStore
 from omnigent.stores.space_store import Space, SpaceStore
 
 SharedVia = Literal["user", "group"]
 # The most shared spaces one page of a viewer's list holds.
 MAX_SHARED_SPACES = MAX_SHARED_SPACES_PAGE_SIZE
+# Pages of a space's grants the mode check reads.
+_MODE_CHECK_PAGES = 4
 
 
 @dataclass(frozen=True)
@@ -146,6 +148,14 @@ class SharedPage:
 class SpaceAccess(ABC):
     """A deployment's access rules for spaces. Blocking; called off the event loop."""
 
+    def has_grants_outside_mode(self, space_id: str, mode: str) -> bool:
+        """Whether a grant on the space is one share mode *mode* doesn't take (in
+        :data:`SPACE_GRANT_LEVELS_BY_MODE`). A template is checked for one under the space's
+        lifecycle lock right after its mode is saved, so an ordinary grant that landed while
+        it was being created is found. The default keeps no grants."""
+        del space_id, mode
+        return False
+
     def can_use_template(
         self,
         viewer_id: str,
@@ -232,6 +242,22 @@ class PermissionStoreSpaceAccess(SpaceAccess):
     def lists_shared(self) -> bool:
         """Grants in the permission store are listed by grantee, when it keeps any."""
         return self._grants() is not None
+
+    def has_grants_outside_mode(self, space_id: str, mode: str) -> bool:
+        """Reads at most :data:`_MODE_CHECK_PAGES` pages of the space's grants; more than that
+        count as a mismatch."""
+        grants = self._grants()
+        if grants is None:
+            return False
+        allowed = SPACE_GRANT_LEVELS_BY_MODE[mode]
+        cursor: str | None = None
+        for _ in range(_MODE_CHECK_PAGES):
+            page, cursor = grants.list_for_space(space_id, after_user_id=cursor)
+            if any(grant.level not in allowed for grant in page):
+                return True
+            if cursor is None:
+                return False
+        return True
 
     def can_use_template(
         self,

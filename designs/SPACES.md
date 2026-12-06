@@ -468,8 +468,9 @@ outside `code/` is read for a template.
   (`shelf/templates/all`, newest first, at most 50). New space's "Shared with you" lists the
   templates shared with the viewer (`GET /v1/spaces/templates`): where shares can be listed,
   from their grants; otherwise (`space_shared_listing` false), from that shelf, each
-  checked again for access. On the first page, the viewer's own published templates come
-  first, with `shared_via` `"owner"`, whatever the page size.
+  checked again for access. The viewer's own published templates come first, with
+  `shared_via` `"owner"`, paged over their spaces (`next_cursor` `owner:<cursor>`, then
+  `owner:` once they are all listed), so each request reads a bounded number of spaces.
 
 ## Not in scope
 

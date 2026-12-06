@@ -7,9 +7,14 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.server.auth import LEVEL_READ
+from omnigent.server.session_sharing import LEVEL_SPACE_TEMPLATE
+from omnigent.spaces.access import PermissionStoreSpaceAccess
 from omnigent.spaces.service import SpaceService
 from omnigent.stores.space_store import Conflict, NotFound
+from omnigent.stores.space_store.local import LocalSpaceStore
 from tests.spaces.conftest import EDIT, READ, Fixture, person
+from tests.spaces.grant_store import SpaceGrantStore
 
 CARDS = {"cards": {"type": "object"}, "progress": {"type": "object"}}
 
@@ -168,3 +173,21 @@ def test_an_opened_space_deleted_since_loses_its_folder_when_the_list_prunes_it(
 
     assert viewer.shared()["items"] == []
     assert not user_folder(spaces, 2, app)
+
+
+def test_the_permission_store_checks_grant_levels_against_a_mode(
+    db_uri: str, tmp_path: Path
+) -> None:
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    grants = SpaceGrantStore(db_uri)
+    access = PermissionStoreSpaceAccess(store, grants)
+    space = store.create(person(1), "Board")
+    assert not access.has_grants_outside_mode(space.id, "template")
+
+    grants.grant_for_space(person(2), space.id, LEVEL_READ)
+    assert access.has_grants_outside_mode(space.id, "template")
+    assert not access.has_grants_outside_mode(space.id, "space")
+    grants.revoke_for_space(person(2), space.id)
+    grants.grant_for_space(person(2), space.id, LEVEL_SPACE_TEMPLATE)
+    assert access.has_grants_outside_mode(space.id, "space")
+    assert not access.has_grants_outside_mode(space.id, "template")
