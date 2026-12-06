@@ -3,10 +3,11 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { TerminalFileSender } from "@/lib/terminalFileStaging";
 import { askTerminalLocalPaths, type TerminalLocalPathsAnswer } from "@/lib/terminalLocalPaths";
 import { type TerminalDropTarget, useTerminalFileInput } from "./useTerminalFileInput";
 
-vi.mock("sonner", () => ({ toast: { info: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: { info: vi.fn(), loading: vi.fn(), dismiss: vi.fn() } }));
 vi.mock("@/lib/terminalLocalPaths", () => ({ askTerminalLocalPaths: vi.fn() }));
 
 /** A terminal pane inside a chat surface: the surface takes drops, the engine's input takes pastes. */
@@ -209,6 +210,7 @@ describe("useTerminalFileInput with this machine's paths", () => {
     let typeError: string | null = null;
     const target: TerminalDropTarget = {
       sessionHostId,
+      hostIsThisMachine: sessionHostId === "host_local",
       isCurrent: () => current.value,
       type: (text, onResult) => {
         typed.push(text);
@@ -327,14 +329,14 @@ describe("useTerminalFileInput with this machine's paths", () => {
     expect(terminal.typed).toEqual(["/Users/example/second.png "]);
   });
 
-  it("keeps today's notice for a session on another machine", async () => {
+  it("keeps today's notice for a session on another machine that can't take files", async () => {
     const terminal = boundTerminal("host_remote");
-    const answer = deferredAnswer();
     renderLocal(() => terminal.target);
 
     fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
-    await answer({ kind: "unavailable" });
+    await act(async () => {});
 
+    expect(askTerminalLocalPaths).not.toHaveBeenCalled();
     expect(terminal.typed).toEqual([]);
     expect(toast.info).toHaveBeenCalledWith(
       "Files can't be added to a terminal yet",
@@ -483,5 +485,245 @@ describe("useTerminalFileInput with this machine's paths", () => {
     expect(signal.aborted).toBe(true);
     expect(terminal.typed).toEqual([]);
     expect(toast.info).not.toHaveBeenCalled();
+  });
+});
+
+describe("useTerminalFileInput sending files to another computer", () => {
+  type Sent = Awaited<ReturnType<TerminalFileSender>>;
+
+  /** A terminal elsewhere whose sends the test answers, one release per file. */
+  function remoteTerminal() {
+    const current = { value: true };
+    const typed: string[] = [];
+    const sends: { file: File; signal: AbortSignal; release: (sent: Sent) => void }[] = [];
+    const send: TerminalFileSender = (file, guard) =>
+      new Promise<Sent>((resolve, reject) => {
+        guard.onUploadProgress(1, file.size);
+        guard.signal.addEventListener("abort", () => reject(guard.signal.reason), { once: true });
+        sends.push({ file, signal: guard.signal, release: resolve });
+      });
+    const target: TerminalDropTarget = {
+      sessionHostId: "host_remote",
+      hostIsThisMachine: false,
+      isCurrent: () => current.value,
+      type: (text, onResult) => {
+        typed.push(text);
+        onResult(null);
+      },
+      send,
+    };
+    const release = (index: number, sent: Sent) => act(async () => sends[index].release(sent));
+    return { target, current, typed, sends, release };
+  }
+
+  function renderRemote(terminal: { target: TerminalDropTarget }, readOnly = false) {
+    render(
+      <Harness
+        enabled
+        readOnly={readOnly}
+        onSurfaceDrop={onSurfaceDrop}
+        onEnginePaste={onEnginePaste}
+        localPathsAvailable
+        dropTarget={() => terminal.target}
+      />,
+    );
+  }
+
+  const staged = (name: string): Sent => ({ ok: true, path: `/staged/drop/${name}` });
+
+  /** Press Cancel on the latest progress notice. */
+  async function pressCancel() {
+    const options = vi.mocked(toast.loading).mock.calls.at(-1)?.[1] as unknown as {
+      action: { onClick: () => void };
+    };
+    await act(async () => options.action.onClick());
+  }
+
+  beforeEach(() => {
+    vi.mocked(askTerminalLocalPaths).mockReset();
+    vi.mocked(toast.loading).mockClear();
+    vi.mocked(toast.dismiss).mockClear();
+  });
+
+  it("sends a pasted screenshot and types its staged path", async () => {
+    const terminal = remoteTerminal();
+    renderRemote(terminal);
+    const input = screen.getByTestId("engine-input");
+    input.focus();
+
+    const delivered = fireEvent.paste(input, { clipboardData: clipboard([screenshot()]) });
+    await act(async () => {});
+    expect(terminal.typed).toEqual([]);
+    expect(toast.loading).toHaveBeenCalledWith(
+      "Adding file",
+      expect.objectContaining({ action: expect.objectContaining({ label: "Cancel" }) }),
+    );
+    await terminal.release(0, staged("shot.png"));
+
+    expect(delivered).toBe(false);
+    expect(onEnginePaste).not.toHaveBeenCalled();
+    expect(terminal.typed).toEqual(["/staged/drop/shot.png "]);
+    expect(toast.dismiss).toHaveBeenCalledWith("terminal-files");
+    expect(askTerminalLocalPaths).not.toHaveBeenCalled();
+  });
+
+  it("sends a drop's files one at a time and types every path once all arrived", async () => {
+    const terminal = remoteTerminal();
+    renderRemote(terminal);
+    const first = new File(["a"], "a.png");
+    const second = new File(["b"], "b b.png");
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([first, second]) });
+    await act(async () => {});
+    expect(terminal.sends.map((sent) => sent.file)).toEqual([first]);
+    await terminal.release(0, staged("a.png"));
+    expect(terminal.sends.map((sent) => sent.file)).toEqual([first, second]);
+    await terminal.release(1, staged("b b.png"));
+
+    expect(terminal.typed).toEqual(["/staged/drop/a.png /staged/drop/b\\ b.png "]);
+  });
+
+  it("refuses a dropped folder before sending anything", async () => {
+    const terminal = remoteTerminal();
+    renderRemote(terminal);
+    const folder = new File([], "Some Folder");
+    const dataTransfer = {
+      ...fileDrag([folder]),
+      items: [{ kind: "file", webkitGetAsEntry: () => ({ isDirectory: true }) }],
+    };
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer });
+    await act(async () => {});
+
+    expect(terminal.sends).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith(
+      "Folders can only be added to terminals on this computer",
+      expect.anything(),
+    );
+  });
+
+  it("refuses more than ten files before sending anything", async () => {
+    const terminal = remoteTerminal();
+    renderRemote(terminal);
+    const files = Array.from({ length: 11 }, (_, index) => new File(["x"], `${index}.png`));
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag(files) });
+    await act(async () => {});
+
+    expect(terminal.sends).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith("Add up to 10 files at a time", expect.anything());
+  });
+
+  it("sends nothing from a view-only terminal", async () => {
+    const terminal = remoteTerminal();
+    renderRemote(terminal, true);
+
+    fireEvent.paste(screen.getByTestId("engine-input"), {
+      clipboardData: clipboard([screenshot()]),
+    });
+    await act(async () => {});
+
+    expect(terminal.sends).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith("This terminal is view-only", expect.anything());
+  });
+
+  it("stops the send on Cancel and types nothing", async () => {
+    const terminal = remoteTerminal();
+    renderRemote(terminal);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    await act(async () => {});
+    await pressCancel();
+
+    expect(terminal.sends[0].signal.aborted).toBe(true);
+    expect(terminal.typed).toEqual([]);
+    expect(toast.dismiss).toHaveBeenCalledWith("terminal-files");
+  });
+
+  it("says files already sent stay there when Cancel comes after one arrived", async () => {
+    const terminal = remoteTerminal();
+    renderRemote(terminal);
+
+    fireEvent.drop(screen.getByTestId("pane"), {
+      dataTransfer: fileDrag([new File(["a"], "a.png"), new File(["b"], "b.png")]),
+    });
+    await act(async () => {});
+    await terminal.release(0, staged("a.png"));
+    await pressCancel();
+
+    expect(terminal.typed).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith(
+      "Cancelled",
+      expect.objectContaining({
+        description: expect.stringContaining("stay on the terminal's computer"),
+      }),
+    );
+  });
+
+  it("says what the server refused and types nothing", async () => {
+    const terminal = remoteTerminal();
+    renderRemote(terminal);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    await act(async () => {});
+    await terminal.release(0, {
+      ok: false,
+      code: "sandbox_unsupported",
+      message: "Files can't be added to this sandboxed terminal.",
+    });
+
+    expect(terminal.typed).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith(
+      "Couldn't add to the terminal",
+      expect.objectContaining({
+        description: "shot.png wasn't added. Files can't be added to this sandboxed terminal.",
+      }),
+    );
+  });
+
+  it.each([
+    [
+      "the terminal changed",
+      (terminal: ReturnType<typeof remoteTerminal>) => {
+        terminal.current.value = false;
+      },
+    ],
+    [
+      "the user moved to another field",
+      () => {
+        screen.getByLabelText("composer").focus();
+      },
+    ],
+  ])("types nothing when %s during the send", async (_case, change) => {
+    const terminal = remoteTerminal();
+    renderRemote(terminal);
+    screen.getByTestId("engine-input").focus();
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    await act(async () => {});
+    change(terminal);
+    await terminal.release(0, staged("shot.png"));
+
+    expect(terminal.typed).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith("The drop stopped", expect.anything());
+  });
+
+  it("types a paste sent first before a later drop that answered sooner", async () => {
+    const terminal = remoteTerminal();
+    renderRemote(terminal);
+    const input = screen.getByTestId("engine-input");
+    input.focus();
+
+    fireEvent.paste(input, { clipboardData: clipboard([screenshot()]) });
+    fireEvent.drop(screen.getByTestId("pane"), {
+      dataTransfer: fileDrag([new File(["b"], "b.png")]),
+    });
+    await act(async () => {});
+    // The second gesture waits its turn: nothing of it is sent before the first settles.
+    expect(terminal.sends).toHaveLength(1);
+    await terminal.release(0, staged("shot.png"));
+    await terminal.release(1, staged("b.png"));
+
+    expect(terminal.typed).toEqual(["/staged/drop/shot.png ", "/staged/drop/b.png "]);
   });
 });

@@ -41,7 +41,12 @@ import { subscribeCodeFont } from "@/lib/codeFontPreferences";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useDesktopHostId } from "@/lib/desktopHostId";
-import { TERMINAL_FILE_DROP_LABEL, TERMINAL_LOCAL_PATH_DROP_LABEL } from "@/lib/terminalFileInput";
+import {
+  TERMINAL_FILE_DROP_LABEL,
+  TERMINAL_FILE_SEND_DROP_LABEL,
+  TERMINAL_LOCAL_PATH_DROP_LABEL,
+} from "@/lib/terminalFileInput";
+import { sendTerminalFile } from "@/lib/terminalFilesApi";
 import { terminalLocalPathsAvailable } from "@/lib/terminalLocalPaths";
 import { type TerminalDropTarget, useTerminalFileInput } from "./useTerminalFileInput";
 import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
@@ -760,11 +765,13 @@ export function TerminalView({
     };
   }, [fileInputEnabled]);
   const desktopHostId = useDesktopHostId();
-  // A drop binds to this session object, attach and host; anything else changing ends it.
+  const desktopHostIdRef = useRef(desktopHostId);
+  desktopHostIdRef.current = desktopHostId;
+  // A gesture binds to this session object, attach and host; anything else changing ends it.
   const fileDropTarget = useCallback((): TerminalDropTarget | null => {
     const session = sessionRef.current;
-    const sessionHostId = getSessionHost(sessionId);
-    if (!session || !sessionHostId) return null;
+    const sessionHostId = getSessionHost(sessionId) ?? null;
+    if (!session) return null;
     // Shown is enough: a drop on a split's unfocused pane is meant for that pane.
     if (!shownRef.current || stateRef.current.kind !== "connected" || readOnlyRef.current) {
       return null;
@@ -772,20 +779,23 @@ export function TerminalView({
     const generation = attachGenerationRef.current;
     return {
       sessionHostId,
+      hostIsThisMachine: sessionHostId !== null && sessionHostId === desktopHostIdRef.current,
+      // Only this session's terminal: the server and its runner check that again.
+      send: (file, guard) => sendTerminalFile(sessionId, terminalId, file, guard),
       isCurrent: () =>
         shownRef.current &&
         sessionRef.current === session &&
         attachGenerationRef.current === generation &&
         stateRef.current.kind === "connected" &&
         !readOnlyRef.current &&
-        getSessionHost(sessionId) === sessionHostId,
+        (getSessionHost(sessionId) ?? null) === sessionHostId,
       type: (text, onResult) => {
         session.pasteCommand(text, onResult);
         // Dropping on a terminal moves the keyboard into it, as a native terminal does.
         session.focus();
       },
     };
-  }, [sessionId]);
+  }, [sessionId, terminalId]);
   const isFileDragActive = useTerminalFileInput({
     pane: filePane,
     enabled: fileInputEnabled,
@@ -794,10 +804,11 @@ export function TerminalView({
     localPathsAvailable,
     dropTarget: fileDropTarget,
   });
-  const dropLabel =
-    localPathsAvailable && desktopHostId !== null && getSessionHost(sessionId) === desktopHostId
+  const dropLabel = readOnly
+    ? TERMINAL_FILE_DROP_LABEL
+    : localPathsAvailable && desktopHostId !== null && getSessionHost(sessionId) === desktopHostId
       ? TERMINAL_LOCAL_PATH_DROP_LABEL
-      : TERMINAL_FILE_DROP_LABEL;
+      : TERMINAL_FILE_SEND_DROP_LABEL;
 
   // An early attach can be refused before its shell exists (4404 before
   // registration, 4500 while the runner is being rebound). After the create
