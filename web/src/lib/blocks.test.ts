@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { AnyBlock, ElicitationBlock, ImageContentBlock, MessageContentBlock } from "./blocks";
 import {
   attachmentLabel,
+  hasPendingOwnChatAnswer,
   hasPendingOwnElicitation,
   imagePreview,
   pendingWorkflowQuestions,
@@ -278,6 +279,13 @@ describe("pending elicitation checks", () => {
     expect(hasPendingOwnElicitation([{ ...card, targetSessionId: "conv_child" }], "conv_1")).toBe(
       false,
     );
+  });
+
+  it("hasPendingOwnChatAnswer leaves out a prompt answered in the terminal", () => {
+    const terminal = { ...card, elicitationId: "elic_terminal", terminalPrompt: true as const };
+    expect(hasPendingOwnElicitation([terminal], "conv_1")).toBe(true);
+    expect(hasPendingOwnChatAnswer([terminal], "conv_1")).toBe(false);
+    expect(hasPendingOwnChatAnswer([terminal, card], "conv_1")).toBe(true);
   });
 
   it("pendingWorkflowQuestions pairs each of the session's own workflow questions with its task", () => {

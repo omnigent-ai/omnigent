@@ -1151,6 +1151,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
         ? { nativeDelivery: parseNativePermissionDelivery(p.native_delivery) }
         : {}),
       ...(p.is_blocking === false ? { isBlocking: false as const } : {}),
+      ...(p.terminal_prompt === true ? { terminalPrompt: true as const } : {}),
       elicitationId,
       targetSessionId:
         typeof targetSessionId === "string" && targetSessionId ? targetSessionId : null,

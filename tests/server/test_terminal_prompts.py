@@ -1,0 +1,131 @@
+"""A prompt only an agent's terminal shows becomes a pending elicitation, and clears with it."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+from omnigent.db.db_models import workspace_scope
+from omnigent.runtime import pending_elicitations
+from omnigent.server.routes.sessions import _publish_status
+from omnigent.server.terminal_prompts import (
+    TERMINAL_PROMPT_MESSAGE,
+    TerminalPromptTracker,
+    terminal_prompts,
+)
+
+_SID = "conv_terminal_prompt"
+_PROMPT = "Hook PreToolUse:Bash requires confirmation for this command: ls /tmp"
+
+
+class _Timers:
+    """Captures scheduled publishes so a test fires them when it chooses."""
+
+    def __init__(self) -> None:
+        self.pending: list[Callable[[], None]] = []
+        self.cancelled = 0
+
+    def start(self, _delay: float, action: Callable[[], None]) -> Any:
+        self.pending.append(action)
+        timers = self
+
+        class Handle:
+            def cancel(self) -> None:
+                timers.cancelled += 1
+
+        return Handle()
+
+    def fire_all(self) -> None:
+        actions, self.pending = self.pending, []
+        for action in actions:
+            action()
+
+
+@pytest.fixture
+def timers(monkeypatch: pytest.MonkeyPatch) -> _Timers:
+    captured = _Timers()
+    monkeypatch.setattr(terminal_prompts, "timer_factory", captured.start)
+    return captured
+
+
+def _prompts(session_id: str) -> list[dict[str, Any]]:
+    return [event["params"] for event in pending_elicitations.snapshot_for(session_id)]
+
+
+def test_a_status_edge_that_stays_blocked_shows_the_prompt_until_it_clears(
+    timers: _Timers,
+) -> None:
+    _publish_status(_SID, "running", blocked_on=_PROMPT)
+    # Nothing shows during the grace, and a repeated edge doesn't restart it.
+    _publish_status(_SID, "running", blocked_on=_PROMPT)
+    assert _prompts(_SID) == [] and len(timers.pending) == 1
+    timers.fire_all()
+    [prompt] = _prompts(_SID)
+    assert prompt["terminal_prompt"] is True
+    assert prompt["message"] == TERMINAL_PROMPT_MESSAGE
+    assert prompt["content_preview"] == _PROMPT
+    # The terminal answered: the next edge carries no reason.
+    _publish_status(_SID, "running")
+    assert _prompts(_SID) == []
+
+
+def test_a_new_prompt_replaces_the_old_one_and_a_quick_answer_never_shows(
+    timers: _Timers,
+) -> None:
+    _publish_status(_SID, "running", blocked_on="first prompt")
+    timers.fire_all()
+    _publish_status(_SID, "running", blocked_on="second prompt")
+    assert _prompts(_SID) == []
+    timers.fire_all()
+    assert [prompt["content_preview"] for prompt in _prompts(_SID)] == ["second prompt"]
+    _publish_status(_SID, "idle")
+    # Answered inside the grace: the publish is cancelled and never shows.
+    _publish_status(_SID, "running", blocked_on="third prompt")
+    _publish_status(_SID, "running")
+    assert timers.cancelled >= 1
+    timers.fire_all()
+    assert _prompts(_SID) == []
+
+
+@pytest.mark.parametrize("reason", ["dialog open", "terminal prompt"])
+def test_a_dialog_the_user_opened_or_a_guessed_prompt_shows_nothing(
+    timers: _Timers, reason: str
+) -> None:
+    _publish_status(_SID, "running", blocked_on=reason)
+    timers.fire_all()
+    assert _prompts(_SID) == []
+
+
+def test_a_card_from_the_harness_itself_is_not_doubled(timers: _Timers) -> None:
+    harness_card = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_claude_harness",
+        "params": {"mode": "form", "message": "Claude wants to call **Bash**"},
+    }
+    pending_elicitations.record_publish(_SID, harness_card)
+    _publish_status(_SID, "running", blocked_on=_PROMPT)
+    timers.fire_all()
+    assert [event["elicitation_id"] for event in pending_elicitations.snapshot_for(_SID)] == [
+        "elicit_claude_harness"
+    ]
+
+
+def test_a_publish_off_the_event_loop_lands_in_the_sessions_workspace() -> None:
+    tracker = TerminalPromptTracker(grace_s=0.01)
+    try:
+        with workspace_scope(424242):
+            tracker.track(_SID, _PROMPT)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with workspace_scope(424242):
+                if pending_elicitations.count_for(_SID):
+                    break
+            time.sleep(0.01)
+        with workspace_scope(424242):
+            assert pending_elicitations.count_for(_SID) == 1
+        assert pending_elicitations.count_for(_SID) == 0
+    finally:
+        tracker.reset_for_tests()

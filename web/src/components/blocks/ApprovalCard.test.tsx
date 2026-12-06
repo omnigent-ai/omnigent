@@ -25,6 +25,10 @@ import type { AnyBlock } from "@/lib/blocks";
 import { BlockStream } from "@/lib/blockStream";
 import { buildBubbles, type RenderItem } from "@/lib/renderItems";
 import { parseEventLines } from "@/lib/sse";
+import {
+  TerminalFirstContextProvider,
+  type TerminalFirstContextValue,
+} from "@/shell/TerminalFirstContext";
 import { useChatStore } from "@/store/chatStore";
 import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
 
@@ -2885,4 +2889,50 @@ describe("question custom selection and editing", () => {
       });
     },
   );
+});
+
+describe("ApprovalCard — a prompt only the terminal shows", () => {
+  const terminalPromptEvent = () => {
+    const events = parseEventLines([
+      JSON.stringify({
+        event: "response.elicitation_request",
+        data: {
+          type: "response.elicitation_request",
+          elicitation_id: "elicit_terminal_abc",
+          params: {
+            mode: "form",
+            message: "The agent is waiting for an answer in its terminal",
+            phase: "tool_call",
+            policy_name: "terminal_prompt",
+            content_preview: "Hook PreToolUse:Bash requires confirmation",
+            requestedSchema: null,
+            terminal_prompt: true,
+          },
+        },
+      }),
+    ]);
+    const bubble = buildBubbles(new BlockStream().reduceSync([...events]), null)[0];
+    if (bubble.kind !== "assistant") throw new Error("Expected an assistant bubble");
+    const item = bubble.items[0];
+    if (item.kind !== "elicitation") throw new Error("Expected an elicitation card");
+    return item;
+  };
+
+  it("says to answer in the terminal and offers to open it, with no verdict buttons", () => {
+    const setView = vi.fn();
+    render(
+      <TooltipProvider>
+        <TerminalFirstContextProvider
+          value={{ isTerminalFirst: true, setView } as unknown as TerminalFirstContextValue}
+        >
+          <ElicitationCard item={terminalPromptEvent()} />
+        </TerminalFirstContextProvider>
+      </TooltipProvider>,
+    );
+    expect(screen.getByText("Waiting for an answer in the terminal")).toBeInTheDocument();
+    expect(screen.getByText("Hook PreToolUse:Bash requires confirmation")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /approve|reject/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open terminal" }));
+    expect(setView).toHaveBeenCalledWith("terminal");
+  });
 });

@@ -105,6 +105,17 @@ describe("useApproveHotkey", () => {
     },
   );
 
+  it("gives no verdict to a prompt that is answered in the agent's terminal", () => {
+    // Nothing waits for that verdict, and an older prompt isn't the one on screen.
+    blocks = [
+      { type: "elicitation", elicitationId: "old", status: "pending" },
+      { ...pending, elicitationId: "terminal", terminalPrompt: true },
+    ];
+    renderHook(() => useApproveHotkey(true));
+    press();
+    expect(submitApproval).not.toHaveBeenCalled();
+  });
+
   it("still accepts a bare consent prompt that names no fields", () => {
     blocks = [{ ...pending, requestedSchema: { type: "object" } }];
     renderHook(() => useApproveHotkey(true));

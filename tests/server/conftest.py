@@ -42,6 +42,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import _elicitation_registry, presence
 from omnigent.server.app import create_app
 from omnigent.server.routes import sessions as sessions_routes
+from omnigent.server.terminal_prompts import terminal_prompts
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -457,6 +458,8 @@ def _reset_elicitation_state() -> Iterator[None]:
     yield
     pending_elicitations.reset_for_tests()
     _elicitation_registry.reset_for_tests()
+    # Terminal prompts wait out a grace before publishing into the index above.
+    terminal_prompts.reset_for_tests()
     # Presence is likewise module-global (keyed by conversation/user)
     # with pending leave-grace timers that would fire into later tests.
     presence.reset_for_tests()

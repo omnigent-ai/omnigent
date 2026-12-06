@@ -99,6 +99,8 @@ export function approveHotkeyTarget(blocks: readonly AnyBlock[]): string | null 
     const block = blocks[index];
     if (!isPendingElicitation(block)) continue;
     if (block.nativeDelivery && block.nativeDelivery.state !== "ready") return null;
+    // Answered in the agent's terminal; a verdict here would reach nothing.
+    if (block.terminalPrompt) return null;
     const takesAPlainVerdict =
       !block.askUserQuestion && schemaFields(block.requestedSchema).length === 0;
     return takesAPlainVerdict ? block.elicitationId : null;
