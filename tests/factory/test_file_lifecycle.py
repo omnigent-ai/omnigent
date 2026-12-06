@@ -40,6 +40,7 @@ def lifecycle(
 def test_cleanup_retains_retry_key_after_storage_failure(
     lifecycle: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Critical data safety: cleanup retains retry key after storage failure."""
     service, files, blobs, project = lifecycle
     pending = register_file(service, project)
     assert files.get(pending.id, session_id=scope(project)) is None
@@ -64,6 +65,7 @@ def test_cleanup_retains_retry_key_after_storage_failure(
 def test_drain_winning_before_put_cannot_be_followed_by_publication(
     lifecycle: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Critical data safety: drain winning before put cannot be followed by publication."""
     service, files, blobs, project = lifecycle
     pending = register_file(service, project)
     assert service.drain(project, blobs, max_batches=3, batch_size=1)
@@ -81,6 +83,7 @@ def test_drain_winning_before_put_cannot_be_followed_by_publication(
 def test_recovery_is_bounded_and_preserves_recent_pending_and_active_files(
     lifecycle: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Critical data safety: recovery is bounded and preserves recent pending and active files."""
     service, files, blobs, project = lifecycle
     now = file_lifecycle.now_epoch()
     with monkeypatch.context() as old_clock:
@@ -122,6 +125,7 @@ def test_recovery_is_bounded_and_preserves_recent_pending_and_active_files(
 def test_settings_cannot_reset_deletion_marker_after_lead_cleanup(
     lifecycle: Any, db_uri: str
 ) -> None:
+    """Critical data safety: settings cannot clear the deletion fence after lead cleanup."""
     service, _files, _blobs, project = lifecycle
     service.mark_project_deleting(project)
     SqlAlchemyProjectIdentityStore(db_uri).delete_project_identities(project)
@@ -137,6 +141,7 @@ def test_settings_cannot_reset_deletion_marker_after_lead_cleanup(
 def test_cleanup_deletes_only_owned_bytes_without_reference_scan(
     lifecycle: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, ownership: str
 ) -> None:
+    """Critical privacy: cleanup deletes owned blobs without scanning unrelated references."""
     service, files, blobs, project = lifecycle
     source = register_file(service, project)
     assert source.blob_key == source.id
@@ -171,6 +176,7 @@ def test_cleanup_deletes_only_owned_bytes_without_reference_scan(
 def test_failed_commit_retains_durable_recovery_state(
     lifecycle: Any, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
+    """Critical data safety: a failed commit preserves durable recovery state."""
     service, files, blobs, project = lifecycle
     pending = register_file(service, project)
     if operation == "delete":
@@ -216,6 +222,7 @@ def test_failed_commit_retains_durable_recovery_state(
 def test_registration_rejects_a_project_deleted_after_authorization(
     lifecycle: Any, db_uri: str
 ) -> None:
+    """Critical data safety: registration rejects a project deleted after authorization."""
     service, files, blobs, project = lifecycle
     assert service.drain(project, blobs, max_batches=1, batch_size=1)
     assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=FILE_OWNER)
@@ -225,6 +232,7 @@ def test_registration_rejects_a_project_deleted_after_authorization(
 
 
 def test_upload_admission_fails_without_waiting_or_writing(lifecycle: Any) -> None:
+    """Critical data safety: upload admission fails without waiting or writing."""
     service, files, blobs, project = lifecycle
     pending = register_file(service, project)
     held = 0
@@ -247,6 +255,7 @@ def test_upload_admission_fails_without_waiting_or_writing(lifecycle: Any) -> No
 def test_deletion_marker_requires_room_without_clobbering_other_metadata(
     lifecycle: Any, db_uri: str, readiness_generation: int | None
 ) -> None:
+    """Critical data safety: deletion marker requires room without clobbering other metadata."""
     service, files, blobs, project = lifecycle
     pending = register_file(service, project)
     service.publish(project, pending.id, b"notes", blobs)
@@ -296,6 +305,7 @@ def test_deletion_marker_requires_room_without_clobbering_other_metadata(
 
 
 def test_store_support_uses_engine_identity_not_uri_spelling(lifecycle: Any, db_uri: str) -> None:
+    """Storage support follows engine identity even when URI spellings differ."""
     _service, files, _blobs, _project = lifecycle
     files.storage_location = "a different display spelling"
     assert file_lifecycle.supported(files, db_uri)
@@ -303,3 +313,48 @@ def test_store_support_uses_engine_identity_not_uri_spelling(lifecycle: Any, db_
     assert not file_lifecycle.supported(SimpleNamespace(_engine=files._engine), db_uri)
     assert not file_lifecycle.supported(SimpleNamespace(transaction_engine=None), db_uri)
     assert not file_lifecycle.supported(SimpleNamespace(transaction_engine=object()), db_uri)
+
+
+@pytest.mark.parametrize("state", ["pending", "active", "deleting", "foreign"])
+@pytest.mark.parametrize("operation", ["publish", "queue", "finish"])
+def test_lifecycle_state_and_project_grid(lifecycle: Any, state: str, operation: str) -> None:
+    """Critical data-safety grid: transitions preserve refused rows and their bytes."""
+    import uuid
+
+    service, files, blobs, project = lifecycle
+    pending = register_file(service, project)
+    blobs.put(pending.id, b"before")
+    with files._session("seed_transition_state") as session:
+        row = session.get(SqlFile, (current_workspace_id(), pending.id))
+        row.session_id = (
+            scope(uuid.uuid4().hex, "pending") if state == "foreign" else scope(project, state)
+        )
+    before = files.get(pending.id)
+    allowed = {
+        "publish": {"pending"},
+        "queue": {"pending", "active", "deleting"},
+        "finish": {"deleting"},
+    }
+    if operation == "publish":
+        if state in allowed[operation]:
+            assert service.publish(project, pending.id, b"after", blobs).id == pending.id
+        else:
+            with pytest.raises(OmnigentError):
+                service.publish(project, pending.id, b"after", blobs)
+    else:
+        result = (
+            service.queue_delete(project, pending.id)
+            if operation == "queue"
+            else service.finish_delete(project, pending.id, blobs)
+        )
+        assert result is (state in allowed[operation])
+    after = files.get(pending.id)
+    if state not in allowed[operation]:
+        assert after == before and blobs.get(pending.id) == b"before"
+    elif operation == "finish":
+        assert after is None and not blobs.exists(pending.id)
+    else:
+        assert after.session_id == scope(
+            project, "active" if operation == "publish" else "deleting"
+        )
+        assert blobs.get(pending.id) == (b"after" if operation == "publish" else b"before")
