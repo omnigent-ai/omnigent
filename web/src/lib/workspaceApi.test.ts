@@ -14,6 +14,7 @@ import {
   SearchTextResponseSchema,
   ComparisonKind,
   FileSearchMode,
+  FileSearchSource,
   SearchOrder,
   ListBranchCommitsRequestSchema,
   ListBranchCommitsResponseSchema,
@@ -848,6 +849,23 @@ const SEARCH_OPTIONS = { path: "src", include: "*.{ts,tsx}, lib/**", exclude: ""
 const SEARCH_FILES = ["SearchFiles", "search_files.substring"];
 
 describe("searchFilesViaWorkspaceApi", () => {
+  it("names Git's index as the source when the caller wants only what Git tracks", async () => {
+    enable("workspace_api_server_access");
+    const requests: { source: FileSearchSource }[] = [];
+    serveMethods({
+      GetCapabilities: () =>
+        new Response(capabilitiesBody("ReadFile", ...SEARCH_FILES), { headers: PROTO_HEADERS }),
+      SearchFiles: (body) => {
+        requests.push(fromBinary(SearchFilesRequestSchema, body));
+        return new Response(foundEntries, { headers: PROTO_HEADERS });
+      },
+    });
+
+    await searchFilesViaWorkspaceApi("s-index", "MAIN", { ...SEARCH_OPTIONS, indexedOnly: true });
+
+    expect(requests.map((request) => request.source)).toEqual([FileSearchSource.GIT_INDEX]);
+  });
+
   it("searches through the server in the REST search's shape", async () => {
     enable("workspace_api_server_access");
     const requests: unknown[] = [];
@@ -872,7 +890,7 @@ describe("searchFilesViaWorkspaceApi", () => {
         exclude: [],
         includeGitIgnored: true,
         // Unless asked, the search covers what it always has, untracked and ignored files too.
-        indexedOnly: false,
+        source: FileSearchSource.WORKING_TREE,
       }),
     ]);
     // Paths are relative to the searched directory, as REST reports them.
@@ -1218,7 +1236,7 @@ describe("rankFilesViaWorkspaceApi", () => {
         maximumResults: 200,
         path: "",
         includeGitIgnored: false,
-        indexedOnly: true,
+        source: FileSearchSource.GIT_INDEX,
       }),
     ]);
     expect(ranked).toEqual({
