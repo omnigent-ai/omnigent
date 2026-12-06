@@ -712,6 +712,24 @@ describe("comparison fetchers", () => {
     expect(newer?.kind === "comparison" && newer.comparison.id).not.toBe(id);
   });
 
+  it("carries how many changed files the snapshot left out, and none without a snapshot", () => {
+    const snapshot = {
+      commit: "s".repeat(40),
+      capturedAtUnix: 1n,
+      capturing: false,
+      skippedFiles: 3,
+    };
+    const file = changedFile("a.ts", { committed: { object: "snap-a.ts" } });
+    const captured = branchPointListingFrom(SESSION, listing([file], { snapshot }), 0);
+    const before = branchPointListingFrom(
+      SESSION,
+      listing([file], { snapshot: { ...snapshot, commit: "" } }),
+      0,
+    );
+    expect(captured?.kind === "comparison" && captured.comparison.snapshotSkippedFiles).toBe(3);
+    expect(before?.kind === "comparison" && before.comparison.snapshotSkippedFiles).toBe(0);
+  });
+
   it("lists and reads a worktree's files in its folder, apart from the workspace's", async () => {
     const asked = vi.fn(async () => listing([changedFile("a.ts")]));
     const readBaseFile = vi.fn(async () => text("old\n"));

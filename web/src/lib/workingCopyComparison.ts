@@ -56,6 +56,11 @@ export interface BranchPointComparison {
   entries: ComparisonEntry[];
   /** Files left out because their names can't be shown. */
   unrepresentableNames: number;
+  /**
+   * Changed files the working-copy snapshot left out: too large, unreadable, or refused by
+   * Git. Zero unless the head is a snapshot.
+   */
+  snapshotSkippedFiles?: number;
   /** When the page received this listing (`Date.now()`). */
   listedAt: number;
   /** For a typed base and head, what was asked for and how the host names them; null for the branch point. */
@@ -368,6 +373,7 @@ export function branchPointListingFrom(
       refOid: base.referenceCommit,
       entries: response.files.map(comparisonEntry),
       unrepresentableNames: response.unrepresentableNames,
+      snapshotSkippedFiles: snapshotCommit ? (base.snapshot?.skippedFiles ?? 0) : 0,
       listedAt,
       revisions: spec
         ? {

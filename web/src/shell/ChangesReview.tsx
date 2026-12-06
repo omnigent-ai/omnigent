@@ -89,7 +89,7 @@ import {
   useBrowseLocationChanges,
 } from "./filesPane/browseLocations";
 import { sessionChoiceCount, workingCopyComparisonsAt } from "@/lib/workingCopyComparisons";
-import { unrepresentableNote, WorkingCopyDiffReviewBody } from "./WorkingCopyDiffReview";
+import { leftOutNote, WorkingCopyDiffReviewBody } from "./WorkingCopyDiffReview";
 import { useLastInteractedSurface } from "./useLastInteractedSurface";
 import {
   landingStands,
@@ -411,7 +411,7 @@ function ComparisonNotes({
   asleep: boolean;
 }) {
   const listing = hostListing(comparison);
-  const leftOut = listing ? unrepresentableNote(listing.unrepresentableNames) : null;
+  const leftOut = listing ? leftOutNote(listing) : null;
   return (
     <>
       <ComparisonStatusRow view={view} asleep={asleep} />
