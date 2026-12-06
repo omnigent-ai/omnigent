@@ -13311,6 +13311,7 @@ async def _create_session_from_existing_agent(
         Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
     ) = None,
     identity_source_session_id: str | None = None,
+    role_session: Any = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -13413,16 +13414,25 @@ async def _create_session_from_existing_agent(
         # Continuations retain live filing, without applying new-project launch defaults.
         body.model_fields_set.discard("project_id")
     factory = getattr(request.app.state, "factory", None)
-    project_resolution = await resolve_project_session_create(
-        body=body,
-        user_id=user_id,
-        project_store=project_store,
-        launchable_sandbox_providers=server_sandbox_providers(request),
-        factory=factory,
-        # Only the start route's caller: an agent creating sessions itself is refused.
-        source_session_id=identity_source_session_id,
-        from_agent=request_from_agent(request),
-    )
+    if role_session is None:
+        project_resolution = await resolve_project_session_create(
+            body=body,
+            user_id=user_id,
+            project_store=project_store,
+            launchable_sandbox_providers=server_sandbox_providers(request),
+            factory=factory,
+            # Only the start route's caller: an agent creating sessions itself is refused.
+            source_session_id=identity_source_session_id,
+            from_agent=request_from_agent(request),
+        )
+    else:
+        from omnigent.server.routes._session_create_validation import ProjectCreateResolution
+
+        project_resolution = ProjectCreateResolution(
+            body=body,
+            project_id=role_session.project_id,
+            project_identity_id=role_session.identity_id,
+        )
     body = project_resolution.body
     project_id = project_resolution.project_id
     project_identity_id = project_resolution.project_identity_id
@@ -14325,6 +14335,7 @@ async def _create_session_from_existing_agent(
         )
         with creation_stage("create_persistence_ms"):
             conv = conversation_store.create_conversation(
+                conversation_id=role_session.session_id if role_session is not None else None,
                 agent_id=agent.id,
                 title=_created_session_title(body, workflow),
                 parent_conversation_id=body.parent_session_id,
@@ -14366,7 +14377,12 @@ async def _create_session_from_existing_agent(
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
                 ) or conv
             await record_profile(request, conv.id, sandbox_profile, conversation_store)
-            if project_identity_id is not None and project_id is not None and factory is not None:
+            if (
+                role_session is None
+                and project_identity_id is not None
+                and project_id is not None
+                and factory is not None
+            ):
                 # The newest session started as an identity is the one working as it,
                 # unless another start bound one after this one read the identity.
                 bound = await asyncio.to_thread(

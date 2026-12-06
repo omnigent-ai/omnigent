@@ -13,43 +13,21 @@ replaces a live identity session; this route resumes it.
 # No ``from __future__ import annotations``: FastAPI must see the route's dependency
 # annotations, which are local to the router factory, as real objects.
 import asyncio
-import weakref
+import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path, Request
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.identity_store import ProjectIdentity, api_identity_id
 from omnigent.factory.module import gate
-from omnigent.factory.runtime import FactoryRuntime, IdentitySessionLive
-from omnigent.server.schemas import ProjectSessionCreateRequest
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.planes.api import RoleSessionReply, RoleSessionRequest
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_PENDING_LABEL_KEY
 
 _ID_MAX_CHARS = 64
-# One start at a time per identity on this server, so two quick clicks make one session;
-# across servers the binding's compare-and-set keeps one.
-_starting: "weakref.WeakValueDictionary[tuple[int, str, str], asyncio.Lock]" = (
-    weakref.WeakValueDictionary()
-)
-
-
-def _identity_to_start(
-    factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
-) -> tuple[ProjectIdentity, Conversation | None]:
-    """The identity *caller* may start, and its live session if it has one."""
-    project = caller.project
-    identity = factory.identities.get_identity(project.id, identity_id)
-    if identity is None:
-        raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
-    factory.check_identity_start(
-        project,
-        identity,
-        source_session_id=caller.source_session_id,
-        from_agent=caller.source_session_id is not None,
-    )
-    return identity, factory.live_identity_session(project, identity)
 
 
 async def start_identity_session(
@@ -74,41 +52,91 @@ async def start_identity_session(
         factory.require_coordination, caller.source_session_id, "Starting identity sessions"
     )
     project = caller.project
-    found, _ = await asyncio.to_thread(_identity_to_start, factory, caller, identity_id)
-    key = (current_workspace_id(), project.id, found.id)
-    lock = _starting.get(key)
-    if lock is None:
-        lock = _starting[key] = asyncio.Lock()
-    async with lock:
-        # Read again under the lock: a start that just finished has bound its session.
-        identity, live = await asyncio.to_thread(_identity_to_start, factory, caller, found.id)
-        created = live is None
-        if live is None:
-            create = getattr(request.app.state, "session_create", None)
-            if create is None:
-                raise OmnigentError(
-                    "This server can't start sessions", code=ErrorCode.RUNNER_UNAVAILABLE
-                )
-            body = ProjectSessionCreateRequest(
-                project_id=project.id, project_identity_id=identity.id, title=identity.name
-            )
-            try:
-                started = await create(
-                    request, caller.user_id, body, identity_source=caller.source_session_id
-                )
-            except IdentitySessionLive as busy:
-                # Another server's start bound its session since the read above.
-                session_id, created = busy.session_id, False
-            else:
-                session_id = started.id
-        else:
+
+    def check_existing_start() -> None:
+        identity = factory.identities.get_identity(project.id, identity_id)
+        if identity is None:
+            raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+        factory.check_identity_start(
+            project,
+            identity,
+            source_session_id=caller.source_session_id,
+            from_agent=caller.source_session_id is not None,
+        )
+        # Legacy public creates and continuations share pending-start cleanup.
+        # Finish it outside the role lock because it may write the session store.
+        factory.live_identity_session(project, identity)
+
+    await asyncio.to_thread(check_existing_start)
+
+    def prepare(identity: ProjectIdentity) -> tuple[str, RoleSessionRequest | RoleSessionReply]:
+        factory.check_identity_start(
+            project,
+            identity,
+            source_session_id=caller.source_session_id,
+            from_agent=caller.source_session_id is not None,
+        )
+        live = factory.live_identity_session(project, identity, reap_pending=False)
+        if live is not None and PROJECT_IDENTITY_PENDING_LABEL_KEY not in live.labels:
+            return live.id, RoleSessionReply(session_id=live.id, created=False)
+        fields: dict[str, Any] = {}
+        if live is not None:
             session_id = live.id
-    await factory.wait_identity_session_ready(session_id)
+        else:
+            start = factory.identity_session_fields(
+                project,
+                identity.id,
+                explicit={"project_id", "project_identity_id", "title"},
+                source_session_id=caller.source_session_id,
+                identity=identity,
+                check_live=False,
+            )
+            fields = start.fields
+            if "agent_id" not in fields and "agent_id" in project.config:
+                fields["agent_id"] = project.config["agent_id"]
+            from omnigent.factory.role_launch import require_role_launch_flags
+
+            require_role_launch_flags(project.config.get("terminal_launch_args"))
+            existing = (
+                factory._sessions.get_conversation(identity.active_session_id)
+                if factory._sessions is not None and identity.active_session_id is not None
+                else None
+            )
+            session_id = (
+                identity.active_session_id
+                if identity.active_session_id is not None and existing is None
+                else uuid.uuid4().hex
+            )
+        return session_id, RoleSessionRequest(
+            workspace_id=current_workspace_id(),
+            project_id=project.id,
+            identity_id=identity.id,
+            session_id=session_id,
+            user_id=caller.user_id,
+            title=identity.name,
+            fields=fields,
+            identity_source=caller.source_session_id,
+        )
+
+    create_request = await asyncio.to_thread(
+        factory.identities.claim_active_session, project.id, identity_id, prepare
+    )
+    if isinstance(create_request, RoleSessionReply):
+        started = create_request
+    else:
+        try:
+            async with asyncio.timeout(15):
+                started = await request.app.state.role_sessions.create(create_request)
+        except TimeoutError as exc:
+            raise OmnigentError(
+                "The role session is still starting; retry the request",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            ) from exc
     return {
         "object": "project.identity.session",
-        "identity_id": api_identity_id(identity.id),
-        "session_id": session_id,
-        "created": created,
+        "identity_id": api_identity_id(identity_id),
+        "session_id": started.session_id,
+        "created": started.created,
     }
 
 

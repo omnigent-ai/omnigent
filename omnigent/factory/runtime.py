@@ -746,7 +746,7 @@ class FactoryRuntime:
                 _logger.exception("A Factory session hook failed")
 
     def live_identity_session(
-        self, project: Project, identity: ProjectIdentity
+        self, project: Project, identity: ProjectIdentity, *, reap_pending: bool = True
     ) -> Conversation | None:
         """The identity's active session while it still works as the identity: not
         deleted, archived or closed, and still in the project under its label."""
@@ -762,16 +762,24 @@ class FactoryRuntime:
             or session.project_id != project.id
             or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
         ):
-            if pending == "1" and not self._sessions.replace_label_if(
-                session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
+            if (
+                reap_pending
+                and pending == "1"
+                and not self._sessions.replace_label_if(
+                    session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
+                )
             ):
                 raise OmnigentError(
                     "The identity start changed; retry using its current session",
                     code=ErrorCode.CONFLICT,
                 )
             return None
-        if pending == "abandoned" or (
-            pending == "1" and now_epoch() - session.created_at >= IDENTITY_START_TIMEOUT_SECONDS
+        if reap_pending and (
+            pending == "abandoned"
+            or (
+                pending == "1"
+                and now_epoch() - session.created_at >= IDENTITY_START_TIMEOUT_SECONDS
+            )
         ):
             if pending == "abandoned" or self._sessions.replace_label_if(
                 session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
@@ -967,6 +975,8 @@ class FactoryRuntime:
         source_session_id: str | None = None,
         from_agent: bool = False,
         managed: bool = False,
+        identity: ProjectIdentity | None = None,
+        check_live: bool = True,
     ) -> IdentityStart:
         """The identity to start a session as in *project*, and the create fields it sets.
 
@@ -993,14 +1003,14 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This project hasn't turned Factory on", code=ErrorCode.INVALID_INPUT
             )
-        identity = self.identities.get_identity(project.id, identity_id)
+        identity = identity or self.identities.get_identity(project.id, identity_id)
         if identity is None:
             raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
         self.check_identity_start(
             project, identity, source_session_id=source_session_id, from_agent=from_agent
         )
         # Whoever asks, the owner in person too: session create never replaces a live one.
-        if (live := self.live_identity_session(project, identity)) is not None:
+        if check_live and (live := self.live_identity_session(project, identity)) is not None:
             raise IdentitySessionLive(identity.name, live.id)
         if self.agent_store is None:
             raise OmnigentError(

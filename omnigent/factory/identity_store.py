@@ -21,9 +21,10 @@ import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
-from sqlalchemy import LargeBinary, delete, select, type_coerce
+from sqlalchemy import LargeBinary, delete, select, type_coerce, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session
 
@@ -874,6 +875,48 @@ class SqlAlchemyProjectIdentityStore:
         if identity is not None:
             log_stored_redactions(key[1], found)
         return identity
+
+    def claim_active_session[T](
+        self,
+        project_id: str,
+        identity_id: str,
+        prepare: Callable[[ProjectIdentity], tuple[str, T]],
+    ) -> T:
+        """Check a start and claim its id while holding the role's row lock.
+
+        The callback may read sessions and validate settings, but must not create a
+        session. Concurrent starts see the committed claim before selecting an id.
+        """
+        key = self._key(project_id, identity_id)
+        if key is None:
+            raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+
+        def write(session: Session) -> T:
+            row = get_envelope_row(session, SqlProjectIdentity, key, with_for_update=True)
+            if row is None:
+                raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+            session_id, result = prepare(_identity(row, self._session_ids))
+            active = self._session_ids.to_stored(session_id)
+            if active is None:
+                raise _invalid("Invalid session id")
+            if row.active_session_id != active:
+                changed = session.execute(
+                    update(SqlProjectIdentity)
+                    .where(
+                        SqlProjectIdentity.workspace_id == key[0],
+                        SqlProjectIdentity.project_id == key[1],
+                        SqlProjectIdentity.id == key[2],
+                        SqlProjectIdentity.active_session_id == row.active_session_id,
+                    )
+                    .values(active_session_id=active)
+                )
+                if cast(CursorResult[Any], changed).rowcount != 1:
+                    raise OmnigentError("The role start changed; retry", code=ErrorCode.CONFLICT)
+            return result
+
+        return run_write_transaction(
+            self._session_immediate, "claim_project_identity_session", write
+        )
 
     def set_active_session(
         self,

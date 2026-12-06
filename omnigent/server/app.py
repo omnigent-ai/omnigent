@@ -3146,6 +3146,9 @@ def create_app(
         else None
     )
     # Saved inputs are delivered with the session access projects confer, as requests are.
+    from omnigent.planes.inprocess import InProcessRoleSessions
+
+    app.state.role_sessions = InProcessRoleSessions(app, conversation_store)
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
         inputs.session_access = app.state.factory

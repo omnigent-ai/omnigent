@@ -23,6 +23,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.planes.api import RoleSessionRequest
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -381,36 +382,95 @@ async def test_a_requests_own_launch_args_are_refused_for_roles(
     assert "launch args" in response.text
 
 
-async def test_a_failed_binding_cleans_up_before_the_next_identity_start(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    client = client_for("factory")
-    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    attempted = []
-
-    def broken(self, project_id, identity_id, session_id, **kwargs):
-        attempted.append(session_id)
-        raise SQLAlchemyError("database unavailable")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(SqlAlchemyProjectIdentityStore, "set_active_session", broken)
-        with pytest.raises(SQLAlchemyError, match="database unavailable"):
-            await _start(client, project_id, identity_id)
-    assert len(attempted) == 1
-    assert SqlAlchemyConversationStore(db_uri).get_conversation(attempted[0]) is None
-    started = await _start(client, project_id, identity_id)
-    assert started.status_code == 200, started.text
-    resumed = await _start(client, project_id, identity_id)
-    assert resumed.status_code == 200, resumed.text
-    assert resumed.json()["session_id"] == started.json()["session_id"]
-
-
 def _start(
     client: httpx.AsyncClient, project_id: str, identity_id: str, headers: dict[str, str] = HEADERS
 ) -> Any:
     return client.post(
         f"/v1/projects/{project_id}/identities/{identity_id}/session", headers=headers
     )
+
+
+@pytest.mark.parametrize("unfinished", [False, True], ids=["concurrent", "timed-out"])
+async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
+    client_for: Any, db_uri: str, unfinished: bool
+) -> None:
+    # Real transactions guard claim-before-create ordering and retry identity across replicas.
+    first, second = client_for("factory"), client_for("factory")
+    project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    claimed = uuid.uuid4().hex if unfinished else None
+    if claimed:
+        assert identities.set_active_session(project_id, identity_id, claimed, expected=None)
+    with recorded_statements(db_uri) as statements:
+        responses = await asyncio.gather(
+            _start(first, project_id, identity_id), _start(second, project_id, identity_id)
+        )
+    assert [response.status_code for response in responses] == [200, 200]
+    sessions = {response.json()["session_id"] for response in responses}
+    assert len(sessions) == 1
+    if claimed:
+        assert sessions == {claimed}
+    else:
+        writes = [statement.lower() for statement in statements]
+        claim_at = next(i for i, sql in enumerate(writes) if "update project_identities" in sql)
+        create_at = next(i for i, sql in enumerate(writes) if "insert into conversations " in sql)
+        assert claim_at < create_at
+
+
+@pytest.mark.parametrize("case", ["ready", "invalid", "conflict", "flag-off"])
+async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
+    client_for: Any, db_uri: str, case: str
+) -> None:
+    # Real creates guard the plane boundary and retry cleanup, which method reviews miss.
+    client = client_for("" if case == "flag-off" else "factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    app = client._transport.app
+    session_id = uuid.uuid4().hex
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if case == "conflict":
+        conversations.create_conversation(
+            conversation_id=session_id,
+            project_id=project_id,
+            labels={PROJECT_IDENTITY_LABEL_KEY: "0" * 32},
+        )
+    fields: dict[str, Any] = {"agent_id": IDENTITY_AGENT_ID, "workspace": "/work/reviewer"}
+    if case == "invalid":
+        fields["terminal_launch_args"] = ["--yolo"]
+    body = RoleSessionRequest(
+        workspace_id=0,
+        project_id=project_id,
+        identity_id=identity_id,
+        session_id=session_id,
+        user_id=ALICE,
+        title="Role",
+        fields=fields,
+    )
+    with recorded_statements(db_uri) as statements:
+        if case != "ready":
+            with pytest.raises(OmnigentError) as error:
+                await app.state.role_sessions.create(body)
+            assert (
+                error.value.code
+                == {
+                    "invalid": ErrorCode.INVALID_INPUT,
+                    "conflict": ErrorCode.CONFLICT,
+                    "flag-off": ErrorCode.NOT_FOUND,
+                }[case]
+            )
+        else:
+            made = await app.state.role_sessions.create(body)
+            again = await app.state.role_sessions.create(body)
+            assert made.created and not again.created
+            assert made.session_id == again.session_id == session_id
+    assert not [sql for sql in statements if "project_identities" in sql.lower()]
+    if case == "flag-off":
+        assert statements == []
+    identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+    assert identity is not None and identity.active_session_id is None
+    if case == "invalid":
+        assert conversations.get_conversation(session_id) is None
+        fixed = body.model_copy(update={"fields": {"agent_id": IDENTITY_AGENT_ID}})
+        assert (await app.state.role_sessions.create(fixed)).session_id == session_id
 
 
 async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_resume_it(
@@ -917,35 +977,12 @@ async def test_session_create_never_replaces_an_identitys_live_session(
     assert (resumed["session_id"], resumed["created"]) == (live, False)
 
 
-async def test_a_start_that_finds_the_identity_working_only_at_create_resumes_it(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.factory import identity_sessions
-
-    first, second = client_for("factory"), client_for("factory")
-    project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
-    live = (await _start(first, project_id, identity_id)).json()["session_id"]
-    # The second server reads the identity before the first one's start binds it.
-    read = identity_sessions._identity_to_start
-
-    def read_early(*args: Any) -> tuple[Any, None]:
-        identity, _live = read(*args)
-        return identity, None
-
-    monkeypatch.setattr(identity_sessions, "_identity_to_start", read_early)
-    for headers in (HEADERS, _agent_in(db_uri, project_id)):
-        resumed = await _start(second, project_id, identity_id, headers)
-        assert resumed.status_code == 200, resumed.text
-        assert (resumed.json()["session_id"], resumed.json()["created"]) == (live, False)
-
-
 @pytest.mark.parametrize(
     "delete_fails,race_kind",
     [
         (False, "history"),
         (True, "history"),
         (False, "input"),
-        (False, "identity"),
         (False, "winner-failure"),
         (False, "abandoned"),
         (False, "slow-winner"),
@@ -957,7 +994,6 @@ async def test_a_start_that_finds_the_identity_working_only_at_create_resumes_it
         "deleted",
         "archived",
         "durable-input",
-        "identity-result",
         "winner-failure",
         "abandoned",
         "slow-winner",

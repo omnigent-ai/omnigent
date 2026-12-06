@@ -2050,6 +2050,7 @@ def register_core_routes(
         launching_task: ScheduledTask | None,
         identity_source: str | None = None,
         propagate_identity_race: bool = False,
+        role_session: Any = None,
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
@@ -2096,6 +2097,7 @@ def register_core_routes(
                     and not launching_task.notifications,
                     on_persisted=unreturned.persisted,
                     identity_source_session_id=identity_source,
+                    role_session=role_session,
                 )
                 # Notify the runner about the new session so it can resolve
                 # the spec and cache sub_agent_name before the first turn.
@@ -2206,7 +2208,11 @@ def register_core_routes(
                         host_registry=getattr(request.app.state, "host_registry", None),
                     )
                 await _accept_initial_input(request, resp.id, body.initial_input, user_id)
-                if conv is not None and PROJECT_IDENTITY_PENDING_LABEL_KEY in conv.labels:
+                if (
+                    role_session is None
+                    and conv is not None
+                    and PROJECT_IDENTITY_PENDING_LABEL_KEY in conv.labels
+                ):
                     await to_thread_joined(
                         request.app.state.factory.finish_identity_session_start, resp.id
                     )
@@ -2257,61 +2263,76 @@ def register_core_routes(
                 request=request,
             )
 
-        # Host launch: if a host is targeted (caller-supplied or
-        # managed) and no runner is bound yet, authorize (caller must
-        # own the host AND the session), atomically bind, then launch.
-        # Same authorization path as POST /v1/hosts/{host_id}/runners.
-        if launch_host_id is not None and resp.runner_id is None:
-            with creation_stage("create_host_launch_ms"):
-                launched = await _bind_and_launch_on_caller_host(
-                    request,
-                    user_id=user_id,
-                    session_id=resp.id,
+        try:
+            # Host launch: if a host is targeted (caller-supplied or
+            # managed) and no runner is bound yet, authorize (caller must
+            # own the host AND the session), atomically bind, then launch.
+            # Same authorization path as POST /v1/hosts/{host_id}/runners.
+            if launch_host_id is not None and resp.runner_id is None:
+                with creation_stage("create_host_launch_ms"):
+                    launched = await _bind_and_launch_on_caller_host(
+                        request,
+                        user_id=user_id,
+                        session_id=resp.id,
+                        host_id=launch_host_id,
+                        # Already written by _create_session_from_existing_agent;
+                        # only runner_id still needs the atomic set inside.
+                        workspace=resp.workspace,
+                        # Already canonical (see _resolve_harness).
+                        harness=resp.harness,
+                        conversation=conv,
+                    )
+                if launched is not None:
+                    runner_id, launch_failed = launched
+                    if launch_failed and _terminal_first_create:
+                        # The runner never booted, so its pending=False clear
+                        # will never fire. Clear the spin-up flag here so a
+                        # failed launch doesn't strand the Terminal-pill
+                        # spinner. No-op when we never set it.
+                        _publish_terminal_pending(resp.id, False)
+                    resp.runner_id = runner_id
+                    resp.host_id = launch_host_id
+
+            # Default-public grant only once every launch step has been accepted, so a
+            # rejected request never leaves a public session behind. Sub-agent
+            # children follow their parent's grants instead.
+            if (
+                user_id is not None
+                and body.parent_session_id is None
+                and orchestration_source is None
+                and body.sibling_source_id is None
+            ):
+                await _grant_default_public(
+                    request.app.state,
+                    permission_store,
+                    resp.id,
+                    managed=body.host_type == "managed",
+                    workspace=conv.workspace if conv is not None else None,
                     host_id=launch_host_id,
-                    # Already written by _create_session_from_existing_agent;
-                    # only runner_id still needs the atomic set inside.
-                    workspace=resp.workspace,
-                    # Already canonical (see _resolve_harness).
-                    harness=resp.harness,
-                    conversation=conv,
                 )
-            if launched is not None:
-                runner_id, launch_failed = launched
-                if launch_failed and _terminal_first_create:
-                    # The runner never booted, so its pending=False clear
-                    # will never fire. Clear the spin-up flag here so a
-                    # failed launch doesn't strand the Terminal-pill
-                    # spinner. No-op when we never set it.
-                    _publish_terminal_pending(resp.id, False)
-                resp.runner_id = runner_id
-                resp.host_id = launch_host_id
+            if body.sibling_source_id is not None and conv is not None:
+                from omnigent.server.session_families import project_families
 
-        # Default-public grant only once every launch step has been accepted, so a
-        # rejected request never leaves a public session behind. Sub-agent
-        # children follow their parent's grants instead.
-        if (
-            user_id is not None
-            and body.parent_session_id is None
-            and orchestration_source is None
-            and body.sibling_source_id is None
-        ):
-            await _grant_default_public(
-                request.app.state,
-                permission_store,
-                resp.id,
-                managed=body.host_type == "managed",
-                workspace=conv.workspace if conv is not None else None,
-                host_id=launch_host_id,
-            )
-        if body.sibling_source_id is not None and conv is not None:
-            from omnigent.server.session_families import project_families
-
-            _, families = await asyncio.to_thread(
-                project_families, conversation_store, permission_store, [conv], user_id
-            )
-            resp.family = families.get(conv.id)
-        add_audit_attrs(session_id=resp.id, agent=resp.agent_id)
-        return resp
+                _, families = await asyncio.to_thread(
+                    project_families, conversation_store, permission_store, [conv], user_id
+                )
+                resp.family = families.get(conv.id)
+            add_audit_attrs(session_id=resp.id, agent=resp.agent_id)
+            if role_session is not None:
+                await to_thread_joined(
+                    conversation_store.replace_label_if,
+                    resp.id,
+                    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+                    expected="1",
+                    value=None,
+                )
+                resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
+            return resp
+        except Exception:
+            if role_session is not None:
+                # The internal caller can retry this id only after failed creation is undone.
+                await conversation_store.delete_conversation(role_session.session_id)
+            raise
 
     async def create_session_for_person(
         request: Request,
@@ -2319,6 +2340,7 @@ def register_core_routes(
         body: SessionCreateInput,
         *,
         identity_source: str | None = None,
+        role_session: Any = None,
     ) -> SessionResponse:
         """Create a top-level session from *body* for *user_id*'s own request.
 
@@ -2341,6 +2363,7 @@ def register_core_routes(
                 launching_task=None,
                 identity_source=identity_source,
                 propagate_identity_race=True,
+                role_session=role_session,
             ),
             name="create-session",
         )
