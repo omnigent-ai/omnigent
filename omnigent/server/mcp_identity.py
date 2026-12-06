@@ -8,13 +8,15 @@ from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.server.routes._sessions.helpers import _build_actor
 
 
-def runner_authorized(request: Request, conversation: Conversation) -> bool:
-    """Whether the caller is the session's own runner, or one the server authorized."""
+def runner_authorized(
+    request: Request, conversation: Conversation, *, bound_only: bool = False
+) -> bool:
+    """Check the session's runner binding, allowing server tokens unless bound_only is set."""
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
     allowed = getattr(request.app.state, "runner_tunnel_tokens", None)
     return bool(token) and (
         token_bound_runner_id(token) == conversation.runner_id
-        or (allowed is not None and token in allowed)
+        or (not bound_only and allowed is not None and token in allowed)
     )
 
 
