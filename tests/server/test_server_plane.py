@@ -11,7 +11,16 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.planes.guards import CONVERSATION_READS, PlaneWriteError
+from omnigent.planes.routes import (
+    PROJECT_SERVED_NOW,
+    SHARED_ROUTES,
+    record_route_planes,
+    route_identity,
+)
 from omnigent.server import app as app_module
+from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.test_factory_access import ALICE, AS_ALICE, AS_BOB, _app
 
@@ -65,6 +74,31 @@ def test_default_and_all_mount_the_same_routes(plane_app, monkeypatch) -> None:
     assert any(path == FACTORY_PATH and "GET" in methods for path, methods, _ in _routes(default))
 
 
+@pytest.mark.parametrize("plane", ["all", "session", "project"])
+def test_plane_store_write_contract(plane_app, db_uri: str, plane: str) -> None:
+    # App wiring can retain an unguarded store even when a standalone wrapper looks correct.
+    seeded = SqlAlchemyConversationStore(db_uri).create_conversation(title="Existing session")
+    factory = plane_app(plane).state.factory
+    store = factory.conversation_store
+    assert store is not None
+    assert store.get_conversation(seeded.id).title == "Existing session"
+    if plane == "project":
+        for name in dir(ConversationStore):
+            if not name.startswith("_") and callable(getattr(ConversationStore, name)):
+                if name not in CONVERSATION_READS:
+                    with pytest.raises(PlaneWriteError, match=f"conversation.{name}.*read-only"):
+                        getattr(store, name)
+        with pytest.raises(PlaneWriteError, match=r"future_write.*read-only"):
+            store.future_write()
+    else:
+        created = store.create_conversation(title="Write contract")
+        assert store.get_conversation(created.id) is not None
+    # Factory settings are unlisted today, so their writes remain available in every mode.
+    project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Write contract", ALICE)
+    updated = factory.settings.update(project.id, actor_user_id=ALICE, changes={"enabled": True})
+    assert updated.config["factory"]["enabled"] is True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("plane", ["project", "session"])
 @pytest.mark.parametrize("web_ui", [False, True], ids=["api-only", "with-web-ui"])
@@ -104,7 +138,11 @@ async def test_plane_route_mounting(
         sessions = await client.get("/v1/sessions", headers=AS_ALICE)
         assert sessions.status_code == (404 if plane == "project" else 200), sessions.text
     routes = {(path, method) for path, methods, _ in _routes(app) for method in methods}
+    recorded = record_route_planes(app.routes)
     if plane == "project":
+        assert {route_identity(entry.route) for entry in recorded} == PROJECT_SERVED_NOW | set(
+            SHARED_ROUTES
+        )
         assert routes == {(FACTORY_PATH, "GET"), ("/health", "GET")}
         assert len(app.routes) == 2
 

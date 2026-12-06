@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 import psutil
+import pytest
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -35,8 +36,13 @@ with recorded_statements(engines=[Engine], path=Path(os.environ["PLANE_SQL_RECOR
 """
 
 
+@pytest.mark.parametrize(
+    "supervised",
+    [False, pytest.param(True, marks=pytest.mark.posix_only)],
+    ids=["explicit-planes", "supervised-pair"],
+)
 def test_two_process_planes_share_data_without_sharing_routes_or_workers(
-    tmp_path: Path, db_uri: str
+    tmp_path: Path, db_uri: str, supervised: bool
 ) -> None:
     # Real processes guard cold-start caches and worker side effects hidden by injected stores.
     SqlAlchemyConversationStore(db_uri)  # Prepare schemas as a combined server would.
@@ -44,17 +50,25 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
     harness_root = tmp_path / "project-harnesses"
     mock_root = tmp_path / "mock"
     mock_root.mkdir()
-    base_env = {key: value for key, value in os.environ.items() if key in {"PATH", "LANG"}}
+    base_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in {"PATH", "LANG", "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP"}
+    }
     server_env = {"OMNIGENT_FEATURES": "factory", "OMNIGENT_RUNNER_ZYGOTE": "0"}
+    from tempfile import TemporaryDirectory
+
     with (
+        TemporaryDirectory(prefix="plane-smoke-") as pair_data,
         contextmanager(_mock_llm_server_process)(mock_root) as mock_url,
         server_runner(
-            tmp_path / "session",
+            Path(pair_data) / "session",
             database_uri=db_uri,
             server_cwd=_REPO,
             server_env=server_env,
             base_env=base_env,
-            server_args=["--plane", "session", "--no-open"],
+            server_args=(["--plane", "session"] if not supervised else ["--two-process"])
+            + ["--no-open"],
         ) as session,
         httpx.Client(
             base_url=session.base_url,
@@ -99,7 +113,10 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
                 ):
                     denied = reader.request(method, path, json=body)
                     assert denied.status_code == status, denied.text
-                assert client.get(factory_path).status_code == 404
+                public_settings = client.get(factory_path)
+                assert public_settings.status_code == (200 if supervised else 404)
+                if supervised:
+                    assert public_settings.json() == expected_settings
 
                 session.start_runner(cwd=_REPO, env={"OMNIGENT_RUNNER_ZYGOTE": "0"})
                 model = "plane-smoke-model"
@@ -145,3 +162,314 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
         assert statements, "The recorder must observe the project's real database reads"
         writes = [statement for statement in statements if is_write_statement(statement)]
         assert writes == [], writes
+
+
+@pytest.mark.posix_only
+def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
+    # Only a real process journey exposes daemon reuse, stale sockets and parent death together.
+    import signal
+    import stat
+    import subprocess
+    import sys
+    from tempfile import TemporaryDirectory
+
+    from tests._helpers.polling import poll_until
+
+    with TemporaryDirectory(prefix="plane-pair-") as directory:
+        root = Path(directory)
+        observer = root / "observer"
+        observer.mkdir()
+        reports = root / "environment-reports"
+        reports.mkdir()
+        # Observe a real subprocess from inside each plane, without changing server code.
+        (observer / "sitecustomize.py").write_text("""
+import os, subprocess, sys, threading, time
+from pathlib import Path
+if "--plane" in sys.argv:
+    def capture():
+        names = ("OMNIGENT_PLANE_TOKEN", "OMNIGENT_PLANE_INTERNAL_SOCKET",
+                 "OMNIGENT_PLANE_PROJECT_SOCKET")
+        deadline = time.monotonic() + 30
+        while any(name in os.environ for name in names) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        probe = "import json, os; print(json.dumps([k for k in os.environ if k in "
+        probe += repr(names) + "]))"
+        result = subprocess.run([sys.executable, "-S", "-c", probe],
+            capture_output=True, text=True, check=True, timeout=10)
+        report = Path(os.environ["PLANE_ENV_REPORT_DIR"]) / f"{os.getpid()}.json"
+        report.write_text(result.stdout)
+    threading.Thread(target=capture, name="plane-environment-probe", daemon=True).start()
+""")
+        record_path = root / "plane-pair.json"
+        env = {
+            "PATH": os.environ["PATH"],
+            "PYTHONPATH": f"{observer}{os.pathsep}{_REPO}",
+            "PLANE_ENV_REPORT_DIR": str(reports),
+            "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP": os.environ.get(
+                "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP", "1"
+            ),
+            "OMNIGENT_SERVER_TWO_PROCESS": "1",
+            "OMNIGENT_DATA_DIR": directory,
+            "OMNIGENT_CONFIG_HOME": str(root / "config"),
+            "OMNIGENT_AUTH_ENABLED": "0",
+            "OMNIGENT_RUNNER_ZYGOTE": "0",
+            "OMNIGENT_FEATURES": "factory",
+        }
+        plain_command = [sys.executable, "-m", "omnigent.cli", "server", "--no-open"]
+        command = [*plain_command, "--two-process"]
+        parents = []
+        foreground = None
+
+        def read_record():
+            try:
+                value = json.loads(record_path.read_text())
+                return value if value.get("ready") else None
+            except (OSError, ValueError):
+                return None
+
+        def background():
+            result = subprocess.run(
+                [*command, "--background"],
+                env=env,
+                cwd=_REPO,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+            poll_until(read_record, timeout_s=90, interval_s=0.1)
+            return read_record()
+
+        def gone(pid):
+            try:
+                return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                return True
+
+        def remote_runner(url):
+            from websockets.sync.client import connect
+
+            from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+            from omnigent.runner.transports.ws_tunnel.frames import HelloFrame, encode_frame
+
+            token = "remote-token-bound-runner"
+            runner_id = token_bound_runner_id(token)
+            with connect(
+                url.replace("http://", "ws://") + f"/v1/runners/{runner_id}/tunnel",
+                origin=OMNIGENT_INTERNAL_WS_ORIGIN,
+                additional_headers={
+                    RUNNER_TUNNEL_TOKEN_HEADER: token,
+                    "X-Forwarded-For": "10.24.0.1",
+                },
+            ) as tunnel:
+                tunnel.send(
+                    encode_frame(HelloFrame(runner_version="test", frame_protocol_version=1))
+                )
+
+                def registered():
+                    assert tunnel.close_code is None, (
+                        f"remote runner closed: {tunnel.close_code} {tunnel.close_reason}"
+                    )
+                    response = httpx.get(url + "/v1/runners", trust_env=False)
+                    response.raise_for_status()
+                    return any(row["runner_id"] == runner_id for row in response.json()["data"])
+
+                poll_until(registered, timeout_s=15, interval_s=0.1)
+
+        try:
+            for case in (
+                "inherited-variable",
+                "inherited-transport",
+                "first-start",
+                "remote-runner",
+                "descendant-environment",
+                "background",
+                "reuse",
+                "crash-recovery",
+            ):
+                if case in {"inherited-variable", "inherited-transport"}:
+                    from tests._helpers.live_server import find_free_port
+
+                    port = find_free_port()
+                    standalone_env = dict(env)
+                    standalone_args = [*plain_command, "--port", str(port)]
+                    if case == "inherited-transport":
+                        standalone_args += ["--plane", "session"]
+                        standalone_env.update(
+                            {
+                                "OMNIGENT_PLANE_TOKEN": "inherited-private-token",
+                                "OMNIGENT_PLANE_INTERNAL_SOCKET": str(
+                                    root / "unexpected-session.sock"
+                                ),
+                                "OMNIGENT_PLANE_PROJECT_SOCKET": str(
+                                    root / "unexpected-project.sock"
+                                ),
+                            }
+                        )
+                    with (tmp_path / "plain.log").open("w") as log:
+                        foreground = subprocess.Popen(
+                            standalone_args,
+                            env=standalone_env,
+                            cwd=_REPO,
+                            stdout=log,
+                            stderr=log,
+                        )
+
+                    def plain_ready(port: int = port):
+                        try:
+                            return (
+                                httpx.get(
+                                    f"http://127.0.0.1:{port}/health", timeout=1, trust_env=False
+                                ).status_code
+                                == 200
+                            )
+                        except httpx.HTTPError:
+                            return False
+
+                    poll_until(plain_ready, timeout_s=90, interval_s=0.1)
+                    assert not record_path.exists()
+                    if case == "inherited-transport":
+                        with httpx.Client(
+                            transport=httpx.HTTPTransport(
+                                uds=str(root / "unexpected-session.sock")
+                            ),
+                            base_url="http://session-plane",
+                        ) as private:
+                            with pytest.raises(httpx.ConnectError):
+                                private.post(
+                                    "/internal/v1/sessions/missing/turns",
+                                    json={},
+                                    headers={"X-Omnigent-Plane-Token": "inherited-private-token"},
+                                )
+                        assert not (root / "unexpected-session.sock").exists()
+                        assert (
+                            httpx.post(
+                                f"http://127.0.0.1:{port}/internal/v1/sessions/missing/turns",
+                                json={},
+                                headers={"X-Omnigent-Plane-Token": "inherited-private-token"},
+                                trust_env=False,
+                            ).status_code
+                            == 404
+                        )
+                    else:
+                        remote_runner(f"http://127.0.0.1:{port}")
+                    assert psutil.Process(foreground.pid).children(recursive=True) == []
+                    foreground.terminate()
+                    foreground.wait(timeout=30)
+                    continue
+                if case == "first-start":
+                    log = (tmp_path / "pair.log").open("w")
+                    foreground = subprocess.Popen(
+                        [*command, "--port", "0"], env=env, cwd=_REPO, stdout=log, stderr=log
+                    )
+                    log.close()
+                    poll_until(read_record, timeout_s=90, interval_s=0.1)
+                    record = read_record()
+                elif case == "background":
+                    foreground.terminate()
+                    foreground.wait(timeout=30)
+                    env["OMNIGENT_RUNNER_TUNNEL_TOKEN"] = "configured-local-runner-token"
+                    record = background()
+                elif case == "remote-runner":
+                    assert "OMNIGENT_RUNNER_TUNNEL_TOKEN" not in env
+                    remote_runner(record["url"])
+                    continue
+                elif case == "descendant-environment":
+                    for child in record["children"]:
+                        report = reports / f"{child['pid']}.json"
+                        poll_until(report.exists, timeout_s=45, interval_s=0.1)
+                        assert json.loads(report.read_text()) == [], (
+                            "descendant inherited private plane transport"
+                        )
+                    continue
+                elif case == "reuse":
+                    before = record["parent"]
+                    record = background()
+                    assert record["parent"] == before
+                    reused = subprocess.run(
+                        command, env=env, cwd=_REPO, capture_output=True, text=True, timeout=30
+                    )
+                    assert reused.returncode == 0 and "reusing" in reused.stdout, reused.stderr
+                    adopted = subprocess.run(
+                        [*plain_command, "--background"],
+                        env=env,
+                        cwd=_REPO,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    assert adopted.returncode == 0, adopted.stdout + adopted.stderr
+                    assert read_record()["parent"] == before
+                else:
+                    old_parent = record["parent"]["pid"]
+                    os.kill(old_parent, signal.SIGKILL)
+                    poll_until(lambda pid=old_parent: gone(pid), timeout_s=10, interval_s=0.1)
+                    record = background()
+                    assert record["parent"]["pid"] != old_parent
+                parents.append(record["parent"]["pid"])
+                assert len(record["children"]) == 2
+                child_envs = [psutil.Process(item["pid"]).environ() for item in record["children"]]
+                for item in record["children"]:
+                    assert "--two-process" not in psutil.Process(item["pid"]).cmdline()
+                assert (
+                    child_envs[0]["OMNIGENT_PLANE_TOKEN"] == child_envs[1]["OMNIGENT_PLANE_TOKEN"]
+                )
+                assert len(bytes.fromhex(child_envs[0]["OMNIGENT_PLANE_TOKEN"])) == 32
+                assert child_envs[0].get("OMNIGENT_RUNNER_TUNNEL_TOKEN") == child_envs[1].get(
+                    "OMNIGENT_RUNNER_TUNNEL_TOKEN"
+                )
+                if "OMNIGENT_RUNNER_TUNNEL_TOKEN" in env:
+                    assert (
+                        child_envs[0]["OMNIGENT_RUNNER_TUNNEL_TOKEN"]
+                        == env["OMNIGENT_RUNNER_TUNNEL_TOKEN"]
+                    )
+                for name in ("plane-session.sock", "plane-project.sock"):
+                    assert stat.S_IMODE((root / name).stat().st_mode) == 0o600
+                with httpx.Client(base_url=record["url"], trust_env=False) as client:
+                    assert client.get("/health").status_code == 200
+                    assert (
+                        client.post("/internal/v1/sessions/missing/turns", json={}).status_code
+                        == 404
+                    )
+                transport = httpx.HTTPTransport(uds=str(root / "plane-session.sock"))
+                with httpx.Client(transport=transport, base_url="http://session-plane") as client:
+                    for headers in ({}, {"X-Omnigent-Plane-Token": "wrong"}):
+                        assert (
+                            client.post(
+                                "/internal/v1/sessions/missing/turns", json={}, headers=headers
+                            ).status_code
+                            == 401
+                        )
+            project_pid, session_pid = [item["pid"] for item in record["children"]]
+            with httpx.Client(base_url=record["url"], trust_env=False, timeout=10) as client:
+                created = client.post("/v1/projects", json={"name": "Forwarded project"})
+                created.raise_for_status()
+                path = f"/v1/projects/{created.json()['id']}/factory"
+                enabled = client.put(path, json={"enabled": True})
+                enabled.raise_for_status()
+                assert client.get(path + "?probe=raw%2Fquery").json() == enabled.json()
+                with httpx.Client(
+                    transport=httpx.HTTPTransport(uds=str(root / "plane-project.sock")),
+                    base_url="http://project-plane",
+                ) as project_client:
+                    assert project_client.get("/v1/projects").status_code == 404
+                    assert project_client.put(path, json={"enabled": False}).status_code == 404
+                os.kill(project_pid, signal.SIGSTOP)
+                try:
+                    assert client.get(path).status_code == 503
+                    assert client.get("/v1/projects").status_code == 200
+                finally:
+                    os.kill(project_pid, signal.SIGCONT)
+            os.kill(project_pid, signal.SIGTERM)
+            poll_until(
+                lambda: gone(record["parent"]["pid"]) and gone(session_pid),
+                timeout_s=30,
+                interval_s=0.1,
+            )
+        finally:
+            for pid in set(parents):
+                if not gone(pid):
+                    os.kill(pid, signal.SIGTERM)
+            if foreground is not None and foreground.poll() is None:
+                foreground.terminate()
+                foreground.wait(timeout=30)
