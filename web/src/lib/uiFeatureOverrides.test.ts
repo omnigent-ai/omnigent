@@ -147,6 +147,24 @@ describe("UI feature overrides", () => {
     ]);
   });
 
+  it.each([
+    { served: false, override: true },
+    { served: true, override: false },
+  ])(
+    "overrides Terminal theme colors from $served to $override and back to the server's value",
+    ({ served, override }) => {
+      const reported = info({ quick_pick_palette: true, terminal_theme_colors: served });
+      expect(isFeatureEnabled(reported, "terminal_theme_colors")).toBe(served);
+      expect(writeUiFeatureOverride("terminal_theme_colors", override)).toBe(true);
+      expect(isFeatureEnabled(reported, "terminal_theme_colors")).toBe(override);
+      expect(
+        activeUiFeatureOverrides(reported).map(({ feature, value }) => [feature, value]),
+      ).toEqual([["terminal_theme_colors", override]]);
+      expect(writeUiFeatureOverride("terminal_theme_colors", null)).toBe(true);
+      expect(isFeatureEnabled(reported, "terminal_theme_colors")).toBe(served);
+    },
+  );
+
   it("gives floating panes no override of its own", () => {
     localStorage.setItem(key, JSON.stringify({ floating_panes: true }));
     expect(readUiFeatureOverrides()).toEqual({});

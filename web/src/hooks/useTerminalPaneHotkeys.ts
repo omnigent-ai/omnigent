@@ -111,7 +111,7 @@ export interface TerminalPaneHotkeysOptions {
   panesRef: RefObject<HTMLElement | null>;
   /** Where the panes' focus is and how it moves; their DOM focus under ``panesRef`` by default. */
   paneFocus?: PaneFocus;
-  /** The name a pane's row shows, for Move Pane's spots; the pane key otherwise. */
+  /** The name a pane's row shows, for Move pane's spots; the pane key otherwise. */
   paneName?: (paneKey: string) => string;
 }
 
@@ -477,7 +477,7 @@ export function useTerminalPaneHotkeys({
       },
       {
         id: `pane:${target.id}:showToolbar`,
-        label: "Show Pane Toolbar",
+        label: "Show pane toolbar",
         icon: PanelTopIcon,
         keywords: ["pane", "toolbar", "buttons", "title", "keyboard"],
         availability: availability(targetKey !== null),

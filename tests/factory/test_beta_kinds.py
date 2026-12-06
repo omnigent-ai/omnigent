@@ -17,13 +17,13 @@ from omnigent.factory.beta.kinds import DocKind, HeldBy, KeyFormat, Scope
 # here; changing a limit edits its line on purpose; a code never changes.
 # Fields: code, cap, key, scope, writes_per_second, burst, ttl_days.
 DOC_KINDS = {
-    "kpi_rev": (100, 1000, "revision", "project", 2.0, 20, None),
-    "role_kpi_rev": (101, 5000, "id:revision", "project", 2.0, 20, None),
-    "stage_moves": (102, 20000, "id:revision", "project", 2.0, 20, None),
-    "merged_prs": (103, 2000, "hash", "project", 2.0, 20, None),
-    "line_stats": (104, 5000, "git_sha", "project", 2.0, 20, None),
-    "slack_binding": (105, 50, "id", "project", 2.0, 20, None),
-    "slack_thread": (106, 10000, "id:slack_ts", "project", 2.0, 20, 30),
+    "kpi_rev": (100, 1000, "revision", "project", 2.0, 20, None, 50000),
+    "role_kpi_rev": (101, 5000, "id:revision", "project", 2.0, 20, None, 50000),
+    "stage_moves": (102, 20000, "id:revision", "project", 2.0, 20, None, 50000),
+    "merged_prs": (103, 4000, "id:hash", "project", 100, 200, None, 40000),
+    "line_stats": (104, 5000, "git_sha", "project", 2.0, 20, None, 50000),
+    "slack_binding": (105, 50, "id", "project", 2.0, 20, None, 50000),
+    "slack_thread": (106, 10000, "id:slack_ts", "project", 2.0, 20, 30, 50000),
     "slack_msg": (
         107,
         30000,
@@ -32,15 +32,31 @@ DOC_KINDS = {
         2.0,
         20,
         30,
+        50000,
     ),
-    "mandate_proposal": (108, 50, "id", "project", 2.0, 20, None),
-    "memory": (110, 1000, "hash", "project", 2.0, 20, None),
-    "cost_day": (111, 20000, "day:session_id", "project", 2.0, 20, 400),
-    "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None),
-    "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None),
-    "slack_channel": (114, 10000, "slack_id", "workspace", 2.0, 20, 30),
-    "board_read_window": (115, 500, "id", "project", 2.0, 20, 2),
-    "ticket_intake_window": (116, 500, "id", "project", 2.0, 20, 2),
+    "mandate_proposal": (108, 50, "id", "project", 2.0, 20, None, 50000),
+    "memory": (110, 1000, "hash", "project", 2.0, 20, None, 50000),
+    "cost_day": (111, 20000, "day:session_id", "project", 2.0, 20, 400, 50000),
+    "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None, 50000),
+    "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None, 50000),
+    "slack_channel": (114, 10000, "slack_id", "workspace", 2.0, 20, 30, 50000),
+    "board_read_window": (115, 500, "id", "project", 2.0, 20, 2, 50000),
+    "ticket_intake_window": (116, 500, "id", "project", 2.0, 20, 2, 50000),
+    "spend_attribution": (
+        117,
+        20000,
+        "id:'r':id | id:'r':'orchestrator' | id:'t':id | id:'a':session_id:day:id | "
+        "id:'l':session_id:id | id:'a':'i':id:day:id | id:'l':'i':id:id | "
+        "id:'c':id | id:'s':day:session_id",
+        "project",
+        100,
+        200,
+        None,
+        40000,
+    ),
+    "spend_attribution_head": (118, 3, "days", "project", 100, 200, None, 40000),
+    "merged_prs_cursor": (120, 2000, "hash", "project", 10, 50, 1, 50000),
+    "merged_prs_staging": (119, 2000, "id:id:hash", "project", 100, 200, None, 40000),
 }
 # Each workspace-wide claim, and the project document field that holds it.
 HELD_BY = {"slack_channel": "slack_binding.channel_id"}
@@ -126,6 +142,40 @@ def test_key_formats_combine_parts_and_alternatives() -> None:
     day = kinds.key_format(kinds.DAY, kinds.SESSION_ID)
     assert day.matches("009999:root") and day.matches("010000:root")
     assert not any(day.matches(key) for key in ("9999:root", "1234567:root", "020790"))
+
+
+def test_spend_snapshot_keys_keep_roles_tickets_and_opaque_sessions_distinct() -> None:
+    generation, ticket = "a" * 32, "b" * 32
+    rows = kinds.DOC_KINDS["spend_attribution"].key
+    for suffix in (
+        f"r:{ticket}",
+        "r:orchestrator",
+        f"t:{ticket}",
+        f"a:conv_opaque-root:020790:{ticket}",
+        f"l:conv_opaque-root:{ticket}",
+        f"a:{'s' * 53}:020790:{ticket}",
+        f"l:{'s' * 60}:{ticket}",
+        f"a:i:{'c' * 32}:020790:{ticket}",
+        f"l:i:{'c' * 32}:{ticket}",
+        f"c:{ticket}",
+        f"s:020790:{'s' * 64}",
+    ):
+        key = f"{generation}:{suffix}"
+        assert rows.matches(key)
+        assert len(key.encode()) <= BETA_FACTORY_DOC_KEY_MAX_BYTES
+    for suffix in (
+        "t:orchestrator",
+        "r:engineer",
+        f"a:root:20790:{ticket}",
+        f"l:docs/plan.md:{ticket}",
+        f"a:{'s' * 54}:020790:{ticket}",
+        f"l:{'s' * 61}:{ticket}",
+        "s:020790:" + "s" * 65,
+    ):
+        assert not rows.matches(f"{generation}:{suffix}")
+    windows = kinds.DOC_KINDS["spend_attribution_head"].key
+    assert all(windows.matches(str(days)) for days in (1, 9, 10, 99, 100, 399, 400))
+    assert not any(windows.matches(days) for days in ("0", "01", "401", "1000", "-1"))
 
 
 def test_a_workspace_kind_needs_a_ttl() -> None:

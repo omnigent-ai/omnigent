@@ -739,3 +739,55 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         assert settled.notification_state == NOTIFICATION_QUEUED
         saved = store.get_item(session.id, batch.input_id)
         assert saved is not None and saved.data.startup_options.automatic == "ticket_update"
+
+        # A lost HTTP acknowledgement must not settle the real outbox event.
+        from omnigent.planes.http_client import HttpTurnDelivery
+
+        def timeout(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("Reply lost", request=request)
+
+        async with HttpTurnDelivery(
+            token="test-plane-token", transport=httpx.MockTransport(timeout)
+        ) as remote:
+            app.state.turn_delivery = remote
+            unconfirmed = factory.tickets.create_ticket(
+                project_id,
+                title="Unconfirmed remote input",
+                description="",
+                stage_id="open",
+                actor=EventActor(None),
+                payload={"title": "Unconfirmed remote input"},
+            )
+            await retry.run_pass()
+            [pending] = factory.tickets.list_events(project_id, unconfirmed.id).items
+            assert pending.notification_state == NOTIFICATION_BATCH_PENDING
+
+        # Owner eligibility must survive the real HTTP boundary, not just a timeout fake.
+        from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
+
+        internal = create_session_plane_app(app, auth=SharedTokenAuth("test-plane-token"))
+        async with HttpTurnDelivery(
+            token="test-plane-token", transport=httpx.ASGITransport(app=internal)
+        ) as remote:
+            scoped = TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                stable_id="2" * 32,
+                text="Owner-scoped delivery",
+                user_id=None,
+            )
+            assert await remote.deliver(session.id, scoped) is True
+            assert store.get_item(session.id, scoped.stable_id) is not None
+            factory.settings.update(project_id, actor_user_id=None, changes={"enabled": False})
+            refused = scoped.model_copy(update={"stable_id": "3" * 32})
+            assert await remote.deliver(session.id, refused) is False
+            assert store.get_item(session.id, refused.stable_id) is None
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=internal), base_url="http://plane"
+            ) as raw:
+                response = await raw.post(
+                    f"/internal/v1/sessions/{session.id}/turns",
+                    headers={"X-Omnigent-Plane-Token": "test-plane-token"},
+                    json=refused.model_dump(),
+                )
+                assert response.status_code == 404 and response.json()["code"] == "gone"

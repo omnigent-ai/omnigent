@@ -45,6 +45,11 @@ reattach when the session moves to another host.
   when it has one (e.g. Claude native), and its chat otherwise.
 - `split-panes`: behind `splittable_terminal_view_ui`, split the Terminal view
   into shell panes, resize them (each side stays within 25–75%), and close them.
+- `file-input`: behind `terminal_file_upload`, a file pasted or dropped on any
+  terminal is taken by the page instead of being lost or typed as its bare name.
+  For now it says the file wasn't added and points to the chat. Text pastes are
+  unchanged, including a copy that carries text beside an image (spreadsheet
+  cells, rich text). With the flag off every gesture behaves as before.
 
 ## How to get to it (user POV)
 
@@ -82,7 +87,7 @@ with their own terminal retain the switcher.
   on, sessions keep the classic sidebar), a session owner's Terminal view is
   the panes view: the agent's terminal is one pane, ⌘D splits it with a shell,
   ⌘⌥ plus an arrow key moves between panes, ⌘K lists the pane commands, and each
-  pane's title strip has a menu with Close Pane. While a split shows, Chat keeps
+  pane's title strip has a menu with Close pane. While a split shows, Chat keeps
   the panes on screen with the web chat as the agent's pane, and ⌘D from its
   composer splits again. Before any split, ⌘D and ⇧⌘D in Chat split the lone chat
   too, from its composer or after a click on its transcript, unless a fullscreen
@@ -137,16 +142,16 @@ with their own terminal retain the switcher.
   The split shows as one strip entry named for its focused shell, such as "zsh +1", and
   focusing a pane selects its shell's tab. Closing the entry, from its ×, its menu's **Close
   split** or Close tab's chord (⌥⌘W), asks once ("Close 2 shells?") and ends every shell in it;
-  a pane's own **Close Pane** ends just that pane's shell. Move Tab Left and Right move the
+  a pane's own **Close pane** ends just that pane's shell. Move Tab Left and Right move the
   entry whole. Its panes take the panes view's keys and ⌘K commands: ⌘⌥ plus an arrow key
-  moves between them, and ⌘K lists Maximize Pane (Restore Panes while one fills the split),
-  Equalize Panes, Move Pane…, the Swap and Focus commands, and Close Pane. A close that
+  moves between them, and ⌘K lists Maximize pane (Restore panes while one fills the split),
+  Equalize panes, Move pane…, the Swap and Focus commands, and Close pane. A close that
   can't end its shells keeps their tabs and says so once, naming each, such as "Couldn't
   close zsh and bash. They're still running."
 - Tabs as panes: in a terminal-first session's panes view, a session owner can show a
   workspace sidebar tab as a pane beside the chat and the agent's terminal. Right-click the tab
-  and choose **Open as Pane**, or run ⌘K's **Open workspace tab as pane** for the selected tab;
-  an ended shell or a split with no room left says why it can't. Or drag the tab out of the
+  and choose **Move out of sidebar**, or run ⌘K's **Move workspace tab out of sidebar** for the
+  selected tab; an ended shell or a split with no room left says why it can't. Or drag the tab out of the
   strip onto the panes: a preview marks the spot under the pointer, the release opens it there,
   and Escape puts it back. A shell opens as the same running shell. While a tab is a pane it
   leaves the strip, All tabs and ⌘K's tab rows; its pane can close it or move it back to the
@@ -220,6 +225,13 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   `tests/e2e_ui/shells/test_sidebar_tab_as_pane.py` opens a sidebar shell as a pane from its
   tab menu, and drags a shell's tab over a split and over a lone chat, where it previews and
   opens beside them.
+- **`file-input`:** `tests/e2e_ui/shells/test_terminal_file_input.py` pastes a
+  file with its name as text, pastes cells beside an image, and drops a file on a
+  real shell with
+  the flag on and off, and reads what the shell received. Unit tests cover the drop
+  on the agent terminal not reaching the chat composer. A real OS drag isn't
+  automated: with the flag on, drag a file from the file manager onto a shell and
+  expect the drop cue, then the notice, and nothing typed.
 - **`agent-terminal-view`, `user-shell`, `split-panes`, keyboard:** no e2e
   coverage; component tests `web/src/hooks/useViewModeToggleHotkey.test.tsx`,
   `web/src/hooks/useNewShellHotkey.test.tsx`,

@@ -5,11 +5,13 @@ The page reads only through the workspace API, so this runs its own server, with
 real host whose ``gh`` is the stand-in in ``_pull_request_page_gh.py``. A draft PR's list row
 marks it ready through the host, and the list's Link a PR button and ⌘K open the link picker,
 which links a pasted PR through the host. The list shows each PR's diff size and last update
-from the host's stats read, newest update first. A PR opened from the list shows full width,
-and the list shows beside it only once shown in that tab, which keeps it. A PR link in the chat
-opens a menu that shows the PR in a sidebar tab. A push while Changes is open keeps the
-previous push's changes, marked Outdated, until the new ones load. With ``pull_requests_v2``
-off, the same host's session shows the classic page in the tabs sidebar. On a server with
+from the host's stats read, newest update first, and a merged PR in the theme's merged
+purple. A PR opened from the list shows full width, and the list shows beside it only once
+shown in that tab, which keeps it. A PR link in the chat opens a menu that shows the PR in a
+sidebar tab. A push while Changes is open keeps the previous push's changes, marked Outdated,
+until the new ones load, and its file filters stay across Overview and Back. With
+``pull_requests_v2`` off, the same host's session shows the classic page in the tabs sidebar,
+and a checkout with no remote says so there instead of pointing at sign-in. On a server with
 sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes,
 and Automatic turns them off again.
 
@@ -27,7 +29,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -65,8 +67,9 @@ class PullRequestSession:
 _PUSHED_HEAD = "c" * 40
 
 
-def _revision(path: str, line: str) -> dict[str, object]:
-    patch = (
+def _revision(lines: dict[str, str]) -> dict[str, object]:
+    """A revision changing each path by adding its line."""
+    patch = "".join(
         f"diff --git a/{path} b/{path}\n"
         "index e69de29..4b825dc 100644\n"
         f"--- a/{path}\n"
@@ -74,14 +77,17 @@ def _revision(path: str, line: str) -> dict[str, object]:
         "@@ -1,1 +1,2 @@\n"
         " def split(text):\n"
         f"+    {line}\n"
+        for path, line in lines.items()
     )
-    files = [{"filename": path, "status": "modified", "additions": 1, "deletions": 0}]
+    files = [
+        {"filename": path, "status": "modified", "additions": 1, "deletions": 0} for path in lines
+    ]
     return {"files": files, "patch": patch}
 
 
 _REVISIONS = {
-    HEAD: _revision("parser/split.py", "return text.split()"),
-    _PUSHED_HEAD: _revision("parser/strip.py", "return text.strip().split()"),
+    HEAD: _revision({"parser/split.py": "return text.split()"}),
+    _PUSHED_HEAD: _revision({"parser/strip.py": "return text.strip().split()"}),
 }
 
 
@@ -96,9 +102,12 @@ def _pull_request_stack(
     linked: bool = True,
     features: str = _FEATURES,
     others: dict[int, str] | None = None,
+    merged: frozenset[int] = frozenset(),
     stats: dict[int, dict[str, Any]] | None = None,
     login: str = "contributor",
     other_logins: list[str] | None = None,
+    revisions: dict[str, dict[str, object]] = _REVISIONS,
+    remote: bool = True,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -106,9 +115,12 @@ def _pull_request_stack(
     :param linked: Whether the PR starts linked to the session.
     :param features: The server's ``OMNIGENT_FEATURES``.
     :param others: Titles by number of more open PRs in the repository, linked too.
+    :param merged: Numbers among ``others`` that are merged rather than open.
     :param stats: What the list's stats read answers, by PR number.
     :param login: gh's active github.com account on the host.
     :param other_logins: More github.com accounts gh is signed in to, not active.
+    :param revisions: The PR's files and patch, by head.
+    :param remote: Whether the checkout has its ``origin`` remote on github.com.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -128,6 +140,8 @@ def _pull_request_stack(
         ],
         ["-C", str(workspace), "remote", "add", "origin", f"https://github.com/{_REPO}.git"],
     ):
+        if args[2] == "remote" and not remote:
+            continue
         subprocess.run(["git", *args], check=True, capture_output=True)
     binary = tmp_path / "gh-bin"
     config = pull_request_config(
@@ -137,10 +151,11 @@ def _pull_request_stack(
         login=login,
         draft=draft,
         others=others,
+        merged=merged,
         stats=stats,
         other_logins=other_logins,
     )
-    write_fake_gh(binary, {**config, "revisions": _REVISIONS})
+    write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
         "OMNIGENT_FEATURES": features,
         "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
@@ -385,6 +400,29 @@ def test_the_list_shows_and_sorts_by_the_hosts_diff_sizes_and_update_times(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+@pytest.mark.parametrize(
+    ("color_scheme", "purple"),
+    [("light", "rgb(117, 63, 204)"), ("dark", "rgb(191, 168, 255)")],
+)
+def test_a_merged_pull_request_shows_in_the_themes_merged_purple(
+    page: Page,
+    built_spa: None,
+    tmp_path: Path,
+    color_scheme: Literal["light", "dark"],
+    purple: str,
+) -> None:
+    """A merged PR's state icon, and its group's, take the theme's merged purple."""
+    page.emulate_media(color_scheme=color_scheme)
+    others = {12: "Split words on any whitespace"}
+    with _pull_request_stack(tmp_path, others=others, merged=frozenset({12})) as session:
+        sidebar = _open_pull_request_list(page, session)
+        merged = sidebar.get_by_role("region", name="Merged", exact=True)
+        row = merged.locator(f'[data-pull-request-row="https://github.com/{_REPO}/pull/12"]')
+        icon = row.get_by_role("img", name=re.compile("merged", re.IGNORECASE))
+        expect(icon).to_have_css("color", purple, timeout=60_000)
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def _open_listed_pull_request(
     sidebar: Locator, number: int, list_root: Locator | None = None
 ) -> None:
@@ -423,8 +461,8 @@ def test_a_pull_request_opened_from_the_list_shows_full_width_until_its_tab_show
         _open_listed_pull_request(sidebar, _NUMBER)
         expect(beside.filter(visible=True)).to_have_count(0)
 
-        # The first tab still shows its list.
-        sidebar.get_by_role("tab", name=re.compile(r"#9\b")).click()
+        # The first tab, named by its pull request's title, still shows its list.
+        sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(others[9])}")).click()
         expect(beside).to_be_visible()
         _assert_no_gh_call_failed(session.gh_binary)
 
@@ -584,7 +622,8 @@ def test_all_pull_requests_from_a_linked_pr_tab_stays_in_that_tab(
 def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     page: Page, pull_request_session: PullRequestSession, tmp_path: Path
 ) -> None:
-    """After a push, Changes shows the previous push's files marked Outdated, then the new ones."""
+    """Changes' file count is a ring of the files marked viewed; after a push, Changes shows
+    the previous push's files marked Outdated, then the new ones."""
     session = pull_request_session
     sidebar = _open_pull_request_list(page, session)
     row = _row_in_group(sidebar, "Open")
@@ -603,6 +642,24 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     # Only a push whose patch has loaded is kept, and the file list can land before the patch.
     drawn_line = sidebar.locator("diffs-container").get_by_text("return text.split()")
     expect(drawn_line.first).to_be_visible(timeout=60_000)
+
+    # The toolbar's first item, its file count, is a ring of the PR's files marked viewed,
+    # and counts down once a mark is cleared.
+    toolbar = sidebar.get_by_role("toolbar", name="Diff review")
+    expect(toolbar.locator(":scope > :first-child")).to_have_attribute(
+        "data-testid", "diff-review-file-count"
+    )
+    viewed_count = toolbar.get_by_test_id("diff-review-file-count").get_by_role("progressbar")
+    progress = toolbar.get_by_test_id("diff-review-viewed-progress")
+    expect(toolbar.get_by_role("progressbar")).to_have_count(1)
+    expect(viewed_count).to_have_accessible_name("0 of 1 file viewed")
+    viewed = sidebar.get_by_role("button", name="Viewed parser/split.py")
+    viewed.click()
+    expect(viewed_count).to_have_accessible_name("1 of 1 file viewed")
+    expect(progress).to_have_text("1 / 1 viewed")
+    viewed.click()
+    expect(viewed_count).to_have_accessible_name("0 of 1 file viewed")
+    expect(drawn_line.first).to_be_visible()
 
     # The new push's files and patch wait in the browser until the test lets them through.
     parked: list[Route] = []
@@ -641,6 +698,70 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     expect(sidebar.get_by_text("Outdated", exact=True)).to_have_count(0)
     expect(sidebar.get_by_text("Updating to the latest push…")).to_have_count(0)
     page.screenshot(path=str(tmp_path / "changes-latest-push.png"), animations="disabled")
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
+_TEST_FILE = "tests/test_split.py"
+
+
+@pytest.fixture
+def tested_pull_request_session(built_spa: None, tmp_path: Path) -> Iterator[PullRequestSession]:
+    """The same host and linked PR, changing a source file and its test."""
+    revisions = {
+        HEAD: _revision(
+            {"parser/split.py": "return text.split()", _TEST_FILE: "assert split('a b')"}
+        )
+    }
+    with _pull_request_stack(tmp_path, revisions=revisions) as session:
+        yield session
+
+
+def test_changes_keeps_its_file_filters_across_overview_and_history(
+    page: Page, tested_pull_request_session: PullRequestSession, tmp_path: Path
+) -> None:
+    """Changes filtered to test files still shows only them after Overview, and after Back."""
+    session = tested_pull_request_session
+    sidebar = _open_pull_request_list(page, session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    # Full screen gives the header room for its tabs, so they aren't folded into a picker.
+    full_screen = sidebar.get_by_role("button", name=re.compile(r"full screen$", re.IGNORECASE))
+    full_screen.click()
+    expect(full_screen).to_have_attribute("aria-pressed", "true")
+    row.get_by_text(_TITLE, exact=True).click()
+    overview = sidebar.get_by_role("tab", name="Overview")
+    changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
+    changes.click()
+    source = sidebar.get_by_text("parser/split.py")
+    test_file = sidebar.get_by_text(_TEST_FILE)
+    expect(source.first).to_be_visible(timeout=60_000)
+    expect(test_file.first).to_be_visible()
+
+    sidebar.get_by_role("button", name="Filter changed files").click()
+    page.get_by_role("menuitemradio", name="Show only test files").click()
+    page.keyboard.press("Escape")
+    expect(source).to_have_count(0)
+    expect(test_file.first).to_be_visible()
+
+    def expect_only_the_test_file() -> None:
+        expect(changes).to_have_attribute("aria-selected", "true")
+        expect(test_file.first).to_be_visible(timeout=30_000)
+        expect(source).to_have_count(0)
+
+    overview.click()
+    expect(overview).to_have_attribute("aria-selected", "true")
+    expect(test_file).to_have_count(0)
+    changes.click()
+    expect_only_the_test_file()
+    page.screenshot(path=str(tmp_path / "changes-after-overview.png"), animations="disabled")
+
+    overview.click()
+    expect(overview).to_have_attribute("aria-selected", "true")
+    sidebar.get_by_role("group", name="Workspace history").get_by_role(
+        "button", name="Back"
+    ).click()
+    expect_only_the_test_file()
+    page.screenshot(path=str(tmp_path / "changes-after-back.png"), animations="disabled")
     _assert_no_gh_call_failed(session.gh_binary)
 
 
@@ -706,20 +827,16 @@ def test_a_sub_agents_pr_points_to_the_sub_agent_that_linked_it(
     expect(page).to_have_url(re.compile(rf"/c/{session.sub_agent_id}(?:[/?#]|$)"), timeout=30_000)
 
 
-def test_the_classic_page_shows_with_pull_requests_v2_off(
-    page: Page, pull_request_session: PullRequestSession
-) -> None:
-    """The tabs sidebar stays, but its PR tab is the classic page, even on a capable host."""
+def _without_pull_requests_v2(route: Route) -> None:
+    """Answer ``/v1/info`` as a server with ``pull_requests_v2`` off."""
+    response = route.fetch()
+    info = response.json()
+    info["features"] = {**(info.get("features") or {}), "pull_requests_v2": False}
+    route.fulfill(response=response, json=info)
 
-    def without_pull_requests_v2(route: Route) -> None:
-        response = route.fetch()
-        info = response.json()
-        info["features"] = {**(info.get("features") or {}), "pull_requests_v2": False}
-        route.fulfill(response=response, json=info)
 
-    page.route("**/v1/info", without_pull_requests_v2)
-    page.set_viewport_size({"width": 1440, "height": 900})
-    page.goto(f"{pull_request_session.base_url}/c/{pull_request_session.session_id}")
+def _open_classic_pull_requests_app(page: Page) -> Locator:
+    """Open the Pull Requests app in a new sidebar tab of the session on screen; return it."""
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
@@ -727,6 +844,17 @@ def test_the_classic_page_shows_with_pull_requests_v2_off(
     picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
     expect(picker).to_be_focused(timeout=10_000)
     sidebar.get_by_role("option", name=re.compile(r"^Pull Requests Review")).click()
+    return sidebar
+
+
+def test_the_classic_page_shows_with_pull_requests_v2_off(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """The tabs sidebar stays, but its PR tab is the classic page, even on a capable host."""
+    page.route("**/v1/info", _without_pull_requests_v2)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(f"{pull_request_session.base_url}/c/{pull_request_session.session_id}")
+    sidebar = _open_classic_pull_requests_app(page)
     # The classic list shows the PR as a button in a list; the new list shows it as a row.
     name = f"{_REPO} #{_NUMBER} — {_TITLE}"
     classic_list = sidebar.get_by_role("list", name="Pull requests")
@@ -734,6 +862,25 @@ def test_the_classic_page_shows_with_pull_requests_v2_off(
     expect(sidebar.get_by_role("row", name=name, exact=True)).to_have_count(0)
     expect(sidebar.locator(".pr-page-header[data-sections]")).to_have_count(0)
     _assert_no_gh_call_failed(pull_request_session.gh_binary)
+
+
+def test_a_checkout_without_a_remote_says_so_instead_of_pointing_at_sign_in(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """With no remote there's no repository to look up, so the panel says that, not sign-in."""
+    page.route("**/v1/info", _without_pull_requests_v2)
+    with _pull_request_stack(tmp_path, linked=False, remote=False) as session:
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.goto(f"{session.base_url}/c/{session.session_id}")
+        sidebar = _open_classic_pull_requests_app(page)
+        expect(sidebar.get_by_text("This checkout has no remote", exact=True)).to_be_visible(
+            timeout=60_000
+        )
+        expect(sidebar.get_by_text("git remote add origin <url>", exact=True)).to_be_visible()
+        expect(sidebar.get_by_role("combobox", name=re.compile("GitHub account"))).to_have_count(0)
+        # The host skipped gh's sign-in check, which no account choice could change.
+        calls = gh_calls(session.gh_binary)
+        assert not [call for call in calls if call["args"][:2] == ["auth", "status"]]
 
 
 def _override_ui_flag(page: Page, label: str, choice: str) -> None:

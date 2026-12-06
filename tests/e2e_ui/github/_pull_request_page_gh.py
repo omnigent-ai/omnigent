@@ -29,6 +29,8 @@ from tests.e2e_ui.github._gh_shim import GH_STAND_IN_PRELUDE, install_gh_stand_i
 FAKE_GH = (
     GH_STAND_IN_PRELUDE
     + r"""
+import subprocess
+
 repo = config["repo"]
 owner = repo.split("/")[0]
 number = str(config["pr"]["number"])
@@ -113,6 +115,10 @@ if args[:2] == ["auth", "token"]:
     finish(0, text="gho_example_token\n")
 # The host reads the branch's PR as ``gh pr view --json <fields>``; gh fails it without one.
 branch_view = args[:3] == ["pr", "view", "--json"] and len(args) == 4
+# Like gh, a checkout with no remote names no repository for the branch's PR to be in.
+repo_lookup = branch_view or args == ["repo", "view", "--json", "nameWithOwner,url"]
+if repo_lookup and not subprocess.run(["git", "remote"], capture_output=True, text=True).stdout:
+    finish(1, err="no git remotes found")
 if branch_view and not on_branch():
     finish(1, err="no pull requests found for branch")
 if args[:2] == ["pr", "view"]:
@@ -230,6 +236,7 @@ def pull_request_config(
     login: str,
     draft: bool = False,
     others: dict[int, str] | None = None,
+    merged: frozenset[int] = frozenset(),
     stats: dict[int, dict[str, Any]] | None = None,
     other_logins: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -237,6 +244,7 @@ def pull_request_config(
 
     :param draft: Whether the PR starts as a draft.
     :param others: Titles by number of more open PRs in ``repo``, each on a branch of its own.
+    :param merged: Numbers among ``others`` that are merged rather than open.
     :param stats: By number, the ``additions``, ``deletions`` and ``updatedAt`` the list's
         stats read answers; a PR without an entry is one GitHub doesn't answer for.
     :param other_logins: More github.com accounts gh is signed in to, after the active ``login``.
@@ -248,7 +256,10 @@ def pull_request_config(
         "other_logins": list(other_logins or []),
         "pr": pr,
         "others": [
-            _overview(repo, other, other_title, draft=False, branch=f"topic-{other}")
+            {
+                **_overview(repo, other, other_title, draft=False, branch=f"topic-{other}"),
+                **({"state": "MERGED"} if other in merged else {}),
+            }
             for other, other_title in (others or {}).items()
         ],
         "stats": {str(pr_number): entry for pr_number, entry in (stats or {}).items()},

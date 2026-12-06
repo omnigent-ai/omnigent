@@ -64,11 +64,8 @@ the header menu), and each place is a separate entry point.
   marked, so a just-archived session leads the list; Find a session by name
   (⌘⌥S / Ctrl+Alt+S) lists active sessions only. Results show project and parent
   session breadcrumbs when available, including when the parent did not match
-  the search. Desktop and mobile search use the same context. With the tabs
-  sidebar on a desktop window, ⌘K's **Search in Sessions…** opens Go to File on
-  its **Sessions** tab, with or without an open session: the same search, with a
-  preview of the matching message beside the list; a failed search or page
-  shows with Retry. Ctrl-N and Ctrl-P step the palette's rows as the arrows do,
+  the search. Desktop and mobile search use the same context. Ctrl-N and Ctrl-P
+  step the palette's rows as the arrows do,
   in the Windows and Linux desktop app too: its menu's New Session accelerator
   yields Ctrl+N while the palette has focus (see `composer.md`'s new-session
   hotkey).
@@ -85,6 +82,13 @@ the header menu), and each place is a separate entry point.
   corners** still turns the floating off on a device). On touch devices, and for
   **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
   workspace API off, the picker says why the page won't show.
+  **Terminal theme colors** (`terminal_theme_colors`) gives terminal panes, split
+  panes and terminal-styled shell output the active theme's colors, custom themes
+  included, following theme changes without reconnecting; Off keeps the fixed
+  terminal palette.
+  **Files in terminals** (`terminal_file_upload`) has terminals take files pasted
+  or dropped on them instead of losing them or typing a bare name; see
+  `terminals.md`'s `file-input`. Off leaves every paste and drop as before.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
@@ -153,6 +157,17 @@ the header menu), and each place is a separate entry point.
   The classic layout, a phone and a grid route don't offer them
   (`web/src/shell/AppShell.workspaceSidebarV2.test.tsx`,
   `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
+- `workspace-tab-switch-app`: with the tabs sidebar (`workspace_sidebar_v2`), a
+  tab's right-click menu offers **Switch app**, and ⌘K offers **Switch app in
+  workspace tab** for the selected tab. It closes the tab as Close does and shows
+  a New tab in its spot; **Reopen closed tab** brings the tab back at its old
+  index, as after any close, with the New tab beside it. Pinned tabs, tabs bound
+  to a shell, web page, side chat or agent, New tabs, and every tab of a sidebar
+  that holds as many tabs as it can have no menu row; ⌘K shows them disabled with
+  why (`web/src/shell/workspaceCommands/model.test.ts`,
+  `web/src/shell/workspaceTabs/workspaceTabsStore.test.ts`,
+  `web/src/shell/workspaceSidebar/WorkspaceSidebarFrame.test.tsx`,
+  `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
 - `palette-project-commands`: with `quick_pick_palette` on, ⌘K lists the project
   in view's folder actions under **Project**, each naming it: New session in it,
   Project settings, Rename project and Delete project. The project in view is the
@@ -197,9 +212,8 @@ the header menu), and each place is a separate entry point.
   expanded; folded end stages show as one Finished column there too, reading none
   of their cells. Older servers without ticket-service availability retain the
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
-  `web/src/projectHome/FactoryTicketDetails.test.tsx`,
-  `web/src/projectHome/FactoryTicketActivity.test.tsx`,
-  `web/src/projectHome/FactoryRoleMentions.test.tsx`).
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` for the main board,
+  detail, activity and mention flows).
   When beta is available, the board's spend control is marked **Beta** and shows
   the last seven UTC days of approximate spend. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
@@ -215,11 +229,7 @@ the header menu), and each place is a separate entry point.
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
-  channels · Beta** in Project settings to page through current links and link
-  or unlink a channel immediately. The server remains authoritative for owner
-  access and channel uniqueness; conflicts and failures preserve the form and
-  current list. Disabled Factory or beta storage, non-owners and older servers
-  make no Slack-link requests.
+  channels · Beta** in Project settings to link or unlink a channel immediately.
   Linking also creates one private continuing Slack manager automation for the channel.
   Settings show Active, Paused, Needs repair or Lead not started. Repair is offered only
   for managers that need repair; paused managers show "Resume from Automations." Repair
@@ -228,10 +238,15 @@ the header menu), and each place is a separate entry point.
   the automation before removing the link.
   Automations keeps its Factory target on edits and hides its server-owned polling schedule.
   Remove sharing before resuming a manager paused for privacy, and start the Lead to receive requests.
-  (`web/src/projectHome/FactorySlackLinksSettings.test.tsx`).
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers the link lifecycle,
+  manager status and repair, and keeps the section unmounted without Slack requests
+  when project Factory or beta storage is off. The server's ownership, channel
+  uniqueness and route gating contracts are covered by
+  `tests/server/test_factory_beta_slack_link.py`.
   Managers, the owner included, also get **Share** to list, grant and revoke
-  Viewer, Editor and Manager access; the server refuses levels its sharing mode
-  disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
+  Viewer, Editor and Manager access. The smoke journey covers an owner granting
+  and revoking Editor access. The server refuses levels its sharing mode
+  disallows (`tests/server/routes/test_factory_routes.py`).
   **Files**, immediately after **Team** (`?view=files`), opens a closable panel
   beside the board, with a loaded-file count, Upload, New folder and folder
   navigation. Narrow screens cover the board while keeping it mounted; closing
@@ -249,11 +264,11 @@ the header menu), and each place is a separate entry point.
   header, even when it is empty, enter a URL, then **Attach** or **Cancel**.
   Enter attaches the PR; comment drafts and posting stay independent. A failed
   attachment keeps its URL, including after reopening. PR activity entries open
-  readable repository/number links. Each PR stays a link and, once GitHub answers as the
-  viewer's connected account or publicly, shows Draft, Open, Closed or Merged,
-  plus merge conflicts and CI while open. Without a status the link stays
-  plain; older servers show no section
-  (`web/src/projectHome/FactoryTicketPullRequests.test.tsx`).
+  readable repository/number links. `web/src/projectHome/FactorySmokeJourneys.test.tsx`
+  covers attaching a PR, reopening the ticket and rendering its links.
+  Viewer credential access is covered by `tests/factory/test_ticket_journeys.py`.
+  Server status payloads for draft, open, closed and merged PRs, merge conflicts
+  and CI reads are covered by `tests/server/test_github_pr_status.py`.
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;
@@ -556,8 +571,8 @@ the header menu), and each place is a separate entry point.
   burndown** approves the plan and starts the loop. **See an example** opens
   read-only sample data and **Leave example** returns to
   the picker. The person answers blocked bugs, approves behavior changes and
-  issue comments, and decides whether to merge. **Pick a different queue**
-  discards a pre-start queue after confirmation. **Pause**, **Resume**, and
+  issue comments, and decides whether to merge. **Delete this queue**
+  deletes a pre-start queue after confirmation. **Pause**, **Resume**, and
   **Stop** control the queue and its schedules; **Check for issues now** requests
   a check without waiting for the next scheduled pass. A copied running queue
   offers **Resume** to adopt it locally without controlling the original; a
@@ -1269,7 +1284,7 @@ plain `uv run pytest`, which starts a private server for the test.
 
 For the Factory board's gates, draft retention, ticket creation/search/detail and
 linked-session navigation, the focused non-browser contract is
-`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx src/projectHome/FactoryTicketDetails.test.tsx`.
+`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx src/projectHome/FactorySmokeJourneys.test.tsx`.
 This command needs no running server. The board requires runtime
 `factory_available` and an opted-in project. UI-only
 feature overrides cannot enable unavailable ticket routes.
@@ -1376,6 +1391,10 @@ feature overrides cannot enable unavailable ticket routes.
   `web/src/shell/FeatureFlagsPicker.test.tsx`, `web/src/shell/CommandPalette.test.tsx`,
   and `web/src/shell/ChatHeader.test.tsx`; storage and server gating are covered
   in `web/src/lib/uiFeatureOverrides.test.ts` and `tests/server/test_ui_feature_overrides.py`.
+  **Terminal theme colors**, on and off:
+  `tests/e2e_ui/sessions/test_terminal_theme.py` (`test_terminal_follows_a_custom_theme_and_changes_with_it`,
+  `test_terminal_keeps_its_fixed_colors_with_terminal_theme_colors_off`), with unit coverage in
+  `web/src/components/theme/useTerminalIsDark.test.ts` and `web/src/lib/terminalPalette.test.ts`.
   Manually: enable the preview from the old palette, choose an override in
   QuickPick, then use the amber header flag to restore Automatic. Each changed
   choice reloads; selecting the current choice returns without reloading.

@@ -125,6 +125,8 @@ export interface StartSpaceBridgeOptions {
    */
   watchCache?: { cache: SpaceWatchCache; context: SpaceWatchCacheContext };
   onRevisionChanged?: () => void;
+  /** Receives the wire code of a data call the server refused or failed (not a revision change). */
+  onRpcFailed?: (code: string) => void;
   onClosed?: (reason: SpaceBridgeCloseReason) => void;
   now?: () => number;
 }
@@ -309,6 +311,9 @@ export function toActionRequest(params: Record<string, unknown>): SpaceActionReq
   return { action, params: actionParams, operationId };
 }
 
+/** The longest selected text a space reports; the frame cuts a longer selection to this. */
+export const SELECTION_TEXT_LIMIT = 4000;
+
 /** What the viewer selected in a space; `rect` is in the frame's viewport. */
 export interface SpaceSelection {
   text: string;
@@ -334,7 +339,8 @@ export function toSelection(params: Record<string, unknown>): SpaceSelection | n
   }
   requireKeys(selection, ["text", "rect", "occurrence"], ["ref", "label"]);
   const { text, rect, occurrence, ref, label } = selection;
-  const validText = typeof text === "string" && text.trim() !== "" && text.length <= 4000;
+  const validText =
+    typeof text === "string" && text.trim() !== "" && text.length <= SELECTION_TEXT_LIMIT;
   const validRect =
     isRecord(rect) &&
     finiteNumber(rect.x) &&
@@ -736,6 +742,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     pendingInput,
     watchCache,
     onRevisionChanged,
+    onRpcFailed,
     onClosed,
   } = options;
   const now = options.now ?? Date.now;
@@ -967,7 +974,17 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       const token = keeping ? keeping.cache.begin(keeping.context) : "";
       keptToken = token;
       keptRead = keeping ? { method: "data.v1.list", params: keptParams(rpcParams) } : null;
-      const result = await callRpc(message.method, rpcParams, controller.signal);
+      const result = await callRpc(message.method, rpcParams, controller.signal).catch(
+        (error: unknown) => {
+          // A failed call, whether the server refused it or the request never got an answer. A
+          // call the frame cancelled or the deadline ended is not a failure to report.
+          if (!controller.signal.aborted) {
+            const code = toWireError(error).code;
+            if (code !== "REVISION_CHANGED") onRpcFailed?.(code);
+          }
+          throw error;
+        },
+      );
       answered = true;
       if (!stillCurrent()) {
         forgetKeptRead();

@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { SpaceApiError, getSpace, getSpaceShelf } from "@/spaces/api/spaceApi";
+import { SpaceApiError, getSpace, getSpaceContent, getSpaceShelf } from "@/spaces/api/spaceApi";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SpaceOpenPage } from "./SpaceOpenPage";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
@@ -12,6 +12,7 @@ import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
   getSpace: vi.fn(),
+  getSpaceContent: vi.fn(() => neverAnswers()),
   getSpaceShelf: vi.fn(),
 }));
 vi.mock("@/spaces/host/spaceSession", async (importOriginal) => ({
@@ -20,6 +21,13 @@ vi.mock("@/spaces/host/spaceSession", async (importOriginal) => ({
 }));
 
 const BOARD = spaceFixture({ id: "board" });
+
+/** A request that never answers, so the content stays in flight for the test. */
+function neverAnswers(): Promise<never> {
+  return new Promise<never>(() => {
+    // Pending for the whole test.
+  });
+}
 
 /** Shows the link state the session's page got. */
 function StateProbe() {
@@ -34,6 +42,20 @@ function StateProbe() {
 afterEach(() => vi.clearAllMocks());
 
 describe("a space's link", () => {
+  it("starts loading the space's content before the session opens", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    let contentRequestedAtOpen = false;
+    vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, go) => {
+      contentRequestedAtOpen = vi.mocked(getSpaceContent).mock.calls.length > 0;
+      go("/c/conv_7");
+    });
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+
+    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
+    expect(contentRequestedAtOpen).toBe(true);
+    expect(getSpaceContent).toHaveBeenCalledWith("board", expect.anything());
+  });
+
   it("opens the space full screen in the viewer's space session", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
     vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, navigate) =>

@@ -10,6 +10,9 @@ import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
 import { type CommandAvailability, isCommandAvailable } from "@/store/paletteCommands";
 
 import {
+  FULL_STRIP_SWITCH_APP_REASON,
+  PINNED_SWITCH_APP_REASON,
+  UNSUPPORTED_SWITCH_APP_REASON,
   tabActionCommandFor,
   type WorkspaceTabAction,
   type WorkspaceTabActionCommand,
@@ -32,9 +35,11 @@ import { useWorkspaceTabStepping } from "../workspaceTabs/useWorkspaceTabSteppin
 import type { StripTabMenuItem } from "../workspaceTabs/WorkspaceStripTab";
 import type { TabId } from "../workspaceTabs/workspacePlace";
 import { isUnknownTab, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
+import { MAX_WORKSPACE_TABS } from "../workspaceTabs/workspaceTabsPersistence";
 import {
   isBatchClosable,
   isOnlyEmptyNewTab,
+  newTabPageRefusal,
   type WorkspaceTabsStore,
 } from "../workspaceTabs/workspaceTabsStore";
 
@@ -211,6 +216,28 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       focusStripTab(tabId);
     });
   };
+  // Why `tab` can't give its place to a New tab: it can't, it's pinned, Reopen would find no
+  // room for it in a full sidebar, or it can't close.
+  const switchAppRefusalFor = (tab: WorkspaceTab): string | undefined =>
+    newTabPageRefusal(tab) ??
+    (isPinnedTab(tab) ? PINNED_SWITCH_APP_REASON : undefined) ??
+    (snapshot.tabs.length >= MAX_WORKSPACE_TABS ? FULL_STRIP_SWITCH_APP_REASON : undefined) ??
+    closeRefusalFor?.(tab.id);
+  // The same for a tab by ID; a tab saved by a newer app has a record but isn't one it can switch.
+  const switchAppRefusalForId = (tabId: TabId): string | undefined => {
+    const tab = store.findTab(tabId);
+    if (tab) return switchAppRefusalFor(tab);
+    return snapshot.tabs.some((record) => record.id === tabId)
+      ? UNSUPPORTED_SWITCH_APP_REASON
+      : undefined;
+  };
+  // Closes the tab as Close does, so Reopen closed tab brings it back, with a New tab in its spot.
+  const switchApp = (tabId: TabId) => {
+    const tab = store.findTab(tabId);
+    if (!tab || isHidden(tabId) || !canClose(tab) || switchAppRefusalFor(tab) !== undefined) return;
+    const steps = closeStepsFor ? closeStepsFor(tab) : {};
+    void store.close(tabId, { ...steps, newTabInPlace: true });
+  };
   const reopenClosedTab = () => {
     if (store.reopenClosed() !== null) onReveal?.();
   };
@@ -261,6 +288,8 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       : {}),
     selectedPaneRefusal:
       selectedTabId === null ? undefined : offers.openAsPane?.refusalFor(selectedTabId),
+    selectedSwitchAppRefusal:
+      selectedTabId === null ? undefined : switchAppRefusalForId(selectedTabId),
   };
   const commands = workspaceTabActionCommands(facts).filter(
     (command) =>
@@ -289,6 +318,9 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
         return;
       case "close-others":
         if (selectedTabId !== null) closeOtherTabs(selectedTabId);
+        return;
+      case "switch-app":
+        if (selectedTabId !== null) switchApp(selectedTabId);
         return;
       case "move-left":
         if (selectedTabId !== null) moveTab(selectedTabId, -1);
@@ -358,6 +390,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       selectedPinned: rowTab !== undefined && isPinnedTab(rowTab),
       selectedPinRefusal: pinning?.refusalFor?.(tabId),
       selectedPaneRefusal: offers.openAsPane?.refusalFor(tabId),
+      selectedSwitchAppRefusal: switchAppRefusalForId(tabId),
     });
     const rowCommand = (action: WorkspaceTabAction) => tabActionCommandFor(rowCommands, action);
     const menuLabel = (action: WorkspaceTabAction) =>
@@ -377,6 +410,18 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
         disabled: tabs.length < 2,
         onSelect: () => closeOtherTabs(tabId),
       },
+      // Hidden on tabs that can't show the New tab page: bound tabs, or ones already there.
+      ...(isCommandAvailable(rowCommand("switch-app").availability)
+        ? [
+            {
+              id: "switch-app",
+              label: menuLabel("switch-app"),
+              disabled: false,
+              onSelect: () => switchApp(tabId),
+              separatorBefore: true,
+            },
+          ]
+        : []),
       // Offered where the session's view can show the tab beside the chat.
       ...(offers.openAsPane
         ? [
@@ -441,6 +486,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     closeOtherTabs,
     moveTab,
     togglePin,
+    switchApp,
     reopenClosedTab,
     shortcutFor,
     handleTabKeyDown,

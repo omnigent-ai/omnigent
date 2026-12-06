@@ -4,6 +4,18 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+PLANE_API_VERSION = "1.0"
+PLANE_API_HEADER = "X-Omnigent-Plane-Api"
+PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
+
+
+class PlaneError(BaseModel):
+    """A stable error body without session data or credentials."""
+
+    code: str
+    message: str
+    retry_after: int | None = None
+
 
 class TurnDeliveryRequest(BaseModel):
     """A turn authored by a project's user, for the session plane to accept."""

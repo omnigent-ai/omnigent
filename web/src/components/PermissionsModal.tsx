@@ -179,6 +179,8 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   const enablesWorkspaceSharing =
     props.sessionId !== undefined ? (props.enablesWorkspaceSharing ?? true) : true;
   const target = shareTarget(props);
+  // The control that had focus when the dialog opened, where focus returns on close.
+  const openerRef = useRef<HTMLElement | null>(null);
   // An automation has no public access, workspace files or link: its grantees
   // read the sessions its runs create. Nor does a workflow: its grantees run it.
   const automation = props.automation ?? null;
@@ -475,6 +477,9 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
       "The people below can view this workflow, run it and make a copy. Their runs stay private.";
   } else if (space && revokeOnly) {
     description = `${SHARING_OFF_REASON} The people below keep their access until you remove it.`;
+  } else if (space && templateMode) {
+    description =
+      "Can use as template lets people make a space of their own from its page and defaults. They never see this space, its data or its drafts.";
   } else if (space) {
     description = sharingReadOnly
       ? "This server allows read-only sharing — invite others to view this space."
@@ -508,7 +513,21 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent
+        className="sm:max-w-md"
+        // Opened from a control outside a Radix trigger, so Radix has nothing to return focus to.
+        onOpenAutoFocus={() => {
+          const active = document.activeElement;
+          openerRef.current =
+            active instanceof HTMLElement && active !== document.body ? active : null;
+        }}
+        onCloseAutoFocus={(event) => {
+          const opener = openerRef.current;
+          if (!opener?.isConnected) return;
+          event.preventDefault();
+          opener.focus();
+        }}
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             {automation
@@ -570,12 +589,6 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
               }}
             />
           </div>
-        )}
-        {space && templateMode && (
-          <p className="text-sm text-muted-foreground">
-            People you share it with get its page and defaults to make a space of their own. They
-            never see this space, its data or its drafts.
-          </p>
         )}
         {managingAutomation && (
           <AutomationCallout
@@ -675,6 +688,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                 </p>
               </div>
               <Switch
+                aria-label={filePath ? "All workspace files" : "Workspace files"}
                 checked={workspaceShared}
                 onCheckedChange={(checked) => {
                   // Where this dialog may not share workspace files, it can only stop sharing them.
