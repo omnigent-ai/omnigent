@@ -339,7 +339,8 @@ The row summarizes what is shown ("Showing 15 of 17. Hidden: …"). Press
 restore them. The entry drops from the New Chat, New automation and
 project-default pickers. This is the user's own per-device choice, unlike "Hide
 unconfigured harnesses" next to it, which only drops rows that cannot launch on
-the selected host.
+the selected host. The headless `genie` harness is listed with these native
+CLIs in the pickers, but it has no terminal view and no `omnigent genie` command.
 
 **Claude sub-agents:** from a web-launched Claude session or a locally launched
 `omnigent claude` session, ask Claude to delegate through its Agent tool. Open

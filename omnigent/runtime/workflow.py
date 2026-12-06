@@ -1819,6 +1819,44 @@ def _build_codex_spawn_env(
     return env
 
 
+def _build_genie_spawn_env(
+    spec: AgentSpec,
+    *,
+    cwd: Path | None = None,
+    workdir: Path | None = None,
+) -> dict[str, str]:
+    """
+    Build the env-var dict the genie harness wrap reads.
+
+    Keyed by the ``HARNESS_GENIE_*`` vars in ``omnigent/inner/genie_harness.py``.
+    Genie Code CLI reads its workspace, credential, and model from its own
+    ``~/.genie/config.toml``, so no Omnigent provider or model is resolved here.
+
+    :param spec: The agent spec.
+    :param cwd: Session workspace, threaded as ``HARNESS_GENIE_CWD``.
+    :param workdir: The bundle's on-disk path, threaded as
+        ``HARNESS_GENIE_BUNDLE_DIR`` so bundled skills are discovered.
+    :returns: A dict of env-var overrides for
+        :meth:`HarnessProcessManager.get_client(env=...)`.
+    """
+    env: dict[str, str] = {}
+    env["HARNESS_GENIE_SKILLS_FILTER"] = json.dumps(spec.skills_filter)
+    if spec.name:
+        env["HARNESS_GENIE_AGENT_NAME"] = spec.name
+    if cwd is not None:
+        env["HARNESS_GENIE_CWD"] = str(cwd)
+    if workdir is not None:
+        env["HARNESS_GENIE_BUNDLE_DIR"] = str(workdir)
+    os_env_payload = _serialize_os_env(spec.os_env)
+    if os_env_payload is not None:
+        env["HARNESS_GENIE_OS_ENV"] = os_env_payload
+    retry_payload = _serialize_retry_policy(_resolve_retry_policy(spec))
+    if retry_payload is not None:
+        env["HARNESS_GENIE_RETRY_POLICY"] = retry_payload
+    _apply_harness_path_override(env, "genie")
+    return env
+
+
 def _build_pi_spawn_env(
     spec: AgentSpec,
     *,
