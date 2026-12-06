@@ -57,9 +57,17 @@ export function createPreviewRpc(
         return existing ? copy(existing) : null;
       case "data.v1.list": {
         const limit = typeof params.limit === "number" ? params.limit : 100;
+        const all = [...documents.values()];
+        // A cursor names the last record a page returned; a missing one (deleted meanwhile) ends the list.
+        const after =
+          typeof params.cursor === "string"
+            ? all.findIndex((document) => document.id === params.cursor) + 1 || all.length
+            : 0;
+        const page = all.slice(after, after + limit);
+        const more = after + limit < all.length && page.length > 0;
         return {
-          items: [...documents.values()].slice(0, limit).map(copy),
-          next_cursor: null,
+          items: page.map(copy),
+          next_cursor: more ? page[page.length - 1].id : null,
         };
       }
       case "data.v1.create": {

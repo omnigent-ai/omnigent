@@ -24,6 +24,30 @@ describe("the template preview's data", () => {
     expect(after.items).toHaveLength(2);
   });
 
+  it("follows its cursor through every seeded record, once each", async () => {
+    const records = Array.from({ length: 25 }, (_, index) => ({
+      id: `lesson-${index}`,
+      value: { index },
+    }));
+    const rpc = createPreviewRpc(NOW, { lessons: records });
+
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    do {
+      // Each page needs the previous page's cursor.
+      // oxlint-disable-next-line no-await-in-loop
+      const page = (await rpc("data.v1.list", {
+        collection: "lessons",
+        limit: 10,
+        ...(cursor === null ? {} : { cursor }),
+      })) as { items: { id: string }[]; next_cursor: string | null };
+      seen.push(...page.items.map((item) => item.id));
+      cursor = page.next_cursor;
+    } while (cursor !== null);
+
+    expect(seen).toEqual(records.map((record) => record.id));
+  });
+
   it("generates an ID for a new record that no seeded record already holds", async () => {
     const rpc = createPreviewRpc(NOW, {
       lessons: [{ id: "preview-1", value: { title: "Sample lesson" } }],
