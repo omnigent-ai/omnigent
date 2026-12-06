@@ -265,6 +265,8 @@ pre { background: var(--surface-2); padding: 8px; border-radius: 6px; overflow: 
 pre code { background: none; padding: 0; }
 .topbar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 12px; padding: 10px 18px; background: var(--surface); border-bottom: 1px solid var(--border); }
 .topbar .spacer { flex: 1; }
+.topbar h1, .needs-pill { white-space: nowrap; }
+@media (max-width: 640px) { .topbar { flex-wrap: wrap; } }
 .crumb { color: var(--text-2); font-size: 13px; max-width: 48ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conn { font-size: 12px; color: var(--muted); }
 main { padding: 16px 18px 40px; max-width: 1180px; margin: 0 auto; }
@@ -317,7 +319,8 @@ main { padding: 16px 18px 40px; max-width: 1180px; margin: 0 auto; }
 .kv dt { color: var(--muted); } .kv dd { margin: 0; }
 .md > *:last-child { margin-bottom: 0; }
 .md ul, .md ol { margin: 0 0 8px; padding-left: 20px; }
-.md h4 { text-transform: none; letter-spacing: 0; font-size: 14px; color: var(--text); }
+/* Plan headings, from markdown and from labels, share the markdown heading style. */
+.md h4, .plan-card h4 { text-transform: none; letter-spacing: 0; font-size: 14px; color: var(--text); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 14px; }
 .tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
 .tile .label { font-size: 12px; color: var(--muted); }
@@ -1202,7 +1205,7 @@ const PAGE_SCRIPT = `
         if (text) params.note = text;
         await act("go", "start_climb", params, undefined, () => addFeedback(c, text || "Go", "go", fbId), false, preStartBinding("go", c));
       };
-      out.push(h("div", { class: "card" + (working ? "" : " attn-soft attn-target") },
+      out.push(h("div", { class: "card plan-card" + (working ? "" : " attn-soft attn-target") },
         h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : "")), working || unresolved.size ? null : badge("Waiting for your go", "warn")),
         planBody(v),
         planIdeas(c),
@@ -1271,7 +1274,7 @@ const PAGE_SCRIPT = `
     out.push(h("div", { class: "grid2" }, hypothesesCard(c, sugg), tasksCard(c)));
     out.push(conversationCard(h, ui.open, scheduleRender, rel, c.id, c.value.feedback, true));
     out.push(h("div", { style: (v.feedback || []).length ? "" : "margin-top:14px" },
-      detailsBox("plan", "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : ""), [planBody(v)]),
+      detailsBox("plan", "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : ""), [planBody(v)], "card plan-card"),
       feasibilityCard(v, true), evidenceCard(v)));
     return out;
   }
