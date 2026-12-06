@@ -258,6 +258,31 @@ def test_a_grant_landing_while_a_template_is_created_removes_the_new_space(
     assert spaces.access.grants == {}
 
 
+def test_a_failed_grant_check_removes_the_new_template_and_its_grants(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.spaces import service as service_module
+
+    owner = spaces.service(1)
+    real = service_module.SpaceService._save_settings
+
+    def grant_then_save(self, space, **changes):  # type: ignore[no-untyped-def]
+        if changes.get("mode") == "template":
+            spaces.access.share({"id": space.id}, 2, READ)
+        return real(self, space, **changes)
+
+    def unreadable(space_id: str, mode: str) -> bool:
+        raise OSError("grants unreadable")
+
+    monkeypatch.setattr(service_module.SpaceService, "_save_settings", grant_then_save)
+    monkeypatch.setattr(spaces.access, "has_grants_outside_mode", unreadable)
+
+    with pytest.raises(OSError):
+        owner.create("Synthetic course", as_template=True)
+    assert owner.list_owned()["items"] == []
+    assert spaces.access.grants == {}
+
+
 def test_a_viewers_templates_page_through_their_own_and_then_the_shared_ones(
     spaces: Fixture,
 ) -> None:

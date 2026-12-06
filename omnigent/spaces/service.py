@@ -1049,20 +1049,30 @@ class SpaceService:
 
         :raises Conflict: ``busy`` when such a grant was found.
         """
-        with self._lifecycle(space):
-            self._save_settings(space, mode="template", name=space.name)
-            if not self.access.has_grants_outside_mode(space.id, "template"):
-                return
+        try:
+            with self._lifecycle(space):
+                self._save_settings(space, mode="template", name=space.name)
+                if not self.access.has_grants_outside_mode(space.id, "template"):
+                    return
+        except BaseException:
+            # Unchecked, so the space can't be left as a template with ordinary grants.
+            self._discard_new_space(space)
+            raise
+        self._discard_new_space(space)
+        raise Conflict(
+            "Someone was given access while the space was being created; try again",
+            reason="busy",
+        )
+
+    def _discard_new_space(self, space: Space) -> None:
+        """Remove a space that creation failed to finish, its grants first, so a cleanup that
+        fails part-way leaves no grant on it. Best effort, each step on its own."""
         with contextlib.suppress(Exception):
             self.access.forget(space.id)
         with contextlib.suppress(Exception):
             self.store.delete(space.id)
         with contextlib.suppress(Exception):
             self._forget_own(space.id)
-        raise Conflict(
-            "Someone was given access while the space was being created; try again",
-            reason="busy",
-        )
 
     def _after_owned_write(self) -> None:
         """A write for the viewer's registration that lands after that account was deleted
