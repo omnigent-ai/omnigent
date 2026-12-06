@@ -449,9 +449,14 @@ outside `code/` is read for a template.
 ### Template links and starting from one
 
 - **Link.** `/space/template/<template id>`, offered by **Copy template link** in the share
-  dialog in template mode. `GET /v1/spaces/templates/<template id>` answers the name, owner
-  and the published revision's summary (capabilities, collections, actions, guide), read from
-  `code/` alone, and the page offers **Use this template**.
+  dialog in template mode. `GET /v1/spaces/templates/<template id>` answers the name, owner,
+  the published revision's summary (capabilities, collections, actions, guide) and its page
+  (`html`, `sdk_version`) and `collection_defaults`, read from `code/` alone, and the page
+  offers **Use this template**.
+- **Owner's own.** A template needs no sharing: its owner lists, reads and uses it wherever
+  spaces are on. Sharing a template needs grants (`space_sharing`).
+- **Pending draft.** A template's `pending_revision_id` is the viewer's newest unpublished draft
+  of it, for a viewer who may publish; it is `null` once that revision is published.
 - **Defaults.** A revision's `collection_defaults` (`{"<collection>": [{"id", "value"}]}`) are
   the records a space made from it starts with: shared collections only, checked when the
   revision is created and published against the collection schemas, the record limits, the

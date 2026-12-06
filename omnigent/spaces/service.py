@@ -981,7 +981,45 @@ class SpaceService:
             "share_mode": self._reconciled_settings(space)["mode"],
             "template_id": self.store.template_id(space.id),
             "draft": self._draft(space, publication),
+            "pending_revision_id": self._pending_revision(space, permissions, publication),
         }
+
+    def _note_pending(self, space: Space, revision_id: str) -> None:
+        """Remember the viewer's newest draft of *space*, the one a template's owner reviews. The
+        caller is writing the draft in the viewer's own folder."""
+        store = ImmutableDocumentStore(
+            self._own(space, writing=True), USER_SESSION_ROOT, limits=_STATE_STORE_LIMITS
+        )
+        value = {"revision_id": revision_id}
+        operation_id = "pending-" + _digest([revision_id])
+        current = store.get("pending", "current")
+        if current is None:
+            store.create("pending", "current", value, operation_id, self.viewer.user_id)
+        else:
+            store.replace(
+                "pending", "current", value, current.version, operation_id, self.viewer.user_id
+            )
+
+    def _pending_revision(
+        self, space: Space, permissions: SpacePermissions, publication: dict | None
+    ) -> str | None:
+        """The viewer's newest draft of a template they may publish, when it isn't published yet;
+        ``None`` otherwise, so a space's response reads the same for everyone else."""
+        if not permissions.publish or self._settings(space)["mode"] != "template":
+            return None
+        current = ImmutableDocumentStore(
+            self._own(space), USER_SESSION_ROOT, limits=_STATE_STORE_LIMITS
+        ).get("pending", "current")
+        revision_id = current.value.get("revision_id") if current is not None else None
+        if not isinstance(revision_id, str):
+            return None
+        if publication is not None and publication["value"]["revision_id"] == revision_id:
+            return None
+        try:
+            self._own(space).read_json(f"{DRAFTS_ROOT}/{_revision_id(revision_id)}.json")
+        except NotFound:
+            return None
+        return revision_id
 
     def _draft(self, space: Space, publication: dict | None) -> dict | None:
         """The viewer's own space that nothing has built yet: never published, and no space
@@ -1534,10 +1572,19 @@ class SpaceService:
 
     def template(self, template_id: str) -> dict:
         """A template the viewer opened by its link: its name, owner and published revision's
-        summary. Records the link on the viewer's shelf (``shelf/templates/all``)."""
+        summary, with the revision's page (``html``, ``sdk_version``) and ``collection_defaults``.
+        Records the link on the viewer's shelf (``shelf/templates/all``)."""
         found = self._template(template_id)
         self._shelve_template(found[0], found[1])
-        return self._template_item(*found)
+        item = self._template_item(*found)
+        revision = found[2]
+        item["revision"] = {
+            **item["revision"],
+            "html": revision["html"],
+            "sdk_version": revision.get("sdk_version", 1),
+            "collection_defaults": revision.get("collection_defaults", {}),
+        }
+        return item
 
     def _owned_templates(self, limit: int, cursor: str | None) -> tuple[list[dict], str | None]:
         """One page of the viewer's own spaces, the published templates among them as
@@ -2141,6 +2188,7 @@ class SpaceService:
             files = self._own(space, writing=True)
             files.mkdirs(DRAFTS_ROOT)
             files.create_json(f"{DRAFTS_ROOT}/{revision_id}.json", _stored_revision(value))
+            self._note_pending(space, revision_id)
         # Naming the scopes back lets a client tell a server that kept them from an older one
         # that dropped the field and would make every collection shared.
         return {

@@ -283,6 +283,37 @@ def test_a_failed_grant_check_removes_the_new_template_and_its_grants(
     assert spaces.access.grants == {}
 
 
+def test_a_template_reports_the_viewers_newest_unpublished_draft(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    assert owner.get(app["id"])["pending_revision_id"] is None
+    first = revision(owner, app)
+    assert owner.get(app["id"])["pending_revision_id"] == first["id"]
+    published = owner.publish(app["id"], {"revision_id": first["id"], "if_version": None})
+    assert published["pending_revision_id"] is None
+    second = revision(owner, app, html="<main>v2</main>")
+    assert owner.get(app["id"])["pending_revision_id"] == second["id"]
+    # Only someone who may publish is told; a viewer is not.
+    spaces.access.share(app, 2, READ)
+    assert spaces.service(2).get(app["id"])["pending_revision_id"] is None
+
+
+def test_a_template_page_carries_its_page_and_defaults_and_nothing_else(spaces: Fixture) -> None:
+    app = publish_template(spaces)
+    page = spaces.service(2).template(app["template_id"])
+    assert set(page) == {
+        "template_id",
+        "name",
+        "owner_id",
+        "owner_email",
+        "browse_url",
+        "revision",
+    }
+    assert page["revision"]["html"] == "<main>v1</main>"
+    assert page["revision"]["sdk_version"] == 1
+    assert page["revision"]["collection_defaults"] == DEFAULTS
+
+
 def test_a_viewers_templates_page_through_their_own_and_then_the_shared_ones(
     spaces: Fixture,
 ) -> None:

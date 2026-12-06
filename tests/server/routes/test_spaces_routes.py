@@ -1254,7 +1254,31 @@ async def test_owners_see_their_own_published_templates_first(
     ]
 
 
-async def test_template_routes_are_off_where_spaces_cant_be_shared(
+async def test_a_template_draft_is_pending_for_its_owner_until_it_is_published(
+    client: httpx.AsyncClient,
+) -> None:
+    template = await client.post(
+        "/v1/spaces", json={"name": "Course", "as_template": True}, headers=_as(ALICE)
+    )
+    base = f"/v1/spaces/{template.json()['id']}"
+    draft = await client.post(
+        f"{base}/revisions",
+        json={"html": "<main>Course</main>", "sdk_version": 1, "capabilities": []},
+        headers=_as(ALICE),
+    )
+    revision_id = draft.json()["id"]
+    pending = await client.get(base, headers=_as(ALICE))
+    assert pending.json()["pending_revision_id"] == revision_id
+    published = await client.post(
+        f"{base}/publish",
+        json={"revision_id": revision_id, "if_version": None},
+        headers=_as(ALICE),
+    )
+    assert published.status_code == 200, published.text
+    assert (await client.get(base, headers=_as(ALICE))).json()["pending_revision_id"] is None
+
+
+async def test_templates_are_the_owners_where_spaces_cant_be_shared(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -1264,23 +1288,29 @@ async def test_template_routes_are_off_where_spaces_cant_be_shared(
     )
     async for client in _client(_app(unshared, tmp_path)):
         info = (await client.get("/v1/info")).json()
-        assert info["space_sharing"] is False and info["space_templates"] is False
+        # Templates are the owner's without sharing, so they're on; sharing is off.
+        assert info["space_sharing"] is False and info["space_templates"] is True
+        assert info["space_template_links"] is True and info["space_template_sample_data"] is True
         # Nothing lists shares there, so Shared with you is what the viewer has opened.
         assert info["space_shared_listing"] is False
         assert info["space_shared_list"] is False
-        space = await _published(client)
+        space = await _published(client, as_template=True)
+        template_id = space["template_id"]
+        # The owner lists, reads and uses her template; nobody else reaches it.
         listed = await client.get("/v1/spaces/templates", headers=_as(ALICE))
+        assert [item["shared_via"] for item in listed.json()["items"]] == ["owner"]
+        page = await client.get(f"/v1/spaces/templates/{template_id}", headers=_as(ALICE))
+        assert page.status_code == 200, page.text
+        assert page.json()["revision"]["html"] == "<main>Board</main>"
+        assert page.json()["revision"]["collection_defaults"] == {}
         made = await client.post(
-            f"/v1/spaces/templates/{space['template_id']}/use", json={}, headers=_as(ALICE)
+            f"/v1/spaces/templates/{template_id}/use", json={}, headers=_as(ALICE)
         )
-        assert listed.status_code == 403 and made.status_code == 403, (listed.text, made.text)
-        # Nor can a template be made where it could never be shared.
-        template = await client.post(
-            "/v1/spaces", json={"name": "Course", "as_template": True}, headers=_as(ALICE)
-        )
-        assert template.status_code == 403, template.text
-        owned = (await client.get("/v1/spaces", headers=_as(ALICE))).json()["items"]
-        assert [item["id"] for item in owned] == [space["id"]]
+        assert made.status_code == 201, made.text
+        assert made.json()["owner_id"] == ALICE
+        other = await client.get(f"/v1/spaces/templates/{template_id}", headers=_as(BOB))
+        assert other.status_code == 404, other.text
+        assert (await client.get("/v1/spaces/templates", headers=_as(BOB))).json()["items"] == []
 
 
 async def test_template_links_work_through_a_deployments_own_access_rules(

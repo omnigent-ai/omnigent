@@ -46,7 +46,6 @@ from omnigent.server.session_orchestration import (
     require_owned_session,
 )
 from omnigent.spaces.access import (
-    PermissionStoreSpaceAccess,
     SpaceAccess,
     workspace_registration,
 )
@@ -58,7 +57,7 @@ from omnigent.spaces.progress import SessionStateReader
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer, canonical_bytes
 from omnigent.spaces.telemetry import note
 from omnigent.stores import ConversationStore
-from omnigent.stores.permission_store import PermissionStore, space_sharing_unsupported
+from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.space_store import (
     CapacityExceeded,
     Conflict,
@@ -334,17 +333,6 @@ def create_spaces_router(
         MAX_FRAME_ERROR_REPORTS_PER_MINUTE, 60, MAX_FRAME_ERROR_TRACKED_VIEWERS
     )
 
-    def _require_template_sharing(request: Request) -> None:
-        """Refuse template routes where spaces can't be shared, as the share routes do."""
-        del request
-        # Grants kept here, or a deployment's own access rules (such as folder permissions)
-        # that decide template use themselves.
-        custom_access = not isinstance(space_access, PermissionStoreSpaceAccess)
-        if not custom_access and (
-            permission_store is None or not permission_store.supports_space_grants
-        ):
-            raise space_sharing_unsupported()
-
     def _viewer(user_id: str) -> SpaceViewer:
         # Spaces belong to the account's registration, which a password change keeps. A
         # database read, so it runs in the request's worker thread.
@@ -466,8 +454,6 @@ def create_spaces_router(
         ``as_template`` true, the space is a template from the start, and stays one.
         """
         body = await _body(request)
-        if body.get("as_template") is True:
-            _require_template_sharing(request)
         result = await run(
             request,
             lambda service: service.create(
@@ -500,16 +486,15 @@ def create_spaces_router(
         templates shared with the caller, ``{"items", "next_cursor"}``, each as
         ``GET /spaces/templates/{template_id}`` answers it, with ``shared_via``. A page can be
         short and continue."""
-        _require_template_sharing(request)
         limit, cursor = _page(request, 100)
         return _json(await run(request, lambda service: service.templates(limit, cursor)))
 
     @router.get("/spaces/templates/{template_id}")
     async def space_template(template_id: str, request: Request) -> Response:
         """A template by the ID its link carries: ``{"template_id", "name", "owner_id",
-        "owner_email", "browse_url", "revision"}``, read from the space's code alone. Records
-        the link on the caller's shelf."""
-        _require_template_sharing(request)
+        "owner_email", "browse_url", "revision"}``, where ``revision`` also has the published
+        ``html``, ``sdk_version`` and ``collection_defaults``, read from the space's code alone.
+        Records the link on the caller's shelf."""
         return _json(await run(request, lambda service: service.template(template_id)))
 
     @router.post(
@@ -521,7 +506,6 @@ def create_spaces_router(
         """Make a space the caller owns from a template, from ``{"name"?, "sample_data"?}``: its
         published code, with the revision's defaults as records unless ``sample_data`` is
         false. Answers the new space with 201."""
-        _require_template_sharing(request)
         body = await _body(request)
         result = await run(request, lambda service: service.use_template(template_id, body))
         note(space_id=result.get("id"))
