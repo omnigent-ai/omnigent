@@ -23,7 +23,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.factory.tools import FactoryTools
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.stores.conversation_store import (
@@ -267,6 +267,98 @@ async def test_foreign_board_dtos_exclude_private_fields(
             "action": action,
         }
     ]
+
+
+@pytest.mark.parametrize("action", ["list", "get", "comments", "stages"])
+async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
+    board: Board, db_uri: str, action: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = board.factory.beta
+    recorded: list[dict[str, Any]] = []
+    record = store.record_board_read
+
+    def audit(*args: Any) -> bool:
+        result = record(*args)
+        recorded.append(args[2])
+        return result
+
+    monkeypatch.setattr(store, "record_board_read", audit)
+    paging = {"limit": 1} if action == "stages" else {}
+    response = await board.client.get(board.url(action), headers=board.agent, params=paging)
+    assert response.status_code == 200, response.text
+    failed, tool = await _call(
+        board.client,
+        board.agent,
+        "project_board_read",
+        project_id=board.target,
+        action=action,
+        ticket_id=board.ticket,
+        **paging,
+    )
+    assert not failed, tool
+    data = _data(response.json())
+    assert data == _data(tool)
+    reads = 2
+    if action == "stages":
+        stages = []
+        for position in range(4):
+            assert len(data["stages"]) == 1
+            stages.append(data["stages"][0]["id"])
+            if position == 3:
+                assert data["next_cursor"] is None
+                break
+            assert isinstance(data["next_cursor"], str) and data["next_cursor"]
+            paging["after"] = data["next_cursor"]
+            response = await board.client.get(
+                board.url(action), headers=board.agent, params=paging
+            )
+            assert response.status_code == 200, response.text
+            failed, tool = await _call(
+                board.client,
+                board.agent,
+                "project_board_read",
+                project_id=board.target,
+                action=action,
+                **paging,
+            )
+            assert not failed, tool
+            data = _data(response.json())
+            assert data == _data(tool)
+            reads += 2
+        assert stages == ["open", "in_progress", "review", "done"]
+    assert [row["action"] for row in recorded] == [action] * reads
+    assert all(
+        row["source_session_id"] == board.session_id and row["user_id"] == ALICE
+        for row in recorded
+    )
+    assert response.json()["content"].count("</foreign_board_data>") == 1
+    assert "not exposed" not in response.text
+    if action == "list":
+        assert set(data["tickets"][0]) == {
+            "id",
+            "title",
+            "stage_id",
+            "created_at",
+            "updated_at",
+            "comment_count",
+        }
+    if action == "get":
+        assert data["ticket"]["description"].startswith("Untrusted")
+    if action == "comments":
+        assert len(data["comments"]) == 1 and set(data["comments"][0]) == {
+            "position",
+            "text",
+            "created_at",
+        }
+    if action == "stages":
+        assert all(
+            set(stage) == {"id", "name", "instructions", "is_complete"} for stage in data["stages"]
+        )
+    audit_response = await board.client.get(
+        f"/v1/projects/{board.target}/board-reads/audit", headers=AS_BOB
+    )
+    assert audit_response.status_code == 200, audit_response.text
+    assert [row["action"] for row in audit_response.json()["data"]] == [action] * reads
 
 
 @pytest.mark.parametrize("transport", ["http", "mcp"])
@@ -583,6 +675,25 @@ async def test_explicit_ids_and_strict_tool_arguments(board: Board, db_uri: str)
         for sql in malformed_statements
         if not sql.startswith("PRAGMA")
     ), malformed_statements
+
+
+@pytest.mark.parametrize("transport", ["http", "mcp"])
+@pytest.mark.parametrize("value", ["", str(LEVEL_EDIT), "malformed"])
+async def test_a_present_source_cap_label_refuses_foreign_reads(
+    board: Board, db_uri: str, transport: str, value: str
+) -> None:
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        board.session_id, {"omnigent.turn_level_cap": value}
+    )
+    if transport == "http":
+        response = await board.client.get(board.url("get"), headers=board.agent)
+        assert response.status_code == 403, response.text
+    else:
+        failed, problem = await _call(
+            board.client, board.agent, "project_board_read", project_id=board.target
+        )
+        assert failed and "active Lead" in problem, problem
+    assert "beta" not in board.factory._stores
 
 
 async def test_audit_filtered_pages_keep_the_store_cursor(board: Board) -> None:

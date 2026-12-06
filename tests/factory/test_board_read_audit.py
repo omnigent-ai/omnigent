@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -60,6 +62,42 @@ def test_quota_is_rolling_durable_and_isolated_by_source(
         assert len(_audit(restarted, target, clock)) == 3
     finally:
         restarted.close()
+
+
+@pytest.mark.parametrize("existing_window", [False, True])
+def test_concurrent_replicas_share_the_last_slot(
+    store: SqlAlchemyBetaFactoryStore,
+    target: str,
+    clock: FakeClock,
+    db_uri: str,
+    existing_window: bool,
+) -> None:
+    source = uuid.uuid4().hex
+    if existing_window:
+        store.put_doc(
+            target, "board_read_window", source, {"v": 1, "times": [int(clock.now)] * 299}
+        )
+    second = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True, clock=clock)
+    barrier = threading.Barrier(2, timeout=30)
+
+    def reserve(store: SqlAlchemyBetaFactoryStore) -> bool:
+        with workspace_scope(0):
+            barrier.wait()
+            try:
+                return store.record_board_read(target, source, {"v": 1})
+            except BetaRateLimitError:
+                return False
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(reserve, [store, second]))
+        assert sorted(results) == ([False, True] if existing_window else [True, True])
+        window = store.get_doc(target, "board_read_window", source)
+        assert window is not None
+        assert len(window.payload["times"]) == (300 if existing_window else 2)
+        assert len(_audit(store, target, clock)) == (1 if existing_window else 2)
+    finally:
+        second.close()
 
 
 def test_failed_audit_rolls_back_the_quota(
