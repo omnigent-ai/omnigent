@@ -361,6 +361,8 @@ def test_an_ordinary_space_keeps_no_pending_draft(
 
 def test_a_template_page_carries_its_page_and_defaults_and_nothing_else(spaces: Fixture) -> None:
     app = publish_template(spaces)
+    # A newer draft, with other page and defaults, must not show on the template's page.
+    revision(spaces.service(1), app, defaults={}, html="<main>private draft</main>")
     page = spaces.service(2).template(app["template_id"])
     assert set(page) == {
         "template_id",
@@ -705,10 +707,15 @@ def test_a_publish_before_or_after_a_template_is_created_leaves_no_agent_publish
 def test_a_publish_that_fails_only_in_clearing_its_pending_draft_still_succeeds(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Clearing the pending draft is best effort. When it fails after the publication is
+    written, the publish succeeds, and rolling back to an older revision doesn't bring the
+    published draft back as pending."""
     from omnigent.spaces.documents import ImmutableDocumentStore
 
     owner = spaces.service(1)
     app = owner.create("Synthetic course", as_template=True)
+    older = revision(owner, app, html="<main>older</main>")
+    first = owner.publish(app["id"], {"revision_id": older["id"], "if_version": None})
     draft = revision(owner, app)
     real_replace = ImmutableDocumentStore.replace
 
@@ -718,10 +725,20 @@ def test_a_publish_that_fails_only_in_clearing_its_pending_draft_still_succeeds(
         return real_replace(self, collection, *args, **kwargs)
 
     monkeypatch.setattr(ImmutableDocumentStore, "replace", failing_pending)
-    published = owner.publish(app["id"], {"revision_id": draft["id"], "if_version": None})
+    published = owner.publish(
+        app["id"], {"revision_id": draft["id"], "if_version": first["version"]}
+    )
     monkeypatch.undo()
-
     assert published["published_revision"] == draft["id"]
+    assert owner.get(app["id"])["pending_revision_id"] is None
+
+    # Roll back to the older revision: the draft still names its pending pointer, but it was
+    # published, so it stays absent.
+    rolled = owner.publish(
+        app["id"], {"revision_id": older["id"], "if_version": published["version"]}
+    )
+    assert rolled["published_revision"] == older["id"]
+    assert rolled["pending_revision_id"] is None
     assert owner.get(app["id"])["pending_revision_id"] is None
 
 

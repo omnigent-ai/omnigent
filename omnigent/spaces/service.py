@@ -109,6 +109,8 @@ MAX_VERIFIED_REVISION_BYTES = 8 * 1024 * 1024
 MAX_NAMESPACE_ENTRIES = 1024
 MAX_COLLECTIONS = 16
 MAX_COLLECTION_IDENTITIES = 128
+# The most published revisions a publication keeps, newest last; an older one leaves the list.
+MAX_PUBLISHED_REVISIONS = 1000
 MAX_SCHEMA_BYTES = 16 * 1024
 _DATA_STORE_LIMITS = StoreLimits(
     max_records_per_collection=1000, max_list_entries=MAX_NAMESPACE_ENTRIES
@@ -1041,9 +1043,13 @@ class SpaceService:
         revision_id = current.value.get("revision_id") if current is not None else None
         if not isinstance(revision_id, str):
             return None
-        # Also when clearing it failed after its publication was written.
-        if publication is not None and publication["value"]["revision_id"] == revision_id:
-            return None
+        # Published, even when clearing the pending draft failed or an older one was republished.
+        if publication is not None:
+            published = publication["value"].get("published")
+            if publication["value"]["revision_id"] == revision_id or (
+                isinstance(published, list) and revision_id in published
+            ):
+                return None
         try:
             self._own(space).read_json(f"{DRAFTS_ROOT}/{_revision_id(revision_id)}.json")
         except NotFound:
@@ -2317,11 +2323,17 @@ class SpaceService:
             revision.get("collection_scopes", {}),
             revision.get("constraints", []),
         )
+        # Every revision published so far, kept in the publication itself: written with it, so a
+        # revision is recorded as published exactly when its publication is.
+        published = list(previous.value.get("published", [])) if previous is not None else []
+        if revision["id"] not in published:
+            published = [*published, revision["id"]][-MAX_PUBLISHED_REVISIONS:]
         value = {
             "revision_id": revision["id"],
             "digest": hashlib.sha256(canonical_bytes(revision)).hexdigest(),
             "approved_capabilities": approved,
             "collection_identities": identities,
+            "published": published,
         }
         operation_id = "publish-" + _digest(
             {"revision": revision["id"], "expected": expected, "actor": self.viewer.user_id}
