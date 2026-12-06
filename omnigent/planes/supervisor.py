@@ -264,7 +264,10 @@ def run_pair(
             if plane == "project":
                 transport = httpx.HTTPTransport(uds=env[PROJECT_SOCKET])
                 with httpx.Client(
-                    transport=transport, base_url="http://project-plane", timeout=1
+                    transport=transport,
+                    base_url="http://project-plane",
+                    timeout=1,
+                    headers={"X-Omnigent-Plane-Token": env[TOKEN]},
                 ) as client:
                     _wait_ready(children, client, shutdown)
             else:

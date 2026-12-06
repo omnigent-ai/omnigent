@@ -4926,6 +4926,17 @@ def server(
     child_transport = supervisor.consume_child_transport(supervised=plane_child)
     if child_transport is not None:
         supervisor.watch_parent(child_transport.parent_fd)
+    # Socket binds use bare IPv6 addresses; URLs use brackets.
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+
+    listener = None
+    if listen_fd is not None:
+        from omnigent.server_listener import inherited_server_listener
+
+        listener = ctx.with_resource(inherited_server_listener(listen_fd))
+        if listener.getsockname()[:2] != (host, port):
+            raise click.UsageError("Inherited listener does not match --host and --port")
     pair_lease = None
     if two_process and not background:
         from omnigent.host.local_server import _local_data_dir
@@ -4948,10 +4959,6 @@ def server(
     if plane == "project" and agent_dirs:
         raise click.UsageError("Agent registration is unavailable with --plane project")
     schema_kwargs: SchemaOptions = {"schema_policy": "verify"} if plane != "all" else {}
-
-    # Socket binds use bare IPv6 addresses; URLs use brackets.
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
 
     # --base-path is sugar for OMNIGENT_WEB_BASE_PATH, which create_app reads.
     # An env var (not a create_app kwarg) so the same toggle reaches every
@@ -4982,18 +4989,11 @@ def server(
 
     port_source = ctx.get_parameter_source("port")
     port_was_explicit = port_source is click.core.ParameterSource.COMMANDLINE
-    listener = None
     inherited_listener = child_transport.public_fd if child_transport is not None else None
     supervised_child = plane_child
-    if listen_fd is not None:
-        from omnigent.server_listener import inherited_server_listener
-
-        listener = ctx.with_resource(inherited_server_listener(listen_fd))
-        if listener.getsockname()[:2] != (host, port):
-            raise click.UsageError("Inherited listener does not match --host and --port")
-    elif inherited_listener is not None:
+    if listener is None and inherited_listener is not None:
         listener = ctx.with_resource(socket.socket(fileno=int(inherited_listener)))
-    elif port_was_explicit and not (supervised_child and plane == "project"):
+    elif listener is None and port_was_explicit and not (supervised_child and plane == "project"):
         listener = ctx.with_resource(_bind_server_listener(host, port))
         if port == 0:
             port = int(listener.getsockname()[1])

@@ -608,6 +608,15 @@ class LocalServerStartup:
     log_path: Path | None = None
 
 
+def _local_server_endpoint(url: str) -> str:
+    """Compare the supported IPv4 loopback hostname aliases as the same endpoint."""
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(url)
+    host = "127.0.0.1" if parsed.hostname == "localhost" else parsed.hostname
+    return parsed._replace(netloc=f"{host}:{parsed.port}").geturl()
+
+
 def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerStartup:
     """Ensure a persistent background local Omnigent server is running.
 
@@ -647,7 +656,10 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
             from omnigent.planes.supervisor import reusable
 
             # Reusing a live pair does not select pair mode for a later fresh start.
-            reuse_pair = reusable(_local_data_dir(), "", canonical=True) == reused
+            pair_url = reusable(_local_data_dir(), "", canonical=True)
+            reuse_pair = pair_url is not None and _local_server_endpoint(
+                pair_url
+            ) == _local_server_endpoint(reused)
         if current_sig == desired_sig or reuse_pair:
             return LocalServerStartup(
                 url=reused, spawned=False, log_path=_read_local_server_log_path()

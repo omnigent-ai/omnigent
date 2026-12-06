@@ -283,6 +283,8 @@ if "--plane" in sys.argv:
                 "first-start",
                 "remote-runner",
                 "descendant-environment",
+                "inherited-listener-reuse",
+                "hostname-alias",
                 "background",
                 "reuse",
                 "crash-recovery",
@@ -360,11 +362,54 @@ if "--plane" in sys.argv:
                 if case == "first-start":
                     log = (tmp_path / "pair.log").open("w")
                     foreground = subprocess.Popen(
-                        [*command, "--port", "0"], env=env, cwd=_REPO, stdout=log, stderr=log
+                        [*command, "--host", "localhost"],
+                        env=env,
+                        cwd=_REPO,
+                        stdout=log,
+                        stderr=log,
                     )
                     log.close()
                     poll_until(read_record, timeout_s=90, interval_s=0.1)
                     record = read_record()
+                elif case == "inherited-listener-reuse":
+                    import socket
+
+                    results = []
+                    with socket.socket() as other_listener:
+                        other_listener.bind(("127.0.0.1", 0))
+                        other_listener.listen()
+                        for descriptor, inherited in (
+                            (-1, ()),
+                            (other_listener.fileno(), (other_listener.fileno(),)),
+                        ):
+                            result = subprocess.run(
+                                [*command, "--listen-fd", str(descriptor)],
+                                env=env,
+                                cwd=_REPO,
+                                pass_fds=inherited,
+                                capture_output=True,
+                                text=True,
+                                timeout=30,
+                            )
+                            results.append((result.returncode, result.stdout, result.stderr))
+                    assert all(code != 0 for code, _, _ in results), results
+                    assert read_record()["parent"] == record["parent"]
+                    continue
+                elif case == "hostname-alias":
+                    before = record["parent"]
+                    assert record["url"].startswith("http://localhost:")
+                    adopted = subprocess.run(
+                        [*plain_command, "--background"],
+                        env=env,
+                        cwd=_REPO,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                    assert adopted.returncode == 0, adopted.stdout + adopted.stderr
+                    assert not gone(before["pid"]), "Hostname alias replaced a healthy pair"
+                    assert read_record()["parent"] == before
+                    continue
                 elif case == "background":
                     foreground.terminate()
                     foreground.wait(timeout=30)

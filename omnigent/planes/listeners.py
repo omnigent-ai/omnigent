@@ -53,6 +53,7 @@ async def serve(
             app.add_middleware(
                 ProjectRoutesOnly,
                 routes=tuple(app.routes),
+                auth=SharedTokenAuth(transport.token),
                 base_path=os.environ.get("OMNIGENT_WEB_BASE_PATH", "").rstrip("/"),
             )
             delivery = HttpTurnDelivery(
@@ -69,6 +70,7 @@ async def serve(
                 ProjectForwarder,
                 routes=app.state.project_served_routes,
                 socket_path=transport.project_socket,
+                token=transport.token,
                 base_path=os.environ.get("OMNIGENT_WEB_BASE_PATH", "").rstrip("/"),
             )
             internal = create_session_plane_app(app, auth=SharedTokenAuth(transport.token))

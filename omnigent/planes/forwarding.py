@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import ipaddress
+import json
+
 import httpx
+from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.planes.api import PLANE_TOKEN_HEADER
+from omnigent.planes.handlers import PlaneAuth
+
+PLANE_PEER_HEADER = "X-Omnigent-Plane-Peer"
 
 _HOP_HEADERS = frozenset(
     {
@@ -21,6 +28,7 @@ _HOP_HEADERS = frozenset(
         b"transfer-encoding",
         b"upgrade",
         PLANE_TOKEN_HEADER.lower().encode(),
+        PLANE_PEER_HEADER.lower().encode(),
     }
 )
 
@@ -45,17 +53,44 @@ def _matches(scope: Scope, routes: tuple[BaseRoute, ...], base_path: str) -> boo
 
 
 class ProjectRoutesOnly:
-    """Return 404 for unserved methods as well as unserved paths on the project socket."""
+    """Authenticate private project requests and reject unserved paths and methods."""
 
     def __init__(
-        self, app: ASGIApp, *, routes: tuple[BaseRoute, ...], base_path: str = ""
+        self, app: ASGIApp, *, routes: tuple[BaseRoute, ...], auth: PlaneAuth, base_path: str = ""
     ) -> None:
-        self.app, self.routes, self.base_path = app, routes, base_path
+        self.app, self.routes, self.auth, self.base_path = app, routes, auth, base_path
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and not _matches(scope, self.routes, self.base_path):
-            await Response(status_code=404)(scope, receive, send)
-            return
+        if scope["type"] == "http":
+            if not _matches(scope, self.routes, self.base_path):
+                await Response(status_code=404)(scope, receive, send)
+                return
+            headers = Headers(scope=scope)
+            if not self.auth.authenticate(headers):
+                await Response(status_code=401)(scope, receive, send)
+                return
+            peer = None
+            if PLANE_PEER_HEADER in headers:
+                try:
+                    value = json.loads(headers[PLANE_PEER_HEADER])
+                    if value is not None:
+                        if not (
+                            isinstance(value, list)
+                            and len(value) == 2
+                            and isinstance(value[0], str)
+                            and isinstance(value[1], int)
+                            and 0 <= value[1] <= 65535
+                        ):
+                            raise ValueError("Invalid peer")
+                        ipaddress.ip_address(value[0])
+                        peer = (value[0], value[1])
+                except (ValueError, TypeError):
+                    await Response(status_code=400)(scope, receive, send)
+                    return
+            # Only the authenticated private transport can restore an original peer.
+            scope = dict(scope)
+            scope["client"] = peer
+            scope["headers"] = _headers(scope["headers"])
         await self.app(scope, receive, send)
 
 
@@ -63,11 +98,18 @@ class ProjectForwarder:
     """Match the recorded served-now routes; let the project app authenticate callers."""
 
     def __init__(
-        self, app: ASGIApp, *, routes: tuple[BaseRoute, ...], socket_path: str, base_path: str = ""
+        self,
+        app: ASGIApp,
+        *,
+        routes: tuple[BaseRoute, ...],
+        socket_path: str,
+        token: str,
+        base_path: str = "",
     ) -> None:
         self.app = app
         self.routes = routes
         self.socket_path = socket_path
+        self.token = token
         self.base_path = base_path
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -89,7 +131,11 @@ class ProjectForwarder:
                     client.build_request(
                         scope["method"],
                         url,
-                        headers=_headers(scope["headers"]),
+                        headers=[
+                            *_headers(scope["headers"]),
+                            (PLANE_TOKEN_HEADER.encode(), self.token.encode()),
+                            (PLANE_PEER_HEADER.encode(), json.dumps(scope.get("client")).encode()),
+                        ],
                         content=request.stream(),
                     ),
                     stream=True,
