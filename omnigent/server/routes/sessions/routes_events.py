@@ -326,7 +326,7 @@ from omnigent.server.schemas import (
     McpServerStartup,
     SessionEventInput,
 )
-from omnigent.server.session_hooks import notify_session_lifecycle, notify_stored_turn_end
+from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_live_state import (
     forget_live_status,
     handoff_count,
@@ -4735,8 +4735,6 @@ def register_events_routes(
         deleted = await conversation_store.delete_conversation(session_id)
         if not deleted:
             raise _session_not_found()
-        if conv is not None:
-            notify_session_lifecycle(conv, "deleted")
         # A relay still inside an offline runner's reconnect grace must not
         # fail the deleted turns when that grace expires.
         _cancel_runner_relays([session_id, *descendant_ids])

@@ -55,6 +55,7 @@ class TurnEndedEvent(BaseModel):
     kind: Literal["turn_ended"] = "turn_ended"
     session_id: str
     owner_id: str | None
+    owner_generation: str | None = None
     status: str
     at: int
     boundary: int | None = None
@@ -70,29 +71,12 @@ class CostEvent(BaseModel):
     session_id: str
     root_session_id: str
     owner_id: str | None
+    owner_generation: str | None = None
     day: date
     micro_usd: int
 
 
-class LifecycleEvent(BaseModel):
-    """A hint that a project's session display may have changed."""
-
-    model_config = ConfigDict(extra="ignore", frozen=True)
-
-    kind: Literal["lifecycle"] = "lifecycle"
-    session_id: str
-    change: Literal[
-        "archived",
-        "unarchived",
-        "deleted",
-        "closed",
-        "project_changed",
-        "runner_bound",
-        "runner_unbound",
-    ]
-
-
-SessionEvent = TurnEndedEvent | CostEvent | LifecycleEvent
+SessionEvent = TurnEndedEvent | CostEvent
 
 
 class SessionEventsRequest(BaseModel):

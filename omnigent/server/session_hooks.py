@@ -123,19 +123,6 @@ def notify_cost_delta(conversation: Conversation, owner_id: str | None, delta_us
         _submit(lambda hooks: hooks.cost_delta(conversation, owner_id, delta_usd))
 
 
-def notify_session_lifecycle(conversation: Conversation, change: str) -> None:
-    """Queue a display hint only for hooks with an active remote sender."""
-    if any(getattr(hooks, "lifecycle_enabled", lambda: False)() for hooks in _hooks):
-
-        def dispatch(hooks: SessionHooks) -> None:
-            if getattr(hooks, "lifecycle_enabled", lambda: False)():
-                lifecycle = getattr(hooks, "lifecycle", None)
-                if lifecycle is not None:
-                    lifecycle(conversation, change)
-
-        _submit(dispatch)
-
-
 def notify_turn_end(conversation: Conversation, owner_id: str | None, status: str) -> None:
     """Queue a session's turn end for the hooks; a no-op when none are registered."""
     if _hooks:

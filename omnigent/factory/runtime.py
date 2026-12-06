@@ -58,7 +58,7 @@ from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
-from omnigent.planes.api import CostEvent, LifecycleEvent, SessionEvents, TurnEndedEvent
+from omnigent.planes.api import CostEvent, SessionEvents, TurnEndedEvent
 from omnigent.planes.session_events import SessionEventSender
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
@@ -631,22 +631,6 @@ class FactoryRuntime:
         if sender is not None:
             await sender.stop()
 
-    def lifecycle_enabled(self) -> bool:
-        """Whether lifecycle hints have a remote receiver; runs no query."""
-        return self._session_event_sender is not None and self.may_be_enabled()
-
-    def lifecycle(self, conversation: Conversation, change: str) -> None:
-        """Send a display hint on the hook worker, using the existing project gate."""
-        sender = self._session_event_sender
-        if sender is not None and self.session_active(conversation, None):
-            assert conversation.project_id is not None
-            if not sender.remote_ready(conversation.project_id):
-                return
-            sender.enqueue(
-                conversation.project_id,
-                LifecycleEvent.model_validate({"session_id": conversation.id, "change": change}),
-            )
-
     def on_cost_delta(
         self, callback: Callable[[SessionCostDelta], None], *, enabled: Callable[[], bool]
     ) -> Callable[[], None]:
@@ -712,6 +696,7 @@ class FactoryRuntime:
                         session_id=conversation.id,
                         root_session_id=conversation.root_conversation_id,
                         owner_id=owner_id,
+                        owner_generation=account_generation(owner_id) if owner_id else None,
                         day=datetime.now(UTC).date(),
                         micro_usd=micros,
                     ),
@@ -786,6 +771,7 @@ class FactoryRuntime:
                         TurnEndedEvent(
                             session_id=conversation.id,
                             owner_id=owner_id,
+                            owner_generation=account_generation(owner_id) if owner_id else None,
                             status=status,
                             at=int(time.time()),
                             boundary=conversation.next_position,

@@ -5,11 +5,12 @@ import contextlib
 import logging
 import threading
 from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from itertools import batched
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.planes.api import (
+    CostEvent,
     SessionEvent,
     SessionEvents,
     SessionEventsRequest,
@@ -50,6 +51,12 @@ class SessionEventSender:
         self._closed = False
         self.dropped = 0
         self.lost = 0
+        self.dropped_micro_usd = 0
+
+    def _count_dropped_cost(self, events: Iterable[SessionEvent]) -> None:
+        self.dropped_micro_usd += sum(
+            event.micro_usd for event in events if isinstance(event, CostEvent)
+        )
 
     def start(self) -> None:
         """Start the timer on the server's event loop."""
@@ -60,9 +67,10 @@ class SessionEventSender:
         """Queue an already gated event without waiting for the remote plane."""
         with self._lock:
             if self._closed:
+                self._count_dropped_cost((event,))
                 return
             if len(self._queue) == QUEUE_MAX:
-                self._queue.popleft()
+                self._count_dropped_cost((self._queue.popleft()[2],))
                 self.dropped += 1
             self._queue.append((current_workspace_id(), project_id, event))
             ready = len(self._queue) >= BATCH_MAX
@@ -103,12 +111,14 @@ class SessionEventSender:
             for workspace, project, event in pending:
                 groups[workspace, project].append(event)
             for (workspace, project), events in groups.items():
-                for batch in batched(events, BATCH_MAX):
+                for batch_index, batch in enumerate(batched(events, BATCH_MAX)):
                     try:
                         with workspace_scope(workspace):
                             if self._enabled is not None and not await asyncio.to_thread(
                                 self._enabled, project
                             ):
+                                self.dropped += len(events) - batch_index * BATCH_MAX
+                                self._count_dropped_cost(events[batch_index * BATCH_MAX :])
                                 break
                         async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
                             await self._receiver.send(
@@ -129,15 +139,17 @@ class SessionEventSender:
                                 )
                             except Exception:
                                 self.lost += len(batch)
+                                self._count_dropped_cost(batch)
                                 _logger.exception("Local session event fallback failed")
                     except Exception:
                         self.lost += len(batch)
+                        self._count_dropped_cost(batch)
                         _logger.warning("A session event batch was lost", exc_info=True)
             with self._lock:
                 if not self._closed:
                     self._queue.extendleft(reversed(retained))
                     while len(self._queue) > QUEUE_MAX:
-                        self._queue.popleft()
+                        self._count_dropped_cost((self._queue.popleft()[2],))
                         self.dropped += 1
 
     async def _run(self) -> None:
@@ -145,12 +157,16 @@ class SessionEventSender:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), FLUSH_SECONDS)
             self._wake.clear()
-            await self.flush()
+            try:
+                await self.flush()
+            except Exception:  # noqa: BLE001 -- Keep the worker alive without logging event data.
+                _logger.error("Session event flush failed; continuing the sender loop")
 
     def close(self) -> None:
         """Discard queued hints at shutdown; their effects are allowed to be lost."""
         with self._lock:
             self._closed = True
+            self._count_dropped_cost(event for _, _, event in self._queue)
             self._queue.clear()
         loop, task = self._loop, self._task
         if loop is not None and task is not None and not loop.is_closed():

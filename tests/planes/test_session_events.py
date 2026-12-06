@@ -48,10 +48,22 @@ async def test_overflow_preserves_newest_events_and_workspace_groups() -> None:
     # Overflow and mixed tenants interact across flushes, beyond a single enqueue's diff.
     transport = _Transport()
     sender = SessionEventSender(transport)
+    from datetime import date
+
     for index in range(1051):
         with workspace_scope(index % 2):
-            sender.enqueue(f"project-{index % 3}", _event(index))
+            sender.enqueue(
+                f"project-{index % 3}",
+                CostEvent(
+                    session_id=str(index),
+                    root_session_id=str(index),
+                    owner_id=None,
+                    day=date(2026, 12, 6),
+                    micro_usd=index + 1,
+                ),
+            )
     assert sender.dropped == 51
+    assert sender.dropped_micro_usd == sum(range(1, 52))
     await sender.flush()
     events = [
         (project, request.workspace_id, event)
@@ -63,24 +75,44 @@ async def test_overflow_preserves_newest_events_and_workspace_groups() -> None:
     assert all(workspace == int(event.session_id) % 2 for _, workspace, event in events)
     assert all(len(request.events) <= 50 for _, request in transport.batches)
     transport.lost = True
-    sender.enqueue("project", _event(1051))
+    sender.enqueue(
+        "project",
+        CostEvent(
+            session_id="1051",
+            root_session_id="1051",
+            owner_id=None,
+            day=date(2026, 12, 6),
+            micro_usd=1052,
+        ),
+    )
     await sender.flush()
     assert sender.lost == 1
+    assert sender.dropped_micro_usd == sum(range(1, 52)) + 1052
     sent = len(transport.batches)
     await sender.flush()
     assert len(transport.batches) == sent
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("count", [1, 50])
+@pytest.mark.parametrize("count,flush_failure", [(1, False), (50, False), (1, True)])
 async def test_flushes_at_threshold_or_after_one_second(
-    count: int, monkeypatch: pytest.MonkeyPatch
+    count: int, flush_failure: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A real loop catches missed cross-thread wakes and the timer's low-traffic path.
     transport = _Transport()
     if count == 50:
         monkeypatch.setattr("omnigent.planes.session_events.FLUSH_SECONDS", 60.0)
     sender = SessionEventSender(transport)
+    if flush_failure:
+        # An unexpected flush error must not kill the only consumer of future events.
+        original_flush = sender.flush
+
+        async def fail_once() -> None:
+            monkeypatch.setattr(sender, "flush", original_flush)
+            raise RuntimeError("injected flush failure")
+
+        monkeypatch.setattr(sender, "flush", fail_once)
+        monkeypatch.setattr("omnigent.planes.session_events.FLUSH_SECONDS", 0.01)
     sender.start()
     try:
         for index in range(count):
@@ -124,8 +156,21 @@ async def test_gate_and_direct_hook_equivalence(db_uri: str, remote: bool) -> No
             assert [event.conversation for event in direct] == [conversation, conversation]
             assert runtime._session_event_sender is None
         if remote:
+            from datetime import date
+
             # A flag can close while accepted events are waiting for their flush.
             runtime.turn_end(conversation, None, "completed")
+            for index in range(50):
+                sender.enqueue(
+                    project.id,
+                    CostEvent(
+                        session_id=str(index),
+                        root_session_id=str(index),
+                        owner_id=None,
+                        day=date(2026, 12, 6),
+                        micro_usd=index + 1,
+                    ),
+                )
         board.flag_off.add("owner@example.com")
         runtime._may_be_enabled = lambda: False
         before = len(transport.batches), len(direct)
@@ -136,6 +181,9 @@ async def test_gate_and_direct_hook_equivalence(db_uri: str, remote: bool) -> No
                 await sender.flush()
         assert not statements
         assert before == (len(transport.batches), len(direct))
+        if remote:
+            assert sender.dropped == 51
+            assert sender.dropped_micro_usd == sum(range(1, 51))
     finally:
         await runtime.stop_session_events()
         runtime.close()
@@ -241,6 +289,94 @@ async def test_gate_and_direct_hook_equivalence_during_version_skew(
         finally:
             await runtime.stop_session_events()
             runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["local", "inprocess", "http"])
+@pytest.mark.parametrize("kind", ["turn", "cost"])
+@pytest.mark.parametrize("rotated", [False, True])
+async def test_captured_account_generation_survives_delivery(
+    db_uri: str, form: str, kind: str, rotated: bool
+) -> None:
+    # Real account-fenced writes expose authority lost when a queued event crosses processes.
+    from sqlalchemy.orm import Session
+
+    from omnigent.db.account_authority import account_authority_scope, account_checks_scope
+    from omnigent.db.db_models import SqlUser
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.planes.handlers import SharedTokenAuth, create_project_plane_app
+    from omnigent.planes.http_client import HttpSessionEvents
+    from omnigent.planes.inprocess import InProcessSessionEvents
+
+    board = _Board(db_uri)
+    runtime = board.factory
+    project = board.project()
+    conversation = board.conversations.get_conversation(board.session(project))
+    assert conversation is not None
+    owner = project.user_id
+    assert owner is not None
+    engine = get_or_create_engine(db_uri)
+    with Session(engine) as sql:
+        sql.add(SqlUser(id=owner, account_generation="a" * 32))
+        sql.commit()
+
+    # Both existing callbacks may perform account-fenced beta writes.
+    def write_scope(event: Any) -> None:
+        runtime.beta.ensure_user_scope(event.owner_id)
+
+    runtime.on_turn_end(write_scope, enabled=lambda: True)
+    runtime.on_cost_delta(write_scope, enabled=lambda: True)
+    transport = _Transport()
+    if form != "local":
+        runtime.start_session_events(transport)
+
+    def emit() -> None:
+        if kind == "turn":
+            runtime.turn_end(conversation, owner, "completed")
+        else:
+            runtime.cost_delta(conversation, owner, 0.001)
+
+    receiver = None
+    try:
+        with account_authority_scope(owner, "a" * 32):
+            if form != "local":
+                emit()
+        if rotated:
+            with Session(engine) as sql:
+                user = sql.get(SqlUser, (0, owner))
+                assert user is not None
+                user.account_generation = "b" * 32
+                sql.commit()
+        if form == "local":
+            with account_checks_scope(False), account_authority_scope(owner, "a" * 32):
+                emit()
+        else:
+            sender = runtime._session_event_sender
+            assert sender is not None
+            await sender.flush()
+            receiver = InProcessSessionEvents(runtime)
+            if form == "http":
+                app = SimpleNamespace(
+                    state=SimpleNamespace(
+                        factory=runtime, feature_flags=FeatureFlags(frozenset({Feature.FACTORY}))
+                    )
+                )
+                receiver = HttpSessionEvents(
+                    token="plane-token",
+                    transport=httpx.ASGITransport(
+                        app=create_project_plane_app(app, auth=SharedTokenAuth("plane-token"))
+                    ),
+                )
+            # Delivery happens outside the authority that captured the event.
+            for target, request in transport.batches:
+                with account_checks_scope(False):
+                    await receiver.send(target, request)
+        assert (runtime.beta.get_user_scope(owner) is not None) is (not rotated)
+    finally:
+        if form == "http" and receiver is not None:
+            await receiver.aclose()
+        await runtime.stop_session_events()
+        runtime.close()
 
 
 @pytest.mark.asyncio
@@ -482,7 +618,7 @@ def test_event_fixtures_are_immutable() -> None:
         "session-events",
         {
             "session-events.request.json": (
-                "2f8f5c8994fa92334f522da55a12ec5ddeda4a7225cbb6ecb8dbcea32d064c91"
+                "0bd5b012d622ab2c35db8b650696be3fbdfd2bd781d542dce6aa8ac9e3215976"
             ),
             "session-events.reply.json": (
                 "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356"
@@ -509,27 +645,19 @@ async def test_only_enabled_session_plane_starts_injected_sender(
                 plane == "session" and features == "factory"
             )
             if plane == "session" and features == "factory":
-                from omnigent.server import session_hooks
-                from tests.server.helpers import create_test_session
-
                 board = _Board(db_uri)
                 try:
                     project = board.project(owner=None)
-                    async with httpx.AsyncClient(
-                        transport=httpx.ASGITransport(app=app), base_url="http://session"
-                    ) as client:
-                        session = await create_test_session(client)
-                        response = await client.patch(
-                            f"/v1/sessions/{session['id']}", json={"project_id": project.id}
-                        )
-                        assert response.status_code == 200
-                        assert session_hooks.flush_session_hooks()
-                        await app.state.factory._session_event_sender.flush()
-                        assert [
-                            (target, event.change)
-                            for target, batch in transport.batches[before:]
-                            for event in batch.events
-                            if event.kind == "lifecycle"
-                        ] == [(project.id, "project_changed")]
+                    conversation = board.conversations.get_conversation(board.session(project))
+                    assert conversation is not None
+                    runtime = app.state.factory
+                    runtime.turn_end(conversation, None, "completed")
+                    runtime.cost_delta(conversation, None, 0.001)
+                    await runtime._session_event_sender.flush()
+                    assert [
+                        event.kind
+                        for _, batch in transport.batches[before:]
+                        for event in batch.events
+                    ] == ["turn_ended", "cost"]
                 finally:
                     board.factory.close()

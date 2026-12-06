@@ -59,18 +59,15 @@ class InProcessSessionEvents:
     def _send(self, project_id: str, request: "SessionEventsRequest") -> None:
         from datetime import date
 
-        from omnigent.db.account_authority import account_authority_scope, account_generation
+        from omnigent.db.account_authority import account_authority_scope
         from omnigent.entities import Conversation
         from omnigent.factory.runtime import SessionCostDelta, SessionTurnEnd
 
         with workspace_scope(request.workspace_id):
             for event in request.events:
-                if event.kind == "lifecycle":
-                    # Board displays currently read live state; there is no display cache.
-                    continue
                 with account_authority_scope(
                     event.owner_id,
-                    account_generation(event.owner_id) if event.owner_id else None,
+                    event.owner_generation,
                 ):
                     conversation = Conversation(
                         id=event.session_id,
