@@ -475,6 +475,27 @@ async def test_revocation_and_invalid_origins_refuse_before_audit(
     assert response.status_code in (403, 404), response.text
 
 
+@pytest.mark.parametrize("failure", ["exception", "gate-closed"])
+@pytest.mark.parametrize("action", ["list", "get", "comments", "stages"])
+async def test_audit_failure_never_returns_board_data(
+    board: Board, monkeypatch: pytest.MonkeyPatch, failure: str, action: str
+) -> None:
+    def refuse(*_args: Any) -> bool:
+        if failure == "exception":
+            raise RuntimeError("storage is unavailable")
+        return False
+
+    def no_data(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("ticket data read before the audit succeeded")
+
+    monkeypatch.setattr(board.factory.beta, "record_board_read", refuse)
+    monkeypatch.setattr(board.factory.tickets, "list_tickets", no_data)
+    monkeypatch.setattr(board.factory.tickets, "get_ticket", no_data)
+    response = await board.client.get(board.url(action), headers=board.agent)
+    assert response.status_code == (503 if failure == "exception" else 404), response.text
+    assert "Untrusted" not in response.text and "Request" not in response.text
+
+
 async def test_exhausted_quota_refuses_http_and_mcp_before_reading_data(
     board: Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -694,6 +715,32 @@ async def test_a_present_source_cap_label_refuses_foreign_reads(
         )
         assert failed and "active Lead" in problem, problem
     assert "beta" not in board.factory._stores
+
+
+async def test_audit_skips_invalid_payloads_before_source_lookup(
+    board: Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = {
+        "v": 1,
+        "source_project_id": board.source,
+        "source_session_id": [],
+        "user_id": ALICE,
+        "action": "list",
+    }
+    assert board.factory.beta.append_events(board.target, "board_reads", [payload]) == 1
+    project = board.factory.project
+
+    def no_invalid_source(project_id: str, **kwargs: Any) -> Any:
+        if project_id == board.source:
+            pytest.fail("invalid audit payload reached the source project lookup")
+        return project(project_id, **kwargs)
+
+    monkeypatch.setattr(board.factory, "project", no_invalid_source)
+    response = await board.client.get(
+        f"/v1/projects/{board.target}/board-reads/audit", headers=AS_BOB
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == []
 
 
 async def test_audit_filtered_pages_keep_the_store_cursor(board: Board) -> None:
