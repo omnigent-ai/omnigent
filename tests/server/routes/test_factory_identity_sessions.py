@@ -406,7 +406,19 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         )
 
 
-@pytest.mark.parametrize("state", ["normal", "timed-out", "live"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "normal",
+        "timed-out",
+        "live",
+        "deleted",
+        "deleted-store",
+        "deleted-subtree",
+        "deleted-off",
+        "deleted-project-off",
+    ],
+)
 @pytest.mark.parametrize("form", ["inprocess", "http"])
 async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     client_for: Any, db_uri: str, state: str, form: str
@@ -418,8 +430,67 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     claimed = uuid.uuid4().hex if state == "timed-out" else None
-    if state == "live":
+    if state == "live" or state.startswith("deleted"):
         claimed = (await _start(first, project_id, identity_id)).json()["session_id"]
+        if state.startswith("deleted"):
+            if state in {"deleted-off", "deleted-project-off"}:
+                off = client_for("") if state == "deleted-off" else first
+                if state == "deleted-project-off":
+                    SqlAlchemyFactorySettingsStore(db_uri).update(
+                        project_id, actor_user_id=ALICE, changes={"enabled": False}
+                    )
+                with recorded_statements(db_uri) as deletion_queries:
+                    deleted = await off.delete(f"/v1/sessions/{claimed}", headers=HEADERS)
+                assert deleted.status_code == 200, deleted.text
+                assert state == "deleted-project-off" or not [
+                    sql
+                    for sql in deletion_queries
+                    if any(
+                        table in sql.lower()
+                        for table in (
+                            "project_identities",
+                            "project_ticket",
+                            "project_shares",
+                            "beta_factory",
+                        )
+                    )
+                ]
+                assert (
+                    identities.get_identity(project_id, identity_id).active_session_id == claimed
+                )
+                return
+            if state == "deleted":
+                deleted = await first.delete(f"/v1/sessions/{claimed}", headers=HEADERS)
+                assert deleted.status_code == 200, deleted.text
+            else:
+                store = first._transport.app.state.factory.conversation_store
+                deletion_id = claimed
+                if state == "deleted-subtree":
+                    root = store.create_conversation(
+                        agent_id=PROJECT_AGENT_ID, project_id=project_id
+                    )
+                    child = store.create_conversation(
+                        agent_id=IDENTITY_AGENT_ID,
+                        parent_conversation_id=root.id,
+                        project_id=project_id,
+                        labels={PROJECT_IDENTITY_LABEL_KEY: identity_id},
+                    )
+                    assert identities.set_active_session(
+                        project_id, identity_id, child.id, expected=claimed
+                    )
+                    claimed, deletion_id = child.id, root.id
+                assert await store.delete_conversation(deletion_id)
+            listed = await first.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+            role = next(item for item in listed.json()["data"] if item["id"] == identity_id)
+            public = await first.post(
+                "/v1/sessions",
+                headers=HEADERS,
+                json={"project_id": project_id, "project_identity_id": identity_id},
+            )
+            # Deleting a completed session must differ from an unfinished create's absent row.
+            assert (public.status_code, role.get("starting", False)) == (201, False), public.text
+            assert public.json()["id"] != claimed
+            claimed = public.json()["id"]
     elif claimed:
         assert identities.set_active_session(project_id, identity_id, claimed, expected=None)
         assert identities.set_active_session(project_id, LEAD_IDENTITY_UUID, uuid.uuid4().hex)

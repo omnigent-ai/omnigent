@@ -307,6 +307,25 @@ class FactoryRuntime:
         self._stop_beta_hooks: Callable[[], None] | None = None
         # Set while the server shuts down, so a late cost callback can't start a new buffer.
         self._cost_buffer_closed = False
+        self._unregister_delete = (
+            conversation_store.on_delete(self._sessions_deleted)
+            if conversation_store is not None and self.may_be_enabled()
+            else None
+        )
+
+    def _sessions_deleted(self, session_ids: Sequence[str]) -> None:
+        """Release deleted claims; moves to the session-events deleted event in Phase 2."""
+        if not self.may_be_enabled() or not self.tables_ready():
+            return
+        bindings = self.identities.active_session_bindings(session_ids)
+        active_projects = {
+            project_id
+            for project_id in {project_id for project_id, _, _ in bindings}
+            if (project := self.project(project_id)) is not None and self.project_active(project)
+        }
+        for project_id, identity_id, session_id in bindings:
+            if project_id in active_projects:
+                self.identities.release_active_session(project_id, identity_id, session_id)
 
     @property
     def conversation_store(self) -> ConversationStore | None:
@@ -1640,6 +1659,9 @@ class FactoryRuntime:
     def close(self) -> None:
         """Stop the background hooks and usage delivery, write buffered cost totals,
         and release the beta store's pool, if opened."""
+        unregister_delete, self._unregister_delete = self._unregister_delete, None
+        if unregister_delete is not None:
+            unregister_delete()
         stop_beta, self._stop_beta_hooks = self._stop_beta_hooks, None
         if stop_beta is not None:
             stop_beta()

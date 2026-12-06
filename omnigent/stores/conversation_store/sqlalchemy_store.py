@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
@@ -7843,7 +7844,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
     async def delete_conversation(
-        self, conversation_id: str, *, preserve_host_binding: str | None = None
+        self,
+        conversation_id: str,
+        *,
+        preserve_host_binding: str | None = None,
+        run_delete_hooks: bool = True,
     ) -> bool:
         """
         Delete a conversation and all of its descendants, cleaning up
@@ -7859,6 +7864,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             e.g. ``"conv_abc123"``.
         :param preserve_host_binding: Keep the root's metadata reservation for
             same-host replacement. Creation consumes it under the host lock.
+        :param run_delete_hooks: Run post-commit hooks unless an internal create
+            rollback needs to keep its retry state.
         :returns: ``True`` if the conversation existed,
             ``False`` otherwise.
         """
@@ -8017,6 +8024,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 lambda session, batch=batch_ids: delete_metadata(session, batch),
             )
         self._delete_session_journals(subtree_ids)
+        if run_delete_hooks and self._delete_hooks:
+            await asyncio.to_thread(self._notify_deleted, tuple(subtree_ids))
 
         return True
 

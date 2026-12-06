@@ -14416,7 +14416,13 @@ async def _create_session_from_existing_agent(
                 conv = (
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
                 ) or conv
-            await record_profile(request, conv.id, sandbox_profile, conversation_store)
+            await record_profile(
+                request,
+                conv.id,
+                sandbox_profile,
+                conversation_store,
+                **({"run_delete_hooks": False} if role_session is not None else {}),
+            )
             if (
                 role_session is None
                 and project_identity_id is not None
@@ -14457,7 +14463,12 @@ async def _create_session_from_existing_agent(
         # duplicate.
         if persisted is not None:
             try:
-                await conversation_store.delete_conversation(persisted.id)
+                if role_session is not None:
+                    await conversation_store.delete_conversation(
+                        persisted.id, run_delete_hooks=False
+                    )
+                else:
+                    await conversation_store.delete_conversation(persisted.id)
             except Exception:  # noqa: BLE001 — best effort; the create's own error propagates
                 _logger.warning(
                     "Failed to delete conversation during failed create: session=%s",

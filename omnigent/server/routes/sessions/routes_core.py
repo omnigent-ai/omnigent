@@ -805,6 +805,7 @@ class _UnreturnedCreate:
     remove_worktree: Callable[[], Awaitable[None]] | None = None
     # Whether the create set the session's terminal spin-up flag.
     terminal_pending: bool = False
+    run_delete_hooks: bool = True
 
     def persisted(
         self,
@@ -984,7 +985,9 @@ def register_core_routes(
                 exc_info=True,
             )
 
-    async def _delete_unreturned_session(session_id: str) -> None:
+    async def _delete_unreturned_session(
+        session_id: str, *, run_delete_hooks: bool = True
+    ) -> None:
         """Delete a session whose creating request failed, with its unshared files."""
         if file_store is not None:
             try:
@@ -1000,7 +1003,10 @@ def register_core_routes(
                 for blob_key in blob_keys:
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(artifact_store.delete, blob_key)
-        await conversation_store.delete_conversation(session_id)
+        if run_delete_hooks:
+            await conversation_store.delete_conversation(session_id)
+        else:
+            await conversation_store.delete_conversation(session_id, run_delete_hooks=False)
 
     async def _undo_unreturned_create(unreturned: _UnreturnedCreate) -> None:
         """Undo what a failed create made: its runner session, session and worktree.
@@ -1022,7 +1028,14 @@ def register_core_routes(
                         lambda: _release_unreturned_runner_session(session_id, routing),
                     )
                 )
-            steps.append(("delete it", lambda: _delete_unreturned_session(session_id)))
+            steps.append(
+                (
+                    "delete it",
+                    lambda: _delete_unreturned_session(
+                        session_id, run_delete_hooks=unreturned.run_delete_hooks
+                    ),
+                )
+            )
         if unreturned.remove_worktree is not None:
             steps.append(("remove its worktree", unreturned.remove_worktree))
         for description, step in steps:
@@ -2065,11 +2078,11 @@ def register_core_routes(
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
         # A create that stops before it is seeded leaves no session. Only a child
         # create stops with its request; a cancelled top-level create runs to its end.
-        unreturned = _UnreturnedCreate()
         try:
             async with _create_undone_on_failure(
                 undo_cancelled=body.parent_session_id is not None
             ) as unreturned:
+                unreturned.run_delete_hooks = role_session is None
                 resp, conv, resolved_body = await _create_session_from_existing_agent(
                     conversation_store,
                     agent_store,
@@ -2264,30 +2277,6 @@ def register_core_routes(
                 liveness_lookup=liveness_lookup,
                 request=request,
             )
-
-        except Exception:
-            if (
-                role_session is None
-                and unreturned.session_id is not None
-                and (identity_id := getattr(body, "project_identity_id", None)) is not None
-                and body.project_id is not None
-                and (factory := getattr(request.app.state, "factory", None)) is not None
-                and factory.may_be_enabled()
-            ):
-                try:
-                    remaining = await asyncio.to_thread(
-                        conversation_store.get_conversation, unreturned.session_id
-                    )
-                    if remaining is None:
-                        await asyncio.to_thread(
-                            factory.identities.release_active_session,
-                            body.project_id,
-                            identity_id,
-                            unreturned.session_id,
-                        )
-                except Exception:
-                    _logger.warning("Failed to clear a rolled-back role binding", exc_info=True)
-            raise
 
         try:
             # Host launch: if a host is targeted (caller-supplied or
