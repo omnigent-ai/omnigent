@@ -88,7 +88,7 @@ async def _list_with_client(token: str | None, host: str | None) -> list[dict[st
 
     from omnigent.inner.copilot_executor import COPILOT_HOST_ENV_VAR, _safe_stop
 
-    env = dict(os.environ)
+    env = os.environ.copy()
     if host:
         env[COPILOT_HOST_ENV_VAR] = host
     else:
