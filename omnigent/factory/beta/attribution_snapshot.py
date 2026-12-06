@@ -247,8 +247,12 @@ def read_snapshot(
 
 
 def _staging_session(runtime: "FactoryRuntime", session_id: str, *, activity: bool) -> str:
-    # Preserve existing keys; activity and link rows leave 53 and 60 bytes.
-    if len(session_id) <= (53 if activity else 60) and re.fullmatch(r"[0-9A-Za-z_-]+", session_id):
+    # Reserve the compact marker so a raw link prefix cannot include compact rows.
+    if (
+        session_id != "i"
+        and len(session_id) <= (53 if activity else 60)
+        and re.fullmatch(r"[0-9A-Za-z_-]+", session_id)
+    ):
         return session_id
     stored = runtime._session_ids().to_stored(session_id)
     return f"i:{stored}" if stored is not None else session_id

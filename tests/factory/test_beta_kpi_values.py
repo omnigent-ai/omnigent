@@ -7,7 +7,7 @@ import json
 import time
 import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
@@ -75,12 +75,20 @@ def runtime(
 
 
 def build_attribution(
-    runtime: FactoryRuntime, project: str, *, days: int, now: float | None
+    runtime: FactoryRuntime,
+    project: str,
+    *,
+    days: int,
+    now: float | None,
+    before_step: Callable[[], None] | None = None,
+    max_steps: int = 200,
 ) -> dict[str, Any]:
     """Drive the explicit refresh steps before a scenario reads its snapshot."""
     from omnigent.factory.beta.attribution_snapshot import refresh_snapshot
 
-    for _ in range(200):
+    for _ in range(max_steps):
+        if before_step is not None:
+            before_step()
         result = refresh_snapshot(runtime, project, days=days, now=now)
         if result["complete"]:
             return result
@@ -1629,13 +1637,18 @@ def test_snapshot_refresh_pages_and_cleanup(
     head = runtime.beta.get_doc(project, "spend_attribution_head", "1")
     assert head is not None and head.payload["building_generation"] == first["building_generation"]
 
-    def finish(days: int = 1) -> dict[str, Any]:
-        for _ in range(100):
-            clock.now += 5
-            answer = snapshots.refresh_snapshot(runtime, project, days=days, now=NOW)
-            if answer["complete"]:
-                return answer
-        pytest.fail("Snapshot build did not finish in bounded steps")
+    def advance_clock() -> None:
+        clock.now += 5
+
+    finish = partial(
+        build_attribution,
+        runtime,
+        project,
+        days=1,
+        now=NOW,
+        before_step=advance_clock,
+        max_steps=100,
+    )
 
     built = finish()
     assert built["total_micros"] == 33
