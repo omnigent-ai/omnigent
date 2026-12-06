@@ -209,9 +209,8 @@ the header menu), and each place is a separate entry point.
   expanded; folded end stages show as one Finished column there too, reading none
   of their cells. Older servers without ticket-service availability retain the
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
-  `web/src/projectHome/FactoryTicketDetails.test.tsx`,
-  `web/src/projectHome/FactoryTicketActivity.test.tsx`,
-  `web/src/projectHome/FactoryRoleMentions.test.tsx`).
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` for the main board,
+  detail, activity and mention flows).
   When beta is available, the board's spend control is marked **Beta** and shows
   the last seven UTC days of approximate spend. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
@@ -232,10 +231,10 @@ the header menu), and each place is a separate entry point.
   access and channel uniqueness; conflicts and failures preserve the form and
   current list. Disabled Factory or beta storage, non-owners and older servers
   make no Slack-link requests
-  (`web/src/projectHome/FactorySlackLinksSettings.test.tsx`).
+  (`web/src/projectHome/FactorySmokeJourneys.test.tsx`).
   Managers, the owner included, also get **Share** to list, grant and revoke
   Viewer, Editor and Manager access; the server refuses levels its sharing mode
-  disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
+  disallows (`web/src/projectHome/FactorySmokeJourneys.test.tsx`).
   **Files**, immediately after **Team** (`?view=files`), opens a closable panel
   beside the board, with a loaded-file count, Upload, New folder and folder
   navigation. Narrow screens cover the board while keeping it mounted; closing
@@ -257,7 +256,7 @@ the header menu), and each place is a separate entry point.
   viewer's connected account or publicly, shows Draft, Open, Closed or Merged,
   plus merge conflicts and CI while open. Without a status the link stays
   plain; older servers show no section
-  (`web/src/projectHome/FactoryTicketPullRequests.test.tsx`).
+  (`web/src/projectHome/FactorySmokeJourneys.test.tsx`).
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;
@@ -1273,7 +1272,7 @@ plain `uv run pytest`, which starts a private server for the test.
 
 For the Factory board's gates, draft retention, ticket creation/search/detail and
 linked-session navigation, the focused non-browser contract is
-`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx src/projectHome/FactoryTicketDetails.test.tsx`.
+`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx src/projectHome/FactorySmokeJourneys.test.tsx`.
 This command needs no running server. The board requires runtime
 `factory_available` and an opted-in project. UI-only
 feature overrides cannot enable unavailable ticket routes.
