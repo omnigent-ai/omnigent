@@ -859,3 +859,46 @@ async def test_archive_passes_the_servers_sandbox_config_to_the_teardown(
     conv, passed_host_store, _conversations, passed_config = call.args
     assert conv.id == session["id"] and conv.archived is True
     assert passed_host_store is host_store and passed_config is sandbox_config
+
+
+async def test_archive_tells_a_capable_host_to_drop_the_sessions_codex_state(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A session whose runner already exited still loses its local Codex state on archive."""
+    from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
+    from omnigent.host.frames import (
+        CAP_ARCHIVED_SESSION_CLEANUP,
+        HostSessionArchivedFrame,
+        decode_host_frame,
+    )
+
+    session = await create_test_session(client, name="archive-codex-state")
+    session_id = session["id"]
+    await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv_store.set_host_id(
+        session_id, "a1b2c3d4e5f61234567890abcdef0123", workspace="/tmp/archive-ws"
+    )
+    conv_store.set_labels(session_id, {CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: "bridge_x"})
+    sent: list[object] = []
+
+    def registry(capabilities: list[str]) -> object:
+        conn = types.SimpleNamespace(hello=types.SimpleNamespace(capabilities=capabilities))
+        return types.SimpleNamespace(
+            get=lambda _host_id: conn,
+            send_text=lambda _conn, data: sent.append(decode_host_frame(data)),
+        )
+
+    await _sessions_orchestration._archive_stop(
+        session_id,
+        conv_store,
+        runner_router=None,
+        host_registry=registry([CAP_ARCHIVED_SESSION_CLEANUP]),
+    )
+    assert sent == [HostSessionArchivedFrame(session_id=session_id, codex_bridge_id="bridge_x")]
+    # An older host doesn't know the frame, so it gets none and keeps its retention sweep.
+    await _sessions_orchestration._archive_stop(
+        session_id, conv_store, runner_router=None, host_registry=registry([])
+    )
+    assert len(sent) == 1

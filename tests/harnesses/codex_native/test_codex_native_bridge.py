@@ -1768,3 +1768,32 @@ def test_clear_bridge_state_removes_egress_certificate_failure(tmp_path: Path) -
     clear_bridge_state(bridge_dir)
 
     assert read_certificate_failure(bridge_dir) is None
+
+
+def test_an_archived_session_loses_only_its_own_unowned_codex_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its session-keyed and rotated bridges go; a live owner's and another session's stay."""
+    root = tmp_path / "codex-native"
+    root.mkdir(parents=True)
+    monkeypatch.setattr("omnigent.harnesses.codex_native.bridge._BRIDGE_ROOT", root)
+    live_pid = os.getpid()
+    monkeypatch.setattr("omnigent.inner.terminal._process_alive", lambda pid: pid == live_pid)
+
+    def bridge(key: str, owner_pid: int) -> Path:
+        directory = codex_native_bridge.bridge_dir_for_bridge_id(key)
+        (directory / "codex-home").mkdir(parents=True)
+        (directory / "owner.pid").write_text(owner_claim_text(owner_pid), encoding="utf-8")
+        return directory
+
+    own = bridge("conv_archived", 999999)
+    rotated = bridge("bridge_rotated", 999999)
+    other = bridge("conv_other", 999999)
+    removed = codex_native_bridge.remove_archived_session_bridge("conv_archived", "bridge_rotated")
+    assert removed == 2
+    assert not own.exists() and not rotated.exists() and other.exists()
+
+    running = bridge("conv_running", live_pid)
+    assert codex_native_bridge.remove_archived_session_bridge("conv_running") == 0
+    assert running.exists()

@@ -1170,9 +1170,43 @@ async def _archive_stop(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+    if conv.host_id:
+        _tell_host_session_archived(conv, host_registry)
     # Last: the worktree cleanup above needs the sandbox's host online.
     if host_store is not None:
         await stop_archived_session_sandbox(conv, host_store, conversation_store, sandbox_config)
+
+
+def _tell_host_session_archived(conv: Any, host_registry: Any) -> None:
+    """Let the session's host drop its local Codex state; best effort, no reply.
+
+    A live runner already removes it on the session teardown above. This covers a
+    session whose runner had exited; an offline or older host keeps the state until
+    its own retention sweep.
+    """
+    from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
+    from omnigent.host.frames import (
+        CAP_ARCHIVED_SESSION_CLEANUP,
+        HostSessionArchivedFrame,
+        encode_host_frame,
+    )
+
+    try:
+        conn = host_registry.get(conv.host_id) if host_registry is not None else None
+        if conn is None or CAP_ARCHIVED_SESSION_CLEANUP not in conn.hello.capabilities:
+            return
+        frame = HostSessionArchivedFrame(
+            session_id=conv.id,
+            codex_bridge_id=(conv.labels or {}).get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY),
+        )
+        host_registry.send_text(conn, encode_host_frame(frame))
+    except Exception:  # noqa: BLE001
+        _logger.debug(
+            "Archive notice to host failed for %s",
+            conv.id,
+            exc_info=True,
+            extra={"session_id": conv.id},
+        )
 
 
 async def _await_archived_turn_end(session_id: str, conversation_store: ConversationStore) -> bool:

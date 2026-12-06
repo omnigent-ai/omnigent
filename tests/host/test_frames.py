@@ -70,6 +70,7 @@ from omnigent.host.frames import (
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
+    HostSessionArchivedFrame,
     HostSkillContentFrame,
     HostSkillContentResultFrame,
     HostSkillsFrame,
@@ -90,6 +91,16 @@ from omnigent.host.frames import (
     parse_server_capabilities,
     workspace_missing_message,
 )
+
+
+def test_session_archived_frame_round_trip() -> None:
+    for frame in (
+        HostSessionArchivedFrame(session_id="conv_a"),
+        HostSessionArchivedFrame(session_id="conv_a", codex_bridge_id="bridge_b"),
+    ):
+        assert decode_host_frame(encode_host_frame(frame)) == frame
+    with pytest.raises(ValueError):
+        decode_host_frame(json.dumps({"kind": "host.session_archived", "session_id": " "}))
 
 
 def test_disk_status_frame_round_trip() -> None:

@@ -31,7 +31,7 @@ import importlib
 import logging
 import os
 import shutil
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -111,6 +111,7 @@ def prune_orphaned_dirs(
     bridge_root: Path,
     *,
     should_prune: Callable[[Path], bool] | None = None,
+    only: Collection[str] | None = None,
 ) -> int:
     """
     Remove per-session bridge dirs under *bridge_root* whose owner is dead.
@@ -142,6 +143,7 @@ def prune_orphaned_dirs(
     :param should_prune: Optional harness-specific eligibility predicate called
         once the owner is proven dead or the marker is missing. ``None`` removes
         every dead-owner directory and keeps every unmarked one.
+    :param only: Directory names to consider, e.g. one session's; ``None`` scans all.
     :returns: The number of orphaned bridge dirs removed.
     """
     if not bridge_root.exists():
@@ -168,6 +170,8 @@ def prune_orphaned_dirs(
 
     for entry in bridge_root.iterdir():
         if not entry.is_dir() or entry.name == _LOCK_DIR_NAME:
+            continue
+        if only is not None and entry.name not in only:
             continue
         with _try_bridge_dir_cleanup_lock(entry) as acquired:
             if not acquired:

@@ -107,6 +107,8 @@ CAP_LONG_SESSION_MESSAGES = "long_session_messages"
 # The host's runners relay the project board and team tools (``sys_ticket_*``,
 # ``sys_project_identity_*``) to native sessions, so their writes count as the agent:
 CAP_PROJECT_TOOLS = "project_tools"
+# The host removes an archived session's local Codex state on ``host.session_archived``:
+CAP_ARCHIVED_SESSION_CLEANUP = "archived_session_cleanup"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -131,6 +133,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CLONE_REPOSITORY,
     CAP_LONG_SESSION_MESSAGES,
     CAP_PROJECT_TOOLS,
+    CAP_ARCHIVED_SESSION_CLEANUP,
 ]
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
@@ -248,6 +251,7 @@ class HostFrameKind(str, Enum):
     CONNECTION_ERROR = "host.connection_error"
     HARNESS_READINESS = "host.harness_readiness"
     DISK_STATUS = "host.disk_status"
+    SESSION_ARCHIVED = "host.session_archived"
     LAUNCH_RUNNER = "host.launch_runner"
     LAUNCH_RUNNER_RESULT = "host.launch_runner_result"
     STOP_RUNNER = "host.stop_runner"
@@ -446,6 +450,20 @@ class HostDiskStatusFrame:
     """
 
     volumes: list[HostDiskVolume]
+
+
+@dataclass
+class HostSessionArchivedFrame:
+    """Server → host: a session stayed archived past its undo grace; drop its local state.
+
+    No reply. Sent only to a host advertising :data:`CAP_ARCHIVED_SESSION_CLEANUP`.
+
+    :param session_id: The archived session, e.g. ``"conv_abc123"``.
+    :param codex_bridge_id: The session's rotated Codex bridge id label, or ``None``.
+    """
+
+    session_id: str
+    codex_bridge_id: str | None = None
 
 
 @dataclass
@@ -1752,6 +1770,7 @@ HostFrame = (
     | HostConnectionErrorFrame
     | HostHarnessReadinessFrame
     | HostDiskStatusFrame
+    | HostSessionArchivedFrame
     | HostLaunchRunnerFrame
     | HostLaunchRunnerResultFrame
     | HostStopRunnerFrame
@@ -1948,6 +1967,14 @@ def encode_host_frame(frame: HostFrame) -> str:
                     }
                     for volume in frame.volumes
                 ],
+            }
+        )
+    if isinstance(frame, HostSessionArchivedFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.SESSION_ARCHIVED.value,
+                "session_id": frame.session_id,
+                "codex_bridge_id": frame.codex_bridge_id,
             }
         )
     if isinstance(frame, HostLaunchRunnerFrame):
@@ -2880,6 +2907,14 @@ def _decode_known_host_frame(
             return _decode_harness_readiness(msg)
         case HostFrameKind.DISK_STATUS:
             return _decode_disk_status(msg)
+        case HostFrameKind.SESSION_ARCHIVED:
+            session_id = _required_str(msg, "session_id")
+            if not session_id.strip():
+                raise ValueError("session archived frame requires a session_id")
+            return HostSessionArchivedFrame(
+                session_id=session_id,
+                codex_bridge_id=_optional_nullable_str(msg, "codex_bridge_id") or None,
+            )
         case HostFrameKind.LAUNCH_RUNNER:
             return _decode_launch_runner(msg)
         case HostFrameKind.LAUNCH_RUNNER_RESULT:

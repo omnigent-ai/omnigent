@@ -42,6 +42,7 @@ from omnigent.host.connect import (
     run_host_process,
 )
 from omnigent.host.frames import (
+    CAP_ARCHIVED_SESSION_CLEANUP,
     CAP_WORKTREE_CREATE_BUDGET,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
@@ -92,6 +93,7 @@ from omnigent.host.frames import (
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
+    HostSessionArchivedFrame,
     HostSkillContentFrame,
     HostSkillContentResultFrame,
     HostSkillsFrame,
@@ -2208,6 +2210,28 @@ async def test_live_readiness_matches_server_vocabulary(
     assert sent == {"codex": True, "devin-native": expected_native}
     if not server_capabilities:
         assert all(value in _PRE_TMUX_SERVER_READINESS for value in sent.values())
+    _cleanup_host(host)
+
+
+async def test_an_archived_session_notice_removes_its_codex_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str | None]] = []
+
+    def remove(session_id: str, bridge_id: str | None) -> int:
+        calls.append((session_id, bridge_id))
+        return 1
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.remove_archived_session_bridge", remove
+    )
+    host = _make_host_process()
+    ws = _RecordingWS()
+    frame = HostSessionArchivedFrame(session_id="conv_a", codex_bridge_id="bridge_b")
+    await host._dispatch_host_frame(ws, frame)  # type: ignore[arg-type]
+    assert calls == [("conv_a", "bridge_b")]
+    assert ws.sent == []  # no reply
+    assert CAP_ARCHIVED_SESSION_CLEANUP in HOST_CAPABILITIES
     _cleanup_host(host)
 
 

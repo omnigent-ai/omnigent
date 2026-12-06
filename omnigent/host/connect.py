@@ -134,6 +134,7 @@ from omnigent.host.frames import (
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
+    HostSessionArchivedFrame,
     HostSetMcpServerEnabledFrame,
     HostSetMcpServerEnabledResultFrame,
     HostSkillContentFrame,
@@ -6331,6 +6332,18 @@ class HostProcess:
             await self._send_text(ws, self._encode_frame(stop_result))
         elif isinstance(frame, HostRunnerStatusFrame):
             await self._send_text(ws, self._encode_frame(await self._handle_runner_status(frame)))
+        elif isinstance(frame, HostSessionArchivedFrame):
+            from omnigent.harnesses.codex_native.bridge import remove_archived_session_bridge
+
+            removed = await asyncio.to_thread(
+                remove_archived_session_bridge, frame.session_id, frame.codex_bridge_id
+            )
+            if removed:
+                _logger.info(
+                    "Removed archived session %s's Codex state (%d dirs)",
+                    frame.session_id,
+                    removed,
+                )
         elif isinstance(frame, HostAutomationRequestFrame):
             # Signing may shell out to the Databricks CLI; keep the event loop free.
             from omnigent.host.automation_requests import run_automation_request

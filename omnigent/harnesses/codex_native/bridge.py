@@ -298,6 +298,21 @@ def prune_orphaned_bridge_dirs() -> int:
     )
 
 
+def remove_archived_session_bridge(session_id: str, bridge_id: str | None = None) -> int:
+    """Remove an archived session's Codex bridge dirs, unless a live runner still owns one.
+
+    The same dirs a live runner deletes on its session teardown; this covers an
+    archive after the session's runner already exited. Unarchiving later resumes
+    Codex in a fresh thread, without its local rollout.
+
+    :returns: The number of dirs removed.
+    """
+    names = {bridge_dir_for_bridge_id(key).name for key in (session_id, bridge_id) if key}
+    return native_bridge_common.prune_orphaned_dirs(
+        bridge_root(), should_prune=lambda _entry: True, only=names
+    )
+
+
 def _codex_orphan_retention_expired(bridge_dir: Path) -> bool:
     """Return whether a dead-owner or unmarked Codex bridge has been inactive for 7 days.
 
