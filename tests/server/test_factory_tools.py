@@ -434,6 +434,41 @@ async def test_the_identity_start_tool_works_like_its_route(
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         )
         assert response.status_code == status, response.text
+    # Target refusals must not bypass runner auth; ordinary discovery misses this early return.
+    refused = []
+    for endpoint, token, status in (
+        ("/v1/factory/mcp", None, 403),
+        ("/v1/factory/mcp", stranger[RUNNER_TUNNEL_TOKEN_HEADER], 404),
+        ("/v1/factory/mcp", _token, 200),
+        (f"/v1/mcp/{FACTORY_MCP_SERVICE}", None, 200),
+    ):
+        response = await client.post(
+            endpoint,
+            headers={
+                **HEADERS,
+                "X-Omnigent-Session-Id": session_id,
+                **({RUNNER_TUNNEL_TOKEN_HEADER: token} if token else {}),
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "project_board_read",
+                    "arguments": {"project_id": "0" * 32},
+                },
+            },
+        )
+        refused.append((status, response))
+    assert [response.status_code for _, response in refused] == [status for status, _ in refused]
+    for status, response in refused:
+        if status == 200:
+            assert response.json()["result"] == {
+                "content": [{"type": "text", "text": "Project not found"}],
+                "isError": True,
+            }
+        else:
+            assert "result" not in response.json(), response.text
     assert session_id != started["session_id"]
 
 

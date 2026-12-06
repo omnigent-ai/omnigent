@@ -57,15 +57,17 @@ class McpPolicyAdapter:
         self.auth_provider = auth_provider
         self.permission_store = permission_store
 
-    async def preflight(self, request: Request, service_id: str) -> Response | None:
-        """Refuse a disabled named Factory target before reading session scope."""
+    async def preflight(
+        self, request: Request, service_id: str, *, bound_runner_only: bool = False
+    ) -> Response | None:
+        """Check Factory's gate, deferring target reads when a bound runner is required."""
         if service_id != FACTORY_MCP_SERVICE:
             return None
         factory = getattr(request.app.state, "factory", None)
         if factory is None:
             return None
         require_user(request, self.auth_provider)
-        tool_error = await factory.preflight_tool_request(request)
+        tool_error = await factory.preflight_tool_request(request, gate_only=bound_runner_only)
         if tool_error is None:
             return None
         body = await request.json()

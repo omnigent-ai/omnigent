@@ -30,7 +30,9 @@ def create_mcp_gateway_router(
         *,
         bound_runner_only: bool = False,
     ) -> Response:
-        early_refusal = await adapter.preflight(request, service_id)
+        early_refusal = await adapter.preflight(
+            request, service_id, bound_runner_only=bound_runner_only
+        )
         if early_refusal is not None:
             return early_refusal
         await require_session_scope(request, session_id, "own")
