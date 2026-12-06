@@ -950,6 +950,12 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "codex-native": BackgroundTitleGeneratorSpec(
             "omnigent.runner.background_titles.codex_native:generate_background_title"
         ),
+        "pi": BackgroundTitleGeneratorSpec(
+            "omnigent.runner.background_titles.sdk:generate_background_title"
+        ),
+        "pi-native": BackgroundTitleGeneratorSpec(
+            "omnigent.runner.background_titles.pi_native:generate_background_title"
+        ),
     },
     harness_labels={
         "antigravity": "Antigravity",

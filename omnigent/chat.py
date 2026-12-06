@@ -1002,6 +1002,7 @@ def _unkeyed(request: httpx.Request) -> httpx.Request:
 def _server_headers(
     *,
     runner_id: str | None = None,
+    ephemeral: bool = False,
 ) -> dict[str, str]:
     """
     Build non-auth HTTP headers for an Omnigent server client.
@@ -1018,10 +1019,14 @@ def _server_headers(
     :returns: Static headers for ``httpx`` / ``OmnigentClient``: the client
         identity ``User-Agent``, so an unauthenticated CLI isn't reported as the SDK.
     """
+    from omnigent.server.background_session_titles import BACKGROUND_SESSION_TITLES_HEADER
     from omnigent.telemetry.request_headers import client_identity_headers
 
     del runner_id
-    return client_identity_headers()
+    headers = client_identity_headers()
+    if ephemeral:
+        headers[BACKGROUND_SESSION_TITLES_HEADER] = "off"
+    return headers
 
 
 def _server_auth(server_url: str | None = None) -> httpx.Auth | None:
@@ -1220,6 +1225,7 @@ def _chat_with_server(
             session_bundle_filename=session_bundle_filename,
             resume_conversation_id=resume_conversation_id,
             auto_open_conversation=auto_open_conversation,
+            ephemeral=ephemeral,
         )
         return
 
@@ -2515,6 +2521,7 @@ def _run_local_headless_prompt(
                 tool_handler,
                 prompt=prompt,
                 runner_id=server.runner_id,
+                ephemeral=ephemeral,
             )
         finally:
             _stop_local_server(server)
@@ -2532,6 +2539,7 @@ def _run_headless_prompt(
     session_bundle: bytes | None = None,
     session_bundle_filename: str = "agent.tar.gz",
     registered_agent: RegisteredAgent | None = None,
+    ephemeral: bool = False,
 ) -> None:
     """
     POST one prompt through the SDK and print the final assistant text.
@@ -2561,7 +2569,7 @@ def _run_headless_prompt(
     async def _main() -> None:
         async with open_sdk_client(
             base_url,
-            headers=_server_headers(runner_id=runner_id),
+            headers=_server_headers(runner_id=runner_id, ephemeral=ephemeral),
             auth=_server_auth(server_url=base_url),
         ) as client:
             # Both a local bundle and a remote registered agent go through
@@ -4490,7 +4498,7 @@ def _run_repl(
 
         async with open_sdk_client(
             base_url,
-            headers=_server_headers(runner_id=runner_id),
+            headers=_server_headers(runner_id=runner_id, ephemeral=ephemeral),
             auth=_server_auth(server_url=base_url),
         ) as client:
             # When --fork is set, call the fork endpoint before
@@ -4562,6 +4570,7 @@ def _run_one_shot(
     resume_conversation_id: str | None = None,
     auto_open_conversation: bool = False,
     registered_agent: RegisteredAgent | None = None,
+    ephemeral: bool = False,
 ) -> None:
     """
     Send a single prompt to a remote server and print the final text.
@@ -4590,7 +4599,7 @@ def _run_one_shot(
         """Run the one-shot SDK query inside an async client context."""
         async with open_sdk_client(
             base_url,
-            headers=_server_headers(runner_id=runner_id),
+            headers=_server_headers(runner_id=runner_id, ephemeral=ephemeral),
             auth=_server_auth(server_url=base_url),
         ) as client:
             # Both a local bundle and a remote registered agent go through

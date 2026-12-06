@@ -896,6 +896,7 @@ def test_chat_remote_prompt_uses_one_shot_not_repl(
         resume_conversation_id: str | None = None,
         auto_open_conversation: bool = False,
         registered_agent: RegisteredAgent | None = None,
+        ephemeral: bool = False,
     ) -> None:
         """Record one-shot query inputs."""
         del (
@@ -904,6 +905,7 @@ def test_chat_remote_prompt_uses_one_shot_not_repl(
             resume_conversation_id,
             auto_open_conversation,
             registered_agent,
+            ephemeral,
         )
         calls["one_shot"] = (
             base_url,
@@ -1166,6 +1168,7 @@ def test_run_local_headless_prompt_uses_directory_bundle_for_root_config_yaml(
         prompt: str,
         runner_id: str | None = None,
         session_bundle: bytes | None = None,
+        ephemeral: bool = False,
     ) -> None:
         """Record one-shot prompt inputs instead of making an API call."""
         captured["headless"] = {
@@ -1175,6 +1178,7 @@ def test_run_local_headless_prompt_uses_directory_bundle_for_root_config_yaml(
             "prompt": prompt,
             "runner_id": runner_id,
             "session_bundle": session_bundle,
+            "ephemeral": ephemeral,
         }
 
     monkeypatch.setattr(chat_module, "_find_free_port", lambda: 34567)
@@ -1201,6 +1205,7 @@ def test_run_local_headless_prompt_uses_directory_bundle_for_root_config_yaml(
     assert headless["prompt"] == "say hi"
     assert headless["runner_id"] == "runner_headless"
     assert headless["session_bundle"] is None
+    assert headless["ephemeral"] is True
 
 
 def test_chat_local_uses_directory_bundle_for_root_config_yaml(
@@ -3589,6 +3594,16 @@ def test_server_headers_do_not_encode_runner_affinity() -> None:
     headers = chat_module._server_headers(runner_id="runner_local_test")
 
     assert headers == {"User-Agent": client_user_agent()}
+
+
+def test_server_headers_disable_background_titles_when_ephemeral() -> None:
+    """Ephemeral (--no-session) runs opt out of background title generation."""
+    headers = chat_module._server_headers(ephemeral=True)
+
+    assert headers == {
+        "User-Agent": client_user_agent(),
+        "x-omnigent-background-session-titles": "off",
+    }
 
 
 def test_run_chat_remote_dispatches_without_profile_plumbing(
