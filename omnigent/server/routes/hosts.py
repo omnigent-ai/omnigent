@@ -101,6 +101,7 @@ from omnigent.server.routes._workspace_validation import (
     restore_host_filesystem_url_path,
 )
 from omnigent.server.schemas import SessionGitOptions
+from omnigent.server.session_hooks import notify_session_lifecycle
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
@@ -1571,6 +1572,7 @@ def create_hosts_router(
                     conversation_store.get_conversation, body.session_id
                 )
                 if bound is not None:
+                    notify_session_lifecycle(bound, "runner_bound")
                     await asyncio.to_thread(
                         _drop_claude_launch_args_from_another_host, conversation_store, bound
                     )

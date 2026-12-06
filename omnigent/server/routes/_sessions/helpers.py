@@ -339,6 +339,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     ToolOutputDeltaEvent,
 )
+from omnigent.server.session_hooks import notify_session_lifecycle
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
@@ -7164,6 +7165,7 @@ async def _launch_runner_on_host_locked(
                 error="Recovery was superseded before runner launch",
             )
         recovery = rebound_recovery
+    notify_session_lifecycle(bound_conv, "runner_bound")
     if bound_conv.runner_last_seen is not None:
         # The new token has not reached the host, so this stamp can only
         # belong to the previous runner. Clear it before launching.

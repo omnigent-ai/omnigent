@@ -301,6 +301,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     UpdateSessionRequest,
 )
+from omnigent.server.session_hooks import notify_session_lifecycle
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_orchestration import (
@@ -348,6 +349,7 @@ from omnigent.util.reasoning_effort import (
     validate_effort,
 )
 from omnigent.util.session_lifecycle import (
+    is_session_closed,
     labels_with_closed_status,
 )
 from omnigent.util.uuid import normalize_uuid, uuid_to_bytes
@@ -1625,6 +1627,7 @@ def register_core_routes(
                         expected_binding=dataclasses.replace(target.conv, runner_id=runner_id),
                     )
                 raise
+        notify_session_lifecycle(target.conv, "runner_bound")
         set_current_runner_id(runner_id)
         add_audit_attrs(runner_id=runner_id)
         _logger.info(
@@ -5469,6 +5472,30 @@ def register_core_routes(
             request=request,
         )
         snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
+        factory = getattr(request.app.state, "factory", None)
+        if factory is not None and factory.lifecycle_enabled():
+            current = access.conversation or dataclasses.replace(
+                previous_runner_binding,
+                project_id=snapshot.project_id,
+                title=snapshot.title,
+                labels=snapshot.labels,
+            )
+            if body.archived is not None:
+                notify_session_lifecycle(
+                    previous_runner_binding, "archived" if body.archived else "unarchived"
+                )
+            if set_project:
+                notify_session_lifecycle(previous_runner_binding, "project_changed")
+                if current.project_id != previous_runner_binding.project_id:
+                    notify_session_lifecycle(current, "project_changed")
+            if body.runner_id is not None:
+                notify_session_lifecycle(
+                    previous_runner_binding, "runner_bound" if body.runner_id else "runner_unbound"
+                )
+            if is_session_closed(current.labels, current.title) and not is_session_closed(
+                previous_runner_binding.labels, previous_runner_binding.title
+            ):
+                notify_session_lifecycle(current, "closed")
         return snapshot
 
     # ── POST /sessions/{source_id}/fork ─────────────────────────
