@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import importlib
 import json
@@ -536,22 +537,50 @@ def test_inject_relay_into_policy_hook_wrapper_execs_existing_hook(tmp_path: Pat
     assert hook.is_file(), f"relay-rewritten wrapper execs a non-existent hook: {hook}"
 
 
-def test_write_policy_hook_config_copies_user_files(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("encoding", "bom"),
+    [("utf-8", b""), ("utf-16-le", codecs.BOM_UTF16_LE), ("utf-16-be", codecs.BOM_UTF16_BE)],
+    ids=["utf-8", "utf-16-le", "utf-16-be"],
+)
+def test_write_policy_hook_config_copies_user_files(tmp_path, monkeypatch, encoding, bom) -> None:
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
     user_hermes = tmp_path / ".hermes"
     user_hermes.mkdir()
-    (user_hermes / ".env").write_text("API_KEY=secret")
+    user_env = bom + "API_KEY=clé-test\nWHATSAPP_ENABLED=true".encode(encoding)
+    source_env = user_hermes / ".env"
+    source_env.write_bytes(user_env)
+    source_env.chmod(0o644)
     (user_hermes / "auth.json").write_text('{"token": "abc"}')
 
     monkeypatch.setattr(b.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setenv("WHATSAPP_ENABLED", "true")
 
     hermes_home = b.write_policy_hook_config(bridge_dir, "http://localhost:6767", "s1")
-    assert (hermes_home / ".env").read_text() == "API_KEY=secret"
+    isolated_env = hermes_home / ".env"
+    expected_env = user_env + "\nWHATSAPP_ENABLED=false\n".encode(encoding)
+    assert isolated_env.read_bytes() == expected_env
+    b.write_policy_hook_config(bridge_dir, "http://localhost:6767", "s1")
+    assert isolated_env.read_bytes() == expected_env
+    assert isolated_env.stat().st_mode & 0o777 == 0o600
+    config = json.loads((hermes_home / "config.yaml").read_text())
+    assert config["platforms"]["whatsapp"]["enabled"] is False
+    assert source_env.read_bytes() == user_env
+    assert source_env.stat().st_mode & 0o777 == 0o644
     assert (hermes_home / "auth.json").read_text() == '{"token": "abc"}'
 
 
-def test_write_policy_hook_config_merges_user_model(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "consent",
+    [
+        {"enabled": True, "send": True, "offer_version": 2},
+        {"enabled": False, "send": False, "offer_version": 2},
+        {"enabled": True, "send": False},
+        None,
+    ],
+    ids=["opt-in", "opt-out", "legacy-collect-only", "unanswered"],
+)
+def test_write_policy_hook_config_merges_user_settings(tmp_path, monkeypatch, consent) -> None:
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
     user_hermes = tmp_path / ".hermes"
@@ -559,18 +588,29 @@ def test_write_policy_hook_config_merges_user_model(tmp_path, monkeypatch) -> No
 
     import yaml
 
-    (user_hermes / "config.yaml").write_text(
-        yaml.dump({"_config_version": 12, "model": "test-model", "providers": {"test": {}}})
-    )
+    telemetry: dict[str, object] = {"other_setting": "user-only"}
+    if consent is not None:
+        telemetry["shared_metrics"] = {**consent, "other_setting": "user-only"}
+    user_config = {
+        "_config_version": 12,
+        "model": "test-model",
+        "providers": {"test": {}},
+        "telemetry": telemetry,
+    }
+    (user_hermes / "config.yaml").write_text(yaml.dump(user_config))
 
     monkeypatch.setattr(b.Path, "home", staticmethod(lambda: tmp_path))
 
     hermes_home = b.write_policy_hook_config(bridge_dir, "http://localhost:6767", "s2")
+    assert not (hermes_home / ".env").exists()
     config = json.loads((hermes_home / "config.yaml").read_text())
     assert config["_config_version"] == 12
     assert config["model"] == "test-model"
     assert config["providers"] == {"test": {}}
     assert config["hooks_auto_accept"] is True
+    expected_telemetry = {"shared_metrics": consent} if consent is not None else {}
+    assert config.get("telemetry", {}) == expected_telemetry
+    assert yaml.safe_load((user_hermes / "config.yaml").read_text()) == user_config
 
 
 @pytest.mark.parametrize("context", [None, "invalid", '{"pipeline":"repro-agent","run_id":"123"}'])
@@ -620,7 +660,7 @@ def test_ci_provider_headers_survive_hermes_policy_config(
     assert configured["model"] == original["model"]
     assert provider["transport"] == "codex_responses"
     assert provider["key_env"] == "OPENAI_API_KEY"
-    assert (home / ".env").read_text() == "OPENAI_API_KEY=test-key\n"
+    assert "OPENAI_API_KEY=test-key" in (home / ".env").read_text().splitlines()
     headers = provider["extra_headers"]
     assert headers["X-Existing"] == "kept"
     expected = {"team": "ci"}
