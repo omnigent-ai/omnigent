@@ -47,14 +47,14 @@ class Rule:
 # Registered rules, run in order.
 RULES: list[Rule] = [
     Rule(
-        name=lint_plane_imports.RULE_NAME,
-        check=lint_plane_imports.check,
-        hint=lint_plane_imports.HINT,
-    ),
-    Rule(
         name=lint_workspace_scoped_cache.RULE_NAME,
         check=lint_workspace_scoped_cache.check,
         hint=lint_workspace_scoped_cache.HINT,
+    ),
+    Rule(
+        name=lint_plane_imports.RULE_NAME,
+        check=lint_plane_imports.check,
+        hint=lint_plane_imports.HINT,
     ),
     Rule(
         name=lint_session_list_visibility.RULE_NAME,
