@@ -9,7 +9,12 @@ from collections.abc import Callable
 from itertools import batched
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.planes.api import SessionEvent, SessionEvents, SessionEventsRequest
+from omnigent.planes.api import (
+    SessionEvent,
+    SessionEvents,
+    SessionEventsRequest,
+    SessionEventsUnsupported,
+)
 
 _logger = logging.getLogger(__name__)
 QUEUE_MAX = 1_000
@@ -26,10 +31,16 @@ class SessionEventSender:
     """
 
     def __init__(
-        self, receiver: SessionEvents, *, enabled: Callable[[str], bool] | None = None
+        self,
+        receiver: SessionEvents,
+        *,
+        enabled: Callable[[str], bool] | None = None,
+        fallback: SessionEvents | None = None,
     ) -> None:
         self._receiver = receiver
         self._enabled = enabled
+        self._fallback = fallback
+        self._probe_target: tuple[int, str] | None = None
         self._queue: deque[tuple[int, str, SessionEvent]] = deque()
         self._lock = threading.Lock()
         self._flush_lock = asyncio.Lock()
@@ -59,13 +70,36 @@ class SessionEventSender:
         if ready and loop is not None and not loop.is_closed():
             loop.call_soon_threadsafe(self._wake.set)
 
+    def remote_ready(self, project_id: str | None) -> bool:
+        """Keep local dispatch until a background probe advertises event support."""
+        if project_id is None:
+            return False
+        self._probe_target = (current_workspace_id(), project_id)
+        ready = self._receiver.ready()
+        if not ready and self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._wake.set)
+        return ready
+
     async def flush(self) -> None:
         """Send the current queue in bounded batches grouped by workspace and project."""
         async with self._flush_lock:
+            target = self._probe_target
+            self._probe_target = None
+            if target is not None:
+                workspace, project = target
+                try:
+                    with workspace_scope(workspace):
+                        if self._enabled is None or await asyncio.to_thread(
+                            self._enabled, project
+                        ):
+                            await self._receiver.probe(project)
+                except Exception:
+                    _logger.exception("Session event capability refresh failed")
             with self._lock:
                 pending = list(self._queue)
                 self._queue.clear()
             groups: dict[tuple[int, str], list[SessionEvent]] = defaultdict(list)
+            retained: list[tuple[int, str, SessionEvent]] = []
             for workspace, project, event in pending:
                 groups[workspace, project].append(event)
             for (workspace, project), events in groups.items():
@@ -81,9 +115,30 @@ class SessionEventSender:
                                 project,
                                 SessionEventsRequest(workspace_id=workspace, events=list(batch)),
                             )
+                    except SessionEventsUnsupported:
+                        if self._fallback is None:
+                            retained.extend((workspace, project, event) for event in batch)
+                            _logger.warning("Unsupported session event batch retained for retry")
+                        else:
+                            try:
+                                await self._fallback.send(
+                                    project,
+                                    SessionEventsRequest(
+                                        workspace_id=workspace, events=list(batch)
+                                    ),
+                                )
+                            except Exception:
+                                self.lost += len(batch)
+                                _logger.exception("Local session event fallback failed")
                     except Exception:
                         self.lost += len(batch)
                         _logger.warning("A session event batch was lost", exc_info=True)
+            with self._lock:
+                if not self._closed:
+                    self._queue.extendleft(reversed(retained))
+                    while len(self._queue) > QUEUE_MAX:
+                        self._queue.popleft()
+                        self.dropped += 1
 
     async def _run(self) -> None:
         while True:

@@ -26,6 +26,12 @@ class _Transport:
         self.received = asyncio.Event()
         self.lost = False
 
+    def ready(self) -> bool:
+        return True
+
+    async def probe(self, project_id: str) -> None:
+        pass
+
     async def send(self, project_id: str, request: SessionEventsRequest) -> None:
         self.batches.append((project_id, request))
         self.received.set()
@@ -67,9 +73,13 @@ async def test_overflow_preserves_newest_events_and_workspace_groups() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("count", [1, 50])
-async def test_flushes_at_threshold_or_after_one_second(count: int) -> None:
+async def test_flushes_at_threshold_or_after_one_second(
+    count: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # A real loop catches missed cross-thread wakes and the timer's low-traffic path.
     transport = _Transport()
+    if count == 50:
+        monkeypatch.setattr("omnigent.planes.session_events.FLUSH_SECONDS", 60.0)
     sender = SessionEventSender(transport)
     sender.start()
     try:
@@ -129,6 +139,108 @@ async def test_gate_and_direct_hook_equivalence(db_uri: str, remote: bool) -> No
     finally:
         await runtime.stop_session_events()
         runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "peer",
+    [
+        "old-404",
+        "old-405",
+        "unadvertised",
+        "timeout",
+        "probe-503",
+        "new",
+        "upgrade",
+        "gone-404",
+        "gone-405",
+        "minor-0",
+    ],
+)
+async def test_gate_and_direct_hook_equivalence_during_version_skew(
+    db_uri: str, peer: str
+) -> None:
+    # Real beta costs expose systematic loss while a receiver upgrades behind a cached probe.
+    from dataclasses import replace
+
+    from omnigent.factory.beta import cost, usage
+    from omnigent.planes.api import PLANE_API_HEADER
+    from omnigent.planes.http_client import HttpSessionEvents
+
+    board = _Board(db_uri)
+    runtime = board.factory
+    project = board.project()
+    session = board.conversations.get_conversation(board.session(project))
+    assert session is not None
+    session = replace(session, next_position=0)
+    now = [1000.0]
+    version = ["1.1" if peer in ("new", "gone-404", "gone-405", "minor-0", "probe-503") else "1.0"]
+    probes: list[httpx.Request] = []
+    batches: list[httpx.Request] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        headers = {} if peer == "unadvertised" else {PLANE_API_HEADER: version[0]}
+        if request.method == "OPTIONS":
+            probes.append(request)
+            if peer == "timeout":
+                raise httpx.ReadTimeout("probe timed out", request=request)
+            if peer == "probe-503":
+                return httpx.Response(503, headers=headers)
+            return httpx.Response(404 if peer == "old-404" else 405, headers=headers)
+        batches.append(request)
+        if peer in ("gone-404", "gone-405", "minor-0"):
+            return httpx.Response(
+                {"gone-404": 404, "gone-405": 405, "minor-0": 503}[peer],
+                headers={PLANE_API_HEADER: "1.0" if peer == "minor-0" else "1.1"},
+            )
+        return httpx.Response(200 if version[0] == "1.1" else 404, headers=headers, json={})
+
+    runtime.start_beta_hooks()
+    async with HttpSessionEvents(
+        token="plane-token", transport=httpx.MockTransport(server), clock=lambda: now[0]
+    ) as receiver:
+        runtime.start_session_events(receiver)
+        sender = runtime._session_event_sender
+        assert sender is not None
+        try:
+            runtime.turn_end(session, None, "completed")
+            runtime.cost_delta(session, None, 0.001)
+            assert runtime._stores["cost_buffer"].flush() == 1
+            assert usage.telemetry(runtime.beta, project.id)["counts"] == {"turn.ended": 1}
+            await sender.flush()
+            assert len(probes) == 1 and not batches
+            runtime.turn_end(session, None, "completed")
+            runtime.cost_delta(session, None, 0.001)
+            await sender.flush()
+            assert len(batches) == (1 if peer in ("new", "gone-404", "gone-405", "minor-0") else 0)
+            assert len(probes) == 1
+            runtime._stores["cost_buffer"].flush()
+            assert cost.spend(runtime.beta, project.id)["total_micros"] == (
+                1000 if peer == "new" else 2000
+            )
+            if peer in ("gone-404", "gone-405", "minor-0"):
+                runtime.cost_delta(session, None, 0.001)
+                await sender.flush()
+                assert len(batches) == 1 and len(probes) == 1
+                runtime._stores["cost_buffer"].flush()
+                assert cost.spend(runtime.beta, project.id)["total_micros"] == 3000
+            if peer == "upgrade":
+                version[0] = "1.1"
+                now[0] += 299
+                runtime.cost_delta(session, None, 0.001)
+                await sender.flush()
+                assert len(probes) == 1 and not batches
+                now[0] += 2
+                runtime.cost_delta(session, None, 0.001)
+                await sender.flush()
+                assert len(probes) == 2
+                runtime.cost_delta(session, None, 0.001)
+                await sender.flush()
+                assert len(batches) == 1
+            assert sender.lost == sender.dropped == 0
+        finally:
+            await runtime.stop_session_events()
+            runtime.close()
 
 
 @pytest.mark.asyncio
@@ -197,6 +309,20 @@ async def test_receiver_preserves_turn_deduplication_and_cost_day(
             counts = usage.telemetry(runtime.beta, project.id, now=yesterday)
             assert counts["counts"] == {"turn.ended": 1}
 
+            # A second writer can opt out after the sender check has warmed this cache.
+            from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+            assert runtime.session_events_open(project.id)
+            SqlAlchemyFactorySettingsStore(db_uri).update(
+                project.id, actor_user_id=project.user_id, changes={"enabled": False}
+            )
+        if form == "http":
+            with pytest.raises(RuntimeError):
+                await receiver.send(project.id, request)
+        else:
+            await receiver.send(project.id, request)
+        assert buffer.flush() == 0
+
     finally:
         if form == "http":
             await receiver.aclose()
@@ -258,7 +384,7 @@ async def test_private_event_auth_gate_and_validation_grid(
                         headers={} if token is None else {"X-Omnigent-Plane-Token": token},
                     )
                 assert response.status_code == expected
-                assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
+                assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
                 if expected != 200:
                     assert not statements
             response = await client.post(
@@ -283,7 +409,7 @@ async def test_private_event_auth_gate_and_validation_grid(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["timeout", 503, 401, 403, 409, 422, 200])
+@pytest.mark.parametrize("failure", ["timeout", 404, 503, 401, 403, 409, 422, 200])
 async def test_http_batches_are_not_retried(failure: str | int) -> None:
     # Ambiguous acknowledgements must not replay additive cost deltas.
     from omnigent.planes.http_client import HttpSessionEvents
@@ -291,6 +417,8 @@ async def test_http_batches_are_not_retried(failure: str | int) -> None:
     attempts: list[httpx.Request] = []
 
     def server(request: httpx.Request) -> httpx.Response:
+        if request.method == "OPTIONS":
+            return httpx.Response(405, headers={"X-Omnigent-Plane-Api": "1.1"})
         attempts.append(request)
         assert request.extensions["timeout"]["read"] == 2.0
         assert request.headers["X-Databricks-Omnigent-Slice-Key"] == "project"
@@ -374,32 +502,34 @@ async def test_only_enabled_session_plane_starts_injected_sender(
 
     transport = _Transport()
     app = _app(db_uri, tmp_path, features, plane=plane, session_events=transport)
-    async with app.router.lifespan_context(app):
-        assert (app.state.factory._session_event_sender is not None) is (
-            plane == "session" and features == "factory"
-        )
-        if plane == "session" and features == "factory":
-            from omnigent.server import session_hooks
-            from tests.server.helpers import create_test_session
+    for _cycle in range(2):
+        before = len(transport.batches)
+        async with app.router.lifespan_context(app):
+            assert (app.state.factory._session_event_sender is not None) is (
+                plane == "session" and features == "factory"
+            )
+            if plane == "session" and features == "factory":
+                from omnigent.server import session_hooks
+                from tests.server.helpers import create_test_session
 
-            board = _Board(db_uri)
-            try:
-                project = board.project(owner=None)
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app), base_url="http://session"
-                ) as client:
-                    session = await create_test_session(client)
-                    response = await client.patch(
-                        f"/v1/sessions/{session['id']}", json={"project_id": project.id}
-                    )
-                    assert response.status_code == 200
-                    assert session_hooks.flush_session_hooks()
-                    await app.state.factory._session_event_sender.flush()
-                    assert [
-                        (target, event.change)
-                        for target, batch in transport.batches
-                        for event in batch.events
-                        if event.kind == "lifecycle"
-                    ] == [(project.id, "project_changed")]
-            finally:
-                board.factory.close()
+                board = _Board(db_uri)
+                try:
+                    project = board.project(owner=None)
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url="http://session"
+                    ) as client:
+                        session = await create_test_session(client)
+                        response = await client.patch(
+                            f"/v1/sessions/{session['id']}", json={"project_id": project.id}
+                        )
+                        assert response.status_code == 200
+                        assert session_hooks.flush_session_hooks()
+                        await app.state.factory._session_event_sender.flush()
+                        assert [
+                            (target, event.change)
+                            for target, batch in transport.batches[before:]
+                            for event in batch.events
+                            if event.kind == "lifecycle"
+                        ] == [(project.id, "project_changed")]
+                finally:
+                    board.factory.close()

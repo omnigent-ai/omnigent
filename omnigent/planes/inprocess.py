@@ -45,9 +45,15 @@ class InProcessSessionEvents:
     def __init__(self, runtime: "FactoryRuntime") -> None:
         self._runtime = runtime
 
+    def ready(self) -> bool:
+        return True
+
+    async def probe(self, project_id: str) -> None:
+        pass
+
     async def send(self, project_id: str, request: "SessionEventsRequest") -> None:
         with workspace_scope(request.workspace_id):
-            if self._runtime.may_be_enabled():
+            if await asyncio.to_thread(self._runtime.session_events_open, project_id):
                 await asyncio.to_thread(self._send, project_id, request)
 
     def _send(self, project_id: str, request: "SessionEventsRequest") -> None:

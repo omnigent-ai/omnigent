@@ -1124,7 +1124,9 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
             async with HttpSessionEvents(
                 token="plane-token",
-                transport=httpx.MockTransport(lambda _: httpx.Response(503)),
+                transport=httpx.MockTransport(
+                    lambda _: httpx.Response(503, headers={"X-Omnigent-Plane-Api": "1.1"})
+                ),
             ) as client:
                 sender = SessionEventSender(client)
                 sender.enqueue(

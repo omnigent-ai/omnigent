@@ -614,7 +614,11 @@ class FactoryRuntime:
         """
         if not self.may_be_enabled() or self._session_event_sender is not None:
             return
-        sender = SessionEventSender(receiver, enabled=self.session_events_open)
+        from omnigent.planes.inprocess import InProcessSessionEvents
+
+        sender = SessionEventSender(
+            receiver, enabled=self.session_events_open, fallback=InProcessSessionEvents(self)
+        )
         sender.start()
         self._session_event_sender = sender
         with self._lock:
@@ -636,6 +640,8 @@ class FactoryRuntime:
         sender = self._session_event_sender
         if sender is not None and self.session_active(conversation, None):
             assert conversation.project_id is not None
+            if not sender.remote_ready(conversation.project_id):
+                return
             sender.enqueue(
                 conversation.project_id,
                 LifecycleEvent.model_validate({"session_id": conversation.id, "change": change}),
@@ -692,7 +698,7 @@ class FactoryRuntime:
         if (self._cost_callbacks or sender is not None) and self.session_active(
             conversation, owner_id
         ):
-            if sender is not None:
+            if sender is not None and sender.remote_ready(conversation.project_id):
                 if not math.isfinite(delta_usd):
                     return
                 try:
@@ -773,7 +779,7 @@ class FactoryRuntime:
                 and self.session_active(conversation, owner_id)
             ):
                 sender = self._session_event_sender
-                if sender is not None:
+                if sender is not None and sender.remote_ready(conversation.project_id):
                     assert conversation.project_id is not None
                     sender.enqueue(
                         conversation.project_id,
@@ -1674,6 +1680,7 @@ class FactoryRuntime:
         and release the beta store's pool, if opened."""
         if self._session_event_sender is not None:
             self._session_event_sender.close()
+            self._session_event_sender = None
         stop_beta, self._stop_beta_hooks = self._stop_beta_hooks, None
         if stop_beta is not None:
             stop_beta()

@@ -15,6 +15,7 @@ from omnigent.planes.api import (
     PLANE_TOKEN_HEADER,
     PlaneError,
     SessionEventsRequest,
+    SessionEventsUnsupported,
     TurnDeliveryReply,
     TurnDeliveryRequest,
 )
@@ -134,8 +135,43 @@ class HttpSessionEvents:
         )
         self._clock = clock
         self._auth_retry_at = 0.0
+        self._capability = (False, 0.0)
+
+    def ready(self) -> bool:
+        supported, expires = self._capability
+        return supported and self._clock() < expires
+
+    @staticmethod
+    def _minor(response: httpx.Response) -> int | None:
+        major, separator, minor = response.headers.get(PLANE_API_HEADER, "").partition(".")
+        if major == "1" and separator and minor.isdecimal() and len(minor) < 10:
+            return int(minor)
+        return None
+
+    async def probe(self, project_id: str) -> None:
+        if self._clock() < self._capability[1]:
+            return
+        supported = False
+        try:
+            async with asyncio.timeout(2):
+                response = await self._client.options(
+                    f"/internal/v1/projects/{quote(project_id, safe='')}/session-events",
+                    headers={"X-Databricks-Omnigent-Slice-Key": project_id},
+                )
+            minor = self._minor(response)
+            supported = (
+                response.status_code in (200, 204, 405) and minor is not None and minor >= 1
+            )
+        except (httpx.RequestError, TimeoutError):
+            _logger.warning("Session event capability probe failed; keeping local callbacks")
+        if not supported:
+            _logger.warning("Session events are unsupported; keeping local callbacks")
+        self._capability = (supported, self._clock() + 300.0)
 
     async def send(self, project_id: str, request: SessionEventsRequest) -> None:
+        await self.probe(project_id)
+        if not self.ready():
+            raise SessionEventsUnsupported("Session events have not been advertised")
         if self._clock() < self._auth_retry_at:
             raise RuntimeError("Session event delivery is paused after authentication failed")
         async with asyncio.timeout(2):
@@ -147,6 +183,13 @@ class HttpSessionEvents:
         if response.status_code in (401, 403):
             self._auth_retry_at = self._clock() + 60.0
             _logger.error("Plane authentication failed; session events paused for 60 seconds")
+        minor = self._minor(response)
+        if (response.status_code in (404, 405) and response.headers.get(PLANE_API_HEADER)) or (
+            minor is not None and minor < 1
+        ):
+            self._capability = (False, self._clock() + 300.0)
+            _logger.warning("Session events are unsupported; falling back to local callbacks")
+            raise SessionEventsUnsupported("Session event endpoint is unsupported")
         if response.status_code != 200:
             raise RuntimeError(f"Session event batch was refused ({response.status_code})")
 

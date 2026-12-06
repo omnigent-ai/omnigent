@@ -5,7 +5,7 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-PLANE_API_VERSION = "1.0"
+PLANE_API_VERSION = "1.1"
 PLANE_API_HEADER = "X-Omnigent-Plane-Api"
 PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
 
@@ -107,6 +107,18 @@ class SessionEventsRequest(BaseModel):
 class SessionEvents(Protocol):
     """Deliver disposable hints; saved project state supplies eventual recovery."""
 
+    def ready(self) -> bool:
+        """Whether this receiver has advertised support for session events."""
+        ...
+
+    async def probe(self, project_id: str) -> None:
+        """Refresh receiver capabilities without applying events."""
+        ...
+
     async def send(self, project_id: str, request: SessionEventsRequest) -> None:
         """Accept a batch, or raise if the batch was lost."""
         ...
+
+
+class SessionEventsUnsupported(RuntimeError):
+    """The receiver definitively cannot apply this batch; local dispatch is safe."""
