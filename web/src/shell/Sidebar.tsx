@@ -232,7 +232,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/capabilities";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
-import { useBranding, useLogoUrl } from "@/lib/branding";
+import { BrandLogo } from "@/components/BrandLogo";
+import { useBranding } from "@/lib/branding";
 import { relativeTime } from "@/lib/relativeTime";
 import { showToast } from "@/components/ui/toast";
 import { showArchiveUndoToast } from "./archiveUndoToast";
@@ -933,7 +934,6 @@ function SidebarImpl({
 }: SidebarProps) {
   const sidebarData = useSidebarData();
   const branding = useBranding();
-  const sidebarLogoUrl = useLogoUrl("sidebar");
   const serverInfo = useServerInfo();
   // Canvas and Usage: the same gates and destinations for the nav links and ⌘K.
   const navDestinations = useSidebarNavDestinations();
@@ -1654,25 +1654,24 @@ function SidebarImpl({
                 componentId="sidebar.home"
                 className="sidebar-brand rounded-none transition-opacity duration-200 ease-[var(--ease-otto)] hover:opacity-70"
               >
-                {sidebarLogoUrl ? (
-                  <img
-                    src={sidebarLogoUrl}
-                    alt={branding.app_name ?? "Omnigent"}
-                    data-testid="sidebar-logo"
-                    className="h-5 w-auto max-w-40 shrink-0 object-contain"
-                  />
-                ) : branding.app_name ? (
-                  <span className="text-[15px] font-semibold tracking-tight">
-                    {branding.app_name}
-                  </span>
-                ) : (
-                  <img
-                    src={omnigentWordmark}
-                    alt="Omnigent"
-                    data-testid="sidebar-wordmark"
-                    className="h-[15px] w-auto shrink-0 translate-y-px max-md:h-[18px] dark:invert"
-                  />
-                )}
+                <BrandLogo
+                  variant="sidebar"
+                  className="h-5 w-auto max-w-40 shrink-0 object-contain"
+                  fallback={
+                    branding.app_name ? (
+                      <span className="text-[15px] font-semibold tracking-tight">
+                        {branding.app_name}
+                      </span>
+                    ) : (
+                      <img
+                        src={omnigentWordmark}
+                        alt="Omnigent"
+                        data-testid="sidebar-wordmark"
+                        className="h-[15px] w-auto shrink-0 translate-y-px max-md:h-[18px] dark:invert"
+                      />
+                    )
+                  }
+                />
               </Link>
               {isMacElectronShell() && (
                 <SidebarSearchButton

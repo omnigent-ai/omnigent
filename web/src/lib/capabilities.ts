@@ -55,7 +55,7 @@ export interface Branding {
     loading: string | null;
     favicon: string | null;
     /** Optional sidebar brand mark; the app name or wordmark shows when unset. */
-    sidebar?: string | null;
+    sidebar: string | null;
   };
   powered_by: boolean;
 }

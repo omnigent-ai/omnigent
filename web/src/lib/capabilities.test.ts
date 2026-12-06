@@ -541,13 +541,29 @@ describe("resolveServerInfo branding", () => {
       app_name: "Acme Agent",
       heading: "",
       logos: {
-          main: "/logo/main",
-          loading: "/logo/loading",
-          favicon: "/logo/favicon",
-          sidebar: "/logo/sidebar",
-        },
+        main: "/logo/main",
+        loading: "/logo/loading",
+        favicon: "/logo/favicon",
+        sidebar: "/logo/sidebar",
+      },
       powered_by: false,
     });
+  });
+
+  it("keeps a sidebar-only payload and defaults sidebar for older servers", async () => {
+    const sidebarOnly = await probe({ branding: { logos: { sidebar: "/logo/sidebar" } } });
+    expect(sidebarOnly.branding?.logos).toEqual({
+      main: null,
+      loading: null,
+      favicon: null,
+      sidebar: "/logo/sidebar",
+    });
+
+    vi.resetModules();
+    const legacy = await probe({
+      branding: { app_name: "Acme", logos: { main: "/logo/main", loading: null, favicon: null } },
+    });
+    expect(legacy.branding?.logos.sidebar).toBeNull();
   });
 
   it("normalizes an empty or malformed branding payload to null", async () => {
