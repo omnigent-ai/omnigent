@@ -9,7 +9,14 @@ from urllib.parse import quote
 import httpx
 from pydantic import ValidationError
 
-from omnigent.planes.api import PLANE_TOKEN_HEADER, TurnDeliveryReply, TurnDeliveryRequest
+from omnigent.planes.api import (
+    PLANE_API_HEADER,
+    PLANE_API_VERSION,
+    PLANE_TOKEN_HEADER,
+    PlaneError,
+    TurnDeliveryReply,
+    TurnDeliveryRequest,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -48,7 +55,7 @@ class HttpTurnDelivery:
                             f"/internal/v1/sessions/{quote(session_id, safe='')}/turns",
                             json=request.model_dump(),
                         )
-                    except httpx.TransportError:
+                    except httpx.RequestError:
                         if attempt == 0:
                             continue
                         return None
@@ -68,6 +75,22 @@ class HttpTurnDelivery:
                             return None
                         return True
                     if response.status_code in (404, 422):
+                        major, separator, minor = response.headers.get(
+                            PLANE_API_HEADER, ""
+                        ).partition(".")
+                        if (
+                            major != PLANE_API_VERSION.partition(".")[0]
+                            or not separator
+                            or not minor.isdecimal()
+                        ):
+                            return None
+                        try:
+                            error = PlaneError.model_validate(response.json())
+                        except (ValueError, ValidationError):
+                            return None
+                        expected = "gone" if response.status_code == 404 else "invalid"
+                        if error.code != expected:
+                            return None
                         if response.status_code == 422:
                             _logger.error("Turn delivery request was refused as invalid")
                         return False

@@ -79,7 +79,7 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
 
     @app.exception_handler(HTTPException)
     async def missing(_request: Request, exc: HTTPException) -> JSONResponse:
-        return _error(exc.status_code, "gone", "Target not found")
+        return _error(exc.status_code, "not_found", "Plane route not found")
 
     @app.post("/internal/v1/sessions/{session_id}/turns")
     async def turn(session_id: str, body: TurnDeliveryRequest) -> Any:
