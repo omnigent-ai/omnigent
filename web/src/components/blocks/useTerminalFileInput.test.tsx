@@ -284,6 +284,49 @@ describe("useTerminalFileInput with this machine's paths", () => {
     expect(toast.info).toHaveBeenCalledWith("The drop stopped", expect.anything());
   });
 
+  /** Each drop's own answer, released by the test in any order. */
+  function deferredAnswers() {
+    const releases: ((answer: TerminalLocalPathsAnswer) => void)[] = [];
+    vi.mocked(askTerminalLocalPaths).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releases.push(resolve);
+        }),
+    );
+    return (index: number, answer: TerminalLocalPathsAnswer) =>
+      act(async () => releases[index](answer));
+  }
+
+  // Native terminals type drops in the order they land, however long each lookup takes.
+  it("types overlapping drops in the order they landed", async () => {
+    const terminal = boundTerminal();
+    const answer = deferredAnswers();
+    renderLocal(() => terminal.target);
+    const pane = screen.getByTestId("pane");
+
+    fireEvent.drop(pane, { dataTransfer: fileDrag([screenshot()]) });
+    fireEvent.drop(pane, { dataTransfer: fileDrag([screenshot()]) });
+    await answer(1, { kind: "type", input: "/Users/example/second.png " });
+    expect(terminal.typed).toEqual([]);
+    await answer(0, { kind: "type", input: "/Users/example/first.png " });
+
+    expect(terminal.typed).toEqual(["/Users/example/first.png ", "/Users/example/second.png "]);
+  });
+
+  it("types a later drop once an earlier one is refused", async () => {
+    const terminal = boundTerminal();
+    const answer = deferredAnswers();
+    renderLocal(() => terminal.target);
+    const pane = screen.getByTestId("pane");
+
+    fireEvent.drop(pane, { dataTransfer: fileDrag([screenshot()]) });
+    fireEvent.drop(pane, { dataTransfer: fileDrag([screenshot()]) });
+    await answer(1, { kind: "type", input: "/Users/example/second.png " });
+    await answer(0, { kind: "unsafe-name" });
+
+    expect(terminal.typed).toEqual(["/Users/example/second.png "]);
+  });
+
   it("keeps today's notice for a session on another machine", async () => {
     const terminal = boundTerminal("host_remote");
     const answer = deferredAnswer();

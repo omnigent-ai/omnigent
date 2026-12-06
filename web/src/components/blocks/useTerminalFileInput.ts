@@ -11,7 +11,7 @@ import {
   terminalPastedFiles,
   type TerminalFilesNoticeReason,
 } from "@/lib/terminalFileInput";
-import { askTerminalLocalPaths } from "@/lib/terminalLocalPaths";
+import { askTerminalLocalPaths, type TerminalLocalPathsAnswer } from "@/lib/terminalLocalPaths";
 
 /** The terminal a drop is bound to, captured when the drop lands. */
 export interface TerminalDropTarget {
@@ -69,6 +69,8 @@ export function useTerminalFileInput({
   optionsRef.current = { readOnly, noticeId, localPathsAvailable, dropTarget };
   // Drops still waiting on the shell; ended when the terminal unmounts or stops taking files.
   const pendingRef = useRef(new Set<AbortController>());
+  // Each drop settles after the one before it, so overlapping drops type in the order they landed.
+  const lastDropRef = useRef<Promise<void>>(Promise.resolve());
 
   const notify = useCallback((files: readonly File[], reason: TerminalFilesNoticeReason) => {
     const notice = terminalFilesNotice(files, reason);
@@ -93,10 +95,12 @@ export function useTerminalFileInput({
       if (bound === null || droppedOn === null) return notify(files, "unsupported");
       const controller = new AbortController();
       pendingRef.current.add(controller);
-      void askTerminalLocalPaths(files, {
+      const answered = askTerminalLocalPaths(files, {
         sessionHostId: bound.sessionHostId,
         signal: controller.signal,
-      })
+      }).catch((): TerminalLocalPathsAnswer => ({ kind: "failed" }));
+      const settled = lastDropRef.current
+        .then(() => answered)
         .then((answer) => {
           if (controller.signal.aborted) return;
           if (!bound.isCurrent()) return notify(files, "abandoned");
@@ -117,7 +121,10 @@ export function useTerminalFileInput({
               return notify(files, "failed");
           }
         })
+        // A later drop must not wait on one that threw.
+        .catch(() => notify(files, "failed"))
         .finally(() => pendingRef.current.delete(controller));
+      lastDropRef.current = settled;
     },
     [notify],
   );
