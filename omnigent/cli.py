@@ -4713,6 +4713,13 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 
 @cli.group("server", invoke_without_command=True)
 @click.option(
+    "--plane-child",
+    is_flag=True,
+    hidden=True,
+    allow_from_autoenv=False,
+    help="Internal: run a child started by the two-process supervisor.",
+)
+@click.option(
     "--two-process",
     is_flag=True,
     hidden=True,
@@ -4836,6 +4843,7 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 @click.pass_context
 def server(
     ctx: click.Context,
+    plane_child: bool,
     two_process: bool,
     plane: str,
     host: str,
@@ -4894,6 +4902,8 @@ def server(
     """
     if two_process and plane != "all":
         raise click.UsageError("--two-process cannot be combined with a non-all --plane.")
+    if plane_child and (plane == "all" or two_process or background or ctx.invoked_subcommand):
+        raise click.UsageError("--plane-child requires a foreground session or project plane.")
     if plane != "all" and (background or ctx.invoked_subcommand is not None):
         raise click.UsageError("A non-all --plane is supported only for a foreground server.")
 
@@ -4904,7 +4914,9 @@ def server(
 
     from omnigent.planes import supervisor
 
-    supervisor.watch_parent()
+    child_transport = supervisor.consume_child_transport(supervised=plane_child)
+    if child_transport is not None:
+        supervisor.watch_parent(child_transport.parent_fd)
     pair_lease = None
     if two_process and not background:
         from omnigent.host.local_server import _local_data_dir
@@ -4962,8 +4974,8 @@ def server(
     port_source = ctx.get_parameter_source("port")
     port_was_explicit = port_source is click.core.ParameterSource.COMMANDLINE
     listener = None
-    inherited_listener = os.environ.pop(supervisor.PUBLIC_FD, None)
-    supervised_child = supervisor.TOKEN in os.environ and plane != "all"
+    inherited_listener = child_transport.public_fd if child_transport is not None else None
+    supervised_child = plane_child
     if inherited_listener is not None:
         listener = ctx.with_resource(socket.socket(fileno=int(inherited_listener)))
     elif port_was_explicit and not (supervised_child and plane == "project"):
@@ -5483,7 +5495,8 @@ def server(
 
             from omnigent.planes.listeners import serve
 
-            asyncio.run(serve(app, _config, plane, listener))
+            assert child_transport is not None
+            asyncio.run(serve(app, _config, plane, listener, child_transport))
             return
         server_instance = ShutdownSignalingServer(_config)
         if listener is not None:

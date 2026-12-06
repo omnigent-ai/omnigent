@@ -50,7 +50,11 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
     harness_root = tmp_path / "project-harnesses"
     mock_root = tmp_path / "mock"
     mock_root.mkdir()
-    base_env = {key: value for key, value in os.environ.items() if key in {"PATH", "LANG"}}
+    base_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in {"PATH", "LANG", "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP"}
+    }
     server_env = {"OMNIGENT_FEATURES": "factory", "OMNIGENT_RUNNER_ZYGOTE": "0"}
     from tempfile import TemporaryDirectory
 
@@ -173,10 +177,37 @@ def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
 
     with TemporaryDirectory(prefix="plane-pair-") as directory:
         root = Path(directory)
+        observer = root / "observer"
+        observer.mkdir()
+        reports = root / "environment-reports"
+        reports.mkdir()
+        # Observe a real subprocess from inside each plane, without changing server code.
+        (observer / "sitecustomize.py").write_text("""
+import os, subprocess, sys, threading, time
+from pathlib import Path
+if "--plane" in sys.argv:
+    def capture():
+        names = ("OMNIGENT_PLANE_TOKEN", "OMNIGENT_PLANE_INTERNAL_SOCKET",
+                 "OMNIGENT_PLANE_PROJECT_SOCKET")
+        deadline = time.monotonic() + 30
+        while any(name in os.environ for name in names) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        probe = "import json, os; print(json.dumps([k for k in os.environ if k in "
+        probe += repr(names) + "]))"
+        result = subprocess.run([sys.executable, "-S", "-c", probe],
+            capture_output=True, text=True, check=True, timeout=10)
+        report = Path(os.environ["PLANE_ENV_REPORT_DIR"]) / f"{os.getpid()}.json"
+        report.write_text(result.stdout)
+    threading.Thread(target=capture, name="plane-environment-probe", daemon=True).start()
+""")
         record_path = root / "plane-pair.json"
         env = {
             "PATH": os.environ["PATH"],
-            "PYTHONPATH": str(_REPO),
+            "PYTHONPATH": f"{observer}{os.pathsep}{_REPO}",
+            "PLANE_ENV_REPORT_DIR": str(reports),
+            "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP": os.environ.get(
+                "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP", "1"
+            ),
             "OMNIGENT_SERVER_TWO_PROCESS": "1",
             "OMNIGENT_DATA_DIR": directory,
             "OMNIGENT_CONFIG_HOME": str(root / "config"),
@@ -215,22 +246,70 @@ def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
             except psutil.NoSuchProcess:
                 return True
 
+        def remote_runner(url):
+            from websockets.sync.client import connect
+
+            from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+            from omnigent.runner.transports.ws_tunnel.frames import HelloFrame, encode_frame
+
+            token = "remote-token-bound-runner"
+            runner_id = token_bound_runner_id(token)
+            with connect(
+                url.replace("http://", "ws://") + f"/v1/runners/{runner_id}/tunnel",
+                origin=OMNIGENT_INTERNAL_WS_ORIGIN,
+                additional_headers={
+                    RUNNER_TUNNEL_TOKEN_HEADER: token,
+                    "X-Forwarded-For": "10.24.0.1",
+                },
+            ) as tunnel:
+                tunnel.send(
+                    encode_frame(HelloFrame(runner_version="test", frame_protocol_version=1))
+                )
+
+                def registered():
+                    assert tunnel.close_code is None, (
+                        f"remote runner closed: {tunnel.close_code} {tunnel.close_reason}"
+                    )
+                    response = httpx.get(url + "/v1/runners", trust_env=False)
+                    response.raise_for_status()
+                    return any(row["runner_id"] == runner_id for row in response.json()["data"])
+
+                poll_until(registered, timeout_s=15, interval_s=0.1)
+
         try:
             for case in (
                 "inherited-variable",
+                "inherited-transport",
                 "first-start",
+                "remote-runner",
+                "descendant-environment",
                 "background",
                 "reuse",
                 "crash-recovery",
             ):
-                if case == "inherited-variable":
+                if case in {"inherited-variable", "inherited-transport"}:
                     from tests._helpers.live_server import find_free_port
 
                     port = find_free_port()
+                    standalone_env = dict(env)
+                    standalone_args = [*plain_command, "--port", str(port)]
+                    if case == "inherited-transport":
+                        standalone_args += ["--plane", "session"]
+                        standalone_env.update(
+                            {
+                                "OMNIGENT_PLANE_TOKEN": "inherited-private-token",
+                                "OMNIGENT_PLANE_INTERNAL_SOCKET": str(
+                                    root / "unexpected-session.sock"
+                                ),
+                                "OMNIGENT_PLANE_PROJECT_SOCKET": str(
+                                    root / "unexpected-project.sock"
+                                ),
+                            }
+                        )
                     with (tmp_path / "plain.log").open("w") as log:
                         foreground = subprocess.Popen(
-                            [*plain_command, "--port", str(port)],
-                            env=env,
+                            standalone_args,
+                            env=standalone_env,
                             cwd=_REPO,
                             stdout=log,
                             stderr=log,
@@ -249,6 +328,31 @@ def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
 
                     poll_until(plain_ready, timeout_s=90, interval_s=0.1)
                     assert not record_path.exists()
+                    if case == "inherited-transport":
+                        with httpx.Client(
+                            transport=httpx.HTTPTransport(
+                                uds=str(root / "unexpected-session.sock")
+                            ),
+                            base_url="http://session-plane",
+                        ) as private:
+                            with pytest.raises(httpx.ConnectError):
+                                private.post(
+                                    "/internal/v1/sessions/missing/turns",
+                                    json={},
+                                    headers={"X-Omnigent-Plane-Token": "inherited-private-token"},
+                                )
+                        assert not (root / "unexpected-session.sock").exists()
+                        assert (
+                            httpx.post(
+                                f"http://127.0.0.1:{port}/internal/v1/sessions/missing/turns",
+                                json={},
+                                headers={"X-Omnigent-Plane-Token": "inherited-private-token"},
+                                trust_env=False,
+                            ).status_code
+                            == 404
+                        )
+                    else:
+                        remote_runner(f"http://127.0.0.1:{port}")
                     assert psutil.Process(foreground.pid).children(recursive=True) == []
                     foreground.terminate()
                     foreground.wait(timeout=30)
@@ -264,7 +368,20 @@ def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
                 elif case == "background":
                     foreground.terminate()
                     foreground.wait(timeout=30)
+                    env["OMNIGENT_RUNNER_TUNNEL_TOKEN"] = "configured-local-runner-token"
                     record = background()
+                elif case == "remote-runner":
+                    assert "OMNIGENT_RUNNER_TUNNEL_TOKEN" not in env
+                    remote_runner(record["url"])
+                    continue
+                elif case == "descendant-environment":
+                    for child in record["children"]:
+                        report = reports / f"{child['pid']}.json"
+                        poll_until(report.exists, timeout_s=45, interval_s=0.1)
+                        assert json.loads(report.read_text()) == [], (
+                            "descendant inherited private plane transport"
+                        )
+                    continue
                 elif case == "reuse":
                     before = record["parent"]
                     record = background()
@@ -298,10 +415,14 @@ def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
                     child_envs[0]["OMNIGENT_PLANE_TOKEN"] == child_envs[1]["OMNIGENT_PLANE_TOKEN"]
                 )
                 assert len(bytes.fromhex(child_envs[0]["OMNIGENT_PLANE_TOKEN"])) == 32
-                assert (
-                    child_envs[0]["OMNIGENT_RUNNER_TUNNEL_TOKEN"]
-                    == child_envs[1]["OMNIGENT_RUNNER_TUNNEL_TOKEN"]
+                assert child_envs[0].get("OMNIGENT_RUNNER_TUNNEL_TOKEN") == child_envs[1].get(
+                    "OMNIGENT_RUNNER_TUNNEL_TOKEN"
                 )
+                if "OMNIGENT_RUNNER_TUNNEL_TOKEN" in env:
+                    assert (
+                        child_envs[0]["OMNIGENT_RUNNER_TUNNEL_TOKEN"]
+                        == env["OMNIGENT_RUNNER_TUNNEL_TOKEN"]
+                    )
                 for name in ("plane-session.sock", "plane-project.sock"):
                     assert stat.S_IMODE((root / name).stat().st_mode) == 0o600
                 with httpx.Client(base_url=record["url"], trust_env=False) as client:

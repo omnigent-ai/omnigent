@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,38 @@ TOKEN = "OMNIGENT_PLANE_TOKEN"
 INTERNAL_SOCKET = "OMNIGENT_PLANE_INTERNAL_SOCKET"
 PROJECT_SOCKET = "OMNIGENT_PLANE_PROJECT_SOCKET"
 PUBLIC_FD = "OMNIGENT_PLANE_PUBLIC_FD"
+
+
+@dataclass(frozen=True)
+class ChildTransport:
+    """Private startup values consumed only for an explicitly supervised child."""
+
+    token: str
+    internal_socket: str
+    project_socket: str
+    parent_fd: int
+    public_fd: int | None
+
+
+def consume_child_transport(*, supervised: bool) -> ChildTransport | None:
+    """Remove private startup values before application code can spawn descendants."""
+    values = {
+        key: os.environ.pop(key, None)
+        for key in (TOKEN, INTERNAL_SOCKET, PROJECT_SOCKET, PARENT_FD, PUBLIC_FD)
+    }
+    if not supervised:
+        return None
+    token, internal, project, parent, public = (
+        values[key] for key in (TOKEN, INTERNAL_SOCKET, PROJECT_SOCKET, PARENT_FD, PUBLIC_FD)
+    )
+    if not token or not internal or not project or parent is None:
+        raise click.UsageError("--plane-child requires private supervisor startup values.")
+    try:
+        return ChildTransport(
+            token, internal, project, int(parent), int(public) if public is not None else None
+        )
+    except ValueError:
+        raise click.UsageError("Invalid supervisor file descriptor.") from None
 
 
 def _process(entry: dict[str, Any]) -> psutil.Process | None:
@@ -146,12 +179,8 @@ class PairLease:
             self._lock.close()
 
 
-def watch_parent() -> None:
+def watch_parent(descriptor: int) -> None:
     """A pipe closes even after SIGKILL, so children cannot outlive their supervisor."""
-    raw = os.environ.pop(PARENT_FD, None)
-    if raw is None:
-        return
-    descriptor = int(raw)
 
     def watch() -> None:
         try:
@@ -204,8 +233,6 @@ def run_pair(
     env = {
         **os.environ,
         TOKEN: secrets.token_hex(32),
-        "OMNIGENT_RUNNER_TUNNEL_TOKEN": os.environ.get("OMNIGENT_RUNNER_TUNNEL_TOKEN")
-        or secrets.token_hex(32),
         INTERNAL_SOCKET: str(lease.root / "plane-session.sock"),
         PROJECT_SOCKET: str(lease.root / "plane-project.sock"),
         PARENT_FD: str(read_fd),
@@ -220,7 +247,7 @@ def run_pair(
             if plane == "session" and listener is not None:
                 descriptors.append(listener.fileno())
                 child_env[PUBLIC_FD] = str(listener.fileno())
-            child_args = [*arguments, "--plane", plane]
+            child_args = [*arguments, "--plane", plane, "--plane-child"]
             if plane == "project":
                 # Agent installation belongs to session; project is read-only.
                 while "--agent" in child_args:

@@ -16,7 +16,7 @@ import uvicorn
 
 from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 from omnigent.planes.http_client import HttpTurnDelivery
-from omnigent.planes.supervisor import INTERNAL_SOCKET, PROJECT_SOCKET, TOKEN
+from omnigent.planes.supervisor import ChildTransport
 from omnigent.server.graceful_shutdown import ShutdownSignalingServer
 
 
@@ -38,7 +38,11 @@ class _Server(ShutdownSignalingServer):
 
 
 async def serve(
-    app: Any, config: uvicorn.Config, plane: str, listener: socket.socket | None
+    app: Any,
+    config: uvicorn.Config,
+    plane: str,
+    listener: socket.socket | None,
+    transport: ChildTransport,
 ) -> None:
     delivery = None
     servers: list[tuple[_Server, list[socket.socket] | None]] = []
@@ -52,11 +56,11 @@ async def serve(
                 base_path=os.environ.get("OMNIGENT_WEB_BASE_PATH", "").rstrip("/"),
             )
             delivery = HttpTurnDelivery(
-                token=os.environ[TOKEN],
-                transport=httpx.AsyncHTTPTransport(uds=os.environ[INTERNAL_SOCKET]),
+                token=transport.token,
+                transport=httpx.AsyncHTTPTransport(uds=transport.internal_socket),
             )
             app.state.turn_delivery = delivery
-            public_socket = stack.enter_context(unix_listener(os.environ[PROJECT_SOCKET]))
+            public_socket = stack.enter_context(unix_listener(transport.project_socket))
             servers.append((_Server(config), [public_socket]))
         else:
             from omnigent.planes.forwarding import ProjectForwarder
@@ -64,11 +68,11 @@ async def serve(
             app.add_middleware(
                 ProjectForwarder,
                 routes=app.state.project_served_routes,
-                socket_path=os.environ[PROJECT_SOCKET],
+                socket_path=transport.project_socket,
                 base_path=os.environ.get("OMNIGENT_WEB_BASE_PATH", "").rstrip("/"),
             )
-            internal = create_session_plane_app(app, auth=SharedTokenAuth(os.environ[TOKEN]))
-            internal_socket = stack.enter_context(unix_listener(os.environ[INTERNAL_SOCKET]))
+            internal = create_session_plane_app(app, auth=SharedTokenAuth(transport.token))
+            internal_socket = stack.enter_context(unix_listener(transport.internal_socket))
             private_config = uvicorn.Config(internal, lifespan="off", log_config=None)
             servers.extend(
                 [
