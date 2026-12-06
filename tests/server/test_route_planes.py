@@ -11,7 +11,6 @@ from omnigent.planes.routes import (
     SHARED_ROUTES,
     record_route_planes,
     route_identity,
-    target_route_planes,
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as app_module
@@ -40,6 +39,79 @@ from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSetting
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.stores.space_store.local import LocalSpaceStore
+
+# Pin the project API surface independently of the classifier’s prefix rules.
+PROJECT_PATHS = frozenset(
+    {
+        "/v1/factory/shared-projects",
+        "/v1/factory/shared-with-me",
+        "/v1/projects",
+        "/v1/projects/order",
+        "/v1/projects/{project_id}",
+        "/v1/projects/{project_id}/agents",
+        "/v1/projects/{project_id}/agents/fork",
+        "/v1/projects/{project_id}/agents/{agent_id}/promote",
+        "/v1/projects/{project_id}/board-reads/audit",
+        "/v1/projects/{project_id}/board-reads/stages",
+        "/v1/projects/{project_id}/board-reads/tickets",
+        "/v1/projects/{project_id}/board-reads/tickets/{ticket_id}",
+        "/v1/projects/{project_id}/board-reads/tickets/{ticket_id}/comments",
+        "/v1/projects/{project_id}/factory",
+        "/v1/projects/{project_id}/factory/beta/line-stats",
+        "/v1/projects/{project_id}/factory/beta/merged-prs",
+        "/v1/projects/{project_id}/factory/beta/merged-prs/refresh",
+        "/v1/projects/{project_id}/factory/beta/spend",
+        "/v1/projects/{project_id}/factory/mandate-proposals",
+        "/v1/projects/{project_id}/factory/mandate-proposals/{proposal_id}/accept",
+        "/v1/projects/{project_id}/factory/mandate-proposals/{proposal_id}/dismiss",
+        "/v1/projects/{project_id}/factory/reviewer",
+        "/v1/projects/{project_id}/factory/router",
+        "/v1/projects/{project_id}/factory/settings",
+        "/v1/projects/{project_id}/factory/shares",
+        "/v1/projects/{project_id}/factory/shares/{user_id}",
+        "/v1/projects/{project_id}/factory/stages",
+        "/v1/projects/{project_id}/files",
+        "/v1/projects/{project_id}/files/folders",
+        "/v1/projects/{project_id}/files/{file_id}",
+        "/v1/projects/{project_id}/files/{file_id}/comments",
+        "/v1/projects/{project_id}/files/{file_id}/comments/{comment_id}",
+        "/v1/projects/{project_id}/files/{file_id}/content",
+        "/v1/projects/{project_id}/identities",
+        "/v1/projects/{project_id}/identities/{identity_id}",
+        "/v1/projects/{project_id}/identities/{identity_id}/restore",
+        "/v1/projects/{project_id}/identities/{identity_id}/retire",
+        "/v1/projects/{project_id}/identities/{identity_id}/session",
+        "/v1/projects/{project_id}/kpis",
+        "/v1/projects/{project_id}/kpis/revisions",
+        "/v1/projects/{project_id}/memory/entries",
+        "/v1/projects/{project_id}/memory/entry",
+        "/v1/projects/{project_id}/memory/search",
+        "/v1/projects/{project_id}/read-state",
+        "/v1/projects/{project_id}/slack/audit",
+        "/v1/projects/{project_id}/slack/links",
+        "/v1/projects/{project_id}/slack/links/{binding_id}",
+        "/v1/projects/{project_id}/slack/links/{binding_id}/manager",
+        "/v1/projects/{project_id}/telemetry",
+        "/v1/projects/{project_id}/tickets",
+        "/v1/projects/{project_id}/tickets/counts",
+        "/v1/projects/{project_id}/tickets/intake",
+        "/v1/projects/{project_id}/tickets/intake/audit",
+        "/v1/projects/{project_id}/tickets/lanes",
+        "/v1/projects/{project_id}/tickets/search",
+        "/v1/projects/{project_id}/tickets/summary",
+        "/v1/projects/{project_id}/tickets/{ticket_id}",
+        "/v1/projects/{project_id}/tickets/{ticket_id}/attachments",
+        "/v1/projects/{project_id}/tickets/{ticket_id}/comments",
+        "/v1/projects/{project_id}/tickets/{ticket_id}/events",
+        "/v1/projects/{project_id}/tickets/{ticket_id}/pull-requests",
+        "/v1/projects/{project_id}/tickets/{ticket_id}/pull-requests/status",
+        "/v1/projects/{project_id}/tickets/{ticket_id}/related",
+        "/v1/projects/{project_id}/tickets/{ticket_id}/seen",
+        "/v1/projects/{project_id}/tickets/{ticket_id}/sessions",
+        "/v1/projects/{project_id}/tickets/{ticket_id}/sessions/{session_id}",
+        "/v1/projects/{project_id}/tickets:delete-all",
+    }
+)
 
 
 def _build_route_app(db_uri: str, root: Path, source: str):
@@ -114,7 +186,7 @@ def _build_route_app(db_uri: str, root: Path, source: str):
 
 @pytest.mark.parametrize("source", ["accounts", "oidc"])
 @pytest.mark.parametrize("web_ui", [False, True], ids=["api-only", "built-ui"])
-def test_every_public_route_has_exactly_one_plane(
+def test_project_routes_across_optional_routers(
     db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, web_ui: bool
 ) -> None:
     # Optional stores, auth alternatives and SPA mounts hide gaps from a default-app review.
@@ -133,12 +205,35 @@ def test_every_public_route_has_exactly_one_plane(
             entry.methods and entry.target in ("session", "project", "shared")
             for entry in recorded
         )
-        targets = target_route_planes()
-        assert {key for key, value in targets.items() if value == "project"} >= PROJECT_SERVED_NOW
+        assert {entry.path for entry in recorded if entry.target == "project"} == PROJECT_PATHS
+        assert {
+            route_identity(entry.route) for entry in recorded if entry.target == "project"
+        } >= PROJECT_SERVED_NOW
         assert {
             route_identity(entry.route) for entry in recorded if entry.target == "shared"
         } == set(SHARED_ROUTES)
         assert any("WEBSOCKET" in entry.methods for entry in recorded)
         assert any("MOUNT" in entry.methods for entry in recorded) is web_ui
+
+        # New routes use URL ownership even when the endpoint has no recorded identity.
+        future_targets = {
+            "/v1/projects/new-route": "project",
+            "/v1/factory/new-route": "project",
+            "/v1/projectsx/new-route": "session",
+            "/v1/factoryx/new-route": "session",
+            "/v1/new-route": "session",
+            "/health/details": "session",
+        }
+
+        def future_route():
+            return {"status": "ok"}
+
+        for path in future_targets:
+            app.add_api_route(path, future_route, methods=["GET"])
+        assert {
+            entry.path: entry.target
+            for entry in record_route_planes(app.routes)
+            if entry.path in future_targets
+        } == future_targets
     finally:
         app.state.factory.close()
