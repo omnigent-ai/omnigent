@@ -95,6 +95,22 @@ class ScheduledTaskStore(ABC):
             e.g. ``"sqlite:///chat.db"`` for SQLAlchemy.
         """
         self.storage_location = storage_location
+        self.configure_startup_retry()
+
+    def configure_startup_retry(
+        self, *, failure_limit: int = 5, initial_seconds: int = 60, max_seconds: int = 3600
+    ) -> None:
+        """Bound automatic sandbox startup retries; manual runs remain available."""
+        if not 1 <= failure_limit <= 100 or not 0 < initial_seconds <= max_seconds:
+            raise ValueError("Invalid sandbox startup retry limits")
+        self._startup_failure_limit = failure_limit
+        self._startup_initial_seconds = initial_seconds
+        self._startup_max_seconds = max_seconds
+
+    def admit_scheduled_startup(self, task: ScheduledTask, *, now: int) -> bool:
+        """Whether a legacy scheduled fire may start; storage backends can defer or pause it."""
+        del task, now
+        return True
 
     # ── Scheduled tasks ──────────────────────────────────────────
 
