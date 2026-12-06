@@ -2383,18 +2383,23 @@ async def prepare_private_manager_session(
         raise OmnigentError("Start the Lead, then Repair the manager", code=ErrorCode.CONFLICT)
     try:
         task = await _resolve_effective_task(deps, task)
+        problem = await _validate_fire_session_inputs(
+            deps, task, validate_workspace=task.execution_target == "connected_host"
+        )
+        if problem is not None:
+            raise OmnigentError(problem[0], code=problem[1])
+        conv = await _create_session(
+            deps, task, labels={**_session_labels(task), **labels}, workflow=None
+        )
     except _CannotLaunchScheduledFire as error:
         if error.error_code in ("no_online_host", "host_registry_unavailable", "host_offline"):
             raise ManagerHostUnavailableError() from error
-        raise OmnigentError(str(error), code=ErrorCode.CONFLICT) from error
-    problem = await _validate_fire_session_inputs(
-        deps, task, validate_workspace=task.execution_target == "connected_host"
-    )
-    if problem is not None:
-        raise OmnigentError(problem[0], code=problem[1])
-    conv = await _create_session(
-        deps, task, labels={**_session_labels(task), **labels}, workflow=None
-    )
+        code = (
+            ErrorCode.INVALID_INPUT
+            if error.error_code == "worktree_create_failed"
+            else ErrorCode.CONFLICT
+        )
+        raise OmnigentError(str(error), code=code) from error
     try:
         await _grant_owner(deps, task, conv.id)
     except BaseException:

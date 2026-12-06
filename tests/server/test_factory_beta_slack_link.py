@@ -700,7 +700,7 @@ async def test_manager_drift_is_visible_and_repairable(
         task = tasks.get(task_id)
         tasks.update(task_id, prompt=task.prompt.replace(CHANNEL, "C0OTHER"))
         if drift == "scope-no-discovery":
-            # Picker changes must not block in-place repair; this escaped the route grid.
+            # Picker changes must not block repair of a usable continuation.
             kept_agent, kept_session = task.agent_id, task.session_id
             app.state.picker_curation = replace(
                 app.state.picker_curation,
@@ -1363,7 +1363,7 @@ def _mount_automations(app: FastAPI) -> None:
 async def test_owner_pause_wins_during_repair(
     make: Any, monkeypatch: pytest.MonkeyPatch, owner_action: str
 ) -> None:
-    """A real owner action during replacement must survive; same-value pauses escaped review."""
+    """Owner pause, reset, or edit during replacement must survive attachment."""
     import asyncio
 
     from omnigent.server.routes import _workspace_validation
@@ -1512,6 +1512,70 @@ async def test_automation_reset_prepares_private_session_before_swap(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["reset-bad-ref", "reset-host-unavailable", "repair-bad-ref"])
+async def test_manager_preparation_worktree_failure_is_a_client_error(
+    make: Any, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Host refusals after validation must preserve the task without leaking a continuation."""
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    binding = (await _link(client, project)).json()
+    tasks = app.state.scheduled_task_store
+    task_id = binding["manager_task_id"]
+    if case == "repair-bad-ref":
+        tasks.update(task_id, session_id=None, workspace="/repo", base_branch="missing-ref")
+    original = tasks.get(task_id)
+    conversations = app.state.factory.conversation_store
+    before = {row.id for row in conversations.list_conversations(limit=100).data}
+    registry = app.state.host_registry
+    connection = SimpleNamespace(
+        host_id=original.host_id,
+        registered_with_managed_token=False,
+        hello=SimpleNamespace(capabilities=[]),
+        pending_create_worktrees={},
+    )
+    monkeypatch.setattr(
+        registry, "get", lambda host: connection if host == original.host_id else None
+    )
+
+    def host_reply(conn: Any, frame: str) -> None:
+        request = json.loads(frame)
+        assert request["kind"] == "host.create_worktree"
+        assert request["base_branch"] == "missing-ref"
+        future = conn.pending_create_worktrees[request["request_id"]]
+        if case == "reset-host-unavailable":
+            future.set_exception(ConnectionError("Host disconnected"))
+        else:
+            future.set_result({"status": "error", "error": "Unknown base ref: missing-ref"})
+
+    monkeypatch.setattr(registry, "send_text", host_reply, raising=False)
+    # Keep the HTTP boundary so an untyped launch exception is observed as a 500.
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+        headers={"X-Forwarded-Email": ALICE},
+    ) as requests:
+        if case.startswith("reset"):
+            response = await requests.patch(
+                f"/v1/scheduled-tasks/{task_id}",
+                json={"session_id": None, "workspace": "/repo", "base_branch": "missing-ref"},
+            )
+        else:
+            response = await requests.post(f"{_links(project)}/{binding['id']}/repair")
+    assert response.status_code == (409 if case == "reset-host-unavailable" else 400), (
+        response.text
+    )
+    error = response.json()["error"]
+    assert error["code"] == ("conflict" if case == "reset-host-unavailable" else "invalid_input")
+    assert ("Connect a host" if case == "reset-host-unavailable" else "missing-ref") in error[
+        "message"
+    ]
+    assert tasks.get(task_id) == original
+    assert {row.id for row in conversations.list_conversations(limit=100).data} == before
+    assert connection.pending_create_worktrees == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "operation",
     [
@@ -1563,7 +1627,7 @@ async def test_old_executor_reuses_provisioned_private_manager(
     launched, made_public = [], []
 
     async def old_public_grant(deps: Any, current: Any, conversation_id: str) -> None:
-        # Before this PR, default-public=all applied even to Factory targets.
+        # An older executor grants default-public access even to Factory targets.
         made_public.append(conversation_id)
         deps.permission_store.ensure_user(RESERVED_USER_PUBLIC)
         deps.permission_store.grant(RESERVED_USER_PUBLIC, conversation_id, LEVEL_READ)
