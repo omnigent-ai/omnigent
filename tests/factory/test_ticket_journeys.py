@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from omnigent.factory import ticket_store, tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -597,22 +598,39 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
     )
     headers = {**AS_ALICE, **({header: "present"} if header else {})}
     listeners, allowed = len(runtime._ticket_listeners), header is None
+    watch = {
+        "type": "watch",
+        "session_ids": [],
+        "tickets": [{"project_id": project, "ticket_id": ticket.id}],
+    }
+    with recorded_statements(db_uri) as statements:
+        if allowed:
+            with TestClient(app).websocket_connect(
+                "/v1/factory/updates", headers=headers
+            ) as socket:
+                socket.send_json(watch)
+                socket.send_json({"type": "watch", "session_ids": []})
+                snapshots, deadline = 0, time.monotonic() + 5
+                while snapshots < 2:
+                    snapshots += receive_json_before(socket, deadline)["type"] == "snapshot"
+                assert len(runtime._ticket_listeners) == listeners + 1
+        else:
+            with pytest.raises(WebSocketDisconnect) as rejected:
+                with TestClient(app).websocket_connect("/v1/factory/updates", headers=headers):
+                    pytest.fail("Agent requests must be rejected before accepting the socket")
+            assert rejected.value.code == 1008
+        assert any("FROM project_tickets" in sql for sql in statements) is allowed
+    assert len(runtime._ticket_listeners) == listeners
+    # Old ticket watch fields must not disrupt ordinary session snapshots or read Factory data.
     with TestClient(app).websocket_connect("/v1/sessions/updates", headers=headers) as socket:
         with recorded_statements(db_uri) as statements:
-            socket.send_json(
-                {
-                    "type": "watch",
-                    "session_ids": [],
-                    "tickets": [{"project_id": project, "ticket_id": ticket.id}],
-                }
-            )
-            socket.send_json({"type": "watch", "session_ids": []})
-            snapshots, deadline = 0, time.monotonic() + 5
-            while snapshots < 2:
-                snapshots += receive_json_before(socket, deadline)["type"] == "snapshot"
-            assert len(runtime._ticket_listeners) == listeners + int(allowed)
-            assert any("FROM project_tickets" in sql for sql in statements) is allowed
-    assert len(runtime._ticket_listeners) == listeners
+            socket.send_json(watch)
+            assert receive_json_before(socket, time.monotonic() + 5) == {
+                "type": "snapshot",
+                "items": [],
+            }
+            assert len(runtime._ticket_listeners) == listeners
+        assert not any("FROM project_tickets" in sql for sql in statements)
 
 
 async def test_cleanup_request_stops_at_its_batch_cap(

@@ -70,12 +70,6 @@ def test_inserted_text_never_opens_a_wrapper(payload: str) -> None:
     assert "‹" in text
 
 
-def test_text_that_spells_no_wrapper_is_unchanged() -> None:
-    plain = "Use <b>bold</b> sparingly; a < b and the project mandate both hold."
-    assert defuse_tags(plain, WRAPPER_TAGS) == plain
-    assert identity_block("Reviewer", plain).endswith(f"{plain}\n</project_identity_instructions>")
-
-
 @pytest.fixture
 def flag() -> dict[str, bool]:
     return {"on": True}

@@ -1070,7 +1070,7 @@ async def test_an_author_who_lost_access_has_the_event_skipped(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery", ["startup", "idle"])
+@pytest.mark.parametrize("recovery", ["startup", "idle", "lost-session-batch"])
 async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, recovery: str
 ) -> None:
@@ -1107,13 +1107,42 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
     monkeypatch.setattr(receiver, "run_pass", scan)
     try:
-        if recovery == "idle":
+        if recovery != "startup":
             receiver.start(turn_end_enabled=lambda: True)
             await asyncio.wait_for(scanned.wait(), 2)
         board.comment(project, ticket, "Please continue")
         assert await writer.run_pass()
         assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
         assert lead not in board.sent.to()
+        if recovery == "lost-session-batch":
+            # A failed HTTP hint must leave durable work for the receiver's slow poll.
+            import httpx
+
+            from omnigent.planes.api import TurnEndedEvent
+            from omnigent.planes.http_client import HttpSessionEvents
+            from omnigent.planes.session_events import SessionEventSender
+
+            async with HttpSessionEvents(
+                token="plane-token",
+                transport=httpx.MockTransport(
+                    lambda request: httpx.Response(
+                        405 if request.method == "OPTIONS" else 503,
+                        headers={"X-Omnigent-Plane-Api": "1.1"},
+                    )
+                ),
+            ) as client:
+                sender = SessionEventSender(client)
+                sender.enqueue(
+                    project.id,
+                    TurnEndedEvent(
+                        session_id=responder,
+                        owner_id=OWNER,
+                        status="completed",
+                        at=int(time.time()),
+                    ),
+                )
+                await sender.flush()
+                assert sender.lost == 1
         allow_recovery.set()
         if recovery == "startup":
             receiver.start(turn_end_enabled=lambda: True)

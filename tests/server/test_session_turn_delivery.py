@@ -10,7 +10,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Awaitable, Iterator, Sequence
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -35,6 +35,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.test_factory_lifecycle import client_for as client_for
@@ -416,7 +417,7 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
         reads += 1
         if reads == 2:
             loop.call_soon_threadsafe(read_ready.set)
-            assert release_read.wait(10), "The final read was not released"
+            assert release_read.wait(budget(10)), "The final read was not released"
         return items
 
     async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
@@ -429,12 +430,18 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
     assert await inputs.deliver_pending(app, session.id)
     drain = next(iter(inputs._drains.values()))[0]
     drains = {drain}
+
+    async def wait_for(awaitable: Awaitable[Any], description: str) -> Any:
+        try:
+            async with asyncio.timeout(budget(5)):
+                return await awaitable
+        except TimeoutError as error:
+            raise AssertionError(f"Timed out waiting for {description}") from error
+
     try:
-        async with asyncio.timeout(5):
-            await read_ready.wait()
+        await wait_for(read_ready.wait(), "the drain's final database read")
         if action == "shutdown":
-            async with asyncio.timeout(5):
-                await inputs.shutdown()
+            await wait_for(inputs.shutdown(), "shutdown to join the paused drain")
             assert drain.done()
         else:
             assert await deliver_turn(
@@ -442,15 +449,21 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
             )
             drains.update(task for task, _wake in inputs._drains.values())
             release_read.set()
-            async with asyncio.timeout(5):
-                await asyncio.gather(*drains)
+            await wait_for(asyncio.gather(*drains), "the late turn's drains to finish")
             assert sent == ["Two"]
             assert conversations.list_pending_inputs(session.id) == []
     finally:
+        original_error = sys.exception()
         release_read.set()
-        async with asyncio.timeout(5):
-            await inputs.shutdown()
-            await asyncio.gather(*drains, return_exceptions=True)
+        try:
+            async with asyncio.timeout(budget(5)):
+                await inputs.shutdown()
+                await asyncio.gather(*drains, return_exceptions=True)
+        except TimeoutError as error:
+            message = "Timed out waiting for cleanup to stop the drain tasks"
+            if original_error is None:
+                raise AssertionError(message) from error
+            original_error.add_note(message)
 
 
 @pytest.mark.asyncio
