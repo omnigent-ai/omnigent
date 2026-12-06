@@ -18,11 +18,34 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.session_pull_request_store import (
     FetchedState,
     PullRequestReport,
     SessionPullRequestStore,
 )
+
+
+@contextmanager
+def opt_in_runtime(
+    db_uri: str, project: str, store: SqlAlchemyBetaFactoryStore
+) -> Iterator[FactoryRuntime]:
+    """Create an opted-in beta project for tests that explicitly request a runtime."""
+    SqlAlchemyProjectStore(db_uri).create(project, "Beta metrics", None)
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: True,
+        access_provider=DefaultProjectAccessProvider(),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+    )
+    try:
+        factory.settings.update(project, actor_user_id=None, changes={"enabled": True})
+        factory._stores["beta"] = store
+        yield factory
+    finally:
+        factory.close()
 
 
 class FakeClock:

@@ -168,6 +168,14 @@ class BetaStoreError(ValueError):
     """A beta read or write the store refuses."""
 
 
+class BetaUnreadableDocumentError(BetaStoreError):
+    """A present document cannot be decoded safely."""
+
+
+class BetaKpiDefinitionsUnreadableError(BetaStoreError):
+    """An unreadable KPI head prevents a safe append."""
+
+
 class BetaRevisionConflictError(BetaStoreError):
     """A revision changed since the caller read it."""
 
@@ -901,11 +909,12 @@ class SqlAlchemyBetaFactoryStore:
                 doc = self._doc(project, "kpi_head", row)
                 if (
                     doc is None
-                    or doc.payload.get("v") != 1
+                    or type(doc.payload.get("v")) is not int
+                    or doc.payload["v"] != 1
                     or type(doc.payload.get("revision")) is not int
                     or not 1 <= doc.payload["revision"] < 10**18
                 ):
-                    raise BetaStoreError("The KPI head cannot be read safely")
+                    raise BetaKpiDefinitionsUnreadableError("The KPI head cannot be read safely")
                 revision = doc.payload["revision"]
             if base_revision is not None and base_revision != revision:
                 raise BetaRevisionConflictError("The KPIs changed; read them before saving again")
@@ -964,9 +973,12 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("append_kpi_revision", write)
 
-    def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
+    def get_doc(
+        self, project_id: str, kind: str, key: str, *, require_readable: bool = False
+    ) -> Doc | None:
         """The document, or ``None`` when missing, permanently damaged or gated off.
 
+        :param require_readable: Refuse a present damaged document instead of returning ``None``.
         :raises EnvelopeCipherUnavailableError: A temporary cipher outage prevents the read.
         """
         project = _project(project_id)
@@ -974,9 +986,11 @@ class SqlAlchemyBetaFactoryStore:
         _key(spec, key)
         if not self._gate(project):
             return None
-        return self.get_doc_after_gate(project, kind, key)
+        return self.get_doc_after_gate(project, kind, key, require_readable=require_readable)
 
-    def get_doc_after_gate(self, project_id: str, kind: str, key: str) -> Doc | None:
+    def get_doc_after_gate(
+        self, project_id: str, kind: str, key: str, *, require_readable: bool = False
+    ) -> Doc | None:
         """Read one primary key after the caller has freshly checked availability.
 
         Forwarding checks core opt-in before these reads and resolves the router
@@ -990,7 +1004,10 @@ class SqlAlchemyBetaFactoryStore:
         )
         with self._session("select_doc") as session:
             row = session.execute(stmt).first()
-        return self._doc(project, kind, row) if row is not None else None
+        doc = self._doc(project, kind, row) if row is not None else None
+        if row is not None and doc is None and require_readable:
+            raise BetaUnreadableDocumentError("The document cannot be read safely")
+        return doc
 
     def get_docs(self, project_id: str, kind: str, keys: Sequence[str]) -> dict[str, Doc]:
         """Read at most one page of exact keys in one query and cipher call.
@@ -998,13 +1015,20 @@ class SqlAlchemyBetaFactoryStore:
         Missing and permanently damaged documents are omitted. A temporary
         cipher outage raises, just as it does for :meth:`get_doc`.
         """
+        return {doc.key: doc for doc in self.get_docs_page(project_id, kind, keys).items}
+
+    def get_docs_page(self, project_id: str, kind: str, keys: Sequence[str]) -> Page[Doc]:
+        """Read exact keys in one query and cipher call, counting present damaged rows.
+
+        Missing keys are absent from both ``items`` and ``raw_keys``. Cipher outages raise.
+        """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         if len(keys) > PAGE_MAX:
             raise BetaStoreError(f"At most {PAGE_MAX} document keys may be read together")
         raw_keys = list(dict.fromkeys(_key(spec, key) for key in keys))
         if not raw_keys or not self._gate(project):
-            return {}
+            return Page([])
         workspace = current_workspace_id()
         stmt = (
             select(*_DOC_COLUMNS)
@@ -1021,11 +1045,16 @@ class SqlAlchemyBetaFactoryStore:
         with self._session("get_docs") as session:
             rows = list(session.execute(stmt))
         payloads = _open_page(workspace, [row[1] for row in rows])
-        return {
-            doc.key: doc
+        docs = [
+            doc
             for row, payload in zip(rows, payloads, strict=True)
             if (doc := self._doc(project, kind, row, payload)) is not None
-        }
+        ]
+        return Page(
+            docs,
+            unreadable=len(rows) - len(docs),
+            raw_keys=tuple(row.doc_key for row in rows),
+        )
 
     def list_docs(
         self,
