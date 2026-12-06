@@ -6,6 +6,8 @@ import { ApiError } from "@/lib/sessionsApi";
 import {
   createSpaceFromTemplate,
   createSpaceRevision,
+  getSpaceRevision,
+  getSpaceTemplate,
   listSpaceTemplateShares,
   SpaceApiError,
   getSpace,
@@ -378,5 +380,86 @@ describe("space templates", () => {
     expect(await listSpaceTemplateShares()).toEqual([
       { id: "t", name: "T", owner_email: "amy@example.com" },
     ]);
+  });
+});
+
+describe("a template draft", () => {
+  it("reads the pending revision the server names, and none from an older server", async () => {
+    fetchMock.mockResolvedValueOnce(json({ ...WIRE_SPACE, pending_revision_id: "rev-2" }));
+    expect((await getSpace("app-1")).pending_revision_id).toBe("rev-2");
+
+    fetchMock.mockResolvedValueOnce(json({ ...WIRE_SPACE, pending_revision_id: null }));
+    expect((await getSpace("app-1")).pending_revision_id).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(json(WIRE_SPACE));
+    expect((await getSpace("app-1")).pending_revision_id).toBeUndefined();
+  });
+
+  it("reads a template's page and sample records for its preview", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({
+        template_id: "tpl-1",
+        name: "Onboarding course",
+        owner_email: "alice@example.com",
+        revision: {
+          id: "rev-1",
+          capabilities: ["data.read"],
+          collections: { lessons: {} },
+          default_records: { lessons: 1 },
+          html: "<p>Lessons</p>",
+          sdk_version: 1,
+          collection_defaults: {
+            lessons: [{ id: "lesson-1", value: { title: "Sample lesson" } }, { value: {} }],
+          },
+        },
+      }),
+    );
+
+    const template = await getSpaceTemplate("tpl-1");
+
+    expect(template.html).toBe("<p>Lessons</p>");
+    expect(template.sdk_version).toBe(1);
+    expect(template.collection_defaults).toEqual({
+      lessons: [{ id: "lesson-1", value: { title: "Sample lesson" } }],
+    });
+  });
+
+  it("reads no page from an older server's template", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({
+        template_id: "tpl-1",
+        name: "Onboarding course",
+        owner_email: "alice@example.com",
+        revision: { id: "rev-1", capabilities: [], collections: {}, default_records: {} },
+      }),
+    );
+
+    const template = await getSpaceTemplate("tpl-1");
+
+    expect(template.html).toBeNull();
+    expect(template.collection_defaults).toEqual({});
+  });
+
+  it("reads a pending revision's page and sample records to preview it", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({
+        revision_id: "rev-2",
+        html: "<p>Draft</p>",
+        sdk_version: 1,
+        capabilities: ["data.read"],
+        collection_defaults: { lessons: [{ id: "lesson-1", value: { title: "Made up" } }] },
+      }),
+    );
+
+    const revision = await getSpaceRevision("app-1", "rev-2");
+
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/spaces/app-1/revisions/rev-2");
+    expect(revision).toEqual({
+      revision_id: "rev-2",
+      html: "<p>Draft</p>",
+      sdk_version: 1,
+      capabilities: ["data.read"],
+      collection_defaults: { lessons: [{ id: "lesson-1", value: { title: "Made up" } }] },
+    });
   });
 });

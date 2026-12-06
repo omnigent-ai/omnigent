@@ -44,6 +44,11 @@ export interface Space {
    * servers omit it, and then no space is a draft.
    */
   draft?: SpaceDraft | null;
+  /**
+   * The newest revision of a template that nothing has published yet, shown to a viewer who may
+   * publish it. Null otherwise; older servers omit it.
+   */
+  pending_revision_id?: string | null;
 }
 
 export interface SpaceDraft {
@@ -270,6 +275,11 @@ function parseSpace(value: unknown): Space {
       : isRecord(value.draft) && typeof value.draft.description === "string"
         ? { draft: { description: value.draft.description } }
         : {}),
+    ...(value.pending_revision_id === null
+      ? { pending_revision_id: null }
+      : typeof value.pending_revision_id === "string"
+        ? { pending_revision_id: value.pending_revision_id }
+        : {}),
   };
 }
 
@@ -403,6 +413,9 @@ export async function listSharedSpaces(signal?: AbortSignal): Promise<SharedSpac
   return items.map(parseSharedSpace);
 }
 
+/** Sample records by collection, as a template or a revision starts with. */
+export type SpaceRecordDefaults = Record<string, { id: string; value: unknown }[]>;
+
 /** A template the viewer can make a space from, by the ID its link carries. */
 export interface SpaceTemplateShare {
   /** The template's ID, its space's code scope; its link is `/space/template/<id>`. */
@@ -417,6 +430,11 @@ export interface SpaceTemplateShare {
 /** A template opened by its link: what it is, read from its published code alone. */
 export interface SpaceTemplateSummary extends SpaceTemplateShare {
   capabilities: string[];
+  /** The template's page, for its preview; older servers omit it. */
+  html: string | null;
+  sdk_version: number;
+  /** The sample records a space made from it starts with, for its preview. */
+  collection_defaults: SpaceRecordDefaults;
   collections: string[];
   /** How many records each collection starts with in a space made from it. */
   default_records: Record<string, number>;
@@ -472,6 +490,52 @@ export async function getSpaceTemplate(
       ),
     ),
     guide: typeof revision.guide === "string" ? revision.guide : null,
+    html: typeof revision.html === "string" ? revision.html : null,
+    sdk_version: typeof revision.sdk_version === "number" ? revision.sdk_version : 1,
+    collection_defaults: parseRecordDefaults(revision.collection_defaults),
+  };
+}
+
+/** Sample records by collection, keeping the entries that are a record with an ID. */
+function parseRecordDefaults(value: unknown): SpaceRecordDefaults {
+  if (!isRecord(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).map(([collection, records]) => [
+      collection,
+      Array.isArray(records)
+        ? records.flatMap((record) =>
+            isRecord(record) && typeof record.id === "string"
+              ? [{ id: record.id, value: record.value }]
+              : [],
+          )
+        : [],
+    ]),
+  );
+}
+
+/**
+ * A revision of a space the viewer may publish, with its page and sample records. Used for a
+ * template draft's preview.
+ */
+export async function getSpaceRevision(
+  appId: string,
+  revisionId: string,
+  signal?: AbortSignal,
+): Promise<SpaceContent & { collection_defaults: SpaceRecordDefaults }> {
+  const body = await spaceRequest(appPath(appId, `/revisions/${encodeURIComponent(revisionId)}`), {
+    signal,
+  });
+  if (!isRecord(body) || typeof body.revision_id !== "string" || typeof body.html !== "string") {
+    throw malformed("revision");
+  }
+  return {
+    revision_id: body.revision_id,
+    html: body.html,
+    sdk_version: typeof body.sdk_version === "number" ? body.sdk_version : 1,
+    capabilities: Array.isArray(body.capabilities)
+      ? body.capabilities.filter((item): item is string => typeof item === "string")
+      : [],
+    collection_defaults: parseRecordDefaults(body.collection_defaults),
   };
 }
 

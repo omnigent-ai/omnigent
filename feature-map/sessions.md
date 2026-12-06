@@ -591,9 +591,13 @@ the header menu), and each place is a separate entry point.
   dialog offers **Copy template link** (`/space/template/<id>`). Under the read-only sharing
   modes (`read_only`, `restricted_read_only`) a template still offers Can use, while Can edit
   and Can manage stay unavailable.
+  While a template's newest revision is unpublished, its owner sees a **Template draft** banner
+  above the space, with **Preview** (the page with its sample records, nothing saved) and
+  **Publish template**, which asks them to confirm the sample data is made up.
   That link's page offers **Use this template**, with a name for the new space, **Start with
-  sample data** (shown when the template has records; unchecked, the new space has none) and
-  **Start the space’s session now** (unchecked, the viewer lands on the Spaces list). The
+  sample data** (shown when the server says it honors it and the template has records;
+  unchecked, the new space has none), **Start the space’s session now** (unchecked, the viewer
+  lands on the Spaces list) and **Preview**. The
   original's data never comes with it. The link's viewers find the template under New space's
   **Shared with you**; the owner finds their own under **Your templates**. A space that asks to
   read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space

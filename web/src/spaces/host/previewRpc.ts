@@ -16,10 +16,36 @@ interface PreviewDocument {
 
 export type PreviewRpc = (method: SpaceMethod, params: Record<string, unknown>) => Promise<unknown>;
 
-export function createPreviewRpc(now: () => string = () => new Date().toISOString()): PreviewRpc {
+/** The records a preview starts with, by collection. */
+export type PreviewRecords = Record<string, { id: string; value: unknown }[]>;
+
+export function createPreviewRpc(
+  now: () => string = () => new Date().toISOString(),
+  seed: PreviewRecords = {},
+): PreviewRpc {
   const collections = new Map<string, Map<string, PreviewDocument>>();
   let counter = 0;
   const copy = (document: PreviewDocument) => structuredClone(document);
+  for (const [name, records] of Object.entries(seed)) {
+    const at = now();
+    collections.set(
+      name,
+      new Map(
+        records.map((record) => [
+          record.id,
+          {
+            id: record.id,
+            value: structuredClone(record.value),
+            version: "v0",
+            created_at: at,
+            updated_at: at,
+            created_by: "preview",
+            updated_by: "preview",
+          },
+        ]),
+      ),
+    );
+  }
   return async (method, params) => {
     const name = String(params.collection);
     const documents = collections.get(name) ?? new Map<string, PreviewDocument>();

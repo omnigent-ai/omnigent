@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSpaceFromTemplate, getSpaceTemplate } from "@/spaces/api/spaceApi";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 import { SpaceTemplatePage } from "./SpaceTemplatePage";
-import { spaceFixture, renderWithSpaces } from "./testUtils";
+import { SPACES_INFO, spaceFixture, renderWithSpaces } from "./testUtils";
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
@@ -14,6 +14,8 @@ vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
 
 afterEach(() => vi.clearAllMocks());
 
+const SAMPLE_DATA_INFO = { ...SPACES_INFO, space_template_sample_data: true };
+
 const SUMMARY = {
   id: "tpl-1",
   name: "Onboarding course",
@@ -22,6 +24,9 @@ const SUMMARY = {
   collections: ["lessons"],
   default_records: { lessons: 2 },
   guide: null,
+  html: "<p>Lessons</p>",
+  sdk_version: 1,
+  collection_defaults: { lessons: [{ id: "lesson-1", value: { title: "Sample lesson" } }] },
 };
 
 describe("a template's link", () => {
@@ -29,6 +34,7 @@ describe("a template's link", () => {
     vi.mocked(getSpaceTemplate).mockResolvedValue(SUMMARY);
     vi.mocked(createSpaceFromTemplate).mockResolvedValue(spaceFixture({ id: "mine" }));
     renderWithSpaces(<SpaceTemplatePage />, {
+      info: SAMPLE_DATA_INFO,
       path: "/space/template/tpl-1",
       route: "/space/template/:templateId",
     });
@@ -60,6 +66,7 @@ describe("a template's link", () => {
     vi.mocked(getSpaceTemplate).mockResolvedValue(SUMMARY);
     vi.mocked(createSpaceFromTemplate).mockResolvedValue(spaceFixture({ id: "mine" }));
     renderWithSpaces(<SpaceTemplatePage />, {
+      info: SAMPLE_DATA_INFO,
       path: "/space/template/tpl-1",
       route: "/space/template/:templateId",
     });
@@ -84,6 +91,7 @@ describe("a template's link", () => {
     vi.mocked(getSpaceTemplate).mockResolvedValue(SUMMARY);
     vi.mocked(createSpaceFromTemplate).mockResolvedValue(spaceFixture({ id: "mine" }));
     renderWithSpaces(<SpaceTemplatePage />, {
+      info: SAMPLE_DATA_INFO,
       path: "/space/template/tpl-1",
       route: "/space/template/:templateId",
     });
@@ -104,6 +112,7 @@ describe("a template's link", () => {
     vi.mocked(getSpaceTemplate).mockResolvedValue({ ...SUMMARY, default_records: {} });
     vi.mocked(createSpaceFromTemplate).mockResolvedValue(spaceFixture({ id: "mine" }));
     renderWithSpaces(<SpaceTemplatePage />, {
+      info: SAMPLE_DATA_INFO,
       path: "/space/template/tpl-1",
       route: "/space/template/:templateId",
     });
@@ -126,6 +135,7 @@ describe("a template's link", () => {
       .mockRejectedValueOnce(new Error("The server is unavailable."))
       .mockResolvedValueOnce(spaceFixture({ id: "mine" }));
     renderWithSpaces(<SpaceTemplatePage />, {
+      info: SAMPLE_DATA_INFO,
       path: "/space/template/tpl-1",
       route: "/space/template/:templateId",
     });
@@ -151,6 +161,7 @@ describe("a template's link", () => {
   it("doesn't make a space with a blank name", async () => {
     vi.mocked(getSpaceTemplate).mockResolvedValue(SUMMARY);
     renderWithSpaces(<SpaceTemplatePage />, {
+      info: SAMPLE_DATA_INFO,
       path: "/space/template/tpl-1",
       route: "/space/template/:templateId",
     });
@@ -165,11 +176,59 @@ describe("a template's link", () => {
   it("says when the template can't be opened", async () => {
     vi.mocked(getSpaceTemplate).mockRejectedValue(new Error("Template not found"));
     renderWithSpaces(<SpaceTemplatePage />, {
+      info: SAMPLE_DATA_INFO,
       path: "/space/template/nope",
       route: "/space/template/:templateId",
     });
 
     expect(await screen.findByText(/Template not found/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Use this template" })).toBeNull();
+  });
+  it("hides the sample-data choice where the server does not say it honors it", async () => {
+    vi.mocked(getSpaceTemplate).mockResolvedValue(SUMMARY);
+    renderWithSpaces(<SpaceTemplatePage />, {
+      info: SPACES_INFO,
+      path: "/space/template/tpl-1",
+      route: "/space/template/:templateId",
+    });
+
+    await screen.findByRole("heading", { name: "Onboarding course" });
+    expect(screen.queryByRole("checkbox", { name: "Start with sample data" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Use this template" }));
+
+    await waitFor(() =>
+      expect(createSpaceFromTemplate).toHaveBeenCalledWith("tpl-1", {
+        name: "Onboarding course",
+        sampleData: undefined,
+      }),
+    );
+  });
+
+  it("previews the template's page with its sample records", async () => {
+    vi.mocked(getSpaceTemplate).mockResolvedValue(SUMMARY);
+    renderWithSpaces(<SpaceTemplatePage />, {
+      info: SAMPLE_DATA_INFO,
+      path: "/space/template/tpl-1",
+      route: "/space/template/:templateId",
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Preview" }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(
+      screen.getByText("This preview runs with sample data. Nothing you change here is saved."),
+    ).toBeInTheDocument();
+    expect(createSpaceFromTemplate).not.toHaveBeenCalled();
+  });
+
+  it("offers no preview from a server that doesn't send the template's page", async () => {
+    vi.mocked(getSpaceTemplate).mockResolvedValue({ ...SUMMARY, html: null });
+    renderWithSpaces(<SpaceTemplatePage />, {
+      info: SAMPLE_DATA_INFO,
+      path: "/space/template/tpl-1",
+      route: "/space/template/:templateId",
+    });
+
+    await screen.findByRole("heading", { name: "Onboarding course" });
+    expect(screen.queryByRole("button", { name: "Preview" })).toBeNull();
   });
 });
