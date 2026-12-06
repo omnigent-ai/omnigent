@@ -293,6 +293,8 @@ async def test_golden_requests_and_replies(
                     file.with_name(file.name.replace(".request", ".reply")).read_text()
                 )
                 if file.name.startswith("projects-changed"):
+                    from urllib.parse import quote
+
                     from omnigent.planes.api import UserProjectsChangedRequest
                     from omnigent.planes.http_client import HttpUserProjectEvents
                     from tests.server.routes.test_projects_crud import (
@@ -300,26 +302,35 @@ async def test_golden_requests_and_replies(
                         _wait_for_events,
                     )
 
-                    async with _collect_discovery_events("alice@example.com") as events:
-                        async with httpx.AsyncClient(
-                            transport=httpx.ASGITransport(app=internal), base_url="http://plane"
-                        ) as raw:
-                            response = await raw.post(
-                                "/internal/v1/users/alice@example.com/projects-changed",
-                                json={**wire, "future_optional": True},
-                                headers={"X-Omnigent-Plane-Token": TOKEN, "X-Workspace-Id": "999"},
-                            )
-                        assert response.status_code == 200 and response.json() == reply
-                        assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
-                        async with HttpUserProjectEvents(
-                            token=TOKEN, transport=httpx.ASGITransport(app=internal)
-                        ) as client:
-                            await client.projects_changed(
-                                "alice@example.com",
-                                UserProjectsChangedRequest.model_validate(wire),
-                            )
-                        await _wait_for_events(events, 2)
-                        assert events == [{"type": "projects_changed"}] * 2
+                    # ASGI decodes escaped separators before matching the identity route.
+                    for user_id in ("alice@example.com", "a/b+%?#@example.test"):
+                        path = f"/internal/v1/users/{quote(user_id, safe='')}/projects-changed"
+                        async with _collect_discovery_events(user_id) as events:
+                            async with HttpUserProjectEvents(
+                                token=TOKEN, transport=httpx.ASGITransport(app=internal)
+                            ) as client:
+                                await client.projects_changed(
+                                    user_id,
+                                    UserProjectsChangedRequest.model_validate(wire),
+                                )
+                            await _wait_for_events(events, 1)
+                            assert events == [{"type": "projects_changed"}]
+                            async with httpx.AsyncClient(
+                                transport=httpx.ASGITransport(app=internal),
+                                base_url="http://plane",
+                            ) as raw:
+                                response = await raw.post(
+                                    path,
+                                    json={**wire, "future_optional": True},
+                                    headers={
+                                        "X-Omnigent-Plane-Token": TOKEN,
+                                        "X-Workspace-Id": "999",
+                                    },
+                                )
+                            assert response.status_code == 200 and response.json() == reply
+                            assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
+                            await _wait_for_events(events, 2)
+                            assert events == [{"type": "projects_changed"}] * 2
                     continue
                 local = reply["result"] == "delivering"
                 conv = store.create_conversation(

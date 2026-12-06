@@ -128,7 +128,7 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                 return _error(404, "gone", "Session cannot accept this turn")
             return TurnDeliveryReply(result=result)
 
-    @app.post("/internal/v1/users/{user_id}/projects-changed")
+    @app.post("/internal/v1/users/{user_id:path}/projects-changed")
     async def projects_changed(user_id: str, body: UserProjectsChangedRequest) -> Any:
         from omnigent.planes.inprocess import InProcessUserProjectEvents
         from omnigent.server.routes._sessions.common import _SHARED_DISCOVERY_KEY
