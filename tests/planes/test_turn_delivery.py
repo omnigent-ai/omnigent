@@ -61,6 +61,7 @@ FIXTURE_HASHES = {
         ("local", True),
         ("remote", True),
         ("offline", None),
+        ("stored-decode", None),
         ("other-project", False),
         ("archived", False),
         ("no-agent", False),
@@ -83,6 +84,14 @@ async def test_delivery_acceptance_grid(
             store.update_conversation(conv.id, archived=True)
         if target == "remote":
             store.touch_runner_liveness(["plane-runner"], int(time.time()))
+        if target == "stored-decode":
+            # Version-skewed stored enums must not become terminal request refusals.
+            from omnigent.db.db_models import SqlConversationMetadata
+
+            with store._session_immediate("future_live_status") as session:
+                meta = session.get(SqlConversationMetadata, (WORKSPACE, conv.id))
+                assert meta is not None
+                meta.live_status = 32767
         inputs = ManagedStartupInputs(store, HostRegistry())
         app = _app(db_uri, tmp_path, "factory", host_sharded=True)
         app.state.session_inputs = inputs
@@ -109,15 +118,22 @@ async def test_delivery_acceptance_grid(
 
                 internal = create_session_plane_app(app, auth=SharedTokenAuth(TOKEN))
                 delivery = HttpTurnDelivery(
-                    token=TOKEN, transport=httpx.ASGITransport(app=internal)
+                    token=TOKEN,
+                    transport=httpx.ASGITransport(app=internal, raise_app_exceptions=False),
                 )
             else:
                 delivery = InProcessTurnDelivery(app, inputs)
+            if form == "inprocess" and target == "stored-decode":
+                with pytest.raises(ValueError):
+                    await delivery.deliver(session_id, request)
+                assert store.list_pending_inputs(conv.id) == []
+                return
             for _ in range(2):
                 assert await delivery.deliver(session_id, request) is expected
             if form == "http":
                 async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=internal), base_url="http://plane"
+                    transport=httpx.ASGITransport(app=internal, raise_app_exceptions=False),
+                    base_url="http://plane",
                 ) as raw:
                     response = await raw.post(
                         f"/internal/v1/sessions/{session_id}/turns",
@@ -381,6 +397,8 @@ async def test_transport_outcomes_are_bounded(
         ("", "root", "/edge"),
         ("", "root", "/internal"),
         ("", "mounted", "/edge"),
+        ("/a/b", "composed", "/a"),
+        ("/a", "composed", "/a/b"),
     ],
 )
 @pytest.mark.parametrize("paths", ["canonical", "raw", "public"])
@@ -411,15 +429,16 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
     for flags in ("", "factory"):
         public = _app(db_uri, tmp_path, flags, base_path=base)
         server = Starlette(routes=[Mount(root, app=public)]) if deployment == "mounted" else public
-        scope_root = root if deployment == "root" else ""
+        scope_root = root if deployment in ("root", "composed") else ""
+        forwarded_root = "" if deployment == "composed" else root
         if paths == "public":
             # A reserved-looking deployment prefix must still serve public routes.
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=server, root_path=scope_root),
                 base_url="http://public",
             ) as client:
-                assert (await client.get(root + base + "/")).status_code == 200
-                response = await client.get(root + base + "/v1/projects")
+                assert (await client.get(forwarded_root + base + "/")).status_code == 200
+                response = await client.get(forwarded_root + base + "/v1/projects")
                 assert response.status_code == 200 and response.json()["data"] == []
             continue
         variants = (
@@ -440,9 +459,9 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
                 "/x/%2e%2e/internal/existing.txt",
             ]
         )
-        for prefix in {base} if base == "/internal" else {"", base}:
+        for prefix in {base} if base == "/internal" or deployment == "composed" else {"", base}:
             for path in variants:
-                target = root + prefix + path
+                target = forwarded_root + prefix + path
 
                 async def raw_app(scope, receive, send, *, target=target, server=server):
                     # Supply the decoded ASGI path directly, before a client can normalize it.
