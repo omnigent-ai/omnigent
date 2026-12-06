@@ -1895,7 +1895,7 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
     assert (await provider.call(conversation, "kpi_values_get", {"days": True}, {"run_as": BOB}))[
         "isError"
     ]
-    # Both tables page independently; every page retains the complete totals.
+    # Exercise cursor and alias wiring; allocation matrices live in component tests.
     ticket_ids = []
     for index, amount in enumerate((3, 5)):
         root = conversations.create_conversation(
@@ -1914,31 +1914,28 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
         )
     assert (await client.get(paths[1])).status_code == 422
     await refresh(1)
-    for dimension, field, expected in (
-        ("role", "identity_id", ["1" * 32, "orchestrator"]),
-        ("ticket", "ticket_id", sorted(ticket_ids)),
-    ):
-        args = {"dimension": dimension, "days": 1, "limit": 1}
-        first = (await client.get(paths[1], params=args)).json()
-        assert first["next_cursor"]
-        canonical = await client.get(
-            f"/v1/projects/{project}/factory/beta/kpis/attribution", params=args
+    args = {"dimension": "ticket", "days": 1, "limit": 1}
+    first = (await client.get(paths[1], params=args)).json()
+    assert first["next_cursor"]
+    canonical = await client.get(
+        f"/v1/projects/{project}/factory/beta/kpis/attribution", params=args
+    )
+    assert canonical.status_code == 200 and canonical.json() == first
+    continuation = {**args, "after": first["next_cursor"]}
+    second = (await client.get(paths[1], params=continuation)).json()
+    assert second["next_cursor"] is None
+    assert [row["ticket_id"] for row in first["items"] + second["items"]] == sorted(ticket_ids)
+    for options, expected_page in ((args, first), (continuation, second)):
+        reply = await provider.call(
+            conversation, "spend_attribution_get", options, {"run_as": BOB}
         )
-        assert canonical.status_code == 200 and canonical.json() == first
-        continuation = {**args, "after": first["next_cursor"]}
-        second = (await client.get(paths[1], params=continuation)).json()
-        assert second["next_cursor"] is None
-        assert [row[field] for row in first["items"] + second["items"]] == expected
-        assert {
-            key: value for key, value in first.items() if key not in {"items", "next_cursor"}
-        } == {key: value for key, value in second.items() if key not in {"items", "next_cursor"}}
-        assert first["total_micros"] == 8
-        for options, expected_page in ((args, first), (continuation, second)):
-            reply = await provider.call(
-                conversation, "spend_attribution_get", options, {"run_as": BOB}
-            )
-            assert not reply["isError"], reply
-            assert json.loads(reply["result"]["output"]) == expected_page
+        assert not reply["isError"], reply
+        assert json.loads(reply["result"]["output"]) == expected_page
+    role_args = {"dimension": "role", "days": 1, "limit": 1}
+    role_page = (await client.get(paths[1], params=role_args)).json()
+    assert role_page["items"][0]["identity_id"] == "1" * 32
+    reply = await provider.call(conversation, "spend_attribution_get", role_args, {"run_as": BOB})
+    assert not reply["isError"] and json.loads(reply["result"]["output"]) == role_page
 
     bad = {"dimension": "ticket", "days": 1, "after": "broken"}
     response = await client.get(paths[1], params=bad)

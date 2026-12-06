@@ -53,11 +53,9 @@ def _project(db_uri: str, *, enabled: bool = True) -> str:
     return project_id
 
 
-@pytest.mark.parametrize("public_width", [0, 53, 54, 60, 61, 64])
 def test_a_deployments_session_ids_round_trip_through_every_factory_store(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, public_width: int
+    db_uri: str,
 ) -> None:
-    """A codec's public spelling must not change attribution or overflow composite keys."""
     project_id = _project(db_uri)
     tickets = SqlAlchemyProjectTicketStore(db_uri, session_ids=DECIMAL)
     settings = SqlAlchemyFactorySettingsStore(db_uri, session_ids=DECIMAL)
@@ -159,8 +157,12 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(
     assert identities.set_active_session(project_id, made.id, None, expected="14")
     assert identities.get_identity(project_id, made.id).active_session_id is None
 
-    # Attribution uses deployment ids from its conversation adapter; it must
-    # retain them through event cursors, generation rows and aggregate reads.
+
+@pytest.mark.parametrize("public_width", [0, 53, 54, 60, 61, 64])
+def test_attribution_preserves_deployment_session_id_widths(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, public_width: int
+) -> None:
+    """Attribution's composite keys must retain deployment ids across their size boundaries."""
     import time
     from types import SimpleNamespace
 
@@ -172,6 +174,18 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(
     from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 
     codec = DecimalSessionIds(public_width)
+    project_id = _project(db_uri)
+    tickets = SqlAlchemyProjectTicketStore(db_uri, session_ids=codec)
+    made = SqlAlchemyProjectIdentityStore(db_uri, session_ids=codec).create_identity(
+        project_id, actor_user_id=OWNER, name="Helper"
+    )
+    ticket = tickets.create_ticket(
+        project_id,
+        title="Activity attribution",
+        description="",
+        stage_id="open",
+        actor=EventActor(user_id=OWNER, session_id="42"),
+    )
     root_id = codec.to_public("0" * 30 + "2a")
     root = SimpleNamespace(
         id=root_id,

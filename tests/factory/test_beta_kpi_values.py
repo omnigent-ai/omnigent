@@ -412,6 +412,8 @@ def test_nearest_rank_and_empty_samples() -> None:
             }
         )
         assert kpi_values._status(definition, None, True) == "no_data"
+    samples = [(day, str(hours), hours) for hours in range(11, 0, -1)]
+    assert kpi_values._aggregate("time_to_merged_p90_hours", samples, day, day) == (10, 11)
 
 
 @pytest.mark.parametrize(
@@ -907,6 +909,7 @@ def test_stage_move_cache_fallback(
 def test_completed_links_and_future_links_do_not_take_daily_spend(
     runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Daily fallback includes completion at midnight, but excludes earlier completion."""
     conversations = runtime.conversation_store
     root = conversations.create_conversation(project_id=project)
     finished = ticket(
@@ -918,10 +921,27 @@ def test_completed_links_and_future_links_do_not_take_daily_spend(
     runtime.beta.add_to_totals(
         project, "cost_day", {total_key(TODAY, root.id): 11}, field="micros"
     )
+    included = []
+    for offset in (-1, 0, 1):
+        boundary_root = conversations.create_conversation(project_id=project)
+        boundary_ticket = ticket(
+            runtime,
+            project,
+            monkeypatch,
+            [((TODAY - 1) * DAY, OPEN), (TODAY * DAY + offset, DONE)],
+        )
+        monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: TODAY * DAY - 60)
+        runtime.tickets.link_session(project, boundary_ticket, boundary_root.id)
+        runtime.beta.add_to_totals(
+            project, "cost_day", {total_key(TODAY, boundary_root.id): 11}, field="micros"
+        )
+        if offset >= 0:
+            included.append(boundary_ticket)
     build_attribution(runtime, project, days=1, now=NOW)
     result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
-    assert result["items"] == []
-    assert result["unattributed_ticket_micros"] == 11
+    assert result["items"] == [{"ticket_id": key, "micros": 11} for key in sorted(included)]
+    assert result["total_micros"] == 44
+    assert result["unattributed_ticket_micros"] == 22
 
 
 def test_missing_or_foreign_sessions_stay_unattributed(
@@ -1953,7 +1973,8 @@ def test_snapshot_refresh_pages_and_cleanup(
 @pytest.mark.parametrize(
     ("fault", "kind"),
     [("cap", "s"), ("cipher", "s")]
-    + [(fault, kind) for kind in ("s", "r", "t") for fault in ("version", "envelope")],
+    + [(fault, kind) for kind in ("s", "r", "t") for fault in ("version", "envelope")]
+    + [(fault, kind) for kind in ("r", "t") for fault in ("missing-matching", "missing-earlier")],
 )
 def test_snapshot_cap_abandons_only_the_building_generation(
     runtime: FactoryRuntime,
@@ -1962,6 +1983,7 @@ def test_snapshot_cap_abandons_only_the_building_generation(
     fault: str,
     kind: str,
 ) -> None:
+    """Critical data-safety grid: replayed damaged builds must preserve both served dimensions."""
     from omnigent.factory.beta import attribution_snapshot as snapshots
 
     _snapshot_sources(runtime, project, monkeypatch)
@@ -2010,6 +2032,11 @@ def test_snapshot_cap_abandons_only_the_building_generation(
         assert checkpoint and checkpoint["generation"] == building_key.split(":", 1)[0]
         if fault == "version":
             put(project, snapshots.ROWS_KIND, building_key, {**frozen_payload, "v": 2})
+        elif fault.startswith("missing-"):
+            damaged = {key: value for key, value in frozen_payload.items() if key != "micros"}
+            if fault == "missing-earlier":
+                damaged["applied"] = {"apply": ""}
+            put(project, snapshots.ROWS_KIND, building_key, damaged)
         elif fault == "envelope":
             with runtime.beta._engine.begin() as connection:
                 connection.execute(
@@ -2228,7 +2255,7 @@ def test_snapshot_steps_bound_auxiliary_reads_and_writes(
     )
 
 
-@pytest.mark.parametrize("head_loss", ["missing", "damaged", "empty-manifest"])
+@pytest.mark.parametrize("head_loss", ["missing", "damaged", "empty-manifest", "cleanup-manifest"])
 def test_snapshot_reset_preserves_other_windows_and_replays(
     runtime: FactoryRuntime,
     project: str,
@@ -2236,6 +2263,7 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
     clock: FakeClock,
     head_loss: str,
 ) -> None:
+    """Critical data-safety grid: interrupted orphan cleanup preserves every readable window."""
     from omnigent.factory.beta import attribution_snapshot as snapshots
 
     root = runtime.conversation_store.create_conversation(
@@ -2260,7 +2288,21 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
     preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=7)
     lost = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1")
     assert lost is not None
-    orphan = lost.payload["generation"]
+    served_target = {
+        dimension: snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
+        for dimension in ("role", "ticket")
+    }
+    orphan = uuid.uuid4().hex if head_loss == "cleanup-manifest" else lost.payload["generation"]
+    if head_loss == "cleanup-manifest":
+        for row in runtime.beta.list_docs(
+            project, snapshots.ROWS_KIND, prefix=lost.payload["generation"] + ":"
+        ).items:
+            runtime.beta.put_doc(
+                project,
+                snapshots.ROWS_KIND,
+                orphan + row.key[len(lost.payload["generation"]) :],
+                row.payload,
+            )
     for _ in range(127):
         runtime.beta.put_doc(
             project,
@@ -2281,6 +2323,10 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
         )
     if head_loss == "missing":
         runtime.beta.delete_doc(project, snapshots.HEAD_KIND, "1")
+    elif head_loss == "cleanup-manifest":
+        runtime.beta.put_doc(
+            project, snapshots.HEAD_KIND, "1", {**lost.payload, "pending_cleanup": ["damaged"]}
+        )
     elif head_loss == "empty-manifest":
         # A lease checkpoint can survive damage to its building manifest.
         state = snapshots.BuildState(
@@ -2352,6 +2398,12 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
         assert len(deleted) - delete_start <= snapshots.CLEANUP_MAX
         current = snapshots.read_snapshot(runtime, project, dimension="role", days=7)
         assert current == preserved
+        if head_loss == "cleanup-manifest" and not result["complete"]:
+            for dimension, previous in served_target.items():
+                current = snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
+                assert current["generation"] == previous["generation"]
+                assert current["items"] == previous["items"]
+                assert current["total_micros"] == previous["total_micros"]
         clock.now += 5
         if result["complete"]:
             break

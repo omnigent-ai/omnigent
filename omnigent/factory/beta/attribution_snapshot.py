@@ -386,6 +386,11 @@ class BuildStep:
                 type(payload.get("v")) is not int
                 or payload["v"] != 1
                 or not isinstance(payload.get("applied"), dict)
+                or (
+                    found is not None
+                    and suffix.startswith(("r:", "t:"))
+                    and type(payload.get("micros")) is not int
+                )
             ):
                 raise _IntermediateBuildError("The building snapshot cannot be read safely")
             self.pending[key] = payload
@@ -599,6 +604,7 @@ class BuildStep:
                 if completion is not None and completion.payload["complete"]
                 else (day + 1) * 86_400
             )
+            # Completion is inclusive; daily costs have no finer temporal split.
             if row.payload["at"] < (day + 1) * 86_400 and at >= day * 86_400:
                 result[ticket] = 1
         return result
@@ -1049,7 +1055,7 @@ def refresh_snapshot(
         valid_target = _named_generations(str(days), saved) is not None
         finished = _finished_head(saved, days)
         if not valid_target:
-            saved = {}
+            saved = {**finished.model_dump(), "building": False} if finished is not None else {}
         try:
             state = BuildState.model_validate(checkpoint) if checkpoint else None
         except ValidationError:
@@ -1065,11 +1071,6 @@ def refresh_snapshot(
                 and saved.get("generation") not in {state.served_at_start, state.generation}
             )
             or (finished is None and state.served_at_start is not None)
-            or (
-                state.phase == "reset"
-                and finished is not None
-                and saved.get("generation") != state.generation
-            )
             or (
                 state.phase != "reset"
                 and (
@@ -1100,6 +1101,9 @@ def refresh_snapshot(
         protected = set().union(
             *(_named_generations(head.key, head.payload) or set() for head in valid_heads)
         )
+        if finished is not None:
+            # Cleanup metadata damage must not make readable groups orphaned.
+            protected.add(finished.generation)
         for head in valid_heads:
             eviction = head.payload.get("pending_eviction")
             if eviction is not None:
@@ -1173,7 +1177,7 @@ def refresh_snapshot(
                 last_day=last,
                 served_at_start=_generation(saved.get("generation")),
                 started_at=int(now),
-                phase="events" if finished is not None else "reset",
+                phase="events" if finished is not None and valid_target else "reset",
             )
             with workspace_scope(DEFAULT_WORKSPACE_ID):
                 runtime.beta.checkpoint_lease(
