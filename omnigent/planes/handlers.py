@@ -121,11 +121,7 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
             except OmnigentError as exc:
                 if exc.code == ErrorCode.CONFLICT:
                     return _error(409, "conflict", "Input already exists")
-                if exc.code == ErrorCode.INVALID_INPUT:
-                    return _error(422, "invalid", "Invalid plane request")
                 raise
-            except ValueError:
-                return _error(422, "invalid", "Invalid plane request")
             if result is None:
                 return _error(503, "retry", "No live delivery target")
             if result is False:
