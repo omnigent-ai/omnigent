@@ -188,17 +188,16 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+            await asyncio.gather(*pending, return_exceptions=True)
             for task in done:
                 error = task.exception()
                 if error is not None and not isinstance(error, WebSocketDisconnect):
                     _logger.warning("Factory updates task failed", exc_info=error)
         finally:
+            tickets.close()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            tickets.close()
             with contextlib.suppress(RuntimeError):
                 await websocket.close()
 
