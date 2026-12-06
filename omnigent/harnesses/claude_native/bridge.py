@@ -327,6 +327,9 @@ _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
 _TOOL_RELAY_POST_TIMEOUT_S = _TOOL_CALL_TIMEOUT_S + 30.0
 # Backstop per-request threads above any expected client tool-call fan-out.
 _MAX_CONCURRENT_MCP_REQUESTS = 64
+# Command-hook timeout for hooks that wait on a human verdict. Claude Code
+# treats a timed-out hook as non-blocking, so a shorter value lets the tool run.
+_VERDICT_HOOK_TIMEOUT_S = 86400
 # Web-UI → Claude input now flows through tmux send-keys, not
 # Claude's experimental Channels MCP capability. The runner writes
 # ``tmux.json`` after the Claude terminal launches; the harness
@@ -2852,7 +2855,7 @@ def build_hook_settings(
             # "Resolved elsewhere". A day is effectively wait-forever
             # for an interactive permission prompt; it stays in lockstep
             # with the subprocess/AP-side budgets so none caps first.
-            "timeout": 86400,
+            "timeout": _VERDICT_HOOK_TIMEOUT_S,
         }
         hooks["PermissionRequest"] = [{"hooks": [permission_hook]}]
 
@@ -2893,6 +2896,10 @@ def build_hook_settings(
             "command": policy_allow_cache.guarded_hook_command(
                 bridge_dir, evaluate_policy_command
             ),
+            # A policy ASK parks until a human answers. Claude Code's default
+            # hook timeout (600s) is non-blocking, so an unanswered ASK would
+            # otherwise let the tool run.
+            "timeout": _VERDICT_HOOK_TIMEOUT_S,
         }
 
         # AskUserQuestion needs no PreToolUse forwarder: Claude Code raises its
