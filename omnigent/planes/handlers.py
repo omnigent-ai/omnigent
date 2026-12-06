@@ -20,6 +20,7 @@ from omnigent.planes.api import (
     PlaneError,
     TurnDeliveryReply,
     TurnDeliveryRequest,
+    UserProjectsChangedRequest,
 )
 from omnigent.server.feature_flags import factory_enabled, factory_may_be_enabled
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
@@ -63,19 +64,19 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
         if not auth.authenticate(request.headers):
             return _error(401, "unauthorized", "Plane authentication failed")
         if not factory_may_be_enabled(session_app.state.feature_flags):
-            return _error(503, "retry", "Turn delivery is unavailable")
+            return _error(503, "retry", "Session-plane API is unavailable")
         response = await call_next(request)
         response.headers[PLANE_API_HEADER] = PLANE_API_VERSION
         return response
 
     @app.exception_handler(Exception)
     async def unavailable(_request: Request, _exc: Exception) -> JSONResponse:
-        _logger.error("Session-plane turn delivery failed")
-        return _error(503, "retry", "Turn delivery is unavailable")
+        _logger.error("Session-plane request failed")
+        return _error(503, "retry", "Session-plane API is unavailable")
 
     @app.exception_handler(RequestValidationError)
     async def invalid(_request: Request, _exc: RequestValidationError) -> JSONResponse:
-        return _error(422, "invalid", "Invalid turn delivery request")
+        return _error(422, "invalid", "Invalid plane request")
 
     @app.exception_handler(HTTPException)
     async def missing(_request: Request, exc: HTTPException) -> JSONResponse:
@@ -85,10 +86,10 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
     async def turn(session_id: str, body: TurnDeliveryRequest) -> Any:
         with workspace_scope(body.workspace_id):
             if not factory_enabled(session_app.state.feature_flags):
-                return _error(503, "retry", "Turn delivery is unavailable")
+                return _error(503, "retry", "Session-plane API is unavailable")
             inputs = session_inputs(session_app)
             if inputs is None:
-                return _error(503, "retry", "Turn delivery is unavailable")
+                return _error(503, "retry", "Session-plane API is unavailable")
             try:
                 conv = await asyncio.to_thread(inputs.conversations.get_conversation, session_id)
                 if (
@@ -111,14 +112,24 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                 if exc.code == ErrorCode.CONFLICT:
                     return _error(409, "conflict", "Input already exists")
                 if exc.code == ErrorCode.INVALID_INPUT:
-                    return _error(422, "invalid", "Invalid turn delivery request")
+                    return _error(422, "invalid", "Invalid plane request")
                 raise
             except ValueError:
-                return _error(422, "invalid", "Invalid turn delivery request")
+                return _error(422, "invalid", "Invalid plane request")
             if result is None:
                 return _error(503, "retry", "No live delivery target")
             if result is False:
                 return _error(404, "gone", "Session cannot accept this turn")
             return TurnDeliveryReply(result=result)
+
+    @app.post("/internal/v1/users/{user_id}/projects-changed")
+    async def projects_changed(user_id: str, body: UserProjectsChangedRequest) -> Any:
+        from omnigent.planes.inprocess import InProcessUserProjectEvents
+
+        with workspace_scope(body.workspace_id):
+            if not factory_enabled(session_app.state.feature_flags):
+                return _error(503, "retry", "Project refresh is unavailable")
+            await InProcessUserProjectEvents().projects_changed(user_id, body)
+        return {}
 
     return app

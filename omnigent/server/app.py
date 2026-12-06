@@ -255,7 +255,7 @@ if TYPE_CHECKING:
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
-    from omnigent.planes.api import TurnDelivery
+    from omnigent.planes.api import TurnDelivery, UserProjectEvents
 
 _logger = logging.getLogger(__name__)
 
@@ -2066,6 +2066,7 @@ def create_app(
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
     turn_delivery: "TurnDelivery | None" = None,
+    user_project_events: "UserProjectEvents | None" = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2920,7 +2921,7 @@ def create_app(
     app.state.host_sharded = host_sharded
     from omnigent.db.db_models import current_workspace_id
     from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
-    from omnigent.planes.inprocess import InProcessTurnDelivery
+    from omnigent.planes.inprocess import InProcessTurnDelivery, InProcessUserProjectEvents
     from omnigent.server.startup_inputs import ManagedStartupInputs
 
     # Only managed creates accept a durable first input, and only managed hosts
@@ -2939,6 +2940,9 @@ def create_app(
         else ManagedStartupInputs(conversation_store, host_registry)
     )
 
+    app.state.user_project_events = (
+        user_project_events if user_project_events is not None else InProcessUserProjectEvents()
+    )
     app.state.session_inputs = factory_inputs
     # Deployments can replace this session-side boundary before workers start.
     app.state.turn_delivery = (

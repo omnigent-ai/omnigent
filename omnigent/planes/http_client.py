@@ -1,4 +1,4 @@
-"""Bounded HTTP turn delivery without access to session storage."""
+"""Bounded HTTP requests without access to session storage."""
 
 import asyncio
 import logging
@@ -9,7 +9,12 @@ from urllib.parse import quote
 import httpx
 from pydantic import ValidationError
 
-from omnigent.planes.api import PLANE_TOKEN_HEADER, TurnDeliveryReply, TurnDeliveryRequest
+from omnigent.planes.api import (
+    PLANE_TOKEN_HEADER,
+    TurnDeliveryReply,
+    TurnDeliveryRequest,
+    UserProjectsChangedRequest,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -82,6 +87,55 @@ class HttpTurnDelivery:
         await self._client.aclose()
 
     async def __aenter__(self) -> "HttpTurnDelivery":
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
+
+class HttpUserProjectEvents:
+    """Send best-effort project refreshes with a one-second total budget."""
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        base_url: str = "http://session-plane",
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        if not token:
+            raise ValueError("A nonempty plane token is required")
+        self._client = httpx.AsyncClient(
+            base_url=base_url,
+            transport=transport,
+            timeout=1.0,
+            headers={PLANE_TOKEN_HEADER: token},
+            trust_env=False,
+        )
+
+    async def projects_changed(
+        self, user_id: str | None, request: UserProjectsChangedRequest
+    ) -> None:
+        # Single-user mode already uses this shared discovery-stream key.
+        user_key = user_id if user_id is not None else "__all__"
+        try:
+            async with asyncio.timeout(1):
+                response = await self._client.post(
+                    f"/internal/v1/users/{quote(user_key, safe='')}/projects-changed",
+                    json=request.model_dump(),
+                )
+                if response.status_code in (401, 403):
+                    _logger.error("Plane authentication failed; project refresh was dropped")
+                    return
+                response.raise_for_status()
+        except (httpx.HTTPError, TimeoutError) as exc:
+            # Do not log response bodies, URLs or credentials.
+            _logger.warning("Project refresh was dropped (%s)", type(exc).__name__)
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def __aenter__(self) -> "HttpUserProjectEvents":
         return self
 
     async def __aexit__(self, *_exc: object) -> None:

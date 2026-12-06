@@ -24,6 +24,12 @@ TOKEN = "plane-test-token"
 PROJECT = "a" * 32
 WORKSPACE = 41
 FIXTURE_HASHES = {
+    "projects-changed.request.json": (
+        "dabed1f341b900030fb93f7bb0536ad8fbf312f374adee1741fbe5a902e40310"
+    ),
+    "projects-changed.reply.json": (
+        "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356"
+    ),
     "turn-delivering.reply.json": (
         "744a8a80d3788412cbbca4c665e200ef481fffedc629c760c022899d9acae381"
     ),
@@ -127,7 +133,14 @@ async def test_delivery_acceptance_grid(
 
 
 @pytest.mark.asyncio
-async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -> None:
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/internal/v1/sessions/missing/turns",
+        "/internal/v1/users/alice@example.com/projects-changed",
+    ],
+)
+async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, path: str) -> None:
     # Malformed bodies and foreign tenant IDs must not trigger reads before authentication.
     from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 
@@ -145,7 +158,7 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -
         for token in (None, "wrong-token"):
             with recorded_statements(db_uri) as statements:
                 response = await client.post(
-                    "/internal/v1/sessions/missing/turns",
+                    path,
                     content=b"not json",
                     headers={} if token is None else {"X-Omnigent-Plane-Token": token},
                 )
@@ -156,7 +169,7 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -
         app.state.feature_flags = FeatureFlags()
         with recorded_statements(db_uri) as statements:
             response = await client.post(
-                "/internal/v1/sessions/missing/turns",
+                path,
                 json={"workspace_id": 41},
                 headers={"X-Omnigent-Plane-Token": TOKEN},
             )
@@ -170,7 +183,7 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -
         app.state.feature_flags = WorkspaceFlags()
         with recorded_statements(db_uri) as statements:
             response = await client.post(
-                "/internal/v1/sessions/missing/turns",
+                path,
                 json={
                     "workspace_id": WORKSPACE + 1,
                     "project_id": PROJECT,
@@ -208,6 +221,35 @@ async def test_golden_requests_and_replies(db_uri: str) -> None:
                 reply = json.loads(
                     file.with_name(file.name.replace(".request", ".reply")).read_text()
                 )
+                if file.name.startswith("projects-changed"):
+                    from omnigent.planes.api import UserProjectsChangedRequest
+                    from omnigent.planes.http_client import HttpUserProjectEvents
+                    from tests.server.routes.test_projects_crud import (
+                        _collect_discovery_events,
+                        _wait_for_events,
+                    )
+
+                    async with _collect_discovery_events("alice@example.com") as events:
+                        async with httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=internal), base_url="http://plane"
+                        ) as raw:
+                            response = await raw.post(
+                                "/internal/v1/users/alice@example.com/projects-changed",
+                                json={**wire, "future_optional": True},
+                                headers={"X-Omnigent-Plane-Token": TOKEN, "X-Workspace-Id": "999"},
+                            )
+                        assert response.status_code == 200 and response.json() == reply
+                        assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
+                        async with HttpUserProjectEvents(
+                            token=TOKEN, transport=httpx.ASGITransport(app=internal)
+                        ) as client:
+                            await client.projects_changed(
+                                "alice@example.com",
+                                UserProjectsChangedRequest.model_validate(wire),
+                            )
+                        await _wait_for_events(events, 2)
+                        assert events == [{"type": "projects_changed"}] * 2
+                    continue
                 local = reply["result"] == "delivering"
                 conv = store.create_conversation(
                     project_id=PROJECT, agent_id=uuid.uuid4().hex, runner_id="golden-" + file.stem
