@@ -3000,7 +3000,7 @@ export function PullRequestPanelDetails({
   const shownPair = useShownChangesPair(fileReadSession, prUrl, revision, changes, prDiff, {
     keepPrevious: sharedReview,
   });
-  // The new page's Try Again on a failed Changes read asks both reads again.
+  // The new page's Try again on a failed Changes read asks both reads again.
   const retryChanges = useCallback(() => {
     void changes.refetch();
     void prDiff.refetch();
@@ -4020,7 +4020,7 @@ export function PullRequestPanelDetails({
         title="Changes Unavailable"
         actions={
           <Button variant="outline" size="sm" onClick={retryChanges}>
-            Try Again
+            Try again
           </Button>
         }
       >

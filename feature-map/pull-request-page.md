@@ -24,12 +24,12 @@ answer, how a pending review is finished or discarded, and the commit history.
   which keeps the text.
 - `finish-review`: With a pending review, the **Review** button reads **Finish
   review · N**, where N is the number of pending comments. It opens the menu
-  that submits the review. ⌘K lists **Finish Review…**. While a change to the
+  that submits the review. ⌘K lists **Finish review…**. While a change to the
   review isn't confirmed, the button reads **Review unconfirmed**, and the
   review can't be submitted.
-- `discard-review`: The Review menu offers **Discard Review…**, and ⌘K offers
-  **Discard Pending Review…**. Both ask **Discard your pending review?**, with
-  the number of comments to delete, before **Discard Review** deletes them. The
+- `discard-review`: The Review menu offers **Discard review…**, and ⌘K offers
+  **Discard pending review…**. Both ask **Discard your pending review?**, with
+  the number of comments to delete, before **Discard review** deletes them. The
   Review button reads **Discarding review…** until GitHub answers. Where the
   number of comments is unknown, both are off. Only ⌘K gives the reason
   **Discard it on GitHub.**
@@ -111,7 +111,7 @@ manual steps after them check the labels.
   (“lets the owner delete a draft and discard the review”) and
   `web/src/pullRequestReviews/usePendingFinish.hosts.test.tsx`. Manually, start
   a review with one comment, open the **Review** menu and choose **Discard
-  Review…**. Confirm the dialog names one comment. Choose **Discard Review** and
+  review…**. Confirm the dialog names one comment. Choose **Discard review** and
   confirm that GitHub shows no pending review.
 - `commit-history`:
   `web/src/pullRequestCommitHistory/PullRequestCommitHistory.test.tsx`.
