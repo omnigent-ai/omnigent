@@ -48,6 +48,19 @@ describe("templates shared with the viewer", () => {
     expect(own.compareDocumentPosition(shared) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("lists the viewer's own templates on a single-user server", async () => {
+    vi.mocked(listSpaceTemplateShares).mockResolvedValue([
+      { id: "mine", name: "My course", owner_email: "bob@example.com", shared_via: "owner" },
+    ]);
+    renderWithSpaces(<SharedSpaceTemplates onCreated={vi.fn()} />, {
+      info: { ...SPACES_INFO, single_user: true },
+    });
+
+    expect(await screen.findByRole("region", { name: "Your templates" })).toHaveTextContent(
+      "My course",
+    );
+  });
+
   it("shows only Your templates when nothing else is shared with the viewer", async () => {
     vi.mocked(listSpaceTemplateShares).mockResolvedValue([
       { id: "mine", name: "My course", owner_email: "bob@example.com", shared_via: "owner" },

@@ -8,7 +8,7 @@ import {
   createSpaceFromTemplate,
 } from "@/spaces/api/spaceApi";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { spaceTemplatesAvailable } from "@/lib/permissionsApi";
+import { spaceOwnTemplatesAvailable } from "@/lib/permissionsApi";
 import { cn } from "@/lib/utils";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SPACES_KEY, invalidateSpaces } from "./spaceQueries";
@@ -24,7 +24,7 @@ export function SharedSpaceTemplates({
   minCardWidth?: number;
 }) {
   const info = useServerInfo();
-  const enabled = spaceTemplatesAvailable(info);
+  const enabled = spaceOwnTemplatesAvailable(info);
   const queryClient = useQueryClient();
   const shares = useQuery({
     queryKey: TEMPLATE_SHARES_KEY,

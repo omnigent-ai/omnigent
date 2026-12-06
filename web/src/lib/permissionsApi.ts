@@ -449,6 +449,16 @@ export function spaceTemplatesAvailable(info: ServerInfo | "loading"): boolean {
   );
 }
 
+/**
+ * Whether New space lists the viewer's own templates, and those shared with them. Owners make and
+ * use their templates without sharing, so this holds on a single-user server too.
+ */
+export function spaceOwnTemplatesAvailable(info: ServerInfo | "loading"): boolean {
+  return (
+    isFeatureEnabled(info, "spaces") && info !== "loading" && info.space_template_links === true
+  );
+}
+
 export function spaceSharingAvailable(info: ServerInfo | "loading"): boolean {
   return (
     isFeatureEnabled(info, "spaces") &&
