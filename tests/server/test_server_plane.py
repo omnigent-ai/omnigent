@@ -11,6 +11,12 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.planes.routes import (
+    PROJECT_SERVED_NOW,
+    SHARED_ROUTES,
+    record_route_planes,
+    route_identity,
+)
 from omnigent.server import app as app_module
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.test_factory_access import ALICE, AS_ALICE, AS_BOB, _app
@@ -104,7 +110,11 @@ async def test_plane_route_mounting(
         sessions = await client.get("/v1/sessions", headers=AS_ALICE)
         assert sessions.status_code == (404 if plane == "project" else 200), sessions.text
     routes = {(path, method) for path, methods, _ in _routes(app) for method in methods}
+    recorded = record_route_planes(app.routes)
     if plane == "project":
+        assert {route_identity(entry.route) for entry in recorded} == PROJECT_SERVED_NOW | set(
+            SHARED_ROUTES
+        )
         assert routes == {(FACTORY_PATH, "GET"), ("/health", "GET")}
         assert len(app.routes) == 2
 
