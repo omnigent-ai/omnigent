@@ -240,7 +240,8 @@ def test_attribution_preserves_deployment_session_id_widths(
             labels={PROJECT_IDENTITY_LABEL_KEY: made.id},
         )
     conversations = SimpleNamespace(
-        get_conversations=lambda ids, **kwargs: {key: family[key] for key in ids if key in family}
+        get_conversations=lambda ids, **kwargs: {key: family[key] for key in ids if key in family},
+        on_delete=lambda _callback: lambda: None,
     )
     runtime = FactoryRuntime(
         db_uri,
