@@ -172,7 +172,9 @@ def prepare_managed_pi_agent_dir(
         _read_settings_file(agent_root / "settings.json"), agent_root, managed_dir.absolute()
     )
     from omnigent.inner.pi_claude_plugins import add_claude_plugin_resources
+    from omnigent.inner.pi_subagent_models import retarget_subagent_models
 
+    settings = retarget_subagent_models(settings, agent_root, managed_dir)
     settings = add_claude_plugin_resources(settings, managed_dir.absolute())
     if overlay:
         settings = _deep_merge_settings(settings, overlay)
