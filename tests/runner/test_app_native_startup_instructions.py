@@ -318,3 +318,80 @@ async def test_startup_instructions_without_memory_are_unchanged(
     assert await _native_startup_instructions(
         spec, None, "sess"
     ) == _native_startup_instructions_from_spec(spec)
+
+
+_SIDE_CHAT_LABELS = {"omnigent.side_chat": "1", "omnigent.side_chat.source_id": "conv_main"}
+_SIDE_CHAT_NOTE = (
+    "You are a side chat of Omnigent session {named}. To send something to that main "
+    "conversation, call sys_session_message with session_id=conv_main; do it only when "
+    'the user asks, for example "tell the main chat ...".'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("labels", "features", "source_read", "expected_note"),
+    [
+        pytest.param({}, "", None, None, id="main-session"),
+        pytest.param(
+            _SIDE_CHAT_LABELS,
+            "",
+            httpx.Response(200, json={"id": "conv_main", "title": "Release\n  plan"}),
+            _SIDE_CHAT_NOTE.format(named='conv_main ("Release plan")'),
+            id="side-chat",
+        ),
+        pytest.param(
+            _SIDE_CHAT_LABELS,
+            "",
+            httpx.Response(503),
+            _SIDE_CHAT_NOTE.format(named="conv_main"),
+            id="side-chat-title-unreadable",
+        ),
+        pytest.param(_SIDE_CHAT_LABELS, "-peer_session_messaging", None, None, id="messaging-off"),
+    ],
+)
+async def test_side_chat_startup_names_its_source_session(
+    monkeypatch: pytest.MonkeyPatch,
+    labels: dict[str, str],
+    features: str,
+    source_read: httpx.Response | None,
+    expected_note: str | None,
+) -> None:
+    """Only a side chat learns, at launch, which session it can message and how."""
+    from omnigent.runner.native.orchestration import (
+        _claude_launch_metadata_from_envelope,
+        _native_startup_instructions,
+    )
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitEnvelope,
+        RunnerSessionInitSnapshot,
+    )
+
+    monkeypatch.setenv("OMNIGENT_FEATURES", features)
+    metadata = _claude_launch_metadata_from_envelope(
+        RunnerSessionInitEnvelope(
+            protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+            server_version="test",
+            session_id="conv_side",
+            agent_id="agent_1",
+            snapshot=RunnerSessionInitSnapshot(created_at=1, updated_at=1, labels=labels),
+        )
+    )
+    reads: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        reads.append(request.url.path)
+        assert source_read is not None, f"unexpected server call: {request.url.path}"
+        return source_read
+
+    async with httpx.AsyncClient(
+        base_url="http://server.invalid", transport=httpx.MockTransport(handler)
+    ) as client:
+        text = await _native_startup_instructions(
+            None, client, "conv_side", side_chat_source_id=metadata.side_chat_source_id
+        )
+
+    base = _native_startup_instructions_from_spec(None)
+    assert text == (base if expected_note is None else f"{base}\n\n{expected_note}")
+    assert reads == ([] if source_read is None else ["/v1/sessions/conv_main"])
