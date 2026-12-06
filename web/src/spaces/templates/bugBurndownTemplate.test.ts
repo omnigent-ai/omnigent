@@ -391,6 +391,31 @@ describe("bug burndown page", () => {
     button("Retry")?.click();
     expect(page.requests).toHaveLength(1);
   });
+  it("shows a recovered earlier request as a status note, not a red alert", async () => {
+    const page = startPage({
+      request: () =>
+        Promise.reject(Object.assign(new Error("timeout"), { operationId: "evaluation-op" })),
+    });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: { ...planned, stage: "new" } } });
+    await waitFor(() => expect(button("Evaluate")).toBeDefined());
+    button("Evaluate")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    page.progress({
+      id: "a1",
+      action: "evaluate_queue",
+      status: "done",
+      params: page.requests[0].params,
+    });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The earlier request finished."),
+    );
+    const note = [...document.querySelectorAll("p")].find((node) =>
+      node.textContent?.includes("The earlier request finished."),
+    );
+    expect(note?.classList.contains("error")).toBe(false);
+    expect(note?.getAttribute("role")).not.toBe("alert");
+  });
   it("dismisses a suggestion without consuming open capacity", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));

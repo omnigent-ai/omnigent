@@ -245,6 +245,15 @@ describe("where was I template", () => {
     expect(requests).toEqual([{ action: "scan", params: { window_days: 3 } }]);
   });
 
+  it("shows the scan's own range in the window select, up to 30 days", async () => {
+    const { emit, ready } = startRadar();
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: { ...RADAR, window_days: 30 } }]);
+
+    await waitFor(() => expect((byId("window") as HTMLSelectElement).value).toBe("30"));
+    expect(byId("window").querySelector("option:checked")?.textContent).toBe("30 days");
+  });
+
   it("shows the first scan's progress, then that it is designing the page", async () => {
     const { emit, emitActions, ready } = startRadar();
     await waitFor(() => expect(ready()).toBe(true));
