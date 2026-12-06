@@ -9,7 +9,6 @@ import hashlib
 import json
 import logging
 import re
-import shlex
 import urllib.error
 import urllib.request
 from collections import deque
@@ -9006,16 +9005,50 @@ def _user_shell_command(item: _JsonObject) -> str | None:
     """
     if item.get("type") != "commandExecution" or item.get("source") != "userShell":
         return None
+    return _unwrapped_shell_command(item)
+
+
+# Decode whole chunks; per-character token concatenation can block the runner.
+# Atomic groups keep malformed quotes from causing regex backtracking.
+_SHELL_WORD_PART_RE = re.compile(
+    r"""(?>[^ \t\r\n'"\\]+|'[^']*'|"(?:(?>[^"\\]+)|\\.)*"|\\.)""",
+    re.DOTALL,
+)
+_SHELL_WORD_PATTERN = rf"(?>(?:{_SHELL_WORD_PART_RE.pattern})+)"
+_SHELL_COMMAND_WRAPPER_RE = re.compile(
+    rf"\A[ \t\r\n]*{_SHELL_WORD_PATTERN}[ \t\r\n]+"
+    rf"(?P<flag>{_SHELL_WORD_PATTERN})[ \t\r\n]+"
+    rf"(?P<command>{_SHELL_WORD_PATTERN})[ \t\r\n]*\Z",
+    re.DOTALL,
+)
+_SHELL_DOUBLE_ESCAPE_RE = re.compile(r'\\([\\"])')
+
+
+def _shell_word_value(word: str) -> str:
+    """Decode a validated POSIX word without repeated token concatenation."""
+    parts: list[str] = []
+    for match in _SHELL_WORD_PART_RE.finditer(word):
+        part = match.group()
+        if part[0] == "'":
+            parts.append(part[1:-1])
+        elif part[0] == '"':
+            parts.append(_SHELL_DOUBLE_ESCAPE_RE.sub(r"\1", part[1:-1]))
+        elif part[0] == "\\":
+            parts.append(part[1:])
+        else:
+            parts.append(part)
+    return "".join(parts)
+
+
+def _unwrapped_shell_command(item: _JsonObject) -> str | None:
+    """Unwrap an exact three-word shell invocation, preserving other command text."""
     command = item.get("command")
     if not isinstance(command, str) or not command:
         return None
-    try:
-        argv = shlex.split(command)
-    except ValueError:
+    wrapper = _SHELL_COMMAND_WRAPPER_RE.fullmatch(command)
+    if wrapper is None or _shell_word_value(wrapper["flag"]) not in {"-c", "-lc"}:
         return command
-    if len(argv) == 3 and argv[1] in {"-c", "-lc"}:
-        return argv[2]
-    return command
+    return _shell_word_value(wrapper["command"])
 
 
 async def _post_user_shell_input(
