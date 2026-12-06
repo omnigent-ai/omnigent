@@ -127,6 +127,8 @@ export function useSidebarSwipeToClose({
       const onDrawer = drawer.contains(target);
       if (!onDrawer && !scrimRef.current?.contains(target)) return;
       if (onDrawer && startsInHorizontalScroller(target, drawer)) return;
+      // Dragging the docked sidebar's resize handle leftward narrows it rather than closing it.
+      if (target instanceof Element && target.closest("[data-sidebar-resize-handle]")) return;
       const touch = event.touches[0];
       tracking = true;
       startX = touch.clientX;

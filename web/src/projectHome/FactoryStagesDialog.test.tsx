@@ -269,6 +269,29 @@ describe("Factory stage editor", () => {
     );
   });
 
+  it("saves a stage's reset color and icon as the defaults, without its old choices", async () => {
+    const stages = END_STAGES.map((stage) =>
+      stage.id === "review" ? { ...stage, color: "purple", icon: "wrench" } : stage,
+    );
+    const recorded = serve({ stages, reviewStage: "review" });
+    renderHeader();
+    const dialog = await openEditor();
+    fireEvent.click(
+      await within(dialog).findByRole("button", { name: "Color and icon for Review" }),
+    );
+    const picker = await screen.findByRole("dialog", { name: "Color and icon for Review" });
+    expect(within(picker).getByRole("radio", { name: "Purple" })).toBeChecked();
+    fireEvent.click(within(picker).getByRole("button", { name: "Reset color and icon" }));
+    expect(within(picker).getByRole("button", { name: "Reset color and icon" })).toBeDisabled();
+    fireEvent.keyDown(picker, { key: "Escape" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save stages" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit stages" })).toBeNull());
+    const review = saved(recorded).stages[1];
+    expect(review).toMatchObject({ id: "review", name: "Review" });
+    expect(review).not.toHaveProperty("color");
+    expect(review).not.toHaveProperty("icon");
+  });
+
   it("shows the stage the server falls back to when the review stage is removed", async () => {
     const recorded = serve({ stages: END_STAGES, reviewStage: "merged" });
     renderHeader();

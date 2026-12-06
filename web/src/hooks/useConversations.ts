@@ -194,7 +194,8 @@ export class BulkConversationMutationError extends Error {
 export interface Conversation {
   family?: SessionFamily | null;
   id: string;
-  object: "conversation";
+  /** Set on rows the client builds; `GET /v1/sessions` rows don't carry it. */
+  object?: "conversation";
   title: string | null;
   created_at: number;
   updated_at: number;

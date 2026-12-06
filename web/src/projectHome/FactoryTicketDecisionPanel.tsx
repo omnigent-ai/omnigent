@@ -39,6 +39,7 @@ export function FactoryTicketDecision({
   identities,
   canAnswer,
   answer,
+  onReply,
 }: {
   ask: TicketAsk;
   viewerId: string | null;
@@ -47,6 +48,8 @@ export function FactoryTicketDecision({
   /** Whether the viewer may comment, which is how an answer is posted. */
   canAnswer: boolean;
   answer: UseMutationResult<unknown, Error, string>;
+  /** Takes the viewer to the comment box, where a reply in their own words answers it too. */
+  onReply?: () => void;
 }) {
   // The ask a one-click answer went to; its buttons stay off until the ticket shows the next one.
   // An ask is known by where it was raised, when and what it asks; any of them may be absent.
@@ -156,6 +159,17 @@ export function FactoryTicketDecision({
             );
           })}
         </div>
+      )}
+      {canAnswer && isQuestion && onReply && !answered && (
+        <Button
+          type="button"
+          variant="link"
+          size="sm"
+          className="h-auto self-start px-0 text-muted-foreground hover:text-foreground"
+          onClick={onReply}
+        >
+          {options.length > 0 ? "Or reply in your own words" : "Reply in your own words"}
+        </Button>
       )}
       {answered && (
         <p role="status" className="text-sm text-muted-foreground">

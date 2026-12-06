@@ -37,6 +37,8 @@ describe("activity summaries", () => {
     [event("comment", { text: "Hi", audience: "human" }), "commented"],
     [event("comment", { text: "Plan", audience: "agents" }), "left a note for agents"],
     [event("execution", { text: "Tests pass" }), "posted an update"],
+    [event("output", { type: "pull_request" }), "linked a pull request"],
+    [event("output", { type: "file" }), "added output"],
     [event("ask", { reason: "question", question: "Which?" }), "asked a question"],
     [event("ask", { reason: "product-ok" }), "asked for a person"],
     [event("updated", { stage: { name: "Done" } }), "moved it to Done"],
@@ -184,5 +186,20 @@ describe("activity text, tags and agent notes", () => {
       middle.id,
       middle.id,
     ]);
+  });
+
+  it("keeps the anchored fold key unique when a grown run splits", () => {
+    const [older, middle, newer] = [1, 2, 3].map(() =>
+      event("comment", { text: "Note", audience: "agents" }, "eng-1"),
+    );
+    const remembered = agentNoteFoldKeys([[middle]], new Map());
+    const grown = agentNoteFoldKeys([[older, middle, newer]], remembered);
+    const groups = [[older], [middle, newer]];
+    const split = agentNoteFoldKeys(groups, grown);
+
+    expect(split.get(middle.id)).toBe(middle.id);
+    expect(split.get(older.id)).toBe(older.id);
+    expect(new Set([split.get(older.id), split.get(middle.id)]).size).toBe(2);
+    expect(agentNoteFoldKeys(groups, split)).toEqual(split);
   });
 });

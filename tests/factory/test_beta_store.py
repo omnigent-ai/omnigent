@@ -10,7 +10,6 @@ import sys
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -25,7 +24,6 @@ from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.beta_factory_models import (
     SqlBetaFactoryDoc,
     SqlBetaFactoryEvent,
-    SqlBetaFactoryQueue,
 )
 from omnigent.db.db_models import (
     SqlPreference,
@@ -48,6 +46,7 @@ from omnigent.factory.beta.store import (
     BetaStoreError,
     BetaValueTooLargeError,
     SqlAlchemyBetaFactoryStore,
+    WorkerLease,
     day_of,
     is_reserved_scope,
     paired_kinds,
@@ -130,6 +129,57 @@ def test_documents_replace_by_key_and_list_in_key_order(
         store.put_doc(project, "unknown", "d", {"v": 1})
 
 
+def test_exact_document_batches_are_bounded_and_scoped(
+    store: SqlAlchemyBetaFactoryStore, project: str, closed: set[str]
+) -> None:
+    store.put_doc(project, "note", "a", {"v": 1, "text": "own"})
+    store.put_doc(project, "note", "b", {"v": 1, "text": "second"})
+    store.put_doc(project, "seen", "a", {"v": 1, "text": "other kind"})
+    other = uuid.uuid4().hex
+    store.put_doc(other, "note", "a", {"v": 1, "text": "other project"})
+    with workspace_scope(1):
+        store.put_doc(project, "note", "a", {"v": 1, "text": "other workspace"})
+    docs = store.get_docs(project, "note", ["b", "a", "missing", "a"])
+    assert {key: doc.payload["text"] for key, doc in docs.items()} == {"a": "own", "b": "second"}
+    assert store.get_docs(project, "note", ["a"])["a"] == store.get_doc(project, "note", "a")
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.get_docs(project, "note", []) == {}
+        with pytest.raises(BetaStoreError, match="At most"):
+            store.get_docs(project, "note", ["a"] * 101)
+        with pytest.raises(BetaStoreError):
+            store.get_docs(project, "note", ["invalid key"])
+        closed.add(project)
+        assert store.get_docs(project, "note", ["a"]) == {}
+    assert statements == []
+
+
+def test_insert_only_documents_preserve_existing_rows_and_caps(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    db_uri: str,
+    closed: set[str],
+) -> None:
+    for index in range(5):
+        assert store.put_doc(project, "note", f"k{index}", {"v": 2}, insert_only=True) is True
+    before = _docs(db_uri, project, kinds.DOC_KINDS["note"].code)
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.put_doc(project, "note", "k0", {"v": 1}, insert_only=True) is False
+    assert not any(
+        sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements
+    )
+    assert _docs(db_uri, project, kinds.DOC_KINDS["note"].code) == before
+    with pytest.raises(BetaCapError):
+        store.put_doc(project, "note", "k5", {"v": 1}, insert_only=True)
+    assert {
+        key: value[0]["n"]
+        for key, value in _docs(db_uri, project, kinds.COUNTER_KIND_CODE).items()
+    } == {kinds.DOC_KINDS["note"].code.to_bytes(2, "big"): 5, b"total": 5}
+    closed.add(project)
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.put_doc(project, "note", "new", {"v": 1}, insert_only=True) is False
+    assert statements == []
+
+
 def test_document_caps_count_new_keys_exactly(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
@@ -143,6 +193,22 @@ def test_document_caps_count_new_keys_exactly(
         store.put_doc(project, "note", "k5", {"v": 1})
     assert store.delete_doc(project, "note", "k0") is True
     assert store.put_doc(project, "note", "k5", {"v": 1}) is True
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(
+                SqlBetaFactoryDoc.workspace_id == 0,
+                SqlBetaFactoryDoc.project_id == project,
+                SqlBetaFactoryDoc.kind == 901,
+                SqlBetaFactoryDoc.doc_key == b"k1",
+            )
+            .values(doc_key=b"bad\xff", payload={"text": "no version"})
+        )
+    page = store.list_docs(project, "note")
+    assert page.unreadable == 1 and b"bad\xff" in page.raw_keys
+    assert store.delete_doc_by_raw_key(project, "note", b"bad\xff") is True
+    assert store.delete_doc_by_raw_key(project, "note", b"bad\xff") is False
+    assert store.put_doc(project, "note", "k6", {"v": 1}) is True
     assert store.put_doc(uuid.uuid4().hex, "note", "k6", {"v": 1}) is True
 
     # Writers race new keys past the cap of 5, and on an empty project they also
@@ -176,6 +242,36 @@ def test_document_caps_count_new_keys_exactly(
     with pytest.raises(BetaCapError):
         store.put_doc(project, "seen", "s1", {"v": 1})
     assert [doc.key for doc in store.list_docs(project, "seen").items] == ["s0"]
+
+    # Build inserts share the locked total, but stop before ordinary kinds do.
+    from dataclasses import replace
+
+    monkeypatch.setattr(beta_store, "PROJECT_DOC_CAP", 50_000)
+    build_kind = replace(kinds.DOC_KINDS["seen"], project_total_cap=6)
+    monkeypatch.setitem(kinds.DOC_KINDS, "seen", build_kind)
+    reserved = uuid.uuid4().hex
+    for index in range(4):
+        store.put_doc(reserved, "note", f"n{index}", {"v": 1})
+    store.put_doc(reserved, "seen", "seed", {"v": 1})
+    barrier = threading.Barrier(racing, timeout=30)
+
+    def build_insert(index: int) -> bool:
+        with workspace_scope(0):
+            barrier.wait()
+            try:
+                return store.put_doc(reserved, "seen", f"r{index}", {"v": 1})
+            except BetaCapError as exc:
+                assert exc.limit == "total" and exc.cap == 6
+                return False
+
+    with ThreadPoolExecutor(racing) as pool:
+        assert sorted(pool.map(build_insert, range(racing))) == [False] * 7 + [True]
+    assert store.put_doc(reserved, "note", "n4", {"v": 1}) is True
+    assert store.put_doc(reserved, "seen", "seed", {"v": 2}) is True
+    with store._session("read_build_headroom") as session:
+        assert store._room(session, 0, reserved, build_kind) == 0
+    assert len(store.list_docs(reserved, "note").items) == 5
+    assert len(store.list_docs(reserved, "seen").items) == 2
 
 
 def test_each_user_has_a_scope_with_caps_of_their_own(
@@ -900,7 +996,7 @@ def test_refusals_name_their_limit_and_when_to_retry(
 
 
 def test_oversized_values_are_refused_without_counting(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, db_uri: str
 ) -> None:
     with pytest.raises(BetaValueTooLargeError):
         store.put_doc(project, "note", "k" * 129, {"v": 1})
@@ -911,20 +1007,18 @@ def test_oversized_values_are_refused_without_counting(
         store.append_events(project, "usage", [oversized])
     with pytest.raises(BetaValueTooLargeError):
         store.append_events(project, "usage", [{"v": 1}, oversized])
-    with pytest.raises(BetaValueTooLargeError):
-        store.enqueue("jobs", project, {"v": 1, "blob": os.urandom(12_000).hex()})
-    with store._engine.connect() as connection:
-        assert (
-            connection.execute(
-                sa.select(SqlBetaFactoryQueue.id).where(SqlBetaFactoryQueue.project_id == project)
-            ).first()
-            is None
-        )
     day = day_of(clock.now)
     assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
     assert store.get_doc(project, "note", "big") is None
     for index in range(5):
         assert store.put_doc(project, "note", f"k{index}", {"v": 1}) is True
+    counters = _docs(db_uri, project, kinds.COUNTER_KIND_CODE)
+    for raw_key in ("k0", b"k" * 129):
+        with recorded_statements(engines=[store._engine]) as statements:
+            with pytest.raises(BetaStoreError, match="physical document key"):
+                store.delete_doc_by_raw_key(project, "note", raw_key)
+        assert statements == []
+        assert _docs(db_uri, project, kinds.COUNTER_KIND_CODE) == counters
 
 
 def test_document_writes_are_rate_limited_per_project_and_kind(
@@ -942,27 +1036,6 @@ def test_document_writes_are_rate_limited_per_project_and_kind(
     assert store.put_doc(uuid.uuid4().hex, "note", "a", {"v": 1}) is True
     clock.now += 1
     assert store.put_doc(project, "note", "a", {"v": 3}) is True
-
-
-def test_queue_writes_are_rate_limited_per_project_and_queue(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    limited = replace(kinds.QUEUES["jobs"], writes_per_second=1.0, burst=2)
-    monkeypatch.setitem(kinds.QUEUES, "jobs", limited)
-    monkeypatch.setitem(kinds.QUEUES, "other", replace(limited, code=902))
-    assert store.enqueue("jobs", project, {"v": 1}) is not None
-    assert store.enqueue("jobs", project, {"v": 1}) is not None
-    with pytest.raises(BetaRateLimitError):
-        store.enqueue("jobs", project, {"v": 1})
-    assert store.enqueue("jobs", uuid.uuid4().hex, {"v": 1}) is not None
-    assert store.enqueue("other", project, {"v": 1}) is not None
-    clock.now += 1
-    assert store.enqueue("jobs", project, {"v": 1}) is not None
-    with pytest.raises(BetaRateLimitError):
-        store.enqueue("jobs", project, {"v": 1})
 
 
 def test_events_append_to_their_day_and_read_in_bounded_pages(
@@ -993,6 +1066,60 @@ def test_events_append_to_their_day_and_read_in_bounded_pages(
         store.read_events(project, "usage", first_day=day, last_day=day + 31)
     with pytest.raises(BetaStoreError):
         store.append_events(project, "usage", [{"v": 1}] * 51)
+
+    # A cursor outside the requested days must not change the selected window.
+    before = store.read_events(
+        project, "usage", first_day=day, last_day=day + 1, after=f"{day - 1}:" + "f" * 32
+    )
+    assert [(event.day, event.id) for event in before.items] == [
+        (event.day, event.id) for page in pages for event in page
+    ]
+    assert (
+        store.read_events(
+            project, "usage", first_day=day, last_day=day + 1, after=f"{day + 2}:" + "0" * 32
+        ).items
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "day",
+    [
+        "2147483648",
+        "9223372036854775808",
+        "-2147483649",
+        "-9223372036854775809",
+        "day",
+        "+1",
+        "1_0",
+        " 1",
+        "١",
+        "00000000000",
+    ],
+)
+def test_event_cursors_refuse_invalid_days_before_reading(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, day: str
+) -> None:
+    today = day_of(clock.now)
+    with recorded_statements(engines=(store._engine,)) as statements:
+        with pytest.raises(BetaStoreError, match=r"^malformed cursor$"):
+            store.read_events(
+                project, "usage", first_day=today, last_day=today, after=f"{day}:" + "b" * 32
+            )
+    assert statements == []
+
+
+@pytest.mark.parametrize("day", [0, 2**31 - 1])
+def test_event_cursors_accept_the_day_columns_bounds(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, day: int
+) -> None:
+    today = day_of(clock.now)
+    assert (
+        store.read_events(
+            project, "usage", first_day=today, last_day=today, after=f"{day}:" + "b" * 32
+        ).items
+        == []
+    )
 
 
 @pytest.mark.parametrize("stream", ["usage", "slack_audit"])
@@ -1107,7 +1234,9 @@ def test_reads_skip_payloads_they_cannot_open(
         [{"v": 1, "n": 1}],
     ]
     # Each page counts the rows it left out, so a caller can say that it did.
-    assert store.list_docs(project, "note", limit=len(docs)).unreadable == len(docs)
+    damaged = store.list_docs(project, "note", limit=len(docs))
+    assert damaged.unreadable == len(docs)
+    assert damaged.raw_keys == tuple(key for key, _ in docs)
     first_events = store.read_events(
         project, "usage", first_day=day, last_day=day, limit=len(payloads)
     )
@@ -1133,60 +1262,10 @@ def test_rows_are_scoped_to_their_workspace(
     with workspace_scope(2):
         assert store.get_doc(project, "note", "k") is None
         assert store.list_docs(project, "note").items == []
+        assert store.delete_doc_by_raw_key(project, "note", b"k") is False
         assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
         for index in range(5):
             assert store.put_doc(project, "note", f"k{index}", {"v": 1}) is True
-
-
-def test_queue_mutations_leave_other_workspaces_unchanged(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with workspace_scope(1):
-        queued = {store.enqueue("jobs", project, {"v": 1}) for _ in range(3)}
-    with workspace_scope(2):
-        assert store.claim("jobs") == []
-        local_id = store.enqueue("jobs", project, {"v": 1})
-        [local] = store.claim("jobs")
-        assert local.id == local_id
-        store.retry(local)
-        clock.now += 10
-        [local] = store.claim("jobs")
-        assert store.ack(local)
-    with workspace_scope(1):
-        items = store.claim("jobs")
-        assert {item.id for item in items} == queued
-    rows = (
-        sa.select(SqlBetaFactoryQueue)
-        .where(SqlBetaFactoryQueue.workspace_id == 1)
-        .order_by(SqlBetaFactoryQueue.id)
-    )
-    with get_or_create_engine(db_uri).connect() as connection:
-        before = connection.execute(rows).all()
-    with workspace_scope(2):
-        assert store.ack(items[0]) is False
-        store.retry(items[1])
-        with monkeypatch.context() as patch:
-            patch.setitem(kinds.QUEUES, "jobs", replace(kinds.QUEUES["jobs"], max_attempts=1))
-            store.retry(items[2])
-        assert store.claim("jobs") == []
-        assert _docs(db_uri, project, kinds.DEAD_LETTER_KIND_CODE, workspace=2) == {}
-    with get_or_create_engine(db_uri).connect() as connection:
-        assert connection.execute(rows).all() == before
-    with workspace_scope(1):
-        assert store.claim("jobs") == []
-        assert all(store.ack(item) for item in items)
-        dead = store.enqueue("jobs", project, {"v": 1})
-        [item] = store.claim("jobs")
-        with monkeypatch.context() as patch:
-            patch.setitem(kinds.QUEUES, "jobs", replace(kinds.QUEUES["jobs"], max_attempts=1))
-            store.retry(item)
-        assert f"901:{dead}".encode() in _docs(db_uri, project, kinds.DEAD_LETTER_KIND_CODE, 1)
-    with workspace_scope(2):
-        assert _docs(db_uri, project, kinds.DEAD_LETTER_KIND_CODE, workspace=2) == {}
 
 
 def test_a_closed_gate_drops_every_call_without_a_query(
@@ -1203,10 +1282,26 @@ def test_a_closed_gate_drops_every_call_without_a_query(
     closed.update({project, user})
     with recorded_statements(engines=[store._engine, get_or_create_engine(db_uri)]) as statements:
         assert store.put_doc(project, "note", "k2", {"v": 1}) is False
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            store.put_doc(
+                project,
+                "note",
+                "k2",
+                {"v": 1},
+                insert_only=True,
+                lease=WorkerLease("test-writer", "test-holder"),
+            )
         assert store.put_doc(user, "user_note", "k", {"v": 1}) is False
         assert store.get_doc(project, "note", "k") is None
         assert store.list_docs(project, "note").items == []
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            store.list_docs(project, "note", require_enabled=True)
         assert store.delete_doc(project, "note", "k") is False
+        assert store.delete_doc_by_raw_key(project, "note", b"k") is False
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            store.delete_doc_by_raw_key(
+                project, "note", b"k", lease=WorkerLease("test-writer", "test-holder")
+            )
         assert store.append_events(project, "usage", [{"v": 1}]) == 0
         assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
     assert statements == []
@@ -1228,10 +1323,6 @@ def test_project_delete_runs_in_bounded_batches_and_ignores_the_gate(
     store.append_events(project, "usage", [{"v": 1}] * 3)
     other = uuid.uuid4().hex
     store.put_doc(other, "note", "a", {"v": 1})
-    queue_only = uuid.uuid4().hex
-    for owner in (project, queue_only):
-        for _ in range(3):
-            store.enqueue("jobs", owner, {"v": 1})
     closed.add(project)
     batches = []
     while deleted := store.delete_project(project):
@@ -1243,15 +1334,6 @@ def test_project_delete_runs_in_bounded_batches_and_ignores_the_gate(
     assert store.list_docs(project, "note").items == []
     assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
     assert store.get_doc(other, "note", "a") is not None
-    # Queue cleanup is independent of project-prefixed rows and the project gate.
-    closed.update((project, queue_only))
-    state: dict[str, Any] = {}
-    queue_batches = []
-    while not state.get("queue_complete"):
-        queue_batches.append(store.sweep_queue(state).deleted)
-    assert queue_batches == [2, 2, 2, 0]
-    with store._engine.connect() as connection:
-        assert connection.execute(sa.select(SqlBetaFactoryQueue.id)).first() is None
 
 
 def test_beta_pool_saturation_leaves_the_core_pool_free(
@@ -1293,11 +1375,9 @@ def test_every_scan_is_limited(
 def test_registry_codes_are_unique_and_clear_of_the_reserved_codes() -> None:
     doc_codes = [kind.code for kind in kinds.DOC_KINDS.values()]
     stream_codes = [stream.code for stream in kinds.EVENT_STREAMS.values()]
-    queue_codes = [queue.code for queue in kinds.QUEUES.values()]
-    for codes in (doc_codes, stream_codes, queue_codes):
+    for codes in (doc_codes, stream_codes):
         assert len(set(codes)) == len(codes)
     assert {kinds.COUNTER_KIND_CODE, kinds.DEAD_LETTER_KIND_CODE}.isdisjoint(doc_codes)
-    assert kinds.LEASE_QUEUE_CODE not in queue_codes
 
 
 def test_registered_streams_fit_within_the_unknown_stream_retention() -> None:
@@ -1398,18 +1478,6 @@ def test_two_racing_first_writes_share_one_user_scope(
         other.close()
 
 
-def test_queue_delays_cannot_exceed_seven_days(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
-) -> None:
-    with pytest.raises(BetaStoreError, match="at most seven days"):
-        store.enqueue("jobs", project, {"v": 1}, delay_seconds=beta_store.MAX_DELAY_SECONDS + 1)
-    item = store.enqueue("jobs", project, {"v": 1}, delay_seconds=beta_store.MAX_DELAY_SECONDS)
-    clock.now += beta_store.MAX_DELAY_SECONDS - 1
-    assert store.claim("jobs") == []
-    clock.now += 1
-    assert [claimed.id for claimed in store.claim("jobs")] == [item]
-
-
 @pytest.mark.parametrize("workspace", [0, 27])
 def test_encrypted_pages_batch_and_distinguish_damage_from_outage(
     store: SqlAlchemyBetaFactoryStore,
@@ -1430,32 +1498,33 @@ def test_encrypted_pages_batch_and_distinguish_damage_from_outage(
         assert cipher.calls == [("encrypt", workspace, 3)]
         day = day_of(clock.now)
         reads = [
-            lambda: store.list_docs(project, "note"),
-            lambda: store.read_events(project, "usage", first_day=day, last_day=day),
+            lambda: store.list_docs(project, "note").items,
+            lambda: list(store.get_docs(project, "note", ["a", "b", "c", "missing"]).values()),
+            lambda: store.read_events(project, "usage", first_day=day, last_day=day).items,
         ]
         for index, read in enumerate(reads):
             cipher.calls.clear()
-            expected = read().items
+            expected = read()
             assert len(expected) == 3 and cipher.calls == [("decrypt", workspace, 3)]
-            if index == 0:
+            if index < 2:
                 assert {doc.key: doc.payload for doc in expected} == {
                     key: {"v": 1, "key": key} for key in ("a", "b", "c")
                 }
             else:
                 assert sorted(event.payload["n"] for event in expected) == [0, 1, 2]
             cipher.damage = 1
-            assert read().items == [expected[0], expected[2]]
+            assert read() == [expected[0], expected[2]]
             cipher.damage = None
             cipher.failure = "decrypt"
             with pytest.raises(EnvelopeCipherUnavailableError):
                 read()
             cipher.failure = None
-            assert read().items == expected
+            assert read() == expected
         cipher.failure = "encrypt"
         with pytest.raises(EnvelopeCipherUnavailableError):
             store.append_events(project, "usage", [{"v": 1, "n": 99}])
         cipher.failure = None
-        assert len(reads[1]().items) == 3
+        assert len(reads[2]()) == 3
         with monkeypatch.context() as patch:
             patch.delitem(envelope._ciphers, "factory")
             with pytest.raises(EnvelopeCipherUnavailableError):
@@ -1470,6 +1539,7 @@ def test_worker_leases_do_not_use_factory_cipher(
     project: str,
     monkeypatch: pytest.MonkeyPatch,
     encrypted_default: bool,
+    clock: FakeClock,
 ) -> None:
     default_cipher = _BatchCipher()
     if encrypted_default:
@@ -1484,10 +1554,19 @@ def test_worker_leases_do_not_use_factory_cipher(
         for method in ("encrypt", "decrypt", "encrypt_many", "decrypt_many"):
             patch.setattr(cipher, method, refuse)
         assert store.acquire_lease("batch-test", "holder", 60) == {}
-        assert store.acquire_lease("batch-test", "holder", 60, state={"cursor": 1}) == {
-            "cursor": 1
-        }
+        store.checkpoint_lease("batch-test", "holder", 60, state={"cursor": 1})
+        with workspace_scope(7), pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "holder", 60, state={"cursor": 2})
+        with pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "other", 60, state={"cursor": 2})
+        clock.now += 60
+        with pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "holder", 60, state={"cursor": 2})
         store.release_lease("batch-test", "holder")
+        with pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "holder", 60, state={"cursor": 2})
         assert store.acquire_lease("batch-test", "next", 60) == {"cursor": 1}
         store.release_lease("batch-test", "next", completed=True)
+        with pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "next", 60, state={"cursor": 2})
     assert default_cipher.calls == ([("encrypt", 0, 1)] * 3 if encrypted_default else [])

@@ -9,6 +9,7 @@ import {
   listSharedFactoryProjects,
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
+import { dropDraftsOnRefusal, factoryDraftSender } from "./factoryTicketDrafts";
 
 /** Probe shared projects only when the server can serve an enabled Factory owner. */
 export function useFactoryFeature(): boolean {
@@ -47,6 +48,20 @@ async function findSharedProject(
   return findSharedProject(projectName, page.next_cursor, cursors, projectId);
 }
 
+/**
+ * A project's Factory settings, as every view of them reads them, so a refusal (403 or 404)
+ * drops the unsent ticket text of whoever made the read, even after a switch of person.
+ */
+export async function readFactorySettings(projectId: string) {
+  const reader = factoryDraftSender();
+  try {
+    return await getFactorySettings(projectId);
+  } catch (error) {
+    dropDraftsOnRefusal(error, reader, projectId);
+    throw error;
+  }
+}
+
 /** Resolve the name-based project route, then let the server decide its Factory opt-in. */
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
@@ -81,7 +96,7 @@ export function useFactoryProject(projectName: string): {
   const candidateId = ownId ?? (lookShared && !sharedAmbiguous ? shared.data : null) ?? null;
   const settings = useQuery({
     queryKey: factoryKeys.settings(candidateId ?? ""),
-    queryFn: () => getFactorySettings(candidateId!),
+    queryFn: () => readFactorySettings(candidateId!),
     enabled: featureOn && candidateId !== null,
     retry: false,
     staleTime: 30_000,

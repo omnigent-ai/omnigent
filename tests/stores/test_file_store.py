@@ -7,7 +7,9 @@ from typing import Any
 import pytest
 from sqlalchemy import event
 
-from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.db.utils import run_write_transaction
+from omnigent.entities import StoredFile
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore, merge_file_metadata
 
 # Files are always listed per session, so pagination/ordering tests
 # scope their fixtures to a single session id.
@@ -390,7 +392,16 @@ def test_delete_session_files_batch_bounds_each_transaction(
         file_store.delete_session_files_batch(src_session, limit=0)
 
 
-def test_merge_source_metadata_changes_one_nested_dict_of_a_session_file(
+def _merge(file_store: SqlAlchemyFileStore, *args: Any, **kwargs: Any) -> StoredFile | None:
+    """Run the transaction-level merge helper in its own write transaction."""
+    return run_write_transaction(
+        file_store._session_immediate,
+        "merge_file_metadata",
+        lambda session: merge_file_metadata(session, *args, **kwargs),
+    )
+
+
+def test_merge_file_metadata_changes_one_nested_dict_of_a_session_file(
     file_store: SqlAlchemyFileStore,
 ) -> None:
     """Merging keeps other keys and the session, drops ``None`` values, and checks size."""
@@ -403,35 +414,34 @@ def test_merge_source_metadata_changes_one_nested_dict_of_a_session_file(
         source_metadata={"factory": {"kind": "upload", "folder": "old"}, "width": 3},
     )
 
-    moved = file_store.merge_source_metadata(
-        saved.id, session_id, "factory", {"folder": "design/research"}, max_bytes=1_000
+    moved = _merge(
+        file_store, saved.id, session_id, "factory", {"folder": "design/research"}, max_bytes=1_000
     )
     assert moved is not None and moved.session_id == session_id
     assert moved.source_metadata == {
         "factory": {"kind": "upload", "folder": "design/research"},
         "width": 3,
     }
-    top = file_store.merge_source_metadata(
-        saved.id, session_id, "factory", {"folder": None}, max_bytes=1_000
-    )
+    top = _merge(file_store, saved.id, session_id, "factory", {"folder": None}, max_bytes=1_000)
     assert top is not None and top.source_metadata == {"factory": {"kind": "upload"}, "width": 3}
     assert file_store.get(saved.id) == top
 
     # Another session's file, or a missing one, is left alone.
     assert (
-        file_store.merge_source_metadata(
-            saved.id, other_session, "factory", {"folder": "x"}, max_bytes=1_000
-        )
+        _merge(file_store, saved.id, other_session, "factory", {"folder": "x"}, max_bytes=1_000)
         is None
     )
     assert (
-        file_store.merge_source_metadata(
-            "0017bdafc0b60ad65aff5ea44c8e294d", session_id, "factory", {}, max_bytes=1_000
+        _merge(
+            file_store,
+            "0017bdafc0b60ad65aff5ea44c8e294d",
+            session_id,
+            "factory",
+            {},
+            max_bytes=1_000,
         )
         is None
     )
     with pytest.raises(ValueError, match="too large"):
-        file_store.merge_source_metadata(
-            saved.id, session_id, "factory", {"folder": "x" * 100}, max_bytes=50
-        )
+        _merge(file_store, saved.id, session_id, "factory", {"folder": "x" * 100}, max_bytes=50)
     assert file_store.get(saved.id) == top

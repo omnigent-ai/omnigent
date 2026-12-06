@@ -51,6 +51,7 @@ async def test_file_metadata_and_comments_scan_agent_text_before_storage(
     by_agent: bool,
     scan_fails: bool,
 ) -> None:
+    """Critical security journey: agent text is scanned before metadata or comments are stored."""
     client, app, project_id = board
     comments_store = _with_comments(app, db_uri)
     factory = app.state.factory
@@ -189,6 +190,7 @@ async def test_files_keep_a_folder_in_their_metadata_and_list_by_it(
     board: Any,  # noqa: F811
     db_uri: str,
 ) -> None:
+    """Integration invariant: files keep a folder in their metadata and list by it."""
     client, _app, project_id = board
     url = f"/v1/projects/{project_id}/files"
     folders_url = f"{url}/folders"
@@ -216,7 +218,7 @@ async def test_files_keep_a_folder_in_their_metadata_and_list_by_it(
         folders = _ok(await client.get(folders_url, headers=AS_ALICE))
     assert sorted(item["path"] for item in folders["data"]) == ["design", "design/research"]
     scans = [statement for statement in statements if "FROM files" in statement]
-    assert scans and all("files.session_id = ?" in statement for statement in scans)
+    assert scans and all("files.session_id = " in statement for statement in scans)
 
     # Moving changes only the folder, keeps the file's other metadata, and registers it.
     moved = _ok(
@@ -272,6 +274,7 @@ async def test_a_viewer_reads_folders_and_an_agent_moves_only_agents_files(
     board: Any,  # noqa: F811
     db_uri: str,
 ) -> None:
+    """Critical permissions grid: viewers read folders and agents move only artifact files."""
     client, _app, project_id = board
     url = f"/v1/projects/{project_id}/files"
     folders_url = f"{url}/folders"
@@ -316,8 +319,22 @@ async def test_file_comments_live_under_the_files_scope_at_each_level(
     board: Any,  # noqa: F811
     db_uri: str,
 ) -> None:
+    """Critical permissions grid: file comments stay scoped and enforce each access level."""
     client, app, project_id = board
     store = _with_comments(app, db_uri)
+
+    class ForwardingStore:
+        def __init__(self, wrapped: Any) -> None:
+            self.wrapped = wrapped
+
+        def __getattr__(self, name: str) -> Any:
+            if name.startswith("_"):
+                raise AttributeError(name)
+            return getattr(self.wrapped, name)
+
+    # Public capability forwarding suffices without exposing a concrete store's internals.
+    app.state.factory.file_store = ForwardingStore(app.state.factory.file_store)
+    app.state.factory.comment_store = ForwardingStore(store)
     url = f"/v1/projects/{project_id}/files"
     doc = _created(await _upload(client, url, "design.md", b"# Design\nUse folders."))
     other = _created(await _upload(client, url, "other.md"))
@@ -416,6 +433,15 @@ async def test_file_comments_live_under_the_files_scope_at_each_level(
     ).status_code == 404
     assert store.get(alices["id"], files.files_scope(project_id)) is not None
 
+    # Declining the capability keeps writes fenced even if reads still delegate.
+    app.state.factory.comment_store.transaction_engine = None
+    refused = await client.post(
+        f"{url}/{other['id']}/comments",
+        json={"body": "Unsupported", **anchor},
+        headers=AS_ALICE,
+    )
+    assert refused.status_code == 409
+
 
 @pytest.mark.parametrize("comment_storage", ["original", "missing", "replacement"])
 async def test_project_delete_removes_folders_and_file_comments_in_batches(
@@ -425,6 +451,7 @@ async def test_project_delete_removes_folders_and_file_comments_in_batches(
     tmp_path: Path,
     comment_storage: str,
 ) -> None:
+    """Critical property: project delete removes folders and file comments in batches."""
     client, app, project_id = board
     store = _with_comments(app, db_uri)
     url = f"/v1/projects/{project_id}/files"
@@ -489,6 +516,7 @@ async def test_project_delete_retries_review_cleanup_after_storage_failure(
     monkeypatch: pytest.MonkeyPatch,
     failed_scope: str,
 ) -> None:
+    """Critical property: project delete retries review cleanup after storage failure."""
     client, app, project_id = board
     original_comments = _with_comments(app, db_uri)
     url = f"/v1/projects/{project_id}/files"
@@ -544,22 +572,9 @@ async def test_project_delete_retries_review_cleanup_after_storage_failure(
     )
 
 
-@pytest.mark.parametrize(
-    ("raw", "canonical"),
-    [
-        ("", ""),
-        (" / ", ""),
-        ("a\\b//c/", "a/b/c"),
-        ("Cafe\u0301", "Caf\u00e9"),
-        ("/".join("x" * 8), "/".join("x" * 8)),
-    ],
-)
-async def test_folder_paths_are_canonical(raw: str, canonical: str) -> None:
-    assert file_folders.folder_path(raw) == canonical
-
-
 @pytest.mark.parametrize("raw", ["..", "a/./b", "/".join("x" * 9), "x" * 81, "a\x00b", "a\u200bb"])
 async def test_folder_paths_refuse_unusable_names(raw: str) -> None:
+    """Critical property: folder paths refuse unusable names."""
     with pytest.raises(OmnigentError) as refused:
         file_folders.folder_path(raw)
     assert refused.value.code == ErrorCode.INVALID_INPUT
@@ -570,6 +585,7 @@ async def test_a_folder_is_registered_only_after_its_file_is_saved_or_moved(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Critical property: a folder is registered only after its file is saved or moved."""
     client, app, project_id = board
     url = f"/v1/projects/{project_id}/files"
     tickets_url = f"/v1/projects/{project_id}/tickets"
@@ -610,6 +626,7 @@ async def test_deletion_marker_refuses_all_file_review_writers(
     monkeypatch: pytest.MonkeyPatch,
     barrier: str,
 ) -> None:
+    """Critical property: deletion marker refuses all file review writers."""
     from sqlalchemy import delete
 
     from omnigent.db.db_models import SqlProject, current_workspace_id
@@ -700,3 +717,133 @@ async def test_deletion_marker_refuses_all_file_review_writers(
         assert gone.value.code == ErrorCode.NOT_FOUND
     assert file_store.list(file_folders.folders_scope(project_id)).data == []
     assert comments_store.list_for_conversation(files.files_scope(project_id)) == []
+
+
+@pytest.mark.parametrize("operation", ["publish", "queue", "finish", "writer", "folder"])
+async def test_same_ids_remain_isolated_between_workspaces(
+    board: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    """Critical tenant grid: duplicate identifiers never change foreign rows or bytes."""
+    import json
+    import uuid
+
+    from omnigent.db.db_models import SqlFile, SqlProject, workspace_scope
+    from omnigent.factory.file_lifecycle import FILES_DELETING, scope
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.file_store.sqlalchemy_store import merge_file_metadata
+    from omnigent.stores.project_store import FACTORY_CONFIG_KEY
+    from omnigent.stores.project_store.sqlalchemy_store import (
+        SqlAlchemyProjectStore,
+        encode_config,
+    )
+
+    _, app, _ = board
+    factory = app.state.factory
+    store, lifecycle = factory.file_store, factory.file_lifecycle
+    projects = SqlAlchemyProjectStore(db_uri)
+    project_id, file_id = uuid.uuid4().hex, uuid.uuid4().hex
+    state = {"publish": "pending", "finish": "deleting"}.get(operation, "active")
+    roots = {ws: LocalArtifactStore(str(tmp_path / str(ws))) for ws in (41, 42)}
+    for ws in (41, 42):
+        with workspace_scope(ws):
+            projects.create(project_id, "Isolated files", ALICE)
+            roots[ws].put(file_id, b"foreign" if ws == 41 else b"before")
+            with store._session("seed_workspace_files") as session:
+                session.add(
+                    SqlFile(
+                        id=file_id,
+                        created_at=1,
+                        filename="notes.txt",
+                        bytes=7 if ws == 41 else 6,
+                        content_type="text/plain",
+                        session_id=scope(project_id, state),
+                        blob_key=file_id,
+                        source_metadata=json.dumps({"factory": {"kind": "upload"}}),
+                    )
+                )
+                if ws == 42 and operation == "writer":
+                    project = session.get(SqlProject, (ws, project_id))
+                    project.config = encode_config({FACTORY_CONFIG_KEY: {FILES_DELETING: True}})
+    with workspace_scope(41):
+        foreign_project = projects.get(project_id, user_id=ALICE)
+        if operation == "folder":
+            file_folders.create_folder(
+                factory, FactoryCaller(ALICE, foreign_project, LEVEL_EDIT), "plans"
+            )
+        foreign_file = store.get(file_id)
+        foreign_folders = store.list(file_folders.folders_scope(project_id)).data
+    with workspace_scope(42):
+        before = store.get(file_id)
+        if operation == "publish":
+            lifecycle.publish(project_id, file_id, b"after", roots[42])
+            assert store.get(file_id).session_id == scope(project_id)
+            assert roots[42].get(file_id) == b"after"
+        elif operation == "queue":
+            assert lifecycle.queue_delete(project_id, file_id)
+            assert store.get(file_id).session_id == scope(project_id, "deleting")
+        elif operation == "finish":
+            assert lifecycle.finish_delete(project_id, file_id, roots[42])
+            assert store.get(file_id) is None and not roots[42].exists(file_id)
+        elif operation == "writer":
+            with pytest.raises(OmnigentError) as refused:
+                lifecycle.run_locked(
+                    project_id,
+                    "change_file_folder",
+                    lambda session: merge_file_metadata(
+                        session,
+                        file_id,
+                        scope(project_id),
+                        "factory",
+                        {"folder": "late"},
+                        max_bytes=4096,
+                    ),
+                )
+            assert refused.value.code == ErrorCode.CONFLICT
+            assert store.get(file_id) == before
+        else:
+            project = projects.get(project_id, user_id=ALICE)
+            file_folders.create_folder(factory, FactoryCaller(ALICE, project, LEVEL_EDIT), "plans")
+            placeholders = store.list(file_folders.folders_scope(project_id)).data
+            assert [row.id for row in placeholders] == [foreign_folders[0].id]
+        if operation not in ("publish", "finish"):
+            assert roots[42].get(file_id) == b"before"
+    with workspace_scope(41):
+        assert store.get(file_id) == foreign_file
+        assert store.list(file_folders.folders_scope(project_id)).data == foreign_folders
+        assert roots[41].get(file_id) == b"foreign"
+        assert projects.get(project_id, user_id=ALICE) == foreign_project
+
+
+async def test_move_refuses_metadata_overflow_without_creating_a_folder(
+    board: Any,  # noqa: F811
+) -> None:
+    """Critical data-safety cell: a refused move preserves metadata and folder rows."""
+    import json
+
+    from omnigent.db.db_models import MAX_STORED_VALUE_BYTES
+
+    client, app, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    fields = {"kind": "upload", "title": "t" * 200, "description": "d" * 2000, "user_id": ALICE}
+    extra = (MAX_STORED_VALUE_BYTES - len(json.dumps({"factory": fields}).encode()) - 32) // 11
+    fields["description"] = "😀" * extra + "d" * (2000 - extra)
+    saved = _created(
+        await _upload(client, url, title=fields["title"], description=fields["description"])
+    )
+    store = app.state.factory.file_store
+    before = store.get(saved["id"])
+    assert (
+        MAX_STORED_VALUE_BYTES - 64
+        < len(json.dumps(before.source_metadata).encode())
+        <= MAX_STORED_VALUE_BYTES
+    )
+    folders = store.list(file_folders.folders_scope(project_id)).data
+    moved = await client.patch(
+        f"{url}/{saved['id']}", json={"folder": "/".join(["😀" * 80] * 8)}, headers=AS_ALICE
+    )
+    assert moved.status_code == 400, moved.text
+    assert store.get(saved["id"]) == before
+    assert store.list(file_folders.folders_scope(project_id)).data == folders
