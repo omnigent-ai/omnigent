@@ -376,7 +376,6 @@ afterEach(() => {
 });
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {
-  // A real panel flow checks that editors, drafts, the composer and output adapters fit together.
   const server = serve();
   await resolveIdentity();
   const view = mount(<TicketView />);
@@ -478,7 +477,6 @@ it("searches the board, opens a result and saves a stage name", async () => {
 });
 
 it("shares a project and links then unlinks its Slack channel", async () => {
-  // Independent sharing and Slack forms must round trip through the same project and real hooks.
   const server = serve();
   await resolveIdentity();
   mount(<SettingsView />);

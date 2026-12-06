@@ -1581,6 +1581,7 @@ async def test_replacement_registration_timeout_preserves_provider_guidance(
     fake = FakeSandboxLauncher(on_host_start=expire_registration)
     # Only this module's asyncio binding is replaced; the event loop and other
     # modules keep the real timeout.
+    # This relies on fire.py's only asyncio.timeout call being the registration wait.
     monkeypatch.setattr(
         fire_mod,
         "asyncio",
