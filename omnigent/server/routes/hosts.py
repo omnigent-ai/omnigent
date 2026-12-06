@@ -100,7 +100,7 @@ from omnigent.server.routes._workspace_validation import (
     _is_windows_absolute_path,
     restore_host_filesystem_url_path,
 )
-from omnigent.server.schemas import SessionGitOptions
+from omnigent.server.schemas import HostList, HostSummary, SessionGitOptions
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
@@ -982,18 +982,19 @@ def create_hosts_router(
             update_harness_accounts(conn, result_accounts)
         return conn.hello.configured_harnesses, conn.hello.harness_accounts
 
-    @router.get("/hosts")
-    async def list_hosts(request: Request) -> dict[str, list[dict[str, Any]]]:
+    @router.get("/hosts", response_model_exclude_unset=True)
+    async def list_hosts(request: Request) -> HostList:
         """List all hosts owned by the authenticated user.
 
         Returns both online and offline hosts, with live runner
         information for online hosts.
 
         :param request: The incoming request (for auth).
-        :returns: ``{"hosts": [...]}`` with host details — ``host_id``,
-            ``name``, ``owner``, ``status``, ``sandbox_provider``,
-            ``configured_harnesses``, and ``gateway_inference`` (``None`` when
-            no connected host has reported it to this replica).
+        :returns: A :class:`HostList`; each :class:`HostSummary` carries
+            ``host_id``, ``name``, ``owner``, ``status``, ``sandbox_provider``,
+            ``configured_harnesses``, ``gateway_inference`` and
+            ``interactive_shells`` (the last two ``None`` when no connected
+            host has reported them to this replica).
         """
         # require_user: unauthenticated callers 401. user_id is None
         # only when auth is disabled entirely — there the single-user
@@ -1008,7 +1009,7 @@ def create_hosts_router(
         # against a consistent "now" (host_is_live's documented idiom).
         now = now_epoch()
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
-        result: list[dict[str, Any]] = []
+        result: list[HostSummary] = []
         for host in hosts:
             # Status comes from the DB, not host_registry. The registry
             # is per-replica; if a host is connected to replica B and
@@ -1057,8 +1058,8 @@ def create_hosts_router(
                 item["harness_login_supported"] = bool(
                     conn is not None and CAP_HARNESS_LOGIN in conn.hello.capabilities
                 )
-            result.append(item)
-        return {"hosts": result}
+            result.append(HostSummary(**item))
+        return HostList(hosts=result)
 
     @router.get("/hosts/{host_id}")
     async def get_host(
