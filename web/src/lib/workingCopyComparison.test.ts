@@ -677,6 +677,59 @@ describe("comparison fetchers", () => {
     expect(readFile).toHaveBeenCalledWith(SESSION, "src/a b.ts", undefined);
   });
 
+  it("reads a snapshot listing's head side from the snapshot's blob, never the working file", async () => {
+    const readBaseFile = vi.fn(async (_session: string, file: { object: string }) =>
+      text(file.object.startsWith("base-") ? "old\n" : "captured\n"),
+    );
+    const readFile = vi.fn(async () => text("live\n"));
+    serving({ readBaseFile, readFile });
+    const snapshot = {
+      commit: "s".repeat(40),
+      capturedAtUnix: 1n,
+      capturing: false,
+      skippedFiles: 0,
+    };
+    const file = changedFile("a.ts", { committed: { object: "snap-a.ts" } });
+    const listed = branchPointListingFrom(SESSION, listing([file], { snapshot }), 0);
+    const id = listed?.kind === "comparison" ? listed.comparison.id : "";
+    await expect(fetchComparisonFileText(SESSION, id, "a.ts")).resolves.toMatchObject({
+      before: "old\n",
+      after: "captured\n",
+    });
+    expect(readBaseFile).toHaveBeenLastCalledWith(
+      SESSION,
+      { commit: snapshot.commit, path: "a.ts", object: "snap-a.ts" },
+      undefined,
+      "",
+    );
+    expect(readFile).not.toHaveBeenCalled();
+    // A newer snapshot of the same base is a new comparison, so nothing stale is reused.
+    const newer = branchPointListingFrom(
+      SESSION,
+      listing([file], { snapshot: { ...snapshot, commit: "t".repeat(40) } }),
+      1,
+    );
+    expect(newer?.kind === "comparison" && newer.comparison.id).not.toBe(id);
+  });
+
+  it("carries how many changed files the snapshot left out, and none without a snapshot", () => {
+    const snapshot = {
+      commit: "s".repeat(40),
+      capturedAtUnix: 1n,
+      capturing: false,
+      skippedFiles: 3,
+    };
+    const file = changedFile("a.ts", { committed: { object: "snap-a.ts" } });
+    const captured = branchPointListingFrom(SESSION, listing([file], { snapshot }), 0);
+    const before = branchPointListingFrom(
+      SESSION,
+      listing([file], { snapshot: { ...snapshot, commit: "" } }),
+      0,
+    );
+    expect(captured?.kind === "comparison" && captured.comparison.snapshotSkippedFiles).toBe(3);
+    expect(before?.kind === "comparison" && before.comparison.snapshotSkippedFiles).toBe(0);
+  });
+
   it("lists and reads a worktree's files in its folder, apart from the workspace's", async () => {
     const asked = vi.fn(async () => listing([changedFile("a.ts")]));
     const readBaseFile = vi.fn(async () => text("old\n"));

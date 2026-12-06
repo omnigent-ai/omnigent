@@ -1,0 +1,175 @@
+"""Working-copy comparisons served from the latest snapshot commit, behind the flag."""
+
+from __future__ import annotations
+
+import shutil
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
+    CHANGE_STATUS_ADDED,
+    CHANGE_STATUS_MODIFIED,
+    COMPARISON_KIND_BRANCH_POINT,
+    COMPARISON_KIND_LAST_COMMIT,
+    Comparison,
+    ListBranchCommitsRequest,
+    ListWorkingCopyChangesRequest,
+    ReadBaseFileRequest,
+)
+from omnigent.host.workspace_git import snapshot_store, snapshots, working_copy
+from omnigent.host.workspace_git.comparison import list_branch_commits
+from omnigent.host.workspace_git.working_copy import list_working_copy_changes, read_base_file
+from tests._helpers.polling import poll_until_async
+from tests.host.test_workspace_git_runner import _git, _repository
+from tests.host.test_workspace_git_working_copy import _add_remote
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="stores use POSIX locks")
+
+
+@pytest.fixture
+def snapshots_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(snapshot_store, "_temporary_roots", lambda: ())
+    monkeypatch.setattr(snapshots, "enabled", lambda: True)
+    monkeypatch.setattr(snapshots, "_host", snapshots._Host())
+    yield
+    snapshots.close()
+
+
+def _no_live_listing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail if a request lists the working tree, whose untracked walk takes minutes in a
+    large checkout."""
+
+    async def refuse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("a request listed the working tree")
+
+    monkeypatch.setattr(working_copy, "list_changes", refuse)
+
+
+async def _changes(root: Path, kind: int = COMPARISON_KIND_LAST_COMMIT):  # type: ignore[no-untyped-def]
+    return await list_working_copy_changes(
+        root,
+        ListWorkingCopyChangesRequest(comparison=Comparison(kind=kind)),  # type: ignore[arg-type]
+    )
+
+
+async def _captured(root: Path, kind: int = COMPARISON_KIND_LAST_COMMIT):  # type: ignore[no-untyped-def]
+    """Ask until the response comes from a finished snapshot."""
+    await _changes(root, kind)
+    manager = snapshots.working_copy_snapshots()
+    assert manager is not None
+    await poll_until_async(
+        lambda: (
+            not any(
+                state.capturing is not None and not state.capturing.done()
+                for state in manager._checkouts.values()
+            )
+        ),
+        timeout_s=30,
+    )
+    return await _changes(root, kind)
+
+
+async def test_the_first_request_lists_committed_changes_and_never_waits(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    _no_live_listing(monkeypatch)
+
+    first = await _changes(root)
+
+    assert list(first.files) == []  # against HEAD, committed changes alone are none
+    assert first.base.snapshot.capturing and not first.base.snapshot.commit
+
+
+async def test_a_later_request_lists_edits_and_untracked_files_from_the_snapshot(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    (root / "new.txt").write_text("new\n")
+    _no_live_listing(monkeypatch)
+
+    response = await _captured(root)
+
+    statuses = {file.path: file.status for file in response.files}
+    assert statuses == {"a.txt": CHANGE_STATUS_MODIFIED, "new.txt": CHANGE_STATUS_ADDED}
+    assert all(file.committed.object and not file.HasField("working") for file in response.files)
+    snapshot = response.base.snapshot
+    assert snapshot.commit and snapshot.captured_at_unix > 0
+    assert response.base.head == _git(root, "rev-parse", "HEAD").strip()
+
+    edited = next(file for file in response.files if file.path == "a.txt")
+    request = ReadBaseFileRequest(
+        commit=snapshot.commit, path="a.txt", object=edited.committed.object
+    )
+    chunks = [chunk async for chunk in read_base_file(root, request)]
+    assert b"".join(chunk.data for chunk in chunks) == b"edited\n"
+
+
+async def test_the_branch_point_comparison_also_comes_from_the_snapshot(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "repo")
+    _add_remote(root, "origin")
+    _git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    (root / "new.txt").write_text("new\n")
+    _no_live_listing(monkeypatch)
+
+    response = await _captured(root, COMPARISON_KIND_BRANCH_POINT)
+
+    assert response.base.snapshot.commit
+    assert [file.path for file in response.files] == ["new.txt"]
+
+
+async def test_heads_commit_list_carries_the_working_copy_above_it(
+    snapshots_on: None, tmp_path: Path
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "new.txt").write_text("new\n")
+    await _captured(root)
+
+    listed = await list_branch_commits(root, ListBranchCommitsRequest(base_revision="HEAD"))
+
+    assert listed.working_copy.commit
+    assert listed.working_copy.commit == (await _changes(root)).base.snapshot.commit
+
+
+async def test_a_snapshot_whose_objects_went_missing_falls_back_to_committed_changes(
+    snapshots_on: None, tmp_path: Path
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "new.txt").write_text("new\n")
+    captured = await _captured(root)
+    assert captured.base.snapshot.commit
+    manager = snapshots.working_copy_snapshots()
+    assert manager is not None
+    store = next(iter(manager._checkouts.values())).store
+    assert store is not None
+    shutil.rmtree(store.git_directory / "objects")
+    (store.git_directory / "objects").mkdir()
+
+    response = await _changes(root)
+
+    assert not response.base.snapshot.commit and list(response.files) == []
+
+
+async def test_with_the_flag_off_the_working_copy_is_listed_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(snapshots, "enabled", lambda: False)
+    monkeypatch.setattr(snapshots, "_host", snapshots._Host())
+    root = _repository(tmp_path / "repo")
+    (root / "new.txt").write_text("new\n")
+
+    response = await _changes(root)
+    listed = await list_branch_commits(root, ListBranchCommitsRequest(base_revision="HEAD"))
+
+    assert [file.path for file in response.files] == ["new.txt"]
+    assert response.files[0].HasField("working") and not response.base.HasField("snapshot")
+    assert not listed.HasField("working_copy")

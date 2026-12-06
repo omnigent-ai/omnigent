@@ -883,6 +883,25 @@ export function listWorkingCopyChangesViaWorkspaceApi(
   );
 }
 
+/** Lists working-copy comparisons from a snapshot commit instead of the working tree. */
+export const WORKING_COPY_SNAPSHOT_FEATURE = "comparison.working_copy_snapshot";
+
+/**
+ * Whether the session's host lists the working copy from snapshot commits, so its
+ * uncommitted changes come from the host rather than the runner's walk of the working tree.
+ */
+export async function servesWorkingCopySnapshotsViaWorkspaceApi(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const served = await viaWorkspaceApi(sessionId, "listWorkingCopyChanges", async () => true, {
+    ...GIT_OPTIONS,
+    signal,
+    features: [WORKING_COPY_SNAPSHOT_FEATURE],
+  });
+  return served === true;
+}
+
 /**
  * Read a file's content at a commit, in the REST file payload's shape.
  *

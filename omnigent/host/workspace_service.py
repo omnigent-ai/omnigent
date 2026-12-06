@@ -83,7 +83,7 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
 from omnigent.entities.pagination import PagedList
 from omnigent.host import workspace_fuzzy
 from omnigent.host.frames import HostWorkspaceCallFrame, HostWorkspaceReplyFrame
-from omnigent.host.workspace_git import comparison, context, working_copy
+from omnigent.host.workspace_git import comparison, context, snapshots, working_copy
 from omnigent.host.workspace_git.ignored import DirectoryIgnores
 from omnigent.host.workspace_git.repository_folder import repository_folder
 from omnigent.host.workspace_git.runner import Deadline, GitError, runs_on_this_host
@@ -142,6 +142,12 @@ class _Served:
 # A PR's info names the account its writes use: a client may then offer changes as that account.
 WRITE_ACCOUNT_FEATURE = "pull_request_account.write_account"
 
+
+def _snapshot_features() -> tuple[str, ...]:
+    """The working-copy snapshot feature, where this host's flag turns it on."""
+    return (snapshots.FEATURE,) if snapshots.working_copy_snapshots() is not None else ()
+
+
 # The methods this host answers. Only these, and GetCapabilities, are dispatched.
 _SERVED: dict[str, _Served] = {
     "ListDirectory": _Served(
@@ -160,7 +166,7 @@ _SERVED: dict[str, _Served] = {
     "ResolveWorkingCopyBase": _Served(
         features=("revision_comparison", "comparison.repository"), tool="git"
     ),
-    "ListWorkingCopyChanges": _Served(tool="git"),
+    "ListWorkingCopyChanges": _Served(tool="git", optional_features=_snapshot_features),
     "ReadBaseFile": _Served(tool="git"),
     "ListRepositoryRefs": _Served(tool="git"),
     "ListBranchCommits": _Served(features=("branch_commits", "branch_commits.head"), tool="git"),
@@ -381,7 +387,7 @@ class WorkspaceService(WorkspaceServiceMethods):
         reader = await _read(self._reader_for, ctx)
         folder = await repository_folder(reader, request.repository)
         return await working_copy.list_working_copy_changes(
-            folder.path, request, folder.repository
+            folder.path, request, folder.repository, workspace=reader.root
         )
 
     async def read_base_file(
@@ -413,7 +419,9 @@ class WorkspaceService(WorkspaceServiceMethods):
     ) -> ListBranchCommitsResponse:
         reader = await _read(self._reader_for, ctx)
         folder = await repository_folder(reader, request.repository)
-        return await comparison.list_branch_commits(folder.path, request, folder.repository)
+        return await comparison.list_branch_commits(
+            folder.path, request, folder.repository, workspace=reader.root
+        )
 
     async def resolve_repository_context(
         self,

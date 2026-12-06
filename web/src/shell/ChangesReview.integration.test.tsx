@@ -236,6 +236,27 @@ describe("Changes review's comparison notes", () => {
     ]);
   });
 
+  it("says how many changed files the working-copy snapshot left out", async () => {
+    const comparison: BranchPointComparison = {
+      id: "cmp_snapshot",
+      ref: "origin/main",
+      baseOid: "a".repeat(40),
+      headOid: "b".repeat(40),
+      refOid: "c".repeat(40),
+      entries: [],
+      unrepresentableNames: 1,
+      snapshotSkippedFiles: 2,
+      listedAt: 1,
+    };
+    const shared = changes({ comparison: { base: "branch-point", comparison, status: null } });
+    mocks.source.mockReturnValue(source(shared));
+    renderReview();
+    await screen.findByTestId("review");
+    expect(screen.getByTestId("changes-review-left-out")).toHaveTextContent(
+      "1 file with a name that can't be shown. 2 changed files aren't shown: they're too large, can't be read, or Git can't record them",
+    );
+  });
+
   it("says once, under its toolbar, how many files the branch-point listing left out", async () => {
     const comparison: BranchPointComparison = {
       id: "cmp_1",

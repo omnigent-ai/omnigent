@@ -695,6 +695,31 @@ message WorkingCopyBase {
   string base_display = 8;
   string head_display = 9;
   bool head_is_working_copy = 10;
+
+  // For a working-copy comparison on a host with the feature
+  // "comparison.working_copy_snapshot": the snapshot the changes were listed
+  // from. Its files' contents come from `ChangedFile.committed` blobs, read
+  // with ReadBaseFile at `snapshot.commit`; the working tree isn't read.
+  WorkingCopySnapshot snapshot = 11;
+}
+
+// The working copy captured as a commit in the host's private store: HEAD's
+// child holding the uncommitted work, untracked files included. Captured in
+// the background; a request never waits for one.
+message WorkingCopySnapshot {
+  // The snapshot commit. Empty when the working copy has no uncommitted
+  // changes, or before the first capture finishes; the changes listed are
+  // then the committed ones alone.
+  string commit = 1;
+
+  // When the snapshot was captured, as Unix seconds; 0 before the first one.
+  int64 captured_at_unix = 2;
+
+  // A capture is running, so a newer snapshot will follow.
+  bool capturing = 3;
+
+  // Changed or untracked files left out of the snapshot by its size limits.
+  uint32 skipped_files = 4;
 }
 
 message ResolveWorkingCopyBaseRequest {
@@ -911,6 +936,11 @@ message ListBranchCommitsResponse {
   WorkingCopyBase base = 1;
   repeated BranchCommit commits = 2;
   bool truncated = 3;
+
+  // The working copy's uncommitted changes as a commit above HEAD's, on a
+  // host with the feature "comparison.working_copy_snapshot". Listed only
+  // when the head asked for is HEAD.
+  WorkingCopySnapshot working_copy = 4;
 }
 
 message ResolveRepositoryContextRequest {}

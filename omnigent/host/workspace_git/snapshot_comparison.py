@@ -1,0 +1,93 @@
+"""Working-copy comparisons served from the latest snapshot commit instead of the working tree.
+
+With the ``working_copy_snapshot`` flag on, a comparison whose head is the working copy lists
+the files that differ between its base and the snapshot, as for any committed head, so no
+request walks the working tree or reads its files. Before the first snapshot for the current
+HEAD exists, it lists the committed changes alone, and a capture runs in the background.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from pathlib import Path
+
+from omnigent.api.workspace.v1alpha1.workspace_pb2 import WorkingCopySnapshot as SnapshotMessage
+from omnigent.host.workspace_git import snapshot_store, snapshots
+from omnigent.host.workspace_git.runner import Deadline, GitError, GitRepository
+from omnigent.host.workspace_git.working_copy import ComparisonBase, WorkingCopyChanges
+
+
+def _store_view(store: GitRepository, repository: GitRepository) -> GitRepository:
+    """The store, seen from the folder the request compared, so paths stay relative to it."""
+    return dataclasses.replace(
+        store, working_directory=repository.working_directory, prefix=repository.prefix
+    )
+
+
+async def snapshot_changes(
+    repository: GitRepository, base: ComparisonBase, workspace: Path, deadline: Deadline
+) -> WorkingCopyChanges | None:
+    """List a working-copy comparison from the snapshot, or ``None`` when the flag is off.
+
+    :param repository: The checkout, at the folder the request compared.
+    :param base: The resolved comparison; its head is HEAD.
+    :param workspace: The workspace the request reads, for the store's sandbox check.
+    """
+    from omnigent.host.workspace_git.comparison import list_revision_changes
+
+    manager = snapshots.working_copy_snapshots()
+    if manager is None:
+        return None
+    # The store's check first, so a store found changed is captured again right away.
+    store = manager.store_for(repository)
+    latest = manager.latest(repository, workspace)
+    message = SnapshotMessage(capturing=manager.capturing(repository))
+    reader, head = repository, base.head
+    if latest is not None and latest.head == base.head:
+        message.captured_at_unix = int(latest.captured_at)
+        message.skipped_files = latest.skipped_files
+        if latest.commit is not None and store is not None:
+            reader, head = _store_view(store, repository), latest.commit
+            message.commit = latest.commit
+    committed = dataclasses.replace(base, head=head, head_is_working_copy=False)
+    try:
+        changes = await list_revision_changes(reader, committed, deadline)
+    except GitError as error:
+        if reader is repository or not snapshot_store.is_missing_object_error(error):
+            raise
+        # The user's gc pruned an object the snapshot shares: committed changes for now.
+        manager.mark_stale(repository)
+        message.commit = ""
+        changes = await list_revision_changes(
+            repository, dataclasses.replace(committed, head=base.head), deadline
+        )
+    changes.base = dataclasses.replace(base, snapshot=message)
+    return changes
+
+
+def snapshot_reader(repository: GitRepository, commit: str) -> GitRepository | None:
+    """The store to read ``commit`` from, when it's this checkout's latest snapshot."""
+    manager = snapshots.working_copy_snapshots()
+    if manager is None:
+        return None
+    store = manager.store_for(repository)
+    latest = manager.published(repository)
+    if store is None or latest is None or latest.commit != commit:
+        return None
+    return _store_view(store, repository)
+
+
+def working_copy_entry(
+    repository: GitRepository, head: str, workspace: Path
+) -> SnapshotMessage | None:
+    """The working copy as a commit above ``head``, for the Diffs page's commit list."""
+    manager = snapshots.working_copy_snapshots()
+    if manager is None:
+        return None
+    latest = manager.latest(repository, workspace)
+    message = SnapshotMessage(capturing=manager.capturing(repository))
+    if latest is not None and latest.head == head:
+        message.captured_at_unix = int(latest.captured_at)
+        message.skipped_files = latest.skipped_files
+        message.commit = latest.commit or ""
+    return message

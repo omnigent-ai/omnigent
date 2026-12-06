@@ -89,7 +89,7 @@ import {
   useBrowseLocationChanges,
 } from "./filesPane/browseLocations";
 import { sessionChoiceCount, workingCopyComparisonsAt } from "@/lib/workingCopyComparisons";
-import { unrepresentableNote, WorkingCopyDiffReviewBody } from "./WorkingCopyDiffReview";
+import { leftOutNote, WorkingCopyDiffReviewBody } from "./WorkingCopyDiffReview";
 import { useLastInteractedSurface } from "./useLastInteractedSurface";
 import {
   landingStands,
@@ -411,7 +411,7 @@ function ComparisonNotes({
   asleep: boolean;
 }) {
   const listing = hostListing(comparison);
-  const leftOut = listing ? unrepresentableNote(listing.unrepresentableNames) : null;
+  const leftOut = listing ? leftOutNote(listing) : null;
   return (
     <>
       <ComparisonStatusRow view={view} asleep={asleep} />
@@ -1051,6 +1051,11 @@ function ChangesReviewAt({
           onChoose={(commit) => {
             setChosenCommit({ oid: commit.oid, open: true });
             setCommitFocus({ target: "commit" });
+          }}
+          // The host's snapshot of the working copy: its uncommitted changes, in Changes.
+          onChooseWorkingCopy={() => {
+            view.showLastCommit();
+            showSection("changes", false);
           }}
         />
       )}

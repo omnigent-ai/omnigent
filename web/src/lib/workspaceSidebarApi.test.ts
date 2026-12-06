@@ -8,6 +8,7 @@ const workspaceApi = vi.hoisted(() => ({
   searchTextViaWorkspaceApi: vi.fn(),
   resolveWorkingCopyBaseViaWorkspaceApi: vi.fn(),
   listWorkingCopyChangesViaWorkspaceApi: vi.fn(),
+  servesWorkingCopySnapshotsViaWorkspaceApi: vi.fn(),
   readBaseFileViaWorkspaceApi: vi.fn(),
   readLinkTextViaWorkspaceApi: vi.fn(),
   listRepositoryRefsViaWorkspaceApi: vi.fn(),
@@ -89,6 +90,7 @@ describe("DEFAULT_WORKSPACE_SIDEBAR_API", () => {
   const GIT_METHODS = [
     ["resolveWorkingCopyBase", "resolveWorkingCopyBaseViaWorkspaceApi", [comparison, signal]],
     ["listWorkingCopyChanges", "listWorkingCopyChangesViaWorkspaceApi", [comparison, signal]],
+    ["servesWorkingCopySnapshots", "servesWorkingCopySnapshotsViaWorkspaceApi", [signal]],
     ["readBaseFile", "readBaseFileViaWorkspaceApi", [baseFile, signal]],
     ["readLinkText", "readLinkTextViaWorkspaceApi", ["link", signal]],
     ["listRepositoryRefs", "listRepositoryRefsViaWorkspaceApi", [signal]],
