@@ -74,7 +74,7 @@ class HttpTurnDelivery(_HttpPlaneClient):
                             f"/internal/v1/sessions/{quote(session_id, safe='')}/turns",
                             json=request.model_dump(),
                         )
-                    except (httpx.TimeoutException, httpx.NetworkError):
+                    except httpx.TransportError:
                         if attempt == 0:
                             continue
                         return None
