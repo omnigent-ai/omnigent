@@ -1359,11 +1359,11 @@ def _mount_automations(app: FastAPI) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owner_action", ["pause", "reset", "edit"])
+@pytest.mark.parametrize("owner_action", ["pause", "reset", "edit", "shared-edit"])
 async def test_owner_pause_wins_during_repair(
     make: Any, monkeypatch: pytest.MonkeyPatch, owner_action: str
 ) -> None:
-    """Owner pause, reset, or edit during replacement must survive attachment."""
+    """Owner changes survive Repair, including retirement of a shared automatic task."""
     import asyncio
 
     from omnigent.server.routes import _workspace_validation
@@ -1374,9 +1374,15 @@ async def test_owner_pause_wins_during_repair(
     tasks = app.state.scheduled_task_store
     original = tasks.get(binding["manager_task_id"])
     app.state.factory.conversation_store.update_conversation(original.session_id, archived=True)
+    if owner_action == "shared-edit":
+        from omnigent.server.auth import LEVEL_READ
+
+        app.state.permission_store.grant_for_scheduled_task(BOB, original.id, LEVEL_READ)
     before_grants = {
         grant.conversation_id for grant in app.state.permission_store.list_for_user(ALICE)
     }
+    conversations = app.state.factory.conversation_store
+    before_sessions = {row.id for row in conversations.list_conversations(limit=100).data}
     reached, release = asyncio.Event(), asyncio.Event()
     original_stat = _workspace_validation._ask_host_stat
     blocked = False
@@ -1424,6 +1430,13 @@ async def test_owner_pause_wins_during_repair(
         assert after_grants - before_grants == (
             {winner.session_id} if owner_action == "reset" else set()
         )
+        if owner_action == "shared-edit":
+            assert {
+                row.id for row in conversations.list_conversations(limit=100).data
+            } == before_sessions
+            assert [row.id for row in tasks.list(owner_user_id=ALICE)] == [original.id]
+            links = (await client.get(_links(project))).json()["data"]
+            assert links[0]["manager_task_id"] == original.id
 
 
 @pytest.mark.asyncio

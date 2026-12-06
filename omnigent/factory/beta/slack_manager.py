@@ -435,6 +435,18 @@ def _cleanup_manager_grants(
         return False
 
 
+class _ManagerRetirementConflict(OmnigentError):
+    """An owner changed the original task while its replacement was prepared."""
+
+
+def _require_retirement_snapshot(current: ScheduledTask | None, previous: ScheduledTask) -> None:
+    if current != previous:
+        raise _ManagerRetirementConflict(
+            "The automation changed while it was being repaired; try again",
+            code=ErrorCode.CONFLICT,
+        )
+
+
 def stop_manager(
     tasks: ScheduledTaskStore,
     project_id: str,
@@ -443,6 +455,7 @@ def stop_manager(
     actor: str | None,
     bounded: bool = False,
     permissions: PermissionStore | None = None,
+    snapshot: ScheduledTask | None = None,
 ) -> None:
     """Retire automatic tasks, keeping bounded retention work resumable on the binding."""
     del project_id
@@ -453,9 +466,15 @@ def stop_manager(
     if task is not None:
         _require_owner(task, actor)
     if binding.get("created_manager_task_id") == task_id:
+
+        def require_unchanged_owner(current: ScheduledTask) -> None:
+            _require_owner(current, actor)
+            if snapshot is not None:
+                _require_retirement_snapshot(current, snapshot)
+
         tasks.delete(
             task_id,
-            guard=lambda current: _require_owner(current, actor),
+            guard=require_unchanged_owner,
             drain_history=not bounded,
         )
         grants_done = _cleanup_manager_grants(permissions, task_id, bounded=bounded)
@@ -472,10 +491,20 @@ def retire_manager(
     *,
     actor: str | None,
     permissions: PermissionStore | None,
+    snapshot: ScheduledTask | None = None,
 ) -> None:
-    """After binding commit, leave a failed delete paused and log best-effort cleanup."""
+    """Keep owner edits as conflicts and log other best-effort retirement failures."""
     try:
-        stop_manager(tasks, project_id, binding, actor=actor, permissions=permissions)
+        stop_manager(
+            tasks,
+            project_id,
+            binding,
+            actor=actor,
+            permissions=permissions,
+            snapshot=snapshot,
+        )
+    except _ManagerRetirementConflict:
+        raise
     except Exception as error:  # noqa: BLE001 - Keep the original result.
         _logger.warning(
             "Could not retire Slack manager %s (%s)",
@@ -511,13 +540,14 @@ def ensure_manager(
                 and payload.get("created_manager_task_id") == previous.id
                 and result["manager_task_id"] != previous.id
             ):
-                retire_manager(
-                    tasks,
-                    project.id,
-                    payload,
-                    actor=project.user_id,
-                    permissions=factory.slack_manager_permissions,
-                )
+                if previous.state == "deleted":
+                    retire_manager(
+                        tasks,
+                        project.id,
+                        payload,
+                        actor=project.user_id,
+                        permissions=factory.slack_manager_permissions,
+                    )
                 record(
                     factory.beta,
                     project.id,
@@ -637,6 +667,7 @@ def _ensure_manager(
             if task is None or task.state == "deleted" or session_id is None or replaces_task
             else task.agent_id
         )
+    retirement_snapshot = None
     if replaces_task:
         assert task is not None
         # Save the intended state before stopping a task that must be replaced.
@@ -649,11 +680,15 @@ def _ensure_manager(
             expected_metadata={"manager_task_id": task.id},
         ):
             raise OmnigentError("The Slack link changed; retry repair", code=ErrorCode.CONFLICT)
-        tasks.update(
+        stopped = tasks.update(
             task.id,
             state="paused",
             guard=lambda current: _require_snapshot(current, task, task.state),
         )
+        if payload.get("created_manager_task_id") == task.id:
+            if stopped is None:
+                raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+            retirement_snapshot = stopped
         paused.append(task)
         record(
             store,
@@ -728,6 +763,18 @@ def _ensure_manager(
         _require_repair_snapshot(snapshot, task)
     prepared = None
     attached = False
+
+    def retire_original() -> None:
+        if retirement_snapshot is not None:
+            retire_manager(
+                tasks,
+                project.id,
+                payload,
+                actor=project.user_id,
+                permissions=factory.slack_manager_permissions,
+                snapshot=retirement_snapshot,
+            )
+
     try:
         if session_id is None:
             desired = replace(
@@ -753,8 +800,11 @@ def _ensure_manager(
                     manager_task_id=task_id,
                     reason=error.message,
                 )
+                retire_original()
                 return _link_json(binding_id, payload | {"manager_task_id": task_id})
             session_id = prepared.session_id
+        if retirement_snapshot is not None:
+            _require_retirement_snapshot(tasks.get(retirement_snapshot.id), retirement_snapshot)
         saved = tasks.update(
             task_id,
             prompt=configuration["prompt"],
@@ -782,6 +832,7 @@ def _ensure_manager(
                 "The automation changed while it was being repaired; try again",
                 code=ErrorCode.CONFLICT,
             )
+        retire_original()
         attached = True
     finally:
         if prepared is not None and not attached:
