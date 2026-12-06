@@ -92,8 +92,7 @@ export const HEALTHY_CONNECTION_MS = 5_000;
  *
  * @returns The fully-qualified WebSocket URL.
  */
-function buildUpdatesUrl(): string {
-  const path = "/v1/sessions/updates";
+function buildUpdatesUrl(path = "/v1/sessions/updates"): string {
   if (!isHostRoutingEnabled()) return resolveWebSocketUrl(path);
   return resolveWebSocketUrl(
     `${path}?omnigent_slice_key=${encodeURIComponent(updatesRoutingKey())}`,
@@ -128,9 +127,17 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   // The watch-set behind the server's latest snapshot on this connection.
   private serverWatched: ReadonlySet<string> = new Set();
 
+  private readonly path: string;
+
+  constructor(path = "/v1/sessions/updates") {
+    this.path = path;
+  }
+
   /** Open the connection (idempotent). */
   start(): void {
     if (this.started) return;
+    if (this.path === "/v1/factory/updates" && getCachedServerInfo()?.ticket_activity_push !== true)
+      return;
     this.started = true;
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
@@ -254,7 +261,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private connect(): void {
     let ws: WebSocket;
     try {
-      ws = new WebSocket(buildUpdatesUrl());
+      ws = new WebSocket(buildUpdatesUrl(this.path));
     } catch (err) {
       // Construction can throw on a malformed URL / blocked context; treat
       // it as a failed open and retry with backoff.
@@ -366,7 +373,9 @@ export class SessionUpdatesSocket implements UpdatesTransport {
         JSON.stringify({
           type: "watch",
           session_ids: this.watched,
-          ...(this.ticketsEnabled ? { tickets: this.tickets } : {}),
+          ...(this.path === "/v1/factory/updates" && this.ticketsEnabled
+            ? { tickets: this.tickets }
+            : {}),
         }),
       );
       this.unansweredWatches.push(this.watched);
@@ -397,7 +406,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
  * null to keep its own: the release flag is off, the browser lacks Web Locks
  * or BroadcastChannel, or the server or the user isn't known.
  */
-function sharedUpdatesEnvironment(): SharedUpdatesEnvironment | null {
+function sharedUpdatesEnvironment(path = "/v1/sessions/updates"): SharedUpdatesEnvironment | null {
   if (!isFeatureEnabled(getCachedServerInfo() ?? "loading", "shared_session_updates_socket")) {
     return null;
   }
@@ -414,7 +423,7 @@ function sharedUpdatesEnvironment(): SharedUpdatesEnvironment | null {
   return {
     locks: navigator.locks,
     openChannel: (name) => new BroadcastChannel(name) as TabChannel,
-    scope: JSON.stringify([server, buildUpdatesUrl(), user]),
+    scope: JSON.stringify([server, buildUpdatesUrl(path), user]),
     tabId: randomUUID(),
   };
 }
@@ -422,9 +431,15 @@ function sharedUpdatesEnvironment(): SharedUpdatesEnvironment | null {
 /** The current tab's session-updates connection: its own socket, or a share of another tab's. */
 export const sessionUpdatesSocket = new SharedSessionUpdates(
   new SessionUpdatesSocket(),
-  sharedUpdatesEnvironment,
+  () => sharedUpdatesEnvironment(),
   // The app renders before the server's features have loaded, so the flag may not be readable yet.
   () => (getCachedServerInfo() === null ? resolveServerInfo() : null),
+);
+
+/** Factory watches use their own connection and tab-sharing scope. */
+export const factoryUpdatesSocket = new SharedSessionUpdates(
+  new SessionUpdatesSocket("/v1/factory/updates"),
+  () => sharedUpdatesEnvironment("/v1/factory/updates"),
 );
 
 /**
