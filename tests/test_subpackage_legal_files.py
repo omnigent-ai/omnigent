@@ -32,3 +32,12 @@ def test_staging_preserves_package_depth_for_relative_paths() -> None:
     with staged_package(PACKAGE_DIRS["omnigent-client"]) as staged:
         assert staged.parent == REPO_ROOT / "sdks"
         assert (staged / "../..").resolve() == REPO_ROOT
+
+
+def test_every_integration_package_can_be_built() -> None:
+    integrations = {
+        tomllib.loads(path.read_text())["project"]["name"]: path.parent.relative_to(REPO_ROOT)
+        for path in (REPO_ROOT / "integrations").glob("*/pyproject.toml")
+    }
+
+    assert integrations.items() <= PACKAGE_DIRS.items()

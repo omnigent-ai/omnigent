@@ -174,3 +174,38 @@ async def test_lifespan_starts_periodic_metrics_otel_publisher(
         assert len(watchdogs) == 1
     watchdogs[0].join(timeout=budget(3))
     assert not watchdogs[0].is_alive()
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["a2ui-on", "a2ui-off"])
+async def test_lifespan_runs_the_a2ui_delivery_sweep_only_when_a2ui_is_available(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+) -> None:
+    """With A2UI available, the server starts its background work and stops it on exit."""
+    from types import SimpleNamespace
+
+    from omnigent import a2ui_integration
+
+    del client
+    events: list[str] = []
+
+    async def stop() -> None:
+        events.append("stopped")
+
+    def start_background(app_inst: FastAPI, **kwargs: object) -> object:
+        assert app_inst is app
+        assert set(kwargs) == {"conversation_store", "runner_router", "agent_store"}
+        events.append("started")
+        return stop
+
+    monkeypatch.setattr(
+        a2ui_integration, "integration", lambda: SimpleNamespace(start_background=start_background)
+    )
+    monkeypatch.setattr(app.state, "a2ui_available", lambda: enabled)
+
+    async with app.router.lifespan_context(app):
+        assert events == (["started"] if enabled else [])
+
+    assert events == (["started", "stopped"] if enabled else [])

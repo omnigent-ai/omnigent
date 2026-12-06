@@ -79,6 +79,7 @@ class Feature(StrEnum):
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
+    A2UI = "a2ui"
 
 
 class FeatureIntent(StrEnum):
@@ -503,6 +504,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Take files pasted or dropped on a terminal instead of losing them",
         owner="web",
         review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.A2UI,
+        description="Let agents render interactive A2UI surfaces in the transcript",
+        owner="server",
+        review_by_release="0.29.0",
     ),
 )
 

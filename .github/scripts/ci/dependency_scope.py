@@ -22,6 +22,7 @@ DEPENDENCY_SCOPES = {
     "sdks/python-client/pyproject.toml": "python",
     "sdks/ui/pyproject.toml": "python",
     "integrations/slack/pyproject.toml": "python",
+    "integrations/a2ui/pyproject.toml": "python",
     "pnpm-lock.yaml": "javascript",
     "pnpm-workspace.yaml": "javascript",
     "package.json": "javascript",
