@@ -477,6 +477,9 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
       "The people below can view this workflow, run it and make a copy. Their runs stay private.";
   } else if (space && revokeOnly) {
     description = `${SHARING_OFF_REASON} The people below keep their access until you remove it.`;
+  } else if (space && templateMode) {
+    description =
+      "Can use as template lets people make a space of their own from its page and defaults. They never see this space, its data or its drafts.";
   } else if (space) {
     description = sharingReadOnly
       ? "This server allows read-only sharing — invite others to view this space."
@@ -586,12 +589,6 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
               }}
             />
           </div>
-        )}
-        {space && templateMode && (
-          <p className="text-sm text-muted-foreground">
-            People you share it with get its page and defaults to make a space of their own. They
-            never see this space, its data or its drafts.
-          </p>
         )}
         {managingAutomation && (
           <AutomationCallout

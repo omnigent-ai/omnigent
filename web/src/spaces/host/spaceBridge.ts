@@ -311,6 +311,9 @@ export function toActionRequest(params: Record<string, unknown>): SpaceActionReq
   return { action, params: actionParams, operationId };
 }
 
+/** The longest selected text a space reports; the frame cuts a longer selection to this. */
+export const SELECTION_TEXT_LIMIT = 4000;
+
 /** What the viewer selected in a space; `rect` is in the frame's viewport. */
 export interface SpaceSelection {
   text: string;
@@ -336,7 +339,8 @@ export function toSelection(params: Record<string, unknown>): SpaceSelection | n
   }
   requireKeys(selection, ["text", "rect", "occurrence"], ["ref", "label"]);
   const { text, rect, occurrence, ref, label } = selection;
-  const validText = typeof text === "string" && text.trim() !== "" && text.length <= 4000;
+  const validText =
+    typeof text === "string" && text.trim() !== "" && text.length <= SELECTION_TEXT_LIMIT;
   const validRect =
     isRecord(rect) &&
     finiteNumber(rect.x) &&

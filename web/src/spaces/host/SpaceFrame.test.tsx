@@ -1458,6 +1458,16 @@ describe("SpaceFrame", () => {
       return { ...view, select };
     }
 
+    it("says that a selection longer than 4,000 characters is quoted only up to that", () => {
+      useSpaceRailRequest.setState({ fullScreenSpaceId: APP.id });
+      const { select } = selectInFrame("conv_story");
+      select("Short quote", { x: 10, y: 10, width: 40, height: 12 });
+      expect(screen.queryByText(/quoted up to 4,000 characters/i)).toBeNull();
+
+      select("y".repeat(4_000), { x: 10, y: 10, width: 40, height: 12 });
+      expect(screen.getByText(/quoted up to 4,000 characters/i)).toBeInTheDocument();
+    });
+
     it("opens the session's composer by the selection while the space fills the screen", async () => {
       useSpaceRailRequest.setState({ fullScreenSpaceId: APP.id });
       const { select } = selectInFrame("conv_story");

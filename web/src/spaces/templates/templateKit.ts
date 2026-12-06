@@ -755,7 +755,7 @@ export const SPACE_TASK_HELPERS = `
       const hasAsk = typeof v.ask === "string" && !!v.ask.trim();
       return h("div", Object.assign({ class: "needs-item" + (flashing ? " flash" : ""), id: "needs-" + t.id }, refAttrs(t, v.title)),
         h("div", { class: "row" }, badge(TASK[v.status][0], "warn"), h("span", { class: "t" }, v.title)),
-        hasAsk ? md(v.ask) : v.status === "blocked" && v.detail ? md(v.detail) : null,
+        hasAsk ? md(v.ask) : v.status === "blocked" && v.detail ? md(v.detail) : h("p", { class: "sub small-text" }, typeof v.session_id === "string" && v.session_id ? "Open its session to see what it needs." : "No question was recorded for this task."),
         v.detail && (hasAsk || v.status !== "blocked") ? h("details", {}, h("summary", {}, "Details"), md(v.detail, "small-text")) : null,
         h("div", { class: "row", style: "margin-top:6px" }, answerControls(t)),
         errLine("answer:" + t.id));

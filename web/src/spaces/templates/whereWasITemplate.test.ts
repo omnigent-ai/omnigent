@@ -399,6 +399,9 @@ describe("where was I template", () => {
     // instead of stopping at the first page created before the window.
     expect(WHERE_WAS_I_GUIDE).toContain("at most 4 pages");
     expect(WHERE_WAS_I_GUIDE).not.toContain("until rows were created before the window");
+    // The scan keeps at most 30 sessions; the guide states that cap wherever it promises coverage.
+    expect(WHERE_WAS_I_GUIDE).toContain("every session the scan kept (at most 30 in a scan");
+    expect(WHERE_WAS_I_GUIDE).not.toMatch(/every kept session/);
   });
 
   it("asks the viewer to start the space session when a scan waits for it", async () => {
@@ -1026,6 +1029,10 @@ describe("where was I tasks", () => {
       dot.getAttribute("data-s"),
     );
     expect(dots).toEqual(["done", "done", "blocked", "todo", "na", "na"]);
+    // Each dot's meaning is in the track's label and the legend above the tasks.
+    expect(
+      [...byId("track-legend").querySelectorAll("li")].map((item) => item.textContent?.trim()),
+    ).toEqual(["Done", "Now", "Blocked", "To do", "Not needed"]);
     expect(byId("card-cache-fix").querySelector(".track")?.getAttribute("aria-label")).toBe(
       "Commit and push done, Get approval done, Merge dependencies blocked, Merge to do",
     );
