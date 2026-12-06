@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -12,6 +13,33 @@ import pytest
 from omnigent.harnesses.claude_native.shell_stdin import claude_empty_stdin_env
 
 _ZSH = shutil.which("zsh")
+
+
+@pytest.fixture
+def zsh_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    if _ZSH is None:
+        pytest.skip("zsh is not installed")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    return {"SHELL": _ZSH, "PATH": "/usr/bin:/bin"}
+
+
+def _run_with_open_stdin(wrapper: str, command: str, env: dict[str, str]) -> str:
+    # Claude Code's own stdin is a socket that never closes; so is a pipe whose writer stays open.
+    read_end, write_end = os.pipe()
+    process = subprocess.Popen(
+        [wrapper, "-c", command],
+        stdin=read_end,
+        stdout=subprocess.PIPE,
+        env={"PATH": "/usr/bin:/bin", **env},
+    )
+    os.close(read_end)
+    try:
+        assert process.wait(timeout=10) == 0
+        assert process.stdout is not None
+        return process.stdout.read().decode().strip()
+    finally:
+        process.kill()
+        os.close(write_end)
 
 
 @pytest.mark.parametrize(
@@ -25,43 +53,34 @@ _ZSH = shutil.which("zsh")
     ],
 )
 def test_a_command_reading_stdin_returns_at_once_through_the_wrapper(
-    tmp_path: Path, command: str
+    zsh_env: dict[str, str], command: str
 ) -> None:
-    if _ZSH is None:
-        pytest.skip("zsh is not installed")
-    env = claude_empty_stdin_env(tmp_path, {"SHELL": _ZSH, "PATH": "/usr/bin:/bin"})
-    wrapper = env["CLAUDE_CODE_SHELL"]
-    assert Path(wrapper).name == "zsh" and env["NULLCMD"] == ":"
-    # Claude Code's own stdin is a socket that never closes; so is a pipe whose writer stays open.
-    read_end, write_end = os.pipe()
-    process = subprocess.Popen(
-        [wrapper, "-c", command],
-        stdin=read_end,
-        stdout=subprocess.PIPE,
-        env={"PATH": "/usr/bin:/bin", **env},
-    )
-    os.close(read_end)
-    try:
-        assert process.wait(timeout=10) == 0
-        assert process.stdout is not None
-        assert process.stdout.read().decode().strip() in ("", "after")
-    finally:
-        process.kill()
-        os.close(write_end)
+    env = claude_empty_stdin_env(zsh_env)
+    assert Path(env["CLAUDE_CODE_SHELL"]).name == "zsh" and env["NULLCMD"] == ":"
+    assert _run_with_open_stdin(env["CLAUDE_CODE_SHELL"], command, env) in ("", "after")
 
 
-def test_the_wrapper_runs_the_shell_claude_would_pick(tmp_path: Path) -> None:
-    if _ZSH is None:
-        pytest.skip("zsh is not installed")
-    inherited = tmp_path / "other" / "empty-stdin-shell" / "zsh"
+def test_the_wrapper_sits_in_owner_only_directories_and_is_rewritten_alike(
+    zsh_env: dict[str, str],
+) -> None:
+    env = claude_empty_stdin_env(zsh_env)
+    wrapper = Path(env["CLAUDE_CODE_SHELL"])
+    for owned in (wrapper.parent, wrapper.parent.parent):
+        assert stat.S_IMODE(owned.stat().st_mode) == 0o700
+    assert claude_empty_stdin_env(zsh_env) == env
+    assert _run_with_open_stdin(str(wrapper), "cat; echo after", env) == "after"
+
+
+def test_the_wrapper_runs_the_shell_claude_would_pick(
+    zsh_env: dict[str, str], tmp_path: Path
+) -> None:
+    inherited = tmp_path / "other" / "claude-empty-stdin-shell" / "0123" / "zsh"
     inherited.parent.mkdir(parents=True)
     inherited.write_text("#!/bin/sh\nexit 9\n")
     inherited.chmod(0o755)
-    env = claude_empty_stdin_env(
-        tmp_path / "bridge", {"CLAUDE_CODE_SHELL": str(inherited), "SHELL": _ZSH}
-    )
+    env = claude_empty_stdin_env({**zsh_env, "CLAUDE_CODE_SHELL": str(inherited)})
     assert f"exec {_ZSH} " in Path(env["CLAUDE_CODE_SHELL"]).read_text()
     # Neither a bash nor a zsh: Claude Code would refuse it, so only NULLCMD is set.
-    assert claude_empty_stdin_env(tmp_path, {"SHELL": "/bin/fish", "PATH": str(tmp_path)}) == {
+    assert claude_empty_stdin_env({"SHELL": "/bin/fish", "PATH": str(tmp_path)}) == {
         "NULLCMD": ":"
     }

@@ -10087,7 +10087,7 @@ async def _auto_create_claude_terminal(
             **claude_terminal_relay_env(bridge_dir),
             **claude_auto_memory_env,
             # A Bash command with a heredoc would otherwise read an open socket.
-            **claude_empty_stdin_env(bridge_dir),
+            **claude_empty_stdin_env(),
         },
         # Names to strip (see ``_claude_terminal_env_unset``). Dropping
         # ``DATABRICKS_CONFIG_PROFILE`` matters because Claude's MCP servers

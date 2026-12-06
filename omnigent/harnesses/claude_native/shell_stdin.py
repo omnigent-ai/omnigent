@@ -12,10 +12,12 @@ still read their payload from stdin.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import shlex
 import shutil
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -24,7 +26,7 @@ _logger = logging.getLogger(__name__)
 CLAUDE_SHELL_ENV = "CLAUDE_CODE_SHELL"
 # Runs a bare redirection such as ``$UNSET 2>/dev/null`` as ``:`` rather than ``cat``.
 ZSH_NULLCMD_ENV = {"NULLCMD": ":"}
-_WRAPPER_DIR_NAME = "empty-stdin-shell"
+_WRAPPER_DIR_NAME = "claude-empty-stdin-shell"
 
 
 def _real_shell(environ: Mapping[str, str]) -> str | None:
@@ -41,7 +43,7 @@ def _real_shell(environ: Mapping[str, str]) -> str | None:
             candidate
             and ("bash" in candidate or "zsh" in candidate)
             # A runner started from inside another session inherits its wrapper.
-            and Path(candidate).parent.name != _WRAPPER_DIR_NAME
+            and _WRAPPER_DIR_NAME not in Path(candidate).parts
             and os.access(candidate, os.X_OK)
         ):
             return candidate
@@ -53,30 +55,42 @@ def _real_shell(environ: Mapping[str, str]) -> str | None:
     return None
 
 
-def claude_empty_stdin_env(
-    bridge_dir: Path, environ: Mapping[str, str] | None = None
-) -> dict[str, str]:
+def claude_empty_stdin_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """
-    Write the session's shell wrapper and return the environment that selects it.
+    Write the shell wrapper and return the environment that selects it.
 
-    :param bridge_dir: The session's claude-native bridge directory, e.g.
-        ``Path("/tmp/omnigent-1000/claude-native/abc")``.
+    The wrapper lives in an owner-only directory under the data directory, not in
+    a session's bridge directory, which can be removed while Claude Code still
+    runs: its shell must outlast that. Its content depends only on the real
+    shell's path, so every launch may rewrite it.
+
     :param environ: The environment Claude Code starts with; the runner's by default.
     :returns: ``CLAUDE_CODE_SHELL`` naming the wrapper, plus ``NULLCMD=:``. Only
         ``NULLCMD`` when no bash or zsh is found or the wrapper can't be written.
     """
+    from omnigent.harnesses.claude_native.bridge import _ensure_private_dir
+    from omnigent.process_logging import data_dir
+
     real = _real_shell(os.environ if environ is None else environ)
     if real is None:
         return dict(ZSH_NULLCMD_ENV)
-    # Claude Code tells zsh from bash by the path, so the wrapper keeps the shell's name.
-    wrapper = bridge_dir / _WRAPPER_DIR_NAME / Path(real).name
-    staged = wrapper.with_name(f".{wrapper.name}.tmp")
+    root = data_dir() / _WRAPPER_DIR_NAME
+    # One directory per real shell; the file keeps the shell's name, which Claude
+    # Code reads to tell zsh from bash.
+    directory = root / hashlib.sha256(real.encode()).hexdigest()[:16]
+    wrapper = directory / Path(real).name
+    uid = os.getuid() if hasattr(os, "getuid") else None
     try:
-        wrapper.parent.mkdir(parents=True, exist_ok=True)
-        staged.write_text(f'#!/bin/sh\nexec {shlex.quote(real)} "$@" < /dev/null\n')
-        staged.chmod(0o755)
-        staged.replace(wrapper)
-    except OSError:
+        root.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(root, uid)
+        _ensure_private_dir(directory, uid)
+        with tempfile.NamedTemporaryFile(
+            "w", dir=directory, prefix=f".{wrapper.name}.", delete=False
+        ) as staged:
+            staged.write(f'#!/bin/sh\nexec {shlex.quote(real)} "$@" < /dev/null\n')
+        os.chmod(staged.name, 0o700)
+        os.replace(staged.name, wrapper)
+    except (OSError, RuntimeError):
         _logger.warning(
             "Could not write the empty-stdin shell wrapper at %s", wrapper, exc_info=True
         )

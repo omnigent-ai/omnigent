@@ -8,6 +8,8 @@ import errno
 import json
 import logging
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -2890,8 +2892,10 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
     # ENABLE_TOOL_SEARCH forces Claude Code to defer MCP tool schemas
     # instead of loading all 200+ bridge tools into startup context.
     env = dict(spec.env)
-    # Bash commands run through the session's empty-stdin shell wrapper.
-    assert Path(env.pop("CLAUDE_CODE_SHELL")).parent.name == "empty-stdin-shell"
+    # Bash commands run through the empty-stdin shell wrapper, which must outlive the
+    # session's bridge directory: that can be removed while Claude still runs.
+    shell = Path(env.pop("CLAUDE_CODE_SHELL"))
+    assert shell.parent.parent.name == "claude-empty-stdin-shell"
     assert env == {
         **gateway_env,
         "NULLCMD": ":",
@@ -2917,6 +2921,8 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
         "claude-sonnet-5": "databricks-claude-sonnet-5",
     }
     assert recorded_configs == {"13efa494411f3ae60211e6be5635062a": ucode}
+    shutil.rmtree(tmp_path / "root")
+    assert subprocess.run([shell, "-c", "cat"], check=False, timeout=10).returncode == 0
 
     await fake_client.aclose()
 
