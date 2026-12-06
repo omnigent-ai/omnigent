@@ -51,7 +51,7 @@ import {
 } from "@/lib/factoryApi";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { ApiError } from "@/lib/sessionsApi";
-import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
 import { RoleMentionTextarea } from "./FactoryRoleMentions";
@@ -188,7 +188,7 @@ export function FactoryTicketPanel({
   const [removedKey, setRemovedKey] = useState<string | null>(null);
   const unavailable = removedKey === ticketKey;
   useEffect(() => {
-    return sessionUpdatesSocket.subscribe((frame) => {
+    return factoryUpdatesSocket.subscribe((frame) => {
       if (
         frame.type === "ticket_removed" &&
         frame.project_id === projectId &&

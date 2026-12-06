@@ -20,7 +20,7 @@ import {
 } from "@/lib/factoryApi";
 import type * as FactoryApi from "@/lib/factoryApi";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
-import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
+import { factoryUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 import type { LanePage } from "./FactoryTicketBoard";
 import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
@@ -352,8 +352,8 @@ describe("Factory activity paging", () => {
     vi.useFakeTimers();
     let connected = true;
     let status!: () => void;
-    vi.spyOn(sessionUpdatesSocket, "isConnected").mockImplementation(() => connected);
-    vi.spyOn(sessionUpdatesSocket, "subscribeStatus").mockImplementation((listener) => {
+    vi.spyOn(factoryUpdatesSocket, "isConnected").mockImplementation(() => connected);
+    vi.spyOn(factoryUpdatesSocket, "subscribeStatus").mockImplementation((listener) => {
       status = listener;
       return () => {};
     });
