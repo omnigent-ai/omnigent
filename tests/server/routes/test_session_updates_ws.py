@@ -1230,7 +1230,22 @@ def test_projects_changed_event_forwards_to_client(
     ) as ws:
         ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
         _recv_until(ws, {"snapshot"})
-        # A project mutation elsewhere announces on Alice's discovery channel.
-        sessions_routes.user_session_stream.publish(ALICE, {"type": "projects_changed"})
+        # A separate listener must reach the real browser stream without sharing its app.
+        from types import SimpleNamespace
+
+        from omnigent.db.db_models import current_workspace_id
+        from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
+        from omnigent.server.feature_flags import Feature, FeatureFlags
+
+        receiver = SimpleNamespace(
+            state=SimpleNamespace(feature_flags=FeatureFlags(frozenset({Feature.FACTORY})))
+        )
+        internal = create_session_plane_app(receiver, auth=SharedTokenAuth("events-token"))
+        response = TestClient(internal).post(
+            f"/internal/v1/users/{ALICE}/projects-changed",
+            json={"workspace_id": current_workspace_id()},
+            headers={"X-Omnigent-Plane-Token": "events-token"},
+        )
+        assert response.status_code == 200
         frame = _recv_until(ws, {"projects_changed"})
         assert frame["type"] == "projects_changed"

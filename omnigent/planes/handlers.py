@@ -20,8 +20,13 @@ from omnigent.planes.api import (
     PlaneError,
     TurnDeliveryReply,
     TurnDeliveryRequest,
+    UserProjectsChangedRequest,
 )
-from omnigent.server.feature_flags import factory_may_be_enabled
+from omnigent.server.feature_flags import (
+    Feature,
+    deployment_gate_enabled,
+    factory_may_be_enabled,
+)
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
 
 _logger = logging.getLogger(__name__)
@@ -70,12 +75,12 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
 
     @app.exception_handler(Exception)
     async def unavailable(_request: Request, _exc: Exception) -> JSONResponse:
-        _logger.error("Session-plane turn delivery failed")
-        return _error(503, "retry", "Turn delivery is unavailable")
+        _logger.error("Session-plane request failed")
+        return _error(503, "retry", "Session-plane API is unavailable")
 
     @app.exception_handler(RequestValidationError)
     async def invalid(_request: Request, _exc: RequestValidationError) -> JSONResponse:
-        return _error(422, "invalid", "Invalid turn delivery request")
+        return _error(422, "invalid", "Invalid plane request")
 
     @app.exception_handler(HTTPException)
     async def missing(_request: Request, exc: HTTPException) -> JSONResponse:
@@ -88,7 +93,7 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                 return _error(404, "gone", "Factory delivery is disabled")
             inputs = session_inputs(session_app)
             if inputs is None:
-                return _error(503, "retry", "Turn delivery is unavailable")
+                return _error(503, "retry", "Session-plane API is unavailable")
             try:
                 conv = await asyncio.to_thread(inputs.conversations.get_conversation, session_id)
                 if (
@@ -122,5 +127,20 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
             if result is False:
                 return _error(404, "gone", "Session cannot accept this turn")
             return TurnDeliveryReply(result=result)
+
+    @app.post("/internal/v1/users/{user_id:path}/projects-changed")
+    async def projects_changed(user_id: str, body: UserProjectsChangedRequest) -> Any:
+        from omnigent.planes.inprocess import InProcessUserProjectEvents
+        from omnigent.server.routes._sessions.common import _SHARED_DISCOVERY_KEY
+
+        with workspace_scope(body.workspace_id):
+            target_user = None if user_id == _SHARED_DISCOVERY_KEY else user_id
+            if not deployment_gate_enabled(
+                lambda: session_app.state.feature_flags.enabled_for(Feature.FACTORY, target_user),
+                "factory",
+            ):
+                return _error(404, "gone", "Project refresh is disabled")
+            await InProcessUserProjectEvents().projects_changed(user_id, body)
+        return {}
 
     return app

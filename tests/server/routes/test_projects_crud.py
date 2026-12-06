@@ -21,16 +21,20 @@ import contextlib
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
+from omnigent.planes.http_client import HttpUserProjectEvents
 from omnigent.runtime import user_session_stream
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -492,8 +496,38 @@ async def _wait_for_events(events: list[dict], count: int, *, timeout: float = 2
     raise AssertionError(f"expected {count} events, saw {events}")
 
 
+@pytest_asyncio.fixture(params=["inprocess", "http", "flag-off", "unavailable"])
+async def project_events_form(
+    multi_user_app: FastAPI, request: pytest.FixtureRequest
+) -> AsyncIterator[str]:
+    # Real mutation journeys must preserve owner refreshes across the plane boundary.
+    form = request.param
+    multi_user_app.state.feature_flags = FeatureFlags(
+        frozenset() if form == "flag-off" else frozenset({Feature.FACTORY})
+    )
+    receiver = SimpleNamespace(
+        state=SimpleNamespace(feature_flags=FeatureFlags(frozenset({Feature.FACTORY})))
+    )
+    internal = create_session_plane_app(receiver, auth=SharedTokenAuth("events-token"))
+
+    async def unavailable(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("private connection details", request=request)
+
+    transport = (
+        httpx.MockTransport(unavailable)
+        if form in ("flag-off", "unavailable")
+        else httpx.ASGITransport(app=internal)
+    )
+    async with HttpUserProjectEvents(token="events-token", transport=transport) as events:
+        if form != "inprocess":
+            multi_user_app.state.user_project_events = events
+        yield form
+
+
 async def test_project_mutations_announce_projects_changed_to_owner(
     multi_user_client: httpx.AsyncClient,
+    project_events_form: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Create, rename, and delete each push ``projects_changed`` to the owner
     — and never to another user's channel (projects are owner-private)."""
@@ -505,7 +539,8 @@ async def test_project_mutations_announce_projects_changed_to_owner(
             "/v1/projects", json={"name": "Live folder"}, headers=_as_user(ALICE)
         )
         assert created.status_code == 200
-        await _wait_for_events(alice_events, 1)
+        if project_events_form != "unavailable":
+            await _wait_for_events(alice_events, 1)
 
         renamed = await multi_user_client.patch(
             f"/v1/projects/{created.json()['id']}",
@@ -513,15 +548,25 @@ async def test_project_mutations_announce_projects_changed_to_owner(
             headers=_as_user(ALICE),
         )
         assert renamed.status_code == 200
-        await _wait_for_events(alice_events, 2)
+        if project_events_form != "unavailable":
+            await _wait_for_events(alice_events, 2)
 
         deleted = await multi_user_client.delete(
             f"/v1/projects/{created.json()['id']}", headers=_as_user(ALICE)
         )
         assert deleted.status_code == 200
-        await _wait_for_events(alice_events, 3)
+        if project_events_form != "unavailable":
+            await _wait_for_events(alice_events, 3)
 
-        assert alice_events == [{"type": "projects_changed"}] * 3
+        assert alice_events == [{"type": "projects_changed"}] * (
+            0 if project_events_form == "unavailable" else 3
+        )
+        assert (await multi_user_client.get("/v1/projects", headers=_as_user(ALICE))).json()[
+            "data"
+        ] == []
+        assert ("Project refresh was dropped" in caplog.text) == (
+            project_events_form == "unavailable"
+        )
         # Give any mis-keyed publish a chance to land before asserting silence.
         await asyncio.sleep(0.05)
         assert bob_events == []
@@ -662,6 +707,7 @@ async def test_corrupt_order_does_not_break_project_discovery(
 
 async def test_order_endpoints_enforce_owner_and_announce_changes(
     multi_user_client: httpx.AsyncClient,
+    project_events_form: str,
 ) -> None:
     client = multi_user_client
     created = await client.post("/v1/projects", headers=_as_user(ALICE), json={"name": "A"})
@@ -691,7 +737,10 @@ async def test_order_endpoints_enforce_owner_and_announce_changes(
                 json={"ordered_project_ids": ids},
             )
             assert response.status_code == 200
-        await _wait_for_events(alice_events, 2)
-        assert alice_events == [{"type": "projects_changed"}] * 2
+        if project_events_form != "unavailable":
+            await _wait_for_events(alice_events, 2)
+        assert alice_events == [{"type": "projects_changed"}] * (
+            0 if project_events_form == "unavailable" else 2
+        )
         await asyncio.sleep(0.05)
         assert bob_events == []

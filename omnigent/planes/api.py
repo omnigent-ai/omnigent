@@ -44,3 +44,21 @@ class TurnDelivery(Protocol):
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         """Return True for delivered or saved, False to drop, or None to retry later."""
         ...
+
+
+class UserProjectsChangedRequest(BaseModel):
+    """The workspace whose user stream should receive a project-list refresh."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+
+
+class UserProjectEvents(Protocol):
+    """Send best-effort refreshes without exposing session streams to callers."""
+
+    async def projects_changed(
+        self, user_id: str | None, request: UserProjectsChangedRequest
+    ) -> None:
+        """Notify the user's connected browsers that their project list changed."""
+        ...

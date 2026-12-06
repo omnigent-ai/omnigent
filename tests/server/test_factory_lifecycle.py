@@ -909,7 +909,10 @@ async def test_post_delete_failure_keeps_success_and_removes_sql_read_markers(
     failure: str,
 ) -> None:
     from omnigent.server.auth import RESERVED_USER_LOCAL
-    from omnigent.server.routes import projects as routes
+    from tests.server.routes.test_projects_crud import (
+        _collect_discovery_events,
+        _wait_for_events,
+    )
 
     app, client = client_for("factory")
     project_id = await _create_project(client)
@@ -920,7 +923,6 @@ async def test_post_delete_failure_keeps_success_and_removes_sql_read_markers(
         )
     assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
     called: list[str] = []
-    announced: list[str | None] = []
 
     def unavailable(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("private failure details")
@@ -932,12 +934,13 @@ async def test_post_delete_failure_keeps_success_and_removes_sql_read_markers(
             unavailable()
 
     monkeypatch.setattr(app.state.factory._access_provider, "on_project_deleted", provider_deleted)
-    monkeypatch.setattr(routes, "announce_projects_changed", announced.append)
     if failure == "seen":
         monkeypatch.setattr(app.state.factory.seen, "delete_project", unavailable)
-    response = await client.delete(f"/v1/projects/{project_id}")
-    assert response.status_code == 200
-    assert called == [project_id] and announced == [None]
+    async with _collect_discovery_events("__all__") as announced:
+        response = await client.delete(f"/v1/projects/{project_id}")
+        assert response.status_code == 200
+        await _wait_for_events(announced, 1)
+        assert called == [project_id] and announced == [{"type": "projects_changed"}]
     with get_or_create_engine(db_uri).connect() as connection:
         assert (
             connection.execute(

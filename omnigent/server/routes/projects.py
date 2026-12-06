@@ -21,11 +21,14 @@ from typing import Any
 
 from fastapi import APIRouter, Query, Request
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.planes.api import UserProjectEvents, UserProjectsChangedRequest
+from omnigent.planes.inprocess import InProcessUserProjectEvents
 from omnigent.server.auth import AuthProvider
+from omnigent.server.feature_flags import factory_enabled
 from omnigent.server.routes._auth_helpers import require_user
-from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.schemas import (
     CreateProjectRequest,
     ProjectList,
@@ -41,6 +44,18 @@ from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, 
 _logger = logging.getLogger(__name__)
 _DEFAULT_PROJECT_PAGE = 50
 _MAX_PROJECT_PAGE = 200
+_LOCAL_PROJECT_EVENTS = InProcessUserProjectEvents()
+
+
+async def _projects_changed(request: Request, user_id: str | None) -> None:
+    """Keep ordinary local refreshes while gating the new transport on Factory."""
+    flags = getattr(request.app.state, "feature_flags", None)
+    events: UserProjectEvents = _LOCAL_PROJECT_EVENTS
+    if flags is not None and factory_enabled(flags):
+        events = getattr(request.app.state, "user_project_events", _LOCAL_PROJECT_EVENTS)
+    await events.projects_changed(
+        user_id, UserProjectsChangedRequest(workspace_id=current_workspace_id())
+    )
 
 
 def _to_response(project: Project) -> dict[str, Any]:
@@ -138,7 +153,7 @@ def create_projects_router(
         )
         # Push the change to the owner's other connected clients so their
         # sidebars pick up the new folder without a reload.
-        announce_projects_changed(user_id)
+        await _projects_changed(request, user_id)
         return _to_response(project)
 
     @router.get("/projects", response_model=None, responses={200: {"model": ProjectList}})
@@ -224,7 +239,7 @@ def create_projects_router(
         preference = await asyncio.to_thread(
             project_store.save_order, body.ordered_project_ids, user_id=user_id
         )
-        announce_projects_changed(user_id)
+        await _projects_changed(request, user_id)
         return preference
 
     @router.get("/projects/{project_id}")
@@ -276,7 +291,7 @@ def create_projects_router(
         # A rename/config change is only ever seen by other connected clients
         # (another tab, the mobile app) if it is pushed; nothing else refreshes
         # their projects cache until a full reload.
-        announce_projects_changed(user_id)
+        await _projects_changed(request, user_id)
         return _to_response(project)
 
     @router.delete("/projects/{project_id}")
@@ -336,7 +351,7 @@ def create_projects_router(
                         type(cleanup).__name__,
                     )
             # Drop the folder from the owner's other connected clients live.
-            announce_projects_changed(user_id)
+            await _projects_changed(request, user_id)
             return {"id": project_id, "object": "project.deleted", "deleted": True}
 
     return router
