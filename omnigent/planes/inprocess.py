@@ -3,7 +3,6 @@
 import asyncio
 import threading
 import time
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -73,7 +72,6 @@ _ROLE_START_LIMIT = 1024
 class _RoleStart:
     request: RoleSessionRequest
     task: asyncio.Task[RoleSessionReply] = field(init=False)
-    cleanup: Callable[[], Awaitable[None]] | None = None
     completed_at: float | None = None
     shared: bool = False
 
@@ -94,7 +92,7 @@ class InProcessRoleSessions:
         return await self._join(request)
 
     async def discard(self, session_id: str) -> None:
-        """Delete only an unused role session created by this receiver."""
+        """Archive only a private role session created by this receiver."""
         with self._starts_lock:
             found = next(
                 (
@@ -113,7 +111,7 @@ class InProcessRoleSessions:
             key, entry = found
             if entry.shared:
                 return
-            # Stop new borrowers before releasing the lock to read or delete the session.
+            # Stop new borrowers before releasing the lock to read or archive the session.
             del self._starts[key]
             request = entry.request
         session = await asyncio.to_thread(self._conversations.get_conversation, session_id)
@@ -129,8 +127,8 @@ class InProcessRoleSessions:
             )
             if owner != request.user_id:
                 return
-        if entry.cleanup is not None:
-            await entry.cleanup()
+        context = Request({"type": "http", "app": self._app, "headers": []})
+        await self._app.state.session_archive(context, request.user_id, session_id)
 
     async def _join(self, request: RoleSessionRequest) -> RoleSessionReply:
         if request.workspace_id != current_workspace_id():
@@ -190,7 +188,7 @@ class InProcessRoleSessions:
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
                             )
                     entry = _RoleStart(request)
-                    entry.task = asyncio.create_task(self._create(request, entry))
+                    entry.task = asyncio.create_task(self._create(request))
                     self._starts[key] = entry
                     entry.task.add_done_callback(
                         lambda done, slot=entry: self._finished(key, slot, done)
@@ -245,7 +243,7 @@ class InProcessRoleSessions:
                 else:
                     entry.completed_at = time.monotonic()
 
-    async def _create(self, request: RoleSessionRequest, entry: _RoleStart) -> RoleSessionReply:
+    async def _create(self, request: RoleSessionRequest) -> RoleSessionReply:
         if not request.fields.get("agent_id"):
             raise OmnigentError(
                 "agent_id is required to start this role", code=ErrorCode.INVALID_INPUT
@@ -267,9 +265,6 @@ class InProcessRoleSessions:
                 "Invalid role session settings", code=ErrorCode.INVALID_INPUT
             ) from exc
 
-        def retain_cleanup(cleanup: Callable[[], Awaitable[None]]) -> None:
-            entry.cleanup = cleanup
-
         context = Request({"type": "http", "app": self._app, "headers": []})
         session = await self._app.state.session_create(
             context,
@@ -277,6 +272,5 @@ class InProcessRoleSessions:
             body,
             identity_source=request.identity_source,
             role_session=request,
-            on_role_discard=retain_cleanup,
         )
         return RoleSessionReply(session_id=session.id, joined=False)

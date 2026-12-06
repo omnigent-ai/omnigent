@@ -4859,6 +4859,9 @@ def create_app(
                 app.state, "runner_event_ingest", handler
             ),
             register_session_create=lambda handler: setattr(app.state, "session_create", handler),
+            register_session_archive=lambda handler: setattr(
+                app.state, "session_archive", handler
+            ),
         ),
         prefix="/v1",
         tags=["sessions"],

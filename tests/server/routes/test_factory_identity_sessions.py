@@ -663,7 +663,14 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     if state == "two-processes":
         assert sum("INSERT INTO conversations " in sql for sql in statements) == 2
         deleted_rows = sum("DELETE FROM conversations " in sql for sql in statements)
-        assert deleted_rows >= 1 if form == "inprocess" else deleted_rows == 0
+        assert deleted_rows == 0
+        kept = (
+            SqlAlchemyConversationStore(db_uri)
+            .list_conversations(limit=10, include_archived=True)
+            .data
+        )
+        assert len(kept) == 2
+        assert sum(session.archived for session in kept) == (1 if form == "inprocess" else 0)
         assert not any(
             name and name.endswith(".release_project_identity_session") for name in operations
         )
@@ -748,7 +755,7 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
         fields=fields,
     )
     if case == "discard-unrelated":
-        # A role label alone must not grant deletion of a session made outside this receiver.
+        # A role label alone must not grant archiving of a session made outside this receiver.
         unrelated = conversations.create_conversation(
             title="Unrelated",
             project_id=project_id,
@@ -759,7 +766,8 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
         made = await app.state.role_sessions.create(body)
         await app.state.role_sessions.discard(made.session_id)
         await app.state.role_sessions.discard(made.session_id)
-        assert conversations.get_conversation(made.session_id) is None
+        kept = conversations.get_conversation(made.session_id)
+        assert kept is not None and kept.archived
         assert conversations.get_conversation(unrelated.id) is not None
         return
     if case.startswith("limit-"):

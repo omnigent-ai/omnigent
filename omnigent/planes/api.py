@@ -93,5 +93,5 @@ class RoleSessions(Protocol):
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply: ...
 
     async def discard(self, session_id: str) -> None:
-        """Discard an unused session created by a role start, when supported."""
+        """Archive a losing role session without removing its work, when supported."""
         ...

@@ -372,6 +372,7 @@ ClearSessionIntoFreshSession = Callable[
 # Creates a top-level session from a server-built body, as ``POST /v1/sessions`` does
 # for a person's request: ``(request, user_id, body, *, identity_source=None)``.
 PersonSessionCreate = Callable[..., Awaitable[SessionResponse]]
+PersonSessionArchive = Callable[[Request, str, str], Awaitable[None]]
 _SESSION_LIST_BATCH_SIZE = 1000
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
@@ -843,11 +844,14 @@ def register_core_routes(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
     register_session_create: Callable[[PersonSessionCreate], None] | None = None,
+    register_session_archive: Callable[[PersonSessionArchive], None] | None = None,
 ) -> ClearSessionIntoFreshSession:
     """Register the core session routes on router.
 
     :param register_session_create: Receives the JSON create, for server routes that
         start a session for the person making their request.
+    :param register_session_archive: Receives the owner archive operation used by
+        internal session-plane callers.
     :returns: The claude-sdk ``/clear`` rotation the events route calls.
     """
 
@@ -2069,7 +2073,6 @@ def register_core_routes(
         identity_source: str | None = None,
         propagate_identity_race: bool = False,
         role_session: RoleSessionRequest | None = None,
-        on_role_discard: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
@@ -2312,6 +2315,10 @@ def register_core_routes(
                         _publish_terminal_pending(resp.id, False)
                     resp.runner_id = runner_id
                     resp.host_id = launch_host_id
+                    if role_session is not None and conv is not None:
+                        unreturned.runner_routing = dataclasses.replace(
+                            conv, runner_id=runner_id, host_id=launch_host_id
+                        )
 
             # Default-public grant only once every launch step has been accepted, so a
             # rejected request never leaves a public session behind. Sub-agent
@@ -2351,12 +2358,6 @@ def register_core_routes(
                         "The role start changed; retry the request", code=ErrorCode.CONFLICT
                     )
                 resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
-                if conv is not None and resp.runner_id is not None:
-                    unreturned.runner_routing = dataclasses.replace(
-                        conv, runner_id=resp.runner_id, host_id=resp.host_id
-                    )
-                if on_role_discard is not None:
-                    on_role_discard(lambda: _finish_undo(unreturned))
             return resp
         except Exception:
             if role_session is not None:
@@ -2371,7 +2372,6 @@ def register_core_routes(
         *,
         identity_source: str | None = None,
         role_session: RoleSessionRequest | None = None,
-        on_role_discard: Callable[[Callable[[], Awaitable[None]]], None] | None = None,
     ) -> SessionResponse:
         """Create a top-level session from *body* for *user_id*'s own request.
 
@@ -2395,7 +2395,6 @@ def register_core_routes(
                 identity_source=identity_source,
                 propagate_identity_race=True,
                 role_session=role_session,
-                on_role_discard=on_role_discard,
             ),
             name="create-session",
         )
@@ -4316,6 +4315,55 @@ def register_core_routes(
                 return await _update_session(request, session_id, body, include_usage, live_change)
         return await _update_session(request, session_id, body, include_usage)
 
+    async def _set_session_archived(
+        request: Request, session_id: str, archived: bool, *, delete_worktree: bool = False
+    ) -> None:
+        """Persist archive state and schedule the normal runner teardown."""
+        await asyncio.to_thread(
+            conversation_store.update_conversation, session_id, archived=archived
+        )
+        # Archiving hides the session from the default view (and its unread
+        # dot), so drop its per-user read-state to bound in-memory growth.
+        # Only on archive→true; unarchiving leaves it pruned (reads as seen).
+        if archived is True:
+            _prune_session_read_state(session_id)
+            # Stop asynchronously after the archive commits and Undo grace elapses.
+            # The deferred archived-flag check keeps an undone session's runner alive.
+            # A session that archives itself is still mid-turn, so its teardown also
+            # waits for that turn to end. The canonical id keys the pending stop and
+            # the store and status reads, whatever spelling the path used.
+            lifecycle_id = normalize_uuid(session_id) or session_id
+            _spawn_archive_stop(
+                lifecycle_id,
+                conversation_store,
+                runner_router,
+                getattr(request.app.state, "host_registry", None),
+                delete_worktree=delete_worktree,
+                host_store=getattr(request.app.state, "host_store", None),
+                sandbox_config=getattr(request.app.state, "sandbox_config", None),
+                host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
+                after_turn=normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
+                == lifecycle_id,
+            )
+        elif archived is False:
+            # Cancel local teardown immediately; the deferred flag check handles
+            # Undo arriving on another replica.
+            _cancel_pending_archive_stop(normalize_uuid(session_id) or session_id)
+
+    async def archive_session_for_person(request: Request, user_id: str, session_id: str) -> None:
+        """Archive a session for a verified owner through the normal lifecycle path."""
+        await _require_access(
+            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+        )
+        await _require_archive_teardown_replica(request, session_id, conversation_store)
+        await _set_session_archived(request, session_id, True)
+        await asyncio.to_thread(
+            conversation_store.delete_label, session_id, pinned_label_key(user_id)
+        )
+
+    if register_session_archive is not None:
+        register_session_archive(archive_session_for_person)
+
     async def _update_session(
         request: Request,
         session_id: str,
@@ -5412,36 +5460,9 @@ def register_core_routes(
             if not filed:
                 raise _session_not_found()
         if body.archived is not None:
-            await asyncio.to_thread(
-                conversation_store.update_conversation, session_id, archived=body.archived
+            await _set_session_archived(
+                request, session_id, body.archived, delete_worktree=body.delete_worktree
             )
-        # Archiving hides the session from the default view (and its unread
-        # dot), so drop its per-user read-state to bound in-memory growth.
-        # Only on archive→true; unarchiving leaves it pruned (reads as seen).
-        if body.archived is True:
-            _prune_session_read_state(session_id)
-            # Stop asynchronously after the archive commits and Undo grace elapses.
-            # The deferred archived-flag check keeps an undone session's runner alive.
-            # A session that archives itself is still mid-turn, so its teardown also
-            # waits for that turn to end. The canonical id keys the pending stop and
-            # the store and status reads, whatever spelling the path used.
-            lifecycle_id = normalize_uuid(session_id) or session_id
-            _spawn_archive_stop(
-                lifecycle_id,
-                conversation_store,
-                runner_router,
-                getattr(request.app.state, "host_registry", None),
-                delete_worktree=body.delete_worktree,
-                host_store=getattr(request.app.state, "host_store", None),
-                sandbox_config=getattr(request.app.state, "sandbox_config", None),
-                host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
-                after_turn=normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
-                == lifecycle_id,
-            )
-        elif body.archived is False:
-            # Cancel local teardown immediately; the deferred flag check handles
-            # Undo arriving on another replica.
-            _cancel_pending_archive_stop(normalize_uuid(session_id) or session_id)
         # Some labels are cleared by DELETE, not by upserting an empty value:
         # the project membership (empty = "remove from project") and the pinned
         # flag (empty = "unpin"). Split any empty-valued clear keys out before

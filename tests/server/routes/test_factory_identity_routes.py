@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import threading
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -36,6 +37,7 @@ from omnigent.host.frames import (
     HostLaunchRunnerFrame,
     HostRemoveWorktreeFrame,
     HostStatFrame,
+    HostStopRunnerFrame,
     decode_host_frame,
 )
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
@@ -1087,6 +1089,7 @@ async def _alice_host(
     fail_worktrees: int = 0,
     release_worktrees: asyncio.Event | None = None,
     removed_worktrees: list[Any] | None = None,
+    cleanup_sessions: tuple[set[str], list[set[str]]] | None = None,
 ) -> AsyncIterator[tuple[str, list[Any]]]:
     """A connected host of Alice's that answers stats, worktree changes and launches.
 
@@ -1124,9 +1127,14 @@ async def _alice_host(
                     fail_worktrees -= 1
                     reply = {"status": "error", "error": "Host worktree creation failed"}
             elif isinstance(frame, HostRemoveWorktreeFrame):
+                if cleanup_sessions is not None:
+                    live, snapshots = cleanup_sessions
+                    snapshots.append(set(live))
                 if removed_worktrees is not None:
                     removed_worktrees.append(frame)
                 pending, reply = conn.pending_remove_worktrees, {"status": "ok", "error": None}
+            elif isinstance(frame, HostStopRunnerFrame):
+                pending, reply = conn.pending_stops, {"status": "stopped", "error": None}
             elif isinstance(frame, HostLaunchRunnerFrame):
                 pending, reply = conn.pending_launches, {"status": "launched", "error": None}
             else:
@@ -1179,8 +1187,8 @@ async def _start(client: httpx.AsyncClient, project_id: str, identity_id: str) -
 @pytest.mark.parametrize("worktree_from", ["identity", "project"])
 @pytest.mark.parametrize(
     "starts,fail_first",
-    [(1, False), (2, False), (1, True), (0, False)],
-    ids=["single", "concurrent", "worktree-retry", "bind-loss"],
+    [(1, False), (2, False), (1, True), (0, False), (-1, False)],
+    ids=["single", "concurrent", "worktree-retry", "bind-loss", "finalization-failure"],
 )
 async def test_an_identity_start_runs_on_the_projects_saved_host(
     board: Any,
@@ -1195,8 +1203,14 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
     the identity or the project asks for has a host to be made on."""
     client, app, project_id = board
     removed = []
+    live: set[str] = set()
+    cleanup_snapshots: list[set[str]] = []
     async with _alice_host(
-        app, db_uri, fail_worktrees=int(fail_first), removed_worktrees=removed
+        app,
+        db_uri,
+        fail_worktrees=int(fail_first),
+        removed_worktrees=removed,
+        cleanup_sessions=(live, cleanup_snapshots) if starts == -1 else None,
     ) as (host_id, worktrees):
         saved_git = (
             {"git": {"branch_name": "feature/project"}} if worktree_from == "project" else {}
@@ -1204,14 +1218,30 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
         await _save_launch_defaults(client, project_id, host_id=host_id, **saved_git)
         overrides = {"use_worktree": True} if worktree_from == "identity" else {}
         builder = await _create(client, project_id, "Builder", session_overrides=overrides)
-        if starts == 0:
-            # A ready candidate that loses adoption still owns its host and runner cleanup.
+        if starts <= 0:
+            # Owner input and post-launch failures cross lifecycle boundaries a diff can miss.
             from omnigent.db.query_context import current_query_name
+            from omnigent.server.routes import sessions as sessions_facade
+            from omnigent.stores.conversation_store import (
+                PROJECT_IDENTITY_LABEL_KEY,
+                PROJECT_IDENTITY_PENDING_LABEL_KEY,
+            )
             from tests.server.helpers import install_recording_runner
 
-            live, created = set(), set()
+            monkeypatch.setattr(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
+            created: set[str] = set()
+            stream_done = asyncio.Event()
+
+            class Heartbeats(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    yield b'data: {"type":"session.heartbeat"}\n\n'
+                    await stream_done.wait()
 
             async def runner_answer(request):
+                if request.method == "GET" and "/stream" in request.url.path:
+                    return httpx.Response(
+                        200, stream=Heartbeats(), headers={"content-type": "text/event-stream"}
+                    )
                 if request.method == "POST" and request.url.path == "/v1/sessions":
                     sid = json.loads(request.content)["session_id"]
                     live.add(sid)
@@ -1221,57 +1251,104 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
                 return httpx.Response(202, json={"queued": True})
 
             runner = install_recording_runner(monkeypatch, runner_answer)
-            winner = await client.post(
-                "/v1/sessions",
-                headers=AS_ALICE,
-                json={
-                    "project_id": project_id,
-                    "host_id": host_id,
-                    "git": {"branch_name": "feature/winner"},
-                },
-            )
-            assert winner.status_code == 201, winner.text
-            winner_id = winner.json()["id"]
             store = SqlAlchemyConversationStore(db_uri)
-            from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
-
-            assert store.replace_label_if(
-                winner_id, PROJECT_IDENTITY_LABEL_KEY, expected=None, value=builder
-            )
+            winner_id = None
+            if starts == 0:
+                winner = await client.post(
+                    "/v1/sessions",
+                    headers=AS_ALICE,
+                    json={
+                        "project_id": project_id,
+                        "host_id": host_id,
+                        "git": {"branch_name": "feature/winner"},
+                    },
+                )
+                assert winner.status_code == 201, winner.text
+                winner_id = winner.json()["id"]
+                assert store.replace_label_if(
+                    winner_id, PROJECT_IDENTITY_LABEL_KEY, expected=None, value=builder
+                )
             identities = SqlAlchemyProjectIdentityStore(db_uri)
+            paused, resume = threading.Event(), threading.Event()
             moved = False
 
-            def take_binding(_session, transaction):
+            def change_finalization(_session, transaction):
                 nonlocal moved
+                operation = ".set_project_identity_session" if starts == 0 else ".replace_label_if"
                 if (
-                    (current_query_name() or "").endswith(".set_project_identity_session")
+                    (current_query_name() or "").endswith(operation)
                     and not moved
+                    and created
                     and transaction.parent is None
                 ):
                     moved = True
-                    assert identities.set_active_session(
-                        project_id, builder, winner_id, expected=None
-                    )
+                    if starts == 0:
+                        paused.set()
+                        assert resume.wait(15), "owner input never finished"
+                        assert identities.set_active_session(
+                            project_id, builder, winner_id, expected=None
+                        )
+                    else:
+                        [candidate] = created
+                        assert store.replace_label_if(
+                            candidate,
+                            PROJECT_IDENTITY_PENDING_LABEL_KEY,
+                            expected="1",
+                            value="abandoned",
+                        )
 
-            sa.event.listen(sa.orm.Session, "after_transaction_create", take_binding)
-            try:
-                response = await client.post(
-                    _url(project_id, f"/{builder}/session"), headers=AS_ALICE
-                )
-            finally:
-                sa.event.remove(sa.orm.Session, "after_transaction_create", take_binding)
-                await runner.client.aclose()
-            assert response.status_code == 200 and response.json()["session_id"] == winner_id, (
-                response.text
+            sa.event.listen(sa.orm.Session, "after_transaction_create", change_finalization)
+            task = asyncio.create_task(
+                client.post(_url(project_id, f"/{builder}/session"), headers=AS_ALICE)
             )
-            assert len(created) == 2
-            [loser] = created - {winner_id}
-            assert store.get_conversation(loser) is None
-            assert store.get_conversation(winner_id) is not None
-            assert live == {winner_id}
-            assert len(worktrees) == 2 and len(removed) == 1
-            assert removed[0].branch == worktrees[-1].branch_name
-            assert removed[0].delete_branch is True
+            try:
+                if starts == 0:
+                    assert await asyncio.to_thread(paused.wait, 15), "candidate never reached bind"
+                    [candidate] = created - {winner_id}
+                    entered = await client.post(
+                        f"/v1/sessions/{candidate}/events",
+                        headers=AS_ALICE,
+                        json={
+                            "type": "message",
+                            "data": {
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "Keep my work"}],
+                            },
+                        },
+                    )
+                    assert entered.status_code == 202, entered.text
+                    resume.set()
+                response = await task
+                if starts == -1:
+                    assert response.status_code == 409, response.text
+                    [candidate] = created
+                    assert store.get_conversation(candidate) is None
+                    assert not live and len(removed) == 1
+                    assert cleanup_snapshots == [set()]
+                    assert removed[0].delete_branch is True
+                else:
+                    assert (
+                        response.status_code == 200 and response.json()["session_id"] == winner_id
+                    ), response.text
+                    [candidate] = created - {winner_id}
+                    kept = store.get_conversation(candidate)
+                    assert kept is not None and kept.archived
+                    assert kept.git_branch == worktrees[-1].branch_name
+                    assert (
+                        kept.workspace
+                        == f"/work/repo-worktrees/{kept.git_branch.replace('/', '-')}"
+                    )
+                    items = await client.get(f"/v1/sessions/{candidate}/items", headers=AS_ALICE)
+                    assert "Keep my work" in items.text
+                    assert not store.get_conversation(winner_id).archived
+                    await poll_until_async(lambda: live == {winner_id}, timeout_s=10)
+                    assert len(worktrees) == 2 and not removed
+            finally:
+                resume.set()
+                await task
+                sa.event.remove(sa.orm.Session, "after_transaction_create", change_finalization)
+                stream_done.set()
+                await runner.client.aclose()
             return
         if fail_first:
             failed = await client.post(_url(project_id, f"/{builder}/session"), headers=AS_ALICE)

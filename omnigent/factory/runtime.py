@@ -1030,9 +1030,7 @@ class FactoryRuntime:
         identity: ProjectIdentity | None = None,
         check_live: bool = True,
     ) -> tuple[IdentityStart, Agent | None]:
-        """Resolve database settings without reading the agent artifact.
-
-        The identity to start a session as in *project*, and the create fields it sets.
+        """Return the identity's create fields and agent without loading the agent artifact.
 
         The caller has already loaded *project* as its owner. An ``agent_id`` the
         project's identities may not run is ignored, so the project's agent applies.
