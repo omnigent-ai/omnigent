@@ -522,7 +522,16 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
 
 @pytest.mark.parametrize(
     "case",
-    ["ready", "invalid", "invalid-type", "conflict", "flag-off", "owner-enabled", "project-off"],
+    [
+        "ready",
+        "invalid",
+        "invalid-type",
+        "conflict",
+        "flag-off",
+        "owner-enabled",
+        "project-off",
+        "stored-decode",
+    ],
 )
 @pytest.mark.parametrize("form", ["inprocess", "http"])
 async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
@@ -571,20 +580,41 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
         title="Role",
         fields=fields,
     )
+    if case == "stored-decode":
+        from omnigent.db.db_models import SqlConversation
+        from omnigent.db.utils import get_or_create_engine
+
+        await app.state.role_sessions.create(body)
+
+        def stored_overrides(raw: str) -> None:
+            with get_or_create_engine(db_uri).begin() as connection:
+                connection.execute(
+                    sa.update(SqlConversation)
+                    .where(SqlConversation.workspace_id == 0, SqlConversation.id == session_id)
+                    .values(session_overrides=raw)
+                )
+
+        # Real persisted decoding failures must remain retryable rather than reject valid settings.
+        stored_overrides("{")
     with recorded_statements(db_uri) as statements:
         if case not in {"ready", "owner-enabled"}:
-            with pytest.raises(OmnigentError) as error:
-                await app.state.role_sessions.create(body)
-            assert (
-                error.value.code
-                == {
-                    "invalid": ErrorCode.INVALID_INPUT,
-                    "invalid-type": ErrorCode.INVALID_INPUT,
-                    "conflict": ErrorCode.CONFLICT,
-                    "flag-off": ErrorCode.RUNNER_UNAVAILABLE,
-                    "project-off": ErrorCode.RUNNER_UNAVAILABLE,
-                }[case]
+            error_type = (
+                ValueError if case == "stored-decode" and form == "inprocess" else OmnigentError
             )
+            with pytest.raises(error_type) as error:
+                await app.state.role_sessions.create(body)
+            if isinstance(error.value, OmnigentError):
+                assert (
+                    error.value.code
+                    == {
+                        "invalid": ErrorCode.INVALID_INPUT,
+                        "invalid-type": ErrorCode.INVALID_INPUT,
+                        "conflict": ErrorCode.CONFLICT,
+                        "flag-off": ErrorCode.RUNNER_UNAVAILABLE,
+                        "project-off": ErrorCode.RUNNER_UNAVAILABLE,
+                        "stored-decode": ErrorCode.RUNNER_UNAVAILABLE,
+                    }[case]
+                )
         else:
             made = await app.state.role_sessions.create(body)
             again = await app.state.role_sessions.create(body)
@@ -595,6 +625,10 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
         assert statements == []
     identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id is None
+    if case == "stored-decode":
+        stored_overrides("{}")
+        retried = await app.state.role_sessions.create(body)
+        assert retried.session_id == session_id and not retried.created
     if case.startswith("invalid"):
         assert conversations.get_conversation(session_id) is None
         fixed = body.model_copy(update={"fields": {"agent_id": IDENTITY_AGENT_ID}})

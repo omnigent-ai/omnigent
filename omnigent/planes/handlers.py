@@ -159,6 +159,6 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                 }.get(exc.code, (503, "retry"))
                 return _error(status, code, exc.message)
             except ValueError:
-                return _error(422, "invalid", "Invalid role session settings")
+                return _error(503, "retry", "Role session creation is unavailable")
 
     return app
