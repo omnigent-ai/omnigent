@@ -983,3 +983,100 @@ async def test_newer_pick_survives_reset_after_slow_fallback_launch(
     assert harness.snapshot["model_override"] == new_pick
     assert harness.resets == [{"expected_model_override": _RETIRED_PICK}]
     assert harness.builds[0]["model"] == _PROVIDER_DEFAULT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pick", "stored", "reprobed", "bound", "available", "models"),
+    [
+        pytest.param(
+            _RETIRED_PICK,
+            ["gpt-5.6-sol", _PROVIDER_DEFAULT],
+            None,
+            False,
+            False,
+            ["gpt-5.6-sol", _PROVIDER_DEFAULT],
+            id="live-miss",
+        ),
+        pytest.param(
+            "databricks-gpt-5-6-sol",
+            ["gpt-5.6-sol", _PROVIDER_DEFAULT],
+            None,
+            False,
+            True,
+            ["gpt-5.6-sol", _PROVIDER_DEFAULT],
+            id="gateway-spelling",
+        ),
+        pytest.param(
+            _RETIRED_PICK,
+            ["gpt-5.4-yesterday"],
+            [_PROVIDER_DEFAULT, _RETIRED_PICK],
+            False,
+            True,
+            [_PROVIDER_DEFAULT, _RETIRED_PICK],
+            id="stale-miss-reloads",
+        ),
+        pytest.param(_RETIRED_PICK, None, None, False, None, [], id="no-list"),
+        pytest.param(
+            _RETIRED_PICK, ["gpt-5.6-sol", _PROVIDER_DEFAULT], None, True, None, [], id="bound"
+        ),
+    ],
+)
+async def test_session_model_availability_checks_the_launch_list(
+    pick: str,
+    stored: list[str] | None,
+    reprobed: list[str] | None,
+    bound: bool,
+    available: bool | None,
+    models: list[str],
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The runner answers from the list its launch would use, and only a live miss is False."""
+    from omnigent.inference_config import inference_config_scope
+    from omnigent.runner.app import create_runner_app
+    from tests.runner.conftest import _FakeProcessManager, _runner_client, _ScriptedHarnessClient
+
+    harness = codex_launch_harness
+    harness.snapshot["agent_id"] = "ag_codex"
+    if stored is not None:
+        rows = [{"id": model} for model in stored]
+        rows[0]["isDefault"] = True
+        harness.seed_catalog(rows, stale=reprobed is not None)
+    if reprobed is not None:
+        harness.probe.return_value = [{"id": model} for model in reprobed]
+
+    async def resolve(_agent_id: str, session_id: str | None = None) -> AgentSpec:
+        assert session_id == _SESSION_ID
+        return harness.agent_spec
+
+    resolve_launch = codex_app.resolve_native_codex_launch
+    launch_args: list[list[str]] = []
+
+    def record_launch(**kwargs: Any) -> codex_app.NativeCodexLaunch:
+        launch_args.append(list(kwargs["terminal_launch_args"]))
+        return resolve_launch(**kwargs)
+
+    monkeypatch.setattr(codex_app, "resolve_native_codex_launch", record_launch)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=resolve,
+        server_client=harness.server_client,
+    )
+    binding = {
+        "providers": {"gateway": {"kind": "gateway"}},
+        "inference": {"harnesses": {"codex-native": {"provider": "gateway"}}},
+    }
+    async with _runner_client(app) as runner:
+        with inference_config_scope(binding if bound else {}):
+            response = await runner.post(
+                f"/v1/sessions/{_SESSION_ID}/codex-model-availability",
+                json={"model": pick, "terminal_launch_args": ["--profile", "work"]},
+            )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"available": available, "models": models}
+    assert launch_args == ([] if bound else [["--profile", "work"]])
+    assert harness.builds == []
+    assert harness.resets == []
+    assert harness.notices == []
