@@ -35,7 +35,12 @@ from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_
 from omnigent.entities import Conversation
 from omnigent.entities.pagination import PagedList, paginate_in_memory
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-from omnigent.runtime.policies.builder import build_policy_engine, load_verified_session_tree
+from omnigent.runtime.policies import builder as builder_module
+from omnigent.runtime.policies.builder import (
+    build_policy_engine,
+    load_session_usage,
+    load_verified_session_tree,
+)
 from omnigent.spec.parser import parse
 from omnigent.spec.types import (
     AgentSpec,
@@ -1538,6 +1543,9 @@ class _InMemorySpawnTree:
     through a real store takes seconds; the tree load needs only the listing.
     """
 
+    # Unset, as on a store that keeps the builder's default page.
+    spawn_tree_usage_page_size: object = None
+
     def __init__(self, sub_agents: int) -> None:
         self.rows = [
             Conversation(id="root", created_at=0, updated_at=0, root_conversation_id="root")
@@ -1583,6 +1591,235 @@ def test_tree_load_pages_only_past_one_bounded_tree_read(sub_agents: int, listin
     assert [row.id for row in verified.rows] == [row.id for row in store.rows]
     assert store.listings == listings
     assert verified.paged is (listings > 1)
+
+
+@pytest.mark.parametrize(
+    ("page_size", "listings"),
+    [(SPAWN_TREE_READ_CAP + 2, 1), (SPAWN_TREE_READ_CAP + 1, 2)],
+    ids=["store-page-covers-tree", "store-page-one-short"],
+)
+def test_tree_load_pages_by_the_store_spawn_tree_page_size(page_size: int, listings: int) -> None:
+    """
+    A store that sets ``spawn_tree_usage_page_size`` gets its trees listed in pages of that size.
+
+    The tree is one row past one bounded tree read, so the default page splits it.
+    A store page that covers it loads it in one unpaged listing; one row short
+    still pages, and every row is loaded either way.
+    """
+    store = _InMemorySpawnTree(SPAWN_TREE_READ_CAP + 1)
+    store.spawn_tree_usage_page_size = page_size
+
+    verified = load_verified_session_tree("root", store, "root")  # type: ignore[arg-type]
+
+    assert [row.id for row in verified.rows] == [row.id for row in store.rows]
+    assert store.listings == listings
+    assert verified.paged is (listings > 1)
+
+
+@pytest.mark.parametrize("page_size", [None, 0, "large"], ids=["unset", "zero", "not-an-int"])
+def test_tree_load_keeps_the_default_page_without_a_valid_store_page_size(
+    page_size: object,
+) -> None:
+    """Without a positive integer page size, the default page of one bounded tree read applies."""
+    store = _InMemorySpawnTree(SPAWN_TREE_READ_CAP + 1)
+    store.spawn_tree_usage_page_size = page_size
+
+    verified = load_verified_session_tree("root", store, "root")  # type: ignore[arg-type]
+
+    assert [row.id for row in verified.rows] == [row.id for row in store.rows]
+    assert store.listings == 2
+    assert verified.paged is True
+
+
+def _usage_tree(conversation_store: SqlAlchemyConversationStore) -> tuple[str, str, str]:
+    """A root with two sub-agents, one nested, each with its own spend."""
+    root = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+    )
+    grandchild = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id, title=_sub_agent_title()
+    )
+    for conversation_id, cost in ((root.id, 0.10), (child.id, 0.20), (grandchild.id, 0.40)):
+        conversation_store.set_session_usage(conversation_id, {"total_cost_usd": cost})
+    return root.id, child.id, grandchild.id
+
+
+def test_usage_rows_sum_like_full_rows_on_a_store_whose_usage_read_suffices(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A store that opts in sums from its usage read, to the same totals, without a listing."""
+    root_id, child_id, grandchild_id = _usage_tree(conversation_store)
+    full = {cid: load_session_usage(cid, conversation_store) for cid in (root_id, child_id)}
+    listings: list[object] = []
+    list_conversations = conversation_store.list_conversations
+
+    def counting_list_conversations(*args: object, **kwargs: object) -> object:
+        listings.append(kwargs.get("root_conversation_id"))
+        return list_conversations(*args, **kwargs)
+
+    monkeypatch.setattr(conversation_store, "spawn_tree_usage_read_suffices", True, raising=False)
+    monkeypatch.setattr(conversation_store, "list_conversations", counting_list_conversations)
+
+    assert load_session_usage(root_id, conversation_store) == pytest.approx(full[root_id])
+    assert load_session_usage(child_id, conversation_store) == pytest.approx(full[child_id])
+    assert full[root_id]["total_cost_usd"] == pytest.approx(0.70)
+    assert listings == []
+    verified = load_verified_session_tree(
+        grandchild_id, conversation_store, root_id, usage_rows=True
+    )
+    full_rows = {row.id for row in verified.rows if isinstance(row, Conversation)}
+    assert full_rows == {root_id, grandchild_id}
+    assert verified.paged is True
+
+
+def test_usage_rows_seed_the_policy_engine_like_full_rows(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine's usage seeds and the session's own row are the same from usage rows."""
+    _root_id, child_id, _grandchild_id = _usage_tree(conversation_store)
+    spec = AgentSpec(spec_version=1, name="child")
+    full_engine = build_policy_engine(
+        spec=spec, conversation_id=child_id, conversation_store=conversation_store
+    )
+    monkeypatch.setattr(conversation_store, "spawn_tree_usage_read_suffices", True, raising=False)
+
+    engine = build_policy_engine(
+        spec=spec, conversation_id=child_id, conversation_store=conversation_store
+    )
+
+    assert engine.usage == pytest.approx(full_engine.usage)
+    assert engine.usage["total_cost_usd"] == pytest.approx(0.70)
+    assert engine.session_state == full_engine.session_state
+
+
+def test_usage_rows_list_the_tree_in_full_when_a_full_row_goes_missing(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full row missing after the usage read makes the tree load as one full listing.
+
+    The usage read saw the session and its root, but the full-row read no
+    longer returns them, so the two reads disagree. Summing the usage rows
+    without them would drop their spend from the totals; the full listing is
+    one consistent read that keeps or omits each row on its own terms.
+    """
+    root_id, child_id, grandchild_id = _usage_tree(conversation_store)
+    full = load_session_usage(root_id, conversation_store)
+    listings: list[object] = []
+    list_conversations = conversation_store.list_conversations
+
+    def counting_list_conversations(*args: object, **kwargs: object) -> object:
+        listings.append(kwargs.get("root_conversation_id"))
+        return list_conversations(*args, **kwargs)
+
+    monkeypatch.setattr(conversation_store, "spawn_tree_usage_read_suffices", True, raising=False)
+    monkeypatch.setattr(conversation_store, "get_conversations", lambda ids: {}, raising=True)
+    monkeypatch.setattr(conversation_store, "list_conversations", counting_list_conversations)
+
+    verified = load_verified_session_tree(child_id, conversation_store, root_id, usage_rows=True)
+
+    assert {row.id for row in verified.rows} == {root_id, child_id, grandchild_id}
+    assert all(isinstance(row, Conversation) for row in verified.rows)
+    assert root_id in listings
+    assert load_session_usage(root_id, conversation_store) == pytest.approx(full)
+
+
+@pytest.mark.parametrize("preload", [True, False], ids=["preloaded", "no-preload"])
+@pytest.mark.parametrize(
+    ("boundary", "mutation", "expected"),
+    [
+        ("after-full-rows", "switch", "moved while its spawn tree"),
+        ("after-full-rows", "delete", "moved while its spawn tree"),
+        ("after-usage-read", "delete", "disappeared while building its policy engine"),
+    ],
+)
+def test_usage_rows_refuse_a_tree_assembled_across_a_change(
+    conversation_store: SqlAlchemyConversationStore,
+    preload: bool,
+    boundary: str,
+    mutation: str,
+    expected: str,
+) -> None:
+    """A change between the usage read, the full-row read and the confirm fails closed.
+
+    The usage read and the full rows for the session and its root are separate
+    reads, so the tree is paged and the engine re-confirms the session's identity.
+    A rebind or delete landing after the full rows is caught by that confirm; a
+    delete landing after the usage read leaves no full row, so the session is
+    refused as gone. A rebind before the full rows is just a newer row.
+    """
+    import asyncio
+
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    _root_id, child_id, _grandchild_id = _usage_tree(conversation_store)
+    row = conversation_store.get_conversation(child_id)
+
+    def mutate(inner: SqlAlchemyConversationStore) -> None:
+        if mutation == "switch":
+            _rebind(inner, child_id, uuid.uuid4().hex)
+        else:
+            asyncio.run(inner.delete_conversation(child_id))
+
+    class _MutateBetweenReads:
+        """Opts in to usage rows and changes the session at one read boundary."""
+
+        spawn_tree_usage_read_suffices = True
+
+        def __init__(self, inner: SqlAlchemyConversationStore) -> None:
+            self._inner = inner
+
+        def list_spawn_tree_usage(self, *args: object, **kwargs: object):
+            tree = self._inner.list_spawn_tree_usage(*args, **kwargs)  # type: ignore[arg-type]
+            if boundary == "after-usage-read":
+                mutate(self._inner)
+            return tree
+
+        def get_conversations(self, ids: list[str]):
+            rows = self._inner.get_conversations(ids)
+            if boundary == "after-full-rows" and child_id in ids:
+                mutate(self._inner)
+            return rows
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    with pytest.raises(OmnigentError, match=expected) as raised:
+        build_policy_engine(
+            spec=AgentSpec(spec_version=1, name="x"),
+            conversation_id=child_id,
+            conversation_store=_MutateBetweenReads(conversation_store),  # type: ignore[arg-type]
+            conversation=row if preload else None,
+        )
+    assert raised.value.code == ErrorCode.CONFLICT
+
+
+def test_usage_rows_list_a_tree_past_the_usage_read_limit_in_full_pages(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tree the usage read can't cover in one go is listed in full pages, totals unchanged."""
+    root_id, _child_id, _grandchild_id = _usage_tree(conversation_store)
+    full = load_session_usage(root_id, conversation_store)
+    monkeypatch.setattr(conversation_store, "spawn_tree_usage_read_suffices", True, raising=False)
+    monkeypatch.setattr(builder_module, "_SPAWN_TREE_USAGE_READ_LIMIT", 2)
+
+    verified = load_verified_session_tree(root_id, conversation_store, root_id, usage_rows=True)
+
+    assert load_session_usage(root_id, conversation_store) == pytest.approx(full)
+    assert all(isinstance(row, Conversation) for row in verified.rows)
+
+
+def test_full_rows_stay_the_default_without_the_store_opt_in(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A store that doesn't opt in keeps full rows even for a usage-rows caller."""
+    root_id, _child_id, _grandchild_id = _usage_tree(conversation_store)
+
+    verified = load_verified_session_tree(root_id, conversation_store, root_id, usage_rows=True)
+
+    assert len(verified.rows) == 3
+    assert all(isinstance(row, Conversation) for row in verified.rows)
+    assert verified.paged is False
 
 
 def test_build_counts_archived_spend_and_inherits_approval(
