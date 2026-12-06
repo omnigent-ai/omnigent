@@ -529,18 +529,28 @@ class _PilotOnlyFlags(FeatureFlags):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("features", ["", "factory", "pilot"])
+@pytest.mark.parametrize("features", ["", "factory", "pilot", "background-closed"])
 async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
     runtime_init: None, db_uri: str, tmp_path: Path, features: str
 ) -> None:
-    app = _app(db_uri, tmp_path, "" if features == "pilot" else features)
+    from omnigent.server import session_hooks
+
+    app = _app(
+        db_uri,
+        tmp_path,
+        "" if features == "pilot" else "factory" if features == "background-closed" else features,
+    )
     if features == "pilot":
         app.state.feature_flags = _PilotOnlyFlags()
         app.state.factory_background_gate = lambda: True
+    elif features == "background-closed":
+        app.state.factory_background_gate = lambda: False
     async with app.router.lifespan_context(app):
         task = app.state.factory_retention_task
         assert task is not None and not task.done()
+        assert app.state.factory in session_hooks._hooks
     assert task.cancelled()
+    assert app.state.factory not in session_hooks._hooks
 
 
 @pytest.mark.asyncio
@@ -552,6 +562,8 @@ async def test_retention_asks_the_gate_before_each_run(
     from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 
     expired, orphan = uuid.uuid4().hex, uuid.uuid4().hex
+    # Only purge can remove the live project's expired document; sweep owns the orphan.
+    SqlAlchemyProjectStore(db_uri).create(expired, "Live retention project", None)
     store = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
     for project in (expired, orphan):
         assert store.put_doc(project, beta_doc_kind, "k", {"v": 1})

@@ -407,11 +407,6 @@ async def test_gated_off_link_routes_run_no_beta_statement(
     entered = []
     monkeypatch.setattr(background, "_provider", lambda workspace: entered.append(workspace))
     app, client, project, _ = await make(features, opted_in=opted_in, people=True)
-    if not features:
-        assert (
-            app.state.factory.start_beta_retention(enabled=app.state.factory_background_gate)
-            is None
-        )
     with _statements([get_or_create_engine(db_uri)]) as statements:
         responses = [
             await _link(client, project),

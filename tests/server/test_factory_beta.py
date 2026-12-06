@@ -675,19 +675,6 @@ def test_the_default_background_gate_follows_the_deployment_wide_flag(
     assert app.state.factory_background_gate() is open_
 
 
-@pytest.mark.asyncio
-async def test_a_closed_background_gate_keeps_retention_idle_until_shutdown(
-    runtime_init: None, db_uri: str, tmp_path: Path
-) -> None:
-    app = beta_app(db_uri, tmp_path, "factory")
-    app.state.factory_background_gate = lambda: False
-    async with app.router.lifespan_context(app):
-        task = app.state.factory_retention_task
-        assert task is not None and not task.done()
-        assert _registered(app.state.factory)[2]
-    assert task.cancelled()
-
-
 #: Names that would mean an unscoped read of the factory flag.
 _FLAG_READS = frozenset({"factory_enabled", "FACTORY", "feature_flags"})
 
