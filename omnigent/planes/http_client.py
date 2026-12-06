@@ -65,8 +65,6 @@ class HttpTurnDelivery:
                             "Plane authentication failed; turn delivery paused for 60 seconds"
                         )
                         return None
-                    if response.status_code == 409:
-                        return True
                     if response.status_code == 200:
                         try:
                             TurnDeliveryReply.model_validate(response.json())
@@ -74,7 +72,7 @@ class HttpTurnDelivery:
                             _logger.error("Invalid turn-delivery acknowledgement")
                             return None
                         return True
-                    if response.status_code in (404, 422):
+                    if response.status_code in (404, 409, 422):
                         major, separator, minor = response.headers.get(
                             PLANE_API_HEADER, ""
                         ).partition(".")
@@ -88,12 +86,14 @@ class HttpTurnDelivery:
                             error = PlaneError.model_validate(response.json())
                         except (ValueError, ValidationError):
                             return None
-                        expected = "gone" if response.status_code == 404 else "invalid"
+                        expected = {404: "gone", 409: "conflict", 422: "invalid"}[
+                            response.status_code
+                        ]
                         if error.code != expected:
                             return None
                         if response.status_code == 422:
                             _logger.error("Turn delivery request was refused as invalid")
-                        return False
+                        return response.status_code == 409
                     if response.status_code == 503 and attempt == 0:
                         continue
                     return None

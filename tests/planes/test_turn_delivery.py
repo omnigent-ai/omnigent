@@ -271,6 +271,9 @@ async def test_golden_requests_and_replies(
         ("protocol", None, 2),
         ("decoding", None, 2),
         ("bare-404", None, 1),
+        ("bare-409", None, 1),
+        ("foreign-409", None, 1),
+        ("wrong-conflict", None, 1),
         ("bare-422", None, 1),
         ("unknown-route", None, 1),
         ("foreign-version", None, 1),
@@ -306,6 +309,17 @@ async def test_transport_outcomes_are_bounded(
             raise httpx.DecodingError("Invalid encoded response", request=request)
         if failure == "bare-404":
             return httpx.Response(404)
+        if failure in ("bare-409", "foreign-409", "wrong-conflict"):
+            return httpx.Response(
+                409,
+                headers={}
+                if failure == "bare-409"
+                else {"X-Omnigent-Plane-Api": "2.0" if failure == "foreign-409" else "1.0"},
+                json={
+                    "code": "error" if failure == "wrong-conflict" else "conflict",
+                    "message": "test",
+                },
+            )
         if failure == "bare-422":
             return httpx.Response(422, json={"code": "invalid", "message": "test"})
         if failure in ("unknown-route", "foreign-version", "future-minor"):
@@ -331,7 +345,7 @@ async def test_transport_outcomes_are_bounded(
             int(failure),
             headers={"X-Omnigent-Plane-Api": "1.0"},
             json={
-                "code": "gone" if failure == 404 else "invalid" if failure == 422 else "error",
+                "code": {404: "gone", 409: "conflict", 422: "invalid"}.get(failure, "error"),
                 "message": "test",
             },
         )
