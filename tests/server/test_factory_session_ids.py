@@ -45,7 +45,13 @@ def test_the_runtime_opens_its_stores_with_the_codec_set_after_create_app(
         assert stored_id is not None
         store = factory.conversation_store
         assert store is not None
-        session = store.create_conversation(conversation_id=stored_id, project_id=project)
+        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+        session = store.create_conversation(
+            conversation_id=stored_id,
+            project_id=project,
+            labels={PROJECT_IDENTITY_LABEL_KEY: role.id},
+        )
         assert factory.identities.set_active_session(project, role.id, public_session_id)
         assert asyncio.run(store.delete_conversation(session.id))
         assert factory.identities.get_identity(project, role.id).active_session_id is None

@@ -918,37 +918,6 @@ class SqlAlchemyProjectIdentityStore:
             self._session_immediate, "claim_project_identity_session", write
         )
 
-    def active_session_bindings(self, session_ids: Sequence[str]) -> list[tuple[str, str, str]]:
-        """Read the project, role and session ids of claims matching deleted sessions."""
-        stored = list(
-            dict.fromkeys(
-                value
-                for session_id in session_ids
-                if (value := self._session_ids.to_stored(session_id)) is not None
-            )
-        )
-        bindings: list[tuple[str, str, str]] = []
-        for offset in range(0, len(stored), IDENTITY_PAGE_MAX):
-            with self._session("select_deleted_session_claims") as session:
-                rows = session.execute(
-                    select(
-                        SqlProjectIdentity.project_id,
-                        SqlProjectIdentity.id,
-                        SqlProjectIdentity.active_session_id,
-                    ).where(
-                        SqlProjectIdentity.workspace_id == current_workspace_id(),
-                        SqlProjectIdentity.active_session_id.in_(
-                            stored[offset : offset + IDENTITY_PAGE_MAX]
-                        ),
-                    )
-                ).all()
-            bindings.extend(
-                (project_id, identity_id, self._session_ids.to_public(active))
-                for project_id, identity_id, active in rows
-                if active is not None
-            )
-        return bindings
-
     def release_active_session(self, project_id: str, identity_id: str, session_id: str) -> bool:
         """Clear a deleted session's binding only while it still owns it."""
         key = self._key(project_id, identity_id)

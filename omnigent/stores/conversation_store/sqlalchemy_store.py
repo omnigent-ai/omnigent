@@ -145,6 +145,7 @@ from omnigent.stores.conversation_store import (
     ConversationUpdateResult,
     CreatedSession,
     DailyCostState,
+    DeletedConversation,
     LoopSessionSupersededError,
     ProfileHostBinding,
     SessionActivity,
@@ -7878,7 +7879,11 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 
-        def delete_ap(ap_sess: Session) -> tuple[list[str], dict[str, str]] | None:
+        notify_deleted = run_delete_hooks and bool(self._delete_hooks)
+
+        def delete_ap(
+            ap_sess: Session,
+        ) -> tuple[list[str], dict[str, str], dict[str, dict[str, str]]] | None:
             row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if not row:
                 return None
@@ -7898,18 +7903,31 @@ class SqlAlchemyConversationStore(ConversationStore):
                 seen_ids.update(level_ids)
                 subtree_ids.extend(level_ids)
             # Keep origin capture in the same snapshot as the existing subtree deletion.
-            origin_task_ids = ap_sess.scalars(
-                select(SqlConversationLabel.value).where(
+            label_rows = ap_sess.execute(
+                select(
+                    SqlConversationLabel.conversation_id,
+                    SqlConversationLabel.key,
+                    SqlConversationLabel.value,
+                ).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),
                     SqlConversationLabel.conversation_id.in_(subtree_ids),
-                    SqlConversationLabel.key == SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+                    *(
+                        []
+                        if notify_deleted
+                        else [SqlConversationLabel.key == SCHEDULED_TASK_ORIGIN_LABEL_KEY]
+                    ),
                 )
             ).all()
-            retained_tasks = {
-                continued_sandbox_host_id(task_id, current_workspace_id()): task_id
-                for task_id in origin_task_ids
-                if task_id is not None
-            }
+            deleted_labels: dict[str, dict[str, str]] = {}
+            retained_tasks: dict[str, str] = {}
+            for deleted_id, key, value in label_rows:
+                if value is not None:
+                    if notify_deleted:
+                        deleted_labels.setdefault(deleted_id, {})[key] = value
+                    if key == SCHEDULED_TASK_ORIGIN_LABEL_KEY:
+                        retained_tasks[
+                            continued_sandbox_host_id(value, current_workspace_id())
+                        ] = value
             delete_fts_by_conversation_ids(ap_sess, list(subtree_ids))
             ap_sess.execute(
                 delete(SqlConversationItem).where(
@@ -7931,7 +7949,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
             ap_sess.delete(row)
-            return subtree_ids, retained_tasks
+            return subtree_ids, retained_tasks, deleted_labels
 
         ap_result = run_write_transaction(
             self._conv_session_immediate,
@@ -7940,18 +7958,22 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if ap_result is None:
             return False
-        subtree_ids, retained_tasks = ap_result
+        subtree_ids, retained_tasks, deleted_labels = ap_result
 
-        def delete_metadata(session: Session, batch_ids: tuple[str, ...]) -> None:
-            host_ids = session.scalars(
-                select(SqlConversationMetadata.host_id)
-                .where(
+        def delete_metadata(
+            session: Session, batch_ids: tuple[str, ...]
+        ) -> list[DeletedConversation]:
+            metadata = session.execute(
+                select(
+                    SqlConversationMetadata.id,
+                    SqlConversationMetadata.host_id,
+                    SqlConversationMetadata.project_id,
+                ).where(
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
                     SqlConversationMetadata.id.in_(batch_ids),
-                    SqlConversationMetadata.host_id.is_not(None),
                 )
-                .distinct()
             ).all()
+            host_ids = {host_id for _, host_id, _ in metadata if host_id is not None}
             hosts = session.scalars(
                 select(SqlHost)
                 .where(
@@ -8016,16 +8038,30 @@ class SqlAlchemyConversationStore(ConversationStore):
             session.flush()
             for host in hosts:
                 delete_unused_host_in_session(session, host)
+            projects = {deleted_id: project_id for deleted_id, _, project_id in metadata}
+            return (
+                [
+                    DeletedConversation(
+                        deleted_id, projects.get(deleted_id), deleted_labels.get(deleted_id, {})
+                    )
+                    for deleted_id in batch_ids
+                ]
+                if notify_deleted
+                else []
+            )
 
+        deleted_conversations: list[DeletedConversation] = []
         for batch_ids in batched(subtree_ids, _DELETE_METADATA_BATCH_SIZE):
-            run_write_transaction(
-                self._session_immediate,
-                "delete_conversation_metadata",
-                lambda session, batch=batch_ids: delete_metadata(session, batch),
+            deleted_conversations.extend(
+                run_write_transaction(
+                    self._session_immediate,
+                    "delete_conversation_metadata",
+                    lambda session, batch=batch_ids: delete_metadata(session, batch),
+                )
             )
         self._delete_session_journals(subtree_ids)
-        if run_delete_hooks and self._delete_hooks:
-            await asyncio.to_thread(self._notify_deleted, tuple(subtree_ids))
+        if notify_deleted:
+            await asyncio.to_thread(self._notify_deleted, tuple(deleted_conversations))
 
         return True
 

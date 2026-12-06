@@ -411,6 +411,7 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
     [
         "normal",
         "timed-out",
+        "pending-rollback",
         "live",
         "deleted",
         "deleted-store",
@@ -430,6 +431,45 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     claimed = uuid.uuid4().hex if state == "timed-out" else None
+    if state == "pending-rollback":
+        from omnigent.db.query_context import current_query_name
+
+        store = first._transport.app.state.factory.conversation_store
+        pending = store.create_conversation(
+            agent_id=IDENTITY_AGENT_ID,
+            project_id=project_id,
+            labels={
+                PROJECT_IDENTITY_LABEL_KEY: identity_id,
+                PROJECT_IDENTITY_PENDING_LABEL_KEY: "1",
+            },
+        )
+        assert identities.set_active_session(project_id, identity_id, pending.id, expected=None)
+        rolled_back = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def undo_after_claim(_session: Any) -> None:
+            # Commit the real rollback after preparation saw pending, before the receiver reads it.
+            if not rolled_back.is_set() and (current_query_name() or "").endswith(
+                ".claim_project_identity_session"
+            ):
+                rolled_back.set()
+                assert asyncio.run_coroutine_threadsafe(
+                    store.delete_conversation(pending.id, run_delete_hooks=False), loop
+                ).result(10)
+
+        sa.event.listen(sa.orm.Session, "after_commit", undo_after_claim)
+        try:
+            response = await _start(first, project_id, identity_id)
+        finally:
+            sa.event.remove(sa.orm.Session, "after_commit", undo_after_claim)
+        assert rolled_back.is_set()
+        assert response.status_code == 503, response.text
+        assert store.get_conversation(pending.id) is None
+        assert identities.get_identity(project_id, identity_id).active_session_id == pending.id
+        retried = await _start(first, project_id, identity_id)
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["session_id"] == pending.id
+        return
     if state == "live" or state.startswith("deleted"):
         claimed = (await _start(first, project_id, identity_id)).json()["session_id"]
         if state.startswith("deleted"):
@@ -479,7 +519,13 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                         project_id, identity_id, child.id, expected=claimed
                     )
                     claimed, deletion_id = child.id, root.id
-                assert await store.delete_conversation(deletion_id)
+                with recorded_statements(db_uri) as deletion_queries:
+                    assert await store.delete_conversation(deletion_id)
+                # Deleted ids alone cannot bound a role lookup without an active-session index.
+                for sql in deletion_queries:
+                    if "project_identities" in sql.lower():
+                        assert "project_identities.project_id =" in sql.lower(), sql
+                        assert "project_identities.id =" in sql.lower(), sql
             listed = await first.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
             role = next(item for item in listed.json()["data"] if item["id"] == identity_id)
             public = await first.post(

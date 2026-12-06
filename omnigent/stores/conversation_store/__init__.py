@@ -353,6 +353,15 @@ class CreatedSession:
 
 
 @dataclass(frozen=True)
+class DeletedConversation:
+    """Database session id, project and labels captured before committed deletion."""
+
+    id: str
+    project_id: str | None
+    labels: dict[str, str]
+
+
+@dataclass(frozen=True)
 class SessionTodosUpdate:
     """An accepted native task snapshot and the state it atomically replaced."""
 
@@ -693,9 +702,11 @@ class ConversationStore(ABC):
         """
         self.storage_location = storage_location
         self.conversation_storage_location = conversation_storage_location
-        self._delete_hooks: list[Callable[[Sequence[str]], None]] = []
+        self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
-    def on_delete(self, callback: Callable[[Sequence[str]], None]) -> Callable[[], None]:
+    def on_delete(
+        self, callback: Callable[[Sequence[DeletedConversation]], None]
+    ) -> Callable[[], None]:
         """Register a best-effort hook after committed subtree deletion."""
         self._delete_hooks.append(callback)
 
@@ -705,14 +716,14 @@ class ConversationStore(ABC):
 
         return unregister
 
-    def _notify_deleted(self, conversation_ids: Sequence[str]) -> None:
+    def _notify_deleted(self, conversations: Sequence[DeletedConversation]) -> None:
         from omnigent.db.utils import _shared_read_sessions
 
         token = _shared_read_sessions.set(None)
         try:
             for callback in tuple(self._delete_hooks):
                 try:
-                    callback(conversation_ids)
+                    callback(conversations)
                 except Exception:
                     _logger.exception("A session deletion hook failed")
         finally:

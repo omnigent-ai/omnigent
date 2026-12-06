@@ -506,6 +506,9 @@ def test_v1_wire_fixtures_are_immutable() -> None:
         ("wrong-id", 1),
         ("bare-404", 1),
         ("bare-422", 1),
+        ("bare-409", 1),
+        ("future-major-409", 1),
+        ("unexpected-code-409", 1),
         ("unknown-route-404", 1),
         ("invalid-json-422", 1),
         ("future-major-404", 1),
@@ -531,14 +534,16 @@ async def test_role_transport_failure_grid_preserves_the_claim(
             raise httpx.DecodingError("Proxy decoding failed", request=request)
         status = failure if isinstance(failure, int) else int(failure.rsplit("-", 1)[-1])
         headers = {PLANE_API_HEADER: PLANE_API_VERSION}
-        code = {404: "gone", 422: "invalid"}.get(status, "error")
+        code = {404: "gone", 409: "conflict", 422: "invalid"}.get(status, "error")
         if str(failure).startswith("bare-"):
             headers = {}
+        elif failure == "unexpected-code-409":
+            code = "error"
         elif failure == "unknown-route-404":
             code = "not_found"
         elif failure == "invalid-json-422":
             return httpx.Response(status, content=b"invalid json", headers=headers)
-        elif failure == "future-major-404":
+        elif failure in {"future-major-404", "future-major-409"}:
             headers[PLANE_API_HEADER] = "2.0"
         elif failure == "future-minor-422":
             headers[PLANE_API_HEADER] = "1.99"

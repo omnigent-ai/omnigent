@@ -63,6 +63,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    DeletedConversation,
 )
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectStore
 from omnigent.stores.project_store.access import (
@@ -313,22 +314,25 @@ class FactoryRuntime:
             else None
         )
 
-    def _sessions_deleted(self, session_ids: Sequence[str]) -> None:
+    def _sessions_deleted(self, conversations: Sequence[DeletedConversation]) -> None:
         """Release deleted claims; moves to the session-events deleted event in Phase 2."""
         if not self.may_be_enabled() or not self.tables_ready():
             return
-        # Core emits database ids; Factory's store methods accept public ids.
         codec = self._session_ids()
-        public_ids = [codec.to_public(session_id) for session_id in session_ids]
-        bindings = self.identities.active_session_bindings(public_ids)
-        active_projects = {
-            project_id
-            for project_id in {project_id for project_id, _, _ in bindings}
-            if (project := self.project(project_id)) is not None and self.project_active(project)
-        }
-        for project_id, identity_id, session_id in bindings:
-            if project_id in active_projects:
-                self.identities.release_active_session(project_id, identity_id, session_id)
+        active_projects: dict[str, bool] = {}
+        for deleted in conversations:
+            identity_id = deleted.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            project_id = deleted.project_id
+            if identity_id is None or project_id is None:
+                continue
+            if project_id not in active_projects:
+                project = self.project(project_id)
+                active_projects[project_id] = project is not None and self.project_active(project)
+            if active_projects[project_id]:
+                # Core emits database ids; the bounded compare-and-set accepts public ids.
+                self.identities.release_active_session(
+                    project_id, identity_id, codec.to_public(deleted.id)
+                )
 
     @property
     def conversation_store(self) -> ConversationStore | None:

@@ -131,6 +131,11 @@ class InProcessRoleSessions:
                     return RoleSessionReply(session_id=existing.id, created=False)
                 await asyncio.sleep(0.05)
                 continue
+            if not request.fields:
+                raise OmnigentError(
+                    "The pending role session was removed; retry the request",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
             if not request.fields.get("agent_id"):
                 raise OmnigentError(
                     "agent_id is required to start this role",

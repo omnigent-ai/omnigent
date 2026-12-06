@@ -202,7 +202,7 @@ class HttpRoleSessions(_HttpPlaneClient):
                         return reply
                     if response.status_code == 503 and attempt == 0:
                         continue
-                    if response.status_code in (404, 422):
+                    if response.status_code in (404, 409, 422):
                         major, separator, minor = response.headers.get(
                             PLANE_API_HEADER, ""
                         ).partition(".")
@@ -216,7 +216,9 @@ class HttpRoleSessions(_HttpPlaneClient):
                             refusal = PlaneError.model_validate(response.json())
                         except ValueError:
                             break
-                        expected = "gone" if response.status_code == 404 else "invalid"
+                        expected = {404: "gone", 409: "conflict", 422: "invalid"}[
+                            response.status_code
+                        ]
                         if refusal.code != expected:
                             break
                     code = {
