@@ -5,6 +5,7 @@ import { refreshAutomationSourceSession } from "@/hooks/useScheduledTasks";
 import { showToast } from "@/components/ui/toast";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useNavigate } from "@/lib/routing";
+import { automationCreatedMessage } from "@/lib/scheduledTasksApi";
 import { automationPagePath, automationSourceFromConversation } from "@/lib/automationFromSession";
 
 // Loaded on first open so the session menus don't pull the automation form into
@@ -46,7 +47,7 @@ export function CreateAutomationFromSessionDialog({
           // The copy lands in the automation's project, which each sidebar folder
           // lists on its own; refresh them so it shows without a reload.
           refreshAutomationSourceSession(queryClient, task.sourceSessionId);
-          showToast("Automation created");
+          showToast(automationCreatedMessage(task));
           navigate(automationPagePath(info, task));
         }}
       />

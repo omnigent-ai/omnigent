@@ -2678,6 +2678,15 @@
             ],
             "title": "Source Session Id"
           },
+          "state": {
+            "default": "active",
+            "enum": [
+              "active",
+              "paused"
+            ],
+            "title": "State",
+            "type": "string"
+          },
           "timezone": {
             "anyOf": [
               {
@@ -8514,6 +8523,11 @@
           "scheduled_task_default_timezone": {
             "default": true,
             "title": "Scheduled Task Default Timezone",
+            "type": "boolean"
+          },
+          "scheduled_task_drafts": {
+            "default": true,
+            "title": "Scheduled Task Drafts",
             "type": "boolean"
           },
           "scheduled_task_harness_settings": {

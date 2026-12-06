@@ -64,7 +64,7 @@ vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
   }: {
     open: boolean;
     onOpenChange: (open: boolean) => void;
-    onCreated?: () => void;
+    onCreated?: (task: { state: "active" | "paused" }) => void;
     initialName?: string;
     initialPrompt?: string;
     initialTrigger?: string | null;
@@ -91,7 +91,7 @@ vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
         <button
           type="button"
           onClick={() => {
-            onCreated?.();
+            onCreated?.({ state: "active" });
             onOpenChange(false);
           }}
         >
