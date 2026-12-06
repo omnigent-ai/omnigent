@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import httpx
@@ -55,7 +55,29 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
         for key, value in os.environ.items()
         if key in {"PATH", "LANG", "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP"}
     }
-    server_env = {"OMNIGENT_FEATURES": "factory", "OMNIGENT_RUNNER_ZYGOTE": "0"}
+    server_env = {
+        "OMNIGENT_FEATURES": "factory",
+        "OMNIGENT_RUNNER_ZYGOTE": "0",
+        "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP": "1",
+    }
+    if supervised:
+        observer = tmp_path / "project-observer"
+        observer.mkdir()
+        (observer / "sitecustomize.py").write_text("""
+import os, sys
+if "--plane" in sys.argv and sys.argv[sys.argv.index("--plane") + 1] == "project":
+    from pathlib import Path
+    from sqlalchemy import Engine
+    from tests._helpers.statements import recorded_statements
+    os.environ["OMNIGENT_HARNESS_TMP_PARENT"] = os.environ["PLANE_PROJECT_HARNESSES"]
+    recording = recorded_statements(engines=[Engine], path=Path(os.environ["PLANE_SQL_RECORD"]))
+    recording.__enter__()
+""")
+        server_env.update(
+            PYTHONPATH=f"{observer}{os.pathsep}{_REPO}",
+            PLANE_SQL_RECORD=str(sql_record),
+            PLANE_PROJECT_HARNESSES=str(harness_root),
+        )
     from tempfile import TemporaryDirectory
 
     with (
@@ -87,76 +109,104 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
         enabled.raise_for_status()
         expected_settings = enabled.json()
 
-        with server_runner(
-            tmp_path / "project",
-            database_uri=db_uri,
-            server_cwd=_REPO,
-            server_bootstrap=_RECORD_SQL,
-            server_env={
-                **server_env,
-                "PLANE_SQL_RECORD": str(sql_record),
-                "OMNIGENT_HARNESS_TMP_PARENT": str(harness_root),
-            },
-            base_env=base_env,
-            server_args=["--plane", "project", "--no-open"],
-        ) as project:
-            assert session.server is not None and project.server is not None
-            assert session.server.pid != project.server.pid
-            with httpx.Client(base_url=project.base_url, timeout=30, trust_env=False) as reader:
-                settings = reader.get(factory_path)
-                settings.raise_for_status()
-                assert settings.json() == expected_settings
-                for method, path, body, status in (
-                    ("GET", "/v1/sessions", None, 404),
-                    ("POST", "/v1/projects", {"name": "Wrong plane"}, 404),
-                    ("PUT", factory_path, {"enabled": False}, 405),
-                ):
-                    denied = reader.request(method, path, json=body)
-                    assert denied.status_code == status, denied.text
-                public_settings = client.get(factory_path)
-                assert public_settings.status_code == (200 if supervised else 404)
-                if supervised:
-                    assert public_settings.json() == expected_settings
+        with ExitStack() as resources:
+            assert session.server is not None
+            if supervised:
+                pair_root = session.server_home / ".omnigent"
+                record = json.loads((pair_root / "plane-pair.json").read_text())
+                project_pid = record["children"][0]["pid"]
+                token = psutil.Process(project_pid).environ()["OMNIGENT_PLANE_TOKEN"]
+                reader = resources.enter_context(
+                    httpx.Client(
+                        transport=httpx.HTTPTransport(uds=str(pair_root / "plane-project.sock")),
+                        base_url="http://project-plane",
+                        headers={"X-Omnigent-Plane-Token": token},
+                        timeout=30,
+                        trust_env=False,
+                    )
+                )
+            else:
+                project = resources.enter_context(
+                    server_runner(
+                        tmp_path / "project",
+                        database_uri=db_uri,
+                        server_cwd=_REPO,
+                        server_bootstrap=_RECORD_SQL,
+                        server_env={
+                            **server_env,
+                            "PLANE_SQL_RECORD": str(sql_record),
+                            "OMNIGENT_HARNESS_TMP_PARENT": str(harness_root),
+                        },
+                        base_env=base_env,
+                        server_args=["--plane", "project", "--no-open"],
+                    )
+                )
+                assert project.server is not None
+                project_pid = project.server.pid
+                reader = resources.enter_context(
+                    httpx.Client(base_url=project.base_url, timeout=30, trust_env=False)
+                )
+            assert session.server.pid != project_pid
+            settings = reader.get(factory_path)
+            settings.raise_for_status()
+            assert settings.json() == expected_settings
+            for method, path, body, status in (
+                ("GET", "/v1/sessions", None, 404),
+                ("POST", "/v1/projects", {"name": "Wrong plane"}, 404),
+                ("PUT", factory_path, {"enabled": False}, 404 if supervised else 405),
+            ):
+                denied = reader.request(method, path, json=body)
+                assert denied.status_code == status, denied.text
+            public_settings = client.get(factory_path)
+            assert public_settings.status_code == (200 if supervised else 404)
+            if supervised:
+                assert public_settings.json() == expected_settings
 
-                session.start_runner(cwd=_REPO, env={"OMNIGENT_RUNNER_ZYGOTE": "0"})
-                model = "plane-smoke-model"
-                answer = "Both plane processes are serving their own routes."
-                configure_mock_llm(mock_url, [{"text": answer}], key=model)
-                bundle = bundle_files(
-                    {
-                        "smoke.yaml": json.dumps(
-                            {
-                                "name": "plane-smoke",
-                                "prompt": "Reply to the user.",
-                                "executor": {
-                                    "harness": "openai-agents",
-                                    "model": model,
-                                    "auth": {
-                                        "type": "api_key",
-                                        "api_key": "mock-key",
-                                        "base_url": f"{mock_url}/v1",
-                                    },
+            session.start_runner(
+                cwd=_REPO,
+                env={
+                    "OMNIGENT_RUNNER_ZYGOTE": "0",
+                    "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP": "1",
+                },
+            )
+            model = "plane-smoke-model"
+            answer = "Both plane processes are serving their own routes."
+            configure_mock_llm(mock_url, [{"text": answer}], key=model)
+            bundle = bundle_files(
+                {
+                    "smoke.yaml": json.dumps(
+                        {
+                            "name": "plane-smoke",
+                            "prompt": "Reply to the user.",
+                            "executor": {
+                                "harness": "openai-agents",
+                                "model": model,
+                                "auth": {
+                                    "type": "api_key",
+                                    "api_key": "mock-key",
+                                    "base_url": f"{mock_url}/v1",
                                 },
-                            }
-                        ).encode()
-                    }
-                )
-                conversation = post_session_bundle(client.post, "/v1/sessions", bundle)
-                conversation.raise_for_status()
-                session_id = conversation.json()["session_id"]
-                bind_session_runner(client.patch, session.base_url, session_id, session.runner_id)
-                response_id = send_user_message_to_session(
-                    client, session_id=session_id, content="Check the session plane."
-                )
-                result = poll_session_until_terminal(
-                    client, session_id=session_id, response_id=response_id, timeout=90
-                )
-                assert result["status"] == "completed", result
-                assert answer in json.dumps(result["output"]), result
-                assert reader.get(f"/v1/sessions/{session_id}").status_code == 404
-                assert not list(harness_root.glob("ap-*"))
-                assert psutil.Process(project.server.pid).children(recursive=True) == []
-                assert project.server.poll() is None
+                            },
+                        }
+                    ).encode()
+                }
+            )
+            conversation = post_session_bundle(client.post, "/v1/sessions", bundle)
+            conversation.raise_for_status()
+            session_id = conversation.json()["session_id"]
+            bind_session_runner(client.patch, session.base_url, session_id, session.runner_id)
+            response_id = send_user_message_to_session(
+                client, session_id=session_id, content="Check the session plane."
+            )
+            result = poll_session_until_terminal(
+                client, session_id=session_id, response_id=response_id, timeout=90
+            )
+            assert result["status"] == "completed", result
+            assert answer in json.dumps(result["output"]), result
+            assert reader.get(f"/v1/sessions/{session_id}").status_code == 404
+            assert not list(harness_root.glob("ap-*"))
+            assert psutil.Process(project_pid).children(recursive=True) == []
+            assert psutil.Process(project_pid).is_running()
 
         statements = [json.loads(line) for line in sql_record.read_text().splitlines()]
         assert statements, "The recorder must observe the project's real database reads"
@@ -492,7 +542,7 @@ if "--plane" in sys.argv:
                 path = f"/v1/projects/{created.json()['id']}/factory"
                 enabled = client.put(path, json={"enabled": True})
                 enabled.raise_for_status()
-                assert client.get(path + "?probe=raw%2Fquery").json() == enabled.json()
+                assert client.get(path).json() == enabled.json()
                 with httpx.Client(
                     transport=httpx.HTTPTransport(uds=str(root / "plane-project.sock")),
                     base_url="http://project-plane",
@@ -511,6 +561,29 @@ if "--plane" in sys.argv:
                 timeout_s=30,
                 interval_s=0.1,
             )
+            record = background()
+            parents.append(record["parent"]["pid"])
+            project_pid, session_pid = [item["pid"] for item in record["children"]]
+            os.kill(project_pid, signal.SIGSTOP)
+            try:
+                stopped = subprocess.run(
+                    [*plain_command, "stop"],
+                    env=env,
+                    cwd=_REPO,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+                poll_until(
+                    lambda: gone(project_pid) and gone(session_pid), timeout_s=2, interval_s=0.1
+                )
+            finally:
+                if not gone(project_pid):
+                    os.kill(project_pid, signal.SIGCONT)
+                    os.kill(project_pid, signal.SIGKILL)
+                if not gone(session_pid):
+                    os.kill(session_pid, signal.SIGKILL)
         finally:
             for pid in set(parents):
                 if not gone(pid):

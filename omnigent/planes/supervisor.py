@@ -37,6 +37,9 @@ class ChildTransport:
     project_socket: str
     parent_fd: int
     public_fd: int | None
+    database_uri: str | None = None
+    conversation_database_uri: str | None = None
+    artifact_location: str | None = None
 
 
 def consume_child_transport(*, supervised: bool) -> ChildTransport | None:
@@ -54,7 +57,14 @@ def consume_child_transport(*, supervised: bool) -> ChildTransport | None:
         raise click.UsageError("--plane-child requires private supervisor startup values.")
     try:
         return ChildTransport(
-            token, internal, project, int(parent), int(public) if public is not None else None
+            token,
+            internal,
+            project,
+            int(parent),
+            int(public) if public is not None else None,
+            os.environ.pop("OMNIGENT_DATABASE_URI", None),
+            os.environ.pop("OMNIGENT_CONVERSATION_DATABASE_URI", None),
+            os.environ.pop("OMNIGENT_ARTIFACT_LOCATION", None),
         )
     except ValueError:
         raise click.UsageError("Invalid supervisor file descriptor.") from None
@@ -213,6 +223,29 @@ def _wait_ready(
     raise click.ClickException("Server plane did not become ready within 90 seconds.")
 
 
+def child_command(
+    plane: str, arguments: list[str], environment: dict[str, str]
+) -> tuple[list[str], dict[str, str]]:
+    """Build a plane child's command and startup environment without launching it."""
+    args = [*arguments, "--plane", plane, "--plane-child"]
+    environment = dict(environment)
+    # Resolved credentials must not become visible through the process command line.
+    for option, variable in (
+        ("--database-uri", "OMNIGENT_DATABASE_URI"),
+        ("--conversation-database-uri", "OMNIGENT_CONVERSATION_DATABASE_URI"),
+        ("--artifact-location", "OMNIGENT_ARTIFACT_LOCATION"),
+    ):
+        if option in args:
+            index = args.index(option)
+            environment[variable] = args[index + 1]
+            del args[index : index + 2]
+    if plane == "project":
+        while "--agent" in args:
+            index = args.index("--agent")
+            del args[index : index + 2]
+    return [sys.executable, "-P", "-m", "omnigent.cli", "server", *args], environment
+
+
 def run_pair(
     lease: PairLease,
     *,
@@ -247,14 +280,9 @@ def run_pair(
             if plane == "session" and listener is not None:
                 descriptors.append(listener.fileno())
                 child_env[PUBLIC_FD] = str(listener.fileno())
-            child_args = [*arguments, "--plane", plane, "--plane-child"]
-            if plane == "project":
-                # Agent installation belongs to session; project is read-only.
-                while "--agent" in child_args:
-                    index = child_args.index("--agent")
-                    del child_args[index : index + 2]
+            child_args, child_env = child_command(plane, arguments, child_env)
             child = subprocess.Popen(
-                [sys.executable, "-P", "-m", "omnigent.cli", "server", *child_args],
+                child_args,
                 env=child_env,
                 pass_fds=tuple(descriptors),
                 start_new_session=True,
@@ -289,15 +317,22 @@ def run_pair(
     finally:
         os.close(write_fd)
         os.close(read_fd)
+        from omnigent.host.local_server import _STOP_GRACE_S
+
+        # Share one budget across both children, leaving managed stop a 30% margin.
+        started = time.monotonic()
+        terminate_deadline = started + _STOP_GRACE_S * 0.4
+        reap_deadline = started + _STOP_GRACE_S * 0.7
         for child in children:
             if child.poll() is None:
                 child.terminate()
         for child in children:
             try:
-                child.wait(timeout=15)
+                child.wait(timeout=max(0, terminate_deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 child.kill()
-                child.wait()
+        for child in children:
+            child.wait(timeout=max(0, reap_deadline - time.monotonic()))
         if canonical:
             from omnigent.host.local_server import clear_local_server_record
 

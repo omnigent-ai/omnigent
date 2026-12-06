@@ -99,6 +99,102 @@ def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, 
                 app.state.factory.close()
 
 
+@pytest.mark.parametrize("plane", ["session", "project"])
+def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: str) -> None:
+    # Resolved settings must survive both child commands without exposing file-only secrets in ps.
+    from omnigent.cli import _load_config
+    from omnigent.planes.supervisor import child_command
+
+    config = tmp_path / "private.yaml"
+    import yaml
+    from sqlalchemy.engine import URL
+
+    settings_from_file = {
+        key: URL.create(
+            "postgresql",
+            username="fixture-user",
+            password="config-only-secret",
+            host="example.invalid",
+            database=database,
+        ).render_as_string(hide_password=False)
+        for key, database in (
+            ("database_uri", "main"),
+            ("conversation_database_uri", "conversations"),
+        )
+    }
+    config.write_text(yaml.safe_dump(settings_from_file))
+    settings = _load_config(str(config))
+    argv, env = child_command(
+        plane,
+        [
+            "--database-uri",
+            settings["database_uri"],
+            "--conversation-database-uri",
+            settings["conversation_database_uri"],
+            "--config",
+            str(config),
+        ],
+        {},
+    )
+    assert "config-only-secret" not in " ".join(argv)
+    assert all(value not in " ".join(argv) for value in settings.values())
+    assert env["OMNIGENT_DATABASE_URI"] == settings["database_uri"]
+    assert env["OMNIGENT_CONVERSATION_DATABASE_URI"] == settings["conversation_database_uri"]
+
+
+@pytest.mark.posix_only
+def test_identical_base_path_invocation_reuses_recorded_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A held lease and live process identities expose config-order drift without a server boot.
+    import contextlib
+    import fcntl
+    import os
+
+    import httpx
+    import psutil
+
+    from omnigent.host.local_server import server_config_signature
+    from omnigent.planes.supervisor import signature
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "/proxy")
+    arguments = ["--two-process", "--port", "9100", "--base-path", "/proxy", "--no-open"]
+    with cli.commands["server"].make_context("server", list(arguments)) as ctx:
+        recorded_signature = signature(ctx.params)
+    runtime_signature = server_config_signature(two_process=True)
+    monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH")
+    health = httpx.MockTransport(lambda request: httpx.Response(200, json={"status": "ok"}))
+    with contextlib.ExitStack() as stack:
+        # Only reuse's config matching is under test; all record slots refer to this live process.
+        identity = {"pid": os.getpid(), "created": psutil.Process().create_time()}
+        identities = [identity, identity, identity]
+        (tmp_path / "plane-pair.json").write_text(
+            json.dumps(
+                {
+                    "ready": True,
+                    "signature": recorded_signature,
+                    "runtime_signature": runtime_signature,
+                    "url": "http://127.0.0.1:9100",
+                    "parent": identities[0],
+                    "children": identities[1:],
+                }
+            )
+        )
+        lock = stack.enter_context((tmp_path / "plane-pair.lock").open("w"))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        client = stack.enter_context(httpx.Client(transport=health))
+
+        def health_request(url, **kwargs):
+            kwargs.pop("trust_env", None)
+            return client.get(url, **kwargs)
+
+        monkeypatch.setattr(httpx, "get", health_request)
+        result = CliRunner().invoke(cli, ["server", *arguments])
+        assert result.exit_code == 0, result.output
+        assert "reusing" in result.output
+
+
 def _record(
     target: str = "local", *, mode: str = "local", pid: int = 999_999
 ) -> _HostDaemonRecord:

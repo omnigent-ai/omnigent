@@ -37,6 +37,28 @@ class _Server(ShutdownSignalingServer):
         yield
 
 
+def install_forwarding(app: Any, plane: str, transport: ChildTransport) -> None:
+    """Wire the private project route boundary or the session-side forwarder."""
+    from omnigent.planes.forwarding import ProjectForwarder, ProjectRoutesOnly
+
+    base_path = app.state.base_path
+    if plane == "project":
+        app.add_middleware(
+            ProjectRoutesOnly,
+            routes=tuple(app.routes),
+            auth=SharedTokenAuth(transport.token),
+            base_path=base_path,
+        )
+    else:
+        app.add_middleware(
+            ProjectForwarder,
+            routes=app.state.project_served_routes,
+            socket_path=transport.project_socket,
+            token=transport.token,
+            base_path=base_path,
+        )
+
+
 async def serve(
     app: Any,
     config: uvicorn.Config,
@@ -44,18 +66,11 @@ async def serve(
     listener: socket.socket | None,
     transport: ChildTransport,
 ) -> None:
+    install_forwarding(app, plane, transport)
     delivery = None
     servers: list[tuple[_Server, list[socket.socket] | None]] = []
     with contextlib.ExitStack() as stack:
         if plane == "project":
-            from omnigent.planes.forwarding import ProjectRoutesOnly
-
-            app.add_middleware(
-                ProjectRoutesOnly,
-                routes=tuple(app.routes),
-                auth=SharedTokenAuth(transport.token),
-                base_path=os.environ.get("OMNIGENT_WEB_BASE_PATH", "").rstrip("/"),
-            )
             delivery = HttpTurnDelivery(
                 token=transport.token,
                 transport=httpx.AsyncHTTPTransport(uds=transport.internal_socket),
@@ -64,15 +79,6 @@ async def serve(
             public_socket = stack.enter_context(unix_listener(transport.project_socket))
             servers.append((_Server(config), [public_socket]))
         else:
-            from omnigent.planes.forwarding import ProjectForwarder
-
-            app.add_middleware(
-                ProjectForwarder,
-                routes=app.state.project_served_routes,
-                socket_path=transport.project_socket,
-                token=transport.token,
-                base_path=os.environ.get("OMNIGENT_WEB_BASE_PATH", "").rstrip("/"),
-            )
             internal = create_session_plane_app(app, auth=SharedTokenAuth(transport.token))
             internal_socket = stack.enter_context(unix_listener(transport.internal_socket))
             private_config = uvicorn.Config(internal, lifespan="off", log_config=None)

@@ -4926,6 +4926,11 @@ def server(
     child_transport = supervisor.consume_child_transport(supervised=plane_child)
     if child_transport is not None:
         supervisor.watch_parent(child_transport.parent_fd)
+        database_uri = child_transport.database_uri or database_uri
+        conversation_database_uri = (
+            child_transport.conversation_database_uri or conversation_database_uri
+        )
+        artifact_location = child_transport.artifact_location or artifact_location
     # Socket binds use bare IPv6 addresses; URLs use brackets.
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
@@ -4937,6 +4942,16 @@ def server(
         listener = ctx.with_resource(inherited_server_listener(listen_fd))
         if listener.getsockname()[:2] != (host, port):
             raise click.UsageError("Inherited listener does not match --host and --port")
+    # --base-path is sugar for OMNIGENT_WEB_BASE_PATH, which create_app reads.
+    # An env var (not a create_app kwarg) so the same toggle reaches every
+    # startup path (Docker entrypoint, canonical local server, e2e harness)
+    # that builds the app outside this command. Assigned (not setdefault) so an
+    # explicit flag wins over an inherited value and a --background reuse detects
+    # the change. Folded in before the --background branch below so a detached
+    # server (which spawns inheriting this process's environ) picks it up too.
+    if base_path:
+        os.environ["OMNIGENT_WEB_BASE_PATH"] = base_path
+
     pair_lease = None
     if two_process and not background:
         from omnigent.host.local_server import _local_data_dir
@@ -4959,16 +4974,6 @@ def server(
     if plane == "project" and agent_dirs:
         raise click.UsageError("Agent registration is unavailable with --plane project")
     schema_kwargs: SchemaOptions = {"schema_policy": "verify"} if plane != "all" else {}
-
-    # --base-path is sugar for OMNIGENT_WEB_BASE_PATH, which create_app reads.
-    # An env var (not a create_app kwarg) so the same toggle reaches every
-    # startup path (Docker entrypoint, canonical local server, e2e harness)
-    # that builds the app outside this command. Assigned (not setdefault) so an
-    # explicit flag wins over an inherited value and a --background reuse detects
-    # the change. Folded in before the --background branch below so a detached
-    # server (which spawns inheriting this process's environ) picks it up too.
-    if base_path:
-        os.environ["OMNIGENT_WEB_BASE_PATH"] = base_path
 
     if background:
         if memory_backend is not None:

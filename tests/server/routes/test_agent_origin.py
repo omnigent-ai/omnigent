@@ -267,16 +267,18 @@ def test_require_agent_origin_refuses_what_does_not_verify(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loopback", [True, False], ids=["local", "remote"])
+@pytest.mark.parametrize("prefix", ["", "proxy"], ids=["root", "bare-prefix"])
 async def test_forwarding_preserves_agent_origin(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, loopback: bool
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, loopback: bool, prefix: str
 ) -> None:
     # Peer propagation must preserve legacy local access without trusting public spoofed headers.
     import httpx
     from fastapi import FastAPI
     from starlette.responses import JSONResponse
 
-    from omnigent.planes.forwarding import ProjectForwarder, ProjectRoutesOnly
-    from omnigent.planes.handlers import SharedTokenAuth
+    from omnigent.planes.listeners import install_forwarding
+    from omnigent.planes.supervisor import ChildTransport
+    from omnigent.server.app import BasePathMiddleware, _normalize_base_path
 
     case = Case("legacy-forwarded", bound="stable", token=None, loopback=loopback)
     connection, arguments, ids = arrange(case, db_uri)
@@ -292,11 +294,31 @@ async def test_forwarding_preserves_agent_origin(
             return JSONResponse({"detail": exc.message}, status_code=403)
 
     routes = tuple(project.routes[-1:])
-    private = ProjectRoutesOnly(project, routes=routes, auth=SharedTokenAuth("plane-test-token"))
+    normalized = _normalize_base_path(prefix)
+    monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", prefix)
+    project.state.base_path = normalized
     public = FastAPI()
-    public.add_middleware(
-        ProjectForwarder, routes=routes, socket_path="unused.sock", token="plane-test-token"
+    public.state.base_path = normalized
+    public.state.project_served_routes = routes
+    transport = ChildTransport(
+        "plane-test-token", "unused-session.sock", "unused-project.sock", -1, None
     )
+    project.add_middleware(BasePathMiddleware, base_path=normalized)
+    # Compare direct caller authorization before installing the private transport wrapper.
+    direct_stack = project.build_middleware_stack()
+
+    async def direct(scope, receive, send):
+        scope["app"] = project
+        await direct_stack(scope, receive, send)
+
+    install_forwarding(project, "project", transport)
+    install_forwarding(public, "session", transport)
+    captured = []
+
+    async def private(scope, receive, send):
+        captured.append((scope["raw_path"], scope["query_string"]))
+        await project(scope, receive, send)
+
     # The outside HTTP transport supplies the same missing peer as a Unix socket.
     monkeypatch.setattr(
         httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.ASGITransport(app=private, client=None)
@@ -308,16 +330,19 @@ async def test_forwarding_preserves_agent_origin(
             "X-Omnigent-Plane-Token": "public-spoof",
         }
     )
-    for app in (project, public):
+    path = normalized + "/v1/projects/%70roject/factory"
+    query = "probe=raw%2Fquery&repeat=a&repeat=b"
+    for app in (direct, public):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, client=connection.scope["client"]),
             base_url="http://planes",
         ) as client:
-            response = await client.get("/v1/projects/project/factory", headers=headers)
+            response = await client.get(path + "?" + query, headers=headers)
         assert response.status_code == (200 if loopback else 403), response.text
         if loopback:
             assert response.json() == {"session": ids["source"]}
 
+    assert captured == [(path.encode(), query.encode())]
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=private, client=None), base_url="http://private"
     ) as client:
@@ -327,15 +352,11 @@ async def test_forwarding_preserves_agent_origin(
                 forged.pop("X-Omnigent-Plane-Token")
             else:
                 forged["X-Omnigent-Plane-Token"] = supplied
-            assert (
-                await client.get("/v1/projects/project/factory", headers=forged)
-            ).status_code == 401
+            assert (await client.get(path, headers=forged)).status_code == 401
         # A valid token without an original peer must not invent loopback privileges.
         unknown = dict(connection.headers)
         unknown["X-Omnigent-Plane-Token"] = "plane-test-token"
-        assert (
-            await client.get("/v1/projects/project/factory", headers=unknown)
-        ).status_code == 403
+        assert (await client.get(path, headers=unknown)).status_code == 403
 
 
 def test_a_websocket_resolves_like_a_request(db_uri: str) -> None:
