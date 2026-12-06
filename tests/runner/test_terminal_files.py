@@ -47,7 +47,13 @@ def registry(tmp_path: Path, data_dir: Path) -> TerminalRegistry:
 
 
 @pytest.fixture
-async def client(registry: TerminalRegistry) -> AsyncIterator[httpx.AsyncClient]:
+async def client(
+    registry: TerminalRegistry, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[httpx.AsyncClient]:
+    from omnigent.runtime import _globals
+
+    # The runner app installs its registry process-wide; put the previous one back after.
+    monkeypatch.setattr(_globals, "_terminal_registry", _globals._terminal_registry)
     app: FastAPI = create_runner_app(
         terminal_registry=registry,
         server_client=NullServerClient(),  # type: ignore[arg-type]

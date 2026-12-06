@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
 from omnigent.runner.app import create_runner_app
 from omnigent.runtime import set_runner_router
@@ -86,9 +86,14 @@ async def runner(
     runner_globals_reset: None,  # noqa: F811
     tmp_path: Path,
     data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[list[httpx.Request]]:
     """A real runner app with one terminal in SESSION and one in OTHER_SESSION."""
+    from omnigent.runtime import _globals
+
     del runner_globals_reset, data_dir
+    # The runner app installs its registry process-wide; put the previous one back after.
+    monkeypatch.setattr(_globals, "_terminal_registry", _globals._terminal_registry)
     registry = TerminalRegistry(conversation_link_base_url="http://127.0.0.1:8000")
     for session, name in ((SESSION, "bash"), (OTHER_SESSION, "other")):
         registry._by_conversation.setdefault(session, {})[(name, "s1")] = (
@@ -177,6 +182,7 @@ async def test_another_sessions_terminal_is_the_runners_404(runner: list[httpx.R
 @pytest.mark.parametrize(
     ("label", "headers", "status", "code"),
     [
+        ("no content type", {"Content-Type": None}, 415, None),
         ("text/plain", {"Content-Type": "text/plain"}, 415, None),
         ("form", {"Content-Type": "application/x-www-form-urlencoded"}, 415, None),
         ("multipart", {"Content-Type": "multipart/form-data; boundary=x"}, 415, None),
@@ -196,7 +202,7 @@ async def test_another_sessions_terminal_is_the_runners_404(runner: list[httpx.R
 async def test_refuses_on_headers_with_the_body_unread(
     runner: list[httpx.Request],
     label: str,
-    headers: dict[str, str],
+    headers: dict[str, str | None],
     status: int,
     code: str | None,
 ) -> None:
@@ -205,10 +211,11 @@ async def test_refuses_on_headers_with_the_body_unread(
     if "X-Omnigent-Orchestration-Source" in headers:
         headers = {ORCHESTRATION_SOURCE_HEADER: headers.pop("X-Omnigent-Orchestration-Source")}
     path = FILES if label != "an unknown terminal id" else FILES.replace(TERMINAL, "nope")
+    sent = {**_headers(), "Content-Length": "3", **headers}
     resp = await _post(
         _app(),
         _never_read(),
-        headers={**_headers(), "Content-Length": "3", **headers},
+        headers={key: value for key, value in sent.items() if value is not None},
         path=path,
     )
 
@@ -370,21 +377,55 @@ async def test_a_client_that_leaves_mid_body_forwards_nothing(
 # --- In flight ---
 
 
-def test_one_file_per_session_and_a_few_per_process() -> None:
+def _busy(slots: UploadSlots, session_id: str, user_id: str | None) -> bool:
+    try:
+        with slots.hold(session_id, user_id):
+            return False
+    except HTTPException as exc:
+        assert exc.status_code == 429
+        assert exc.headers == {"Retry-After": "1"}
+        return True
+
+
+def test_one_file_per_session_and_per_user_and_a_few_per_process() -> None:
     slots = UploadSlots(2)
-    with slots.hold("a"):
-        with pytest.raises(Exception) as busy:
-            with slots.hold("a"):
-                pass
-        assert busy.value.status_code == 429  # type: ignore[attr-defined]
-        assert busy.value.headers == {"Retry-After": "1"}  # type: ignore[attr-defined]
-        with slots.hold("b"):
-            with pytest.raises(Exception) as full:
-                with slots.hold("c"):
-                    pass
-            assert full.value.status_code == 429  # type: ignore[attr-defined]
-    with slots.hold("a"):
-        pass
+    with slots.hold("a", "alice"):
+        assert _busy(slots, "a", "bob")
+        # One person's other session can't take the second slot from everyone else.
+        assert _busy(slots, "b", "alice")
+        with slots.hold("b", "bob"):
+            assert _busy(slots, "c", "carol")
+    assert not _busy(slots, "a", "alice")
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_body_times_out_and_frees_its_slot(
+    runner: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(terminal_file_upload, "MIN_READ_DEADLINE_S", 0.2)
+    app = _app()
+
+    async def stalled() -> AsyncIterator[bytes]:
+        yield b"p"
+        await asyncio.sleep(60)
+        yield b"ng"
+
+    resp = await asyncio.wait_for(
+        _post(app, stalled(), headers={**_headers(), "Content-Length": "3"}), timeout=budget(10)
+    )
+
+    assert resp.status_code == 408
+    assert resp.json()["detail"]["code"] == "incomplete"
+    assert [request.method for request in runner] == ["GET"]
+    # The slot is free again: the next file goes through.
+    assert (await _post(app)).status_code == 200
+
+
+def test_the_read_deadline_scales_with_the_size() -> None:
+    from omnigent.server.terminal_file_upload import read_deadline_s
+
+    assert read_deadline_s(10) == terminal_file_upload.MIN_READ_DEADLINE_S
+    assert read_deadline_s(TERMINAL_FILE_MAX_BYTES) == pytest.approx(200, abs=1)
 
 
 @pytest.mark.asyncio

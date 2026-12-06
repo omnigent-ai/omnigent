@@ -8,6 +8,7 @@ process, so a body can't grow memory without bound. Nothing is written to disk.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
@@ -22,6 +23,11 @@ if TYPE_CHECKING:
 
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
 
+# A body must arrive at least this fast, and gets at least this long, so a stalled or
+# trickled upload can't hold a slot: 50 MB gets about 200 s.
+MIN_READ_BYTES_PER_S = 256 * 1024
+MIN_READ_DEADLINE_S = 30.0
+
 # Answered to the page, which words each one; never carries a name or a path.
 REFUSAL_MESSAGES = {
     "feature_off": "Files can't be added to terminals on this server.",
@@ -29,7 +35,7 @@ REFUSAL_MESSAGES = {
     "unsupported_type": "This type of file can't be added to a terminal.",
     "length_required": "The file's size wasn't sent.",
     "too_large": "The file is too large to add to a terminal.",
-    "incomplete": "The file didn't arrive in full.",
+    "incomplete": "The file didn't arrive in full. Try again.",
     "busy": "Another file is still being added.",
     "not_found": "The terminal isn't running.",
     "runner_unavailable": "The terminal's computer isn't connected.",
@@ -114,20 +120,29 @@ def declared_length(request: Request, cap: int) -> int:
     return length
 
 
-async def read_body(request: Request, length: int) -> bytes:
-    """Read exactly *length* bytes through the body stream, never more.
+def read_deadline_s(length: int) -> float:
+    """How long a body of *length* bytes may take to arrive."""
+    return max(MIN_READ_DEADLINE_S, length / MIN_READ_BYTES_PER_S)
 
-    :raises HTTPException: 413 once more than *length* arrive, 400 when the body
-        ends short or the client goes away; nothing read is kept.
+
+async def read_body(request: Request, length: int) -> bytes:
+    """Read exactly *length* bytes through the body stream, never more, within its deadline.
+
+    :raises HTTPException: 413 once more than *length* arrive, 408 when the body is
+        slower than :func:`read_deadline_s` allows, 400 when it ends short or the
+        client goes away; nothing read is kept.
     """
     buffer = bytearray(length)
     received = 0
     try:
-        async for chunk in request.stream():
-            if received + len(chunk) > length:
-                raise refused(413, "too_large")
-            buffer[received : received + len(chunk)] = chunk
-            received += len(chunk)
+        async with asyncio.timeout(read_deadline_s(length)):
+            async for chunk in request.stream():
+                if received + len(chunk) > length:
+                    raise refused(413, "too_large")
+                buffer[received : received + len(chunk)] = chunk
+                received += len(chunk)
+    except TimeoutError as exc:
+        raise refused(408, "incomplete") from exc
     except ClientDisconnect as exc:
         raise refused(400, "incomplete") from exc
     if received != length:
@@ -138,7 +153,9 @@ async def read_body(request: Request, length: int) -> bytes:
 
 
 class UploadSlots:
-    """At most one file in flight per session, and *limit* per process.
+    """At most one file in flight per session and per user, and *limit* per process.
+
+    Per user too, so one person's sessions can't take every slot from everyone else.
 
     :param limit: Files this process holds at once.
     """
@@ -146,20 +163,29 @@ class UploadSlots:
     def __init__(self, limit: int) -> None:
         self._limit = limit
         self._sessions: set[str] = set()
+        self._users: set[str] = set()
 
     @contextlib.contextmanager
-    def hold(self, session_id: str) -> Iterator[None]:
-        """Hold a slot for *session_id* while one file is read and forwarded.
+    def hold(self, session_id: str, user_id: str | None) -> Iterator[None]:
+        """Hold a slot for *session_id* and *user_id* while one file is read and forwarded.
 
+        :param user_id: The caller, or ``None`` without authentication.
         :raises HTTPException: 429 with ``Retry-After: 1`` when none is free.
         """
-        if session_id in self._sessions or len(self._sessions) >= self._limit:
+        user = user_id or ""
+        if (
+            session_id in self._sessions
+            or user in self._users
+            or len(self._sessions) >= self._limit
+        ):
             raise refused(429, "busy", headers={"Retry-After": "1"})
         self._sessions.add(session_id)
+        self._users.add(user)
         try:
             yield
         finally:
             self._sessions.discard(session_id)
+            self._users.discard(user)
 
 
 _slots: UploadSlots | None = None

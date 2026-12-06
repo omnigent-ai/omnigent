@@ -5078,7 +5078,7 @@ def register_resources_routes(
                 return refused(resp.status_code if resp.status_code >= 400 else 502, code)
             return refused(502, "failed")
 
-        with upload_slots().hold(session_id):
+        with upload_slots().hold(session_id, _get_user_id(request, auth_provider)):
             try:
                 # Asked before any body byte is read: an old runner has no such route.
                 probe = await runner_client.get(runner_path, timeout=_SHELL_PROXY_TIMEOUT_S * 10)
