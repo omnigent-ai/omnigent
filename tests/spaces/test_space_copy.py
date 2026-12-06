@@ -72,6 +72,12 @@ def test_a_copy_with_data_is_refused_when_a_declared_data_read_is_not_approved(
     # but the publication does not approve it.
     monkeypatch.setattr(service_module, "_SUPPORTED_CAPABILITIES", frozenset({"data.write"}))
     source = publish_board(owner)
+    # This server approves data.read again: only the publication's approval is refused.
+    monkeypatch.setattr(
+        service_module,
+        "_SUPPORTED_CAPABILITIES",
+        frozenset({"data.read", "data.write", "sessions.read"}),
+    )
     spaces.access.share(source, 2, READ)
     reader = spaces.service(2)
 
