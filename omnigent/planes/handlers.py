@@ -88,7 +88,7 @@ def _create_internal_app(
 
     @app.exception_handler(HTTPException)
     async def missing(_request: Request, exc: HTTPException) -> JSONResponse:
-        return _error(exc.status_code, "gone", "Target not found")
+        return _error(exc.status_code, "not_found", "Plane route not found")
 
     return app
 
