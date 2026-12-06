@@ -299,8 +299,8 @@ export interface Conversation {
    */
   viewer_last_seen?: number | null;
   /**
-   * How busy the session's agent has been over the last 5 minutes, from this server's memory:
-   * `over` means it's working with messages waiting 5 minutes without a break. Null or absent when it holds no record.
+   * How busy the session's agent has been over the last 10 minutes, from this server's memory:
+   * `over` means it's working with messages waiting 10 minutes without a break. Null or absent when it holds no record.
    */
   utilization_state?: "idle" | "ok" | "busy" | "over" | null;
   /**

@@ -9991,7 +9991,7 @@
         "type": "object"
       },
       "QueueStats": {
-        "description": "How far a session is behind its incoming messages, from this server's memory.\n\nCounts reset when the server restarts. The 5-minute fields are `None` on a\nserver that holds no record of the session's turns.",
+        "description": "How far a session is behind its incoming messages, from this server's memory.\n\nCounts reset when the server restarts. The utilization fields are `None` on a\nserver that holds no record of the session's turns.",
         "properties": {
           "arrived_15m": {
             "default": 0,
@@ -10013,7 +10013,7 @@
                 "type": "null"
               }
             ],
-            "description": "Seconds spent in a turn over the last 5 minutes.",
+            "description": "Seconds spent in a turn over the last 10 minutes. The name predates the longer window and is kept for older clients.",
             "title": "Busy 5M S"
           },
           "peer": {
@@ -10054,7 +10054,7 @@
                 "type": "null"
               }
             ],
-            "description": "Seconds of that with messages waiting.",
+            "description": "Seconds of that with messages waiting, over the same 10 minutes.",
             "title": "Queued While Busy 5M S"
           },
           "taken_15m": {
@@ -10082,7 +10082,7 @@
                 "type": "null"
               }
             ],
-            "description": "`idle`, `ok` (busy under 75%), `busy` (75% or more) or `over` (working, with messages waiting 5 minutes or more without a break).",
+            "description": "`idle`, `ok` (busy under 75%), `busy` (75% or more) or `over` (working, with messages waiting 10 minutes or more without a break).",
             "title": "Utilization State"
           }
         },

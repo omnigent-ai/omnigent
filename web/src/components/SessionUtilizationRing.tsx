@@ -7,7 +7,7 @@ import type { SessionQueueStats, UtilizationState } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 /** The window the server measures busyness over. */
-const WINDOW_S = 300;
+const WINDOW_S = 600;
 /** How often an open chat re-reads its agent's busyness. */
 const REFRESH_MS = 60_000;
 
@@ -24,7 +24,7 @@ function minutes(seconds: number): string {
   return whole === 1 ? "1 minute" : `${whole} minutes`;
 }
 
-/** The ring's fill (0 to 1) and the hover line for the agent's last 5 minutes. */
+/** The ring's fill (0 to 1) and the hover line for the agent's last 10 minutes. */
 export function utilizationSummary(stats: SessionQueueStats): {
   state: UtilizationState;
   fill: number;
@@ -34,11 +34,11 @@ export function utilizationSummary(stats: SessionQueueStats): {
   if (!state) return null;
   const busy = stats.busy5mS ?? 0;
   if (state === "idle" || (busy <= 0 && state !== "over")) {
-    return { state: "idle", fill: 0, label: "Idle: no tasks in the last 5 minutes" };
+    return { state: "idle", fill: 0, label: "Idle: no tasks in the last 10 minutes" };
   }
   // The fill is always the share of time working; red only adds how long messages waited.
   const fill = Math.min(busy / WINDOW_S, 1);
-  const utilized = `${Math.round(fill * 100)}% utilized (running tasks for ${minutes(busy)} of the last 5)`;
+  const utilized = `${Math.round(fill * 100)}% utilized (running tasks for ${minutes(busy)} of the last ${WINDOW_S / 60})`;
   if (state === "over") {
     const waited = stats.queuedForS;
     const behind =
@@ -52,8 +52,8 @@ export function utilizationSummary(stats: SessionQueueStats): {
 
 /**
  * How busy a session's agent has been: a small ring that fills with its share of the last
- * 5 minutes spent working, grey when idle, green under 75%, yellow from 75% and red once
- * messages have waited 5 minutes without a break while it works. Hidden when the server
+ * 10 minutes spent working, grey when idle, green under 75%, yellow from 75% and red once
+ * messages have waited 10 minutes without a break while it works. Hidden when the server
  * keeps no record of the session.
  */
 export function SessionUtilizationRing(props: { sessionId: string; className?: string }) {

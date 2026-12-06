@@ -52,11 +52,11 @@ def queue_note(
     :param oldest_wait_s: How long the oldest of them has waited, if known.
     :param busy_s: Seconds spent in turns over the utilization window.
     :param queued_for_s: Seconds messages have waited without a break, up to now.
-    :param window_s: The utilization window, e.g. 300 for the last 5 minutes.
+    :param window_s: The utilization window, e.g. 600 for the last 10 minutes.
     :param people_limit: ``(queued, cap)`` when people's messages are at a cap.
     :param one_person: The cap reached is one person's, not everyone's together.
     :returns: The line, e.g. ``"Queue: 3 waiting, the oldest for 2 min. You've been
-        busy 80% of the last 5 minutes."``, or ``None`` when there's nothing to say.
+        busy 80% of the last 10 minutes."``, or ``None`` when there's nothing to say.
     """
     if waiting <= 0:
         return None

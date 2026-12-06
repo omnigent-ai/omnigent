@@ -2413,18 +2413,20 @@ class QueueStats(BaseModel):
     """
     How far a session is behind its incoming messages, from this server's memory.
 
-    Counts reset when the server restarts. The 5-minute fields are ``None`` on a
+    Counts reset when the server restarts. The utilization fields are ``None`` on a
     server that holds no record of the session's turns.
 
     :param person_by_sender: Waiting messages per person, by user id.
     :param arrived_15m: Messages that arrived in the last 15 minutes.
     :param taken_15m: Messages the agent took in the last 15 minutes.
-    :param busy_5m_s: Seconds spent in a turn over the last 5 minutes.
-    :param queued_while_busy_5m_s: Seconds of that with messages waiting.
+    :param busy_5m_s: Seconds spent in a turn over the last 10 minutes. The name
+        predates the longer window and is kept for older clients.
+    :param queued_while_busy_5m_s: Seconds of that with messages waiting, over the
+        same 10 minutes.
     :param queued_for_s: Seconds messages have waited without a break, up to now;
         ``0`` when none wait.
     :param utilization_state: ``idle``, ``ok`` (busy under 75%), ``busy`` (75% or
-        more) or ``over`` (working, with messages waiting 5 minutes or more without
+        more) or ``over`` (working, with messages waiting 10 minutes or more without
         a break).
     """
 

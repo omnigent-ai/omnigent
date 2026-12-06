@@ -1,7 +1,7 @@
 """In-process counters behind each session's ``queue_stats``.
 
 Everything here lives on the replica that holds the session's runner tunnel and
-is reset by a restart: turn time over the last 5 minutes, time the session spent
+is reset by a restart: turn time over the last 10 minutes, time the session spent
 running with input waiting, and per-class counts of inputs that arrived, were
 taken, merged, dropped or refused over the last 15 minutes. Nothing here reads
 the database; queued counts come from the caller, which already lists the queue.
@@ -22,12 +22,12 @@ INPUT_CLASSES: tuple[InputClass, ...] = ("person", "peer", "automatic", "timer")
 Outcome = Literal["arrived", "taken", "merged", "dropped", "refused"]
 UtilizationState = Literal["idle", "ok", "busy", "over"]
 
-UTILIZATION_WINDOW_S = 300.0
+UTILIZATION_WINDOW_S = 600.0
 COUNTER_WINDOW_S = 900.0
-# A session at or above this share of the window in turns is busy.
+# A session at or above this share of the window in turns is busy: 7.5 of 10 minutes.
 BUSY_SHARE = 0.75
-# Messages waited this long without a break while the session worked: it is falling behind.
-OVER_QUEUED_S = 300.0
+# Messages waited the whole window without a break while the session worked: it is falling behind.
+OVER_QUEUED_S = UTILIZATION_WINDOW_S
 
 _BUSY_STATUSES = frozenset({"running", "waiting"})
 
@@ -248,14 +248,15 @@ def _both(
 
 def utilization(session_id: str, *, now: float | None = None) -> dict[str, Any] | None:
     """
-    Turn time over the last 5 minutes, or ``None`` when this replica has no record.
+    Turn time over the last 10 minutes, or ``None`` when this replica has no record.
 
     :returns: ``{"busy_5m_s", "queued_while_busy_5m_s", "queued_for_s",
-        "utilization_state"}``, where ``queued_for_s`` is how long messages have
+        "utilization_state"}``, where the first two cover the whole window despite
+        their names, kept for older clients; ``queued_for_s`` is how long messages have
         waited without a break, up to now (``0`` when none wait), and the state is
         ``idle`` (no turn time and nothing waiting), ``ok`` (busy under 75% of the
         window), ``busy`` (75% or more) or ``over`` (working now, with messages
-        waiting for 5 minutes or more without a break).
+        waiting for 10 minutes or more without a break).
     """
     at = time.time() if now is None else now
     start = at - UTILIZATION_WINDOW_S

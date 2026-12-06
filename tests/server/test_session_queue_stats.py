@@ -22,19 +22,33 @@ def test_an_unknown_session_has_no_utilization(session_id: str) -> None:
 @pytest.mark.parametrize(
     ("busy", "waiting", "expected"),
     [
-        # (start, end) offsets into the 300 s window ending at t=1300.
+        # (start, end) offsets into the 10-minute window ending at t=1300.
         ([], [], ("idle", 0.0, 0.0)),
         ([(1200, 1250)], [], ("ok", 50.0, 0.0)),
-        ([(1000, 1220)], [], ("ok", 220.0, 0.0)),
-        ([(1000, 1225)], [], ("busy", 225.0, 0.0)),
+        # Five busy minutes are half the window, not yet busy.
+        ([(1000, 1300)], [], ("ok", 300.0, 0.0)),
+        ([(700, 1149)], [], ("ok", 449.0, 0.0)),
+        # Busy from 75% of the window, 7.5 minutes.
+        ([(700, 1150)], [], ("busy", 450.0, 0.0)),
+        ([(700, 1300)], [], ("busy", 600.0, 0.0)),
         # A short wait while busy isn't falling behind.
         ([(1200, 1300)], [(1250, 1280)], ("ok", 100.0, 30.0)),
         # Waiting while idle doesn't count as falling behind.
         ([(1200, 1220)], [(1230, 1290)], ("ok", 20.0, 0.0)),
         # Time before the window is left out.
-        ([(500, 1010)], [], ("ok", 10.0, 0.0)),
+        ([(200, 710)], [], ("ok", 10.0, 0.0)),
     ],
-    ids=["idle", "light", "just-under-75", "75-percent", "short-wait", "waited-idle", "old-turn"],
+    ids=[
+        "idle",
+        "light",
+        "five-minutes",
+        "just-under-75",
+        "75-percent",
+        "whole-window",
+        "short-wait",
+        "waited-idle",
+        "old-turn",
+    ],
 )
 def test_utilization_state_follows_turn_and_waiting_time(
     session_id: str,
@@ -59,11 +73,11 @@ def test_utilization_state_follows_turn_and_waiting_time(
 
 
 def test_a_turn_still_running_counts_up_to_now(session_id: str) -> None:
-    stats.record_status(session_id, "running", now=1000.0)
+    stats.record_status(session_id, "running", now=700.0)
     stats.record_status(session_id, "waiting", now=1100.0)
     stats.record_queue_depth(session_id, 1, now=1250.0)
     assert stats.utilization(session_id, now=1300.0) == {
-        "busy_5m_s": 300.0,
+        "busy_5m_s": 600.0,
         "queued_while_busy_5m_s": 50.0,
         "queued_for_s": 50.0,
         "utilization_state": "busy",
@@ -73,23 +87,31 @@ def test_a_turn_still_running_counts_up_to_now(session_id: str) -> None:
 @pytest.mark.parametrize(
     ("depths", "working", "expected"),
     [
-        # (time, depth) reports up to t=1300; the session ran from t=800.
-        ([(990, 1)], True, ("over", 310.0)),
-        ([(1010, 3)], True, ("busy", 290.0)),
+        # (time, depth) reports up to t=1300; the session ran from t=600.
+        ([(700, 1)], True, ("over", 600.0)),
+        ([(701, 3)], True, ("busy", 599.0)),
+        # Five minutes of waiting is no longer over.
+        ([(1000, 1)], True, ("busy", 300.0)),
         # The queue emptied in between, so the wait starts again.
-        ([(900, 1), (1100, 0), (1150, 2)], True, ("busy", 150.0)),
-        # Messages waited 5 minutes, but the session isn't working now.
-        ([(900, 1)], False, ("busy", 400.0)),
+        ([(650, 1), (1000, 0), (1050, 2)], True, ("busy", 250.0)),
+        # Messages waited 10 minutes, but the session isn't working now.
+        ([(650, 1)], False, ("busy", 650.0)),
     ],
-    ids=["five-minutes-while-working", "just-under", "queue-emptied", "not-working-now"],
+    ids=[
+        "ten-minutes-while-working",
+        "just-under",
+        "five-minutes",
+        "queue-emptied",
+        "not-working-now",
+    ],
 )
-def test_over_means_messages_waited_five_minutes_without_a_break_while_working(
+def test_over_means_messages_waited_ten_minutes_without_a_break_while_working(
     session_id: str,
     depths: list[tuple[float, int]],
     working: bool,
     expected: tuple[str, float],
 ) -> None:
-    stats.record_status(session_id, "running", now=800.0)
+    stats.record_status(session_id, "running", now=600.0)
     for at, depth in depths:
         stats.record_queue_depth(session_id, depth, now=at)
     if not working:

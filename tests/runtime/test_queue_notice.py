@@ -20,9 +20,9 @@ def _note(**overrides: object) -> str | None:
         "state": "busy",
         "waiting": 3,
         "oldest_wait_s": 125.0,
-        "busy_s": 240.0,
+        "busy_s": 480.0,
         "queued_for_s": 0.0,
-        "window_s": 300.0,
+        "window_s": 600.0,
     }
     values.update(overrides)
     return queue_note(**values)  # type: ignore[arg-type]
@@ -30,10 +30,14 @@ def _note(**overrides: object) -> str | None:
 
 def test_a_busy_session_hears_what_waits_and_how_busy_it_has_been() -> None:
     assert _note() == (
-        "Queue: 3 waiting, the oldest for 2 min. You've been busy 80% of the last 5 minutes."
+        "Queue: 3 waiting, the oldest for 2 min. You've been busy 80% of the last 10 minutes."
     )
-    assert _note(oldest_wait_s=None, busy_s=300.4) == (
-        "Queue: 3 waiting. You've been busy 100% of the last 5 minutes."
+    # Five busy minutes are half of the 10-minute window; ten are all of it.
+    assert _note(oldest_wait_s=None, busy_s=300.0) == (
+        "Queue: 3 waiting. You've been busy 50% of the last 10 minutes."
+    )
+    assert _note(oldest_wait_s=None, busy_s=600.4) == (
+        "Queue: 3 waiting. You've been busy 100% of the last 10 minutes."
     )
 
 
@@ -46,9 +50,9 @@ def test_an_overloaded_session_is_pointed_at_the_guidance() -> None:
 
 
 def test_a_people_cap_follows_the_state_line_or_stands_alone() -> None:
-    assert _note(state="over", people_limit=(20, 20), queued_for_s=310.0) == (
+    assert _note(state="over", people_limit=(20, 20), queued_for_s=610.0) == (
         "You're falling behind: 3 waiting, the oldest for 2 min, and messages have waited "
-        'for 5 min without a break. See "When you fall behind" in your '
+        'for 10 min without a break. See "When you fall behind" in your '
         "instructions. Messages from people are at the limit (20 of 20). "
         "New ones are refused until you catch up."
     )
