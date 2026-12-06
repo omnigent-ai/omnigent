@@ -61,6 +61,11 @@ export interface BranchPointComparison {
    * Git. Zero unless the head is a snapshot.
    */
   snapshotSkippedFiles?: number;
+  /**
+   * The host keeps snapshots of the working copy but has none of this HEAD yet, so the
+   * listing holds only committed changes until its capture finishes.
+   */
+  snapshotPending?: boolean;
   /** When the page received this listing (`Date.now()`). */
   listedAt: number;
   /** For a typed base and head, what was asked for and how the host names them; null for the branch point. */
@@ -329,8 +334,10 @@ export function branchPointListingFrom(
   const expected = spec ? ComparisonKind.REVISIONS : ComparisonKind.BRANCH_POINT;
   if (base.kind !== expected || !base.base) return null;
   const headIsWorkingCopy = spec ? base.headIsWorkingCopy : true;
+  // A host that keeps snapshots says so on every working-copy listing, with or without one.
+  const snapshot = headIsWorkingCopy ? (base.snapshot ?? null) : null;
   // Listed from a snapshot of the working copy: each file's head side is the snapshot's blob.
-  const snapshotCommit = headIsWorkingCopy ? base.snapshot?.commit || null : null;
+  const snapshotCommit = snapshot?.commit || null;
   // The same commits name the same comparison; a newer listing of them replaces its files.
   // A worktree shares its commits with the workspace, so its folder is part of the name.
   const id = JSON.stringify([
@@ -343,8 +350,9 @@ export function branchPointListingFrom(
   for (const file of response.files) {
     files.set(file.path, {
       baseObject: file.baseObject,
-      committedObject:
-        headIsWorkingCopy && !snapshotCommit ? null : (file.committed?.object ?? null),
+      // A live listing's head side is the working file. A snapshot host's listing names a
+      // blob either way: the snapshot's, or before the first capture, HEAD's.
+      committedObject: headIsWorkingCopy && !snapshot ? null : (file.committed?.object ?? null),
       deleted: file.status === ChangeStatus.DELETED,
       binary: file.binary,
       baseKind: ENTRY_KINDS[file.baseKind] ?? null,
@@ -373,7 +381,9 @@ export function branchPointListingFrom(
       refOid: base.referenceCommit,
       entries: response.files.map(comparisonEntry),
       unrepresentableNames: response.unrepresentableNames,
-      snapshotSkippedFiles: snapshotCommit ? (base.snapshot?.skippedFiles ?? 0) : 0,
+      // A capture that left out every change has no commit, yet its count still holds.
+      snapshotSkippedFiles: snapshot?.skippedFiles ?? 0,
+      snapshotPending: snapshot !== null && snapshot.capturedAtUnix === 0n,
       listedAt,
       revisions: spec
         ? {

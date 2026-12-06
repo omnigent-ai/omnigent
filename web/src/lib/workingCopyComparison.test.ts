@@ -712,7 +712,7 @@ describe("comparison fetchers", () => {
     expect(newer?.kind === "comparison" && newer.comparison.id).not.toBe(id);
   });
 
-  it("carries how many changed files the snapshot left out, and none without a snapshot", () => {
+  it("keeps the count of changed files a capture left out, even when it left out every one", () => {
     const snapshot = {
       commit: "s".repeat(40),
       capturedAtUnix: 1n,
@@ -721,13 +721,45 @@ describe("comparison fetchers", () => {
     };
     const file = changedFile("a.ts", { committed: { object: "snap-a.ts" } });
     const captured = branchPointListingFrom(SESSION, listing([file], { snapshot }), 0);
-    const before = branchPointListingFrom(
+    // Only a file over the size limit changed: the capture has no commit, but still says so.
+    const allLeftOut = branchPointListingFrom(
       SESSION,
-      listing([file], { snapshot: { ...snapshot, commit: "" } }),
+      listing([], { snapshot: { ...snapshot, commit: "" } }),
       0,
     );
+    const live = branchPointListingFrom(SESSION, listing([file]), 0);
     expect(captured?.kind === "comparison" && captured.comparison.snapshotSkippedFiles).toBe(3);
-    expect(before?.kind === "comparison" && before.comparison.snapshotSkippedFiles).toBe(0);
+    expect(allLeftOut?.kind === "comparison" && allLeftOut.comparison).toMatchObject({
+      snapshotSkippedFiles: 3,
+      snapshotPending: false,
+    });
+    expect(live?.kind === "comparison" && live.comparison.snapshotSkippedFiles).toBe(0);
+  });
+
+  it("reads HEAD's listed blob before the first capture, and says the capture is pending", async () => {
+    const readBaseFile = vi.fn(async (_session: string, file: { object: string }) =>
+      text(file.object.startsWith("base-") ? "old\n" : "at head\n"),
+    );
+    const readFile = vi.fn(async () => {
+      throw new Error("deleted from the working tree");
+    });
+    serving({ readBaseFile, readFile });
+    const pending = { commit: "", capturedAtUnix: 0n, capturing: true, skippedFiles: 0 };
+    const file = changedFile("a.ts", { committed: { object: "head-a.ts" } });
+    const listed = branchPointListingFrom(SESSION, listing([file], { snapshot: pending }), 0);
+    const id = listed?.kind === "comparison" ? listed.comparison.id : "";
+
+    expect(listed?.kind === "comparison" && listed.comparison.snapshotPending).toBe(true);
+    await expect(fetchComparisonFileText(SESSION, id, "a.ts")).resolves.toMatchObject({
+      after: "at head\n",
+    });
+    expect(readBaseFile).toHaveBeenLastCalledWith(
+      SESSION,
+      expect.objectContaining({ object: "head-a.ts" }),
+      undefined,
+      "",
+    );
+    expect(readFile).not.toHaveBeenCalled();
   });
 
   it("lists and reads a worktree's files in its folder, apart from the workspace's", async () => {

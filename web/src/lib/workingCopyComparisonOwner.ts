@@ -98,6 +98,8 @@ export interface ComparisonOwnerDependencies {
 /** Re-list visible changes this often, and more slowly after a slow or failed list. */
 export const POLL_MS = 30_000;
 export const SLOW_POLL_MS = 120_000;
+/** While the host captures its first snapshot of HEAD, so its changes show soon after. */
+export const SNAPSHOT_PENDING_POLL_MS = 2_000;
 /** A list slower than this switches to the slow poll. */
 export const SLOW_LIST_MS = 2_000;
 /** Automatic shows uncommitted changes if no comparison arrives within this. */
@@ -669,8 +671,9 @@ export class WorkingCopyComparisonOwner {
   }
 
   /**
-   * In a repository folder, switching between the branch point and the last commit lists the
-   * other one from the host; what was listed for the previous one goes.
+   * Where the host lists both, in a repository folder or a workspace whose host keeps
+   * snapshots, switching between the branch point and the last commit lists the other one
+   * at once; what was listed for the previous one goes.
    */
   private followListedComparison(session: SessionState): void {
     const spec = this.listedSpec(session);
@@ -678,7 +681,8 @@ export class WorkingCopyComparisonOwner {
     if (session.listedKey === key) return;
     const previous = session.listedKey;
     session.listedKey = key;
-    if (previous === null || key === null || !this.repository) return;
+    if (previous === null || key === null) return;
+    if (!this.repository && !this.hostListsHead(session)) return;
     this.abortList(session);
     session.established = null;
     session.problem = null;
@@ -786,7 +790,11 @@ export class WorkingCopyComparisonOwner {
     session.pollTimer = undefined;
     const surfaced = consumers.some((consumer) => consumer.kind === "surface");
     if (!surfaced || !this.deps.documentVisible()) return;
-    const interval = session.slow ? SLOW_POLL_MS : POLL_MS;
+    const interval = session.established?.snapshotPending
+      ? SNAPSHOT_PENDING_POLL_MS
+      : session.slow
+        ? SLOW_POLL_MS
+        : POLL_MS;
     const due = Math.max(0, session.lastFinishedAt + interval - this.deps.now());
     session.pollTimer = this.deps.setTimeout(() => {
       session.pollTimer = undefined;
