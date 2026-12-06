@@ -26,7 +26,11 @@ from functools import partial
 from typing import TYPE_CHECKING, TypeVar
 
 from omnigent.factory.beta.cost import record
-from omnigent.factory.beta.slack_manager import pause_unbound_manager, prepare_manager_reset
+from omnigent.factory.beta.slack_manager import (
+    pause_unbound_manager,
+    prepare_manager_reset,
+    record_manager_pause,
+)
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.beta.usage import record_turn_end
 
@@ -71,6 +75,9 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
     previous_reset = runtime.slack_manager_prepare_reset
     reset = partial(prepare_manager_reset, runtime)
     runtime.slack_manager_prepare_reset = reset
+    previous_pause = runtime.slack_manager_record_pause
+    pause = partial(record_manager_pause, runtime)
+    runtime.slack_manager_record_pause = pause
     previous_preflight = runtime.slack_manager_preflight
     preflight = partial(pause_unbound_manager, runtime)
     runtime.slack_manager_preflight = preflight
@@ -89,6 +96,8 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
         runtime.slack_manager_loop = previous_loop
         if runtime.slack_manager_prepare_reset is reset:
             runtime.slack_manager_prepare_reset = previous_reset
+        if runtime.slack_manager_record_pause is pause:
+            runtime.slack_manager_record_pause = previous_pause
         if runtime.slack_manager_preflight is preflight:
             runtime.slack_manager_preflight = previous_preflight
         for each in stops:

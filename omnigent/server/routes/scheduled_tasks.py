@@ -2767,10 +2767,13 @@ def create_scheduled_tasks_router(
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
 
         prepared_manager_session = None
+        manager_pause_guard: Callable[[], None] | None = None
         factory = getattr(request.app.state, "factory", None)
         manager_executor = factory.slack_manager_executor if factory is not None else None
 
         def guard(locked: ScheduledTask) -> None:
+            if manager_pause_guard is not None:
+                manager_pause_guard()
             if prepared_manager_session is not None:
                 prepared_manager_session.guard(locked)
             if agent_scope_enabled(request):
@@ -2864,6 +2867,18 @@ def create_scheduled_tasks_router(
                 and fields.get("session_id", existing.session_id) is None
             ):
                 fields["state"] = "paused"
+            if (
+                manager_preparation_enabled
+                and manager_target is not None
+                and body.state == "paused"
+            ):
+                record_pause = getattr(factory, "slack_manager_record_pause", None)
+                if record_pause is None:
+                    raise OmnigentError(
+                        "Could not confirm the Slack manager's pause; try again",
+                        code=ErrorCode.CONFLICT,
+                    )
+                manager_pause_guard = await asyncio.to_thread(record_pause, existing)
             # Off the event loop: a deployment's store may call out while it writes.
             updating = asyncio.ensure_future(
                 asyncio.to_thread(

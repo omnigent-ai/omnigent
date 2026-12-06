@@ -307,6 +307,9 @@ class FactoryRuntime:
         self.slack_manager_prepare_reset: (
             Callable[[ScheduledTask, ScheduledTask], PreparedManagerSession | None] | None
         ) = None
+        self.slack_manager_record_pause: Callable[[ScheduledTask], Callable[[], None]] | None = (
+            None
+        )
         self.slack_manager_preflight: (
             Callable[[ScheduledTaskStore, ScheduledTask, tuple[str, str]], str | None] | None
         ) = None

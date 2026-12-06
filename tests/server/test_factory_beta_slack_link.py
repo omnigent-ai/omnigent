@@ -441,6 +441,7 @@ async def test_link_provisions_one_private_continuing_manager(
         "scope-no-discovery",
         "deleted",
         "deleted-kept-row",
+        "deleted-stale-grants",
         "completed",
         "new-mode",
         "missing-session",
@@ -485,7 +486,19 @@ async def test_manager_drift_is_visible_and_repairable(
         assert tasks.get(task_id).state == "active"
         assert len(tasks.list_runs(task_id)[0]) == 1
         return
-    if drift in ("deleted", "deleted-kept-row"):
+    if drift == "deleted-stale-grants":
+        from omnigent.server.auth import LEVEL_READ
+
+        _mount_automations(app)
+        # Real deletion can purge the task before best-effort grant cleanup runs.
+        app.state.permission_store.grant_for_scheduled_task(BOB, task_id, LEVEL_READ)
+        tasks.delete(task_id)
+        assert tasks.get(task_id) is None
+        assert app.state.permission_store.list_for_scheduled_task(task_id)[0]
+        assert (
+            await client.get(f"/v1/scheduled-tasks/{task_id}", headers=BOB_HEADERS)
+        ).status_code == 404
+    elif drift in ("deleted", "deleted-kept-row"):
         if drift == "deleted-kept-row":
             # A bounded history purge can leave a real deleted row for Repair to replace.
             tasks.create_run(uuid.uuid4().hex, task_id, "succeeded", 1)
@@ -614,6 +627,13 @@ async def test_manager_drift_is_visible_and_repairable(
         "paused" if drift in ("paused", "worktree") else "active"
     )
     task = tasks.get(repaired.json()["manager_task_id"])
+    if drift == "deleted-stale-grants":
+        for suffix in ("", "/runs"):
+            denied = await client.get(
+                f"/v1/scheduled-tasks/{task.id}{suffix}", headers=BOB_HEADERS
+            )
+            assert denied.status_code == 404, denied.text
+        assert task.id != task_id
     if drift == "deleted-kept-row":
         assert task.id != task_id
     assert task.state == ("paused" if drift in ("paused", "worktree") else "active")
@@ -1089,16 +1109,19 @@ async def test_manager_operation_release_preserves_the_result(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("creation", ["refused", "committed", "consumed-absent", "legacy-absent"])
 async def test_link_retries_a_failed_initial_manager_creation(
-    make: Any, monkeypatch: pytest.MonkeyPatch
+    make: Any, monkeypatch: pytest.MonkeyPatch, creation: str
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     tasks = app.state.scheduled_task_store
     create = tasks.create
     attempted: list[str] = []
+    creation_args = []
 
     def fail_once(task_id: str, *args: Any, **kwargs: Any) -> Any:
         attempted.append(task_id)
+        creation_args.append((args, kwargs))
         if len(attempted) == 1:
             raise OmnigentError("Try linking again", code=ErrorCode.CONFLICT)
         return create(task_id, *args, **kwargs)
@@ -1108,10 +1131,32 @@ async def test_link_retries_a_failed_initial_manager_creation(
     assert first.status_code == 200, first.text
     assert first.json()["manager_state"] == "needs_repair"
     assert first.json()["manager_reason"] == "Try linking again"
-    retried = await _link(client, project)
+    if creation != "refused":
+        if creation == "committed":
+            # A lost response can leave the consumed reservation's task durably created.
+            args, fields = creation_args[0]
+            create(attempted[0], *args, **fields)
+        assert app.state.factory.beta.update_claim_metadata(
+            project,
+            slack_link.BINDING_KIND,
+            first.json()["id"],
+            {"manager_creation_pending": None if creation == "legacy-absent" else False},
+            claim_kind=slack_link.CLAIM_KIND,
+        )
+    retried = (
+        await client.post(f"{_links(project)}/{first.json()['id']}/repair")
+        if creation == "committed"
+        else await _link(client, project)
+    )
     assert retried.status_code == 200, retried.text
-    assert attempted == [retried.json()["manager_task_id"]] * 2
-    assert retried.json()["manager_state"] == "active"
+    if creation in ("refused", "committed"):
+        assert attempted == [retried.json()["manager_task_id"]] * (
+            1 if creation == "committed" else 2
+        )
+    else:
+        assert attempted[0] != attempted[1] == retried.json()["manager_task_id"]
+    assert retried.json()["manager_state"] == ("paused" if creation == "committed" else "active")
+    assert tasks.get(retried.json()["manager_task_id"]).session_id is not None
     assert len(tasks.list(owner_user_id=ALICE)) == 1
     assert len((await client.get(_links(project))).json()["data"]) == 1
 
@@ -1159,7 +1204,19 @@ def _mount_automations(app: FastAPI) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owner_action", ["pause", "reset", "edit", "shared-edit"])
+@pytest.mark.parametrize(
+    "owner_action",
+    [
+        "pause",
+        "reset",
+        "edit",
+        "shared-edit",
+        "shared-pause",
+        "replacement-pause",
+        "shared-pause-intent-failure",
+        "manual-pause",
+    ],
+)
 async def test_owner_pause_wins_during_repair(
     make: Any, monkeypatch: pytest.MonkeyPatch, owner_action: str
 ) -> None:
@@ -1174,7 +1231,15 @@ async def test_owner_pause_wins_during_repair(
     tasks = app.state.scheduled_task_store
     original = tasks.get(binding["manager_task_id"])
     app.state.factory.conversation_store.update_conversation(original.session_id, archived=True)
-    if owner_action == "shared-edit":
+    if owner_action == "manual-pause":
+        assert app.state.factory.beta.update_claim_metadata(
+            project,
+            slack_link.BINDING_KIND,
+            binding["id"],
+            {"created_manager_task_id": None},
+            claim_kind=slack_link.CLAIM_KIND,
+        )
+    if owner_action.startswith("shared-") or owner_action == "replacement-pause":
         from omnigent.server.auth import LEVEL_READ
 
         app.state.permission_store.grant_for_scheduled_task(BOB, original.id, LEVEL_READ)
@@ -1201,25 +1266,61 @@ async def test_owner_pause_wins_during_repair(
     winner = None
     try:
         await asyncio.wait_for(reached.wait(), 30)
-        changed = await client.patch(
-            f"/v1/scheduled-tasks/{original.id}",
-            json=(
-                {"state": "paused"}
-                if owner_action == "pause"
-                else {"session_id": None}
-                if owner_action == "reset"
-                else {"prompt": original.prompt + "\nThe owner changed these instructions."}
-            ),
-        )
-        assert changed.status_code == 200, changed.text
+        selected = original.id
+        if owner_action == "replacement-pause":
+            selected = app.state.factory.beta.get_doc(
+                project, slack_link.BINDING_KIND, binding["id"]
+            ).payload["manager_task_id"]
+            assert selected != original.id
+
+        def refuse_intent(_connection: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+            if sql.lstrip().upper().startswith("UPDATE BETA_FACTORY_DOCS"):
+                from sqlalchemy.exc import SQLAlchemyError
+
+                raise SQLAlchemyError("The database cannot save this intent")
+
+        engine = app.state.factory.beta._engine
+        if owner_action == "shared-pause-intent-failure":
+            sa.event.listen(engine, "before_cursor_execute", refuse_intent)
+        try:
+            changed = await client.patch(
+                f"/v1/scheduled-tasks/{selected}",
+                json=(
+                    {"state": "paused"}
+                    if owner_action == "pause" or "pause" in owner_action
+                    else {"session_id": None}
+                    if owner_action == "reset"
+                    else {"prompt": original.prompt + "\nThe owner changed these instructions."}
+                ),
+            )
+        finally:
+            if owner_action == "shared-pause-intent-failure":
+                sa.event.remove(engine, "before_cursor_execute", refuse_intent)
+        if owner_action == "shared-pause-intent-failure":
+            assert changed.status_code == 409, changed.text
+            assert "Could not confirm" in changed.text and "try again" in changed.text
+        else:
+            assert changed.status_code == 200, changed.text
         winner = tasks.get(original.id)
     finally:
         release.set()
         result = await repairing
     saved = tasks.get(original.id)
-    if owner_action == "pause":
+    if owner_action == "shared-pause-intent-failure":
+        assert result.status_code == 200, result.text
+        current = (await client.get(_links(project))).json()["data"][0]
+        assert tasks.get(current["manager_task_id"]).state == "active"
+    elif owner_action in ("pause", "shared-pause", "replacement-pause", "manual-pause"):
         assert result.status_code in (200, 409), result.text
-        assert saved.state == "paused"
+        current = (await client.get(_links(project))).json()["data"][0]
+        assert tasks.get(current["manager_task_id"]).state == "paused"
+        if owner_action != "pause":
+            assert result.status_code == 409
+            assert current["manager_task_id"] == original.id
+            assert {
+                row.id for row in conversations.list_conversations(limit=100).data
+            } == before_sessions
+            assert [row.id for row in tasks.list(owner_user_id=ALICE)] == [original.id]
     else:
         assert result.status_code == 409, result.text
         assert "The automation changed while it was being repaired; try again" in result.text
@@ -1522,8 +1623,16 @@ async def test_failed_manager_preparation_leaves_paused_task_and_no_session(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bypass", ["flag-off", "owner-off"])
-@pytest.mark.parametrize("marked", [False, True], ids=["ordinary", "marked"])
+@pytest.mark.parametrize(
+    ("bypass", "marked"),
+    [
+        ("flag-off", False),
+        ("flag-off", True),
+        ("owner-off", False),
+        ("owner-off", True),
+        ("factory-on", False),
+    ],
+)
 @pytest.mark.parametrize(
     "reset",
     [
@@ -1531,6 +1640,7 @@ async def test_failed_manager_preparation_leaves_paused_task_and_no_session(
         {"session_mode": "new"},
         {"workspace": "/new-home"},
         {"state": "active"},
+        {"state": "paused"},
         {"prompt": None},
         {"prompt": None, "session_id": None},
         {"name": "Owner edit"},
@@ -1566,7 +1676,7 @@ async def test_automation_reset_skips_manager_hook_without_beta_reads(
         reset = {"prompt": manager_prompt if marked else "An ordinary edited task"}
     if bypass == "flag-off":
         app.state.factory._may_be_enabled = lambda: False
-    else:
+    elif bypass == "owner-off":
         app.state.factory._enabled_for = lambda *args: False
 
     def unexpected(*args: Any) -> None:
@@ -1576,6 +1686,7 @@ async def test_automation_reset_skips_manager_hook_without_beta_reads(
         pytest.fail("Manager routing must not run")
 
     app.state.factory.slack_manager_prepare_reset = unexpected
+    app.state.factory.slack_manager_record_pause = unexpected
     app.state.factory.slack_manager_check_host = unexpected_host_check
     before = tasks.get(task_id)
     with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
@@ -1584,7 +1695,9 @@ async def test_automation_reset_skips_manager_hook_without_beta_reads(
     current = tasks.get(task_id)
     expected_session = before.session_id if reset == {"prompt": None} else None
     assert current.session_id == expected_session
-    ordinary_state = "completed" if completed and "rrule" not in reset else "active"
+    ordinary_state = reset.get("state") or (
+        "completed" if completed and "rrule" not in reset else "active"
+    )
     assert current.state == ("paused" if marked and expected_session is None else ordinary_state)
     assert response.json()["state"] == current.state
     assert not marked or current.state != "active" or current.session_id is not None
