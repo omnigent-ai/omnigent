@@ -25,7 +25,7 @@ const SUMMARY = {
 };
 
 describe("a template's link", () => {
-  it("shows the template and makes the viewer's own space from it", async () => {
+  it("makes the viewer's own space from it with its name and sample data, and starts its session", async () => {
     vi.mocked(getSpaceTemplate).mockResolvedValue(SUMMARY);
     vi.mocked(createSpaceFromTemplate).mockResolvedValue(spaceFixture({ id: "mine" }));
     renderWithSpaces(<SpaceTemplatePage />, {
@@ -37,12 +37,101 @@ describe("a template's link", () => {
     expect(screen.getByText("Template from alice@example.com")).toBeInTheDocument();
     expect(screen.getByText("lessons: 2 records")).toBeInTheDocument();
     expect(getSpaceTemplate).toHaveBeenCalledWith("tpl-1", expect.anything());
+    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Onboarding course");
+    expect(screen.getByRole("checkbox", { name: "Start with sample data" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Start the space’s session now" })).toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "Use this template" }));
 
-    await waitFor(() => expect(createSpaceFromTemplate).toHaveBeenCalledWith("tpl-1"));
     await waitFor(() =>
-      expect(screen.getByRole("status", { name: "location" })).toHaveTextContent("/space/mine"),
+      expect(createSpaceFromTemplate).toHaveBeenCalledWith("tpl-1", {
+        name: "Onboarding course",
+        sampleData: true,
+      }),
     );
+    // The session is started: New session opens with the space beside it.
+    await waitFor(() =>
+      expect(screen.getByRole("status", { name: "location" })).toHaveTextContent(
+        /space_start=mine/,
+      ),
+    );
+  });
+
+  it("sends the name the viewer typed, and lists the space without a session when that is unchecked", async () => {
+    vi.mocked(getSpaceTemplate).mockResolvedValue(SUMMARY);
+    vi.mocked(createSpaceFromTemplate).mockResolvedValue(spaceFixture({ id: "mine" }));
+    renderWithSpaces(<SpaceTemplatePage />, {
+      path: "/space/template/tpl-1",
+      route: "/space/template/:templateId",
+    });
+
+    const name = await screen.findByRole("textbox", { name: "Name" });
+    fireEvent.change(name, { target: { value: "  My course  " } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Start the space’s session now" }));
+    fireEvent.click(screen.getByRole("button", { name: "Use this template" }));
+
+    await waitFor(() =>
+      expect(createSpaceFromTemplate).toHaveBeenCalledWith("tpl-1", {
+        name: "My course",
+        sampleData: true,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("status", { name: "location" })).toHaveTextContent(/^\/space$/),
+    );
+  });
+
+  it("makes the space without sample data when that is unchecked", async () => {
+    vi.mocked(getSpaceTemplate).mockResolvedValue(SUMMARY);
+    vi.mocked(createSpaceFromTemplate).mockResolvedValue(spaceFixture({ id: "mine" }));
+    renderWithSpaces(<SpaceTemplatePage />, {
+      path: "/space/template/tpl-1",
+      route: "/space/template/:templateId",
+    });
+
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Start with sample data" }));
+    expect(screen.getByRole("checkbox", { name: "Start with sample data" })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Use this template" }));
+
+    await waitFor(() =>
+      expect(createSpaceFromTemplate).toHaveBeenCalledWith("tpl-1", {
+        name: "Onboarding course",
+        sampleData: false,
+      }),
+    );
+  });
+
+  it("hides the sample data choice for a template with no records, and sends none", async () => {
+    vi.mocked(getSpaceTemplate).mockResolvedValue({ ...SUMMARY, default_records: {} });
+    vi.mocked(createSpaceFromTemplate).mockResolvedValue(spaceFixture({ id: "mine" }));
+    renderWithSpaces(<SpaceTemplatePage />, {
+      path: "/space/template/tpl-1",
+      route: "/space/template/:templateId",
+    });
+
+    await screen.findByRole("heading", { name: "Onboarding course" });
+    expect(screen.queryByRole("checkbox", { name: "Start with sample data" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Use this template" }));
+
+    await waitFor(() =>
+      expect(createSpaceFromTemplate).toHaveBeenCalledWith("tpl-1", {
+        name: "Onboarding course",
+        sampleData: undefined,
+      }),
+    );
+  });
+
+  it("doesn't make a space with a blank name", async () => {
+    vi.mocked(getSpaceTemplate).mockResolvedValue(SUMMARY);
+    renderWithSpaces(<SpaceTemplatePage />, {
+      path: "/space/template/tpl-1",
+      route: "/space/template/:templateId",
+    });
+
+    fireEvent.change(await screen.findByRole("textbox", { name: "Name" }), {
+      target: { value: "   " },
+    });
+    expect(screen.getByRole("button", { name: "Use this template" })).toBeDisabled();
+    expect(createSpaceFromTemplate).not.toHaveBeenCalled();
   });
 
   it("says when the template can't be opened", async () => {

@@ -4,7 +4,9 @@ import type * as IdentityModule from "@/lib/identity";
 import { ApiError } from "@/lib/sessionsApi";
 
 import {
+  createSpaceFromTemplate,
   createSpaceRevision,
+  listSpaceTemplateShares,
   SpaceApiError,
   getSpace,
   getSpaceContent,
@@ -315,5 +317,66 @@ describe("per-viewer collections", () => {
     await expect(createSpaceRevision("board", revision)).rejects.toThrow(
       "doesn’t support per-viewer collections",
     );
+  });
+});
+
+describe("space templates", () => {
+  it("makes a space from a template with the name and sample-data choice it is given", async () => {
+    fetchMock.mockResolvedValueOnce(json(WIRE_SPACE, 201));
+
+    await createSpaceFromTemplate("tpl-1", { name: "My board", sampleData: false });
+
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/spaces/templates/tpl-1/use");
+    expect(fetchMock.mock.calls[0][1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      name: "My board",
+      sample_data: false,
+    });
+  });
+
+  it("leaves the name and sample-data choice out when none is given", async () => {
+    fetchMock.mockResolvedValueOnce(json(WIRE_SPACE, 201));
+
+    await createSpaceFromTemplate("tpl-1");
+
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({});
+  });
+
+  it("keeps how each template is shared, and drops a share with no template ID", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({
+        items: [
+          { template_id: "mine", name: "Mine", owner_email: "me@example.com", shared_via: "owner" },
+          {
+            template_id: "theirs",
+            name: "Theirs",
+            owner_email: "amy@example.com",
+            shared_via: "user",
+          },
+          { name: "No ID", owner_email: "amy@example.com", shared_via: "owner" },
+        ],
+        next_cursor: null,
+      }),
+    );
+
+    const shares = await listSpaceTemplateShares();
+
+    expect(shares).toEqual([
+      { id: "mine", name: "Mine", owner_email: "me@example.com", shared_via: "owner" },
+      { id: "theirs", name: "Theirs", owner_email: "amy@example.com", shared_via: "user" },
+    ]);
+  });
+
+  it("lists a share from an older server without how it is shared", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({
+        items: [{ template_id: "t", name: "T", owner_email: "amy@example.com" }],
+        next_cursor: null,
+      }),
+    );
+
+    expect(await listSpaceTemplateShares()).toEqual([
+      { id: "t", name: "T", owner_email: "amy@example.com" },
+    ]);
   });
 });

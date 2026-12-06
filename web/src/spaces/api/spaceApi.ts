@@ -403,14 +403,15 @@ export async function listSharedSpaces(signal?: AbortSignal): Promise<SharedSpac
   return items.map(parseSharedSpace);
 }
 
-/** A space shared with the viewer as a template only: they can make their own from it. */
-/** A template shared with the viewer, by the ID its link carries. */
+/** A template the viewer can make a space from, by the ID its link carries. */
 export interface SpaceTemplateShare {
   /** The template's ID, its space's code scope; its link is `/space/template/<id>`. */
   id: string;
   name: string;
   /** The owner's display name. */
   owner_email: string;
+  /** `"owner"` for the viewer's own template. Older servers omit it. */
+  shared_via?: "owner" | "user" | "group" | "opened";
 }
 
 /** A template opened by its link: what it is, read from its published code alone. */
@@ -426,12 +427,19 @@ function parseTemplateShare(item: unknown): SpaceTemplateShare | null {
   if (!isRecord(item) || typeof item.name !== "string" || typeof item.owner_email !== "string") {
     return null;
   }
-  return typeof item.template_id === "string"
-    ? { id: item.template_id, name: item.name, owner_email: item.owner_email }
-    : null;
+  if (typeof item.template_id !== "string") return null;
+  const via = item.shared_via;
+  return {
+    id: item.template_id,
+    name: item.name,
+    owner_email: item.owner_email,
+    ...(via === "owner" || via === "user" || via === "group" || via === "opened"
+      ? { shared_via: via }
+      : {}),
+  };
 }
 
-/** Every template shared with the viewer, for New space. */
+/** The viewer's own templates and those shared with them, for New space. */
 export async function listSpaceTemplateShares(signal?: AbortSignal): Promise<SpaceTemplateShare[]> {
   const { items } = await everyPage(`${SPACES_PATH}/templates`, {}, signal, "space templates");
   return items.flatMap((item) => {
@@ -469,24 +477,21 @@ export async function getSpaceTemplate(
 
 /**
  * Makes a space the viewer owns from a template: its published code, with the records it
- * defines as defaults. Resolves the new space.
+ * defines as defaults unless `sampleData` is false. Resolves the new space. Servers from before
+ * `sampleData` ignore it and always start with the sample records.
  */
-export async function createSpaceFromTemplate(templateId: string, name?: string): Promise<Space> {
+export async function createSpaceFromTemplate(
+  templateId: string,
+  options: { name?: string; sampleData?: boolean } = {},
+): Promise<Space> {
   const path = `${SPACES_PATH}/templates/${encodeURIComponent(templateId)}/use`;
+  const body: Record<string, unknown> = {};
+  if (options.name !== undefined) body.name = options.name;
+  if (options.sampleData !== undefined) body.sample_data = options.sampleData;
   return parseSpace(
     await spaceRequest(path, {
       method: "POST",
-      body: JSON.stringify(name === undefined ? {} : { name }),
-    }),
-  );
-}
-
-/** Shares the space as a space or as a template; refused while anyone has access. */
-export async function setSpaceShareMode(appId: string, mode: SpaceShareMode): Promise<Space> {
-  return parseSpace(
-    await spaceRequest(`${appPath(appId)}/share-mode`, {
-      method: "PUT",
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify(body),
     }),
   );
 }
