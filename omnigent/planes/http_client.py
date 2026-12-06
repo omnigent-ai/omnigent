@@ -14,6 +14,7 @@ from omnigent.planes.api import (
     PLANE_API_VERSION,
     PLANE_TOKEN_HEADER,
     PlaneError,
+    SessionEventsRequest,
     TurnDeliveryReply,
     TurnDeliveryRequest,
 )
@@ -105,6 +106,54 @@ class HttpTurnDelivery:
         await self._client.aclose()
 
     async def __aenter__(self) -> "HttpTurnDelivery":
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
+
+class HttpSessionEvents:
+    """Send each disposable batch once, with a two-second deadline."""
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        base_url: str = "http://project-plane",
+        transport: httpx.AsyncBaseTransport | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not token:
+            raise ValueError("A nonempty plane token is required")
+        self._client = httpx.AsyncClient(
+            base_url=base_url,
+            transport=transport,
+            timeout=2.0,
+            headers={PLANE_TOKEN_HEADER: token},
+            trust_env=False,
+        )
+        self._clock = clock
+        self._auth_retry_at = 0.0
+
+    async def send(self, project_id: str, request: SessionEventsRequest) -> None:
+        if self._clock() < self._auth_retry_at:
+            raise RuntimeError("Session event delivery is paused after authentication failed")
+        async with asyncio.timeout(2):
+            response = await self._client.post(
+                f"/internal/v1/projects/{quote(project_id, safe='')}/session-events",
+                json=request.model_dump(mode="json"),
+                headers={"X-Databricks-Omnigent-Slice-Key": project_id},
+            )
+        if response.status_code in (401, 403):
+            self._auth_retry_at = self._clock() + 60.0
+            _logger.error("Plane authentication failed; session events paused for 60 seconds")
+        if response.status_code != 200:
+            raise RuntimeError(f"Session event batch was refused ({response.status_code})")
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def __aenter__(self) -> "HttpSessionEvents":
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
