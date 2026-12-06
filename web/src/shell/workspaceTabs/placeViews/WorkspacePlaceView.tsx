@@ -88,8 +88,8 @@ export interface WorkspacePlaceViewProps {
   /** How the tab last landed on `place`, by a step, a link or an open. */
   landing?: TabLanding;
   /**
-   * This is the session's Files tab, which browses with its tree. Other file tabs
-   * show just their file, so a tree click can't land in a different tab.
+   * This is a Files tab, which browses with its tree; a session can have several. Other file
+   * tabs show just their file, so a tree click can't land in a different tab.
    */
   filesTab: boolean;
   /** The tab is selected and the sidebar is open. */
@@ -198,6 +198,7 @@ function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequ
 
 function FilesPlaceView({
   conversationId,
+  tabId,
   place,
   active,
   onNavigate,
@@ -246,7 +247,7 @@ function FilesPlaceView({
   const openPickedFile = (path: string, options?: { newTab?: boolean }) =>
     run(
       filesTab || options?.newTab
-        ? treeFileChosen(path, { newTab: options?.newTab })
+        ? treeFileChosen(path, { newTab: options?.newTab, tabId })
         : fileTabFileChosen(place, path),
     );
   return (
@@ -320,7 +321,8 @@ function FilesPlaceView({
             onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
           }
           onOpenFile={(path) => openPickedFile(path)}
-          // The Files tab closes its file back to the tree; another file tab goes to the Files tab.
+          // A Files tab closes its file back to the tree; another file tab goes to the Files tab
+          // used last.
           onClose={() =>
             filesTab
               ? onNavigate({ kind: "files" }, { replace: false })
