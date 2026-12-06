@@ -764,6 +764,33 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
         assert min(session_progress) == (len(urls) + 39) // 40
 
 
+def test_closed_gate_preserves_refresh_and_refuses_line_stats_without_sql(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entity = _project(runtime, project)
+    _ticket(runtime, project)
+    replacement = _ticket(runtime, project, URL + "9")
+    assert refresh(runtime, entity)["count"] == 2
+    store = runtime.beta
+    monkeypatch.setattr(store, "_gate", runtime.beta_open)
+    tickets.update_ticket(
+        runtime, FactoryCaller(None, entity, LEVEL_MANAGE), replacement, stage_id="open"
+    )
+    marker = store.get_doc(project, "merged_prs_refresh", "refresh")
+    runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
+    assert _project(runtime, project) is not None
+    with recorded_statements(engines=[store._engine]) as statements:
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            refresh(runtime, entity)
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            record(runtime, project, {"stats": [COUNTS]})
+    assert statements == []
+    runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
+    assert _project(runtime, project) is not None
+    assert store.get_doc(project, "merged_prs_refresh", "refresh") == marker
+    assert store.get_doc(project, "line_stats", SHA) is None
+
+
 @pytest.mark.parametrize(
     "gate_phase",
     [
@@ -818,15 +845,6 @@ def test_refresh_refuses_gate_interruptions_and_retries(
         runtime, FactoryCaller(None, entity, LEVEL_MANAGE), replacement, stage_id="open"
     )
     marker_before = store.get_doc(project, "merged_prs_refresh", "refresh")
-    runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
-    assert _project(runtime, project) is not None
-    with recorded_statements(engines=[store._engine]) as closed_statements:
-        with pytest.raises(BetaStoreError, match="Factory is off"):
-            refresh(runtime, entity)
-    assert closed_statements == []
-    runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
-    assert _project(runtime, project) is not None
-    assert store.get_doc(project, "merged_prs_refresh", "refresh") == marker_before
     runtime.tickets.append_event(
         project,
         retained_ticket,
@@ -1353,27 +1371,12 @@ def test_source_bounds_refuse_instead_of_publishing_partial_counts(
     project: str,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    record_property: Callable[[str, object], None],
 ) -> None:
     sources = {_session(runtime, project, URL + str(index)) for index in range(5)}
     monkeypatch.setattr(pr_metrics, "SOURCE_MAX", 6)
     monkeypatch.setattr(pr_metrics, "SESSION_PAGE_MAX", 2)
     entity = _project(runtime, project)
-    with recorded_statements(db_uri) as statements:
-        assert refresh(runtime, entity)["count"] == 5
-    pages = [
-        statement
-        for statement in statements
-        if statement.startswith("SELECT omnigent_conversation_metadata.id ")
-    ]
-    assert len(pages) == 3
-    for index, statement in enumerate(pages):
-        assert "omnigent_conversation_metadata.workspace_id =" in statement
-        assert "omnigent_conversation_metadata.project_id =" in statement
-        assert "ORDER BY omnigent_conversation_metadata.id" in statement
-        assert "LIMIT" in statement
-        assert ("omnigent_conversation_metadata.id >" in statement) is (index > 0)
-    record_property("session_page_sql", pages[1])
+    assert refresh(runtime, entity)["count"] == 5
     cached = snapshot_page(runtime.beta, project).items
     assert len(cached) == 5 and {doc.payload["item"]["session_id"] for doc in cached} == sources
 
@@ -1642,14 +1645,10 @@ def test_a_maximum_merged_pr_payload_leaves_envelope_headroom(
 def test_record_keeps_existing_counts_and_validates_the_whole_batch(
     runtime: FactoryRuntime,
     project: str,
-    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
     interruption: str,
 ) -> None:
-    original = kinds.DOC_KINDS["line_stats"]
-    assert original.cap == 5_000
-    monkeypatch.setitem(kinds.DOC_KINDS, "line_stats", replace(original, cap=2))
     get_docs, put_doc = runtime.beta.get_docs, runtime.beta.put_doc
     monkeypatch.setattr(runtime.beta, "_gate", runtime.beta_open)
     read_keys: list[list[str]] = []
@@ -1660,14 +1659,6 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
 
     second = {**COUNTS, "sha": "d" * 40}
     batch = {"stats": [COUNTS, {**COUNTS, "added": 4}, second]}
-    runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
-    assert _project(runtime, project) is not None
-    with recorded_statements(engines=[runtime.beta._engine]) as closed_statements:
-        with pytest.raises(BetaStoreError, match="Factory is off"):
-            record(runtime, project, batch)
-    assert closed_statements == []
-    runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
-    assert _project(runtime, project) is not None
     attempted: list[str] = []
     closed_at: list[int] = []
 
@@ -1728,8 +1719,19 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
         patch.setattr(runtime.beta, "get_docs", lambda *_args, **_kwargs: {})
         assert record(runtime, project, {"stats": [{**COUNTS, "added": 4}]}) == 0
     assert runtime.beta.get_doc(project, "line_stats", SHA).payload["added"] == 3
-    if interruption != "rate":
-        return
+
+
+def test_record_caps_and_replays_a_full_batch(
+    runtime: FactoryRuntime,
+    project: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+) -> None:
+    original = kinds.DOC_KINDS["line_stats"]
+    assert original.cap == 5_000
+    monkeypatch.setitem(kinds.DOC_KINDS, "line_stats", replace(original, cap=2))
+    assert record(runtime, project, {"stats": [COUNTS, {**COUNTS, "sha": "d" * 40}]}) == 2
     before = runtime.beta.list_docs(project, "line_stats").items
     with pytest.raises(BetaStoreError):
         record(
@@ -1758,7 +1760,8 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
         record(runtime, project, accepted)
     assert runtime.beta.get_docs(project, "line_stats", keys) == prefix
     clock.now += refused.value.retry_after_seconds
-    attempted.clear()
+    attempted: list[str] = []
+    put_doc = runtime.beta.put_doc
 
     def refuse_within_full_batch(*args: Any, **kwargs: Any) -> bool:
         clock.now += 1
@@ -1803,6 +1806,13 @@ def test_line_stats_reject_invalid_shas_counts_and_fields(
 ) -> None:
     with pytest.raises(ValidationError):
         RecordLineStats.model_validate(arguments)
+
+
+@pytest.mark.parametrize("count", [0, 2**63 - 1])
+def test_line_stats_accept_inclusive_count_endpoints(count: int) -> None:
+    counts = dict.fromkeys(("added", "removed", "raw_added", "raw_removed", "files"), count)
+    arguments = {"stats": [{"sha": SHA, **counts}]}
+    assert RecordLineStats.model_validate(arguments).model_dump() == arguments
 
 
 @pytest.mark.parametrize(
@@ -2887,10 +2897,13 @@ def test_recorded_build_budget_counts_current_bindings_and_rejects_unbounded_que
             connection.execute(sa.update(SqlBetaFactoryDoc).values(updated_at=0))
 
 
+@pytest.mark.parametrize("page_max", [2, pr_metrics_build.BATCH])
 def test_refresh_reads_session_sources_in_strict_batches(
     runtime: FactoryRuntime,
     project: str,
     monkeypatch: pytest.MonkeyPatch,
+    page_max: int,
+    record_property: Callable[[str, object], None],
 ) -> None:
     conversations = runtime.conversation_store
     assert conversations is not None
@@ -2920,20 +2933,32 @@ def test_refresh_reads_session_sources_in_strict_batches(
         return original(self, ids, strict=strict)
 
     monkeypatch.setattr(SessionPullRequestStore, "read_many", read_many)
-    with recorded_build_budget(engines) as budget:
-        result = pr_metrics.refresh(runtime, _project(runtime, project))
-    assert budget["reads"] <= 600 and budget["writes"] <= 200 and budget["deletes"] <= 200
-    assert result["building"] is True and result["complete"] is False
-    assert result["generation"] is None and result["count"] is None
-    for _ in range(100):
-        if result["complete"]:
-            break
+    monkeypatch.setattr(pr_metrics, "SESSION_PAGE_MAX", page_max)
+    with recorded_statements(engines=engines) as statements:
         with recorded_build_budget(engines) as budget:
             result = pr_metrics.refresh(runtime, _project(runtime, project))
         assert budget["reads"] <= 600 and budget["writes"] <= 200 and budget["deletes"] <= 200
+        assert result["building"] is True and result["complete"] is False
+        assert result["generation"] is None and result["count"] is None
+        for _ in range(100):
+            if result["complete"]:
+                break
+            with recorded_build_budget(engines) as budget:
+                result = pr_metrics.refresh(runtime, _project(runtime, project))
+            assert budget["reads"] <= 600 and budget["writes"] <= 200 and budget["deletes"] <= 200
     assert result["complete"] is True and result["count"] == 1
-    assert [len(batch) for batch in batches] == [pr_metrics_build.BATCH] * 2 + [1]
+    assert [len(batch) for batch in batches] == [page_max] * (len(sessions) // page_max) + [1]
     assert [item for batch in batches for item in batch] == sorted(sessions)
+    pages = [
+        sql for sql in statements if sql.startswith("SELECT omnigent_conversation_metadata.id ")
+    ]
+    assert len(pages) == len(batches)
+    for index, sql in enumerate(pages):
+        assert "omnigent_conversation_metadata.workspace_id =" in sql
+        assert "omnigent_conversation_metadata.project_id =" in sql
+        assert "ORDER BY omnigent_conversation_metadata.id" in sql and "LIMIT" in sql
+        assert ("omnigent_conversation_metadata.id >" in sql) is (index > 0)
+    record_property("session_page_sql", pages[1])
     key = f"{result['generation']}:{pr_key(URL)}"
     assert (
         runtime.beta.get_doc(
