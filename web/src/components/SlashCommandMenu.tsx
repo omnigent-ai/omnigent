@@ -5,6 +5,7 @@ import {
   CommandIcon,
   LoaderCircleIcon,
   PlugIcon,
+  ShieldAlertIcon,
   TriangleAlertIcon,
   WandSparklesIcon,
 } from "lucide-react";
@@ -167,8 +168,9 @@ export type McpServerConnection = "connected" | "sign-in-required" | "unavailabl
 /** The connection a session's running harness holds for a `/mcp` row. */
 export interface McpLiveConnection {
   /**
-   * `connected`, `failed`, `needs-auth`, `pending`, `disabled`, or `not-loaded` when the
-   * harness's answer omits the server; others show as-is.
+   * `connected`, `failed`, `needs-auth`, `pending`, `disabled`, `forbidden` (signed in,
+   * but the server refuses this account), or `not-loaded` when the harness's answer
+   * omits the server; others show as-is.
    */
   status: string;
   error?: string | null;
@@ -213,6 +215,7 @@ const MCP_LIVE_LABEL = new Map<string, string>([
   ["connected", "Connected"],
   ["failed", "Failed"],
   ["needs-auth", "Needs sign-in"],
+  ["forbidden", "Signed in, no access"],
   ["pending", "Connecting…"],
   ["disabled", "Disabled"],
   // The harness answered without this server: it is not loaded in the session.
@@ -222,14 +225,18 @@ const MCP_LIVE_LABEL = new Map<string, string>([
 const MCP_LIVE_TONE = new Map<string, string>([
   ["failed", "text-destructive"],
   ["needs-auth", "text-amber-600 dark:text-amber-500"],
+  ["forbidden", "text-amber-600 dark:text-amber-500"],
 ]);
+
+/** Live states that show the server's own reason after the label. */
+const MCP_LIVE_WITH_REASON = new Set(["failed", "forbidden"]);
 
 /** Live states a Reconnect can change, as in Claude Code's own `/mcp`. */
 const MCP_RECONNECTABLE = new Set(["failed", "needs-auth"]);
 
 function mcpLiveLabel(live: McpLiveConnection): string {
   const label = MCP_LIVE_LABEL.get(live.status) ?? live.status;
-  return live.status === "failed" && live.error ? `${label}: ${live.error}` : label;
+  return MCP_LIVE_WITH_REASON.has(live.status) && live.error ? `${label}: ${live.error}` : label;
 }
 
 interface SlashCommandMenuProps {
@@ -287,6 +294,10 @@ function McpConnectionIcon({
 }) {
   if (live?.status === "failed")
     return <CircleXIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-destructive" />;
+  if (live?.status === "forbidden")
+    return (
+      <ShieldAlertIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
+    );
   if (live?.status === "pending")
     return (
       <LoaderCircleIcon
@@ -477,6 +488,15 @@ function McpServerRows({
                     )}
                   >
                     In this session: {mcpLiveLabel(live)}
+                  </div>
+                )}
+                {/* Signing in again can't grant access, so the row offers no Sign in. */}
+                {live?.status === "forbidden" && (
+                  <div
+                    data-testid={`mcp-forbidden-hint-${server.name}`}
+                    className="text-xs leading-4 text-muted-foreground"
+                  >
+                    Ask the server’s admins for access, or sign in with a different account.
                   </div>
                 )}
               </div>

@@ -12,6 +12,7 @@ from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
+    SERVER_CAP_MCP_FORBIDDEN,
     SERVER_CAP_TMUX_READINESS,
     WORKSPACE_MISSING_ERROR_CODE,
     HostCloneRepositoryFrame,
@@ -1308,6 +1309,26 @@ def test_frame_for_server_down_maps_tmux_for_older_servers(
     assert frame.configured_harnesses == {"claude-native": "tmux-unavailable", "codex": True}
     # The rewritten frame must still encode for the wire.
     encode_host_frame(sent)
+
+
+@pytest.mark.parametrize(
+    ("server_capabilities", "expected"),
+    [(frozenset(), "unreachable"), (frozenset({SERVER_CAP_MCP_FORBIDDEN}), "forbidden")],
+    ids=["older-server", "forbidden-aware-server"],
+)
+def test_frame_for_server_down_maps_forbidden_mcp_probe_for_older_servers(
+    server_capabilities: frozenset[str], expected: str
+) -> None:
+    """An older server's reply schema rejects ``forbidden``, so it gets ``unreachable``."""
+    frame = HostMcpToolsResultFrame(request_id="req_1", status="ok", connection="forbidden")
+
+    sent = frame_for_server(frame, server_capabilities)
+
+    assert isinstance(sent, HostMcpToolsResultFrame)
+    assert sent.connection == expected
+    assert frame.connection == "forbidden"
+    other = HostMcpToolsResultFrame(request_id="req_2", status="ok", connection="needs_auth")
+    assert frame_for_server(other, frozenset()) is other
 
 
 def test_parse_server_capabilities_tolerates_spacing_and_absence() -> None:
