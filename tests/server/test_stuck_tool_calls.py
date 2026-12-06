@@ -13,7 +13,7 @@ from omnigent.server.routes._sessions.common import _session_status_cache
 from omnigent.server.stuck_tool_calls import STUCK_AFTER_S, STUCK_LABEL_KEY, StuckToolCallCheck
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.routes.test_project_intake import _project
-from tests.server.routes.test_projects_crud import ALICE
+from tests.server.routes.test_projects_crud import ALICE, _as_user
 from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
 from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
 from tests.server.routes.test_projects_crud import project_agents as project_agents
@@ -93,3 +93,20 @@ def test_a_stuck_calls_command_shows_as_one_short_line():
     assert preview({"cmd": ["git", "status"]}) == "git status"
     assert preview("not json") == "not json"
     assert len(preview({"command": "x" * 500})) == 120
+
+
+async def test_only_the_server_marks_a_session_stuck(multi_user_client, db_uri):
+    """A session can't mark itself stuck to skip reminders, or clear the mark."""
+    project = await _project(multi_user_client, ALICE, "Stuck factory")
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = project["main_session_id"]
+    store.set_labels(session_id, {STUCK_LABEL_KEY: "tool call: Bash `cat`, 30 min"})
+    for value in ("tool call: Read `x`, 99 min", ""):
+        refused = await multi_user_client.patch(
+            f"/v1/sessions/{session_id}",
+            json={"labels": {STUCK_LABEL_KEY: value}},
+            headers=_as_user(ALICE),
+        )
+        assert refused.status_code == 400, refused.text
+    assert store.get_conversation(session_id).labels[STUCK_LABEL_KEY].endswith("30 min")
+    assert STUCK_LABEL_KEY not in store.fork_conversation(session_id).labels

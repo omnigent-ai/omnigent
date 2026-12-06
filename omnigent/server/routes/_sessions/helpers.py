@@ -11550,6 +11550,7 @@ def _reject_server_reserved_label_seed(
         SIDE_CHAT_SOURCE_LABEL_KEY,
         SLACK_RESPONDER_LABEL_KEY,
         SLACK_RESPONDER_ROLE_LABEL_KEY,
+        STUCK_LABEL_KEY,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
@@ -11571,6 +11572,8 @@ def _reject_server_reserved_label_seed(
         CREATED_BY_SESSION_LABEL_KEY,
         # Keeps a session that left its family under the family's host policy.
         FAMILY_LEFT_LABEL_KEY,
+        # Marks a session stuck on a tool call: it moves ticket reminders and alerts.
+        STUCK_LABEL_KEY,
         # Selects a persona that the project owner wrote for a role.
         PROJECT_IDENTITY_LABEL_KEY,
         # Lets a session reply in one Slack thread.

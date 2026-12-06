@@ -22,9 +22,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from omnigent.stores.conversation_store import STUCK_LABEL_KEY
+
 _logger = logging.getLogger(__name__)
 
-STUCK_LABEL_KEY = "omnigent.stuck"
+__all__ = ["STUCK_AFTER_S", "STUCK_LABEL_KEY", "StuckToolCallCheck", "start"]
 STUCK_AFTER_S = float(os.environ.get("OMNIGENT_STUCK_TOOL_CALL_MINUTES", "20")) * 60
 NOTE_PREFIX = "Stuck tool call"
 _CHECK_SECONDS = float(os.environ.get("OMNIGENT_STUCK_TOOL_CALL_CHECK_SECONDS", "60"))

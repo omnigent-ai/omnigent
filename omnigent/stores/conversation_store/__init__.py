@@ -226,6 +226,9 @@ FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
 MAX_SESSION_FAMILY_MEMBERS = 100
 # Server-owned: the family an archived member left to make room for a new one.
 FAMILY_LEFT_LABEL_KEY = "omnigent.family_left"
+# Set by the server while a session has sat on one tool call too long; it moves ticket
+# reminders and the router's alert, so only the server writes it.
+STUCK_LABEL_KEY = "omnigent.stuck"
 
 
 def family_pinned_label_key(user_id: str | None) -> str:
@@ -312,6 +315,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     ARCHIVED_AT_LABEL_KEY,
     # Forks start outside any family.
     FAMILY_LEFT_LABEL_KEY,
+    # A fork hasn't run the call its source is stuck on.
+    STUCK_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.
