@@ -217,6 +217,25 @@ describe("side-chat soft tabs", () => {
     expect(readSideChatNames("user_a", "session-a")).toEqual({});
   });
 
+  it("rekeying onto an open tab moves the name only if that tab has none", () => {
+    vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+    writeSessionWorkspaceState("session-a", { openSideChats: ["conv_unnamed", "conv_named"] });
+    const { result } = renderHook(() => useSideChats("session-a"));
+    act(() => result.current.rename("conv_named", "Kept"));
+    const pendingIds: string[] = [];
+    act(() => {
+      pendingIds.push(result.current.openPending(), result.current.openPending());
+    });
+    act(() => result.current.rename(pendingIds[0], "Moved"));
+    act(() => result.current.rename(pendingIds[1], "Dropped"));
+
+    act(() => result.current.rekey(pendingIds[0], "conv_unnamed"));
+    act(() => result.current.rekey(pendingIds[1], "conv_named"));
+    expect(result.current.tabs).toEqual(["conv_unnamed", "conv_named"]);
+    expect(result.current.names).toEqual({ conv_unnamed: "Moved", conv_named: "Kept" });
+    expect(readSideChatNames("user_a", "session-a")).toEqual(result.current.names);
+  });
+
   it("keeps names per account and can't name a tab while signed out", () => {
     const userId = vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
     writeSessionWorkspaceState("session-a", { openSideChats: ["conv_1"] });

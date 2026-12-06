@@ -1477,12 +1477,16 @@ plain `uv run pytest`, which starts a private server for the test.
   reset aliases fail without changing the saved model or effort.
 - **`side-chat-rename`, desktop rail and mobile drawer:**
   `web/src/shell/WorkspacePanel.test.tsx` renames through rail double-click, the
-  rail tab menu, drawer double-tap and the drawer Rename button, then checks focus
-  after Enter and Escape, the per-account saved name, and an edit kept while a
-  pending tab's chat is created; `web/src/hooks/useSideChats.test.tsx` checks blank
-  names, accounts, an older client's store rewrite, pending-tab creation, reload
-  and close; `web/src/lib/sideChatNames.test.ts` checks the stored format. To see it in the app, start two side chats, rename one by
-  double-click and the other from its tab menu, reload, and expect both names.
+  rail tab menu, the drawer's double-click handler and its Rename button, then
+  checks focus after Enter and Escape, the per-account saved name, and an edit
+  kept while a pending tab's chat is created. The drawer case dispatches a
+  synthetic `dblclick`; it does not prove real touch delivery, so check a
+  double-tap on a phone. `web/src/hooks/useSideChats.test.tsx` checks blank
+  names, accounts, an older client's store rewrite, pending-tab creation
+  (including onto an already-open tab, named or not), reload and close;
+  `web/src/lib/sideChatNames.test.ts` checks the stored format. To see it in the
+  app, start two side chats, rename one by double-click and the other from its
+  tab menu, reload, and expect both names.
 - **`side-chat-quotes`, desktop Ask in side chat and Reply:**
   `tests/e2e_ui/chat/test_side_chat_entrypoints.py::test_ask_in_side_chat_opens_a_quoted_side_chat_tab`
   checks pending/live tab reuse, interleaved comments, pasted images, and replies
