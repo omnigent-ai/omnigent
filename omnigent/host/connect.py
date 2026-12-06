@@ -65,6 +65,7 @@ from omnigent.harness_aliases import (
     canonicalize_harness,
     harness_account_key,
     is_claude_sdk_harness_name,
+    native_terminal_name,
 )
 from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
 from omnigent.host import HOST_FATAL_EXIT_CODE
@@ -980,6 +981,55 @@ class HostConnectError(Exception):
     """
 
 
+def _build_runner_base_env(
+    base_env: Mapping[str, str],
+    *,
+    inference_config: dict[str, object] | None = None,
+    session_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build the filtered inherited environment shared by preflight and spawn."""
+    extra_names = {
+        name.strip()
+        for name in base_env.get(RUNNER_ENV_PASSTHROUGH_ENV_VAR, "").split(",")
+        if name.strip()
+    }
+    # Forward env vars that the providers config references via
+    # ``api_key_ref: env:VAR`` or ``api_key: $VAR``. Without this, a user
+    # who configures a gateway provider with a custom env var (e.g.
+    # ``api_key_ref: env:MY_TOKEN``) would need to manually add it to
+    # OMNIGENT_RUNNER_ENV_PASSTHROUGH — their credential resolves fine in
+    # the CLI/daemon but silently drops before reaching the runner subprocess.
+    from omnigent.errors import OmnigentError as _OmnigentError
+    from omnigent.onboarding.provider_config import (
+        load_config,
+        provider_credential_env_vars,
+    )
+
+    try:
+        config_env_vars = provider_credential_env_vars(load_config())
+    except (OSError, _OmnigentError):
+        config_env_vars = frozenset()
+    if inference_config is not None:
+        config_env_vars |= provider_credential_env_vars(
+            inference_config, include_dollar_key_refs=True
+        )
+    forwarded = HARNESS_CREDENTIAL_ENV_VARS | extra_names | config_env_vars
+    env = {
+        key: value
+        for key, value in base_env.items()
+        if key in _RUNNER_ENV_ALLOWLIST
+        or key.startswith(_RUNNER_ENV_ALLOWLIST_PREFIXES)
+        or key in forwarded
+    }
+    # Runners start in the session workspace, so resolve a relative override here.
+    if auth_status_file := env.get("OMNIGENT_MCP_AUTH_STATUS_FILE"):
+        env["OMNIGENT_MCP_AUTH_STATUS_FILE"] = str(Path(auth_status_file).expanduser().absolute())
+    if session_env:
+        env.update(session_env)
+        env[RUNNER_SESSION_ENV_NAMES_ENV_VAR] = ",".join(sorted(session_env))
+    return env
+
+
 def _build_runner_env(
     base_env: Mapping[str, str],
     *,
@@ -1034,45 +1084,9 @@ def _build_runner_env(
         session only. They bypass the allowlist but not the runner wiring.
     :returns: The runner subprocess environment.
     """
-    extra_names = {
-        name.strip()
-        for name in base_env.get(RUNNER_ENV_PASSTHROUGH_ENV_VAR, "").split(",")
-        if name.strip()
-    }
-    # Forward env vars that the providers config references via
-    # ``api_key_ref: env:VAR`` or ``api_key: $VAR``. Without this, a user
-    # who configures a gateway provider with a custom env var (e.g.
-    # ``api_key_ref: env:MY_TOKEN``) would need to manually add it to
-    # OMNIGENT_RUNNER_ENV_PASSTHROUGH — their credential resolves fine in
-    # the CLI/daemon but silently drops before reaching the runner subprocess.
-    from omnigent.errors import OmnigentError as _OmnigentError
-    from omnigent.onboarding.provider_config import (
-        load_config,
-        provider_credential_env_vars,
+    env = _build_runner_base_env(
+        base_env, inference_config=inference_config, session_env=session_env
     )
-
-    try:
-        config_env_vars = provider_credential_env_vars(load_config())
-    except (OSError, _OmnigentError):
-        config_env_vars = frozenset()
-    if inference_config is not None:
-        config_env_vars |= provider_credential_env_vars(
-            inference_config, include_dollar_key_refs=True
-        )
-    forwarded = HARNESS_CREDENTIAL_ENV_VARS | extra_names | config_env_vars
-    env = {
-        key: value
-        for key, value in base_env.items()
-        if key in _RUNNER_ENV_ALLOWLIST
-        or key.startswith(_RUNNER_ENV_ALLOWLIST_PREFIXES)
-        or key in forwarded
-    }
-    # Runners start in the session workspace, so resolve a relative override here.
-    if auth_status_file := env.get("OMNIGENT_MCP_AUTH_STATUS_FILE"):
-        env["OMNIGENT_MCP_AUTH_STATUS_FILE"] = str(Path(auth_status_file).expanduser().absolute())
-    if session_env:
-        env.update(session_env)
-        env[RUNNER_SESSION_ENV_NAMES_ENV_VAR] = ",".join(sorted(session_env))
     env["RUNNER_SERVER_URL"] = server_url
     env[RUNNER_ID_ENV_VAR] = runner_id
     env[RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR] = binding_token
@@ -2105,11 +2119,24 @@ class HostProcess:
             return self._launch_failed(
                 frame, self._credentials_rejected_error(), error_category=ErrorCategory.CONFIG
             )
-        # Refuse to spawn for a harness this machine can't actually run —
-        # otherwise the runner starts, the session looks alive, and the
-        # first turn dies confusingly inside the executor. ``None`` (an
-        # older server, or a session with no resolvable harness) skips the
-        # check so version skew fails open.
+        claude_preflight_enabled = IS_POSIX and native_terminal_name(frame.harness) == "claude"
+        session_env: dict[str, str] | None = None
+        preflight_env: dict[str, str] | None = None
+        if claude_preflight_enabled:
+            # Consume once so preflight and the runner use the same session values.
+            # Token acquisition and spawn remain after the availability check.
+            session_env = (
+                await asyncio.to_thread(
+                    consume_session_env_handoff, frame.session_id, frame.session_env_handoff_id
+                )
+                if frame.session_id
+                else {}
+            )
+            preflight_env = _build_runner_base_env(
+                os.environ, inference_config=frame.inference_config, session_env=session_env
+            )
+        # The host checks only facts independent of the final pane environment.
+        # Claude wrapper targets are checked during actual terminal startup.
         #
         # Off the loop: the check runs ``<cli> --version``, up to 10s on a hung
         # CLI, which inline would stall the keepalive pong and every other frame.
@@ -2120,7 +2147,21 @@ class HostProcess:
             and frame.inference_config is not None
             and (binding_for_harness(frame.inference_config, frame.harness) is not None)
         )
-        if has_binding:
+        workspace = Path(frame.workspace).expanduser()
+        from omnigent.host.harness_startup import configured_claude_launch_preflight
+
+        configured_launch = (
+            await asyncio.to_thread(
+                configured_claude_launch_preflight, workspace, environ=preflight_env
+            )
+            if claude_preflight_enabled
+            else None
+        )
+        if configured_launch is not None:
+            launch_refusal = configured_launch.status == "missing"
+            if configured_launch.status == "deferred":
+                _logger.debug("Configured Claude launch validation deferred to terminal startup")
+        elif has_binding:
             from omnigent.onboarding.harness_install import (
                 READINESS_CLI_PROBE_TIMEOUT_S,
                 missing_harness_cli,
@@ -2130,9 +2171,9 @@ class HostProcess:
             missing = await asyncio.to_thread(
                 missing_harness_cli, frame.harness, READINESS_CLI_PROBE_TIMEOUT_S
             )
-            harness_ready = missing is None
+            launch_refusal = missing is not None
         else:
-            harness_ready = frame.harness is None or await asyncio.to_thread(
+            launch_refusal = frame.harness is not None and not await asyncio.to_thread(
                 harness_is_configured, frame.harness
             )
         if frame.harness in {"pi", "pi-native"}:
@@ -2156,18 +2197,24 @@ class HostProcess:
                     return self._launch_failed(
                         frame, str(exc), error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE
                     )
-        if not harness_ready:
-            setup_hint = await asyncio.to_thread(harness_setup_hint, frame.harness)
+        if launch_refusal:
+            if configured_launch is not None:
+                setup_hint = (
+                    "restore the configured executable or update harness.claude-native.command"
+                )
+                reason = f" ({configured_launch.reason})" if configured_launch.reason else ""
+            else:
+                setup_hint = await asyncio.to_thread(harness_setup_hint, frame.harness)
+                reason = ""
             return self._launch_failed(
                 frame,
                 (
                     f"harness {frame.harness!r} is not configured on host "
-                    f"{self._identity.name!r} — {setup_hint}"
+                    f"{self._identity.name!r}{reason} — {setup_hint}"
                 ),
                 error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE,
             )
 
-        workspace = Path(frame.workspace).expanduser()
         workspace_recreated = False
         if frame.recovery and not workspace.is_dir():
             return self._launch_failed(
@@ -2217,13 +2264,14 @@ class HostProcess:
             self._current_auth_token,
             initialize=False,
         )
-        session_env = (
-            await asyncio.to_thread(
-                consume_session_env_handoff, frame.session_id, frame.session_env_handoff_id
+        if session_env is None:
+            session_env = (
+                await asyncio.to_thread(
+                    consume_session_env_handoff, frame.session_id, frame.session_env_handoff_id
+                )
+                if frame.session_id
+                else {}
             )
-            if frame.session_id
-            else {}
-        )
         env = _build_runner_env(
             os.environ,
             server_url=self._server_url,

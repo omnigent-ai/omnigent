@@ -36,7 +36,12 @@ from pathlib import Path
 
 import omnigent.onboarding.kimi_auth as _kimi_auth
 from omnigent._platform import IS_WINDOWS, resolve_cli_binary
-from omnigent.harness_aliases import HARNESS_ALIASES, NATIVE_HARNESSES, canonicalize_harness
+from omnigent.harness_aliases import (
+    HARNESS_ALIASES,
+    NATIVE_HARNESSES,
+    canonicalize_harness,
+    native_terminal_name,
+)
 from omnigent.harness_availability import (
     CODEX_CANONICAL_HARNESSES,
     HARNESS_BINARY_MISSING,
@@ -233,6 +238,13 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         ``False`` or a reason string otherwise.
     """
     canonical = _canonical_harness(harness)
+    if native_terminal_name(canonical) == "claude" and not IS_WINDOWS:
+        from omnigent.host.harness_startup import configured_claude_launch_preflight
+
+        configured = configured_claude_launch_preflight()
+        if configured is not None:
+            # Inner wrapper availability is checked when a session has its pane environment.
+            return configured.status != "missing"
     if IS_WINDOWS and canonical in NATIVE_HARNESSES:
         # Native harnesses require tmux/PTY, which the runner does not support on Windows.
         return False
@@ -937,6 +949,11 @@ def _cli_family_availability(canonical: str, install_key: str) -> HarnessAvailab
     binary_state = _binary_availability_reason(install_key)
     if binary_state is not True:
         return binary_state
+    return _cli_family_auth_availability(canonical, install_key)
+
+
+def _cli_family_auth_availability(canonical: str, install_key: str) -> HarnessAvailability:
+    """Assess credential sources after the selected launch command is available."""
     if install_key == OPENCODE_KEY:
         # OpenCode's built-in free models run without any provider sign-in.
         return True
@@ -967,6 +984,15 @@ def _cli_family_availability(canonical: str, install_key: str) -> HarnessAvailab
 
 def _harness_availability(canonical: str) -> HarnessAvailability:
     """Return picker-facing availability for one canonical harness spelling."""
+    if native_terminal_name(canonical) == "claude" and not IS_WINDOWS:
+        from omnigent.host.harness_startup import configured_claude_launch_preflight
+
+        configured = configured_claude_launch_preflight()
+        if configured is not None:
+            if configured.status == "missing":
+                return HARNESS_BINARY_MISSING
+            # A configured wrapper's inner launch is session- and pane-specific.
+            return _cli_family_auth_availability(canonical, ANTHROPIC_FAMILY)
     if IS_WINDOWS and canonical in NATIVE_HARNESSES:
         return False
     if _is_codex_family_harness(canonical):

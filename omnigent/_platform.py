@@ -32,14 +32,14 @@ _logger = logging.getLogger(__name__)
 # on ``PATH``. The host daemon snapshots ``PATH`` at spawn and never refreshes
 # it, so a CLI installed into an nvm/npm/homebrew bin dir that only interactive
 # shell init puts on ``PATH`` is invisible to ``shutil.which``.
-def _cli_fallback_dirs() -> tuple[Path, ...]:
+def _cli_fallback_dirs(home: Path | None = None) -> tuple[Path, ...]:
     """Return the global install dirs to probe when a CLI isn't on ``PATH``.
 
     Includes nvm's version-specific bin dirs (``~/.nvm/versions/node/*/bin``),
     where npm global installs land under nvm — the common driver of a CLI that
     a foreground shell sees but the daemon's frozen ``PATH`` doesn't.
     """
-    home = Path.home()
+    home = Path.home() if home is None else home
     dirs = [
         home / ".local" / "bin",
         Path("/usr/local/bin"),
@@ -75,6 +75,7 @@ def resolve_cli_binary(
     *,
     env_var: str | None = None,
     which: Callable[[str], str | None] | None = None,
+    fallback_home: Path | None = None,
 ) -> str | None:
     """Resolve a CLI binary that may live off the process ``PATH``.
 
@@ -91,6 +92,8 @@ def resolve_cli_binary(
     :param which: PATH-lookup hook, defaulting to :func:`shutil.which`. The
         native harness resolvers thread their own test seam through here; the
         fallback ladder always uses the real filesystem.
+    :param fallback_home: Home directory used by the fallback ladder, or
+        ``None`` to resolve it from the current process environment.
     :returns: An absolute path to the executable, or ``None``.
     """
     which = shutil.which if which is None else which
@@ -114,7 +117,10 @@ def resolve_cli_binary(
     on_path = which(name)
     if on_path is not None:
         return on_path
-    for directory in _cli_fallback_dirs():
+    fallback_dirs = (
+        _cli_fallback_dirs() if fallback_home is None else _cli_fallback_dirs(fallback_home)
+    )
+    for directory in fallback_dirs:
         candidate = directory / name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
