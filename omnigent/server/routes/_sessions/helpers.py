@@ -11499,8 +11499,46 @@ def _reject_reserved_cost_control_label_seed(labels: dict[str, str]) -> None:
         )
 
 
+def _reject_bridge_id_label_change(labels: dict[str, str], session_id: str | None) -> None:
+    """
+    Refuse a change to a native bridge-id label after its session was created.
+
+    Each names the local bridge a session's delete removes, so a later change could
+    point it at another session's. Claude's runner and ``/clear`` still point a
+    session's label back at one of its own bridges.
+
+    :param labels: The client-supplied label mapping.
+    :param session_id: The session being updated, e.g. ``"conv_abc123"``.
+    :raises OmnigentError: 400 when a bridge-id label would change otherwise.
+    """
+    from omnigent.harnesses.antigravity_native.bridge import (
+        ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+    )
+    from omnigent.harnesses.claude_native.bridge import BRIDGE_ID_LABEL_KEY, own_bridge_ids
+    from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
+    from omnigent.harnesses.opencode_native.bridge import OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY
+
+    bridge_id_keys = {
+        ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+        BRIDGE_ID_LABEL_KEY,
+        CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+        OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY,
+    }
+    for key in sorted(bridge_id_keys & labels.keys()):
+        if key == BRIDGE_ID_LABEL_KEY and session_id and labels[key] in own_bridge_ids(session_id):
+            continue
+        raise OmnigentError(
+            f"label {key!r} is set only when a session is created"
+            " and cannot be changed by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def _reject_server_reserved_label_seed(
-    labels: dict[str, str] | None, *, at_creation: bool = False
+    labels: dict[str, str] | None,
+    *,
+    at_creation: bool = False,
+    session_id: str | None = None,
 ) -> None:
     """
     Reject a client-supplied label map that touches server-internal keys.
@@ -11513,6 +11551,7 @@ def _reject_server_reserved_label_seed(
     :param at_creation: Whether a session is being created, when a continuation
         (a native ``/clear`` replacement) may carry its predecessor's browser-tool
         label.
+    :param session_id: The session an update targets, e.g. ``"conv_abc123"``.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
@@ -11626,16 +11665,8 @@ def _reject_server_reserved_label_seed(
             " and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
-    # Names the local Codex state a session's archive or delete removes, so it is fixed at
-    # creation: a later change could point it at another session's state.
-    from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
-
-    if not at_creation and CODEX_NATIVE_BRIDGE_ID_LABEL_KEY in labels:
-        raise OmnigentError(
-            f"label {CODEX_NATIVE_BRIDGE_ID_LABEL_KEY!r} is set only when a session is created"
-            " and cannot be changed by clients",
-            code=ErrorCode.INVALID_INPUT,
-        )
+    if not at_creation:
+        _reject_bridge_id_label_change(labels, session_id)
     # The archive timestamp is stamped by the server on the archive transition
     # only; a client write would forge the retention clock, including on shared
     # sessions the caller does not own.

@@ -1834,6 +1834,31 @@ def bridge_dir_for_conversation_id(conversation_id: str) -> Path:
     return bridge_dir_for_bridge_id(conversation_id)
 
 
+def own_bridge_ids(session_id: str) -> tuple[str, str]:
+    """The bridge ids that name *session_id*'s own bridge dirs.
+
+    Its id, and the isolated ``-cleared`` id a session superseded by ``/clear`` resumes in.
+
+    :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
+    """
+    return session_id, f"{session_id}-cleared"
+
+
+def bridge_serves_session(bridge_dir: Path, session_id: str) -> bool:
+    """Whether *bridge_dir* is *session_id*'s own Claude bridge, so removing it harms no other.
+
+    Its ``bridge.json`` names the active session, which moves to the replacement on a
+    ``/clear`` or ``/fork`` (see :func:`native_bridge_common.bridge_serves_session`).
+    """
+    return native_bridge_common.bridge_serves_session(
+        bridge_dir,
+        session_id,
+        record=_CONFIG_FILE,
+        session_keys=("active_session_id", "conversation_id"),
+        own_dirs=tuple(bridge_dir_for_bridge_id(own) for own in own_bridge_ids(session_id)),
+    )
+
+
 def _approval_wait_digest(session_id: str) -> str:
     """
     Return the filename stem shared by every marker for one session.

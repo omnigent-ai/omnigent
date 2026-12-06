@@ -10447,7 +10447,8 @@ async def _delete_native_bridge_dirs(
     the per-target ``FileNotFoundError`` swallow makes wrong-harness / already-gone
     cases a no-op, while other ``OSError``s are logged at debug rather than hidden.
     Antigravity/claude/codex/opencode bridge ids can be rotated via a session
-    label, so resolve those too (falling back to *session_id*, the un-rotated key);
+    label, so resolve those too (falling back to *session_id*, the un-rotated key),
+    removing one only while its own record names this session;
     the remaining families key purely on *session_id*.
 
     :param server_client: Omnigent server client used to resolve rotated bridge
@@ -10460,11 +10461,17 @@ async def _delete_native_bridge_dirs(
     from omnigent.harnesses.antigravity_native.bridge import (
         bridge_dir_for_bridge_id as antigravity_bridge_dir,
     )
+    from omnigent.harnesses.antigravity_native.bridge import (
+        bridge_serves_session as antigravity_bridge_serves_session,
+    )
     from omnigent.harnesses.claude_native.bridge import (
         BRIDGE_ID_LABEL_KEY,
     )
     from omnigent.harnesses.claude_native.bridge import (
         bridge_dir_for_bridge_id as claude_bridge_dir,
+    )
+    from omnigent.harnesses.claude_native.bridge import (
+        bridge_serves_session as claude_bridge_serves_session,
     )
     from omnigent.harnesses.codex_native.bridge import (
         CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
@@ -10496,6 +10503,9 @@ async def _delete_native_bridge_dirs(
     from omnigent.harnesses.opencode_native.bridge import (
         bridge_dir_for_bridge_id as opencode_bridge_dir,
     )
+    from omnigent.harnesses.opencode_native.bridge import (
+        bridge_serves_session as opencode_bridge_serves_session,
+    )
     from omnigent.harnesses.pi_native.bridge import (
         bridge_dir_for_session_id as pi_bridge_dir,
     )
@@ -10511,28 +10521,33 @@ async def _delete_native_bridge_dirs(
             session_id=session_id,
         )
 
+    # A label-keyed bridge is removed only while it still serves this session: a
+    # ``/clear`` replacement keeps using its predecessor's, and a label could name another's.
+    labelled = (
+        (
+            ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+            antigravity_bridge_dir,
+            antigravity_bridge_serves_session,
+        ),
+        (BRIDGE_ID_LABEL_KEY, claude_bridge_dir, claude_bridge_serves_session),
+        (CODEX_NATIVE_BRIDGE_ID_LABEL_KEY, codex_bridge_dir, codex_bridge_serves_session),
+        (OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY, opencode_bridge_dir, opencode_bridge_serves_session),
+    )
     targets = {
-        antigravity_bridge_dir(labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
-        antigravity_bridge_dir(session_id),
-        claude_bridge_dir(labels.get(BRIDGE_ID_LABEL_KEY) or session_id),
-        claude_bridge_dir(session_id),
-        # Only a Codex bridge still serving this session: a ``/clear`` replacement
-        # keeps using its predecessor's, and a label could name another session's.
         *(
             directory
+            for label_key, bridge_dir, serves_session in labelled
             for directory in {
-                codex_bridge_dir(labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
-                codex_bridge_dir(session_id),
+                bridge_dir(labels.get(label_key) or session_id),
+                bridge_dir(session_id),
             }
-            if codex_bridge_serves_session(directory, session_id)
+            if serves_session(directory, session_id)
         ),
         cursor_bridge_dir(session_id),
         goose_bridge_dir(session_id),
         hermes_bridge_dir(session_id),
         kimi_bridge_dir(session_id),
         kiro_bridge_dir(session_id),
-        opencode_bridge_dir(labels.get(OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
-        opencode_bridge_dir(session_id),
         pi_bridge_dir(session_id),
         qwen_bridge_dir(session_id),
     }

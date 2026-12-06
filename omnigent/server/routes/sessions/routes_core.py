@@ -4168,7 +4168,7 @@ def register_core_routes(
                     code=ErrorCode.FORBIDDEN,
                 )
         if body.labels:
-            _reject_server_reserved_label_seed(body.labels)
+            _reject_server_reserved_label_seed(body.labels, session_id=session_id)
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.

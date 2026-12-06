@@ -1190,8 +1190,11 @@ async def test_a_new_session_cannot_claim_to_be_a_rolled_over_lead(
         # A rolled-over Lead's links: the web locks a session with a successor.
         "omnigent.project.successor_session",
         "omnigent.project.predecessor_session",
-        # Names the Codex state archiving or deleting this session removes.
+        # Name the native bridge archiving or deleting this session removes.
         "omnigent.codex_native.bridge_id",
+        "omnigent.claude_native.bridge_id",
+        "omnigent.opencode_native.bridge_id",
+        "omnigent.antigravity_native.bridge_id",
     ],
 )
 async def test_patch_rejects_forged_server_owned_labels(
@@ -1206,3 +1209,19 @@ async def test_patch_rejects_forged_server_owned_labels(
     conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert conv is not None
     assert label_key not in conv.labels
+
+
+async def test_patch_points_a_claude_session_back_at_its_own_bridge(
+    client: httpx.AsyncClient, session_id: str, db_uri: str
+) -> None:
+    """The runner and ``/clear`` re-key a Claude session onto its own bridges after creation."""
+    from omnigent.harnesses.claude_native.bridge import BRIDGE_ID_LABEL_KEY
+
+    for own_bridge_id in (f"{session_id}-cleared", session_id):
+        response = await client.patch(
+            f"/v1/sessions/{session_id}", json={"labels": {BRIDGE_ID_LABEL_KEY: own_bridge_id}}
+        )
+        assert response.status_code == 200, response.text
+        conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+        assert conv is not None
+        assert conv.labels[BRIDGE_ID_LABEL_KEY] == own_bridge_id

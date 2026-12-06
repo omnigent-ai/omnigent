@@ -154,7 +154,8 @@ async def test_cleanup_resources_removes_native_bridge_dir(
     # Materialize the token-bearing dir the harness would have left behind.
     if bridge_present:
         bridge_dir.mkdir(parents=True, exist_ok=True)
-        (bridge_dir / "bridge.json").write_text("{}")
+        # As a Claude bridge's config names the session it serves.
+        (bridge_dir / "bridge.json").write_text(json.dumps({"active_session_id": session_id}))
     cached = materialize_attachment(
         {
             "type": "input_file",
@@ -468,35 +469,89 @@ async def test_delete_session_bounds_the_wait_on_a_slow_init_unwind(
                 await create_request
 
 
-async def test_delete_session_keeps_codex_state_a_tampered_label_names(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A session's bridge id label can't make its teardown delete another session's state."""
+def _serve_codex_bridge(directory: Path, session_id: str) -> str:
     from omnigent.harnesses.codex_native.bridge import (
         CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
         CodexNativeBridgeState,
         write_bridge_state,
     )
+
+    (directory / "codex-home").mkdir(parents=True)
+    write_bridge_state(
+        directory,
+        CodexNativeBridgeState(
+            session_id=session_id,
+            socket_path="ws://127.0.0.1:1",
+            thread_id="thread",
+            codex_home=str(directory / "codex-home"),
+        ),
+    )
+    return CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
+
+
+def _serve_claude_bridge(directory: Path, session_id: str) -> str:
+    from omnigent.harnesses.claude_native.bridge import BRIDGE_ID_LABEL_KEY
+
+    assert prepare_bridge_dir(session_id, workspace=directory) == directory
+    return BRIDGE_ID_LABEL_KEY
+
+
+def _serve_opencode_bridge(directory: Path, session_id: str) -> str:
+    from omnigent.harnesses.opencode_native.bridge import (
+        OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY,
+        OpenCodeNativeBridgeState,
+        write_bridge_state,
+    )
+
+    directory.mkdir(parents=True)
+    write_bridge_state(
+        directory,
+        OpenCodeNativeBridgeState(
+            session_id=session_id, server_base_url="http://127.0.0.1:1", opencode_session_id="ses"
+        ),
+    )
+    return OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY
+
+
+def _serve_antigravity_bridge(directory: Path, session_id: str) -> str:
+    from omnigent.harnesses.antigravity_native.bridge import (
+        ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+        AntigravityNativeBridgeState,
+        write_bridge_state,
+    )
+
+    directory.mkdir(parents=True)
+    write_bridge_state(
+        directory, AntigravityNativeBridgeState(session_id=session_id, conversation_id="cascade")
+    )
+    return ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY
+
+
+# Each label-keyed family's bridge, recorded as serving a session by its own writer.
+_SERVE_LABELLED_BRIDGE: dict[str, Callable[[Path, str], str]] = {
+    "antigravity": _serve_antigravity_bridge,
+    "claude": _serve_claude_bridge,
+    "codex": _serve_codex_bridge,
+    "opencode": _serve_opencode_bridge,
+}
+
+
+@pytest.mark.parametrize("family", sorted(_SERVE_LABELLED_BRIDGE))
+async def test_delete_session_keeps_the_bridge_a_tampered_label_names(
+    monkeypatch: pytest.MonkeyPatch, family: str
+) -> None:
+    """A session's bridge id label can't make its teardown delete another session's bridge."""
     from omnigent.runner.native import orchestration
 
     victim_id = f"conv_{uuid.uuid4().hex}"
     attacker_id = f"conv_{uuid.uuid4().hex}"
-    victim = codex_bridge_dir(victim_id)
-    own = codex_bridge_dir(attacker_id)
-    for directory, serving in ((victim, victim_id), (own, attacker_id)):
-        (directory / "codex-home").mkdir(parents=True)
-        write_bridge_state(
-            directory,
-            CodexNativeBridgeState(
-                session_id=serving,
-                socket_path="ws://127.0.0.1:1",
-                thread_id="thread",
-                codex_home=str(directory / "codex-home"),
-            ),
-        )
+    victim = BRIDGE_DIR_RESOLVERS[family](victim_id)
+    own = BRIDGE_DIR_RESOLVERS[family](attacker_id)
+    label_key = _SERVE_LABELLED_BRIDGE[family](victim, victim_id)
+    _SERVE_LABELLED_BRIDGE[family](own, attacker_id)
 
     async def labels(**_kwargs: object) -> dict[str, str]:
-        return {CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: victim_id}
+        return {label_key: victim_id}
 
     monkeypatch.setattr(orchestration, "_session_labels_for_runner_spawn", labels)
     try:

@@ -387,6 +387,20 @@ def prune_orphaned_bridge_dirs() -> int:
     return native_bridge_common.prune_orphaned_dirs(bridge_root())
 
 
+def bridge_serves_session(bridge_dir: Path, session_id: str) -> bool:
+    """Whether *bridge_dir* holds *session_id*'s own opencode state, so removing it harms no other.
+
+    Its ``state.json`` names the session bound to it (see
+    :func:`native_bridge_common.bridge_serves_session`).
+    """
+    return native_bridge_common.bridge_serves_session(
+        bridge_dir,
+        session_id,
+        record=_STATE_FILE,
+        own_dirs=(bridge_dir_for_bridge_id(session_id),),
+    )
+
+
 def write_relay_bridge_config(bridge_dir: Path) -> None:
     """
     Write a minimal ``bridge.json`` so the shared ``serve-mcp`` can boot.

@@ -284,6 +284,20 @@ def prune_orphaned_bridge_dirs() -> int:
     )
 
 
+def bridge_serves_session(bridge_dir: Path, session_id: str) -> bool:
+    """Whether *bridge_dir* holds *session_id*'s own agy state, so removing it harms no other.
+
+    Its ``state.json`` names the session bound to it, rewritten on a ``/clear`` (see
+    :func:`native_bridge_common.bridge_serves_session`).
+    """
+    return native_bridge_common.bridge_serves_session(
+        bridge_dir,
+        session_id,
+        record=_STATE_FILE,
+        own_dirs=(bridge_dir_for_bridge_id(session_id),),
+    )
+
+
 def _agy_orphan_retention_expired(bridge_dir: Path) -> bool:
     """Return whether a dead-owner agy bridge has been inactive for 7 days."""
     activity_cutoff = time.time() - _ORPHAN_RETENTION_SECONDS

@@ -301,16 +301,14 @@ def prune_orphaned_bridge_dirs() -> int:
 def bridge_serves_session(bridge_dir: Path, session_id: str) -> bool:
     """Whether *bridge_dir* holds *session_id*'s own Codex state, so removing it harms no other.
 
-    The bridge's state names the session that last ran in it: after a ``/clear`` that is
-    the replacement session, which keeps using its predecessor's bridge. Without readable
-    state, only the session's own default dir counts, so a bridge id label pointing at
-    another session's dir never names it.
+    Its ``state.json`` names the session that last ran in it (see
+    :func:`native_bridge_common.bridge_serves_session`).
     """
-    result = read_bridge_state_result(bridge_dir)
-    if result.state is not None:
-        return result.state.session_id == session_id
-    return (
-        result.status == "missing" and bridge_dir.name == bridge_dir_for_bridge_id(session_id).name
+    return native_bridge_common.bridge_serves_session(
+        bridge_dir,
+        session_id,
+        record=_STATE_FILE,
+        own_dirs=(bridge_dir_for_bridge_id(session_id),),
     )
 
 

@@ -28,10 +28,11 @@ from __future__ import annotations
 import contextlib
 import functools
 import importlib
+import json
 import logging
 import os
 import shutil
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -105,6 +106,40 @@ def write_owner_pid_marker(bridge_dir: Path) -> None:
     """
     with contextlib.suppress(OSError):
         owner_claim.write_owner_claim(bridge_dir, filename=OWNER_PID_FILENAME)
+
+
+def bridge_serves_session(
+    bridge_dir: Path,
+    session_id: str,
+    *,
+    record: str,
+    session_keys: Sequence[str] = ("session_id",),
+    own_dirs: Collection[Path],
+) -> bool:
+    """Whether *bridge_dir*'s own record names *session_id*, so removing it harms no other.
+
+    A session's bridge id label can name any session's dir, and after a ``/clear`` the
+    replacement session keeps using its predecessor's. Without a record, only the
+    session's own dirs count; an unreadable record is kept.
+
+    :param bridge_dir: Bridge dir a session's teardown would remove.
+    :param session_id: The session being torn down, e.g. ``"conv_abc123"``.
+    :param record: The bridge's JSON record file, e.g. ``"state.json"``.
+    :param session_keys: Record fields naming the serving session; the first set wins.
+    :param own_dirs: The dirs the session's own id keys.
+    """
+    try:
+        raw = json.loads((bridge_dir / record).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return bridge_dir.name in {directory.name for directory in own_dirs}
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    serving = next(
+        (raw[key] for key in session_keys if isinstance(raw.get(key), str) and raw[key]), None
+    )
+    return serving == session_id
 
 
 def prune_orphaned_dirs(
