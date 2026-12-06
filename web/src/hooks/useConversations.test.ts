@@ -3850,6 +3850,114 @@ describe("useMoveToProject", () => {
     expect(queryClient.getQueryData(createdTargetKey)).toEqual(createdTarget);
   });
 
+  it.each([
+    { mover: "head", succeeds: true },
+    { mover: "head", succeeds: false },
+    { mover: "sibling", succeeds: false },
+  ])(
+    "moves a cached family only through its representative (mover: $mover, PATCH succeeds: $succeeds)",
+    async ({ mover, succeeds }) => {
+      // The server files the whole family with its representative and rejects other
+      // members' moves, so an unfiled member would render in Sessions and the folder at once.
+      const family = { id: "nest", representative_id: "head", pinned: false };
+      const head = conversation({ id: "head", family });
+      const sibling = conversation({ id: "sibling", family });
+      const unrelated = conversation({ id: "unrelated" });
+      let settlePatch!: (response: Response) => void;
+      fetchMock.mockReset();
+      fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+        init?.method === "PATCH"
+          ? new Promise<Response>((resolve) => {
+              settlePatch = resolve;
+            })
+          : Promise.resolve(mockResponse({ object: "list", data: [{ id: "p_new", name: "New" }] })),
+      );
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      queryClient.setQueryData(["projects"], [{ id: "p_new", name: "New" }]);
+      const windowKey = ["conversations", "", false];
+      const original = infinitePage([head, sibling, unrelated]);
+      queryClient.setQueryData(windowKey, original);
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(() => useMoveToProject(), { wrapper });
+
+      result.current.mutate({ id: mover, project: "New" });
+      await waitFor(() =>
+        expect(fetchMock).toHaveBeenCalledWith(
+          `/v1/sessions/${mover}`,
+          expect.objectContaining({ method: "PATCH" }),
+        ),
+      );
+      const projectIds = () =>
+        queryClient
+          .getQueryData<ConversationsInfiniteData>(windowKey)!
+          .pages[0].data.map((row) => row.project_id ?? null);
+      const movedTo = mover === "head" ? "p_new" : null;
+      expect(projectIds()).toEqual([movedTo, movedTo, null]);
+      expect(withMoveTombstone(sibling).project_id ?? null).toBe(movedTo);
+
+      if (succeeds) {
+        settlePatch(mockResponse({ ...head, project_id: "p_new" }));
+        await waitFor(() => expect(result.current.isSuccess).toBe(true));
+        await waitFor(() => expect(withMoveTombstone(sibling)).toEqual(sibling));
+        expect(withMoveTombstone(head)).toEqual(head);
+        expect(projectIds()).toEqual(["p_new", "p_new", null]);
+      } else {
+        settlePatch(mockResponse({}, { ok: false, status: 409 }));
+        await waitFor(() => expect(result.current.isError).toBe(true));
+        expect(queryClient.getQueryData(windowKey)).toEqual(original);
+        expect(withMoveTombstone(head)).toEqual(head);
+        expect(withMoveTombstone(sibling)).toEqual(sibling);
+      }
+    },
+  );
+
+  it("keeps a newer family move when an earlier one fails", async () => {
+    const family = { id: "nest", representative_id: "head", pinned: false };
+    const head = conversation({ id: "head", family });
+    const sibling = conversation({ id: "sibling", family });
+    const projects = [
+      { id: "p_a", name: "A" },
+      { id: "p_b", name: "B" },
+    ];
+    const settlePatches: ((response: Response) => void)[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+      init?.method === "PATCH"
+        ? new Promise<Response>((resolve) => {
+            settlePatches.push(resolve);
+          })
+        : Promise.resolve(mockResponse({ object: "list", data: projects })),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    queryClient.setQueryData(["projects"], projects);
+    const windowKey = ["conversations", "", false];
+    queryClient.setQueryData(windowKey, infinitePage([head, sibling]));
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useMoveToProject(), { wrapper });
+    const projectIds = () =>
+      queryClient
+        .getQueryData<ConversationsInfiniteData>(windowKey)!
+        .pages[0].data.map((row) => row.project_id ?? null);
+
+    const firstMove = result.current
+      .mutateAsync({ id: "head", project: "A" })
+      .catch(() => "failed");
+    await waitFor(() => expect(settlePatches).toHaveLength(1));
+    result.current.mutate({ id: "head", project: "B" });
+    await waitFor(() => expect(settlePatches).toHaveLength(2));
+    settlePatches[1](mockResponse({ ...head, project_id: "p_b" }));
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    await waitFor(() => expect(withMoveTombstone(sibling)).toEqual(sibling));
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    settlePatches[0](mockResponse({}, { ok: false, status: 500 }));
+
+    await expect(firstMove).resolves.toBe("failed");
+    expect(projectIds()).toEqual(["p_b", "p_b"]);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["conversations"] });
+  });
+
   describe("while the PATCH is in flight", () => {
     const projects = [
       { id: "p_old", name: "Old" },
