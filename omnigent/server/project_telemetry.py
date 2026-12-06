@@ -38,6 +38,7 @@ from omnigent.server.project_status import (
     MemberKey,
     StatusPeriod,
 )
+from omnigent.stores.conversation_store import FAMILY_LEFT_LABEL_KEY, is_family_worker
 from omnigent.util.uuid import uuid_to_bytes
 
 if TYPE_CHECKING:
@@ -48,6 +49,8 @@ if TYPE_CHECKING:
 SessionKind = Literal["personal", "lead", "role", "side_chat", "worker", "sub_agent"]
 #: A ticket in a working stage with no activity for this long counts as stalled.
 STALLED_AFTER_SECONDS = 3 * 86_400
+# Labels that decide a session's kind besides its family and root.
+_KIND_LABEL_KEYS = (PROJECT_IDENTITY_LABEL_KEY, FAMILY_LEFT_LABEL_KEY)
 #: An edit this long after a role's creation counts as adapting it.
 ROLE_EDIT_GRACE_SECONDS = 60
 
@@ -119,7 +122,7 @@ def classify_session(
         return "lead"
     if labels.get(PROJECT_IDENTITY_LABEL_KEY):
         return "role"
-    if family_id is not None and family_id != session_id:
+    if is_family_worker(session_id, family_id, labels):
         return "worker"
     return "personal"
 
@@ -373,17 +376,19 @@ class ProjectTelemetryReader:
                     )
                 )
             }
-            identity_labels = dict(
-                session.execute(
-                    select(SqlConversationLabel.conversation_id, SqlConversationLabel.value).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id.in_(ids),
-                        SqlConversationLabel.key == PROJECT_IDENTITY_LABEL_KEY,
-                    )
+            kind_labels: dict[str, dict[str, str]] = {}
+            for conversation_id, key, value in session.execute(
+                select(
+                    SqlConversationLabel.conversation_id,
+                    SqlConversationLabel.key,
+                    SqlConversationLabel.value,
+                ).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(ids),
+                    SqlConversationLabel.key.in_(_KIND_LABEL_KEYS),
                 )
-                .tuples()
-                .all()
-            )
+            ).tuples():
+                kind_labels.setdefault(conversation_id, {})[key] = value
         owners = self._owners(ids)
         kinds: dict[str, SessionKind] = {}
         parents: dict[str, str] = {}
@@ -391,13 +396,12 @@ class ProjectTelemetryReader:
             row = conversations.get(session_id)
             if row is None:
                 continue
-            labels = (
-                {PROJECT_IDENTITY_LABEL_KEY: identity_labels[session_id]}
-                if session_id in identity_labels
-                else {}
-            )
             kinds[session_id] = classify_session(
-                project, session_id, root_id=row[2], family_id=family_id, labels=labels
+                project,
+                session_id,
+                root_id=row[2],
+                family_id=family_id,
+                labels=kind_labels.get(session_id, {}),
             )
             if side_chat_parent_id:
                 parents[session_id] = side_chat_parent_id

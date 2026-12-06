@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.entities.project_routing import LEAD_IDENTITY_ID, LEAD_NAME, lead_present
+from omnigent.stores.conversation_store import is_family_worker
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
@@ -131,7 +132,7 @@ def member_key_for_session(
     identity_id = (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
     if identity_id:
         return identity_member_key(identity_id)
-    if session.family_id is not None and session.family_id != session.id:
+    if is_family_worker(session.id, session.family_id, session.labels or {}):
         return WORKERS_MEMBER_KEY
     return user_member_key(owner_user_id or project.user_id)
 

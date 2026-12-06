@@ -1379,7 +1379,10 @@ its discoverability.
 - Family membership is owner-only navigation context, not a sharing grant.
   Siblings start private even if the source has readers. Edit-shared sources
   cannot create siblings. Shared viewers see flat rows.
-- Families are bounded to 100 retained members, including archived members.
+- Families are bounded to 100 members, including archived members. When a new
+  member needs a slot, the longest-archived members leave the family. They stay
+  archived and aren't deleted, so links to them keep working. The original
+  session never leaves.
   Use the row chevron to **Collapse session family** or **Expand session family**.
 - Nested creation and same-sandbox fork selection are enabled by default.
   Set `OMNIGENT_FEATURES=-sibling_sessions` to disable them and reload the UI.

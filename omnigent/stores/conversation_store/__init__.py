@@ -224,11 +224,27 @@ AGENT_CREATED_VISIBLE_LABEL_KEYS = (
 )
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
 MAX_SESSION_FAMILY_MEMBERS = 100
+# Server-owned: the family an archived member left to make room for a new one.
+FAMILY_LEFT_LABEL_KEY = "omnigent.family_left"
 
 
 def family_pinned_label_key(user_id: str | None) -> str:
     """Derive the caller's family pin key within the label column's length limit."""
     return _scoped_pin_key(FAMILY_PIN_LABEL_PREFIX, user_id)
+
+
+def is_family_worker(session_id: str, family_id: str | None, labels: Mapping[str, str]) -> bool:
+    """A family member other than its original session, or one that left a family for room."""
+    if family_id is not None:
+        return family_id != session_id
+    return FAMILY_LEFT_LABEL_KEY in labels
+
+
+def follows_family_destinations(conversation: Conversation) -> bool:
+    """Whether the sibling destination policy binds *conversation*, including after it left."""
+    return conversation.family_id is not None or FAMILY_LEFT_LABEL_KEY in (
+        conversation.labels or {}
+    )
 
 
 # Labels that must NOT cross into a new session context — deliberately
@@ -294,6 +310,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
+    # Forks start outside any family.
+    FAMILY_LEFT_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.
@@ -1714,7 +1732,11 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     def add_new_sibling(self, source_id: str, session_id: str, *, user_id: str | None) -> None:
-        """Assign a freshly created session to its source's family before launch."""
+        """Assign a freshly created session to its source's family before launch.
+
+        A full family makes room by moving out its members archived longest ago,
+        never its original session; with none to move, it refuses the session.
+        """
         raise NotImplementedError
 
     def get_session_family(self, session_id: str) -> list[Conversation]:

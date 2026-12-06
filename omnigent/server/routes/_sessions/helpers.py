@@ -11535,6 +11535,7 @@ def _reject_server_reserved_label_seed(
     from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
+        FAMILY_LEFT_LABEL_KEY,
         FAMILY_PIN_LABEL_PREFIX,
         LEAD_PREDECESSOR_LABEL_KEY,
         LEAD_SUCCESSOR_LABEL_KEY,
@@ -11568,6 +11569,8 @@ def _reject_server_reserved_label_seed(
         # Launches from a session carrying it are shared with that automation's grantees.
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
+        # Keeps a session that left its family under the family's host policy.
+        FAMILY_LEFT_LABEL_KEY,
         # Selects a persona that the project owner wrote for a role.
         PROJECT_IDENTITY_LABEL_KEY,
         # Lets a session reply in one Slack thread.

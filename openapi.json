@@ -13666,10 +13666,50 @@
         "type": "object"
       },
       "SessionFamily": {
+        "description": "The sibling family a session belongs to.",
         "properties": {
+          "archived_count": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How many of them are archived. When a new member would pass `member_limit`, the ones archived longest ago leave the family to make room; they aren't deleted.",
+            "title": "Archived Count"
+          },
           "id": {
             "title": "Id",
             "type": "string"
+          },
+          "member_count": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sessions in the family now, archived ones included.",
+            "title": "Member Count"
+          },
+          "member_limit": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most sessions a family holds.",
+            "title": "Member Limit"
           },
           "pinned": {
             "default": false,

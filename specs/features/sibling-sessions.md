@@ -85,7 +85,11 @@ forks start standalone. Per-user family pins retain their server-owned labels,
 which generic label writers cannot change and forks do not inherit.
 
 A family supports up to 100 retained members, including archived members. This
-bounds hydration and family-wide mutations. A persistent preference row keyed by
+bounds hydration and family-wide mutations. When admission would pass the bound,
+the members archived longest ago, never the original session, leave the family in
+the admission transaction. Each keeps a server-owned `omnigent.family_left` label
+naming the family, so it still counts as a worker and stays under the destination
+policy; forks drop the label. With nothing archived to move, admission fails. A persistent preference row keyed by
 family ID serializes member admission, project moves and family pins across
 replicas, even after the original member is deleted. Existing metadata and
 profile-label transactions support both single and split database deployments.

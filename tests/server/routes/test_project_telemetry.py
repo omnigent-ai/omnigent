@@ -26,6 +26,7 @@ from omnigent.server.project_telemetry import (
     review_rounds_and_stalled,
     visible_people,
 )
+from omnigent.stores.conversation_store import FAMILY_LEFT_LABEL_KEY
 from tests.server.routes.test_projects_crud import (  # noqa: F401 - pytest fixtures
     _as_user,
     multi_user_app,
@@ -52,6 +53,7 @@ def test_sessions_are_classified() -> None:
     assert kind("lead") == kind("old") == "lead"
     assert kind("r", labels={PROJECT_IDENTITY_LABEL_KEY: "pm"}) == "role"
     assert kind("w", family="lead") == "worker"
+    assert kind("left", labels={FAMILY_LEFT_LABEL_KEY: "lead"}) == "worker"
     assert kind("sub", root="lead") == "sub_agent"
     assert kind("mine", family="mine") == "personal"
 

@@ -10746,22 +10746,64 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cleanup_failed", [False, True])
-async def test_family_limit_counts_archived_members_and_cleans_up_rejected_creation(
-    conversation_store, monkeypatch, cleanup_failed, caplog
+@pytest.mark.parametrize(
+    "split_database,cleanup_failed", [(False, False), (True, False), (False, True)]
+)
+async def test_full_family_moves_out_its_oldest_archived_members_then_refuses(
+    conversation_store, tmp_path, monkeypatch, split_database, cleanup_failed, caplog
 ):
     from omnigent.errors import OmnigentError
-    from omnigent.server.session_families import complete_sibling_creation
-    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+    from omnigent.server.session_families import complete_sibling_creation, project_families
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        FAMILY_LEFT_LABEL_KEY,
+        FAMILY_PIN_LABEL_PREFIX,
+        MAX_SESSION_FAMILY_MEMBERS,
+        follows_family_destinations,
+        is_family_worker,
+    )
+    from omnigent.stores.conversation_store.sqlalchemy_store import FAMILY_FULL_MESSAGE
 
-    store = conversation_store
+    store = (
+        SqlAlchemyConversationStore(
+            f"sqlite:///{tmp_path / 'metadata.db'}", f"sqlite:///{tmp_path / 'messages.db'}"
+        )
+        if split_database
+        else conversation_store
+    )
     source = store.create_conversation()
+    members = []
     for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
-        member = store.create_conversation()
-        store.add_new_sibling(source.id, member.id, user_id="alice")
+        members.append(store.create_conversation())
+        store.add_new_sibling(source.id, members[-1].id, user_id="alice")
+    store.set_family_pin(source.id, "123", user_id="alice")
+    # Archived out of id order: the one archived longest ago leaves first.
+    archived_in_order = [members[7], members[9], members[5]]
+    for archived_at, member in enumerate(archived_in_order, start=100):
         store.update_conversation(member.id, archived=True)
-    retained = {member.id for member in store.get_session_family(source.id)}
-    assert len(retained) == MAX_SESSION_FAMILY_MEMBERS
+        store.set_labels(member.id, {ARCHIVED_AT_LABEL_KEY: str(archived_at)})
+
+    for leaving in archived_in_order:
+        admitted = store.create_conversation()
+        await complete_sibling_creation(store, members[0].id, admitted.id, user_id="alice")
+        family = {member.id for member in store.get_session_family(source.id)}
+        assert len(family) == MAX_SESSION_FAMILY_MEMBERS
+        assert admitted.id in family and leaving.id not in family
+        left = store.get_conversation(leaving.id)
+        assert left.archived and left.family_id is None
+        assert left.labels[FAMILY_LEFT_LABEL_KEY] == source.id
+        assert not any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in left.labels)
+        assert is_family_worker(left.id, left.family_id, left.labels)
+        assert follows_family_destinations(left)
+        assert FAMILY_LEFT_LABEL_KEY not in store.fork_conversation(left.id).labels
+    _, families = project_families(store, None, [store.get_conversation(source.id)], "alice")
+    assert families[source.id].model_dump(include={"member_count", "archived_count"}) == {
+        "member_count": MAX_SESSION_FAMILY_MEMBERS,
+        "archived_count": 0,
+    }
+
+    # Only the original session is archived now, and it never leaves.
+    store.update_conversation(source.id, archived=True)
     rejected = store.create_conversation()
     if cleanup_failed:
 
@@ -10770,14 +10812,14 @@ async def test_family_limit_counts_archived_members_and_cleans_up_rejected_creat
             raise RuntimeError("cleanup database unavailable")
 
         monkeypatch.setattr(store, "delete_conversation", fail_cleanup)
-    with pytest.raises(OmnigentError, match=f"up to {MAX_SESSION_FAMILY_MEMBERS}"):
-        await complete_sibling_creation(store, source.id, rejected.id, user_id="alice")
+    with pytest.raises(OmnigentError, match=re.escape(FAMILY_FULL_MESSAGE)):
+        await complete_sibling_creation(store, members[0].id, rejected.id, user_id="alice")
     if cleanup_failed:
         assert "Failed to discard rejected sibling" in caplog.text
         assert store.get_conversation(rejected.id).family_id is None
     else:
         assert store.get_conversation(rejected.id) is None
-    assert {member.id for member in store.get_session_family(source.id)} == retained
+    assert source.id in {member.id for member in store.get_session_family(members[0].id)}
 
 
 @pytest.mark.parametrize(

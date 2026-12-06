@@ -2362,11 +2362,24 @@ class BackgroundTaskInfo(BaseModel):
 
 
 class SessionFamily(BaseModel):
+    """
+    The sibling family a session belongs to.
+
+    :param member_count: Sessions in the family now, archived ones included.
+    :param archived_count: How many of them are archived. When a new member
+        would pass ``member_limit``, the ones archived longest ago leave the
+        family to make room; they aren't deleted.
+    :param member_limit: The most sessions a family holds.
+    """
+
     id: str
     representative_id: str | None
     representative_title: str | None = None
     pinned: bool = False
     pinned_at: str | None = None
+    member_count: int | None = None
+    archived_count: int | None = None
+    member_limit: int | None = None
 
 
 class QueueClassStats(BaseModel):

@@ -16,6 +16,7 @@ from omnigent.server.schemas import SessionFamily
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.server.sharing_settings import SiblingSessionDestinations
 from omnigent.stores.conversation_store import (
+    MAX_SESSION_FAMILY_MEMBERS,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationStore,
@@ -176,6 +177,9 @@ def project_families(
             representative_title=representative.title if representative else None,
             pinned=pin_key in item.labels,
             pinned_at=item.labels.get(pin_key),
+            member_count=len(members),
+            archived_count=sum(member.archived for member in members),
+            member_limit=MAX_SESSION_FAMILY_MEMBERS,
         )
         for member in owned:
             families[member.id] = info

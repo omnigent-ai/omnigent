@@ -322,6 +322,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
+    follows_family_destinations,
     pinned_label_key,
     runner_seen_is_fresh,
 )
@@ -4570,7 +4571,7 @@ def register_core_routes(
                     )
                 try:
                     if (
-                        conv.family_id is not None
+                        follows_family_destinations(conv)
                         and runner_id != conv.runner_id
                         and request.app.state.feature_flags.enabled(Feature.SIBLING_SESSIONS)
                     ):
@@ -6217,7 +6218,7 @@ def register_core_routes(
                 "moved onto it. Fork the session onto it instead.",
                 code=ErrorCode.INVALID_INPUT,
             )
-        if conv.family_id is not None and request.app.state.feature_flags.enabled(
+        if follows_family_destinations(conv) and request.app.state.feature_flags.enabled(
             Feature.SIBLING_SESSIONS
         ):
             from omnigent.server.session_families import require_sibling_destination

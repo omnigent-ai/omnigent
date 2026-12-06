@@ -101,6 +101,7 @@ from omnigent.server.routes._workspace_validation import (
 )
 from omnigent.server.schemas import SessionGitOptions
 from omnigent.stores import AgentStore, ConversationStore
+from omnigent.stores.conversation_store import follows_family_destinations
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 
@@ -1236,7 +1237,7 @@ def create_hosts_router(
             sandbox_profiles=getattr(request.app.state, "sandbox_profiles", None),
         )
         conn = target.conn
-        if target.conv.family_id is not None and flags.enabled(Feature.SIBLING_SESSIONS):
+        if follows_family_destinations(target.conv) and flags.enabled(Feature.SIBLING_SESSIONS):
             from omnigent.server.session_families import require_sibling_destination
 
             await asyncio.to_thread(
@@ -1420,7 +1421,9 @@ def create_hosts_router(
                         detail="session already has a runner bound",
                     )
                 target = replace(target, conv=current)
-                if current.family_id is not None and flags.enabled(Feature.SIBLING_SESSIONS):
+                if follows_family_destinations(current) and flags.enabled(
+                    Feature.SIBLING_SESSIONS
+                ):
                     from omnigent.server.session_families import require_sibling_destination
 
                     await asyncio.to_thread(
@@ -1440,7 +1443,10 @@ def create_hosts_router(
             )
             if host_profile is None and (
                 legacy_continuation
-                or (target.conv.family_id is not None and flags.enabled(Feature.SIBLING_SESSIONS))
+                or (
+                    follows_family_destinations(target.conv)
+                    and flags.enabled(Feature.SIBLING_SESSIONS)
+                )
             ):
                 # Capture the binding after any preceding launch has finished.
                 profile_binding = await asyncio.to_thread(

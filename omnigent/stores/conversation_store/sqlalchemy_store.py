@@ -116,6 +116,7 @@ from omnigent.stores.conversation_store import (
     AGENT_CREATED_VISIBLE_LABEL_KEYS,
     ARCHIVED_AT_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    FAMILY_LEFT_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
@@ -188,6 +189,12 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
+# Runners show agents only the first 200 characters of an error body; this fits.
+FAMILY_FULL_MESSAGE = (
+    f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions, no archived workers. "
+    "Archive finished workers (sys_session_update archived=true); "
+    "the oldest archived then leave it."
+)
 # Ids per statement when reading only roots: two narrow columns, well under every
 # backend's bound-parameter limit.
 _ROOT_READ_BATCH_SIZE = 500
@@ -764,6 +771,64 @@ def _fetch_labels(
             statement = statement.where(SqlConversationLabel.key.in_(keys))
         rows = session.execute(statement).tuples().all()
     return {key: value for key, value in rows if not key.startswith(RECOVERY_LABEL_PREFIX)}
+
+
+def _oldest_archived(labels_session: Session, member_ids: list[str], count: int) -> list[str]:
+    """The *count* members archived longest ago, the order a full family lets them go."""
+    if not member_ids:
+        return []
+    rows = labels_session.execute(
+        select(SqlConversation.id, SqlConversation.updated_at)
+        .where(
+            SqlConversation.workspace_id == current_workspace_id(),
+            SqlConversation.id.in_(member_ids),
+            SqlConversation.archived.is_(True),
+        )
+        .with_for_update()
+    ).all()
+    archived_at = dict(
+        labels_session.execute(
+            select(SqlConversationLabel.conversation_id, SqlConversationLabel.value).where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id.in_([row.id for row in rows]),
+                SqlConversationLabel.key == ARCHIVED_AT_LABEL_KEY,
+            )
+        )
+        .tuples()
+        .all()
+    )
+
+    def archived_since(row: Any) -> tuple[int, str]:
+        stamp = archived_at.get(row.id, "")
+        return (int(stamp) if stamp.isdigit() else row.updated_at or 0, row.id)
+
+    return [row.id for row in sorted(rows, key=archived_since)[:count]]
+
+
+def _leave_family(
+    session: Session, labels_session: Session, family_id: str, member_ids: list[str]
+) -> None:
+    """Move archived members out of a family, keeping a note of the family they left."""
+    session.execute(
+        update(SqlConversationMetadata)
+        .where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id.in_(member_ids),
+            SqlConversationMetadata.family_id == family_id,
+        )
+        .values(family_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    labels_session.execute(
+        delete(SqlConversationLabel).where(
+            SqlConversationLabel.workspace_id == current_workspace_id(),
+            SqlConversationLabel.conversation_id.in_(member_ids),
+            SqlConversationLabel.key.startswith(FAMILY_PIN_LABEL_PREFIX, autoescape=True),
+        )
+    )
+    now = now_epoch()
+    for member_id in member_ids:
+        _upsert_labels(labels_session, member_id, {FAMILY_LEFT_LABEL_KEY: family_id}, now)
 
 
 def _fetch_labels_bulk(
@@ -2281,10 +2346,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                         "This session ID is still used by another family",
                         code=ErrorCode.CONFLICT,
                     )
-                if len(set(members) | {source_id, session_id}) > MAX_SESSION_FAMILY_MEMBERS:
-                    raise OmnigentError(
-                        f"A family supports up to {MAX_SESSION_FAMILY_MEMBERS} sessions",
-                        code=ErrorCode.INVALID_INPUT,
+                overflow = len(set(members) | {source_id, session_id}) - MAX_SESSION_FAMILY_MEMBERS
+                if overflow > 0:
+                    leaving = _oldest_archived(
+                        labels_session,
+                        [member for member in members if member not in (family_id, source_id)],
+                        overflow,
+                    )
+                    if len(leaving) < overflow:
+                        raise OmnigentError(FAMILY_FULL_MESSAGE, code=ErrorCode.INVALID_INPUT)
+                    _leave_family(session, labels_session, family_id, leaving)
+                    _logger.info(
+                        "Session family %s: %d archived member(s) left it to admit %s",
+                        family_id,
+                        len(leaving),
+                        session_id,
                     )
                 if self._conv_engine is self._engine:
                     copy_labels(
