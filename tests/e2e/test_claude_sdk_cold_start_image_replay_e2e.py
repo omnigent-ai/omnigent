@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import random
 import shutil
 import uuid
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from omnigent.inner import claude_compaction
 from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 from omnigent.inner.executor import ExecutorError, Message, TurnComplete
 from tests.e2e.conftest import configure_mock_llm
@@ -94,6 +96,17 @@ async def test_fresh_client_replays_history_with_sixteen_full_size_images(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The CLI echoes each replayed image as ~0.68 MB of JPEG, so 16 make a stdout line over 10 MiB.
+    echoed_replay_bytes: list[int] = []
+    observe = claude_compaction.ClaudeCompactionTranscript.observe
+
+    def measure_replay_echo(transcript, frame):
+        if frame.get("type") == "user" and frame.get("isReplay"):
+            echoed_replay_bytes.append(len(json.dumps(frame, separators=(",", ":"))))
+        return observe(transcript, frame)
+
+    monkeypatch.setattr(
+        claude_compaction.ClaudeCompactionTranscript, "observe", measure_replay_echo
+    )
     token, events = await run_cold_start_turn(
         isolated_mock_llm_server_url, tmp_path, monkeypatch, image_count=16
     )
@@ -102,3 +115,4 @@ async def test_fresh_client_replays_history_with_sixteen_full_size_images(
     assert not errors, errors
     completed = [event for event in events if isinstance(event, TurnComplete)]
     assert completed and f"done {token}" in (completed[-1].response or "")
+    assert max(echoed_replay_bytes, default=0) > 10 * 1024 * 1024, echoed_replay_bytes

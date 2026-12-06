@@ -160,8 +160,8 @@ _REPLAYED_HISTORY_WINDOW_SHARE = 0.5
 _REPLAYED_HISTORY_BYTES_PER_TOKEN = 3
 # An image's token cost does not follow its encoded size; this also floors a PDF's estimate.
 _REPLAYED_ATTACHMENT_TOKEN_ESTIMATE = 2_000
-# The CLI echoes each user message, a replayed history included, as one stdout line.
-# Staying above the API's ~32 MB request limit fits any prompt the model accepts.
+# The CLI echoes each user message as one stdout line, so a replayed history with many
+# images can exceed 10 MiB; this leaves headroom over the API's 32 MB request limit.
 _CLI_STDOUT_LINE_LIMIT_BYTES = 64 * 1024 * 1024
 
 # Claude Code forwards the ANTHROPIC_CUSTOM_HEADERS value verbatim as
