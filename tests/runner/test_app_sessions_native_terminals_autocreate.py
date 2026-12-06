@@ -5253,6 +5253,7 @@ async def test_auto_create_claude_terminal_honours_cleared_bridge_label(
 
         running = True
         socket_path = "/tmp/fake-claude.sock"
+        private_dir = tmp_path / "claude"
         tmux_target = "claude:0.0"
 
     class _FakeTerminalRegistry:
@@ -5352,6 +5353,7 @@ class _LiveClaudeInstance:
 
     running = True
     socket_path = "/tmp/fake-claude.sock"
+    private_dir = Path("/tmp/fake-claude")
     tmux_target = "main"
 
 

@@ -632,6 +632,7 @@ class SessionResourceRegistry:
         self._per_session_workspace = per_session_workspace
         self._primary_envs: dict[str, OSEnvironment] = {}
         self._primary_env_specs: dict[str, OSEnvSpec | None] = {}
+        self._primary_env_replacements: dict[str, threading.Event] = {}
         self._client_surfaces: dict[str, str] = {}
         self._tool_envs: dict[str, ToolEnvironmentLease] = {}
         self._codex_skills_dirs: dict[str, tempfile.TemporaryDirectory[str]] = {}
@@ -1270,6 +1271,8 @@ class SessionResourceRegistry:
         session_id: str,
         environment_id: str,
         agent_spec: AgentSpec | None = None,
+        *,
+        os_env_spec: OSEnvSpec | None = None,
     ) -> OSEnvironment:
         """Resolve an environment id to a live OSEnvironment.
 
@@ -1285,7 +1288,9 @@ class SessionResourceRegistry:
         :raises ValueError: If the environment id cannot be resolved.
         """
         if environment_id == DEFAULT_ENVIRONMENT_ID:
-            return self._resolve_primary(session_id, agent_spec)
+            if os_env_spec is None:
+                return self._resolve_primary(session_id, agent_spec)
+            return self._resolve_primary(session_id, agent_spec, os_env_spec=os_env_spec)
 
         if self._terminal_registry is not None:
             for entry in self._terminal_registry.list_for_conversation(
@@ -1395,6 +1400,12 @@ class SessionResourceRegistry:
                 getattr(getattr(environment, "sandbox", None), "copy_on_write_roots", None)
             )
 
+    def uses_docker(self, session_id: str) -> bool:
+        """Retire a retained engine even when the next tool policy disables Docker."""
+        with self._lock:
+            environment = self._primary_envs.get(session_id)
+            return getattr(getattr(environment, "sandbox", None), "docker", False) is True
+
     def _resolve_terminal_environment(self, session_id: str, spec: OSEnvSpec) -> OSEnvironment:
         """Resolve the environment shared by inherited terminals and file tools."""
         return self._resolve_primary(session_id, None, os_env_spec=spec)
@@ -1412,45 +1423,98 @@ class SessionResourceRegistry:
         :param agent_spec: Agent spec for env creation.
         :returns: The primary :class:`OSEnvironment`.
         """
-        with self._lock:
-            requested_spec = os_env_spec or getattr(agent_spec, "os_env", None)
-            if requested_spec is not None:
-                requested_spec = self._effective_primary_spec(session_id, requested_spec)
-            cached = self._primary_envs.get(session_id)
-            if cached is not None:
-                previous_spec = self._primary_env_specs.get(session_id)
-                requested_cow = (
-                    requested_spec is not None
-                    and requested_spec.sandbox is not None
-                    and any(p.copy_on_write for p in requested_spec.sandbox.write_path_specs)
-                )
-                cached_cow = bool(
-                    getattr(getattr(cached, "sandbox", None), "copy_on_write_roots", None)
-                )
-                if requested_spec is not None and (requested_cow or cached_cow):
-                    if previous_spec is None and not cached_cow:
-                        # The filesystem panel may create a host read view before
-                        # the agent's sandbox configuration becomes available.
-                        cached.close()
-                        self._primary_envs.pop(session_id)
-                    elif previous_spec != requested_spec:
-                        raise ValueError(
-                            "Cannot change an active copy-on-write environment; "
-                            "start a new session"
-                        )
-                    else:
-                        return cached
-                else:
-                    return cached
+        replacement: threading.Event | None = None
+        retiring: OSEnvironment | None = None
+        try:
+            while True:
+                with self._lock:
+                    pending = self._primary_env_replacements.get(session_id)
+                    if pending is None or pending is replacement:
+                        if retiring is not None:
+                            if self._primary_envs.get(session_id) is not retiring:
+                                raise RuntimeError(
+                                    "Session environment was retired during Docker replacement"
+                                )
+                            self._primary_envs.pop(session_id)
+                            self._primary_env_specs.pop(session_id, None)
+                            retiring = None
+                        requested_spec = os_env_spec or getattr(agent_spec, "os_env", None)
+                        if requested_spec is not None:
+                            requested_spec = self._effective_primary_spec(
+                                session_id, requested_spec
+                            )
+                        cached = self._primary_envs.get(session_id)
+                        if cached is not None:
+                            previous_spec = self._primary_env_specs.get(session_id)
+                            requested_cow = (
+                                requested_spec is not None
+                                and requested_spec.sandbox is not None
+                                and any(
+                                    p.copy_on_write
+                                    for p in requested_spec.sandbox.write_path_specs
+                                )
+                            )
+                            cached_cow = bool(
+                                getattr(
+                                    getattr(cached, "sandbox", None), "copy_on_write_roots", None
+                                )
+                            )
+                            requested_docker = bool(
+                                requested_spec is not None
+                                and requested_spec.sandbox is not None
+                                and requested_spec.sandbox.docker
+                            )
+                            cached_docker = (
+                                getattr(getattr(cached, "sandbox", None), "docker", False) is True
+                            )
+                            if requested_spec is not None and cached_docker:
+                                if previous_spec == requested_spec:
+                                    return cached
+                                retiring = cached
+                            elif requested_spec is not None and (requested_cow or cached_cow):
+                                if previous_spec is None and not cached_cow:
+                                    # A filesystem read view can precede the agent's policy.
+                                    cached.close()
+                                    self._primary_envs.pop(session_id)
+                                elif previous_spec != requested_spec:
+                                    raise ValueError(
+                                        "Cannot change an active copy-on-write environment; "
+                                        "start a new session"
+                                    )
+                                else:
+                                    return cached
+                            elif requested_spec is not None and requested_docker:
+                                if previous_spec == requested_spec:
+                                    return cached
+                                retiring = cached
+                            else:
+                                return cached
 
-            os_env = (
-                self._create_primary_env(session_id, agent_spec, os_env_spec=os_env_spec)
-                if os_env_spec is not None
-                else self._create_primary_env(session_id, agent_spec)
-            )
-            self._primary_envs[session_id] = os_env
-            self._primary_env_specs[session_id] = deepcopy(requested_spec)
-            return os_env
+                        if retiring is None:
+                            os_env = (
+                                self._create_primary_env(
+                                    session_id, agent_spec, os_env_spec=os_env_spec
+                                )
+                                if os_env_spec is not None
+                                else self._create_primary_env(session_id, agent_spec)
+                            )
+                            self._primary_envs[session_id] = os_env
+                            self._primary_env_specs[session_id] = deepcopy(requested_spec)
+                            return os_env
+                        replacement = self._primary_env_replacements[session_id] = (
+                            threading.Event()
+                        )
+                if retiring is not None:
+                    # Preserve failed teardown ownership without blocking other sessions.
+                    retiring.close()
+                else:
+                    assert pending is not None
+                    pending.wait()
+        finally:
+            if replacement is not None:
+                with self._lock:
+                    del self._primary_env_replacements[session_id]
+                replacement.set()
 
     def _effective_primary_spec(self, session_id: str, spec: OSEnvSpec) -> OSEnvSpec:
         """Use the same workspace identity for tools and inherited terminals."""

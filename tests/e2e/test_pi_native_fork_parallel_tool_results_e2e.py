@@ -50,7 +50,7 @@ _RECOVERED_OUTPUT = "Contents recovered from the missing call."
 _CHECKPOINT_SUMMARY = (
     "RECOVERY-CHECKPOINT: read alpha-contents and beta-contents; do not repeat tools."
 )
-PiForkRig = tuple[httpx.Client, ServerRunner, list[dict[str, Any]], list[str]]
+PiForkRig = tuple[httpx.Client, ServerRunner, list[dict[str, Any]], list[str], str]
 
 
 def _wait(predicate: Callable[[], Any]) -> Any:
@@ -274,7 +274,7 @@ def pi_fork_rig(
                 }
             )
             try:
-                yield client, stack, requests, replies
+                yield client, stack, requests, replies, short_tmp
             finally:
                 (tmp_path / "provider-requests.json").write_text(json.dumps(requests, indent=2))
                 terminate_process(stack.runner)
@@ -293,7 +293,7 @@ def pi_fork_rig(
 def test_pi_native_fork_rebuild_keeps_parallel_tool_results_adjacent(
     pi_fork_rig: PiForkRig, tmp_path: Path, resume_api: str
 ) -> None:
-    client, stack, requests, _ = pi_fork_rig
+    client, stack, requests, _, _ = pi_fork_rig
     runner_id = stack.runner_id
     spec = _materialize_pi_agent_spec(tmp_path)
     instructions = "OMNI_PI_FORK_ROLE act as the chief of staff."
@@ -423,7 +423,7 @@ def test_pi_native_cold_resume_keeps_result_before_message_sent_during_tool(
     pi_fork_rig: PiForkRig, tmp_path: Path
 ) -> None:
     """A message steered into a running tool stays after that tool's result on cold resume."""
-    client, stack, requests, replies = pi_fork_rig
+    client, stack, requests, replies, _ = pi_fork_rig
     call_id, steer = "toolu_slow_bash", "Sent while the tool was running."
     release = stack.workspace / "release-tool"
     command = f"until [ -f {release} ]; do sleep 0.2; done; echo SLOW-DONE"
@@ -503,7 +503,7 @@ def test_pi_native_compacted_restart_then_fork(
     pi_fork_rig: PiForkRig, tmp_path: Path, restart_scope: str
 ) -> None:
     """Real Pi compacts tool history, restarts, continues, then forks independently."""
-    client, stack, requests, replies = pi_fork_rig
+    client, stack, requests, replies, terminal_tmpdir = pi_fork_rig
     for name in ("alpha", "beta"):
         (stack.workspace / f"{name}.txt").write_text(
             f"{name}-contents\n"
@@ -675,7 +675,7 @@ def test_pi_native_compacted_restart_then_fork(
                 env={
                     "OMNIGENT_CONFIG_HOME": str(tmp_path / "config"),
                     "OMNIGENT_PI_PATH": os.environ.get("OMNIGENT_PI_PATH") or shutil.which("pi"),
-                    "TMPDIR": str(Path(terminal["tmux_socket"]).parents[1]),
+                    "TMPDIR": terminal_tmpdir,
                 }
             )
             assert stack.runner is not None and stack.runner.pid != old_runner_pid
@@ -781,7 +781,7 @@ def test_pi_native_token_failure_recovers_without_replaying_tools(
     pi_fork_rig: PiForkRig, tmp_path: Path
 ) -> None:
     """Real server/runner/Pi: refresh, classified failures, cleanup and same-PID recovery."""
-    client, stack, requests, _ = pi_fork_rig
+    client, stack, requests, _, _ = pi_fork_rig
     runner_id = stack.runner_id
     workspace = tmp_path / "workspace"
     spec = _materialize_pi_agent_spec(tmp_path)

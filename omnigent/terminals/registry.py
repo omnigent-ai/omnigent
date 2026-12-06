@@ -341,11 +341,20 @@ class TerminalRegistry:
             # The effective environment already contains the cwd override.
             cwd_override = None
         parent_environment = None
-        if environment_spec.sandbox is not None and any(
-            p.copy_on_write for p in environment_spec.sandbox.write_path_specs
+        if environment_spec.sandbox is not None and (
+            any(p.copy_on_write for p in environment_spec.sandbox.write_path_specs)
+            or (
+                environment_spec.sandbox.docker
+                and spec.os_env in (None, "inherit")
+                and not environment_spec.fork
+                and cwd_override is None
+                and sandbox_override is None
+            )
         ):
             if self.environment_resolver is None:
-                raise RuntimeError("copy_on_write terminals require a session resource registry")
+                raise RuntimeError(
+                    "Persistent sandbox terminals require a session resource registry"
+                )
             environment_task = asyncio.create_task(
                 asyncio.to_thread(
                     self.environment_resolver,
