@@ -256,6 +256,7 @@ class FactoryRuntime:
         The server shares the project store's readiness snapshot. None means True.
     :param sql_grants_ready: Whether deletion may clean up SQL grants and member markers.
         None follows factory_tables_ready.
+    :param register_session_delete_hook: Register where this process owns session deletes.
     """
 
     def __init__(
@@ -280,6 +281,7 @@ class FactoryRuntime:
         session_ids: Callable[[], SessionIdCodec] | None = None,
         factory_tables_ready: Callable[[], bool] | None = None,
         sql_grants_ready: Callable[[], bool] | None = None,
+        register_session_delete_hook: bool = True,
     ) -> None:
         self._storage_location = storage_location
         self._tables_ready = factory_tables_ready or (lambda: True)
@@ -317,7 +319,9 @@ class FactoryRuntime:
         self._session_event_sender: SessionEventSender | None = None
         self._unregister_delete = (
             conversation_store.on_delete(self._sessions_deleted)
-            if conversation_store is not None and self.may_be_enabled()
+            if register_session_delete_hook
+            and conversation_store is not None
+            and self.may_be_enabled()
             else None
         )
 

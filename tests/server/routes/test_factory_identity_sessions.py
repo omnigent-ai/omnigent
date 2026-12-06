@@ -115,6 +115,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         *,
         conversations: SqlAlchemyConversationStore | None = None,
         permissions: SqlAlchemyPermissionStore | None = None,
+        plane: str = "all",
     ) -> httpx.AsyncClient:
         artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
         agents = SqlAlchemyAgentStore(db_uri)
@@ -138,6 +139,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             host_store=HostStore(db_uri),
             auth_provider=UnifiedAuthProvider(source="header"),
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+            plane=plane,
         )
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         clients.append(client)
@@ -433,6 +435,7 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         "live",
         "deleted",
         "deleted-store",
+        "deleted-session-plane",
         "deleted-moved",
         "deleted-unlabelled",
         "deleted-owner",
@@ -679,9 +682,16 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     == replacement
                 )
                 return
-            if state == "deleted":
-                deleted = await first.delete(f"/v1/sessions/{claimed}", headers=HEADERS)
+            public_client = first
+            if state in {"deleted", "deleted-session-plane"}:
+                if state == "deleted-session-plane":
+                    public_client = client_for("factory", plane="session")
+                deleted = await public_client.delete(f"/v1/sessions/{claimed}", headers=HEADERS)
                 assert deleted.status_code == 200, deleted.text
+                if state == "deleted-session-plane":
+                    assert (
+                        identities.get_identity(project_id, identity_id).active_session_id is None
+                    )
             else:
                 store = first._transport.app.state.factory.conversation_store
                 deletion_id = claimed
@@ -708,7 +718,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                         assert "project_identities.id =" in sql.lower(), sql
             listed = await first.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
             role = next(item for item in listed.json()["data"] if item["id"] == identity_id)
-            public = await first.post(
+            public = await public_client.post(
                 "/v1/sessions",
                 headers=HEADERS,
                 json={"project_id": project_id, "project_identity_id": identity_id},

@@ -79,6 +79,7 @@ def test_plane_store_write_contract(plane_app, db_uri: str, plane: str) -> None:
     # App wiring can retain an unguarded store even when a standalone wrapper looks correct.
     seeded = SqlAlchemyConversationStore(db_uri).create_conversation(title="Existing session")
     factory = plane_app(plane).state.factory
+    assert (factory._unregister_delete is not None) is (plane != "project")
     store = factory.conversation_store
     assert store is not None
     assert store.get_conversation(seeded.id).title == "Existing session"
