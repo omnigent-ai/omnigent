@@ -79,6 +79,7 @@ from omnigent.models.model_override import validate_model_override
 from omnigent.native._native_supersession import supersession_notice_text
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.planes.api import RoleSessionRequest
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -2050,7 +2051,7 @@ def register_core_routes(
         launching_task: ScheduledTask | None,
         identity_source: str | None = None,
         propagate_identity_race: bool = False,
-        role_session: Any = None,
+        role_session: RoleSessionRequest | None = None,
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
@@ -2319,19 +2320,23 @@ def register_core_routes(
                 resp.family = families.get(conv.id)
             add_audit_attrs(session_id=resp.id, agent=resp.agent_id)
             if role_session is not None:
-                await to_thread_joined(
+                ready = await to_thread_joined(
                     conversation_store.replace_label_if,
                     resp.id,
                     PROJECT_IDENTITY_PENDING_LABEL_KEY,
                     expected="1",
                     value=None,
                 )
+                if not ready:
+                    raise OmnigentError(
+                        "The role start changed; retry the request", code=ErrorCode.CONFLICT
+                    )
                 resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
             return resp
         except Exception:
             if role_session is not None:
                 # The internal caller can retry this id only after failed creation is undone.
-                await conversation_store.delete_conversation(role_session.session_id)
+                await _finish_undo(unreturned)
             raise
 
     async def create_session_for_person(
@@ -2340,7 +2345,7 @@ def register_core_routes(
         body: SessionCreateInput,
         *,
         identity_source: str | None = None,
-        role_session: Any = None,
+        role_session: RoleSessionRequest | None = None,
     ) -> SessionResponse:
         """Create a top-level session from *body* for *user_id*'s own request.
 

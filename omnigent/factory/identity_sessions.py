@@ -25,7 +25,11 @@ from omnigent.factory.identity_store import ProjectIdentity, api_identity_id
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.planes.api import RoleSessionReply, RoleSessionRequest
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_PENDING_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+)
+from omnigent.util.session_lifecycle import is_session_closed
 
 _ID_MAX_CHARS = 64
 
@@ -76,12 +80,26 @@ async def start_identity_session(
             source_session_id=caller.source_session_id,
             from_agent=caller.source_session_id is not None,
         )
-        live = factory.live_identity_session(project, identity, reap_pending=False)
-        if live is not None and PROJECT_IDENTITY_PENDING_LABEL_KEY not in live.labels:
-            return live.id, RoleSessionReply(session_id=live.id, created=False)
+        existing = (
+            factory._sessions.get_conversation(identity.active_session_id)
+            if factory._sessions is not None and identity.active_session_id is not None
+            else None
+        )
+        pending = (
+            existing is not None and existing.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY) == "1"
+        )
+        live = (
+            existing is not None
+            and not existing.archived
+            and not is_session_closed(existing.labels, existing.title)
+            and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity.id
+            and (existing.project_id == project.id or (pending and existing.project_id is None))
+        )
+        if live and existing is not None and not pending:
+            return existing.id, RoleSessionReply(session_id=existing.id, created=False)
         fields: dict[str, Any] = {}
-        if live is not None:
-            session_id = live.id
+        if live and existing is not None:
+            session_id = existing.id
         else:
             start = factory.identity_session_fields(
                 project,
@@ -92,16 +110,14 @@ async def start_identity_session(
                 check_live=False,
             )
             fields = start.fields
-            if "agent_id" not in fields and "agent_id" in project.config:
-                fields["agent_id"] = project.config["agent_id"]
+            for field in ("agent_id", "workspace", "git"):
+                if field not in fields and field in project.config:
+                    fields[field] = project.config[field]
+            if not fields.get("agent_id"):
+                raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
             from omnigent.factory.role_launch import require_role_launch_flags
 
             require_role_launch_flags(project.config.get("terminal_launch_args"))
-            existing = (
-                factory._sessions.get_conversation(identity.active_session_id)
-                if factory._sessions is not None and identity.active_session_id is not None
-                else None
-            )
             session_id = (
                 identity.active_session_id
                 if identity.active_session_id is not None and existing is None

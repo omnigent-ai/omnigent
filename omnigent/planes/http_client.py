@@ -1,21 +1,32 @@
-"""Bounded HTTP turn delivery without access to session storage."""
+"""Bounded HTTP requests between the planes without access to their storage."""
 
 import asyncio
 import logging
 import time
 from collections.abc import Callable
+from typing import Self
 from urllib.parse import quote
 
 import httpx
 from pydantic import ValidationError
 
-from omnigent.planes.api import PLANE_TOKEN_HEADER, TurnDeliveryReply, TurnDeliveryRequest
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.planes.api import (
+    PLANE_TOKEN_HEADER,
+    PlaneError,
+    RoleSessionReply,
+    RoleSessionRequest,
+    TurnDeliveryReply,
+    TurnDeliveryRequest,
+)
 
 _logger = logging.getLogger(__name__)
 
 
-class HttpTurnDelivery:
-    """Accept a turn through the private API, keeping ambiguous outcomes pending."""
+class _HttpPlaneClient:
+    """Share authenticated transport and cleanup for private plane requests."""
+
+    _timeout = 5.0
 
     def __init__(
         self,
@@ -30,12 +41,25 @@ class HttpTurnDelivery:
         self._client = httpx.AsyncClient(
             base_url=base_url,
             transport=transport,
-            timeout=5.0,
+            timeout=self._timeout,
             headers={PLANE_TOKEN_HEADER: token},
             trust_env=False,
         )
         self._clock = clock
         self._auth_retry_at = 0.0
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
+
+class HttpTurnDelivery(_HttpPlaneClient):
+    """Accept a turn through the private API, keeping ambiguous outcomes pending."""
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._clock() < self._auth_retry_at:
@@ -78,11 +102,61 @@ class HttpTurnDelivery:
             return None
         return None
 
-    async def aclose(self) -> None:
-        await self._client.aclose()
 
-    async def __aenter__(self) -> "HttpTurnDelivery":
-        return self
+class HttpRoleSessions(_HttpPlaneClient):
+    """Create the claimed session, preserving its id across bounded retries."""
 
-    async def __aexit__(self, *_exc: object) -> None:
-        await self.aclose()
+    _timeout = 15.0
+
+    async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
+        if self._clock() < self._auth_retry_at:
+            raise OmnigentError("Plane authentication failed", code=ErrorCode.FORBIDDEN)
+        try:
+            async with asyncio.timeout(self._timeout):
+                for attempt in range(2):
+                    try:
+                        response = await self._client.post(
+                            "/internal/v1/role-sessions", json=request.model_dump()
+                        )
+                    except (httpx.TimeoutException, httpx.NetworkError):
+                        if attempt == 0:
+                            continue
+                        break
+                    if response.status_code in (401, 403):
+                        self._auth_retry_at = self._clock() + 60.0
+                        _logger.error(
+                            "Plane authentication failed; role starts paused for 60 seconds"
+                        )
+                        raise OmnigentError(
+                            "Plane authentication failed", code=ErrorCode.FORBIDDEN
+                        )
+                    if response.status_code == 200:
+                        try:
+                            reply = RoleSessionReply.model_validate(response.json())
+                        except ValueError:
+                            break
+                        if reply.session_id != request.session_id:
+                            break
+                        return reply
+                    if response.status_code == 503 and attempt == 0:
+                        continue
+                    code = {
+                        404: ErrorCode.NOT_FOUND,
+                        409: ErrorCode.CONFLICT,
+                        422: ErrorCode.INVALID_INPUT,
+                    }.get(response.status_code)
+                    if code is not None:
+                        try:
+                            message = PlaneError.model_validate(response.json()).message
+                        except ValueError:
+                            message = "Role session creation was refused"
+                        if code == ErrorCode.INVALID_INPUT:
+                            _logger.error("Role session settings were refused as invalid")
+                        raise OmnigentError(message, code=code)
+                    break
+        except TimeoutError:
+            pass
+        raise OmnigentError(
+            "The role session has not finished starting; retry the request",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )

@@ -255,7 +255,7 @@ if TYPE_CHECKING:
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
-    from omnigent.planes.api import TurnDelivery
+    from omnigent.planes.api import RoleSessions, TurnDelivery
 
 _logger = logging.getLogger(__name__)
 
@@ -2066,6 +2066,7 @@ def create_app(
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
     turn_delivery: "TurnDelivery | None" = None,
+    role_sessions: "RoleSessions | None" = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -3148,7 +3149,8 @@ def create_app(
     # Saved inputs are delivered with the session access projects confer, as requests are.
     from omnigent.planes.inprocess import InProcessRoleSessions
 
-    app.state.role_sessions = InProcessRoleSessions(app, conversation_store)
+    app.state.role_session_create = InProcessRoleSessions(app, conversation_store)
+    app.state.role_sessions = role_sessions or app.state.role_session_create
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
         inputs.session_access = app.state.factory

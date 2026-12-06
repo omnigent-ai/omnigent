@@ -635,6 +635,7 @@ export interface ProjectIdentity {
   session_overrides: Record<string, unknown>;
   /** The session bound to the identity; it may have ended since. */
   active_session_id: string | null;
+  starting?: boolean;
   /** Set when an agent created the identity. */
   created_by_session_id: string | null;
   /** Whether it receives the project's routed events. */

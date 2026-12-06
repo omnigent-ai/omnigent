@@ -18,6 +18,7 @@ from omnigent.planes.api import (
     PLANE_API_VERSION,
     PLANE_TOKEN_HEADER,
     PlaneError,
+    RoleSessionRequest,
     TurnDeliveryReply,
     TurnDeliveryRequest,
 )
@@ -63,19 +64,19 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
         if not auth.authenticate(request.headers):
             return _error(401, "unauthorized", "Plane authentication failed")
         if not factory_may_be_enabled(session_app.state.feature_flags):
-            return _error(503, "retry", "Turn delivery is unavailable")
+            return _error(503, "retry", "Plane requests are unavailable")
         response = await call_next(request)
         response.headers[PLANE_API_HEADER] = PLANE_API_VERSION
         return response
 
     @app.exception_handler(Exception)
     async def unavailable(_request: Request, _exc: Exception) -> JSONResponse:
-        _logger.error("Session-plane turn delivery failed")
-        return _error(503, "retry", "Turn delivery is unavailable")
+        _logger.error("Session-plane request failed")
+        return _error(503, "retry", "Plane request is unavailable")
 
     @app.exception_handler(RequestValidationError)
     async def invalid(_request: Request, _exc: RequestValidationError) -> JSONResponse:
-        return _error(422, "invalid", "Invalid turn delivery request")
+        return _error(422, "invalid", "Invalid plane request")
 
     @app.exception_handler(HTTPException)
     async def missing(_request: Request, exc: HTTPException) -> JSONResponse:
@@ -120,5 +121,24 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
             if result is False:
                 return _error(404, "gone", "Session cannot accept this turn")
             return TurnDeliveryReply(result=result)
+
+    @app.post("/internal/v1/role-sessions")
+    async def role_session(body: RoleSessionRequest) -> Any:
+        with workspace_scope(body.workspace_id):
+            if not factory_enabled(session_app.state.feature_flags):
+                return _error(503, "retry", "Role session creation is unavailable")
+            try:
+                return await session_app.state.role_session_create.create(body)
+            except OmnigentError as exc:
+                status, code = {
+                    ErrorCode.NOT_FOUND: (404, "gone"),
+                    ErrorCode.CONFLICT: (409, "conflict"),
+                    ErrorCode.INVALID_INPUT: (422, "invalid"),
+                    ErrorCode.FORBIDDEN: (422, "invalid"),
+                    ErrorCode.RUNNER_UNAVAILABLE: (503, "retry"),
+                }.get(exc.code, (503, "retry"))
+                return _error(status, code, exc.message)
+            except ValueError:
+                return _error(422, "invalid", "Invalid role session settings")
 
     return app

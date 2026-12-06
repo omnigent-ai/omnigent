@@ -52,9 +52,9 @@ class RoleSessionRequest(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     workspace_id: int
-    project_id: str
-    identity_id: str
-    session_id: str
+    project_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    identity_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    session_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     user_id: str | None
     title: str
     fields: dict[str, Any] = Field(default_factory=dict)

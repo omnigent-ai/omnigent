@@ -222,7 +222,10 @@ function SessionCard({
   const live = !unavailable && Boolean(session) && !session?.archived;
   const respond = live && (raisedAsk || state?.kind === "awaiting");
   const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
-  const status = statusText(unavailable, session ?? undefined, state?.kind);
+  const status =
+    card.role?.starting && !session
+      ? "Starting"
+      : statusText(unavailable, session ?? undefined, state?.kind);
   return (
     <Link
       ref={linkRef}

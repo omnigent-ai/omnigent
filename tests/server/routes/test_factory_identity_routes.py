@@ -1078,7 +1078,9 @@ def _check_host_owners(app: Any, db_uri: str) -> None:
 
 
 @contextlib.asynccontextmanager
-async def _alice_host(app: Any, db_uri: str) -> AsyncIterator[tuple[str, list[Any]]]:
+async def _alice_host(
+    app: Any, db_uri: str, *, fail_worktrees: int = 0
+) -> AsyncIterator[tuple[str, list[Any]]]:
     """A connected host of Alice's that answers stats, worktree changes and launches.
 
     :returns: The host's id and the worktree-create frames it receives.
@@ -1098,6 +1100,7 @@ async def _alice_host(app: Any, db_uri: str) -> AsyncIterator[tuple[str, list[An
     worktrees: list[Any] = []
 
     async def answer() -> None:
+        nonlocal fail_worktrees
         while (queued := await conn.outbound_queue.get()) is not None:
             frame = decode_host_frame(queued.data)
             if isinstance(frame, HostStatFrame):
@@ -1108,6 +1111,9 @@ async def _alice_host(app: Any, db_uri: str) -> AsyncIterator[tuple[str, list[An
                 pending, reply = conn.pending_create_worktrees, {"status": "ok", "error": None}
                 path = f"{frame.repo_path}-worktrees/{frame.branch_name.replace('/', '-')}"
                 reply |= {"worktree_path": path, "workspace": None, "branch": frame.branch_name}
+                if fail_worktrees:
+                    fail_worktrees -= 1
+                    reply = {"status": "error", "error": "Host worktree creation failed"}
             elif isinstance(frame, HostRemoveWorktreeFrame):
                 pending, reply = conn.pending_remove_worktrees, {"status": "ok", "error": None}
             elif isinstance(frame, HostLaunchRunnerFrame):
@@ -1160,27 +1166,56 @@ async def _start(client: httpx.AsyncClient, project_id: str, identity_id: str) -
 
 
 @pytest.mark.parametrize("worktree_from", ["identity", "project"])
+@pytest.mark.parametrize(
+    "starts,fail_first",
+    [(1, False), (2, False), (1, True)],
+    ids=["single", "concurrent", "worktree-retry"],
+)
 async def test_an_identity_start_runs_on_the_projects_saved_host(
-    board: Any, db_uri: str, worktree_from: str
+    board: Any, db_uri: str, worktree_from: str, starts: int, fail_first: bool
 ) -> None:
     """The web client applies a project's saved host to the sessions it starts; an
     identity's session starts on the server, which applies it instead, so a worktree
     the identity or the project asks for has a host to be made on."""
     client, app, project_id = board
-    async with _alice_host(app, db_uri) as (host_id, worktrees):
+    async with _alice_host(app, db_uri, fail_worktrees=int(fail_first)) as (host_id, worktrees):
         saved_git = (
             {"git": {"branch_name": "feature/project"}} if worktree_from == "project" else {}
         )
         await _save_launch_defaults(client, project_id, host_id=host_id, **saved_git)
         overrides = {"use_worktree": True} if worktree_from == "identity" else {}
         builder = await _create(client, project_id, "Builder", session_overrides=overrides)
-        session_id = await _start(client, project_id, builder)
+        claimed = None
+        if fail_first:
+            failed = await client.post(_url(project_id, f"/{builder}/session"), headers=AS_ALICE)
+            assert failed.status_code == 400, failed.text
+            role = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, builder)
+            assert role is not None and role.active_session_id is not None
+            claimed = role.active_session_id
+            assert SqlAlchemyConversationStore(db_uri).get_conversation(claimed) is None
+            view = await client.get(_url(project_id, f"/{builder}"), headers=AS_ALICE)
+            assert view.json()["starting"] is True
+        # Real host frames catch duplicate worktrees created before session-id arbitration.
+        responses = await asyncio.gather(
+            *(
+                client.post(_url(project_id, f"/{builder}/session"), headers=AS_ALICE)
+                for _ in range(starts)
+            )
+        )
+        assert all(response.status_code == 200 for response in responses), [
+            r.text for r in responses
+        ]
+        session_ids = {response.json()["session_id"] for response in responses}
+        assert len(session_ids) == 1
+        session_id = session_ids.pop()
+        if claimed:
+            assert session_id == claimed
     session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert session is not None and session.host_id == host_id
-    assert [frame.repo_path for frame in worktrees] == ["/work/repo"]
-    assert session.git_branch == worktrees[0].branch_name
+    assert [frame.repo_path for frame in worktrees] == ["/work/repo"] * (2 if fail_first else 1)
+    assert session.git_branch == worktrees[-1].branch_name
     if worktree_from == "identity":
-        assert worktrees[0].branch_name.startswith("worktree-")
+        assert worktrees[-1].branch_name.startswith("worktree-")
 
 
 async def test_an_identitys_own_host_wins_over_the_projects(board: Any, db_uri: str) -> None:

@@ -4,16 +4,35 @@ import asyncio
 from typing import Any
 
 from fastapi import Request
+from pydantic import ValidationError
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.planes.api import RoleSessionReply, RoleSessionRequest, TurnDeliveryRequest
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
+from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ConversationAlreadyExistsError,
+)
+
+_ROLE_CREATE_FIELDS = frozenset(
+    {
+        "agent_id",
+        "workspace",
+        "git",
+        "host_id",
+        "model_override",
+        "reasoning_effort",
+        "harness_override",
+        "permission_mode",
+        "terminal_launch_args",
+        "cost_control_mode_override",
+        "subagent_routing_override",
+        "mcp_registry_services",
+    }
 )
 
 
@@ -44,16 +63,17 @@ class InProcessTurnDelivery:
 class InProcessRoleSessions:
     """Run session creation using only settings supplied by the project plane."""
 
-    def __init__(self, app: Any, conversations: Any) -> None:
+    def __init__(self, app: Any, conversations: ConversationStore) -> None:
         self._app = app
         self._conversations = conversations
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
-        if (
-            request.workspace_id != current_workspace_id()
-            or not self._app.state.factory_enabled_for(request.user_id)
-        ):
+        if request.workspace_id != current_workspace_id():
             raise OmnigentError("Role session not found", code=ErrorCode.NOT_FOUND)
+        if not self._app.state.factory_enabled_for(request.user_id):
+            raise OmnigentError(
+                "Role session creation is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+            )
         deadline = asyncio.get_running_loop().time() + 15
         while True:
             if asyncio.get_running_loop().time() >= deadline:
@@ -65,14 +85,19 @@ class InProcessRoleSessions:
                 self._conversations.get_conversation, request.session_id
             )
             if existing is not None:
-                if (
-                    existing.project_id != request.project_id
-                    or existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) != request.identity_id
-                ):
+                if existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) != request.identity_id:
                     raise OmnigentError(
                         "Session id belongs to another role", code=ErrorCode.CONFLICT
                     )
-                if existing.archived:
+                if (
+                    existing.project_id is None
+                    and existing.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY) == "1"
+                ):
+                    await asyncio.sleep(0.05)
+                    continue
+                if existing.project_id != request.project_id:
+                    raise OmnigentError("Session is in another project", code=ErrorCode.CONFLICT)
+                if existing.archived or existing.agent_id is None:
                     raise OmnigentError("Role session is archived", code=ErrorCode.NOT_FOUND)
                 if PROJECT_IDENTITY_PENDING_LABEL_KEY not in existing.labels:
                     owner = await asyncio.to_thread(
@@ -83,25 +108,29 @@ class InProcessRoleSessions:
                             "Session belongs to another owner", code=ErrorCode.CONFLICT
                         )
                     return RoleSessionReply(session_id=existing.id, created=False)
-                if asyncio.get_running_loop().time() >= deadline:
-                    raise OmnigentError(
-                        "The role session is still starting; retry the request",
-                        code=ErrorCode.RUNNER_UNAVAILABLE,
-                    )
                 await asyncio.sleep(0.05)
                 continue
             if not request.fields.get("agent_id"):
                 raise OmnigentError(
-                    "The earlier role start was rolled back; retry the request",
-                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                    "agent_id is required to start this role",
+                    code=ErrorCode.INVALID_INPUT,
                 )
-            body = ProjectSessionCreateRequest.model_validate(
-                {
-                    **request.fields,
-                    "project_id": request.project_id,
-                    "title": request.title,
-                }
-            )
+            try:
+                body = ProjectSessionCreateRequest.model_validate(
+                    {
+                        **{
+                            key: value
+                            for key, value in request.fields.items()
+                            if key in _ROLE_CREATE_FIELDS
+                        },
+                        "project_id": request.project_id,
+                        "title": request.title,
+                    }
+                )
+            except ValidationError as exc:
+                raise OmnigentError(
+                    "Invalid role session settings", code=ErrorCode.INVALID_INPUT
+                ) from exc
             context = Request({"type": "http", "app": self._app, "headers": []})
             try:
                 session = await self._app.state.session_create(

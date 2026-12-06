@@ -1,3 +1,4 @@
+// Guards role visibility and file access through rendered ticket journeys.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -814,12 +815,25 @@ describe("Factory ticket details", () => {
     ["a Lead session the viewer can't read", 403, false, false],
     ["a Lead session that's gone", 404, false, false],
     ["a cached Lead session the viewer can no longer read", 403, true, false],
+    ["a claimed Lead session that is still starting", 404, false, false, true],
   ])(
     "binds description and comment file paths to %s only once a read succeeds",
-    async (_name, status, cached, bound) => {
+    async (_name, status, cached, bound, starting = false) => {
       const recorded = serve(
         { description: `The guard is in [redirect.ts](${LEAD_FILE}).` },
         (_method, path) => {
+          if (path === `${PROJECT}/identities` && starting) {
+            return [
+              200,
+              {
+                ...IDENTITIES,
+                data: IDENTITIES.data.map((role) => ({
+                  ...role,
+                  starting: role.is_lead,
+                })),
+              },
+            ];
+          }
           if (path === `${TICKET}/events`) {
             const cites = {
               id: "event-0",
@@ -853,7 +867,7 @@ describe("Factory ticket details", () => {
       const roles = await screen.findByRole("region", { name: "Roles and sessions" });
       await waitFor(() =>
         expect(within(roles).getAllByTestId("factory-role-status")[0]).toHaveTextContent(
-          bound ? "Idle" : "Unavailable",
+          starting ? "Starting" : bound ? "Idle" : "Unavailable",
         ),
       );
       // Every read has settled, so a bound workspace would have been asked for by now.

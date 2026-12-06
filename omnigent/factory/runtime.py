@@ -746,7 +746,7 @@ class FactoryRuntime:
                 _logger.exception("A Factory session hook failed")
 
     def live_identity_session(
-        self, project: Project, identity: ProjectIdentity, *, reap_pending: bool = True
+        self, project: Project, identity: ProjectIdentity
     ) -> Conversation | None:
         """The identity's active session while it still works as the identity: not
         deleted, archived or closed, and still in the project under its label."""
@@ -756,30 +756,29 @@ class FactoryRuntime:
         if session is None:
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
+        # The session row can commit before its filing metadata.
+        if (
+            session.project_id is None
+            and pending == "1"
+            and now_epoch() - session.created_at < IDENTITY_START_TIMEOUT_SECONDS
+        ):
+            return None
         if (
             session.archived
             or is_session_closed(session.labels, session.title)
             or session.project_id != project.id
             or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
         ):
-            if (
-                reap_pending
-                and pending == "1"
-                and not self._sessions.replace_label_if(
-                    session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
-                )
+            if pending == "1" and not self._sessions.replace_label_if(
+                session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
             ):
                 raise OmnigentError(
                     "The identity start changed; retry using its current session",
                     code=ErrorCode.CONFLICT,
                 )
             return None
-        if reap_pending and (
-            pending == "abandoned"
-            or (
-                pending == "1"
-                and now_epoch() - session.created_at >= IDENTITY_START_TIMEOUT_SECONDS
-            )
+        if pending == "abandoned" or (
+            pending == "1" and now_epoch() - session.created_at >= IDENTITY_START_TIMEOUT_SECONDS
         ):
             if pending == "abandoned" or self._sessions.replace_label_if(
                 session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
@@ -993,6 +992,9 @@ class FactoryRuntime:
         :param from_agent: Whether a runner sent the request, verified or not.
         :param managed: Whether the session gets a new managed host rather than a
             connected one, so it takes none of the project's placement.
+        :param identity: A snapshot already read under the role's row lock.
+        :param check_live: Whether to reject a live binding here. The role claim
+            checks it while holding its own lock.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
             on, the identity is retired, the overrides can't apply, or the agent opts
             into skipping approval or can't be read; ``FORBIDDEN`` for a start the

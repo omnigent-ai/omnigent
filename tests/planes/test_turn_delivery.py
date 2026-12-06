@@ -10,7 +10,8 @@ import httpx
 import pytest
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.planes.api import TurnDeliveryRequest
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.planes.api import RoleSessionRequest, TurnDeliveryRequest
 from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
@@ -24,6 +25,14 @@ TOKEN = "plane-test-token"
 PROJECT = "a" * 32
 WORKSPACE = 41
 FIXTURE_HASHES = {
+    "role-created.request.json": (
+        "85c1433c153340e4007e4eb57dc80040cec3232d5ccba8d12896557df259c777"
+    ),
+    "role-created.reply.json": "fdd67d0e6128a910f388dfe560df8acfbd533f295a7a825bf6cce432d1450c4f",
+    "role-existing.request.json": (
+        "51701350c6b47dd7bdcf3fec0ca0baa7a89e9ff8f9af86f4cc3c582cd69d560c"
+    ),
+    "role-existing.reply.json": "6d7ab25ae1732fe37ebf7023e928967e27007e32dc154ede2b06a0b210739767",
     "turn-delivering.reply.json": (
         "744a8a80d3788412cbbca4c665e200ef481fffedc629c760c022899d9acae381"
     ),
@@ -127,7 +136,10 @@ async def test_delivery_acceptance_grid(
 
 
 @pytest.mark.asyncio
-async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -> None:
+@pytest.mark.parametrize(
+    "path", ["/internal/v1/sessions/missing/turns", "/internal/v1/role-sessions"]
+)
+async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, path: str) -> None:
     # Malformed bodies and foreign tenant IDs must not trigger reads before authentication.
     from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 
@@ -145,7 +157,7 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -
         for token in (None, "wrong-token"):
             with recorded_statements(db_uri) as statements:
                 response = await client.post(
-                    "/internal/v1/sessions/missing/turns",
+                    path,
                     content=b"not json",
                     headers={} if token is None else {"X-Omnigent-Plane-Token": token},
                 )
@@ -156,7 +168,7 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -
         app.state.feature_flags = FeatureFlags()
         with recorded_statements(db_uri) as statements:
             response = await client.post(
-                "/internal/v1/sessions/missing/turns",
+                path,
                 json={"workspace_id": 41},
                 headers={"X-Omnigent-Plane-Token": TOKEN},
             )
@@ -170,12 +182,15 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -
         app.state.feature_flags = WorkspaceFlags()
         with recorded_statements(db_uri) as statements:
             response = await client.post(
-                "/internal/v1/sessions/missing/turns",
+                path,
                 json={
                     "workspace_id": WORKSPACE + 1,
                     "project_id": PROJECT,
                     "stable_id": "c" * 32,
                     "text": "Disabled workspace",
+                    "identity_id": "b" * 32,
+                    "session_id": "c" * 32,
+                    "title": "Role",
                     "user_id": None,
                 },
                 headers={"X-Omnigent-Plane-Token": TOKEN},
@@ -203,7 +218,7 @@ async def test_golden_requests_and_replies(db_uri: str) -> None:
         )
         internal = create_session_plane_app(app, auth=SharedTokenAuth(TOKEN))
         try:
-            for file in sorted(fixtures.glob("*.request.json")):
+            for file in sorted(fixtures.glob("turn-*.request.json")):
                 wire = json.loads(file.read_text())
                 reply = json.loads(
                     file.with_name(file.name.replace(".request", ".reply")).read_text()
@@ -329,6 +344,7 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
                         "/internal",
                         "/internal/",
                         "/internal/v1/sessions/x/turns",
+                        "/internal/v1/role-sessions",
                         "/internal/existing.txt",
                     ):
                         for method in ("GET", "POST"):
@@ -348,3 +364,48 @@ def test_v1_wire_fixtures_are_immutable() -> None:
         file.name: hashlib.sha256(file.read_bytes()).hexdigest()
         for file in fixtures.glob("*.json")
     } == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,budget",
+    [(401, 1), (403, 1), (404, 1), (409, 1), (422, 1), (503, 2), ("timeout", 2), ("wrong-id", 1)],
+)
+async def test_role_transport_failure_grid_preserves_the_claim(
+    failure: int | str, budget: int
+) -> None:
+    # Transport faults guard retry budgets and stable ids when acknowledgements are lost.
+    from omnigent.planes.http_client import HttpRoleSessions
+
+    attempts: list[str] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        attempts.append(json.loads(request.content)["session_id"])
+        if failure == "timeout":
+            raise httpx.ReadTimeout("Acknowledgement lost", request=request)
+        if failure == "wrong-id":
+            return httpx.Response(200, json={"session_id": "e" * 32, "created": True})
+        return httpx.Response(int(failure), json={"code": "error", "message": "Refused"})
+
+    request = RoleSessionRequest(
+        workspace_id=WORKSPACE,
+        project_id=PROJECT,
+        identity_id="b" * 32,
+        session_id="c" * 32,
+        user_id="owner@example.com",
+        title="Role",
+    )
+    async with HttpRoleSessions(token=TOKEN, transport=httpx.MockTransport(server)) as client:
+        with pytest.raises(OmnigentError) as error:
+            await client.create(request)
+        assert error.value.code == {
+            401: ErrorCode.FORBIDDEN,
+            403: ErrorCode.FORBIDDEN,
+            404: ErrorCode.NOT_FOUND,
+            409: ErrorCode.CONFLICT,
+            422: ErrorCode.INVALID_INPUT,
+        }.get(failure, ErrorCode.RUNNER_UNAVAILABLE)
+        if failure in (401, 403):
+            with pytest.raises(OmnigentError):
+                await client.create(request)
+    assert attempts == [request.session_id] * budget
