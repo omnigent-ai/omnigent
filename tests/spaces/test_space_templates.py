@@ -704,6 +704,27 @@ def test_a_publish_before_or_after_a_template_is_created_leaves_no_agent_publish
     assert after.value.status == 403
 
 
+def test_a_publication_keeps_a_bounded_history_and_publishing_keeps_working(
+    spaces: Fixture,
+) -> None:
+    """The publication document has a size limit, so its list of published revisions is bounded;
+    publishing many distinct revisions still works."""
+    from omnigent.spaces import service as service_module
+
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    version = None
+    count = service_module.MAX_PUBLISHED_REVISIONS + 3
+    for number in range(count):
+        draft = revision(owner, app, html=f"<main>{number}</main>")
+        version = owner.publish(app["id"], {"revision_id": draft["id"], "if_version": version})[
+            "version"
+        ]
+    history = owner._publication(spaces.store.get(app["id"]))["value"]["published"]
+    assert len(history) == service_module.MAX_PUBLISHED_REVISIONS
+    assert owner.get(app["id"])["pending_revision_id"] is None
+
+
 def test_a_publish_that_fails_only_in_clearing_its_pending_draft_still_succeeds(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

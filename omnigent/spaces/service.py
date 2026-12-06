@@ -109,8 +109,10 @@ MAX_VERIFIED_REVISION_BYTES = 8 * 1024 * 1024
 MAX_NAMESPACE_ENTRIES = 1024
 MAX_COLLECTIONS = 16
 MAX_COLLECTION_IDENTITIES = 128
-# The most published revisions a publication keeps, newest last; an older one leaves the list.
-MAX_PUBLISHED_REVISIONS = 1000
+# The most published revisions a publication keeps, newest last. A publication is one document
+# with a size limit, so the list is short; a pending draft that was published before it is
+# cleared by the next publish instead (see ``_clear_pending``).
+MAX_PUBLISHED_REVISIONS = 64
 MAX_SCHEMA_BYTES = 16 * 1024
 _DATA_STORE_LIMITS = StoreLimits(
     max_records_per_collection=1000, max_list_entries=MAX_NAMESPACE_ENTRIES
@@ -992,24 +994,32 @@ class SpaceService:
         """Record the viewer's pending template revision; failures are logged."""
         self._write_pending(space, revision_id)
 
-    def _clear_pending(self, space: Space, revision_id: str) -> None:
-        """Forget the viewer's pending draft once *revision_id*, that draft, is published. A
-        different newer draft stays pending. Best effort, as :meth:`_note_pending`."""
-        self._write_pending(space, revision_id, clear=True)
+    def _clear_pending(self, space: Space, published: list[str]) -> None:
+        """Forget the viewer's pending draft when it is one of *published*, the revisions the
+        publication names as published. Each publish clears such a draft, so one that a failed
+        clear left behind is cleared by the next publish. Best effort, as :meth:`_note_pending`."""
+        self._write_pending(space, None, cleared=published)
 
-    def _write_pending(self, space: Space, revision_id: str, *, clear: bool = False) -> None:
+    def _write_pending(
+        self, space: Space, revision_id: str | None, *, cleared: list[str] | None = None
+    ) -> None:
         if self._settings(space)["mode"] != "template":
             return
         store = ImmutableDocumentStore(
             self._own(space, writing=True), USER_SESSION_ROOT, limits=_STATE_STORE_LIMITS
         )
-        value = {"revision_id": None if clear else revision_id}
-        operation_id = ("pending-cleared-" if clear else "pending-") + _digest([revision_id])
         for _ in range(_PENDING_ATTEMPTS):
             try:
                 current = store.get("pending", "current")
-                if clear and (current is None or current.value.get("revision_id") != revision_id):
-                    return
+                if cleared is not None:
+                    pointed = current.value.get("revision_id") if current is not None else None
+                    if not isinstance(pointed, str) or pointed not in cleared:
+                        return
+                    value = {"revision_id": None}
+                    operation_id = "pending-cleared-" + _digest([pointed])
+                else:
+                    value = {"revision_id": revision_id}
+                    operation_id = "pending-" + _digest([revision_id])
                 if current is None:
                     store.create("pending", "current", value, operation_id, self.viewer.user_id)
                 else:
@@ -2376,7 +2386,7 @@ class SpaceService:
                 self.viewer.user_id,
                 outcome=outcome,
             )
-        self._clear_pending(space, value["revision_id"])
+        self._clear_pending(space, published)
         return self._app(space, permissions)
 
     def _active(
