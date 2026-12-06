@@ -173,3 +173,11 @@ async def test_with_the_flag_off_the_working_copy_is_listed_as_before(
     assert [file.path for file in response.files] == ["new.txt"]
     assert response.files[0].HasField("working") and not response.base.HasField("snapshot")
     assert not listed.HasField("working_copy")
+
+
+def test_a_capability_check_makes_no_stores(snapshots_on: None, tmp_path: Path) -> None:
+    from omnigent.host import workspace_service
+
+    assert workspace_service._snapshot_features() == (snapshots.FEATURE,)
+    assert snapshots._host.instance is None
+    assert not (tmp_path / "data" / "working-copy").exists()

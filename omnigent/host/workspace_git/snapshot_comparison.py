@@ -39,7 +39,7 @@ async def snapshot_changes(
     if manager is None:
         return None
     # The store's check first, so a store found changed is captured again right away.
-    store = manager.store_for(repository)
+    store = await manager.store_for(repository)
     latest = manager.latest(repository, workspace)
     message = SnapshotMessage(capturing=manager.capturing(repository))
     reader, head = repository, base.head
@@ -65,12 +65,12 @@ async def snapshot_changes(
     return changes
 
 
-def snapshot_reader(repository: GitRepository, commit: str) -> GitRepository | None:
+async def snapshot_reader(repository: GitRepository, commit: str) -> GitRepository | None:
     """The store to read ``commit`` from, when it's this checkout's latest snapshot."""
     manager = snapshots.working_copy_snapshots()
     if manager is None:
         return None
-    store = manager.store_for(repository)
+    store = await manager.store_for(repository)
     latest = manager.published(repository)
     if store is None or latest is None or latest.commit != commit:
         return None

@@ -10,6 +10,7 @@ fails the check is deleted and made again.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import fcntl
 import hashlib
@@ -18,6 +19,7 @@ import os
 import shutil
 import stat
 import tempfile
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -350,11 +352,17 @@ class SnapshotStore:
 
 
 class SnapshotStores:
-    """This host's stores, one per checkout, at most :data:`MAX_STORES`, oldest dropped."""
+    """This host's stores, one per checkout, at most :data:`MAX_STORES`, oldest dropped.
+
+    Every filesystem step runs in a worker thread, never on the host's event loop: hashing a
+    store's files, walking its objects and removing a tree can each take long on a slow disk.
+    """
 
     def __init__(self, instance: SnapshotInstance) -> None:
         self._instance = instance
         self._stores: OrderedDict[Path, SnapshotStore] = OrderedDict()
+        # Captures of different checkouts check and drop stores from their own threads.
+        self._lock = threading.Lock()
 
     def path_for(self, top_level: Path) -> Path:
         """A checkout's store, keyed by its discovered top level."""
@@ -371,43 +379,65 @@ class SnapshotStores:
         :raises GitError: When Git can't create one.
         """
         path = self.path_for(checkout.top_level)
-        if os.path.islink(path):
-            # A link planted where the store goes is removed, never followed.
-            self._drop(checkout.top_level)
-        if reachable_by_sandboxes(path, workspace) or reachable_by_sandboxes(
-            path, checkout.top_level
-        ):
-            raise StoreUnavailable("The snapshot store would be inside a sandbox's reach")
-        store = self._stores.get(checkout.top_level)
+        store = await asyncio.to_thread(self._usable, checkout.top_level, path, workspace)
         if store is not None:
-            if store.intact() and object_bytes(store.path) <= MAX_STORE_OBJECT_BYTES:
-                self._stores.move_to_end(checkout.top_level)
-                return store
-            _logger.info("Remaking a working-copy snapshot store that changed or grew")
-            self._drop(checkout.top_level)
+            return store
         store = await self._create(path, checkout, deadline)
-        self._stores[checkout.top_level] = store
-        while len(self._stores) > MAX_STORES:
-            self._drop(next(iter(self._stores)))
+        await asyncio.to_thread(self._keep, checkout.top_level, store)
         return store
 
-    def forget(self, top_level: Path) -> None:
-        """Delete a checkout's store, e.g. after it was found changed."""
+    def _usable(self, top_level: Path, path: Path, workspace: Path) -> SnapshotStore | None:
+        """The kept store for ``top_level`` if it still passes its checks, else ``None``."""
+        if os.path.islink(path):
+            # A link planted where the store goes is removed, never followed.
+            self._drop(top_level)
+        if reachable_by_sandboxes(path, workspace) or reachable_by_sandboxes(path, top_level):
+            raise StoreUnavailable("The snapshot store would be inside a sandbox's reach")
+        with self._lock:
+            store = self._stores.get(top_level)
+        if store is None:
+            return None
+        if store.intact() and object_bytes(store.path) <= MAX_STORE_OBJECT_BYTES:
+            with self._lock:
+                if top_level in self._stores:
+                    self._stores.move_to_end(top_level)
+            return store
+        _logger.info("Remaking a working-copy snapshot store that changed or grew")
         self._drop(top_level)
+        return None
+
+    def _keep(self, top_level: Path, store: SnapshotStore) -> None:
+        with self._lock:
+            self._stores[top_level] = store
+            oldest = list(self._stores)[: max(0, len(self._stores) - MAX_STORES)]
+        for dropped in oldest:
+            self._drop(dropped)
+
+    async def forget(self, top_level: Path) -> None:
+        """Delete a checkout's store, e.g. after it was found changed."""
+        await asyncio.to_thread(self._drop, top_level)
 
     def _drop(self, top_level: Path) -> None:
-        store = self._stores.pop(top_level, None)
+        with self._lock:
+            store = self._stores.pop(top_level, None)
         _remove_tree(store.path if store is not None else self.path_for(top_level))
 
     async def _create(
         self, path: Path, checkout: GitRepository, deadline: Deadline
     ) -> SnapshotStore:
-        _remove_tree(path)
+        await asyncio.to_thread(_remove_tree, path)
         await init_bare_store(path, deadline)
+        settings = await _copied_settings(checkout, deadline)
+        return await asyncio.to_thread(self._configure, path, checkout, settings)
+
+    def _configure(
+        self, path: Path, checkout: GitRepository, settings: dict[str, str]
+    ) -> SnapshotStore:
+        """Write a new store's config and exclude file, and check it like any other."""
         if not _real_chain(self._instance.directory, path):
             _remove_tree(path)
             raise StoreUnavailable("The snapshot store isn't a private directory")
-        config = _config_text(await _copied_settings(checkout, deadline))
+        config = _config_text(settings)
         (path / "config").write_text(config)
         info = path / "info"
         with contextlib.suppress(FileExistsError):

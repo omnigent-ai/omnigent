@@ -1,12 +1,14 @@
 """This host process's working-copy snapshots, when the ``working_copy_snapshot`` flag is on.
 
 The flag is read from the host's own ``OMNIGENT_FEATURES``, once per process. The store
-instance is made on first use, after sweeping instances left by hosts that died, and removed
-when the host shuts down.
+instance is made on first use, and instances left by hosts that died are then swept in a
+worker thread. It's removed when the host shuts down.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import functools
 import logging
 
@@ -46,19 +48,27 @@ class _Host:
 _host = _Host()
 
 
+def available() -> bool:
+    """Whether this host may serve snapshots, without making its stores to find out."""
+    return enabled() and not _host.unavailable
+
+
 def working_copy_snapshots() -> WorkingCopySnapshots | None:
     """This host's snapshots, or ``None`` when the flag is off or stores can't be kept."""
-    if not enabled() or _host.unavailable:
+    if not available():
         return None
     if _host.snapshots is None:
         try:
-            sweep_stale_instances(None)
-            _host.instance = SnapshotInstance.create()
+            instance = SnapshotInstance.create()
         except (StoreUnavailable, OSError) as exc:
             _host.unavailable = True
             _logger.warning("Working-copy snapshots are off on this host: %s", exc)
             return None
-        _host.snapshots = WorkingCopySnapshots(SnapshotStores(_host.instance))
+        _host.instance = instance
+        _host.snapshots = WorkingCopySnapshots(SnapshotStores(instance))
+        # Removing dead hosts' stores can take long on a slow disk; never on the loop.
+        with contextlib.suppress(RuntimeError):  # no running loop: maintenance sweeps later
+            asyncio.get_running_loop().run_in_executor(None, sweep_stale_instances, instance)
     return _host.snapshots
 
 

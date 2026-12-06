@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -366,7 +367,7 @@ async def _settled(snapshots: WorkingCopySnapshots, checkout: GitRepository, roo
 
 
 async def _published_ref(snapshots: WorkingCopySnapshots, checkout: GitRepository) -> str:
-    store = snapshots.store_for(checkout)
+    store = await snapshots.store_for(checkout)
     assert store is not None
     ref = await store.run(["rev-parse", SNAPSHOT_REF], deadline=Deadline(10))
     return ref.decode().strip()
@@ -388,7 +389,7 @@ async def test_a_store_made_again_after_it_changed_publishes_the_next_snapshot(
     with (store_path / "config").open("a") as config:
         config.write("[core]\n\tfsmonitor = true\n")
 
-    assert snapshots.store_for(checkout) is None  # nothing is read from the changed store
+    assert await snapshots.store_for(checkout) is None  # nothing is read from the changed store
     (root / "a.txt").write_text("edited again\n")
     await _settled(snapshots, checkout, root)
 
@@ -441,7 +442,7 @@ async def test_a_store_forgotten_after_a_missing_object_drops_its_snapshot_then_
     snapshots.mark_stale(checkout)
     await _settled(snapshots, checkout, root)
 
-    assert snapshots.published(checkout) is None and snapshots.store_for(checkout) is None
+    assert snapshots.published(checkout) is None and await snapshots.store_for(checkout) is None
     monkeypatch.setattr(snapshot_capture, "capture", real_capture)
     clock[0] += snapshot_capture.REFRESH_AFTER_S
     await _settled(snapshots, checkout, root)
@@ -840,3 +841,49 @@ async def test_more_refused_paths_than_the_cap_fail_the_capture() -> None:
         await snapshot_capture._update_index(store, ["--add"], paths, [], Deadline(10))  # type: ignore[arg-type]
 
     assert store.calls == snapshot_capture.MAX_REFUSED_PATHS + 1
+
+
+async def test_a_capture_on_a_slow_filesystem_never_stalls_the_event_loop(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each listed path and each store file is read; on a slow disk other requests still run."""
+    root = _repository(tmp_path / "repo")
+    for index in range(4):
+        _write(root, f"new{index}.txt", "new\n")
+    real_lstat_beneath = snapshot_capture.lstat_beneath
+    real_object_bytes = snapshot_store.object_bytes
+
+    def slow_lstat_beneath(directory: Path, path: str) -> os.stat_result | None:
+        time.sleep(0.1)
+        return real_lstat_beneath(directory, path)
+
+    def slow_object_bytes(path: Path) -> int:
+        time.sleep(0.3)
+        return real_object_bytes(path)
+
+    monkeypatch.setattr(snapshot_capture, "lstat_beneath", slow_lstat_beneath)
+    monkeypatch.setattr(snapshot_store, "object_bytes", slow_object_bytes)
+    checkout = await GitRepository.discover(root, Deadline(10))
+    assert checkout is not None
+    snapshots = WorkingCopySnapshots(stores)
+    longest_stall = 0.0
+
+    async def tick() -> None:
+        nonlocal longest_stall
+        loop = asyncio.get_running_loop()
+        while True:
+            before = loop.time()
+            await asyncio.sleep(0.01)
+            longest_stall = max(longest_stall, loop.time() - before)
+
+    ticker = asyncio.ensure_future(tick())
+    try:
+        await _settled(snapshots, checkout, root)
+        snapshots.mark_stale(checkout)  # a second capture checks the kept store's objects
+        await _settled(snapshots, checkout, root)
+    finally:
+        ticker.cancel()
+
+    published = snapshots.published(checkout)
+    assert published is not None and published.commit is not None
+    assert longest_stall < 0.25

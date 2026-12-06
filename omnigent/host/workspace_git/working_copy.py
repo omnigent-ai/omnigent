@@ -1041,7 +1041,7 @@ async def read_base_file(
         from omnigent.host.workspace_git.snapshot_comparison import snapshot_reader
 
         # A snapshot commit lives in the host's store; read its blobs from there.
-        repository = snapshot_reader(repository, request.commit) or repository
+        repository = await snapshot_reader(repository, request.commit) or repository
         size = await _blob_size_at(repository, request, relative, deadline)
         # Larger requests are lowered to the server's limit, as for ReadFile.
         limit = min(

@@ -228,7 +228,10 @@ async def _write_index(
     A path Git refuses anyway, such as a repository with no commit, keeps HEAD's entry and
     is counted as skipped. Git never runs inside a nested repository to find out first.
     """
-    paths = capture_paths(status.stdout, top_level, truncated=status.overflowed)
+    # Each path is opened component by component; up to 100,000 of them stay off the loop.
+    paths = await asyncio.to_thread(
+        capture_paths, status.stdout, top_level, truncated=status.overflowed
+    )
     refused: list[bytes] = []
     await _update_index(store, ["--force-remove"], paths.removed, refused, deadline)
     await _update_index(store, ["--add", "--remove", "--replace"], paths.added, refused, deadline)
@@ -350,7 +353,8 @@ async def publish(
         await store.run(
             ["prune", f"--expire={int(previous.captured_at)}"], deadline=deadline, background=True
         )
-    if snapshot_store.loose_objects(store.git_directory) > snapshot_store.LOOSE_OBJECTS_TO_PACK:
+    loose = await asyncio.to_thread(snapshot_store.loose_objects, store.git_directory)
+    if loose > snapshot_store.LOOSE_OBJECTS_TO_PACK:
         await store.run(["repack", "-d", "-l", "-q"], deadline=deadline, background=True)
 
 
@@ -414,16 +418,16 @@ class WorkingCopySnapshots:
         state = self._checkouts.get(checkout.top_level)
         return state is not None and state.capturing is not None and not state.capturing.done()
 
-    def store_for(self, checkout: GitRepository) -> GitRepository | None:
+    async def store_for(self, checkout: GitRepository) -> GitRepository | None:
         """The store a published snapshot of ``checkout`` lives in, while it passes its check.
 
         A store changed, or removed to make room for another, serves nothing until the next
-        capture makes it again.
+        capture makes it again. The check reads the store's files, so it runs in a thread.
         """
         state = self._checkouts.get(checkout.top_level)
         if state is None or state.store is None or state.store_record is None:
             return None
-        if not state.store_record.intact():
+        if not await asyncio.to_thread(state.store_record.intact):
             state.stale = True
             return None
         return state.store
@@ -470,7 +474,7 @@ class WorkingCopySnapshots:
                 state.failures += 1
                 _logger.info("Working-copy capture failed: %s", type(exc).__name__)
                 if isinstance(exc, GitError) and snapshot_store.is_missing_object_error(exc):
-                    self._stores.forget(checkout.top_level)
+                    await self._stores.forget(checkout.top_level)
                     state.drop_snapshot()
                 # The last snapshot stays; the next capture waits a refresh interval.
                 state.retry_after = self._clock() + REFRESH_AFTER_S

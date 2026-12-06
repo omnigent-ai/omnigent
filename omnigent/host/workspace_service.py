@@ -145,7 +145,8 @@ WRITE_ACCOUNT_FEATURE = "pull_request_account.write_account"
 
 def _snapshot_features() -> tuple[str, ...]:
     """The working-copy snapshot feature, where this host's flag turns it on."""
-    return (snapshots.FEATURE,) if snapshots.working_copy_snapshots() is not None else ()
+    # Never makes the stores: a capability check stays a few attribute reads.
+    return (snapshots.FEATURE,) if snapshots.available() else ()
 
 
 # The methods this host answers. Only these, and GetCapabilities, are dispatched.
