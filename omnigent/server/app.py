@@ -255,6 +255,7 @@ if TYPE_CHECKING:
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
+    from omnigent.planes.api import TurnDelivery
 
 _logger = logging.getLogger(__name__)
 
@@ -794,6 +795,30 @@ def _rewrite_web_ui_index(html: str, base_path: str) -> str:
         injection = f"<script>window.__OMNIGENT_BASE_PATH__ = {literal};</script>"
         rewritten = rewritten.replace("<head>", f"<head>{injection}", 1)
     return rewritten
+
+
+class _RejectInternalPathsMiddleware:
+    """Keep the separate service API out of public routing and static fallback."""
+
+    def __init__(self, app: ASGIApp, base_path: str) -> None:
+        self.app = app
+        self.base_path = base_path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path", "")
+        private = path == "/internal" or path.startswith("/internal/")
+        if self.base_path and path.startswith(self.base_path + "/"):
+            path = path[len(self.base_path) :]
+            private |= path == "/internal" or path.startswith("/internal/")
+        if private:
+            if scope["type"] == "http":
+                response = JSONResponse({"detail": "Not Found"}, status_code=404)
+                await response(scope, receive, send)
+                return
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
+        await self.app(scope, receive, send)
 
 
 class BasePathMiddleware:
@@ -2040,6 +2065,7 @@ def create_app(
     space_store: SpaceStore | None = None,
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
+    turn_delivery: "TurnDelivery | None" = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2920,7 +2946,9 @@ def create_app(
 
     app.state.session_inputs = factory_inputs
     # Deployments can replace this session-side boundary before workers start.
-    app.state.turn_delivery = InProcessTurnDelivery(app, factory_inputs)
+    app.state.turn_delivery = (
+        turn_delivery if turn_delivery is not None else InProcessTurnDelivery(app, factory_inputs)
+    )
 
     async def deliver_factory_turn(
         session: "Conversation",
@@ -6581,6 +6609,8 @@ def create_app(
         # Only wired when a base path is configured: a root deployment pays
         # no per-request cost.
         app.add_middleware(BasePathMiddleware, base_path=resolved_base_path)
+
+    app.add_middleware(_RejectInternalPathsMiddleware, base_path=resolved_base_path)
 
     if plane != "all":
         # Retain the existing endpoints and dependencies; only their ownership changes.

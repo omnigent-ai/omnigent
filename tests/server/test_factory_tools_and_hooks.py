@@ -739,3 +739,25 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         assert settled.notification_state == NOTIFICATION_QUEUED
         saved = store.get_item(session.id, batch.input_id)
         assert saved is not None and saved.data.startup_options.automatic == "ticket_update"
+
+        # A lost HTTP acknowledgement must not settle the real outbox event.
+        from omnigent.planes.http_client import HttpTurnDelivery
+
+        def timeout(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("Reply lost", request=request)
+
+        async with HttpTurnDelivery(
+            token="test-plane-token", transport=httpx.MockTransport(timeout)
+        ) as remote:
+            app.state.turn_delivery = remote
+            unconfirmed = factory.tickets.create_ticket(
+                project_id,
+                title="Unconfirmed remote input",
+                description="",
+                stage_id="open",
+                actor=EventActor(None),
+                payload={"title": "Unconfirmed remote input"},
+            )
+            await retry.run_pass()
+            [pending] = factory.tickets.list_events(project_id, unconfirmed.id).items
+            assert pending.notification_state == NOTIFICATION_BATCH_PENDING
