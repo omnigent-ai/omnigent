@@ -2849,7 +2849,7 @@ def build_hook_settings(
             "type": "command",
             "command": _python_hook_command(permission_command_parts),
             # Wait up to a day for the verdict. Claude Code's default
-            # command-hook timeout (~60s) would otherwise kill the hook
+            # command-hook timeout (600 s) would otherwise kill the hook
             # subprocess long before the user answers, putting the
             # prompt back in the TUI and flipping the web card to
             # "Resolved elsewhere". A day is effectively wait-forever
@@ -2887,7 +2887,9 @@ def build_hook_settings(
             f"if [ -r {relay_env_quoted} ] && command -v curl >/dev/null 2>&1; then "
             f". {relay_env_quoted}; "
             "out=$(printf '%s' \"$p\" | "
-            + relay_curl("/hook/claude/evaluate-policy", max_time=86400, options="-sf")
+            + relay_curl(
+                "/hook/claude/evaluate-policy", max_time=_VERDICT_HOOK_TIMEOUT_S, options="-sf"
+            )
             + ") && { printf '%s' \"$out\"; exit 0; }; fi; "
             f"printf '%s' \"$p\" | {evaluate_policy_python}"
         )
