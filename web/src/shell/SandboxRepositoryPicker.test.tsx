@@ -270,4 +270,21 @@ describe("SandboxRepositoryPicker", () => {
       { url: "https://git.example.com/org/repo", branch: "release" },
     ]);
   });
+
+  it("points to Connect GitHub when the user has not linked GitHub", async () => {
+    vi.mocked(fetchGithubRepos).mockResolvedValue({ connected: false, repos: [] });
+    renderPicker();
+    const hint = await screen.findByTestId("sandbox-repo-connect-github");
+    expect(within(hint).getByRole("link", { name: "Connect GitHub" })).toHaveAttribute(
+      "href",
+      expect.stringMatching(/\/settings\/integrations$/),
+    );
+    expect(screen.getByRole("textbox", { name: "Repository URL" })).toBeInTheDocument();
+  });
+
+  it("hides the Connect GitHub hint once GitHub is linked", async () => {
+    renderPicker();
+    await screen.findByRole("combobox", { name: "GitHub repository" });
+    expect(screen.queryByTestId("sandbox-repo-connect-github")).toBeNull();
+  });
 });

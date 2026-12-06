@@ -13,6 +13,9 @@ import httpx
 
 from omnigent.connections.github import GithubConnectionStore
 from omnigent.db.utils import now_epoch
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.git_providers.code_host_instances import NO_INSTANCES
+from omnigent.git_providers.github import GitHubProvider
 from omnigent.server.github_app import GitHubAppError
 from omnigent.server.github_app_client import GitHubAppClient
 
@@ -116,6 +119,54 @@ async def resolve_github_credential(
         "token": token,
         "login": connection.github_login if connection is not None else None,
     }
+
+
+def _broker_repository(url: str) -> str | None:
+    """``owner/repo`` for an HTTPS github.com URL the credential broker serves, else ``None``.
+
+    The sandbox's broker is git's credential helper for ``https://github.com``
+    only, so SSH remotes and other hosts never depend on a GitHub connection.
+    """
+    if not url.lower().startswith("https://"):
+        return None
+    parsed = GitHubProvider().parse_remote_url(url, NO_INSTANCES)
+    if parsed is None or parsed.host != "github.com":
+        return None
+    return parsed.repository
+
+
+async def require_connection_for_private_clones(
+    repo_urls: list[str],
+    *,
+    user_id: str,
+    store: GithubConnectionStore,
+    client: GitHubAppClient,
+) -> None:
+    """Reject a sandbox launch that would clone a private repo with no GitHub connection.
+
+    Without a connection the sandbox clones anonymously, which fails for a
+    private repo only after the sandbox has started. Public repos still clone
+    anonymously, and an inconclusive visibility check lets the launch proceed.
+
+    :param repo_urls: Clone URLs of the session's repository workspaces.
+    :param user_id: The session owner.
+    :param store: The GitHub connection store.
+    :param client: The GitHub App client.
+    :raises OmnigentError: ``INVALID_INPUT`` naming the first repo GitHub
+        reports as not readable anonymously.
+    """
+    repositories = [name for name in map(_broker_repository, repo_urls) if name is not None]
+    if not repositories:
+        return
+    if await resolve_access_token(user_id, store=store, client=client) is not None:
+        return
+    for repository in repositories:
+        if await client.is_publicly_readable(repository) is False:
+            raise OmnigentError(
+                f"Connect GitHub (Settings → Sandbox integrations) to clone {repository}: "
+                "it is private or does not exist, and this account has no GitHub connection",
+                code=ErrorCode.INVALID_INPUT,
+            )
 
 
 async def _run_sync(func, /, *args, **kwargs):
