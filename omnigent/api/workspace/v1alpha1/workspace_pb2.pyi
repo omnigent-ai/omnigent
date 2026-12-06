@@ -507,12 +507,14 @@ class WorkingFileMetadata(_message.Message):
     def __init__(self, size: _Optional[int] = ..., modified_unix_nanos: _Optional[int] = ..., changed_unix_nanos: _Optional[int] = ..., inode: _Optional[int] = ..., device: _Optional[int] = ...) -> None: ...
 
 class ListWorkingCopyChangesRequest(_message.Message):
-    __slots__ = ("comparison", "repository")
+    __slots__ = ("comparison", "repository", "from_snapshot")
     COMPARISON_FIELD_NUMBER: _ClassVar[int]
     REPOSITORY_FIELD_NUMBER: _ClassVar[int]
+    FROM_SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
     comparison: Comparison
     repository: str
-    def __init__(self, comparison: _Optional[_Union[Comparison, _Mapping]] = ..., repository: _Optional[str] = ...) -> None: ...
+    from_snapshot: bool
+    def __init__(self, comparison: _Optional[_Union[Comparison, _Mapping]] = ..., repository: _Optional[str] = ..., from_snapshot: _Optional[bool] = ...) -> None: ...
 
 class ListWorkingCopyChangesResponse(_message.Message):
     __slots__ = ("base", "files", "unrepresentable_names")
@@ -575,14 +577,16 @@ class ListRepositoryRefsResponse(_message.Message):
     def __init__(self, refs: _Optional[_Iterable[str]] = ..., truncated: _Optional[bool] = ..., default_branch_ref: _Optional[str] = ...) -> None: ...
 
 class ListBranchCommitsRequest(_message.Message):
-    __slots__ = ("base_revision", "head_revision", "repository")
+    __slots__ = ("base_revision", "head_revision", "repository", "include_working_copy")
     BASE_REVISION_FIELD_NUMBER: _ClassVar[int]
     HEAD_REVISION_FIELD_NUMBER: _ClassVar[int]
     REPOSITORY_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_WORKING_COPY_FIELD_NUMBER: _ClassVar[int]
     base_revision: str
     head_revision: str
     repository: str
-    def __init__(self, base_revision: _Optional[str] = ..., head_revision: _Optional[str] = ..., repository: _Optional[str] = ...) -> None: ...
+    include_working_copy: bool
+    def __init__(self, base_revision: _Optional[str] = ..., head_revision: _Optional[str] = ..., repository: _Optional[str] = ..., include_working_copy: _Optional[bool] = ...) -> None: ...
 
 class BranchCommit(_message.Message):
     __slots__ = ("object", "subject", "author_name", "author_time_unix", "root", "body")

@@ -817,6 +817,13 @@ message ListWorkingCopyChangesRequest {
   // its worktrees inside the workspace, and for any folder when the workspace
   // lies inside a larger repository. Feature "comparison.repository".
   string repository = 2;
+
+  // For a comparison whose head is the working copy, list it from the host's
+  // latest snapshot of the working copy instead of the working tree: the head
+  // side of each file is then a blob of `base.snapshot.commit`, read with
+  // ReadBaseFile. Without it the working tree is listed, as before. Feature
+  // "comparison.working_copy_snapshot"; a host without it ignores the field.
+  bool from_snapshot = 3;
 }
 
 // Files sorted by path, by byte value; at most 10,000.
@@ -909,6 +916,10 @@ message ListBranchCommitsRequest {
   // its worktrees inside the workspace, and for any folder when the workspace
   // lies inside a larger repository. Feature "comparison.repository".
   string repository = 3;
+
+  // Also describe the working copy's snapshot in `working_copy`, capturing it
+  // when one is due. Feature "comparison.working_copy_snapshot".
+  bool include_working_copy = 4;
 }
 
 message BranchCommit {
@@ -939,7 +950,7 @@ message ListBranchCommitsResponse {
 
   // The working copy's uncommitted changes as a commit above HEAD's, on a
   // host with the feature "comparison.working_copy_snapshot". Listed only
-  // when the head asked for is HEAD.
+  // when the request has `include_working_copy` and its head is HEAD.
   WorkingCopySnapshot working_copy = 4;
 }
 

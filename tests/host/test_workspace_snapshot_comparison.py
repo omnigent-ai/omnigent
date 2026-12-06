@@ -51,11 +51,19 @@ def _no_live_listing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(working_copy, "list_changes", refuse)
 
 
-async def _changes(root: Path, kind: int = COMPARISON_KIND_LAST_COMMIT):  # type: ignore[no-untyped-def]
+async def _changes(  # type: ignore[no-untyped-def]
+    root: Path, kind: int = COMPARISON_KIND_LAST_COMMIT, *, from_snapshot: bool = True
+):
     return await list_working_copy_changes(
         root,
-        ListWorkingCopyChangesRequest(comparison=Comparison(kind=kind)),  # type: ignore[arg-type]
+        ListWorkingCopyChangesRequest(
+            comparison=Comparison(kind=kind), from_snapshot=from_snapshot
+        ),  # type: ignore[arg-type]
     )
+
+
+def _commits_request(**fields: object) -> ListBranchCommitsRequest:
+    return ListBranchCommitsRequest(base_revision="HEAD", include_working_copy=True, **fields)  # type: ignore[arg-type]
 
 
 async def _captured(root: Path, kind: int = COMPARISON_KIND_LAST_COMMIT):  # type: ignore[no-untyped-def]
@@ -136,7 +144,7 @@ async def test_heads_commit_list_carries_the_working_copy_above_it(
     (root / "new.txt").write_text("new\n")
     await _captured(root)
 
-    listed = await list_branch_commits(root, ListBranchCommitsRequest(base_revision="HEAD"))
+    listed = await list_branch_commits(root, _commits_request())
 
     assert listed.working_copy.commit
     assert listed.working_copy.commit == (await _changes(root)).base.snapshot.commit
@@ -170,7 +178,7 @@ async def test_with_the_flag_off_the_working_copy_is_listed_as_before(
     (root / "new.txt").write_text("new\n")
 
     response = await _changes(root)
-    listed = await list_branch_commits(root, ListBranchCommitsRequest(base_revision="HEAD"))
+    listed = await list_branch_commits(root, _commits_request())
 
     assert [file.path for file in response.files] == ["new.txt"]
     assert response.files[0].HasField("working") and not response.base.HasField("snapshot")
@@ -226,3 +234,20 @@ async def test_a_failure_to_remove_the_stores_is_logged_and_shutdown_goes_on(
     await connect._close_working_copy_snapshots()
 
     assert "Couldn't remove the working-copy snapshot stores" in caplog.text
+
+
+async def test_a_client_that_doesnt_ask_for_the_snapshot_gets_the_working_tree_as_before(
+    snapshots_on: None, tmp_path: Path
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    (root / "new.txt").write_text("new\n")
+    await _captured(root)  # a snapshot exists, made for a client that asked
+
+    response = await _changes(root, from_snapshot=False)
+    listed = await list_branch_commits(root, ListBranchCommitsRequest(base_revision="HEAD"))
+
+    assert sorted(file.path for file in response.files) == ["a.txt", "new.txt"]
+    assert all(file.HasField("working") for file in response.files)
+    assert not response.base.HasField("snapshot")
+    assert not listed.HasField("working_copy")

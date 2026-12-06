@@ -980,7 +980,8 @@ async def list_working_copy_changes(
     """The changes against the requested base, beneath ``root``.
 
     A comparison that can't be made answers with its reason in ``base.unavailable``. With
-    working-copy snapshots on, a working-copy comparison is listed from the latest snapshot.
+    working-copy snapshots on, a working-copy comparison that asks ``from_snapshot`` is listed
+    from the latest snapshot.
 
     :param checked: The repository a folder check already found at ``root``, reused as is.
     :param workspace: The workspace the request reads; defaults to ``root``.
@@ -992,9 +993,10 @@ async def list_working_copy_changes(
         from omnigent.host.workspace_git.snapshot_comparison import snapshot_changes
 
         working_copy_head = base.kind != COMPARISON_KIND_REVISIONS or base.head_is_working_copy
+        # Only a client that asks, since it must read the head side from the snapshot too.
         from_snapshot = (
             await snapshot_changes(repository, base, workspace or root, deadline)
-            if working_copy_head
+            if working_copy_head and request.from_snapshot
             else None
         )
         if from_snapshot is not None:

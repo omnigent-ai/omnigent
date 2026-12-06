@@ -437,7 +437,8 @@ async def list_branch_commits(
     response = ListBranchCommitsResponse(
         base=comparison.to_message(), commits=commits, truncated=truncated
     )
-    if request.head_revision in ("", "HEAD"):
+    # Only a client that asks: no other caller would read it, so none pays for a capture.
+    if request.include_working_copy and request.head_revision in ("", "HEAD"):
         from omnigent.host.workspace_git.snapshot_comparison import working_copy_entry
 
         entry = working_copy_entry(repository, comparison.head, workspace or root)

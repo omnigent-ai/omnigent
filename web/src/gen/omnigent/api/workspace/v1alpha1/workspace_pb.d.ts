@@ -1102,6 +1102,17 @@ export declare type ListWorkingCopyChangesRequest = Message<"omnigent.api.worksp
    * @generated from field: string repository = 2;
    */
   repository: string;
+
+  /**
+   * For a comparison whose head is the working copy, list it from the host's
+   * latest snapshot of the working copy instead of the working tree: the head
+   * side of each file is then a blob of `base.snapshot.commit`, read with
+   * ReadBaseFile. Without it the working tree is listed, as before. Feature
+   * "comparison.working_copy_snapshot"; a host without it ignores the field.
+   *
+   * @generated from field: bool from_snapshot = 3;
+   */
+  fromSnapshot: boolean;
 };
 
 /**
@@ -1343,6 +1354,14 @@ export declare type ListBranchCommitsRequest = Message<"omnigent.api.workspace.v
    * @generated from field: string repository = 3;
    */
   repository: string;
+
+  /**
+   * Also describe the working copy's snapshot in `working_copy`, capturing it
+   * when one is due. Feature "comparison.working_copy_snapshot".
+   *
+   * @generated from field: bool include_working_copy = 4;
+   */
+  includeWorkingCopy: boolean;
 };
 
 /**
@@ -1429,7 +1448,7 @@ export declare type ListBranchCommitsResponse = Message<"omnigent.api.workspace.
   /**
    * The working copy's uncommitted changes as a commit above HEAD's, on a
    * host with the feature "comparison.working_copy_snapshot". Listed only
-   * when the head asked for is HEAD.
+   * when the request has `include_working_copy` and its head is HEAD.
    *
    * @generated from field: omnigent.api.workspace.v1alpha1.WorkingCopySnapshot working_copy = 4;
    */

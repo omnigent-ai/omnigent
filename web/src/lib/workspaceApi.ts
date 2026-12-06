@@ -878,7 +878,10 @@ export function listWorkingCopyChangesViaWorkspaceApi(
   return viaWorkspaceApi(
     sessionId,
     "listWorkingCopyChanges",
-    (client) => client.listWorkingCopyChanges({ comparison, repository }, { signal }),
+    // Every reader of this listing reads a snapshot's head side from the snapshot, so it
+    // asks for one; a host without snapshots ignores the field and lists the working tree.
+    (client) =>
+      client.listWorkingCopyChanges({ comparison, repository, fromSnapshot: true }, { signal }),
     { ...GIT_OPTIONS, signal, features: comparisonFeatures(comparison, repository) },
   );
 }
@@ -975,7 +978,13 @@ export function listBranchCommitsViaWorkspaceApi(
     "listBranchCommits",
     (client) =>
       client.listBranchCommits(
-        { baseRevision: range.base, headRevision: range.head, repository },
+        // The Commits list shows the working copy's snapshot, where the host keeps one.
+        {
+          baseRevision: range.base,
+          headRevision: range.head,
+          repository,
+          includeWorkingCopy: true,
+        },
         { signal },
       ),
     {
