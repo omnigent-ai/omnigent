@@ -416,7 +416,7 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
         reads += 1
         if reads == 2:
             loop.call_soon_threadsafe(read_ready.set)
-            release_read.wait()
+            assert release_read.wait(10), "The final read was not released"
         return items
 
     async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
@@ -430,9 +430,11 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
     drain = next(iter(inputs._drains.values()))[0]
     drains = {drain}
     try:
-        await read_ready.wait()
+        async with asyncio.timeout(5):
+            await read_ready.wait()
         if action == "shutdown":
-            await inputs.shutdown()
+            async with asyncio.timeout(5):
+                await inputs.shutdown()
             assert drain.done()
         else:
             assert await deliver_turn(
@@ -440,13 +442,15 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
             )
             drains.update(task for task, _wake in inputs._drains.values())
             release_read.set()
-            await asyncio.gather(*drains)
+            async with asyncio.timeout(5):
+                await asyncio.gather(*drains)
             assert sent == ["Two"]
             assert conversations.list_pending_inputs(session.id) == []
     finally:
         release_read.set()
-        await inputs.shutdown()
-        await asyncio.gather(*drains, return_exceptions=True)
+        async with asyncio.timeout(5):
+            await inputs.shutdown()
+            await asyncio.gather(*drains, return_exceptions=True)
 
 
 @pytest.mark.asyncio
