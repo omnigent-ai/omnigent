@@ -774,6 +774,8 @@ def _page_limit(value: Any, most: int) -> int:
     return value
 
 
+# How many times a pending draft write retries after losing to another upload.
+_PENDING_ATTEMPTS = 3
 # Prefix of the cursor that continues the viewer's own templates (see ``templates``).
 _OWNER_CURSOR = "owner:"
 # Shelf lists keep their order in one document, so a page cursor is a position in it.
@@ -985,20 +987,39 @@ class SpaceService:
         }
 
     def _note_pending(self, space: Space, revision_id: str) -> None:
-        """Remember the viewer's newest draft of *space*, the one a template's owner reviews. The
-        caller is writing the draft in the viewer's own folder."""
+        """Remember the viewer's newest draft of a template, the one its owner reviews. The caller
+        is writing the draft in the viewer's own folder. Ordinary spaces keep no pending draft.
+
+        Best effort: the draft is saved already, so a write that keeps losing to another upload
+        of the viewer's (a few tries) is logged, and the banner misses that draft only.
+        """
+        if self._settings(space)["mode"] != "template":
+            return
         store = ImmutableDocumentStore(
             self._own(space, writing=True), USER_SESSION_ROOT, limits=_STATE_STORE_LIMITS
         )
         value = {"revision_id": revision_id}
         operation_id = "pending-" + _digest([revision_id])
-        current = store.get("pending", "current")
-        if current is None:
-            store.create("pending", "current", value, operation_id, self.viewer.user_id)
-        else:
-            store.replace(
-                "pending", "current", value, current.version, operation_id, self.viewer.user_id
-            )
+        for _ in range(_PENDING_ATTEMPTS):
+            try:
+                current = store.get("pending", "current")
+                if current is None:
+                    store.create("pending", "current", value, operation_id, self.viewer.user_id)
+                else:
+                    store.replace(
+                        "pending",
+                        "current",
+                        value,
+                        current.version,
+                        operation_id,
+                        self.viewer.user_id,
+                    )
+                return
+            except Conflict:
+                continue  # Another upload wrote it first: read it again.
+            except (StoreError, OSError):
+                break
+        _log.warning("could not record a template's pending draft", exc_info=True)
 
     def _pending_revision(
         self, space: Space, permissions: SpacePermissions, publication: dict | None

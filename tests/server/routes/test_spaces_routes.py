@@ -1241,7 +1241,7 @@ async def test_a_template_is_used_with_or_without_its_sample_data(
 async def test_owners_see_their_own_published_templates_first(
     client: httpx.AsyncClient,
 ) -> None:
-    await _published(client)  # A space, not a template.
+    await _published(client)  # A space, not a template, listed before the template below.
     unpublished = await client.post(
         "/v1/spaces", json={"name": "Draft", "as_template": True}, headers=_as(ALICE)
     )
@@ -1252,6 +1252,17 @@ async def test_owners_see_their_own_published_templates_first(
     assert [(item["template_id"], item["shared_via"]) for item in listed] == [
         (template["template_id"], "owner")
     ]
+    # A small page can come back empty while the spaces before the template are read, and
+    # still continues to it.
+    found, cursor = [], None
+    for _ in range(10):
+        query = {"limit": 1, **({"cursor": cursor} if cursor else {})}
+        page = (await client.get("/v1/spaces/templates", params=query, headers=_as(ALICE))).json()
+        found += [item["template_id"] for item in page["items"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert found == [template["template_id"]]
 
 
 async def test_a_template_draft_is_pending_for_its_owner_until_it_is_published(

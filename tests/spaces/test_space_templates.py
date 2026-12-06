@@ -298,6 +298,56 @@ def test_a_template_reports_the_viewers_newest_unpublished_draft(spaces: Fixture
     assert spaces.service(2).get(app["id"])["pending_revision_id"] is None
 
 
+def test_a_pending_draft_write_that_loses_to_another_upload_is_retried(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.spaces.documents import ImmutableDocumentStore
+
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    real_create, real_replace = ImmutableDocumentStore.create, ImmutableDocumentStore.replace
+    lost = {"create": 1, "replace": 1}
+
+    def lose_once(name, real):  # type: ignore[no-untyped-def]
+        def wrapped(self, collection, *args, **kwargs):  # type: ignore[no-untyped-def]
+            # Another upload of the viewer's wrote the pending document first, once.
+            if collection == "pending" and lost[name]:
+                lost[name] -= 1
+                raise Conflict("pending changed", reason="version_mismatch")
+            return real(self, collection, *args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(ImmutableDocumentStore, "create", lose_once("create", real_create))
+    monkeypatch.setattr(ImmutableDocumentStore, "replace", lose_once("replace", real_replace))
+    first = revision(owner, app)  # The pending document is created after one lost write.
+    assert owner.get(app["id"])["pending_revision_id"] == first["id"]
+    second = revision(owner, app, html="<main>v2</main>")  # Replaced after one lost write.
+    assert owner.get(app["id"])["pending_revision_id"] == second["id"]
+
+
+def test_an_ordinary_space_keeps_no_pending_draft(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.spaces.documents import ImmutableDocumentStore
+
+    owner = spaces.service(1)
+    app = owner.create("Synthetic board")
+    writes: list[str] = []
+    real_create = ImmutableDocumentStore.create
+
+    def spy(self, collection, *args, **kwargs):  # type: ignore[no-untyped-def]
+        writes.append(collection)
+        return real_create(self, collection, *args, **kwargs)
+
+    monkeypatch.setattr(ImmutableDocumentStore, "create", spy)
+    first = revision(owner, app)
+    second = revision(owner, app, html="<main>v2</main>")
+    assert "pending" not in writes
+    assert owner.get(app["id"])["pending_revision_id"] is None
+    assert first["id"] != second["id"]
+
+
 def test_a_template_page_carries_its_page_and_defaults_and_nothing_else(spaces: Fixture) -> None:
     app = publish_template(spaces)
     page = spaces.service(2).template(app["template_id"])
@@ -324,6 +374,9 @@ def test_a_viewers_templates_page_through_their_own_and_then_the_shared_ones(
         created = revision(user, made)
         user.publish(made["id"], {"revision_id": created["id"], "if_version": None})
 
+    # Ordinary and unpublished spaces come before the published ones in the owner's index.
+    user.create("Plain board")
+    user.create("Unpublished course", as_template=True)
     seen: list[tuple[str, str]] = []
     cursor = None
     for _ in range(10):
@@ -334,9 +387,13 @@ def test_a_viewers_templates_page_through_their_own_and_then_the_shared_ones(
         if cursor is None:
             break
     assert cursor is None
-    assert sorted(seen) == sorted(
-        [("Mine 0", "owner"), ("Mine 1", "owner"), ("Synthetic course", "user")]
-    ), shared["template_id"]
+    # The viewer's own first, in their index order, then the shared one.
+    assert [via for _, via in seen] == ["owner", "owner", "user"], shared["template_id"]
+    assert sorted(name for name, _ in seen) == [
+        "Mine 0",
+        "Mine 1",
+        "Synthetic course",
+    ]
 
 
 def test_owners_list_their_own_published_templates(spaces: Fixture) -> None:
