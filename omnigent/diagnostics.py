@@ -153,6 +153,7 @@ def collect_snapshot(*, server_url: str | None = None, timeout: float = 5.0) -> 
         Contains no secrets.
     """
     server_version: str | None = None
+    server_name: str | None = None
     auth_source = _local_auth_source()
     auth_source_origin = "local-env"
 
@@ -161,12 +162,17 @@ def collect_snapshot(*, server_url: str | None = None, timeout: float = 5.0) -> 
         if info is not None:
             version = info.get("server_version")
             server_version = str(version) if version else None
+            raw_name = info.get("server_name")
+            server_name = (
+                raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+            )
             auth_source = _auth_source_from_info(info)
             auth_source_origin = "server"
 
     return {
         "cli_version": _local_version(),
         "server_version": server_version,
+        "server_name": server_name,
         "server_url": redact_url(server_url),
         "auth_source": auth_source,
         "auth_source_origin": auth_source_origin,
