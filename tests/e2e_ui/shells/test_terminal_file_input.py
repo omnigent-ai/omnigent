@@ -218,28 +218,31 @@ def test_terminal_types_the_own_paths_of_items_dropped_on_this_machine(
 
     textarea = terminal.locator(_INPUT)
     typed = tmp_path / "typed.txt"
-    # Non-canonical, so each typed byte reaches the file at once, with no Enter.
+    # Non-canonical, so each typed byte reaches the file at once, with no Enter. Bracketed paste
+    # stays on for ``cat``, so the typed word always comes framed, as at a shell prompt.
     textarea.focus()
-    page.keyboard.insert_text(f"stty -icanon min 1 -echo; cat -v > {typed.name}")
+    page.keyboard.insert_text(
+        f"stty -icanon min 1 -echo; printf '\\033[?2004h'; cat -v > {typed.name}"
+    )
     page.keyboard.press("Enter")
     poll_until(typed.exists, timeout_s=10, interval_s=0.05)
     claimed = page.evaluate(_GESTURE, ["drop", _SCREEN, ""])
     assert claimed == {"dragenter": False, "dragover": True, "drop": True}
 
     expected = "/tmp/drops/it\\'s\\ \\$HOME\\;\\(x\\)\\ shot.png "
-
-    def typed_text() -> str:
-        return typed.read_text().replace("^[[200~", "").replace("^[[201~", "")
-
-    poll_until(lambda: typed_text() == expected, timeout_s=10, interval_s=0.05)
+    # The word arrives as one paste, inside xterm's own bracketed-paste framing.
+    framed = f"^[[200~{expected}^[[201~"
+    poll_until(lambda: typed.read_text() == framed, timeout_s=10, interval_s=0.05)
     textarea.focus()
     page.keyboard.press("Control+C")
     page.keyboard.insert_text("stty sane")
     page.keyboard.press("Enter")
 
     # The shell reads each typed word back as exactly the path the desktop shell answered.
+    word = tmp_path / "word.txt"
+    word.write_text(typed.read_text().removeprefix("^[[200~").removesuffix("^[[201~"))
     printed = tmp_path / "printed.txt"
-    page.keyboard.insert_text(f"eval \"printf '[%s]\\\\n' $(cat {typed.name})\" > {printed.name}")
+    page.keyboard.insert_text(f"eval \"printf '[%s]\\\\n' $(cat {word.name})\" > {printed.name}")
     page.keyboard.press("Enter")
     poll_until(lambda: printed.exists() and printed.read_text().endswith("\n"), timeout_s=10)
     assert printed.read_text() == "[/tmp/drops/it's $HOME;(x) shot.png]\n"
