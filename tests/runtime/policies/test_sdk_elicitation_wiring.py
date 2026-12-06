@@ -546,6 +546,18 @@ class _FakeHost:
     def __init__(self) -> None:
         """Initialize with an empty output log."""
         self.outputs: list[Any] = []
+        self.program_statuses: list[tuple[str, str | None]] = []
+
+    def set_program_status(
+        self, state: str, *, kind: str | None = None, message: str | None = None
+    ) -> None:
+        """Record an OSC 7501 status report.
+
+        :param state: The reported state, e.g. ``"blocked"``.
+        :param kind: What a ``blocked`` state waits for, e.g. ``"permission"``.
+        :param message: The one-line reason; not recorded.
+        """
+        self.program_statuses.append((state, kind))
 
     def output(self, item: Any) -> None:
         """Record the item.
@@ -631,12 +643,15 @@ async def test_repl_hook_renders_and_awaits_future() -> None:
     await asyncio.sleep(0)
     assert state.pending is True
     assert host.outputs, "elicitation hook rendered nothing"
+    # The terminal hears that the agent is blocked on an approval.
+    assert host.program_statuses == [("blocked", "permission")]
 
     # Resolve via the same path the main input loop takes.
     resolved = state.resolve_verdict(repl_mod._ApprovalVerdict.APPROVE_ONCE)
     assert resolved is True
     result = await task
     assert result is True
+    assert host.program_statuses[-1] == ("working", None)
 
 
 @pytest.mark.asyncio
