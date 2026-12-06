@@ -21,6 +21,11 @@ orchestrator and:
 - watches the lead itself: when it failed, its main session is gone, or a
   queued message has waited ``lead_response_minutes`` while it sat idle, the
   loop restarts it, then rolls it over, or restores a deleted one;
+- tells the owner, once, when the router's session or a role's session has been
+  mid-turn for ``stall_minutes`` without output of its own, and tells the lead
+  about a stalled role too. Messages queued to a session aren't its output. A
+  ticket waiting on a stuck role gets a note saying so instead of a park, since
+  it isn't waiting on the owner;
 - gives the lead a short periodic review turn every ``review_hours`` when the
   board changed since the last one;
 - wakes the lead once about tickets people filed that are still untriaged a few
@@ -80,6 +85,11 @@ NOTE_PREFIX = "Reliability check"
 _CHECK_SECONDS = float(os.environ.get("OMNIGENT_RELIABILITY_CHECK_SECONDS", "60"))
 _ENABLED = os.environ.get("OMNIGENT_RELIABILITY_LOOP", "1") not in ("0", "false", "off")
 _MID_TURN = ("running", "waiting")
+# Newest items a mid-turn check reads to find the session's own latest output.
+_OUTPUT_SCAN_ITEMS = 50
+# Set on a session while it is stuck on one tool call, to a short reason; a flag,
+# written by the stuck-tool-call check, which tells the router itself.
+STUCK_LABEL = "omnigent.stuck"
 # Unfinished tickets one pass reads and checks, so a huge board can't stall the loop.
 _BOARD_TICKETS_MAX = 500
 # Finished tickets the first pass reads to find their `waiting` labels; later passes
@@ -348,6 +358,12 @@ def loop_park(events: list[dict[str, Any]], lead_sessions: set[Any]) -> LoopPark
     return park
 
 
+def _waited_roles(stages: list[dict[str, Any]], config: dict[str, Any]) -> dict[str, str]:
+    """Stages whose tickets wait on a role whatever their assignee: review on the Reviewer."""
+    review = review_stage_id(stages, config)
+    return {review: REVIEWER_NAME} if review else {}
+
+
 def _when(timestamp: float) -> str:
     from datetime import UTC, datetime
 
@@ -384,6 +400,10 @@ class ProjectState:
     review_stage_warned: bool = False
     # The last pass hit the unfinished-ticket cap; logged once each time it starts.
     board_truncated: bool = False
+    # Router and role session id -> its mid-turn watch, while it's mid-turn.
+    session_stalls: dict[str, SessionStall] = field(default_factory=dict)
+    # Ticket id -> the stuck session its last "waiting on a stuck session" note named.
+    stuck_waits: dict[str, str] = field(default_factory=dict)
     # Finished tickets with a `waiting` label, and the wall-clock time they were last
     # looked for; ``None`` until this process has read the finished tickets once.
     finished_waits: set[str] = field(default_factory=set)
@@ -392,7 +412,17 @@ class ProjectState:
 
 @dataclass
 class MidTurn:
-    marks: dict[str, int]
+    marks: dict[str, Any]
+    since: float
+    reported: bool = False
+
+
+@dataclass
+class SessionStall:
+    """A watched session seen mid-turn: its last own output and status, since when."""
+
+    output: str | None
+    status: str
     since: float
     reported: bool = False
 
@@ -405,6 +435,9 @@ class SessionView:
     position: int
     dead: bool
     oldest_pending_at: int | None
+    agent_id: str | None = None
+    # Why the session reports itself stuck on a tool call, or ``None``.
+    stuck: str | None = None
 
 
 def _state_path() -> Path:
@@ -608,7 +641,29 @@ class ReliabilityLoop:
             position=int(conv.next_position or 0),
             dead=status == "failed" or conv.labels.get(STARTUP_LABEL) == "failed",
             oldest_pending_at=min(waiting) if waiting else None,
+            agent_id=conv.agent_id,
+            stuck=conv.labels.get(STUCK_LABEL) or None,
         )
+
+    async def _own_output(self, session_id: str) -> str | None:
+        """The id of the session's newest item of its own making, or ``None`` if none is recent.
+
+        Messages people or other sessions send it, delivered or still queued, are left
+        out, so incoming mail doesn't make a stuck session look busy.
+        """
+        from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+        conversations = self._notifications.inputs.conversations
+        page = await asyncio.to_thread(
+            conversations.list_items, session_id, limit=_OUTPUT_SCAN_ITEMS, order="desc"
+        )
+        for item in page.data:
+            if item.response_id == PENDING_INPUT_RESPONSE_ID:
+                continue
+            if item.type == "message" and getattr(item.data, "role", None) == "user":
+                continue
+            return item.id
+        return None
 
     async def _send(self, session_id: str, text: str, user_id: str | None) -> None:
         from starlette.datastructures import Headers
@@ -714,6 +769,9 @@ class ReliabilityLoop:
         working_ids = working_stage_ids(stages)
         working = {stage["id"]: stage["name"] for stage in stages if stage["id"] in working_ids}
         ship_stage = ship_stage_id(stages, project.config)
+        identities = await project_identities(self.app, project)
+        stuck = await self._check_session_stalls(project, state, config, now, identities)
+        waits_on = _waited_roles(stages, project.config)
         excluded = await router_session_ids(self.app, project)
         # Later stages first, so a capped read keeps the work nearest to shipping.
         board = await tickets_in_stages(
@@ -748,6 +806,8 @@ class ReliabilityLoop:
                 continue
             if await self._check_owner_wait(project, state, config, ticket, excluded, now):
                 continue
+            if await self._note_stuck_wait(project, state, ticket, stuck, waits_on):
+                continue
             await self._check_ticket(
                 project, state, config, ticket, working[ticket["stage_id"]], excluded, now
             )
@@ -760,6 +820,8 @@ class ReliabilityLoop:
             state.mid_turn.pop(ticket_id, None)
         for ticket_id in set(state.waits) - seen - finished:
             state.waits.pop(ticket_id, None)
+        for ticket_id in set(state.stuck_waits) - seen:
+            state.stuck_waits.pop(ticket_id, None)
         for ticket_id in set(state.ship_reminded) - seen:
             state.ship_reminded.pop(ticket_id, None)
         for ticket_id in set(state.tickets) - seen:
@@ -925,7 +987,8 @@ class ReliabilityLoop:
         queue behind the stuck turn.
         """
         ticket_id = ticket["id"]
-        marks = {worker.id: worker.position for worker in running}
+        # Queued messages aren't the worker's output, so only its own items count.
+        marks = {w.id: (w.status, await self._own_output(w.id)) for w in running}
         entry = state.mid_turn.get(ticket_id)
         if entry is None or entry.marks != marks:
             state.mid_turn[ticket_id] = MidTurn(marks=marks, since=now)
@@ -954,6 +1017,172 @@ class ReliabilityLoop:
             f"worker {workers} has been running for {minutes} min with no new output; "
             + (f"told the router `{router[:8]}`." if router else "no router to tell."),
         )
+
+    async def _check_session_stalls(
+        self,
+        project: Any,
+        state: ProjectState,
+        config: Settings,
+        now: float,
+        identities: list[Any],
+    ) -> dict[str, tuple[str, str]]:
+        """Tell the owner, once per stall, when the router or a role is stuck mid-turn.
+
+        The router can't nudge itself, so its stall goes to the owner. A role's also
+        goes to the router, unless a ticket's worker check already told it.
+
+        :returns: Stuck roles by casefolded name: ``(session id, why)``.
+        """
+        stuck: dict[str, tuple[str, str]] = {}
+        choice = await project_router(self.app, project, identities)
+        watched: dict[str, str] = {}
+        if choice.session_id:
+            watched[choice.session_id] = "The Lead" if choice.is_lead else choice.name
+        for identity in identities:
+            if identity.active_session_id and identity.active_session_id not in watched:
+                watched[identity.active_session_id] = identity.name
+        for session_id in set(state.session_stalls) - set(watched):
+            state.session_stalls.pop(session_id, None)
+        for session_id, name in watched.items():
+            view = await self._session(session_id)
+            if view is None or view.status not in _MID_TURN:
+                state.session_stalls.pop(session_id, None)
+                continue
+            # A stale label on a session no longer running mustn't hold its tickets.
+            labelled = bool(view.stuck) and view.status == "running"
+            if labelled:
+                stuck[name.casefold()] = (session_id, f"stuck on {view.stuck}")
+            output = await self._own_output(session_id)
+            entry = state.session_stalls.get(session_id)
+            moved = entry is None or view.status != entry.status
+            if entry is not None and output is not None and output != entry.output:
+                moved = True
+            if moved:
+                state.session_stalls[session_id] = SessionStall(
+                    output=output, status=view.status, since=now
+                )
+                continue
+            if entry is None or now - entry.since < config.stall_s:
+                continue
+            minutes = int((now - entry.since) // 60)
+            stuck.setdefault(
+                name.casefold(),
+                (session_id, f"mid-turn for {minutes} min with no output of its own"),
+            )
+            if entry.reported:
+                continue
+            entry.reported = True
+            is_router = session_id == choice.session_id
+            await self._tell_owner_stalled(project, view, name, minutes, entry.since)
+            told_by_ticket = any(
+                session_id in stall.marks and stall.reported for stall in state.mid_turn.values()
+            )
+            # A session marked stuck on a tool call was already reported to the router.
+            if not is_router and choice.session_id and not told_by_ticket and not labelled:
+                await self._send(
+                    choice.session_id,
+                    f"[{NOTE_PREFIX}] {name}'s session `{session_id[:8]}` has been mid-turn for "
+                    f"{minutes} min with no output of its own. It may be stuck on a terminal "
+                    "prompt or a command waiting on input. Check its session and interrupt or "
+                    "message it if it's stuck. The owner was told too.",
+                    project.user_id,
+                )
+            _logger.info(
+                "Reliability: project %s: %s's session %s has been mid-turn for %d min "
+                "with no output",
+                project.id,
+                name,
+                session_id,
+                minutes,
+            )
+        return stuck
+
+    async def _note_stuck_wait(
+        self,
+        project: Any,
+        state: ProjectState,
+        ticket: dict[str, Any],
+        stuck: dict[str, tuple[str, str]],
+        waits_on: dict[str, str],
+    ) -> bool:
+        """Say once that a ticket waits on a stuck role; return whether it does.
+
+        Such a ticket isn't waiting on the owner, so it gets no ladder or park.
+        """
+        ticket_id = ticket["id"]
+        names = [
+            label.get("value") or ""
+            for label in ticket.get("labels") or []
+            if isinstance(label, dict) and label.get("key") == "assignee"
+        ]
+        if ticket.get("stage_id") in waits_on:
+            names.append(waits_on[ticket["stage_id"]])
+        found = next(
+            ((name, stuck[name.casefold()]) for name in names if name.casefold() in stuck), None
+        )
+        if found is None:
+            state.stuck_waits.pop(ticket_id, None)
+            return False
+        name, (session_id, why) = found
+        state.tickets.pop(ticket_id, None)
+        state.escalated.discard(ticket_id)
+        if state.stuck_waits.get(ticket_id) != session_id:
+            state.stuck_waits[ticket_id] = session_id
+            await self._note(
+                project,
+                ticket_id,
+                f"this ticket is waiting on {name}, whose session `{session_id[:8]}` is {why}. "
+                "It isn't waiting on the owner; the stuck session was reported.",
+            )
+        return True
+
+    async def _tell_owner_stalled(
+        self, project: Any, view: SessionView, name: str, minutes: int, since: float
+    ) -> None:
+        """Put a stalled-session notice in the project owner's Inbox; best effort."""
+        from omnigent.errors import OmnigentError
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+        from omnigent.server.inbox_dedupe import DedupeInputs, dedupe_key, normalize_topic
+        from omnigent.stores.inbox_item_store import DuplicateInboxItemError, NewInboxItem
+
+        store = getattr(self.app.state, "inbox_item_store", None)
+        user_id = project.user_id or RESERVED_USER_LOCAL
+        enabled = getattr(self.app.state, "inbox_items_enabled_for", None)
+        if store is None or view.agent_id is None or (enabled and not enabled(user_id)):
+            _logger.warning(
+                "Reliability: no Inbox to tell the owner that %s's session %s is stalled",
+                name,
+                view.id,
+            )
+            return
+        subject = name if name == "The Lead" else f"The {name} role"
+        inputs = DedupeInputs(
+            kind="info",
+            primary_link=None,
+            topic=normalize_topic(f"stalled session {view.id} {int(since)}"),
+        )
+        item = NewInboxItem(
+            user_id=user_id,
+            source_session_id=view.id,
+            agent_id=view.agent_id,
+            kind="info",
+            title=f"{subject} in {project.name} may be stuck",
+            body_md=(
+                f"Its session has been mid-turn for {minutes} minutes with no output of its "
+                "own. It may be waiting on a terminal prompt or a command reading input. Open "
+                "the session to check, then answer the prompt or interrupt it."
+            ),
+            links=[],
+            actions=[],
+            media=[],
+            primary_link=None,
+            topic=inputs.topic,
+            dedupe_key=dedupe_key(inputs),
+        )
+        try:
+            await asyncio.to_thread(store.create, item)
+        except (DuplicateInboxItemError, OmnigentError):
+            _logger.info("Reliability: stalled-session notice for %s not posted", view.id)
 
     # -- waiting on the owner --------------------------------------------------
 

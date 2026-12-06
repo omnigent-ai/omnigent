@@ -3113,6 +3113,8 @@ def create_app(
             return False
         return all(proactive_agent_settings_store.read(user_id))
 
+    # The reliability loop posts owner notices here, subject to the same gate.
+    app.state.inbox_item_store = inbox_item_store
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
     app.state.proactive_agent_available = proactive_agent_available

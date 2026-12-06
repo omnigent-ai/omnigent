@@ -34,12 +34,34 @@ class FakeConv:
     side_chat_parent_id: str | None = None
     title: str | None = None
     created_at: int = 0
+    agent_id: str | None = "agent-1"
 
 
 class FakeConversations:
     def __init__(self) -> None:
         self.convs: dict[str, FakeConv] = {}
         self.pending: dict[str, list[Any]] = {}
+        self.items: dict[str, list[SimpleNamespace]] = {}
+
+    def add_item(self, session_id: str, kind: str) -> None:
+        """Append a session's own output, a message sent to it, or a queued input."""
+        rows = self.items.setdefault(session_id, [])
+        own = SimpleNamespace(type="function_call", response_id="resp", data=SimpleNamespace())
+        to_it = SimpleNamespace(role="user")
+        sent = SimpleNamespace(type="message", response_id="resp", data=to_it)
+        queued = SimpleNamespace(type="message", response_id="pending_input", data=sent.data)
+        item = {"own": own, "sent": sent, "queued": queued}[kind]
+        rows.append(SimpleNamespace(**vars(item), id=f"{session_id}-{len(rows)}"))
+        # Like the store, every append takes the session's next position.
+        if session_id in self.convs:
+            self.convs[session_id].next_position += 1
+
+    def list_items(
+        self, session_id: str, *, limit: int = 100, order: str = "asc", **_: Any
+    ) -> Any:
+        rows = self.items.get(session_id, [])
+        rows = rows[::-1] if order == "desc" else rows
+        return SimpleNamespace(data=rows[:limit])
 
     def get_conversation(self, session_id: str) -> FakeConv | None:
         return self.convs.get(session_id)
@@ -172,20 +194,27 @@ def world(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> SimpleNamespace:
     )
     project = SimpleNamespace(
         id="p1",
+        name="Alpha project",
         user_id=None,
         main_session_id="lead",
         retired_main_session_ids=[],
         config={"reliability": {"stall_minutes": 10, "step_minutes": 5}},
     )
+    identities: list[Any] = []
     projects = SimpleNamespace(
-        get=lambda *a, **k: project, list_main_sessions=list, list_identities=lambda *a, **k: []
+        get=lambda *a, **k: project,
+        list_main_sessions=list,
+        list_identities=lambda *a, **k: list(identities),
     )
+    inbox = SimpleNamespace(created=[])
+    inbox.create = inbox.created.append
     app = SimpleNamespace(
         state=SimpleNamespace(
             project_ticket_notifications=SimpleNamespace(
                 inputs=inputs, tickets=tickets, projects=projects
             ),
             permission_store=None,
+            inbox_item_store=inbox,
         )
     )
     restarts: list[str] = []
@@ -211,6 +240,8 @@ def world(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> SimpleNamespace:
         tickets=tickets,
         conversations=conversations,
         restarts=restarts,
+        identities=identities,
+        inbox=inbox,
     )
 
 
@@ -818,9 +849,67 @@ async def test_a_running_worker_with_new_output_is_left_alone(world) -> None:
     worker = world.conversations.convs["worker"]
     worker.live_status = "running"
     for minute in range(0, 40, 4):
-        worker.next_position += 1  # a tool call or message landed
+        world.conversations.add_item("worker", "own")  # a tool call landed
         await world.loop.check_project("p1", None, now=minute * MINUTE)
     assert world.inputs.sent == [] and world.tickets.notes == []
+
+
+async def test_messages_sent_to_a_stuck_worker_are_not_its_output(world) -> None:
+    world.conversations.convs["worker"].live_status = "running"
+    world.conversations.add_item("worker", "own")
+    for minute in range(0, 16, 2):
+        world.conversations.add_item("worker", "sent" if minute % 4 else "queued")
+        await world.loop.check_project("p1", None, now=minute * MINUTE)
+    assert [sid for sid, text in world.inputs.sent if "mid-turn" in text] == ["lead"]
+
+
+def _stall_alerts(world: SimpleNamespace) -> tuple[list[str], list[str]]:
+    """The owner's Inbox titles, and the stall messages the lead got."""
+    owner = [item.title for item in world.inbox.created]
+    lead = [text for sid, text in world.inputs.sent if sid == "lead" and "mid-turn" in text]
+    return owner, lead
+
+
+async def _messages_keep_arriving(world: SimpleNamespace, session_id: str, until: int) -> None:
+    """Passes every 2 minutes while people and the board keep writing to *session_id*."""
+    for minute in range(0, until, 2):
+        world.conversations.add_item(session_id, "queued" if minute % 4 else "sent")
+        world.conversations.convs[session_id].updated_at = int(minute * MINUTE)
+        await world.loop.check_project("p1", None, now=minute * MINUTE)
+
+
+async def test_a_lead_stuck_mid_turn_while_messages_arrive_alerts_the_owner_once(world) -> None:
+    world.conversations.convs["lead"].live_status = "running"
+    world.conversations.add_item("lead", "own")
+    await _messages_keep_arriving(world, "lead", until=10)
+    assert _stall_alerts(world) == ([], [])  # under the 10-minute threshold
+    await _messages_keep_arriving(world, "lead", until=40)
+    # The Lead can't nudge itself: only the owner hears, once.
+    assert _stall_alerts(world) == (["The Lead in Alpha project may be stuck"], [])
+    assert world.inbox.created[0].source_session_id == "lead"
+
+
+async def test_a_role_stuck_mid_turn_alerts_the_owner_and_the_lead_once(world) -> None:
+    reviewer = FakeConv("reviewer", updated_at=0, live_status="running")
+    world.conversations.convs["reviewer"] = reviewer
+    role = SimpleNamespace(id="r1", name="Reviewer", active_session_id="reviewer")
+    world.identities.append(role)
+    world.conversations.add_item("reviewer", "own")
+    await _messages_keep_arriving(world, "reviewer", until=40)
+    owner, lead = _stall_alerts(world)
+    assert owner == ["The Reviewer role in Alpha project may be stuck"]
+    assert len(lead) == 1 and "Reviewer's session `reviewer`" in lead[0]
+
+
+async def test_an_idle_lead_or_one_with_output_of_its_own_is_left_alone(world) -> None:
+    # Idle with messages piling up: no open turn, so nothing is stuck mid-turn.
+    await _messages_keep_arriving(world, "lead", until=40)
+    world.conversations.convs["lead"].live_status = "running"
+    for minute in range(40, 80, 4):
+        world.conversations.add_item("lead", "sent")
+        world.conversations.add_item("lead", "own")
+        await world.loop.check_project("p1", None, now=minute * MINUTE)
+    assert _stall_alerts(world) == ([], [])
 
 
 def test_memory_review_is_off_unless_the_project_turns_it_on() -> None:
@@ -1318,3 +1407,127 @@ async def test_old_sessions_are_swept_once_per_window_even_with_reliability_off(
         await world.loop.check_project("p1", None, now=minute * MINUTE)
 
     assert swept == [1 * MINUTE, 11 * MINUTE]
+
+
+def _stuck_role(world: SimpleNamespace, name: str, **labels: str) -> None:
+    """A role whose session is mid-turn, the board's ticket assigned to it."""
+    session_id = name.casefold()
+    world.conversations.convs[session_id] = FakeConv(
+        session_id, updated_at=0, live_status="running", labels=dict(labels)
+    )
+    world.identities.append(
+        SimpleNamespace(id=f"id-{session_id}", name=name, active_session_id=session_id)
+    )
+    world.tickets.tickets[0]["labels"] = [{"key": "assignee", "value": name}]
+
+
+async def test_a_ticket_waiting_on_a_stuck_role_says_so_instead_of_parking(world) -> None:
+    _stuck_role(world, "Designer")
+    world.conversations.add_item("designer", "own")
+    await _messages_keep_arriving(world, "designer", until=60)
+    notes = [text for _, text in world.tickets.notes]
+    assert len(notes) == 1 and "waiting on Designer" in notes[0]
+    assert "mid-turn for 10 min with no output" in notes[0]
+    # Not the owner's to answer: no nudges, no needs-human park.
+    assert [sid for sid, _ in world.inputs.sent if sid == "worker"] == []
+    assert all(label["key"] != "needs-human" for label in world.tickets.tickets[0]["labels"])
+
+
+async def test_a_session_marked_stuck_on_a_tool_call_holds_its_tickets_at_once(world) -> None:
+    _stuck_role(world, "Designer", **{reliability.STUCK_LABEL: "a tool call: bash `cat`"})
+    await world.loop.check_project("p1", None, now=12 * MINUTE)
+    notes = [text for _, text in world.tickets.notes]
+    assert len(notes) == 1 and "is stuck on a tool call: bash `cat`" in notes[0]
+    assert world.inputs.sent == []
+    # Past the stall threshold the owner hears, but the router isn't told twice.
+    for minute in (14, 26, 40):
+        await world.loop.check_project("p1", None, now=minute * MINUTE)
+    assert _stall_alerts(world) == (["The Designer role in Alpha project may be stuck"], [])
+
+
+async def test_a_stuck_label_counts_only_while_the_session_is_running(world) -> None:
+    _stuck_role(world, "Designer", **{reliability.STUCK_LABEL: "a tool call: bash `cat`"})
+    world.conversations.convs["designer"].live_status = "waiting"
+    await world.loop.check_project("p1", None, now=12 * MINUTE)
+    # The ticket is checked as usual: no "waiting on" note, its worker nudged.
+    notes = [text for _, text in world.tickets.notes]
+    assert len(notes) == 1 and "nudged `worker`" in notes[0]
+
+
+# Statements one pass's router and role watch runs against real stores (SQLite pragmas
+# excluded): with every watched session idle, and with the Lead and two roles mid-turn.
+WATCH_IDLE_STATEMENTS = 9
+WATCH_MID_TURN_STATEMENTS = 12
+
+
+async def test_the_router_and_role_watch_reads_a_fixed_number_of_statements(world, db_uri) -> None:
+    from uuid import uuid4
+
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.entities.conversation import FunctionCallData, MessageData, NewConversationItem
+    from omnigent.server.routes._sessions.common import _session_status_cache
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    conversations, projects = SqlAlchemyConversationStore(db_uri), SqlAlchemyProjectStore(db_uri)
+    notifications = world.loop.app.state.project_ticket_notifications
+    notifications.inputs.conversations, notifications.projects = conversations, projects
+    project = projects.create(uuid4().hex, "Watch", None)
+    sessions = []
+    for name in ("Lead", "Reviewer", "Designer"):
+        session = conversations.create_conversation(project_id=project.id, agent_id=uuid4().hex)
+        sessions.append(session.id)
+        if name == "Lead":
+            project = projects.set_main_session(project.id, session.id, user_id=None)
+            continue
+        identity = projects.create_identity(project.id, uuid4().hex, user_id=None, name=name)
+        projects.set_identity_session(
+            project.id, identity.id, session.id, user_id=None, expected_session_id=None
+        )
+    call = FunctionCallData(agent="a", name="bash", arguments="{}", call_id="call_1")
+    sent = MessageData(role="user", content=[{"type": "input_text", "text": "hello"}])
+
+    def write(count: int) -> None:
+        for session_id in sessions:
+            conversations.append(
+                session_id, [NewConversationItem(type="function_call", response_id="r", data=call)]
+            )
+            items = [NewConversationItem(type="message", response_id="r", data=sent)] * count
+            conversations.append(session_id, items)
+
+    engine = get_or_create_engine(db_uri)
+
+    async def statements(state: reliability.ProjectState) -> int:
+        counted: list[str] = []
+
+        def count(_connection: Any, _cursor: Any, statement: str, *_: Any) -> None:
+            if not statement.lstrip().upper().startswith("PRAGMA"):
+                counted.append(statement)
+
+        event.listen(engine, "before_cursor_execute", count)
+        try:
+            await world.loop._check_session_stalls(
+                project, state, reliability.settings({}), time.time(), identities
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", count)
+        return len(counted)
+
+    state = reliability.ProjectState()
+    identities = projects.list_identities(project.id, user_id=None)
+    write(3)
+    idle = await statements(state)
+    try:
+        _session_status_cache.update(dict.fromkeys(sessions, "running"))
+        few = await statements(state)
+        # Many more messages sent to them cost nothing more, and don't count as output.
+        write(120)
+        many = await statements(state)
+    finally:
+        for session_id in sessions:
+            _session_status_cache.pop(session_id, None)
+    assert (idle, few, many) == (WATCH_IDLE_STATEMENTS, *[WATCH_MID_TURN_STATEMENTS] * 2)
+    assert {stall.output for stall in state.session_stalls.values()} != {None}
+    assert all(not stall.reported for stall in state.session_stalls.values())
