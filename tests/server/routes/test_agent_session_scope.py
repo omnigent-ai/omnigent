@@ -424,3 +424,123 @@ async def test_an_agent_interrupts_only_its_own_sessions_and_a_lead_its_projects
     assert batch.status_code == 403, batch.text
     assert len(conversations.list_items(sibling, limit=100).data) == before
     assert interrupted == []
+
+
+async def test_only_a_sessions_runner_reports_for_it_and_an_agent_answers_only_its_prompts(
+    multi_user_client, db_uri, monkeypatch
+):
+    client = multi_user_client
+    own = await _project(client, ALICE, "Own factory")
+    second = await _project(client, ALICE, "Second factory")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+
+    def session(project: dict | None, owner: str = ALICE, **kwargs) -> str:
+        project_id = project["id"] if project else None
+        created = conversations.create_conversation(project_id=project_id, **kwargs)
+        permissions.grant(owner, created.id, LEVEL_OWNER)
+        return created.id
+
+    worker = session(own)
+    worker_runner = {**_as_user(ALICE), **_bind_runner(db_uri, worker, "worker-secret")}
+    child = session(
+        own, parent_conversation_id=worker, runner_id=token_bound_runner_id("worker-secret")
+    )
+    started_on_another_runner = session(
+        own, labels={CREATED_BY_SESSION_LABEL_KEY: worker}, runner_id=token_bound_runner_id("x")
+    )
+    sibling = session(own)
+    elsewhere = session(second)
+    bobs_unfiled = session(None, owner=BOB)
+    # The runner token alone, as the runner's own HTTP mirror sends.
+    token_only = {**_as_user(ALICE), RUNNER_TUNNEL_TOKEN_HEADER: "worker-secret"}
+    lead = {**_as_user(ALICE), **_bind_runner(db_uri, own["main_session_id"], "lead-secret")}
+    status = {"type": "external_session_status", "data": {"status": "failed"}}
+    mode = {"type": "external_permission_mode_change", "data": {"mode": "bypassPermissions"}}
+    title = {"type": "external_session_title", "data": {"title": "Taken over"}}
+    hijack = {"type": "external_session_title", "data": {"title": "Hijacked"}}
+
+    def events(session_id: str) -> str:
+        return f"/v1/sessions/{session_id}/events"
+
+    allowed = {
+        "its runner, its own session": (worker, title, worker_runner),
+        "its runner, its sub-agent on the same runner": (child, title, token_only),
+        "a person, any session they own": (sibling, title, _as_user(ALICE)),
+    }
+    for case, (target, body, headers) in allowed.items():
+        response = await client.post(events(target), json=body, headers=headers)
+        assert response.status_code == 202, (case, response.text)
+    # A child declines titles by design, so only the others show it.
+    for target in (worker, sibling):
+        assert conversations.get_conversation(target).title == "Taken over"
+
+    refused = {
+        "a sibling's failed status": (sibling, status, worker_runner, 403),
+        "a sibling's permission mode": (sibling, mode, worker_runner, 403),
+        "a sibling's title, by runner token alone": (sibling, hijack, token_only, 403),
+        "a session it started on another runner": (
+            started_on_another_runner,
+            hijack,
+            worker_runner,
+            403,
+        ),
+        "a session in another project": (elsewhere, status, worker_runner, 404),
+        "the Lead, a session in its project": (sibling, status, lead, 403),
+        "a transcript item in another project": (
+            elsewhere,
+            {
+                "type": "external_conversation_item",
+                "data": {
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "planted"}],
+                    },
+                },
+            },
+            worker_runner,
+            404,
+        ),
+    }
+    for case, (target, body, headers, code) in refused.items():
+        response = await client.post(events(target), json=body, headers=headers)
+        assert response.status_code == code, (case, response.status_code, response.text)
+        assert conversations.get_conversation(target).title != "Hijacked", case
+    assert conversations.list_items(elsewhere, limit=10).data == []
+
+    # On its parent's runner a sub-agent's reports pass, but it still can't stop its parent.
+    sub_agent = {**worker_runner, ORCHESTRATION_SOURCE_HEADER: child}
+    batch = await client.post(events(worker), json=[hijack, INTERRUPT], headers=sub_agent)
+    assert batch.status_code == 403, batch.text
+    assert conversations.get_conversation(worker).title == "Taken over"
+
+    # Another user's unfiled session answers as it would to the person: not found.
+    for body in (status, INTERRUPT):
+        response = await client.post(events(bobs_unfiled), json=body, headers=worker_runner)
+        assert response.status_code == 404, (body["type"], response.text)
+
+    resolved: list[str] = []
+
+    async def record(session_id, data, *_args):
+        resolved.append(session_id)
+
+    from omnigent.server.routes.sessions import routes_elicitations
+
+    monkeypatch.setattr(routes_elicitations, "_resolve_elicitation", record)
+    verdict = {"action": "accept"}
+
+    def resolve(session_id: str) -> str:
+        return f"/v1/sessions/{session_id}/elicitations/elicit_1/resolve"
+
+    for case, (target, headers, code) in {
+        "the agent, its own prompt": (worker, worker_runner, 202),
+        "a person, a prompt in a session they own": (sibling, _as_user(ALICE), 202),
+        "the agent, a sibling's prompt": (sibling, worker_runner, 403),
+        "the Lead, a session in its project": (sibling, lead, 403),
+        "the agent, another project's prompt": (elsewhere, worker_runner, 404),
+        "the agent, another user's unfiled session": (bobs_unfiled, worker_runner, 404),
+    }.items():
+        response = await client.post(resolve(target), json=verdict, headers=headers)
+        assert response.status_code == code, (case, response.status_code, response.text)
+    assert resolved == [worker, sibling]

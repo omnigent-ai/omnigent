@@ -8,9 +8,10 @@ outside any project, agents outside any project, and session messages (which kee
 their own same-owner rule) are unaffected. A calling-session header that isn't a
 session ID is refused with 403, as ticket tools refuse it.
 
-Control events (an interrupt, a stop, an approval) are stricter, see
+Control events (an interrupt, a stop, an approval, a prompt answer) are stricter, see
 :func:`agent_control_refusal`: an agent sends them only to its own session and the
-sessions it started, wherever they're filed.
+sessions it started, wherever they're filed. Runner reports (transcript, status,
+settings) come only from the session's own runner; the events route checks that.
 """
 
 from __future__ import annotations
@@ -169,6 +170,7 @@ AGENT_CONTROL_REFUSAL = (
     "An agent can stop or steer only its own session and the sessions it started; "
     "a project's Lead stops its project's sessions with sys_session_interrupt"
 )
+AGENT_REPORT_REFUSAL = "Only a session's own runner reports its transcript and status"
 
 
 def _verified_calling_sessions(

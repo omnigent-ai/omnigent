@@ -109,6 +109,7 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.agent_session_scope import (
     AGENT_CONTROL_REFUSAL,
+    AGENT_REPORT_REFUSAL,
     agent_control_refusal,
     is_agent_connection,
 )
@@ -197,6 +198,7 @@ from omnigent.server.routes._sessions.common import (
     _RELOAD_TOOLS_TYPE,
     _RETRY_SESSION_TYPE,
     _ROLLOVER_ORCHESTRATOR_TYPE,
+    _RUNNER_SESSION_EVENT_TYPES,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
@@ -1235,14 +1237,16 @@ def register_events_routes(
             return False
         return project.id == target.project_id and source.id != target.id
 
-    async def _refuse_agent_control(
-        request: Request, session_id: str, event_types: set[str]
+    async def _refuse_agent_events(
+        request: Request, session_id: str, control: set[str], reports: set[str]
     ) -> None:
-        """Refuse an agent's control events to a session it may not act on, before any is sent.
+        """Refuse an agent's events to a session it may not act on, before any is applied.
 
-        Its own session and the sessions it started are fine; so is an interrupt from
-        the Lead of the project the session is filed in, as ``sys_session_interrupt``
-        sends. People's own requests never reach here.
+        Control events may go to its own session and the sessions it started, and an
+        interrupt also from the Lead of the project the session is filed in, as
+        ``sys_session_interrupt`` sends. Runner reports (transcript, status, settings)
+        come only from the session's own runner. People's own requests and the
+        forwarders that report as the session's person never reach here.
         """
         target_id = normalize_uuid(session_id)
         target = (
@@ -1252,13 +1256,33 @@ def register_events_routes(
         )
         if target is None:
             return  # the event's own lookup answers not found
-        refusal = await asyncio.to_thread(
-            agent_control_refusal, request, conversation_store, target
-        )
+        # The runner's own reports skip the scope reads, which list its sessions.
+        report_refused = bool(reports) and not _has_runner_created_by_authority(request, target)
+        if not (report_refused or control):
+            return
+        scope = await asyncio.to_thread(agent_control_refusal, request, conversation_store, target)
+        refusal: OmnigentError | None = None
+        if report_refused:
+            hidden = scope is not None and scope.code == ErrorCode.NOT_FOUND
+            refusal = (
+                scope if hidden else OmnigentError(AGENT_REPORT_REFUSAL, code=ErrorCode.FORBIDDEN)
+            )
+        if refusal is None and control and scope is not None:
+            lead_interrupt = control == {_INTERRUPT_TYPE} and await _is_project_lead_of(
+                request, target
+            )
+            refusal = None if lead_interrupt else scope
         if refusal is None:
             return
-        if event_types == {_INTERRUPT_TYPE} and await _is_project_lead_of(request, target):
-            return
+        if refusal.code == ErrorCode.FORBIDDEN:
+            # Answer as the person would first, so a session they can't see stays unseen.
+            await _require_access_and_level(
+                _get_user_id(request, auth_provider),
+                target_id,
+                LEVEL_EDIT,
+                permission_store,
+                conversation_store,
+            )
         raise refusal
 
     @event_router.post("/sessions/{session_id}/recovery/admit", include_in_schema=False)
@@ -1302,10 +1326,11 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
-        events = body if isinstance(body, list) else [body]
-        control = {event.type for event in events} & _AGENT_CONTROL_EVENT_TYPES
-        if control and is_agent_connection(request):
-            await _refuse_agent_control(request, session_id, control)
+        event_types = {event.type for event in (body if isinstance(body, list) else [body])}
+        control = event_types & _AGENT_CONTROL_EVENT_TYPES
+        reports = event_types & _RUNNER_SESSION_EVENT_TYPES
+        if (control or reports) and is_agent_connection(request):
+            await _refuse_agent_events(request, session_id, control, reports)
         with contextlib.ExitStack() as in_flight:
             if isinstance(body, list):
                 if not body:

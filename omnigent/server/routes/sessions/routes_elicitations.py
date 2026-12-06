@@ -23,6 +23,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import agent_control_refusal, is_agent_connection
 from omnigent.server.auth import (
     LEVEL_EDIT,
     AuthProvider,
@@ -131,6 +132,13 @@ def register_elicitations_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise _session_not_found()
+        if is_agent_connection(request):
+            # The same rule as an approval event: an agent answers only its own prompts.
+            refusal = await asyncio.to_thread(
+                agent_control_refusal, request, conversation_store, conv
+            )
+            if refusal is not None:
+                raise refusal
         _resolve_data = {"elicitation_id": elicitation_id, **body.model_dump(exclude_none=True)}
         await _resolve_elicitation(session_id, _resolve_data, runner_router, conversation_store)
         # Apply any policy writes deferred by the relay tool-call ASK gate
