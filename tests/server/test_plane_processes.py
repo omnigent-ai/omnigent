@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 import psutil
+import pytest
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -35,8 +36,13 @@ with recorded_statements(engines=[Engine], path=Path(os.environ["PLANE_SQL_RECOR
 """
 
 
+@pytest.mark.parametrize(
+    "supervised",
+    [False, pytest.param(True, marks=pytest.mark.posix_only)],
+    ids=["explicit-planes", "supervised-pair"],
+)
 def test_two_process_planes_share_data_without_sharing_routes_or_workers(
-    tmp_path: Path, db_uri: str
+    tmp_path: Path, db_uri: str, supervised: bool
 ) -> None:
     # Real processes guard cold-start caches and worker side effects hidden by injected stores.
     SqlAlchemyConversationStore(db_uri)  # Prepare schemas as a combined server would.
@@ -46,15 +52,20 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
     mock_root.mkdir()
     base_env = {key: value for key, value in os.environ.items() if key in {"PATH", "LANG"}}
     server_env = {"OMNIGENT_FEATURES": "factory", "OMNIGENT_RUNNER_ZYGOTE": "0"}
+    if supervised:
+        server_env["OMNIGENT_SERVER_TWO_PROCESS"] = "1"
+    from tempfile import TemporaryDirectory
+
     with (
+        TemporaryDirectory(prefix="plane-smoke-") as pair_data,
         contextmanager(_mock_llm_server_process)(mock_root) as mock_url,
         server_runner(
-            tmp_path / "session",
+            Path(pair_data) / "session",
             database_uri=db_uri,
             server_cwd=_REPO,
             server_env=server_env,
             base_env=base_env,
-            server_args=["--plane", "session", "--no-open"],
+            server_args=(["--plane", "session"] if not supervised else []) + ["--no-open"],
         ) as session,
         httpx.Client(
             base_url=session.base_url,
@@ -99,7 +110,10 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
                 ):
                     denied = reader.request(method, path, json=body)
                     assert denied.status_code == status, denied.text
-                assert client.get(factory_path).status_code == 404
+                public_settings = client.get(factory_path)
+                assert public_settings.status_code == (200 if supervised else 404)
+                if supervised:
+                    assert public_settings.json() == expected_settings
 
                 session.start_runner(cwd=_REPO, env={"OMNIGENT_RUNNER_ZYGOTE": "0"})
                 model = "plane-smoke-model"
@@ -147,6 +161,7 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
         assert writes == [], writes
 
 
+@pytest.mark.posix_only
 def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
     # Only a real process journey exposes daemon reuse, stale sockets and parent death together.
     import signal
@@ -257,6 +272,25 @@ def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
                             == 401
                         )
             project_pid, session_pid = [item["pid"] for item in record["children"]]
+            with httpx.Client(base_url=record["url"], trust_env=False, timeout=10) as client:
+                created = client.post("/v1/projects", json={"name": "Forwarded project"})
+                created.raise_for_status()
+                path = f"/v1/projects/{created.json()['id']}/factory"
+                enabled = client.put(path, json={"enabled": True})
+                enabled.raise_for_status()
+                assert client.get(path + "?probe=raw%2Fquery").json() == enabled.json()
+                with httpx.Client(
+                    transport=httpx.HTTPTransport(uds=str(root / "plane-project.sock")),
+                    base_url="http://project-plane",
+                ) as project_client:
+                    assert project_client.get("/v1/projects").status_code == 404
+                    assert project_client.put(path, json={"enabled": False}).status_code == 404
+                os.kill(project_pid, signal.SIGSTOP)
+                try:
+                    assert client.get(path).status_code == 503
+                    assert client.get("/v1/projects").status_code == 200
+                finally:
+                    os.kill(project_pid, signal.SIGCONT)
             os.kill(project_pid, signal.SIGTERM)
             poll_until(
                 lambda: gone(record["parent"]["pid"]) and gone(session_pid),

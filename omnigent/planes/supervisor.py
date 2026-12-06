@@ -66,8 +66,10 @@ def reusable(root: Path, expected: str, *, canonical: bool = False) -> str | Non
     record = _read(root / "plane-pair.json")
     from omnigent.host.local_server import server_config_signature
 
-    matches = record.get("signature") == expected or (
-        canonical and record.get("local_signature") == server_config_signature()
+    runtime_signature = server_config_signature()
+    matches = record.get("runtime_signature") == runtime_signature and (
+        record.get("signature") == expected
+        or (canonical and record.get("local_signature") == runtime_signature)
     )
     if not matches or not record.get("ready"):
         return None
@@ -92,6 +94,10 @@ class PairLease:
         self._lock: Any = None
 
     def __enter__(self) -> PairLease:
+        if os.name != "posix":
+            raise click.ClickException(
+                "Two-process server mode requires POSIX process supervision."
+            )
         import fcntl
 
         self.root.mkdir(parents=True, exist_ok=True)
@@ -119,16 +125,17 @@ class PairLease:
         return self
 
     def write(self, children: list[subprocess.Popen[bytes]], url: str, *, ready: bool) -> None:
+        from omnigent.host.local_server import server_config_signature
+
         value = {
             "parent": _identity(os.getpid()),
             "children": [_identity(child.pid) for child in children],
             "signature": self.signature,
             "url": url,
             "ready": ready,
+            "runtime_signature": server_config_signature(),
         }
         if self.local:
-            from omnigent.host.local_server import server_config_signature
-
             value["local_signature"] = server_config_signature()
         temporary = self.record.with_suffix(".tmp")
         descriptor = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)

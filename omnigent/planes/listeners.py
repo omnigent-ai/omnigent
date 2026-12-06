@@ -44,6 +44,13 @@ async def serve(
     servers: list[tuple[_Server, list[socket.socket] | None]] = []
     with contextlib.ExitStack() as stack:
         if plane == "project":
+            from omnigent.planes.forwarding import ProjectRoutesOnly
+
+            app.add_middleware(
+                ProjectRoutesOnly,
+                routes=tuple(app.routes),
+                base_path=os.environ.get("OMNIGENT_WEB_BASE_PATH", "").rstrip("/"),
+            )
             delivery = HttpTurnDelivery(
                 token=os.environ[TOKEN],
                 transport=httpx.AsyncHTTPTransport(uds=os.environ[INTERNAL_SOCKET]),
@@ -52,6 +59,14 @@ async def serve(
             public_socket = stack.enter_context(unix_listener(os.environ[PROJECT_SOCKET]))
             servers.append((_Server(config), [public_socket]))
         else:
+            from omnigent.planes.forwarding import ProjectForwarder
+
+            app.add_middleware(
+                ProjectForwarder,
+                routes=app.state.project_served_routes,
+                socket_path=os.environ[PROJECT_SOCKET],
+                base_path=os.environ.get("OMNIGENT_WEB_BASE_PATH", "").rstrip("/"),
+            )
             internal = create_session_plane_app(app, auth=SharedTokenAuth(os.environ[TOKEN]))
             internal_socket = stack.enter_context(unix_listener(os.environ[INTERNAL_SOCKET]))
             private_config = uvicorn.Config(internal, lifespan="off", log_config=None)

@@ -5032,6 +5032,9 @@ def server(
             )
         port = _picked
 
+    if pair_lease is not None and listener is None:
+        listener = ctx.with_resource(_bind_server_listener(host, port))
+
     import uvicorn
     import uvicorn.server
 
