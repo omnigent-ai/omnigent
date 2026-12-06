@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import re
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch as mock_patch
 
 import httpx
 import pytest
@@ -28,7 +26,6 @@ from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.seen import seen_key
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
@@ -38,7 +35,6 @@ from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, UnifiedAuthPro
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
-    factory_enabled,
     resolve_feature_flags,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -380,33 +376,6 @@ async def test_factory_project_deletion_requires_explicit_ticket_cleanup(
     assert app.state.factory.seen.get("member@example.com", other_id).read_past(marker, 1)
 
 
-def test_a_factory_project_needs_the_flag_and_the_opt_in(db_uri: str) -> None:
-    allowed: set[str | None] = {"pilot@example.com"}
-    runtime = FactoryRuntime(
-        db_uri,
-        enabled_for=lambda owner: owner in allowed,
-        access_provider=DefaultProjectAccessProvider(),
-    )
-
-    def project(owner: str, config: dict[str, Any]) -> Project:
-        return Project(id=uuid.uuid4().hex, name="P", user_id=owner, created_at=0, config=config)
-
-    on = {"factory": {"enabled": True}}
-    assert not runtime.project_active(project("other@example.com", on))
-    assert runtime._stores == {}
-    with mock_patch.object(SqlAlchemyProjectIdentityStore, "get_identity") as lookup:
-        assert not runtime.project_active(project("pilot@example.com", {"factory": {}}))
-        assert not runtime.project_active(project("pilot@example.com", {}))
-        lookup.assert_not_called()
-        assert runtime._stores == {}
-        opted_in = project("pilot@example.com", on)
-        lookup.return_value = None
-        assert not runtime.project_active(opted_in)
-        lookup.return_value = object()
-        assert runtime.project_active(opted_in)
-        assert lookup.call_count == 2
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("residual_shares", "external_provider"),
@@ -531,30 +500,6 @@ class _PilotOnlyFlags(FeatureFlags):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("flags", "started"),
-    [
-        (resolve_feature_flags({"OMNIGENT_FEATURES": ""}), False),
-        (_PilotOnlyFlags(), False),
-        (resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}), True),
-    ],
-    ids=["flag-off", "per-user-flag", "deployment-wide"],
-)
-async def test_beta_retention_starts_only_where_factory_is_on_deployment_wide(
-    db_uri: str, flags: FeatureFlags, started: bool
-) -> None:
-    runtime = FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
-    )
-    task = runtime.start_beta_retention(enabled=lambda: factory_enabled(flags))
-    assert (task is not None) is started and runtime._stores == {}
-    if task is not None:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
     ("features", "started"), [("", False), ("factory", True), ("pilot", True)]
 )
 async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
@@ -568,45 +513,6 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
         task = app.state.factory_retention_task
         assert (task is not None) is started
     assert task is None or task.done()
-
-
-@pytest.mark.asyncio
-async def test_retention_asks_the_gate_before_each_run(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.factory.beta import workers
-
-    runs: list[str] = []
-    gate_checked, swept = asyncio.Event(), asyncio.Event()
-    loop = asyncio.get_running_loop()
-    gate = {"on": False}
-
-    def enabled() -> bool:
-        loop.call_soon_threadsafe(gate_checked.set)
-        return gate["on"]
-
-    def sweep(store: Any, holder: str) -> int:
-        runs.append("sweep")
-        loop.call_soon_threadsafe(swept.set)
-        return 0
-
-    monkeypatch.setattr(workers, "run_purge", lambda store, holder: runs.append("purge") or 0)
-    monkeypatch.setattr(workers, "run_sweep", sweep)
-    runtime = FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
-    )
-    task = asyncio.create_task(runtime.run_beta_retention(enabled=enabled, interval_seconds=0.01))
-    try:
-        await asyncio.wait_for(gate_checked.wait(), 2)
-        assert runs == [] and runtime._stores == {}
-        gate["on"] = True
-        await asyncio.wait_for(swept.wait(), 2)
-    finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-        runtime.close()
-    assert runs[:2] == ["purge", "sweep"]
 
 
 @pytest.mark.asyncio

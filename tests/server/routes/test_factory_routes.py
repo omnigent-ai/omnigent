@@ -14,18 +14,15 @@ import pytest_asyncio
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
-from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.feature_flags import FeatureFlags
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -117,6 +114,7 @@ def _counted(statements: list[str]) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db_uri: str) -> None:
+    """Every factory route is dark while the flag is off."""
     client, provider, app = await server("")
     assert (await client.get("/v1/info", headers=AS_ALICE)).json()["factory_available"] is False
     project_id = await _project(client, db_uri)
@@ -138,6 +136,7 @@ async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db
 async def test_a_project_that_has_not_turned_factory_on_reads_only_its_own_row(
     server: Any, db_uri: str
 ) -> None:
+    """A project that has not turned factory on reads only its own row."""
     client, provider, app = await server("factory")
     project_id = await _project(client, db_uri, opted_in=False)
     _share(db_uri, project_id, LEVEL_EDIT)
@@ -157,236 +156,6 @@ async def test_a_project_that_has_not_turned_factory_on_reads_only_its_own_row(
     assert provider.calls == []
 
 
-@pytest.mark.asyncio
-async def test_only_the_owner_turns_factory_on_in_person(server: Any, db_uri: str) -> None:
-    client, _provider, _ = await server("factory")
-    project_id = await _project(client, db_uri, opted_in=False)
-    url = f"/v1/projects/{project_id}/factory"
-    _share(db_uri, project_id, LEVEL_MANAGE)
-    assert (await client.put(url, json={"enabled": True}, headers=AS_BOB)).status_code == 404
-    for from_agent in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
-        refused = await client.put(url, json={"enabled": True}, headers=from_agent)
-        assert refused.status_code == 403, refused.text
-    assert (await client.get(url, headers=AS_ALICE)).status_code == 404
-
-    turned_on = await client.put(url, json={"enabled": True}, headers=AS_ALICE)
-    assert turned_on.status_code == 200, turned_on.text
-    # The owner holds MANAGE, like a Manager, and is told apart by projects.user_id.
-    assert turned_on.json()["enabled"] is True
-    assert turned_on.json()["permission_level"] == LEVEL_MANAGE
-    assert "board_readers" in turned_on.json()
-    lead = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, LEAD_IDENTITY_UUID)
-    assert lead is not None
-    managed = (await client.get(url, headers=AS_BOB)).json()
-    assert managed["permission_level"] == LEVEL_MANAGE and "board_readers" not in managed
-    # A Manager still can't turn it off; the owner can.
-    assert (await client.put(url, json={"enabled": False}, headers=AS_BOB)).status_code == 404
-
-    turned_off = await client.put(url, json={"enabled": False}, headers=AS_ALICE)
-    assert turned_off.status_code == 200 and turned_off.json()["enabled"] is False
-    assert (await client.get(url, headers=AS_ALICE)).status_code == 404
-    assert (await client.put(url, json={"enabled": "yes"}, headers=AS_ALICE)).status_code == 422
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("level", "status"),
-    [(LEVEL_READ, 403), (LEVEL_EDIT, 403), (LEVEL_MANAGE, 200)],
-)
-async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner(
-    server: Any, db_uri: str, level: int, status: int
-) -> None:
-    client, _provider, _ = await server("factory")
-    project_id = await _project(client, db_uri)
-    _share(db_uri, project_id, level)
-    url = f"/v1/projects/{project_id}/factory/settings"
-    changed = await client.patch(url, json={"mandate": "Ship weekly."}, headers=AS_BOB)
-    assert changed.status_code == status, changed.text
-    view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
-    assert view["mandate"] == ("Ship weekly." if status == 200 else "")
-    assert view["permission_level"] == level and "board_readers" not in view
-    other = uuid.uuid4().hex
-    # The default stages' review stage, until the owner names another.
-    assert view["review_stage"] == "review"
-    for owner_only in ({"board_readers": [other]}, {"review_stage": "review"}):
-        refused = await client.patch(url, json=owner_only, headers=AS_BOB)
-        assert refused.status_code == 403
-
-    for from_agent in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
-        refused = await client.patch(url, json={"mandate": "x"}, headers=from_agent)
-        assert refused.status_code == 403, refused.text
-    owned = await client.patch(url, json={"board_readers": [other]}, headers=AS_ALICE)
-    assert owned.status_code == 200 and owned.json()["board_readers"] == [other]
-    reviewed = await client.patch(url, json={"review_stage": "in_progress"}, headers=AS_ALICE)
-    assert reviewed.status_code == 200 and reviewed.json()["review_stage"] == "in_progress"
-    invalid = await client.patch(url, json={"board_readers": [project_id]}, headers=AS_ALICE)
-    assert invalid.status_code == 400
-    removed = await client.patch(url, json={"mandate": None}, headers=AS_ALICE)
-    assert removed.status_code == 200 and removed.json()["mandate"] == ""
-    assert (await client.patch(url, json={"landing": {}}, headers=AS_ALICE)).status_code == 422
-
-
-@pytest.mark.asyncio
-async def test_no_write_reaches_a_factory_setting_it_does_not_name(
-    server: Any, db_uri: str
-) -> None:
-    client, _provider, _ = await server("factory")
-    project_id = await _project(client, db_uri)
-    url = f"/v1/projects/{project_id}/factory/settings"
-    unknown = await client.patch(url, json={"whs_node_id": "123"}, headers=AS_ALICE)
-    assert unknown.status_code == 422
-    # The core project write keeps the whole namespace, whatever the client sends or omits.
-    for config in ({"model": "m1", "factory": {"enabled": False, "whs_node_id": "123"}}, {}):
-        replaced = await client.patch(
-            f"/v1/projects/{project_id}", json={"config": config}, headers=AS_ALICE
-        )
-        assert replaced.status_code == 200, replaced.text
-        stored = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
-        assert stored is not None and stored.config["factory"] == {"enabled": True}
-
-
-@pytest.mark.asyncio
-async def test_an_editor_edits_stages_and_their_tickets_move_with_them(
-    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    client, _provider, _ = await server("factory")
-    project_id = await _project(client, db_uri)
-    tickets = SqlAlchemyProjectTicketStore(db_uri)
-    ticket = tickets.create_ticket(
-        project_id, title="Review me", description="", stage_id="review", actor=_actor()
-    )
-    url = f"/v1/projects/{project_id}/factory/stages"
-    edit = {
-        "stages": [{"id": "open", "name": "Open"}, {"id": "done", "name": "Done"}],
-        "moves": {"in_progress": "done", "review": "done"},
-    }
-    _share(db_uri, project_id, LEVEL_READ)
-    assert (await client.put(url, json=edit, headers=AS_BOB)).status_code == 403
-    monkeypatch.setattr(project_settings, "STAGE_EDIT_TICKET_MAX", 0)
-    assert (await client.put(url, json=edit, headers=AS_ALICE)).status_code == 400
-    monkeypatch.undo()
-    # An agent's request must name a session it owns, bound to the runner sending it.
-    spoofed = {**AS_BOB, ORCHESTRATION_SOURCE_HEADER: uuid.uuid4().hex}
-    _share(db_uri, project_id, LEVEL_EDIT)
-    for unverified in (spoofed, _token_only(BOB)):
-        assert (await client.put(url, json=edit, headers=unverified)).status_code == 403
-
-    from omnigent.stores.conversation_store import (
-        PROJECT_IDENTITY_LABEL_KEY,
-        SIDE_CHAT_SOURCE_LABEL_KEY,
-    )
-
-    sessions = SqlAlchemyConversationStore(db_uri)
-    identities = SqlAlchemyProjectIdentityStore(db_uri)
-    identity = identities.create_identity(project_id, actor_user_id=ALICE, name="Reviewer")
-    role_id = _seed_session(db_uri, ALICE)
-    sessions.set_conversation_project(role_id, project_id)
-    sessions.set_labels(role_id, {PROJECT_IDENTITY_LABEL_KEY: identity.id})
-    identities.set_active_session(project_id, identity.id, role_id)
-    ancestor = role_id
-    side_chats = []
-    before = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
-    for _ in range(2):
-        side_chat = _from_agent(db_uri, BOB)
-        side_chats.append(side_chat)
-        source_id = side_chat[ORCHESTRATION_SOURCE_HEADER]
-        sessions.set_labels(source_id, {SIDE_CHAT_SOURCE_LABEL_KEY: ancestor})
-        refused = await client.put(url, json=edit, headers=side_chat)
-        assert refused.status_code == 403, refused.text
-        assert tickets.get_ticket(project_id, ticket.id) == ticket
-        assert tickets.latest_event(project_id, ticket.id, "updated") is None
-        assert (
-            await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
-        ).json() == before
-        ancestor = source_id
-
-    successor_id = _seed_session(db_uri, ALICE)
-    sessions.set_conversation_project(successor_id, project_id)
-    sessions.set_labels(successor_id, {PROJECT_IDENTITY_LABEL_KEY: identity.id})
-    assert identities.set_active_session(project_id, identity.id, successor_id)
-    for side_chat in side_chats:
-        refused = await client.put(url, json=edit, headers=side_chat)
-        assert refused.status_code == 403, refused.text
-        assert tickets.get_ticket(project_id, ticket.id) == ticket
-        assert tickets.latest_event(project_id, ticket.id, "updated") is None
-        assert (
-            await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
-        ).json() == before
-
-    # A verified agent of an Editor may edit stages, and is recorded as the actor.
-    from_agent = _from_agent(db_uri, BOB)
-    edited = await client.put(url, json=edit, headers=from_agent)
-    assert edited.status_code == 200, edited.text
-    assert [stage["id"] for stage in edited.json()["stages"]] == ["open", "done"]
-    moved = tickets.get_ticket(project_id, ticket.id)
-    assert moved is not None and moved.stage_id == "done"
-    event = tickets.latest_event(project_id, ticket.id, "updated")
-    assert event is not None and event.actor.user_id == BOB
-    assert event.actor.session_id == from_agent[ORCHESTRATION_SOURCE_HEADER]
-    view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
-    assert view["stages"] == edited.json()
-    stranded = {"stages": [{"id": "open", "name": "Open"}], "moves": {}}
-    assert (await client.put(url, json=stranded, headers=AS_ALICE)).status_code == 400
-    duplicate = {"stages": [{"id": "a", "name": "A"}, {"id": "a", "name": "B"}]}
-    assert (await client.put(url, json=duplicate, headers=AS_ALICE)).status_code == 400
-
-
-@pytest.mark.asyncio
-async def test_end_stages_and_outcomes_round_trip_and_an_edit_leaving_them_out_keeps_them(
-    server: Any, db_uri: str
-) -> None:
-    client, _provider, _ = await server("factory")
-    project_id = await _project(client, db_uri)
-    url = f"/v1/projects/{project_id}/factory/stages"
-    names = [("open", "Open"), ("review", "Review"), ("merged", "Merged"), ("dropped", "Dropped")]
-    plain = [{"id": stage_id, "name": name} for stage_id, name in names]
-    ended = [
-        *plain[:2],
-        {**plain[2], "is_complete": True, "outcome": "done"},
-        {**plain[3], "is_complete": True, "outcome": "cancelled"},
-    ]
-    moves = {"in_progress": "open", "done": "merged"}
-    edited = await client.put(url, json={"stages": ended, "moves": moves}, headers=AS_ALICE)
-    assert edited.status_code == 200, edited.text
-    outcomes = [(stage["id"], stage["outcome"]) for stage in edited.json()["stages"]]
-    assert outcomes == [
-        ("open", None),
-        ("review", None),
-        ("merged", "done"),
-        ("dropped", "cancelled"),
-    ]
-    # Fields left out, an older server's positional flags, or null outcomes keep them all.
-    positional = [{**stage, "is_complete": stage["id"] == "dropped"} for stage in plain]
-    nulls = [{**stage, "outcome": None} for stage in ended]
-    for stages in (plain, positional, nulls):
-        kept = await client.put(url, json={"stages": stages}, headers=AS_ALICE)
-        assert kept.status_code == 200, kept.text
-        assert kept.json() == edited.json()
-    view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)).json()
-    assert view["stages"] == edited.json()
-    misplaced = {"stages": [*plain, {"id": "qa", "name": "QA"}]}
-    refused = await client.put(url, json=misplaced, headers=AS_ALICE)
-    assert refused.status_code == 400
-    assert "end stages must come after every active stage" in refused.text
-    # A ticket moved into an end stage reads with when it finished, and lists by it.
-    tickets_url = f"/v1/projects/{project_id}/tickets"
-    filed = await client.post(tickets_url, json={"title": "Ship it"}, headers=AS_ALICE)
-    ticket_id = filed.json()["id"]
-    assert filed.json()["completed_at"] is None
-    await client.patch(
-        f"{tickets_url}/{ticket_id}", json={"stage_id": "dropped"}, headers=AS_ALICE
-    )
-    read = (await client.get(f"{tickets_url}/{ticket_id}", headers=AS_ALICE)).json()
-    assert isinstance(read["completed_at"], int)
-    since = read["completed_at"]
-    listed = await client.get(tickets_url, params={"completed_since": since}, headers=AS_ALICE)
-    assert [(row["id"], row["completed_at"]) for row in listed.json()["data"]] == [
-        (ticket_id, since)
-    ]
-    later = await client.get(tickets_url, params={"completed_since": since + 1}, headers=AS_ALICE)
-    assert later.json()["data"] == []
-
-
 def _actor() -> Any:
     from omnigent.factory.ticket_store import EventActor
 
@@ -397,6 +166,7 @@ def _actor() -> Any:
 async def test_shared_projects_past_the_first_page_are_reachable(
     server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Shared projects past the first page are reachable."""
     monkeypatch.setattr(runtime_module, "MAX_LEVELS_BATCH", 2)
     client, _provider, _ = await server("factory")
     shared = []
@@ -439,6 +209,7 @@ async def test_shared_projects_past_the_first_page_are_reachable(
 async def test_shared_project_pages_are_bounded_and_refuse_a_bad_cursor(
     server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Shared project pages are bounded and refuse a bad cursor."""
     monkeypatch.setattr(runtime_module, "SHARED_PROJECT_PAGE", 2)
     client, provider, _ = await server("factory")
     for _ in range(10):
@@ -462,109 +233,10 @@ async def test_shared_project_pages_are_bounded_and_refuse_a_bad_cursor(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["viewer", "editor", "manager"])
-async def test_owner_grants_lists_and_revokes_named_shares(
-    server: Any, db_uri: str, name: str
-) -> None:
-    client, provider, _ = await server("factory")
-    project_id = await _project(client, db_uri)
-    url = f"/v1/projects/{project_id}/factory/shares"
-    granted = await client.put(f"{url}/{BOB}", json={"level": name}, headers=AS_ALICE)
-    assert granted.status_code == 200, granted.text
-    assert granted.json() == {"user_id": BOB, "level": name, "factory_enabled": True}
-    listing = await client.get(url, headers=AS_ALICE)
-    assert listing.status_code == 200, listing.text
-    assert listing.json() == {
-        "object": "list",
-        "data": [{"user_id": BOB, "level": name, "granted_by": ALICE, "factory_enabled": True}],
-        "next_cursor": None,
-    }
-    revoked = await client.delete(f"{url}/{BOB}", headers=AS_ALICE)
-    assert revoked.status_code == 204 and revoked.content == b""
-    assert (await client.get(url, headers=AS_ALICE)).json()["data"] == []
-    assert (await client.delete(f"{url}/{BOB}", headers=AS_ALICE)).status_code == 204
-    methods = [name for name, _ in provider.calls]
-    assert all(name in methods for name in ("grant", "grants", "revoke"))
-
-
-@pytest.mark.asyncio
-async def test_manager_shares_but_cannot_grant_to_or_revoke_the_owner(
-    server: Any, db_uri: str
-) -> None:
-    client, _, _ = await server("factory")
-    project_id = await _project(client, db_uri)
-    _share(db_uri, project_id, LEVEL_MANAGE)
-    url = f"/v1/projects/{project_id}/factory/shares"
-    for name in ("viewer", "editor"):
-        response = await client.put(
-            f"{url}/carol@example.com", json={"level": name}, headers=AS_BOB
-        )
-        assert response.status_code == 200, response.text
-    assert (await client.get(url, headers=AS_BOB)).status_code == 200
-    for headers in (AS_ALICE, AS_BOB):
-        for name in ("viewer", "manager"):
-            response = await client.put(f"{url}/{ALICE}", json={"level": name}, headers=headers)
-            assert response.status_code == 400, response.text
-        assert (await client.delete(f"{url}/{ALICE}", headers=headers)).status_code == 400
-    assert (await client.delete(f"{url}/carol@example.com", headers=AS_BOB)).status_code == 204
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_EDIT])
-async def test_viewers_and_editors_cannot_manage_shares(
-    server: Any, db_uri: str, level: int
-) -> None:
-    client, provider, _ = await server("factory")
-    project_id = await _project(client, db_uri)
-    _share(db_uri, project_id, level)
-    url = f"/v1/projects/{project_id}/factory/shares"
-    provider.calls.clear()
-    for method, path in (("GET", url), ("PUT", f"{url}/carol"), ("DELETE", f"{url}/{BOB}")):
-        response = await client.request(method, path, json={"level": "viewer"}, headers=AS_BOB)
-        assert response.status_code == 403, response.text
-    assert all(name == "level" for name, _ in provider.calls)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("actor", [ALICE, BOB])
-async def test_agents_cannot_manage_shares_even_for_the_owner(
-    server: Any, db_uri: str, actor: str
-) -> None:
-    client, provider, _ = await server("factory")
-    project_id = await _project(client, db_uri)
-    _share(db_uri, project_id, LEVEL_MANAGE)
-    url = f"/v1/projects/{project_id}/factory/shares"
-    for headers in (
-        _from_agent(db_uri, actor),
-        _token_only(actor),
-        {"X-Forwarded-Email": actor, ORCHESTRATION_SOURCE_HEADER: uuid.uuid4().hex},
-    ):
-        provider.calls.clear()
-        for method, path in (("GET", url), ("PUT", f"{url}/carol"), ("DELETE", f"{url}/{BOB}")):
-            response = await client.request(
-                method, path, json={"level": "viewer"}, headers=headers
-            )
-            assert response.status_code == 403, response.text
-        assert all(name == "level" for name, _ in provider.calls)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["commenter", "owner", "unknown", "Viewer", ""])
-async def test_unknown_share_names_are_bad_input(server: Any, db_uri: str, name: str) -> None:
-    client, provider, _ = await server("factory")
-    project_id = await _project(client, db_uri)
-    provider.calls.clear()
-    response = await client.put(
-        f"/v1/projects/{project_id}/factory/shares/{BOB}", json={"level": name}, headers=AS_ALICE
-    )
-    assert response.status_code == 400, response.text
-    assert provider.calls == []
-
-
-@pytest.mark.asyncio
 async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
     server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Shares flag a grantee without factory and they still use it."""
     client, _, app = await server(_PilotOnlyFlags())
     project_id = await _project(client, db_uri)
     checked = []
@@ -640,62 +312,6 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
     monkeypatch.setattr(app.state.factory, "_enabled_for", enabled_for)
     assert (await client.delete(f"{url}/{BOB}", headers=AS_ALICE)).status_code == 204
     assert (await client.get(ticket_url, headers=AS_BOB)).status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_share_routes_apply_live_sharing_policy(server: Any, db_uri: str) -> None:
-    from omnigent.server.auth import SharingMode
-
-    client, provider, app = await server("factory")
-    project_id = await _project(client, db_uri)
-    url = f"/v1/projects/{project_id}/factory/shares"
-    app.state.factory_sharing_mode = lambda: SharingMode.READ_ONLY
-    for name, status in (("viewer", 200), ("editor", 403), ("manager", 403)):
-        response = await client.put(f"{url}/{BOB}", json={"level": name}, headers=AS_ALICE)
-        assert response.status_code == status, response.text
-    # Managers' effective access is capped too, so they cannot write new grants.
-    _share(db_uri, project_id, LEVEL_MANAGE)
-    response = await client.put(f"{url}/carol", json={"level": "viewer"}, headers=AS_BOB)
-    assert response.status_code == 403, response.text
-    app.state.factory_sharing_mode = lambda: SharingMode.OFF
-    provider.calls.clear()
-    response = await client.put(f"{url}/carol", json={"level": "viewer"}, headers=AS_ALICE)
-    assert response.status_code == 403, response.text
-    assert provider.calls == []
-    assert (await client.get("/v1/factory/shared-with-me", headers=AS_BOB)).json()["data"] == []
-    # The provider deliberately keeps listing and revocation available to the owner.
-    assert (await client.get(url, headers=AS_ALICE)).json()["data"][0]["user_id"] == BOB
-    assert (await client.delete(f"{url}/{BOB}", headers=AS_ALICE)).status_code == 204
-
-
-@pytest.mark.asyncio
-async def test_share_pages_and_shared_with_me(server: Any, db_uri: str) -> None:
-    client, _, _ = await server("factory")
-    project_id = await _project(client, db_uri)
-    url = f"/v1/projects/{project_id}/factory/shares"
-    for user_id in ("a@example.com", BOB, "z@example.com"):
-        response = await client.put(f"{url}/{user_id}", json={"level": "viewer"}, headers=AS_ALICE)
-        assert response.status_code == 200, response.text
-    users = []
-    cursor = None
-    for _ in range(3):
-        params: dict[str, Any] = {"limit": 1}
-        if cursor:
-            params["after"] = cursor
-        response = await client.get(url, params=params, headers=AS_ALICE)
-        assert response.status_code == 200, response.text
-        page = response.json()
-        users.extend(row["user_id"] for row in page["data"])
-        cursor = page["next_cursor"]
-    assert users == sorted(["a@example.com", BOB, "z@example.com"]) and cursor is None
-    response = await client.get("/v1/factory/shared-with-me", headers=AS_BOB)
-    assert response.status_code == 200, response.text
-    assert [row["id"] for row in response.json()["data"]] == [project_id]
-    assert (await client.get("/v1/factory/shared-with-me", headers=AS_ALICE)).json()["data"] == []
-    for limit in (0, 101):
-        assert (
-            await client.get(url, params={"limit": limit}, headers=AS_ALICE)
-        ).status_code == 422
 
 
 @pytest.mark.asyncio

@@ -231,6 +231,7 @@ def test_ticket_queries_pin_their_range_and_batch_indexes(db_uri: str) -> None:
 
 
 def test_identity_queries_pin_indexes_and_order_the_delete_batch(db_uri: str) -> None:
+    """Identity queries pin indexes and order the delete batch."""
     project = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
     SqlAlchemyFactorySettingsStore(db_uri).update(
