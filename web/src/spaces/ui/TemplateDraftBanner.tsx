@@ -56,14 +56,20 @@ function DraftPreview({ space, revisionId }: { space: Space; revisionId: string 
   );
 }
 
+/** The draft a confirmation was given for: publishing never moves to a newer one. */
+interface ConfirmedDraft {
+  revisionId: string;
+  version: string | null;
+}
+
 function PublishConfirm({
   space,
-  revisionId,
+  draft,
   onClose,
   onPublished,
 }: {
   space: Space;
-  revisionId: string;
+  draft: ConfirmedDraft;
   onClose: () => void;
   onPublished: () => void;
 }) {
@@ -77,7 +83,7 @@ function PublishConfirm({
     setPublishing(true);
     setFailed(null);
     try {
-      await publishSpaceRevision(space.id, revisionId, space.version);
+      await publishSpaceRevision(space.id, draft.revisionId, draft.version);
       invalidateSpaces(queryClient);
       onPublished();
       onClose();
@@ -136,7 +142,7 @@ export function TemplateDraftBanner({
   onPublished: () => void;
 }) {
   const [previewing, setPreviewing] = useState(false);
-  const [confirming, setConfirming] = useState(false);
+  const [confirming, setConfirming] = useState<ConfirmedDraft | null>(null);
   const revisionId = space.pending_revision_id;
   if (!revisionId) return null;
   return (
@@ -159,7 +165,7 @@ export function TemplateDraftBanner({
       <Button
         size="sm"
         componentId="spaces.template_draft.publish"
-        onClick={() => setConfirming(true)}
+        onClick={() => setConfirming({ revisionId, version: space.version })}
       >
         Publish template
       </Button>
@@ -176,9 +182,10 @@ export function TemplateDraftBanner({
       </Dialog>
       {confirming && (
         <PublishConfirm
+          key={confirming.revisionId}
           space={space}
-          revisionId={revisionId}
-          onClose={() => setConfirming(false)}
+          draft={confirming}
+          onClose={() => setConfirming(null)}
           onPublished={onPublished}
         />
       )}

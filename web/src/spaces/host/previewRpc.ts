@@ -64,7 +64,13 @@ export function createPreviewRpc(
       }
       case "data.v1.create": {
         counter += 1;
-        const recordId = id ?? `preview-${counter}`;
+        // A generated ID skips any a seeded record already holds.
+        let recordId = id;
+        while (recordId === undefined) {
+          const candidate = `preview-${counter}`;
+          if (!documents.has(candidate)) recordId = candidate;
+          else counter += 1;
+        }
         if (documents.has(recordId)) {
           throw new BridgeError("CONFLICT", "A record with that ID already exists.");
         }

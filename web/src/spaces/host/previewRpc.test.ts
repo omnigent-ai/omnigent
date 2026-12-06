@@ -24,6 +24,19 @@ describe("the template preview's data", () => {
     expect(after.items).toHaveLength(2);
   });
 
+  it("generates an ID for a new record that no seeded record already holds", async () => {
+    const rpc = createPreviewRpc(NOW, {
+      lessons: [{ id: "preview-1", value: { title: "Sample lesson" } }],
+    });
+
+    const created = (await rpc("data.v1.create", {
+      collection: "lessons",
+      value: { title: "Mine" },
+    })) as { id: string };
+
+    expect(created.id).not.toBe("preview-1");
+  });
+
   it("starts empty in a collection it is not seeded with", async () => {
     const rpc = createPreviewRpc(NOW, { lessons: [{ id: "lesson-1", value: {} }] });
 

@@ -79,6 +79,29 @@ describe("a template draft", () => {
     await waitFor(() => expect(onPublished).toHaveBeenCalledTimes(1));
   });
 
+  it("publishes the revision it was confirmed for, even after a newer draft arrives", async () => {
+    vi.mocked(publishSpaceRevision).mockResolvedValue(DRAFT);
+    const { rerender } = renderWithSpaces(
+      <TemplateDraftBanner space={DRAFT} onPublished={vi.fn()} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Publish template" }));
+    const dialog = await screen.findByRole("dialog", { name: "Publish this template?" });
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /sample data is made up/ }));
+
+    // The space refreshes with a newer draft while the dialog is open.
+    rerender(
+      <TemplateDraftBanner
+        space={{ ...DRAFT, pending_revision_id: "rev-3", version: "4" }}
+        onPublished={vi.fn()}
+      />,
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Publish template" }));
+
+    await waitFor(() => expect(publishSpaceRevision).toHaveBeenCalledWith("course", "rev-2", "3"));
+    expect(publishSpaceRevision).not.toHaveBeenCalledWith("course", "rev-3", expect.anything());
+  });
+
   it("keeps the dialog open and says so when publishing fails", async () => {
     vi.mocked(publishSpaceRevision).mockRejectedValue(new Error("The version changed."));
     const onPublished = vi.fn();
