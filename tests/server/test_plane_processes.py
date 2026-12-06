@@ -145,3 +145,128 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
         assert statements, "The recorder must observe the project's real database reads"
         writes = [statement for statement in statements if is_write_statement(statement)]
         assert writes == [], writes
+
+
+def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
+    # Only a real process journey exposes daemon reuse, stale sockets and parent death together.
+    import signal
+    import stat
+    import subprocess
+    import sys
+    from tempfile import TemporaryDirectory
+
+    from tests._helpers.polling import poll_until
+
+    with TemporaryDirectory(prefix="plane-pair-") as directory:
+        root = Path(directory)
+        record_path = root / "plane-pair.json"
+        env = {
+            "PATH": os.environ["PATH"],
+            "PYTHONPATH": str(_REPO),
+            "OMNIGENT_SERVER_TWO_PROCESS": "1",
+            "OMNIGENT_DATA_DIR": directory,
+            "OMNIGENT_CONFIG_HOME": str(root / "config"),
+            "OMNIGENT_AUTH_ENABLED": "0",
+            "OMNIGENT_RUNNER_ZYGOTE": "0",
+            "OMNIGENT_FEATURES": "factory",
+        }
+        command = [sys.executable, "-m", "omnigent.cli", "server", "--no-open"]
+        parents = []
+        foreground = None
+
+        def read_record():
+            try:
+                value = json.loads(record_path.read_text())
+                return value if value.get("ready") else None
+            except (OSError, ValueError):
+                return None
+
+        def background():
+            result = subprocess.run(
+                [*command, "--background"],
+                env=env,
+                cwd=_REPO,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+            poll_until(read_record, timeout_s=90, interval_s=0.1)
+            return read_record()
+
+        def gone(pid):
+            try:
+                return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                return True
+
+        try:
+            for case in ("first-start", "background", "reuse", "crash-recovery"):
+                if case == "first-start":
+                    log = (tmp_path / "pair.log").open("w")
+                    foreground = subprocess.Popen(
+                        [*command, "--port", "0"], env=env, cwd=_REPO, stdout=log, stderr=log
+                    )
+                    log.close()
+                    poll_until(read_record, timeout_s=90, interval_s=0.1)
+                    record = read_record()
+                elif case == "background":
+                    foreground.terminate()
+                    foreground.wait(timeout=30)
+                    record = background()
+                elif case == "reuse":
+                    before = record["parent"]
+                    record = background()
+                    assert record["parent"] == before
+                    reused = subprocess.run(
+                        command, env=env, cwd=_REPO, capture_output=True, text=True, timeout=30
+                    )
+                    assert reused.returncode == 0 and "reusing" in reused.stdout, reused.stderr
+                else:
+                    old_parent = record["parent"]["pid"]
+                    os.kill(old_parent, signal.SIGKILL)
+                    poll_until(lambda pid=old_parent: gone(pid), timeout_s=10, interval_s=0.1)
+                    record = background()
+                    assert record["parent"]["pid"] != old_parent
+                parents.append(record["parent"]["pid"])
+                assert len(record["children"]) == 2
+                child_envs = [psutil.Process(item["pid"]).environ() for item in record["children"]]
+                assert (
+                    child_envs[0]["OMNIGENT_PLANE_TOKEN"] == child_envs[1]["OMNIGENT_PLANE_TOKEN"]
+                )
+                assert len(bytes.fromhex(child_envs[0]["OMNIGENT_PLANE_TOKEN"])) == 32
+                assert (
+                    child_envs[0]["OMNIGENT_RUNNER_TUNNEL_TOKEN"]
+                    == child_envs[1]["OMNIGENT_RUNNER_TUNNEL_TOKEN"]
+                )
+                for name in ("plane-session.sock", "plane-project.sock"):
+                    assert stat.S_IMODE((root / name).stat().st_mode) == 0o600
+                with httpx.Client(base_url=record["url"], trust_env=False) as client:
+                    assert client.get("/health").status_code == 200
+                    assert (
+                        client.post("/internal/v1/sessions/missing/turns", json={}).status_code
+                        == 404
+                    )
+                transport = httpx.HTTPTransport(uds=str(root / "plane-session.sock"))
+                with httpx.Client(transport=transport, base_url="http://session-plane") as client:
+                    for headers in ({}, {"X-Omnigent-Plane-Token": "wrong"}):
+                        assert (
+                            client.post(
+                                "/internal/v1/sessions/missing/turns", json={}, headers=headers
+                            ).status_code
+                            == 401
+                        )
+            project_pid, session_pid = [item["pid"] for item in record["children"]]
+            os.kill(project_pid, signal.SIGTERM)
+            poll_until(
+                lambda: gone(record["parent"]["pid"]) and gone(session_pid),
+                timeout_s=30,
+                interval_s=0.1,
+            )
+        finally:
+            for pid in set(parents):
+                if not gone(pid):
+                    os.kill(pid, signal.SIGTERM)
+            if foreground is not None and foreground.poll() is None:
+                foreground.terminate()
+                foreground.wait(timeout=30)

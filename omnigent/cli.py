@@ -4892,6 +4892,28 @@ def server(
         # below is the server path for the bare ``server`` group.
         return
 
+    from omnigent.planes import supervisor
+
+    supervisor.watch_parent()
+    pair_lease = None
+    if plane == "all" and supervisor.enabled() and not background:
+        from omnigent.host.local_server import _local_data_dir
+
+        pair_signature = supervisor.signature(ctx.params)
+        canonical_request = (
+            host in ("127.0.0.1", "localhost")
+            and database_uri is None
+            and artifact_location is None
+            and ctx.get_parameter_source("port") is not click.core.ParameterSource.COMMANDLINE
+        )
+        pair_url = supervisor.reusable(
+            _local_data_dir(), pair_signature, canonical=canonical_request
+        )
+        if pair_url is not None:
+            click.echo(f"A two-process server is already running at {pair_url} — reusing it.")
+            return
+        pair_lease = ctx.with_resource(supervisor.PairLease(_local_data_dir(), pair_signature))
+
     if plane == "project" and agent_dirs:
         raise click.UsageError("Agent registration is unavailable with --plane project")
     schema_kwargs: SchemaOptions = {"schema_policy": "verify"} if plane != "all" else {}
@@ -4927,7 +4949,11 @@ def server(
     port_source = ctx.get_parameter_source("port")
     port_was_explicit = port_source is click.core.ParameterSource.COMMANDLINE
     listener = None
-    if port_was_explicit:
+    inherited_listener = os.environ.pop(supervisor.PUBLIC_FD, None)
+    supervised_child = supervisor.TOKEN in os.environ and plane != "all"
+    if inherited_listener is not None:
+        listener = ctx.with_resource(socket.socket(fileno=int(inherited_listener)))
+    elif port_was_explicit and not (supervised_child and plane == "project"):
         listener = ctx.with_resource(_bind_server_listener(host, port))
         if port == 0:
             port = int(listener.getsockname()[1])
@@ -4986,6 +5012,11 @@ def server(
         )
 
         _existing = local_server_url_if_healthy()
+        if _existing is not None and pair_lease is not None:
+            raise click.ClickException(
+                "A local server is already running with different settings. Stop it before "
+                "starting the two-process server."
+            )
         if _existing is not None:
             click.echo(
                 f"A local server is already running at {_existing} — reusing it.\n"
@@ -5103,6 +5134,39 @@ def server(
     space_store = LocalSpaceStore(
         space_location, maintain=resolve_feature_flags().enabled(Feature.SPACES)
     )
+
+    if pair_lease is not None:
+        arguments = [
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--database-uri",
+            db_uri,
+            "--artifact-location",
+            str(art_loc),
+        ]
+        for flag, value in (
+            ("--conversation-database-uri", conv_db_uri),
+            ("--config", config_path),
+            ("--memory-backend", memory_backend),
+            ("--execution-timeout", execution_timeout),
+        ):
+            if value is not None:
+                arguments.extend([flag, str(value)])
+        for agent_dir in agent_dirs:
+            arguments.extend(["--agent", agent_dir])
+        if not auto_open:
+            arguments.append("--no-open")
+        supervisor.run_pair(
+            pair_lease,
+            arguments=arguments,
+            host=host,
+            port=port,
+            listener=listener,
+            canonical=_is_canonical_local_server,
+        )
+        return
 
     # Initialize the runtime with store references so workflow code
     # can access them via getter functions (get_agent_cache(), etc.).
@@ -5398,6 +5462,13 @@ def server(
         timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
     try:
+        if supervised_child:
+            import asyncio
+
+            from omnigent.planes.listeners import serve
+
+            asyncio.run(serve(app, _config, plane, listener))
+            return
         server_instance = ShutdownSignalingServer(_config)
         if listener is not None:
             server_instance.run(sockets=[listener])

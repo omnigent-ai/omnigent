@@ -236,6 +236,10 @@ def server_config_signature(*, include_features: bool = True) -> str:
         },
         sort_keys=True,
     )
+    from omnigent.planes.supervisor import enabled
+
+    if include_features and enabled():
+        payload += "\nserver-two-process"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -751,6 +755,12 @@ def _foreign_port_owner(port: int, own_pid: int) -> int | None:
     owner = _pid_listening_on_port(port)
     if owner is None or owner == own_pid:
         return None
+    from omnigent.planes.supervisor import enabled
+
+    if enabled():
+        with contextlib.suppress(psutil.Error):
+            if psutil.Process(owner).ppid() == own_pid:
+                return None
     return owner
 
 
@@ -810,6 +820,10 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
         PROCESS_LOG_FILE_ENV_VAR: str(log_path),
         "OMNIGENT_WEB_BASE_PATH": base_path,
     }
+    from omnigent.planes.supervisor import enabled
+
+    if enabled():
+        child_env["OMNIGENT_PLANE_LOCAL_PAIR"] = "1"
     # Mirror create_auth_provider's resolution via the shared helper so the
     # daemon-owned server agrees with the server's own auth wiring: header is
     # the env-unset default; OMNIGENT_AUTH_ENABLED=1 opts into accounts (or
