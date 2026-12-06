@@ -9339,6 +9339,7 @@ async def _auto_create_claude_terminal(
         validate_claude_hook_interpreter_compatibility,
     )
     from omnigent.harnesses.claude_native.forwarder import reset_transcript_forward_state
+    from omnigent.harnesses.claude_native.shell_stdin import claude_empty_stdin_env
     from omnigent.inner.bundle_skills import claude_agents_skill_overlay
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
 
@@ -10085,6 +10086,8 @@ async def _auto_create_claude_terminal(
             ),
             **claude_terminal_relay_env(bridge_dir),
             **claude_auto_memory_env,
+            # A Bash command with a heredoc would otherwise read an open socket.
+            **claude_empty_stdin_env(bridge_dir),
         },
         # Names to strip (see ``_claude_terminal_env_unset``). Dropping
         # ``DATABRICKS_CONFIG_PROFILE`` matters because Claude's MCP servers

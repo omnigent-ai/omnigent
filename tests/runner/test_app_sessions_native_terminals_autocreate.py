@@ -2889,8 +2889,12 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
     # The gateway env points ``claude`` at the Databricks gateway, and
     # ENABLE_TOOL_SEARCH forces Claude Code to defer MCP tool schemas
     # instead of loading all 200+ bridge tools into startup context.
-    assert spec.env == {
+    env = dict(spec.env)
+    # Bash commands run through the session's empty-stdin shell wrapper.
+    assert Path(env.pop("CLAUDE_CODE_SHELL")).parent.name == "empty-stdin-shell"
+    assert env == {
         **gateway_env,
+        "NULLCMD": ":",
         "CLAUDE_AGENT_SDK_CLIENT_APP": "omnigent",
         "ENABLE_TOOL_SEARCH": "true",
         "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1",
