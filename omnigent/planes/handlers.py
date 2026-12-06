@@ -144,7 +144,9 @@ def create_project_plane_app(project_app: Any, *, auth: PlaneAuth) -> FastAPI:
     async def events(project_id: str, body: SessionEventsRequest) -> Any:
         with workspace_scope(body.workspace_id):
             runtime = project_app.state.factory
-            if runtime is None or not factory_enabled(project_app.state.feature_flags):
+            if runtime is None or not await asyncio.to_thread(
+                runtime.session_events_open, project_id
+            ):
                 return _error(503, "retry", "Session events are unavailable")
             await InProcessSessionEvents(runtime).send(project_id, body)
             return {}

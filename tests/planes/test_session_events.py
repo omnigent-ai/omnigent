@@ -204,49 +204,81 @@ async def test_receiver_preserves_turn_deduplication_and_cost_day(
 
 
 @pytest.mark.asyncio
-async def test_private_event_auth_gate_and_validation_grid(db_uri: str) -> None:
-    # Authentication and disabled-workspace checks must run before any tenant query.
+async def test_private_event_auth_gate_and_validation_grid(
+    runtime_init: None, db_uri: str, tmp_path
+) -> None:
+    # Real owner/project flags catch ambient-user rejection without weakening query-free shutdown.
     from omnigent.planes.handlers import SharedTokenAuth, create_project_plane_app
+    from tests.server.test_factory_lifecycle import _app
 
     board = _Board(db_uri)
+    with workspace_scope(41):
+        project = board.project()
 
     class WorkspaceFlags(FeatureFlags):
         def enabled(self, feature: Feature) -> bool:
             return feature is Feature.FACTORY and current_workspace_id() == 41
 
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return self.enabled(feature)
+
+    class OwnerFlags(WorkspaceFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return False
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return (
+                feature is Feature.FACTORY
+                and current_workspace_id() == 41
+                and user_id == project.user_id
+            )
+
     flags = WorkspaceFlags(frozenset({Feature.FACTORY}))
-    app = SimpleNamespace(state=SimpleNamespace(factory=board.factory, feature_flags=flags))
+    app = _app(db_uri, tmp_path, "factory")
     internal = create_project_plane_app(app, auth=SharedTokenAuth("plane-token"))
+    path = f"/internal/v1/projects/{project.id}/session-events"
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=internal), base_url="http://plane"
         ) as client:
-            for token, enabled, events, expected in [
-                (None, True, [], 401),
-                ("wrong", True, [], 401),
-                ("plane-token", False, [], 503),
-                ("plane-token", True, [{}], 422),
-                ("plane-token", True, [_event(0).model_dump()] * 51, 422),
-                ("plane-token", True, [], 200),
+            for token, values, events, expected in [
+                (None, flags, [], 401),
+                ("wrong", flags, [], 401),
+                ("plane-token", FeatureFlags(), [], 503),
+                ("plane-token", flags, [{}], 422),
+                ("plane-token", flags, [_event(0).model_dump()] * 51, 422),
+                ("plane-token", flags, [], 200),
+                ("plane-token", OwnerFlags(), [], 200),
             ]:
-                app.state.feature_flags = flags if enabled else FeatureFlags()
+                app.state.feature_flags = values
                 with recorded_statements(db_uri) as statements:
                     response = await client.post(
-                        "/internal/v1/projects/project/session-events",
+                        path,
                         json={"workspace_id": 41, "events": events},
                         headers={} if token is None else {"X-Omnigent-Plane-Token": token},
                     )
                 assert response.status_code == expected
                 assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
-                assert not statements
-            with recorded_statements(db_uri) as statements:
-                response = await client.post(
-                    "/internal/v1/projects/project/session-events",
-                    json={"workspace_id": 42, "events": []},
-                    headers={"X-Omnigent-Plane-Token": "plane-token"},
+                if expected != 200:
+                    assert not statements
+            response = await client.post(
+                path,
+                json={"workspace_id": 42, "events": []},
+                headers={"X-Omnigent-Plane-Token": "plane-token"},
+            )
+            assert response.status_code == 503
+            with workspace_scope(41):
+                app.state.factory.settings.update(
+                    project.id, actor_user_id=project.user_id, changes={"enabled": False}
                 )
-            assert response.status_code == 503 and not statements
+            response = await client.post(
+                path,
+                json={"workspace_id": 41, "events": []},
+                headers={"X-Omnigent-Plane-Token": "plane-token"},
+            )
+            assert response.status_code == 503
     finally:
+        app.state.factory.close()
         board.factory.close()
 
 
@@ -289,6 +321,8 @@ async def test_event_fixture_replays_through_client_and_handler(db_uri: str) -> 
     from omnigent.planes.http_client import HttpSessionEvents
 
     board = _Board(db_uri)
+    with workspace_scope(41):
+        project = board.project()
     app = SimpleNamespace(
         state=SimpleNamespace(
             factory=board.factory, feature_flags=FeatureFlags(frozenset({Feature.FACTORY}))
@@ -301,7 +335,7 @@ async def test_event_fixture_replays_through_client_and_handler(db_uri: str) -> 
                 transport=httpx.ASGITransport(app=internal), base_url="http://plane"
             ) as raw:
                 response = await raw.post(
-                    "/internal/v1/projects/project/session-events",
+                    f"/internal/v1/projects/{project.id}/session-events",
                     json={**wire, "future_optional": True},
                     headers={"X-Omnigent-Plane-Token": "plane-token", "X-Workspace-Id": "999"},
                 )
@@ -309,7 +343,7 @@ async def test_event_fixture_replays_through_client_and_handler(db_uri: str) -> 
             async with HttpSessionEvents(
                 token="plane-token", transport=httpx.ASGITransport(app=internal)
             ) as client:
-                await client.send("project", SessionEventsRequest.model_validate(wire))
+                await client.send(project.id, SessionEventsRequest.model_validate(wire))
     finally:
         board.factory.close()
 
