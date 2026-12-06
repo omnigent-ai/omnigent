@@ -107,11 +107,18 @@ async def test_ignored_files_are_searched_only_when_asked(
 ) -> None:
     root = _ignoring_repository(tmp_path / "repo")
 
-    response = await _search_in(root, mode, "main", include_git_ignored=include_git_ignored)
+    response = await _search_in(
+        root,
+        mode,
+        "main",
+        source=FILE_SEARCH_SOURCE_WORKING_TREE,
+        include_git_ignored=include_git_ignored,
+    )
 
     assert sorted(_paths(response)) == expected
     assert response.indexed_paths == 4  # a.txt, src/main.py, src/new_main.py, src/.gitignore
     assert not response.truncated and not response.untracked_unavailable
+    assert response.source == FILE_SEARCH_SOURCE_WORKING_TREE
 
 
 async def test_listed_symlinks_show_whether_or_not_ignored_files_are_searched(
@@ -489,21 +496,6 @@ async def test_an_index_only_search_never_walks_and_says_what_it_left_out(
     assert _paths(response) == ["src/main.py"] and response.indexed_paths == 2
     assert response.untracked_unavailable  # new_main.py and build/main.o may be missing
     assert response.source == FILE_SEARCH_SOURCE_GIT_INDEX
-
-
-@_BOTH_MODES
-async def test_a_working_tree_search_says_so_and_finds_untracked_and_ignored_files(
-    tmp_path: Path, mode: int
-) -> None:
-    root = _ignoring_repository(tmp_path / "repo")
-
-    response = await _search_in(
-        root, mode, "main", source=FILE_SEARCH_SOURCE_WORKING_TREE, include_git_ignored=True
-    )
-
-    assert {"src/main.py", "src/new_main.py", "src/build/main.o"} <= set(_paths(response))
-    assert not response.untracked_unavailable
-    assert response.source == FILE_SEARCH_SOURCE_WORKING_TREE
 
 
 @_BOTH_MODES

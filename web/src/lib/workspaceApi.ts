@@ -612,6 +612,19 @@ export interface FoundEntries {
   truncated: boolean;
 }
 
+/**
+ * Whether a search left out files its source covers. Git's index never lists untracked files,
+ * so an index-only search leaving them out is complete; a failed untracked listing isn't.
+ */
+function leftFilesOut(response: {
+  indexIncomplete: boolean;
+  untrackedUnavailable: boolean;
+  source: FileSearchSource;
+}): boolean {
+  const untrackedLeftOutByChoice = response.source === FileSearchSource.GIT_INDEX;
+  return response.indexIncomplete || (response.untrackedUnavailable && !untrackedLeftOutByChoice);
+}
+
 export interface FileSearchOptions {
   /** Workspace-relative directory to search under, ``""`` for the root. */
   path: string;
@@ -677,7 +690,7 @@ export function searchFilesViaWorkspaceApi(
           result.entry ? [listedEntry(result.entry)] : [],
         ),
         hasMore: response.truncated,
-        truncated: response.indexIncomplete || response.untrackedUnavailable,
+        truncated: leftFilesOut(response),
       };
     },
     { signal, features: ["search_files.substring"] },
@@ -755,7 +768,7 @@ export function rankFilesViaWorkspaceApi(
             : [],
         ),
         hasMore: response.truncated,
-        truncated: response.indexIncomplete || response.untrackedUnavailable,
+        truncated: leftFilesOut(response),
       };
     },
     {
