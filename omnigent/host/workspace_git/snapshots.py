@@ -79,9 +79,17 @@ def sweep() -> int:
     return sweep_stale_instances(_host.instance)
 
 
-def close() -> None:
-    """Delete this host's stores, e.g. when it shuts down."""
-    if _host.instance is not None:
-        _host.instance.close()
-    _host.instance = None
+async def close() -> None:
+    """Stop capturing and delete this host's stores, e.g. when it shuts down.
+
+    No request makes the stores again afterwards, and the captures still running are
+    cancelled first, so none rebuilds a store into the removed directory.
+    """
+    _host.unavailable = True
+    manager, instance = _host.snapshots, _host.instance
     _host.snapshots = None
+    _host.instance = None
+    if manager is not None:
+        await manager.cancel_captures()
+    if instance is not None:
+        await asyncio.to_thread(instance.close)

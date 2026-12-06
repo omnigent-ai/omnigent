@@ -432,6 +432,17 @@ class WorkingCopySnapshots:
             return None
         return state.store
 
+    async def cancel_captures(self) -> None:
+        """Cancel every capture still running, and wait until each has stopped."""
+        running = [
+            state.capturing
+            for state in self._checkouts.values()
+            if state.capturing is not None and not state.capturing.done()
+        ]
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
     def mark_stale(self, checkout: GitRepository) -> None:
         """An object the snapshot needs is gone, e.g. after a gc: capture again."""
         state = self._checkouts.get(checkout.top_level)

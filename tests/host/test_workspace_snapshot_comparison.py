@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import sys
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
@@ -19,8 +20,9 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     ListWorkingCopyChangesRequest,
     ReadBaseFileRequest,
 )
-from omnigent.host.workspace_git import snapshot_store, snapshots, working_copy
+from omnigent.host.workspace_git import snapshot_capture, snapshot_store, snapshots, working_copy
 from omnigent.host.workspace_git.comparison import list_branch_commits
+from omnigent.host.workspace_git.runner import Deadline, GitRepository
 from omnigent.host.workspace_git.working_copy import list_working_copy_changes, read_base_file
 from tests._helpers.polling import poll_until_async
 from tests.host.test_workspace_git_runner import _git, _repository
@@ -30,13 +32,13 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="stores use POSI
 
 
 @pytest.fixture
-def snapshots_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+async def snapshots_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(snapshot_store, "_temporary_roots", lambda: ())
     monkeypatch.setattr(snapshots, "enabled", lambda: True)
     monkeypatch.setattr(snapshots, "_host", snapshots._Host())
     yield
-    snapshots.close()
+    await snapshots.close()
 
 
 def _no_live_listing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -181,3 +183,46 @@ def test_a_capability_check_makes_no_stores(snapshots_on: None, tmp_path: Path) 
     assert workspace_service._snapshot_features() == (snapshots.FEATURE,)
     assert snapshots._host.instance is None
     assert not (tmp_path / "data" / "working-copy").exists()
+
+
+async def test_closing_stops_running_captures_and_no_later_request_makes_the_stores_again(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    repository = await GitRepository.discover(root, Deadline(10))
+    assert repository is not None
+    started = asyncio.Event()
+
+    async def never_finishes(*_args: object, **_kwargs: object) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(snapshot_capture, "capture", never_finishes)
+    manager = snapshots.working_copy_snapshots()
+    assert manager is not None
+    manager.latest(repository, root)
+    await asyncio.wait_for(started.wait(), 10)
+    instance = snapshots._host.instance
+    assert instance is not None
+
+    await snapshots.close()
+
+    assert not manager.capturing(repository)
+    assert not instance.directory.exists()
+    assert snapshots.working_copy_snapshots() is None and not snapshots.available()
+
+
+async def test_a_failure_to_remove_the_stores_is_logged_and_shutdown_goes_on(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.host import connect
+
+    async def refuse() -> None:
+        raise OSError("busy")
+
+    monkeypatch.setattr(snapshots, "close", refuse)
+
+    await connect._close_working_copy_snapshots()
+
+    assert "Couldn't remove the working-copy snapshot stores" in caplog.text
