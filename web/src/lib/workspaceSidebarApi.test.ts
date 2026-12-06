@@ -90,7 +90,6 @@ describe("DEFAULT_WORKSPACE_SIDEBAR_API", () => {
   const GIT_METHODS = [
     ["resolveWorkingCopyBase", "resolveWorkingCopyBaseViaWorkspaceApi", [comparison, signal]],
     ["listWorkingCopyChanges", "listWorkingCopyChangesViaWorkspaceApi", [comparison, signal]],
-    ["servesWorkingCopySnapshots", "servesWorkingCopySnapshotsViaWorkspaceApi", [signal]],
     ["readBaseFile", "readBaseFileViaWorkspaceApi", [baseFile, signal]],
     ["readLinkText", "readLinkTextViaWorkspaceApi", ["link", signal]],
     ["listRepositoryRefs", "listRepositoryRefsViaWorkspaceApi", [signal]],
@@ -101,6 +100,17 @@ describe("DEFAULT_WORKSPACE_SIDEBAR_API", () => {
     ],
     ["resolveRepositoryContext", "resolveRepositoryContextViaWorkspaceApi", [signal]],
   ] as const;
+
+  it.each([true, false])("passes on whether the host keeps snapshots (%s)", async (keeps) => {
+    workspaceApi.servesWorkingCopySnapshotsViaWorkspaceApi.mockResolvedValue(keeps);
+    await expect(
+      DEFAULT_WORKSPACE_SIDEBAR_API.servesWorkingCopySnapshots(SESSION, signal),
+    ).resolves.toBe(keeps);
+    expect(workspaceApi.servesWorkingCopySnapshotsViaWorkspaceApi).toHaveBeenCalledWith(
+      SESSION,
+      signal,
+    );
+  });
 
   it.each(GIT_METHODS)("reads %s through the workspace API", async (method, client, args) => {
     const answer = { from: client };

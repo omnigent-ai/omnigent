@@ -319,6 +319,37 @@ describe("servesGitComparisons", () => {
   });
 });
 
+describe("servesWorkingCopySnapshots", () => {
+  it("answers whether the host keeps snapshots, and no when the probe fails", async () => {
+    serving({ servesWorkingCopySnapshots: async () => true });
+    await expect(workspaceSidebarSource().servesWorkingCopySnapshots(SESSION)).resolves.toBe(true);
+    serving({ servesWorkingCopySnapshots: async () => false });
+    await expect(workspaceSidebarSource().servesWorkingCopySnapshots(SESSION)).resolves.toBe(false);
+    serving({
+      servesWorkingCopySnapshots: async () => {
+        throw new Error("the host went away");
+      },
+    });
+    // Without an answer the runner keeps listing the working copy, as before.
+    await expect(workspaceSidebarSource().servesWorkingCopySnapshots(SESSION)).resolves.toBe(false);
+  });
+
+  it("stops when the caller aborts, instead of answering", async () => {
+    const controller = new AbortController();
+    const reason = new DOMException("The panel closed.", "AbortError");
+    serving({
+      servesWorkingCopySnapshots: async () => {
+        controller.abort(reason);
+        throw reason;
+      },
+    });
+
+    await expect(
+      workspaceSidebarSource().servesWorkingCopySnapshots(SESSION, controller.signal),
+    ).rejects.toBe(reason);
+  });
+});
+
 describe("aborted reads", () => {
   it("end with the caller's reason, whichever layer noticed", async () => {
     const controller = new AbortController();

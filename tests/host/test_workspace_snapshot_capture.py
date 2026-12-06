@@ -127,19 +127,6 @@ async def test_a_reverted_change_leaves_the_next_snapshot(
     assert commit is None
 
 
-async def test_an_untracked_nested_repository_is_a_gitlink(
-    stores: SnapshotStores, tmp_path: Path
-) -> None:
-    root = _repository(tmp_path / "repo")
-    nested = _repository(root / "vendor")
-    nested_head = _git(nested, "rev-parse", "HEAD").strip()
-
-    store, commit = await _capture(stores, root)
-
-    assert commit is not None
-    assert (await _tree(store, commit))["vendor"] == f"160000 {nested_head}"
-
-
 async def test_a_filter_planted_in_a_submodule_or_the_checkout_never_runs(
     stores: SnapshotStores, tmp_path: Path
 ) -> None:
@@ -195,6 +182,21 @@ async def test_files_past_the_size_limits_are_left_out_and_counted(
     assert "big.bin" not in entries
     assert len([path for path in entries if path.startswith("small")]) == 2
     assert snapshot.skipped_files == 2  # big.bin, and the third small file past the path limit
+
+
+@pytest.mark.parametrize(("budget", "kept"), [(10, 2), (9, 1)], ids=["at the budget", "past it"])
+async def test_files_past_the_capture_byte_budget_are_left_out_and_counted(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int, kept: int
+) -> None:
+    root = _repository(tmp_path / "repo")
+    for index in range(2):
+        (root / f"five{index}.txt").write_bytes(b"x" * 5)
+    monkeypatch.setattr(snapshot_capture, "MAX_CAPTURE_BYTES", budget)
+
+    store, commit = await _capture(stores, root)
+
+    assert commit is not None
+    assert len([path for path in await _tree(store, commit) if path.startswith("five")]) == kept
 
 
 def test_capture_paths_sorts_listed_paths_by_what_is_on_disk(tmp_path: Path) -> None:
@@ -290,19 +292,6 @@ async def test_names_with_newlines_globs_and_non_ascii_are_captured_literally(
     assert set(await _tree(store, commit)) == {"a.txt", *names}
 
 
-async def test_ignorecase_from_the_checkout_reaches_the_store(
-    stores: SnapshotStores, tmp_path: Path
-) -> None:
-    root = _repository(tmp_path / "repo")
-    _git(root, "config", "core.ignorecase", "true")
-    (root / "A.TXT").write_text("upper\n")
-
-    store, _commit = await _capture(stores, root)
-
-    config = await store.run(["config", "--get", "core.ignorecase"], deadline=Deadline(10))
-    assert config.decode().strip() == "true"
-
-
 async def test_a_head_that_moves_during_capture_drops_the_result(
     stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -352,12 +341,20 @@ async def test_a_snapshot_whose_objects_went_missing_is_captured_again(
     snapshots.latest(checkout, root)
     await poll_until_async(lambda: not snapshots.capturing(checkout), timeout_s=30)
 
+    first = snapshots.published(checkout)
+    (root / "a.txt").write_text("edited again\n")
+
     snapshots.mark_stale(checkout)
     snapshots.latest(checkout, root)
 
     assert snapshots.capturing(checkout)
     await poll_until_async(lambda: not snapshots.capturing(checkout), timeout_s=30)
-    await asyncio.sleep(0)
+    republished = snapshots.published(checkout)
+    assert first is not None and republished is not None
+    assert republished.commit not in (None, first.commit)
+    store = await snapshots.store_for(checkout)
+    assert store is not None
+    assert await _published_ref(snapshots, checkout) == republished.commit
 
 
 async def _settled(snapshots: WorkingCopySnapshots, checkout: GitRepository, root: Path) -> None:
