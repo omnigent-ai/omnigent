@@ -8,6 +8,7 @@ from typing import Self
 from urllib.parse import quote
 
 import httpx
+from opentelemetry import metrics as otel_metrics
 from pydantic import ValidationError
 
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
@@ -23,8 +24,19 @@ from omnigent.planes.api import (
     TurnDeliveryReply,
     TurnDeliveryRequest,
 )
+from omnigent.runtime.telemetry import telemetry_guarded
 
 _logger = logging.getLogger(__name__)
+
+
+@telemetry_guarded
+def _record_kept_role_session() -> None:
+    """Count unused sessions retained until remote discard is supported."""
+    otel_metrics.get_meter("omnigent.planes").create_counter(
+        "omnigent.planes.role_sessions.kept",
+        unit="{session}",
+        description="Unused role sessions retained by the HTTP transport.",
+    ).add(1)
 
 
 class _HttpPlaneClient:
@@ -127,6 +139,11 @@ class HttpRoleSessions(_HttpPlaneClient):
     """Start a role session, preserving its join key across bounded retries."""
 
     _timeout = 15.0
+
+    async def discard(self, session_id: str) -> None:
+        """Keep the unused session until a remote discard endpoint is available."""
+        _record_kept_role_session()
+        _logger.debug("Remote discard is unavailable; keeping role session %s", session_id)
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
         if self._clock() < self._auth_retry_at:

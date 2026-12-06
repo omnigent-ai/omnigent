@@ -589,11 +589,14 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         sa.event.remove(engine, "before_cursor_execute", record_operation)
     if state == "two-processes":
         assert sum("INSERT INTO conversations " in sql for sql in statements) == 2
-        assert sum("DELETE FROM conversations " in sql for sql in statements) >= 1
+        deleted_rows = sum("DELETE FROM conversations " in sql for sql in statements)
+        assert deleted_rows >= 1 if form == "inprocess" else deleted_rows == 0
         assert not any(
             name and name.endswith(".release_project_identity_session") for name in operations
         )
-        assert len(SqlAlchemyConversationStore(db_uri).list_conversations(limit=10).data) == 1
+        assert len(SqlAlchemyConversationStore(db_uri).list_conversations(limit=10).data) == (
+            2 if state == "two-processes" and form == "http" else 1
+        )
     assert [response.status_code for response in responses] == [200, 200]
     sessions = {response.json()["session_id"] for response in responses}
     assert len(sessions) == 1
@@ -608,7 +611,9 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     role = next(item for item in after.json()["data"] if item["id"] == identity_id)
     assert role.get("starting", False) is False
     if state in {"normal", "timed-out", "two-processes"}:
-        assert len(SqlAlchemyConversationStore(db_uri).list_conversations(limit=10).data) == 1
+        assert len(SqlAlchemyConversationStore(db_uri).list_conversations(limit=10).data) == (
+            2 if state == "two-processes" and form == "http" else 1
+        )
 
 
 @pytest.mark.parametrize(
@@ -621,6 +626,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         "owner-enabled",
         "project-off",
         "stored-decode",
+        "discard-unrelated",
         "limit-completed",
         "limit-inflight",
     ],
@@ -630,6 +636,8 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
     client_for: Any, db_uri: str, case: str, form: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Real creates guard the plane boundary and retry cleanup, which method reviews miss.
+    if case == "discard-unrelated" and form != "inprocess":
+        pytest.skip("In-process discard checks creation provenance")
     client = client_for("" if case == "flag-off" else "factory")
     _use_role_form(client, form)
     project_id, identity_id = await _project_with_identity(
@@ -666,6 +674,21 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
         title="Role",
         fields=fields,
     )
+    if case == "discard-unrelated":
+        # A role label alone must not grant deletion of a session made outside this receiver.
+        unrelated = conversations.create_conversation(
+            title="Unrelated",
+            project_id=project_id,
+            labels={PROJECT_IDENTITY_LABEL_KEY: identity_id},
+        )
+        await app.state.role_sessions.discard(unrelated.id)
+        assert conversations.get_conversation(unrelated.id) is not None
+        made = await app.state.role_sessions.create(body)
+        await app.state.role_sessions.discard(made.session_id)
+        await app.state.role_sessions.discard(made.session_id)
+        assert conversations.get_conversation(made.session_id) is None
+        assert conversations.get_conversation(unrelated.id) is not None
+        return
     if case.startswith("limit-"):
         # Bounded caching must admit completed-key eviction without interrupting a shared create.
         from omnigent.planes import inprocess

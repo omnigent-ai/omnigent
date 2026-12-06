@@ -91,3 +91,7 @@ class RoleSessions(Protocol):
     """Create a session without exposing session writes to the project plane."""
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply: ...
+
+    async def discard(self, session_id: str) -> None:
+        """Discard an unused session created by a role start, when supported."""
+        ...

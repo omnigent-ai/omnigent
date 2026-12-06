@@ -71,6 +71,7 @@ _ROLE_START_LIMIT = 1024
 @dataclass
 class _RoleStart:
     task: asyncio.Task[RoleSessionReply]
+    request: RoleSessionRequest
     completed_at: float | None = None
 
 
@@ -88,6 +89,38 @@ class InProcessRoleSessions:
             with account_authority_scope(request.authority.user_id, request.authority.generation):
                 return await self._join(request)
         return await self._join(request)
+
+    async def discard(self, session_id: str) -> None:
+        """Delete only an unused role session created by this receiver."""
+        with self._starts_lock:
+            request = next(
+                (
+                    entry.request
+                    for entry in self._starts.values()
+                    if entry.request.workspace_id == current_workspace_id()
+                    and entry.task.done()
+                    and not entry.task.cancelled()
+                    and entry.task.exception() is None
+                    and entry.task.result().session_id == session_id
+                ),
+                None,
+            )
+        if request is None:
+            return
+        session = await asyncio.to_thread(self._conversations.get_conversation, session_id)
+        if (
+            session is None
+            or session.project_id != request.project_id
+            or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != request.identity_id
+        ):
+            return
+        if self._app.state.permission_store is not None:
+            owner = await asyncio.to_thread(
+                self._conversations.get_session_owner, session_id, owner_only=True
+            )
+            if owner != request.user_id:
+                return
+        await self._conversations.delete_conversation(session_id, run_delete_hooks=False)
 
     async def _join(self, request: RoleSessionRequest) -> RoleSessionReply:
         if request.workspace_id != current_workspace_id():
@@ -147,7 +180,7 @@ class InProcessRoleSessions:
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
                             )
                     task = asyncio.create_task(self._create(request))
-                    entry = _RoleStart(task)
+                    entry = _RoleStart(task, request)
                     self._starts[key] = entry
                     task.add_done_callback(
                         lambda done, slot=entry: self._finished(key, slot, done)

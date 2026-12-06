@@ -528,10 +528,11 @@ def test_v1_wire_fixtures_are_immutable() -> None:
         ("future-major-404", 1),
         ("future-minor-422", 1),
         ("request-error", 2),
+        ("discard", 0),
     ],
 )
 async def test_role_transport_failure_grid_preserves_the_claim(
-    failure: int | str, budget: int
+    failure: int | str, budget: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Transport faults guard retry budgets and stable ids when acknowledgements are lost.
     from omnigent.planes.http_client import HttpRoleSessions
@@ -572,6 +573,31 @@ async def test_role_transport_failure_grid_preserves_the_claim(
         title="Role",
     )
     async with HttpRoleSessions(token=TOKEN, transport=httpx.MockTransport(server)) as client:
+        if failure == "discard":
+            # The split's intentional leftover must be counted without sending a delete.
+            from opentelemetry import metrics
+            from opentelemetry.sdk.metrics import MeterProvider
+            from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+            reader = InMemoryMetricReader()
+            provider = MeterProvider(metric_readers=[reader])
+            monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
+            monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
+            try:
+                await client.discard("unused-session")
+                data = reader.get_metrics_data()
+                assert data is not None
+                counters = {
+                    metric.name: sum(point.value for point in metric.data.data_points)
+                    for resource in data.resource_metrics
+                    for scope in resource.scope_metrics
+                    for metric in scope.metrics
+                }
+                assert counters["omnigent.planes.role_sessions.kept"] == 1
+                assert attempts == []
+            finally:
+                provider.shutdown()
+            return
         with pytest.raises(OmnigentError) as error:
             await client.create(request)
         assert error.value.code == {

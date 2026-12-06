@@ -193,10 +193,7 @@ async def start_identity_session(
         )
         if not bound:
             # Another process may have created a different session for the same start.
-            if factory._sessions is not None:
-                await factory._sessions.delete_conversation(
-                    started.session_id, run_delete_hooks=False
-                )
+            await request.app.state.role_sessions.discard(started.session_id)
             winner = await asyncio.to_thread(
                 factory.identities.get_identity, project.id, identity_id
             )
