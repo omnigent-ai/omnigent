@@ -8,6 +8,7 @@ import base64
 import binascii
 import contextlib
 import json
+import logging
 import re
 import time
 import uuid
@@ -33,6 +34,8 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
+
+_logger = logging.getLogger(__name__)
 
 ROWS_KIND = "spend_attribution"
 HEAD_KIND = "spend_attribution_head"
@@ -293,7 +296,8 @@ class BuildState(BaseModel):
     """Small checkpoint; contributions live in the generation's fenced rows."""
 
     model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
-    v: Literal[1] = 1
+    # Old checkpoints may already contain allocations made with v1 ticket staging.
+    v: Literal[2] = 2
     generation: str = Field(pattern=r"^[0-9a-f]{32}$")
     days: int = Field(ge=1, le=SPEND_DAYS_MAX)
     first_day: int
@@ -324,7 +328,7 @@ class BuildState(BaseModel):
 
 
 def _valid_staging(payload: dict[str, Any], kind: str) -> bool:
-    if type(payload.get("v")) is not int or payload["v"] != 1:
+    if type(payload.get("v")) is not int or payload["v"] != (2 if kind == "c" else 1):
         return False
     applied = payload.get("applied")
     if not isinstance(applied, dict) or any(
@@ -333,6 +337,11 @@ def _valid_staging(payload: dict[str, Any], kind: str) -> bool:
         return False
     if kind == "a":
         return type(payload.get("n")) is int and payload["n"] > 0
+    if kind == "c" and (
+        not isinstance(payload.get("eligible"), str)
+        or re.fullmatch(r"[0-9a-f]{1,100}", payload["eligible"]) is None
+    ):
+        return False
     return (
         type(payload.get("at")) is int
         and payload["at"] >= 0
@@ -382,13 +391,17 @@ class BuildStep:
                 raise _IntermediateBuildError(
                     "The building snapshot cannot be read safely"
                 ) from None
+            if suffix.startswith("c:") and found is not None and found.payload.get("v") == 1:
+                # Old staging describes only the latest cutoff, not closed intervals.
+                raise _IntermediateBuildError("The building snapshot needs fresh ticket staging")
             if found is not None and suffix.startswith(("a:", "c:")):
                 if not _valid_staging(found.payload, suffix[0]):
                     return
-            payload = dict(found.payload) if found is not None else {"v": 1, "applied": {}}
+            version = 2 if suffix.startswith("c:") else 1
+            payload = dict(found.payload) if found is not None else {"v": version, "applied": {}}
             if (
                 type(payload.get("v")) is not int
-                or payload["v"] != 1
+                or payload["v"] != version
                 or not isinstance(payload.get("applied"), dict)
                 or (
                     found is not None
@@ -410,6 +423,19 @@ class BuildStep:
             if type(previous) is not int:
                 raise _IntermediateBuildError("The building snapshot cannot be read safely")
             payload[field] = previous + amount
+        if suffix.startswith("c:") and values is not None:
+            # Events arrive in position order. Replay must skip the marker above
+            # before changing this bitmap: reopening and completion do not commute.
+            eligible = int(payload.get("eligible", format((1 << self.state.days) - 1, "x")), 16)
+            offset = day_of(values["at"]) - self.state.first_day
+            if values["complete"]:
+                # Completion day is inclusive because costs have only daily precision.
+                eligible &= (1 << max(0, min(self.state.days, offset + 1))) - 1
+            else:
+                eligible |= ((1 << self.state.days) - 1) ^ (
+                    (1 << max(0, min(self.state.days, offset))) - 1
+                )
+            payload["eligible"] = format(eligible, "x")
         payload.update(values or {})
         payload["applied"] = {**applied, self.state.phase: source}
         self.dirty.add(key)
@@ -592,8 +618,12 @@ class BuildStep:
             ROWS_KIND,
             [f"{self.state.generation}:c:{row.key.removeprefix(prefix)}" for row in page.items],
         )
+        if any(row.payload.get("v") == 1 for row in completions.items):
+            raise _IntermediateBuildError("The building snapshot needs fresh ticket staging")
         invalid = completions.unreadable + sum(
-            not _valid_staging(row.payload, "c") for row in completions.items
+            not _valid_staging(row.payload, "c")
+            or int(row.payload["eligible"], 16).bit_length() > self.state.days
+            for row in completions.items
         )
         self.state.skip("spend_attribution", invalid)
         if invalid:
@@ -603,13 +633,10 @@ class BuildStep:
         for row in page.items:
             ticket = row.key.removeprefix(prefix)
             completion = by_key.get(f"{self.state.generation}:c:{ticket}")
-            at = (
-                completion.payload["at"]
-                if completion is not None and completion.payload["complete"]
-                else (day + 1) * 86_400
+            eligible = completion is None or bool(
+                int(completion.payload["eligible"], 16) & (1 << (day - self.state.first_day))
             )
-            # Completion is inclusive; daily costs have no finer temporal split.
-            if row.payload["at"] < (day + 1) * 86_400 and at >= day * 86_400:
+            if row.payload["at"] < (day + 1) * 86_400 and eligible:
                 result[ticket] = 1
         return result
 
@@ -1061,6 +1088,7 @@ def refresh_snapshot(
             runtime.beta.checkpoint_lease(name, holder, LEASE_SECONDS, state=state.model_dump())
 
     completed = False
+    failed = False
     try:
         try:
             doc = runtime.beta.get_doc(project, HEAD_KIND, str(days), require_readable=True)
@@ -1232,7 +1260,17 @@ def refresh_snapshot(
             raise
         save_checkpoint(next_state)
         return _progress(saved, next_state)
+    except BaseException:
+        failed = True
+        raise
     finally:
-        if runtime.beta_open(project):
+        try:
+            gate_open = runtime.beta_open(project)
+        except Exception:
+            if not failed:
+                raise
+            _logger.exception("Could not check the Factory gate after a snapshot refresh failed")
+            gate_open = False
+        if gate_open:
             with workspace_scope(DEFAULT_WORKSPACE_ID):
                 runtime.beta.release_lease(name, holder, completed=completed)
