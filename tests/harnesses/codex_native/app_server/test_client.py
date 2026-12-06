@@ -117,6 +117,18 @@ async def test_client_tracks_threads_it_started_or_resumed() -> None:
     assert not client.is_subscribed_to_thread("thread_read")
     assert client.is_subscribed_to_thread("thread_started")
     assert client.is_subscribed_to_thread("thread_resumed")
+    replies.extend(
+        [
+            {"error": {"code": -32600, "message": "unsubscribe unsupported"}},
+            {"result": {}},
+        ]
+    )
+    with pytest.raises(CodexAppServerResponseError):
+        await client.request("thread/unsubscribe", {"threadId": "thread_resumed"})
+    assert client.is_subscribed_to_thread("thread_resumed")
+    await client.request("thread/unsubscribe", {"threadId": "thread_resumed"})
+    assert not client.is_subscribed_to_thread("thread_resumed")
+    assert client.is_subscribed_to_thread("thread_started")
 
 
 async def test_reconnect_forgets_threads_subscribed_on_the_previous_connection() -> None:
