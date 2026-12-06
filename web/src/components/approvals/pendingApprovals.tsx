@@ -125,60 +125,70 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
       : undefined;
   };
 
-  const makeSubmit = (item: InboxItem): SubmitApprovalFn => {
-    return (elicitationId, action, content, meta) => {
-      const attempt = item.elicitation.nativeDelivery?.attempt;
-      const previous = pendingSubmissions.current.get(elicitationId);
-      if (previous && previous.attempt === attempt) return;
-      const verdict: ApprovalVerdict = {
-        action,
-        attempt,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      };
-      pendingSubmissions.current.set(elicitationId, verdict);
-      setResponded((prev) => ({ ...prev, [elicitationId]: verdict }));
-      const holdToken = beginLocalElicitationResolution(
-        elicitationId,
-        affectedSessionIds(
-          [item.row.id, item.resolveSessionId],
-          (knownSessionId) =>
-            queryClient.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
-        ),
-        { nativeDelivery: Boolean(item.elicitation.nativeDelivery) },
-      );
-      void approve(item.resolveSessionId, elicitationId, {
-        action,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      }).then(
-        () => {
-          if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
-          pendingSubmissions.current.delete(elicitationId);
-          acknowledgeLocalElicitationResolution(elicitationId, holdToken);
-          clearAskUserQuestionDraft(elicitationId);
-          void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-          // Read the session's prompts again: the answer may have been followed by a
-          // re-ask that the list row has not caught up with yet.
-          refetchPendingSnapshot(queryClient, item.row.id);
-        },
-        () => {
-          if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
-          pendingSubmissions.current.delete(elicitationId);
-          cancelLocalElicitationResolution(elicitationId, holdToken);
-          // Roll back to pending so the buttons reappear and the user
-          // can retry — same recovery the chat store uses.
-          setResponded((prev) => {
-            if (prev[elicitationId] !== verdict) return prev;
-            const { [elicitationId]: _respondedVerdict, ...pendingVerdicts } = prev;
-            return pendingVerdicts;
-          });
-        },
-      );
+  // Resolves to whether the POST succeeded; undefined when already in flight.
+  const submitVerdict = (
+    item: InboxItem,
+    ...[elicitationId, action, content, meta]: Parameters<SubmitApprovalFn>
+  ): Promise<boolean> | undefined => {
+    const attempt = item.elicitation.nativeDelivery?.attempt;
+    const previous = pendingSubmissions.current.get(elicitationId);
+    if (previous && previous.attempt === attempt) return undefined;
+    const verdict: ApprovalVerdict = {
+      action,
+      attempt,
+      ...(content === undefined ? {} : { content }),
+      ...(meta === undefined ? {} : { _meta: meta }),
     };
+    pendingSubmissions.current.set(elicitationId, verdict);
+    setResponded((prev) => ({ ...prev, [elicitationId]: verdict }));
+    const holdToken = beginLocalElicitationResolution(
+      elicitationId,
+      affectedSessionIds(
+        [item.row.id, item.resolveSessionId],
+        (knownSessionId) =>
+          queryClient.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
+      ),
+      { nativeDelivery: Boolean(item.elicitation.nativeDelivery) },
+    );
+    return approve(item.resolveSessionId, elicitationId, {
+      action,
+      ...(content === undefined ? {} : { content }),
+      ...(meta === undefined ? {} : { _meta: meta }),
+    }).then(
+      () => {
+        if (pendingSubmissions.current.get(elicitationId) !== verdict) return true;
+        pendingSubmissions.current.delete(elicitationId);
+        acknowledgeLocalElicitationResolution(elicitationId, holdToken);
+        clearAskUserQuestionDraft(elicitationId);
+        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+        // Read the session's prompts again: the answer may have been followed by a
+        // re-ask that the list row has not caught up with yet.
+        refetchPendingSnapshot(queryClient, item.row.id);
+        return true;
+      },
+      () => {
+        if (pendingSubmissions.current.get(elicitationId) !== verdict) return false;
+        pendingSubmissions.current.delete(elicitationId);
+        cancelLocalElicitationResolution(elicitationId, holdToken);
+        // Roll back to pending so the buttons reappear and the user
+        // can retry — same recovery the chat store uses.
+        setResponded((prev) => {
+          if (prev[elicitationId] !== verdict) return prev;
+          const { [elicitationId]: _respondedVerdict, ...pendingVerdicts } = prev;
+          return pendingVerdicts;
+        });
+        return false;
+      },
+    );
   };
 
-  return { verdictFor, makeSubmit };
+  const makeSubmit =
+    (item: InboxItem): SubmitApprovalFn =>
+    (...args) => {
+      void submitVerdict(item, ...args);
+    };
+
+  return { verdictFor, makeSubmit, submitVerdict };
 }
 
 /** The session's own approval card for one pending prompt, answered through `onSubmit`. */
