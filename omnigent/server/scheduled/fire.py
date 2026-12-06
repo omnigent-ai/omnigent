@@ -85,7 +85,8 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -202,6 +203,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
     from omnigent.server.managed_hosts import ManagedLaunch, ManagedLaunchTracker
+    from omnigent.stores.host_store import Host
 
 _logger = logging.getLogger(__name__)
 
@@ -903,12 +905,38 @@ async def _run_fire_for_task(
     the legacy caller logs them, and persistent dispatch leaves the claimed run
     for recovery.
     """
+    from omnigent.factory.slack_trigger import factory_target
+
+    target = factory_target(task.prompt)
+    factory = getattr(deps.app_state, "factory", None)
+    if target is not None and factory is not None and not factory.may_be_enabled():
+        await recorder.finish(
+            "skipped",
+            error="Factory is disabled; this run was skipped.",
+            error_code="factory_disabled",
+        )
+        return
     # A deleted / rotated owner registration fires nothing — managed or
     # connected — and disables the task.
     start_fire_stage("owner_identity")
     if await _owner_is_deleted(deps, task):
         await _disable_for_deleted_owner(deps, task, recorder)
         return
+    preflight = getattr(factory, "slack_manager_preflight", None)
+    if (
+        target is not None
+        and factory is not None
+        and preflight is not None
+        and factory.may_be_enabled()
+    ):
+        await recorder.check()
+        problem = await asyncio.to_thread(preflight, deps.scheduled_task_store, task, target)
+        if problem is not None:
+            _logger.warning("scheduled fire: Slack manager %s did not run: %s", task.id, problem)
+            await recorder.finish(
+                "skipped", error=problem, error_code="factory_slack_binding_unavailable"
+            )
+            return
     if is_proactive_task(task):
         skip = await asyncio.to_thread(fire_skip_reason, deps.app_state, deps.agent_store, task)
         if skip is not None:
@@ -1598,11 +1626,28 @@ async def continued_session_problem(
     session and the task can both change in between. A session whose last turn
     overflowed its context window cannot take prompts until it is compacted.
     """
+    return await asyncio.to_thread(
+        check_continued_session,
+        task,
+        conv,
+        host_store=host_store,
+        permission_store=permission_store,
+    )
+
+
+def check_continued_session(
+    task: ScheduledTask,
+    conv: Conversation | None,
+    *,
+    host_store: Any | None,
+    permission_store: Any | None,
+) -> tuple[str, str] | None:
+    """Check a stored continuation from a worker, shared by firing and manager health."""
     if conv is None:
         return "the session no longer exists", "continued_session_missing"
     # Ownership first: nothing else about a session the owner cannot see is told.
-    if permission_store is not None and not await asyncio.to_thread(
-        permission_store.check_access, task.user_id or RESERVED_USER_LOCAL, conv.id, LEVEL_OWNER
+    if permission_store is not None and not permission_store.check_access(
+        task.user_id or RESERVED_USER_LOCAL, conv.id, LEVEL_OWNER
     ):
         return "the automation's owner does not own the session", "continued_session_forbidden"
     if conv.archived:
@@ -1620,6 +1665,27 @@ async def continued_session_problem(
             "to a mode that asks for approval, or clear the automation's mode",
             UNATTENDED_PERMISSION_ERROR_CODE,
         )
+    problem = continued_session_placement_problem(task, conv, host_store=host_store)
+    if problem is not None:
+        return problem
+    from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
+
+    # Classify the stored error as the session's snapshot does. Another prompt
+    # would fail the same way and only add to the full history.
+    last_error = _last_task_error_from_labels(conv.labels)
+    if last_error is not None and last_error["code"] == "context_length_exceeded":
+        return (
+            "the session's context window is full, so every prompt fails until /compact "
+            "runs in it",
+            CONTEXT_FULL_ERROR_CODE,
+        )
+    return None
+
+
+def continued_session_placement_problem(
+    task: ScheduledTask, conv: Conversation, *, host_store: Any | None
+) -> tuple[str, str] | None:
+    """Share continuation placement checks, including the task's own worktree exception."""
     # A pin the task changed since would otherwise be ignored silently: the
     # session keeps running where it was created.
     from omnigent.server.routes._host_worktree import (
@@ -1672,7 +1738,7 @@ async def continued_session_problem(
                 "continued_session_incompatible",
             )
     host = (
-        await asyncio.to_thread(host_store.get_host, conv.host_id)
+        host_store.get_host(conv.host_id)
         if host_store is not None and conv.host_id is not None
         else None
     )
@@ -1684,17 +1750,6 @@ async def continued_session_problem(
                 f"the session runs {where}, unlike the automation's execution target",
                 "continued_session_incompatible",
             )
-    from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
-
-    # Classify the stored error as the session's snapshot does. Another prompt
-    # would fail the same way and only add to the full history.
-    last_error = _last_task_error_from_labels(conv.labels)
-    if last_error is not None and last_error["code"] == "context_length_exceeded":
-        return (
-            "the session's context window is full, so every prompt fails until /compact "
-            "runs in it",
-            CONTEXT_FULL_ERROR_CODE,
-        )
     return None
 
 
@@ -1909,7 +1964,7 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
         # above (``task.host_id`` was None) is by construction the owner's own, so
         # only the pinned case needs this pre-RPC check.
         if task.host_id is not None:
-            await _authorize_pinned_host(deps, task, host_id)
+            await _authorize_pinned_host(deps, task.user_id, task.account_generation, host_id)
         # Canonicalize the host's home dir to an ABSOLUTE realpath rather than
         # persisting the literal ``~``. ``conv.workspace`` is contracted to be an
         # already-resolved absolute path (many consumers do plain ``Path`` math /
@@ -2234,6 +2289,115 @@ def _session_labels(
     if not task.notifications:
         labels.update(muted_labels(task.user_id))
     return labels
+
+
+async def check_private_manager_host(
+    deps: FireDeps,
+    owner: str | None,
+    host_id: str | None = None,
+    *,
+    project_id: str | None = None,
+    execution_target: str = "connected_host",
+) -> ManagerPlacement | None:
+    """Keep a valid pin or place a manager beside its Lead, using point reads only."""
+    from omnigent.db.account_authority import account_generation
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+    from omnigent.stores.host_store import host_is_live
+
+    factory = getattr(deps.app_state, "factory", None)
+    if factory is None or project_id is None:
+        raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
+    project = await asyncio.to_thread(factory.project, project_id, refresh_gate=False)
+    if project is None or project.user_id != owner:
+        raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
+    lead = await asyncio.to_thread(factory.live_router_session, project)
+    lead_host = (
+        await asyncio.to_thread(deps.host_store.get_host, lead.host_id)
+        if lead is not None and lead.host_id is not None and deps.host_store is not None
+        else None
+    )
+    # Check the Lead even when keeping a valid pin: preparation cannot safely
+    # attach a sandbox continuation, and must not disturb the working manager.
+    if lead_host is not None and lead_host.sandbox_provider is not None:
+        raise OmnigentError(
+            "The Slack manager can't run yet when the Lead runs in a managed sandbox",
+            code=ErrorCode.CONFLICT,
+        )
+    if execution_target == "managed_sandbox":
+        raise OmnigentError(
+            "The Slack manager can't run in a managed sandbox yet", code=ErrorCode.CONFLICT
+        )
+    from_lead = host_id is None
+    if from_lead:
+        if lead is None or lead.host_id is None:
+            return None
+        host_id = lead.host_id
+    assert host_id is not None
+    try:
+        generation = account_generation(owner) if owner is not None else None
+        if lead is not None and host_id == lead.host_id:
+            host = _require_pinned_host(lead_host, owner, generation, host_id)
+        else:
+            host = await _authorize_pinned_host(deps, owner, generation, host_id)
+    except _CannotLaunchScheduledFire as error:
+        if not from_lead and error.error_code in {
+            "host_not_found",
+            "host_not_owned",
+            "host_authority_revoked",
+            "existing_sandbox_not_allowed",
+        }:
+            # An invalid old pin cannot be kept. Resolve the Lead once, with
+            # the same authorization, rather than discovering other hosts.
+            return await check_private_manager_host(deps, owner, project_id=project_id)
+        if from_lead and error.error_code == "host_not_owned":
+            raise OmnigentError(
+                "The Lead runs on a host you don't own", code=ErrorCode.CONFLICT
+            ) from error
+        raise OmnigentError(str(error), code=ErrorCode.CONFLICT) from error
+    if deps.host_registry is not None and deps.host_registry.get(host_id) is not None:
+        return ManagerPlacement(host_id=host_id)
+    if _deployment_is_sharded() and host_is_live(host):
+        raise WrongReplicaError("The Lead's host is connected to another replica", host_id=host_id)
+    raise OmnigentError(
+        "The Lead's host is offline; reconnect it and try again", code=ErrorCode.CONFLICT
+    )
+
+
+async def prepare_private_manager_session(
+    deps: FireDeps, task: ScheduledTask, labels: dict[str, str]
+) -> Conversation:
+    """Prepare a trusted continuation without applying the default-public policy.
+
+    Only internal Factory wiring calls this adapter. It uses the scheduler's
+    ordinary agent and workspace validation and session creation, but grants
+    access only to the task's owner before returning the session for attachment.
+    """
+    from omnigent.factory.slack_trigger import ManagerHostUnavailableError, factory_target
+
+    if factory_target(task.prompt) is None or task.session_mode != "continue":
+        raise OmnigentError("A Slack manager continuation is required", code=ErrorCode.CONFLICT)
+    if task.execution_target == "connected_host" and task.host_id is None:
+        raise OmnigentError("Start the Lead, then Repair the manager", code=ErrorCode.CONFLICT)
+    try:
+        task = await _resolve_effective_task(deps, task)
+    except _CannotLaunchScheduledFire as error:
+        if error.error_code in ("no_online_host", "host_registry_unavailable", "host_offline"):
+            raise ManagerHostUnavailableError() from error
+        raise OmnigentError(str(error), code=ErrorCode.CONFLICT) from error
+    problem = await _validate_fire_session_inputs(
+        deps, task, validate_workspace=task.execution_target == "connected_host"
+    )
+    if problem is not None:
+        raise OmnigentError(problem[0], code=problem[1])
+    conv = await _create_session(
+        deps, task, labels={**_session_labels(task), **labels}, workflow=None
+    )
+    try:
+        await _grant_owner(deps, task, conv.id)
+    except BaseException:
+        await _discard_session(deps, conv)
+        raise
+    return conv
 
 
 async def _create_session(
@@ -2631,8 +2795,12 @@ async def _grant_default_public(deps: FireDeps, task: ScheduledTask, conversatio
     """
     if deps.permission_store is None or deps.app_state is None:
         return
+    from omnigent.factory.slack_trigger import factory_target
     from omnigent.server.sharing_settings import new_session_starts_public
 
+    # Slack managers may read private channels before their first delivery.
+    if factory_target(task.prompt) is not None:
+        return
     managed = is_managed_run_session(task, task.host_id, deps.host_registry)
     if not new_session_starts_public(deps.app_state, managed=managed, workspace=task.workspace):
         return
@@ -2763,7 +2931,14 @@ def _validate_connected_host_inputs(task: ScheduledTask) -> tuple[str, str] | No
     return None
 
 
-async def _authorize_pinned_host(deps: FireDeps, task: ScheduledTask, host_id: str) -> None:
+async def _authorize_pinned_host(
+    deps: FireDeps,
+    owner: str | None,
+    generation: str | None,
+    host_id: str,
+    *,
+    allow_sandbox: bool = False,
+) -> Host:
     """Verify a host belongs to the task owner (local store read, no host RPC).
 
     Shared by the preflight and by :func:`_resolve_effective_task`'s pre-stat
@@ -2778,26 +2953,40 @@ async def _authorize_pinned_host(deps: FireDeps, task: ScheduledTask, host_id: s
             error_code="host_registry_unavailable",
         )
     host = await asyncio.to_thread(deps.host_store.get_host, host_id)
+    return _require_pinned_host(host, owner, generation, host_id, allow_sandbox=allow_sandbox)
+
+
+def _require_pinned_host(
+    host: Host | None,
+    owner: str | None,
+    generation: str | None,
+    host_id: str,
+    *,
+    allow_sandbox: bool = False,
+) -> Host:
+    """Apply the same authorization to a host already read by its primary key."""
     if host is None:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} was not found",
             error_code="host_not_found",
         )
-    if task.user_id is not None and host.user_id != task.user_id:
+    if owner is not None and host.user_id != owner:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} is not owned by the scheduled task owner",
             error_code="host_not_owned",
         )
-    if task.user_id is not None and host.account_generation != task.account_generation:
+    if owner is not None and host.account_generation != generation:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} belongs to a different account registration",
             error_code="host_authority_revoked",
         )
-    if host.sandbox_provider is not None:
+    if host.sandbox_provider is not None and not allow_sandbox:
         raise _CannotLaunchScheduledFire(
             "automations cannot use an existing sandbox; select a new sandbox for each run",
             error_code="existing_sandbox_not_allowed",
         )
+
+    return host
 
 
 def _make_connected_host_preflight(deps: FireDeps) -> ConnectedHostPreflight:
@@ -2813,7 +3002,7 @@ def _make_connected_host_preflight(deps: FireDeps) -> ConnectedHostPreflight:
         host_id = task.host_id
         assert host_id is not None  # guarded by _validate_connected_host_inputs
         # Existence + ownership (local store read; no RPC to the host).
-        await _authorize_pinned_host(deps, task, host_id)
+        await _authorize_pinned_host(deps, task.user_id, task.account_generation, host_id)
         if deps.host_registry.get(host_id) is None:
             raise _CannotLaunchScheduledFire(
                 f"connected host {host_id!r} is not online on this server",

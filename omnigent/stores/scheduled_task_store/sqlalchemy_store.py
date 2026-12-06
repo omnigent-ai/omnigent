@@ -1204,8 +1204,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         scheduled_task_id: str,
         *,
         guard: Callable[[ScheduledTask], None] | None = None,
+        drain_history: bool = True,
     ) -> bool:
-        """Hide the task, then remove history in bounded transactions, preserving live claims."""
+        """Hide the task and purge history, optionally stopping after one bounded page."""
 
         def write(session: Session) -> bool:
             # Match admission and session deletion's host-before-task lock order.
@@ -1240,7 +1241,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         try:
             while True:
                 cursor = self._purge_deleted_task_page(scheduled_task_id, after=cursor)
-                if cursor is None:
+                if cursor is None or not drain_history:
                     break
         except Exception:
             # Deletion already committed; cleanup can be retried explicitly.

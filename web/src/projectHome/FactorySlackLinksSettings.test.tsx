@@ -19,9 +19,12 @@ interface Recorded {
   method: string;
   path: string;
   body: unknown;
+  sliceKey: string | null;
 }
 
 interface Link {
+  manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
+  manager_reason?: string;
   id: string;
   channel_id: string;
   team_id: string | null;
@@ -52,6 +55,8 @@ function serve({
   failRefresh = false,
   unlinkMissing = false,
   unlinkFails = false,
+  repairFails = false,
+  routingRefusals = 0,
   settingsFails = false,
   pages,
   holdLink,
@@ -66,6 +71,8 @@ function serve({
   failRefresh?: boolean;
   unlinkMissing?: boolean;
   unlinkFails?: boolean;
+  repairFails?: boolean;
+  routingRefusals?: number;
   settingsFails?: boolean;
   pages?: Link[][];
   holdLink?: Promise<void>;
@@ -74,13 +81,21 @@ function serve({
   let links = [...initial];
   let linkReads = 0;
   let factoryEnabled = enabled;
+  let remainingRefusals = routingRefusals;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "http://localhost");
       const method = init?.method ?? "GET";
       const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
-      recorded.push({ method, path: `${url.pathname}${url.search}`, body });
+      recorded.push({
+        method,
+        path: `${url.pathname}${url.search}`,
+        body,
+        sliceKey: new Headers(init?.headers).get("x-databricks-omnigent-slice-key"),
+      });
+      if (method === "POST" && url.pathname.startsWith(LINKS) && remainingRefusals-- > 0)
+        return json({ error: { code: "wrong_replica", slice_key: "owner-host" } }, 400);
       if (url.pathname === FACTORY && settingsFails)
         return json(
           { error: { code: "internal_error", message: "Factory settings unavailable" } },
@@ -142,6 +157,20 @@ function serve({
         created.team_id = submitted.team_id ?? null;
         links.push(created);
         return json(created, 201);
+      }
+      if (url.pathname.endsWith("/repair") && method === "POST") {
+        if (repairFails)
+          return json({ error: { code: "conflict", message: "Repair unavailable" } }, 409);
+        const id = url.pathname.slice(LINKS.length + 1, -"/repair".length);
+        links = links.map((link) =>
+          link.id === id
+            ? {
+                ...link,
+                manager_state: link.manager_state === "paused" ? "paused" : "lead_not_started",
+              }
+            : link,
+        );
+        return json(links.find((link) => link.id === id));
       }
       if (url.pathname.startsWith(`${LINKS}/`) && method === "DELETE") {
         const id = decodeURIComponent(url.pathname.slice(LINKS.length + 1));
@@ -487,5 +516,114 @@ describe("Factory Slack link settings", () => {
     expect(await within(section).findByRole("alert")).toHaveTextContent("Slack links unavailable");
     expect(within(section).queryByText("No Slack channels linked.")).toBeNull();
     expect(within(section).getByRole("button", { name: "Try again" })).toBeInTheDocument();
+  });
+});
+
+describe("Slack manager states", () => {
+  it.each([
+    ["active", "Active"],
+    ["paused", "Paused"],
+    ["needs_repair", "Needs repair"],
+    ["lead_not_started", "Lead not started"],
+  ] as const)("shows %s and offers repair only for drift", async (state, label) => {
+    // Deferred setup reasons must survive the API-to-settings journey.
+    const reason = ["needs_repair", "lead_not_started"].includes(state)
+      ? "The project Lead has not started yet"
+      : undefined;
+    const current = {
+      ...slackLink("link_state", "C0STATE", "demo"),
+      manager_state: state,
+      manager_reason: reason,
+    };
+    const requests = serve({ initial: [current] });
+    renderSettings();
+    expect(await screen.findByText(label)).toBeInTheDocument();
+    if (reason) expect(screen.getByText(reason)).toBeInTheDocument();
+    if (state === "paused") {
+      expect(screen.getByText(/Resume from Automations/)).toBeInTheDocument();
+    }
+    if (state === "needs_repair") {
+      expect(screen.getByText(/Repair, then Resume/)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Repair #demo" }));
+      await waitFor(() =>
+        expect(
+          requests.filter((request) => request.method === "GET" && request.path.startsWith(LINKS)),
+        ).toHaveLength(2),
+      );
+      expect(await screen.findByText("Lead not started")).toBeInTheDocument();
+      expect(requests.filter((r) => r.method === "POST")).toEqual([
+        { method: "POST", path: `${LINKS}/link_state/repair`, body: {}, sliceKey: null },
+      ]);
+    } else {
+      expect(screen.queryByRole("button", { name: "Repair #demo" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Unlink #demo" })).toBeEnabled();
+      expect(requests.filter((request) => request.method === "POST")).toHaveLength(0);
+    }
+  });
+});
+
+it("keeps link and unlink without offering repair on an older server", async () => {
+  const requests = serve({ initial: [slackLink("link_old", "C0OLD", "old-server")] });
+  renderSettings();
+  await screen.findByText("#old-server");
+  expect(screen.queryByRole("button", { name: "Repair #old-server" })).not.toBeInTheDocument();
+  expect(screen.queryByText("Needs repair")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Link channel" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Unlink #old-server" }));
+  await screen.findByText("No Slack channels linked.");
+  expect(requests.filter((request) => request.method === "DELETE")).toHaveLength(1);
+  expect(requests.some((request) => request.path.endsWith("/repair"))).toBe(false);
+});
+
+it("shows a failed repair and preserves the linked row", async () => {
+  const current = {
+    ...slackLink("link_failed", "C0FAILED", "repair-failed"),
+    manager_state: "needs_repair" as const,
+  };
+  const requests = serve({ initial: [current], repairFails: true });
+  renderSettings();
+  await screen.findByText("#repair-failed");
+  fireEvent.click(screen.getByRole("button", { name: "Repair #repair-failed" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Repair unavailable");
+  expect(screen.getByText("#repair-failed")).toBeInTheDocument();
+  expect(screen.getByText("Needs repair")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Repair #repair-failed" })).toBeEnabled();
+  expect(requests.filter((request) => request.method === "DELETE")).toHaveLength(0);
+});
+
+describe("Slack manager replica routing", () => {
+  it.each(["link", "repair"])("retries %s once on its owner's host", async (action) => {
+    const recorded = serve({
+      routingRefusals: 1,
+      initial:
+        action === "repair"
+          ? [{ ...slackLink("one", "C0FIRST", null), manager_state: "needs_repair" }]
+          : [],
+    });
+    renderSettings();
+    if (action === "repair")
+      fireEvent.click(await screen.findByRole("button", { name: "Repair C0FIRST" }));
+    else {
+      fireEvent.change(await screen.findByRole("textbox", { name: "Channel ID" }), {
+        target: { value: "C0FIRST" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Link channel" }));
+    }
+    await waitFor(() => expect(recorded.filter((call) => call.method === "POST")).toHaveLength(2));
+    const posts = recorded.filter((call) => call.method === "POST");
+    expect(posts[1].sliceKey).toBe("owner-host");
+    expect(posts[1].body).toEqual(posts[0].body);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("shows a moved-host message after the second refusal without a loop", async () => {
+    const recorded = serve({ routingRefusals: 3 });
+    renderSettings();
+    fireEvent.change(await screen.findByRole("textbox", { name: "Channel ID" }), {
+      target: { value: "C0FIRST" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Link channel" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Your host just moved; try again.");
+    expect(recorded.filter((call) => call.method === "POST")).toHaveLength(2);
   });
 });

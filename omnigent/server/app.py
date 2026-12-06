@@ -3117,6 +3117,90 @@ def create_app(
         if project_store is not None
         else None
     )
+    if app.state.factory is not None:
+        app.state.factory.slack_manager_tasks = lambda: app.state.scheduled_task_store
+        app.state.factory.slack_manager_permissions = permission_store
+
+        from omnigent.entities import ScheduledTask
+        from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
+
+        def manager_session_problem(
+            task: ScheduledTask, source: "Conversation"
+        ) -> tuple[str, str] | None:
+            from omnigent.server.scheduled.fire import check_continued_session
+
+            return check_continued_session(
+                task,
+                source,
+                host_store=app.state.host_store,
+                permission_store=app.state.permission_store,
+            )
+
+        app.state.factory.slack_manager_session_problem = manager_session_problem
+
+        def manager_session_deps() -> Any:
+            from omnigent.server.scheduled.fire import FireDeps
+
+            return FireDeps(
+                scheduled_task_store=app.state.scheduled_task_store,
+                agent_store=agent_store,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                host_store=app.state.host_store,
+                host_registry=app.state.host_registry,
+                runner_router=app.state.runner_router,
+                agent_cache=agent_cache,
+                artifact_store=artifact_store,
+                file_store=file_store,
+                app_state=app.state,
+                project_store=project_store,
+                sandbox_config=app.state.sandbox_config,
+            )
+
+        async def check_manager_host(
+            owner: str | None, host_id: str | None, project_id: str, execution_target: str
+        ) -> ManagerPlacement | None:
+            from omnigent.server.scheduled.fire import check_private_manager_host
+
+            return await check_private_manager_host(
+                manager_session_deps(),
+                owner,
+                host_id,
+                project_id=project_id,
+                execution_target=execution_target,
+            )
+
+        app.state.factory.slack_manager_check_host = check_manager_host
+
+        def create_manager_session(
+            task: ScheduledTask, labels: dict[str, str]
+        ) -> PreparedManagerSession:
+            from omnigent.server.scheduled.fire import (
+                _discard_session,
+                prepare_private_manager_session,
+            )
+
+            deps = manager_session_deps()
+            loop = app.state.factory.slack_manager_loop
+            try:
+                caller_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                caller_loop = None
+            if loop is None or not loop.is_running() or loop is caller_loop:
+                raise RuntimeError("Manager preparation requires a worker and the server loop")
+            # Host RPC queues and replies belong to the server's event loop.
+            conv = asyncio.run_coroutine_threadsafe(
+                prepare_private_manager_session(deps, task, labels), loop
+            ).result()
+
+            def discard() -> None:
+                asyncio.run_coroutine_threadsafe(_discard_session(deps, conv), loop).result()
+
+            return PreparedManagerSession(
+                conv.id, discard, lambda _current: None, host_id=conv.host_id
+            )
+
+        app.state.factory.slack_manager_create_session = create_manager_session
     # Saved inputs are delivered with the session access projects confer, as requests are.
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():

@@ -18,6 +18,9 @@ beside the Automations heading reopens it.
   with its schedule and prompt: a Slack bot answering product questions, a
   first look at new PagerDuty incidents, and a daily Dependabot merge. Back
   returns to the step the viewer left; Done dismisses the guide.
+- `slack-manager`: linking a Factory project's Slack channel creates an owner-private
+  manager in Automations. Its trigger-based editor preserves the Factory target
+  and hides the server-owned polling schedule.
 - `capabilities`: show periodic Jira/Slack/GitHub/Linear/PagerDuty/Google Calendar checks only with session
   continuity and orchestration; show continuity and sandbox copy only when
   supported. Use the deployment's app name.
@@ -33,6 +36,11 @@ beside the Automations heading reopens it.
 - **Mobile web:** open Automations from navigation or open `/tasks` directly.
 - **Managed embedded:** open Automations through the host app's navigation.
   The same page and dialog render inside the embedded app.
+- **Slack manager editor:** open Automations → manager → Edit. The editor keeps
+  the Factory target and hides the server-owned schedule. The regression scenario
+  `keeps a server-written Factory target on edit and hides its polling schedule`
+  in `web/src/components/scheduled/CreateScheduledTaskDialog.test.tsx` changes its
+  title and saves it with the target intact.
 
 ## Driving it with the repro environment
 

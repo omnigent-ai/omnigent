@@ -454,6 +454,7 @@ class ScheduledTaskStore(ABC):
         scheduled_task_id: str,
         *,
         guard: Callable[[ScheduledTask], None] | None = None,
+        drain_history: bool = True,
     ) -> bool:
         """
         Delete a scheduled task. Idempotent.
@@ -464,6 +465,8 @@ class ScheduledTaskStore(ABC):
         :param scheduled_task_id: Opaque task identifier.
         :param guard: Validate the current task under its row lock before deletion.
             Raising leaves the task and history unchanged.
+        :param drain_history: When false, purge at most one history page. Call again
+            until the tombstone is gone, even without the persistent scheduler.
         :returns: ``True`` if newly deleted; ``False`` if missing or already deleted.
         """
         ...

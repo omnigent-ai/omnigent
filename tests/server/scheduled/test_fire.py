@@ -6027,3 +6027,53 @@ def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
         "is_meta": True,
         "content": [{"type": "input_text", "text": wake}],
     }
+
+
+@pytest.mark.asyncio
+async def test_factory_manager_first_fire_stays_private_under_default_public_all(
+    db_uri: str,
+) -> None:
+    from omnigent.factory.beta.slack_manager import manager_configuration
+
+    owner, other = "owner@example.com", "viewer@example.com"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for person in (owner, other):
+        permissions.ensure_user(person)
+    agents = _sql_agent()
+    configuration = manager_configuration(uuid.uuid4().hex, uuid.uuid4().hex, "C0PRIVATE")
+    task_id = uuid.uuid4().hex
+    store = FakeScheduledTaskStore(
+        rows={
+            task_id: _task(
+                id=task_id,
+                user_id=owner,
+                agent_id=next(iter(agents.agents)),
+                host_id=_SQL_HOST_ID,
+                prompt=configuration["prompt"],
+                rrule=configuration["rrule"],
+                session_mode="continue",
+            )
+        }
+    )
+    deps = _deps(
+        store,
+        agent_store=agents,
+        conversation_store=conversations,
+        permission_store=permissions,
+        host_registry=FakeHostRegistry({_SQL_HOST_ID}),
+    )
+    deps.app_state = _DefaultPublicState("all")
+    launched: list[str] = []
+
+    async def launch(conv: Any, task: Any) -> None:
+        launched.append(conv.id)
+        assert permissions.check_access(owner, conv.id, LEVEL_OWNER)
+        assert not permissions.check_access(other, conv.id, LEVEL_READ)
+        assert permissions.get(RESERVED_USER_PUBLIC, conv.id) is None
+
+    await build_on_fire(deps, launch_dispatch=launch)(0, task_id)
+    await _drain()
+    assert len(launched) == 1
+    assert store.runs[0]["status"] == "running"
+    assert not permissions.check_access(other, launched[0], LEVEL_READ)
