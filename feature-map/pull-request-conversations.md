@@ -82,6 +82,12 @@ together in Comments.
   in Sidebar** where the sidebar shows PRs in their own tabs, else **Open on
   GitHub**; Tab moves into it from the focused link. A host that can't look PRs
   up keeps the link plain, with no card.
+- `chat-link-click`: With `pull_requests_v2`, a plain click on a PR link in the
+  chat's own text, a side chat's included, shows the PR in its own tab of the
+  sidebar on screen. Shift, ⌘/Ctrl or Alt clicks, middle clicks, links in tool
+  output, and chats whose sidebar doesn't show PRs in tabs open the link as
+  before. **Settings › General › Links › Open pull request links in the sidebar**
+  (on by default, per device) turns it off.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
@@ -218,6 +224,14 @@ hovers an agent's PR link on a real host, checks the card, opens the PR in the s
 from it, and checks a PR link in a table keeps its column. Manually, with
 `pull_requests_v2` on, hover a PR link in an agent reply: the card shows the PR's title
 and state.
+
+`chat-link-click`: `web/src/shell/pullRequestReferences/ChatPullRequestReferenceScope.test.tsx`
+covers the click before and after the PR's status arrives, side chats, modified and
+middle clicks, the setting, a sidebar without PR tabs and tool output, and
+`tests/e2e_ui/github/test_new_pull_request_page.py::test_a_plain_click_on_a_chat_pull_request_link_shows_it_in_the_sidebar`
+clicks an agent's PR link, checks the PR opens in the sidebar without a new window,
+then turns the setting off and checks the same click opens a new window. Manually,
+with `pull_requests_v2` on, click a PR link in an agent reply.
 
 ## Gotchas
 
