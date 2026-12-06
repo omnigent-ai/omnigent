@@ -76,6 +76,8 @@ class Feature(StrEnum):
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
+    FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    TERMINAL_THEME_COLORS = "terminal_theme_colors"
 
 
 class FeatureIntent(StrEnum):
@@ -352,7 +354,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.WORKFLOWS,
         description="Workflows and session journals across the API, UI and agent tools",
         owner="server",
-        review_by_release="0.24.0",
+        review_by_release="0.25.0",
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.SESSION_OVERVIEW,
@@ -472,9 +475,26 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.29.0",
     ),
     FeatureDefinition(
+        feature=Feature.FACTORY_DIGEST_WRITES,
+        description=(
+            "Reserve Factory ticket digests only after every reader sharing the database "
+            "hides notification_batch metadata. Keep compatible readers during rollback "
+            "until writers are fenced and all manifests are removed"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.FACTORY,
         description="Factory projects (beta): ticket boards, sharing and the project Lead",
         owner="server",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.TERMINAL_THEME_COLORS,
+        description="Color terminal panes from the active theme, including custom themes",
+        owner="web",
         review_by_release="0.30.0",
     ),
 )
@@ -493,6 +513,26 @@ class FeatureFlags:
     def enabled(self, feature: Feature) -> bool:
         """Return whether *feature* is enabled in this snapshot."""
         return feature in self.enabled_features
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        """Resolve a flag for an explicit identity, independent of the current request.
+
+        Providers overriding ``enabled`` must also implement this method; an
+        ambient-only provider cannot safely evaluate another user's flag.
+        """
+        del user_id  # Static snapshots apply to every identity.
+        if type(self).enabled is not FeatureFlags.enabled:
+            return False
+        return self.enabled(feature)
+
+    def may_be_enabled(self, feature: Feature) -> bool:
+        """Whether an unknown identity might enable a feature, without resolving it."""
+        if (
+            type(self).enabled is not FeatureFlags.enabled
+            or type(self).enabled_for is not FeatureFlags.enabled_for
+        ):
+            return True
+        return self.enabled(feature)
 
     def intent(self, feature: Feature) -> FeatureIntent:
         """Return what the deployment asked for *feature*, apart from its resolved value."""
@@ -533,6 +573,11 @@ def factory_enabled(features: FeatureFlags) -> bool:
     read, so call this inside the scope of the user it is for.
     """
     return deployment_gate_enabled(lambda: features.enabled(Feature.FACTORY), "factory")
+
+
+def factory_may_be_enabled(features: FeatureFlags) -> bool:
+    """Whether Factory could be on for any identity in this deployment, failing closed."""
+    return deployment_gate_enabled(lambda: features.may_be_enabled(Feature.FACTORY), "factory")
 
 
 def harness_install_enabled(gate: HarnessInstallGate) -> bool:

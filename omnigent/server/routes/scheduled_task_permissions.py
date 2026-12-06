@@ -21,6 +21,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
+from starlette.requests import HTTPConnection
 
 from omnigent.db.account_authority import (
     account_generation,
@@ -95,7 +96,7 @@ class ScheduledTaskPermissionList(BaseModel):
     next_cursor: str | None
 
 
-def request_from_agent(request: Request) -> bool:
+def request_from_agent(request: HTTPConnection) -> bool:
     """Whether a runner sent this request for an agent tool, not a person."""
     return any(
         header in request.headers

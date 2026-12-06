@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import {
@@ -12,7 +13,7 @@ import {
 } from "./paneStripLayout";
 
 // Every row a pane kind draws: maximized or not, with or without Close, and the lone shell with
-// its status and Show Chat.
+// its status and Show chat.
 const ROWS: readonly [string, PaneStripParts][] = [
   ["split pane", { actions: 4, restore: false }],
   ["maximized pane", { actions: 3, restore: true }],
@@ -55,7 +56,7 @@ describe("paneStripLayout", () => {
     },
   );
 
-  it("folds Close first, then Maximize, Split Down and Split Right", () => {
+  it("folds Close first, then Maximize, Split down and Split right", () => {
     const parts = { actions: 4, restore: false };
     const floor = paneStripMinWidth(parts);
     const step = STRIP_BUTTON_WIDTH + STRIP_GAP;

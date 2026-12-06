@@ -26,7 +26,7 @@ describe("Space in the sidebar", () => {
     const onNavigate = vi.fn();
     renderWithSpaces(<SpaceSidebarNav active={false} onNavigate={onNavigate} />);
 
-    expect(screen.getByRole("link", { name: "Space" })).toHaveAttribute("href", "/space");
+    expect(screen.getByRole("link", { name: "Spaces" })).toHaveAttribute("href", "/space");
     const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
     fireEvent.click(within(pinned).getByRole("link", { name: "KPI story" }));
     expect(onNavigate).toHaveBeenCalled();
@@ -38,13 +38,13 @@ describe("Space in the sidebar", () => {
   it("marks Space active on its pages", () => {
     vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [], hasOwned: false });
     renderWithSpaces(<SpaceSidebarNav active />, { path: "/space" });
-    expect(screen.getByRole("link", { name: "Space" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "Spaces" })).toHaveAttribute("aria-current", "page");
     expect(screen.queryByRole("list", { name: "Pinned spaces" })).toBeNull();
   });
 
   it("shows nothing while the server has no spaces", () => {
     renderWithSpaces(<SpaceSidebarNav active={false} />, { info: SERVER_INFO_OFFLINE_FALLBACK });
-    expect(screen.queryByRole("link", { name: "Space" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Spaces" })).toBeNull();
     expect(getSpaceShelf).not.toHaveBeenCalled();
   });
 });

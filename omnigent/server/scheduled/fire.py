@@ -68,7 +68,7 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -131,6 +131,7 @@ from omnigent.server.scheduled.harness_settings import (
     launch_args_contain,
     note_unrecorded_legacy_run_session,
     permission_mode_launch_options,
+    role_source_launch_options,
     scheduled_agent_harness,
     validate_scheduled_permission_mode,
 )
@@ -144,7 +145,9 @@ from omnigent.server.scheduled.run_sharing import (
 from omnigent.server.scheduled.schedule import (
     RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
+    continued_task_sandbox_host_id,
     is_trigger_automation,
+    joins_session_sandbox,
     manual_session_id,
     strip_trigger_header,
     task_timezone,
@@ -424,7 +427,7 @@ class _NewRunRecorder:
         if self._task.execution_target != "managed_sandbox":
             return None
         if self._task.session_mode == "continue":
-            return continued_sandbox_host_id(self._task.id, self._task.workspace_id)
+            return continued_task_sandbox_host_id(self._task)
         return self._fresh_host_id
 
     @property
@@ -1510,24 +1513,52 @@ _APPROVAL_SKIPPING_LAUNCH_ARGS: tuple[tuple[str, ...], ...] = (
     ("--dangerously-bypass-approvals-and-sandbox",),
     ("--ask-for-approval", "never"),
 )
+_APPROVAL_SKIPPING_VALUE_OPTIONS = frozenset(
+    arg for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS for arg in needle[:-1] if arg.startswith("--")
+)
+
+
+def _launch_args_approval_skipping_mode(launch_args: Sequence[str]) -> str | None:
+    """Check original arguments first, then permission options using equals spellings."""
+    options = list(launch_args)
+    for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
+        if launch_args_contain(options, needle):
+            return " ".join(needle)
+    # Add equals spellings without removing any match from the original arguments.
+    launch_args = [
+        part
+        for arg in options
+        for part in (
+            arg.split("=", 1)
+            if arg.partition("=")[0] in _APPROVAL_SKIPPING_VALUE_OPTIONS
+            else [arg]
+        )
+    ]
+    for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
+        if launch_args_contain(launch_args, needle):
+            return " ".join(needle)
+    return None
+
+
+def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
+    """Whether *launch_args* start a native CLI without an approval gate."""
+    return _launch_args_approval_skipping_mode(launch_args) is not None
 
 
 def session_approval_skipping_mode(conv: Conversation) -> str | None:
     """The approval-skipping permission mode *conv* is running in, or ``None``.
 
     The Claude label tracks the live mode, including switches made inside the
-    CLI, so it wins over the launch flags it may have replaced.
+    CLI, so it wins over the launch flags it may have replaced. Without a live
+    label, check every original argument first, then permission options using
+    the equals spelling, without inferring CLI-specific parsing rules.
     """
     claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
     if claude_mode:
         return claude_mode if claude_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     if conv.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
         return "bypass"
-    launch_args = list(getattr(conv, "terminal_launch_args", None) or [])
-    for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
-        if launch_args_contain(launch_args, needle):
-            return " ".join(needle)
-    return None
+    return _launch_args_approval_skipping_mode(getattr(conv, "terminal_launch_args", None) or ())
 
 
 def _asks_for_approval(task: ScheduledTask) -> bool:
@@ -1624,7 +1655,8 @@ async def continued_session_problem(
             "the session runs on a different host or workspace than the automation pins",
             "continued_session_incompatible",
         )
-    if task.execution_target == "managed_sandbox":
+    # A reminder joining its session's sandbox is held to the host pin above instead.
+    if task.execution_target == "managed_sandbox" and not joins_session_sandbox(task):
         if read_managed_repo_workspaces(conv.labels) != _sandbox_workspaces(task):
             return "the session uses a different repository", "continued_session_incompatible"
         if conv.host_id is None:
@@ -1974,6 +2006,22 @@ async def _permission_mode_launch_options(
     deps: FireDeps, task: ScheduledTask
 ) -> tuple[list[str] | None, dict[str, str]]:
     """Translate a saved mode, failing if its harness or launch options cannot be resolved."""
+    if task.source_session_id is not None:
+        source = await asyncio.to_thread(
+            deps.conversation_store.get_conversation, task.source_session_id
+        )
+        if source is not None:
+            agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+            try:
+                role_options = await role_source_launch_options(
+                    source, agent, task.permission_mode, deps.agent_cache
+                )
+            except OmnigentError as exc:
+                raise _CannotLaunchScheduledFire(
+                    exc.message, error_code="permission_mode_not_allowed"
+                ) from exc
+            if role_options is not None:
+                return role_options
     if task.permission_mode is None:
         return None, {}
     agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
@@ -2911,7 +2959,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                     or conv
                 )
             if task.execution_target == "managed_sandbox" and conv.host_id != (
-                continued_sandbox_host_id(task.id, task.workspace_id)
+                continued_task_sandbox_host_id(task)
             ):
                 # A sandbox automation's prompt never goes to a runner outside its
                 # sandbox, such as a local one a hostless session may have.

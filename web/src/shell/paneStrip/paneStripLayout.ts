@@ -12,11 +12,11 @@ export const STRIP_BUTTON_WIDTH = 20;
 /** The least the title shows at, above the floor. */
 export const STRIP_TITLE_MIN_WIDTH = 48;
 export interface PaneStripParts {
-  /** How many actions the pane has, in the order they stay: Split Right, Split Down, Maximize, Close. */
+  /** How many actions the pane has, in the order they stay: Split right, Split down, Maximize, Close. */
   actions: number;
   /** The pane is maximized and can be restored: Restore always shows. */
   restore: boolean;
-  /** Other parts that always show, such as a status or Show Chat, by width. */
+  /** Other parts that always show, such as a status or Show chat, by width. */
   fixed?: readonly number[];
 }
 

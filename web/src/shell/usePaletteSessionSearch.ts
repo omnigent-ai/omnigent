@@ -254,6 +254,16 @@ export function usePaletteSessionSearch({
       ),
     [recentPages, titleSearch.data, contentSearch.data],
   );
+  // The excerpt the server's message search found for each session. Its matches never match by
+  // title, so a loaded session listed by a looser name match keeps the excerpt as its second line.
+  const messageSnippets = useMemo(() => {
+    const snippets = new Map<string, string>();
+    if (!showingServerMatches) return snippets;
+    for (const row of (contentSearch.data?.pages ?? []).flatMap((page) => page.data)) {
+      if (row.search_snippet) snippets.set(row.id, row.search_snippet);
+    }
+    return snippets;
+  }, [contentSearch.data, showingServerMatches]);
   const sessions = useMemo(() => {
     const serverMatches = showingServerMatches
       ? paletteSessions(titleSearch.data?.pages ?? [], {
@@ -278,7 +288,11 @@ export function usePaletteSessionSearch({
       const local = paletteRows(
         matches.map((match) => match.session),
         { includeArchived: searchIncludesArchived, projects, parentTitles },
-      ).map((session) => ({ ...session, labelRanges: rangesById.get(session.id) }));
+      ).map((session) => ({
+        ...session,
+        labelRanges: rangesById.get(session.id),
+        snippet: session.snippet ?? messageSnippets.get(session.id) ?? null,
+      }));
       const listed = new Set(local.map((session) => session.id));
       return [...local, ...serverMatches.filter((session) => !listed.has(session.id))];
     }
@@ -311,6 +325,7 @@ export function usePaletteSessionSearch({
     searchIncludesArchived,
     projects,
     parentTitles,
+    messageSnippets,
   ]);
   // Excludes title matches again in case a rename moved a session between the
   // two groups' requests: list rows need unique ids.

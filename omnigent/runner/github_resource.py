@@ -67,7 +67,7 @@ import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
@@ -214,7 +214,8 @@ class GhInvocation:
     """
 
     argv: list[str]
-    env: dict[str, str] | None
+    # Out of the repr, since it can hold GH_TOKEN.
+    env: dict[str, str] | None = field(repr=False)
     host: str | None = None
 
 
@@ -1177,7 +1178,8 @@ def _pr_view_json(root: str, fields: str, *, token: str | None = None) -> dict[s
     # manual `gh repo set-default` is never overridden; best-effort — resolution
     # itself doesn't need it (the explicit ``-R`` below carries the base).
     if not _resolved_base_nwo(root):
-        _gh(["repo", "set-default", base_repo], cwd=root, token=token)
+        # After `--`, the repository can't be read as one of gh's flags.
+        _gh(["repo", "set-default", "--", base_repo], cwd=root, token=token)
     return _gh_pr_view([str(number), "-R", base_repo], fields, cwd=root, token=token)
 
 
@@ -1565,7 +1567,8 @@ def _set_preference(
             _config.set_github_account_preference(_repo_argument(reference), account or None)
         return
     if remote:
-        _gh(["repo", "set-default", remote], cwd=root)
+        # After `--`, a remote can't be read as one of gh's flags.
+        _gh(["repo", "set-default", "--", remote], cwd=root)
     if account is not None:
         key = _workspace_key(root)
         if key:

@@ -21,6 +21,7 @@ import os
 import subprocess
 from pathlib import Path
 
+from tests._helpers.live_server import reserve_port
 from tests.e2e._native_resume_helpers import omnigent_console_script
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -55,10 +56,6 @@ class _BrokenPyexpatFinder:
 sys.meta_path.insert(0, _BrokenPyexpatFinder())
 """
 
-# Almost certainly closed, so the connect step fails fast with its actionable
-# "Could not reach the omnigent server" error rather than hanging.
-_UNREACHABLE_SERVER = "http://127.0.0.1:59999"
-
 
 def _run_claude_with_broken_pyexpat(tmp_path: Path) -> subprocess.CompletedProcess[str]:
     shim_dir = tmp_path / "pyexpat-shim"
@@ -82,13 +79,15 @@ def _run_claude_with_broken_pyexpat(tmp_path: Path) -> subprocess.CompletedProce
     env["OMNIGENT_NO_UPDATE_CHECK"] = "1"
     env["OMNIGENT_SKIP_ONBOARD"] = "1"
 
-    return subprocess.run(
-        [str(omnigent_console_script()), "claude", "--server", _UNREACHABLE_SERVER],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    with reserve_port() as sock:
+        unreachable_server = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        return subprocess.run(
+            [str(omnigent_console_script()), "claude", "--server", unreachable_server],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
 
 
 def test_claude_startup_survives_broken_pyexpat(tmp_path: Path) -> None:

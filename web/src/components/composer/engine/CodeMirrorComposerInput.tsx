@@ -1,6 +1,8 @@
 // Plain-text CodeMirror adapter with injected composer services.
 
 import { history, historyKeymap, isolateHistory, standardKeymap } from "@codemirror/commands";
+import { search, searchKeymap } from "@codemirror/search";
+import { composerFindPanel, composerFindTheme } from "./composerFindPanel";
 import {
   Annotation,
   ChangeSet,
@@ -499,6 +501,11 @@ export const COMPOSER_EDITING_KEYMAP: readonly KeyBinding[] = [
   ...standardKeymap,
 ].filter((binding) => binding.key !== "Enter" && !bindsControlOption(binding));
 
+/** Find, next and previous. Not Mod-d or Mod-Shift-l, which select occurrences. */
+export const COMPOSER_SEARCH_KEYMAP: readonly KeyBinding[] = searchKeymap.filter((binding) =>
+  ["Mod-f", "Mod-g", "F3", "Escape"].includes(binding.key ?? ""),
+);
+
 function theme(heightMode: ComposerInputHeightMode): Extension {
   const unbounded = heightMode === "unbounded";
   return EditorView.theme({
@@ -525,6 +532,8 @@ function theme(heightMode: ComposerInputHeightMode): Extension {
     ".cm-content:focus-visible": { outline: "none" },
     ".cm-line": { padding: "0" },
     ".cm-placeholder": { color: "var(--muted-foreground)" },
+    // The default panel is a light grey box; this one reads as part of the composer.
+    ".cm-panels": { backgroundColor: "transparent", color: "inherit" },
   });
 }
 
@@ -569,8 +578,8 @@ function attributes(
     EditorState.readOnly.of(locked),
     EditorView.contentAttributes.of({
       [environment.inputAttribute]: "",
-      // CodeMirror turns these off by default; a textarea keeps the browser's behaviour.
-      spellcheck: "true",
+      // CodeMirror turns these off by default; the prompt wants autocorrect and capitalization but not spellcheck.
+      spellcheck: "false",
       autocorrect: "on",
       autocapitalize: "sentences",
       "aria-disabled": props.disabled ? "true" : "false",
@@ -777,6 +786,8 @@ function CodeMirrorComposer({
                 if (keyEvent.isComposing || editor.composing || keyEvent.keyCode === 229) {
                   return false;
                 }
+                // The find panel's field is inside the editor, but Enter there finds, not sends.
+                if (!editor.contentDOM.contains(keyEvent.target as Node)) return false;
                 const composerEvent: ComposerKeyboardEvent = {
                   key: keyEvent.key,
                   code: keyEvent.code,
@@ -825,6 +836,9 @@ function CodeMirrorComposer({
           ),
           readlineKeys(environment.mac),
           keymap.of(COMPOSER_EDITING_KEYMAP),
+          search({ top: true, literal: true, createPanel: composerFindPanel }),
+          composerFindTheme,
+          keymap.of(COMPOSER_SEARCH_KEYMAP),
           compartments.history.of(history()),
           EditorView.lineWrapping,
           EditorState.transactionFilter.of((transaction) =>

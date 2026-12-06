@@ -25,7 +25,7 @@ describe("ChatPaneStrip", () => {
   it("holds the Chat/Terminal switch while it shows", () => {
     render(
       <>
-        <ChatPaneStrip conversationId="session-1" />
+        <ChatPaneStrip conversationId="session-1" overChat={false} />
         <SwitchHost conversationId="session-1" />
       </>,
     );
@@ -33,8 +33,23 @@ describe("ChatPaneStrip", () => {
     expect(screen.getByTestId("host")).toHaveTextContent("chat row");
   });
 
+  it("floats over the chat, letting clicks through everywhere but the switch", () => {
+    render(<ChatPaneStrip conversationId="session-1" overChat />);
+    expect(chatRow()).toHaveAttribute("data-over-chat", "");
+    expect(chatRow()).toHaveClass("absolute", "pointer-events-none");
+    const switchHost = chatRow().querySelector("[data-chat-pane-view-toggle-host]");
+    expect(switchHost).toHaveClass("pointer-events-auto");
+  });
+
+  it("takes a row of its own over the terminal", () => {
+    render(<ChatPaneStrip conversationId="session-1" overChat={false} />);
+    expect(chatRow()).not.toHaveAttribute("data-over-chat");
+    expect(chatRow()).not.toHaveClass("absolute");
+    expect(chatRow()).not.toHaveClass("pointer-events-none");
+  });
+
   it("hides while a pane's row holds the switch, and shows again once it lets go", () => {
-    render(<ChatPaneStrip conversationId="session-1" />);
+    render(<ChatPaneStrip conversationId="session-1" overChat={false} />);
     const paneRow = document.createElement("span");
     act(() => claimChatPaneViewToggleHost("session-1", paneRow));
     expect(chatRow()).not.toBeVisible();
@@ -43,10 +58,10 @@ describe("ChatPaneStrip", () => {
   });
 
   it("keeps its claim through a rerender, so a pane row's later claim still holds", () => {
-    const { rerender } = render(<ChatPaneStrip conversationId="session-1" />);
+    const { rerender } = render(<ChatPaneStrip conversationId="session-1" overChat={false} />);
     const paneRow = document.createElement("span");
     act(() => claimChatPaneViewToggleHost("session-1", paneRow));
-    rerender(<ChatPaneStrip conversationId="session-1" />);
+    rerender(<ChatPaneStrip conversationId="session-1" overChat={false} />);
     expect(chatRow()).not.toBeVisible();
     act(() => releaseChatPaneViewToggleHost("session-1", paneRow));
   });

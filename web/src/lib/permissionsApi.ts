@@ -77,6 +77,9 @@ export function isOwnerLevel(level: number | null): boolean {
  */
 export const LEVEL_EDIT = 2;
 
+/** Numeric Manager level, also held by project owners. */
+export const LEVEL_MANAGE = 3;
+
 /**
  * Return whether a permission level grants edit access — mutating the
  * session's shared workspace, e.g. opening or closing a shell tab (both

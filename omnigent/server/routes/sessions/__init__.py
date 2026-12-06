@@ -831,6 +831,7 @@ def create_sessions_router(
     register_runner_ingest: Callable[..., None] | None = None,
     register_startup_dispatch: Callable[..., None] | None = None,
     register_initial_file_upload: Callable[..., None] | None = None,
+    register_session_create: Callable[..., None] | None = None,
 ) -> APIRouter:
     """
     Factory that builds the sessions router.
@@ -901,6 +902,8 @@ def create_sessions_router(
     :param pull_request_refresher: The app-owned refresher of stored session
         PRs; ``None`` builds one for this router, as focused router tests do.
     :param read_only_code_hosts: Host patterns whose pull requests are served read-only.
+    :param register_session_create: Receives the JSON create, for server routes that
+        start a session for the person making their request.
     :returns: A configured :class:`APIRouter` exposing the
         ``/sessions`` endpoints.
     """
@@ -937,6 +940,7 @@ def create_sessions_router(
         project_store=project_store,
         background_title_coordinator=background_title_coordinator,
         pull_request_refresher=pull_request_refresher,
+        register_session_create=register_session_create,
     )
 
     register_hooks_routes(

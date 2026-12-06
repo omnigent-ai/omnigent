@@ -172,6 +172,7 @@ import {
   useViewedMarks,
   viewedFingerprint,
   viewedBatch,
+  viewedProgress,
   viewedUnavailableReason,
   viewedMarkCovers,
 } from "./viewedFiles";
@@ -642,6 +643,11 @@ export function DiffReview<A = undefined>({
       if (content?.status === "ready") requestPreview(path, content.fileDiff);
     }
   }, [findOpen, shownRich, contents, requestPreview]);
+  // The review's viewed count, over every file whatever the filters list.
+  const viewedCount = useMemo(
+    () => (viewedMarksOffered ? viewedProgress(files, viewedPaths, contents) : null),
+    [viewedMarksOffered, files, viewedPaths, contents],
+  );
   // The toolbar's totals and its by-language breakdown come from one pass over the same counts;
   // the toolbar counts only files not yet viewed, so marking one brings its number down.
   const breakdown = useMemo(
@@ -2366,6 +2372,7 @@ export function DiffReview<A = undefined>({
     status: source?.toolbarStatus,
     compact: reviewToolbarIsCompact(width),
     treePopover: !wide,
+    ...(viewedCount ? { viewed: viewedCount, allFileCount: files.length } : {}),
   };
 
   const codeView = (

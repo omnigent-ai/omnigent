@@ -2119,6 +2119,75 @@ def test_a_continue_tasks_runs_share_one_sandbox_identity() -> None:
     assert fresh is not None and fresh != own
 
 
+@pytest.mark.parametrize("owned", [True, False])
+async def test_a_reminder_wakes_the_sandbox_its_session_runs_in(store, monkeypatch, owned) -> None:
+    """The run goes to the session's own sandbox and wakes it as a message would."""
+    from omnigent.server.routes import sessions
+
+    sandbox = uuid.uuid5(uuid.NAMESPACE_DNS, "session sandbox").hex
+    claimed = _claim(
+        store,
+        one_time=True,
+        kind="reminder",
+        execution_target="managed_sandbox",
+        host_id=sandbox,
+        workspace=None,
+        session_mode="continue",
+        session_id=_CONV_ID,
+    )
+    assert claimed.lease.run.host_id == sandbox
+    conversations = _ConversationStore()
+    # The session cloned a repository the reminder doesn't name; it still runs there.
+    conversations.existing[_CONV_ID] = _FakeConversation(
+        id=_CONV_ID,
+        agent_id=_AGENT_ID,
+        host_id=sandbox,
+        workspace="/sandbox/ws",
+        labels=fire_mod.managed_repo_labels(["https://github.com/example/repo"]),
+    )
+    permissions = FakePermissionStore()
+    if not owned:
+        permissions.unowned.add(_CONV_ID)
+    woken: list[tuple[str | None, bool]] = []
+
+    async def connect(*, conv: Any, unattended: bool = False, **_: Any) -> tuple[object, Any]:
+        # Stands in for the runner wake ladder; this test checks only what reaches it.
+        woken.append((conv.host_id, unattended))
+        return object(), conv
+
+    monkeypatch.setattr(sessions, "ensure_runner_connected", connect)
+    send = AsyncMock()
+    monkeypatch.setattr(fire_mod, "_send_prompt", send)
+    launch = AsyncMock()
+    monkeypatch.setattr(sessions, "_run_managed_launch", launch)
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            permission_store=permissions,
+            host_store=FakeHostStore(
+                {sandbox: _FakeHost(sandbox, "local", sandbox_provider="agent_sandbox")}
+            ),
+            sandbox_config=_managed_sandbox_config(),
+            managed_launches=ManagedLaunchTracker(),
+            startup_inputs=FakeStartupInputs(),
+        )
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    launch.assert_not_awaited()
+    assert conversations.created == []
+    if not owned:
+        assert (run.status, run.error_code) == ("failed", "continued_session_forbidden")
+        assert woken == []
+        send.assert_not_awaited()
+        return
+    assert (run.status, run.conversation_id) == ("succeeded", _CONV_ID)
+    assert woken == [(sandbox, True)]
+    send.assert_awaited_once()
+
+
 async def test_recovery_fails_a_continued_run_that_never_recorded_its_session(store) -> None:
     """A continued run attaches its session only once its prompt is delivered; never resent."""
     task = _saved_task(store, session_mode="continue", session_id=_CONV_ID)
@@ -2312,23 +2381,56 @@ async def test_recovery_cleans_up_the_sandbox_of_a_deleted_session(store, monkey
     terminate.assert_awaited_once()
 
 
-@pytest.mark.parametrize("state", ["session deleted", "launch failed", "launch abandoned"])
+@pytest.mark.parametrize(
+    ("sandbox", "state"),
+    [
+        ("task", "session deleted"),
+        ("task", "launch failed"),
+        ("task", "launch abandoned"),
+        # A reminder in a sandbox session runs in the session's sandbox.
+        ("session", "session deleted"),
+        ("session", "launch failed"),
+    ],
+)
 async def test_recovery_never_tears_down_a_continue_tasks_shared_sandbox(
-    store, monkeypatch, state
+    store, monkeypatch, sandbox, state
 ) -> None:
-    """Another session of the task, such as one started after a reset, may be using it."""
+    """Another session of the task, such as one started after a reset, may be using it,
+    and the sandbox a reminder joined is its session's."""
     from omnigent.server import managed_hosts
 
     terminate = AsyncMock()
     monkeypatch.setattr(managed_hosts, "terminate_managed_host", terminate)
-    task = _saved_task(store, execution_target="managed_sandbox", session_mode="continue")
+    if sandbox == "task":
+        task = _saved_task(store, execution_target="managed_sandbox", session_mode="continue")
+        host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+        bound = None
+    else:
+        host_id = bound = uuid.uuid5(uuid.NAMESPACE_DNS, "session sandbox").hex
+        created = store.create(
+            uuid.uuid4().hex,
+            "Reminder: check CI",
+            "check CI",
+            "FREQ=HOURLY;COUNT=1",
+            None,
+            _AGENT_ID,
+            "UTC",
+            execution_target="managed_sandbox",
+            host_id=host_id,
+            session_mode="continue",
+            session_id=_CONV_ID,
+            kind="reminder",
+        )
+        task = store.get(created.id)
     run = _expired_run(task, prompt_dispatch="started")
-    assert run.host_id == continued_sandbox_host_id(task.id, task.workspace_id)
+    assert run.host_id == host_id
     label = {"launch failed": "failed", "launch abandoned": "pending"}.get(state)
     conversations = _RecoveryConversationStore(
         None
         if state == "session deleted"
-        else _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, labels={STARTUP_LABEL: label})
+        else _FakeConversation(
+            id=_CONV_ID, agent_id=_AGENT_ID, host_id=bound, labels={STARTUP_LABEL: label}
+        )
     )
     executor = ClaimedRunExecutor(
         _deps(
@@ -2346,6 +2448,7 @@ async def test_recovery_never_tears_down_a_continue_tasks_shared_sandbox(
     # failed could have bound its host first.
     assert await executor.recover(run) == "failed"
     terminate.assert_not_awaited()
+    assert conversations.conversation is None or conversations.conversation.host_id == bound
 
 
 def _draining_sandbox_config(shutdown_drain_s: float) -> Any:

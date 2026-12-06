@@ -48,6 +48,8 @@ from omnigent.server.routes.sessions import create_sessions_router, routes_core
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     FORK_SOURCE_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
@@ -1280,7 +1282,12 @@ async def test_fork_copies_all_file_rows_without_probing_blobs() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side_chat", [False, True])
-async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -> None:
+@pytest.mark.parametrize(
+    "approval_label", [None, PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY]
+)
+async def test_fork_session_run_config_overrides_pass_through(
+    side_chat: bool, approval_label: str | None
+) -> None:
     """The dialog's model / effort / launch-args picks reach the store as
     explicit overrides with their set-flags on.
 
@@ -1290,6 +1297,8 @@ async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -
     an inherited value the user never touched.
     """
     conv = _make_conversation()
+    if approval_label:
+        conv.labels[approval_label] = "1"
     conv_store = _ConversationStore(conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv})
     client = TestClient(_build_app(conv_store))
 
@@ -1302,6 +1311,11 @@ async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -
             "terminal_launch_args": ["--permission-mode", "auto"],
         },
     )
+
+    if approval_label:
+        assert resp.status_code == 400, resp.text
+        assert conv_store.fork_calls == []
+        return
 
     assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
     fork_call = conv_store.fork_calls[0]
@@ -1821,8 +1835,12 @@ async def test_fork_same_agent_keeps_permission_mode_label() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "approval_label", [None, PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY]
+)
 async def test_fork_codex_bypass_stamps_label_on_codex_target(
     monkeypatch: pytest.MonkeyPatch,
+    approval_label: str | None,
 ) -> None:
     """The bypass opt-in stamps the codex label via ``extra_labels``.
 
@@ -1832,6 +1850,8 @@ async def test_fork_codex_bypass_stamps_label_on_codex_target(
     wins. Gated on the target actually being codex-native.
     """
     conv = _make_conversation()
+    if approval_label:
+        conv.labels[approval_label] = "1"
     conv_store = _ConversationStore(
         conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv},
         items_by_conv={
@@ -1856,6 +1876,11 @@ async def test_fork_codex_bypass_stamps_label_on_codex_target(
         "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
         json={"agent_id": "44b4151dd6cdfed6ee19430832398e05", "codex_bypass_sandbox": True},
     )
+
+    if approval_label:
+        assert resp.status_code == 400, resp.text
+        assert conv_store.fork_calls == []
+        return
 
     assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
     extra = conv_store.fork_calls[0]["extra_labels"]
