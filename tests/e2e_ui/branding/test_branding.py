@@ -29,6 +29,7 @@ _LOGOS = {
     "main": "/v1/branding/logo/main",
     "loading": "/v1/branding/logo/loading",
     "favicon": "/v1/branding/logo/favicon",
+    "sidebar": "/v1/branding/logo/sidebar",
 }
 
 
@@ -75,6 +76,9 @@ def test_custom_branding_reshapes_the_landing(page: Page, live_server: str) -> N
     # Custom logo renders as an <img> (alt = app name); the favicon points at
     # the branding route.
     expect(page.locator('img[alt="Acme Agent"]').first).to_be_visible()
+    expect(page.get_by_test_id("sidebar-brand").locator("img")).to_have_attribute(
+        "src", re.compile(r"/v1/branding/logo/sidebar")
+    )
     expect(page.locator('link[rel="icon"]')).to_have_attribute(
         "href", re.compile(r"/v1/branding/logo/favicon")
     )

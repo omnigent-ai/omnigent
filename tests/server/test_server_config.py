@@ -281,7 +281,7 @@ def test_branding_snapshot_validates_shared_logo_file_once(
 ) -> None:
     config = tmp_path / "config.yaml"
     config.write_text(
-        "branding:\n  logo:\n    main: logo.png\n    loading: ./logo.png\n    favicon: logo.png\n"
+        "branding:\n  logo:\n    main: logo.png\n    loading: ./logo.png\n    favicon: logo.png\n    sidebar: logo.png\n"
     )
     monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
     assets = tmp_path / BRANDING_ASSETS_DIRNAME
@@ -307,6 +307,7 @@ def test_branding_snapshot_validates_shared_logo_file_once(
         "main": "/v1/branding/logo/main",
         "loading": "/v1/branding/logo/loading",
         "favicon": "/v1/branding/logo/favicon",
+        "sidebar": "/v1/branding/logo/sidebar",
     }
 
 
