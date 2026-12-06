@@ -46,7 +46,8 @@ DOC_KINDS = {
         117,
         20000,
         "id:'r':id | id:'r':'orchestrator' | id:'t':id | id:'a':session_id:day:id | "
-        "id:'l':session_id:id | id:'c':id | id:'s':day:session_id",
+        "id:'l':session_id:id | id:'a':'i':id:day:id | id:'l':'i':id:id | "
+        "id:'c':id | id:'s':day:session_id",
         "project",
         100,
         200,
