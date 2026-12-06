@@ -83,7 +83,7 @@ import type { AnyBlock, ImageContentBlock, MessageContentBlock } from "@/lib/blo
 import {
   attachmentLabel,
   ELICITATION_RESPONSE_PREFIX,
-  hasPendingOwnElicitation,
+  hasPendingOwnChatAnswer,
   imagePreview,
   isPendingBlockingElicitation,
   isTextBlock,
@@ -649,14 +649,15 @@ export function WorkingIndicator() {
   const rootLocalSending = useChatStore((s) => s.status === "streaming");
   const rootBlockedOn = useChatStore((s) => s.blockedOn);
   const rootHasOwnPendingElicitation = useChatStore((s) =>
-    hasPendingOwnElicitation(s.blocks, s.conversationId),
+    hasPendingOwnChatAnswer(s.blocks, s.conversationId),
   );
   const rootAgentWorking = useAgentTurnActive();
   const terminalFirst = useTerminalFirst();
   const bgCount = scopedConversationId ? scopedState.backgroundTaskCount : rootBgCount;
   const blockedOn = scopedConversationId ? scopedState.blockedOn : rootBlockedOn;
+  // A terminal-prompt card is answered in the terminal, so the label keeps pointing there.
   const hasOwnPendingElicitation = scopedConversationId
-    ? hasPendingOwnElicitation(scopedState.blocks, scopedConversationId)
+    ? hasPendingOwnChatAnswer(scopedState.blocks, scopedConversationId)
     : rootHasOwnPendingElicitation;
   const agentWorking = scopedConversationId
     ? computeIsTurnActive(scopedState.sessionStatus, scopedState.status === "streaming")

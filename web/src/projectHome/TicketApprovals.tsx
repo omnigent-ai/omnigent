@@ -176,6 +176,7 @@ export function TicketApprovalBox({
                 contentPreview={elicitation.contentPreview}
                 requestedSchema={elicitation.requestedSchema}
                 url={elicitation.url}
+                terminalPrompt={elicitation.terminalPrompt === true}
                 nativeDelivery={elicitation.nativeDelivery}
                 status={verdict ? "responded" : "pending"}
                 response={verdict ?? null}

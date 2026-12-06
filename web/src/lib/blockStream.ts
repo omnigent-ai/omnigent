@@ -928,6 +928,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         elicitationId: event.elicitationId,
         ...(event.nativeDelivery ? { nativeDelivery: event.nativeDelivery } : {}),
         ...(event.isBlocking === false ? { isBlocking: false as const } : {}),
+        ...(event.terminalPrompt ? { terminalPrompt: true as const } : {}),
         targetSessionId: event.targetSessionId,
         message: event.message,
         phase: event.phase,

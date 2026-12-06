@@ -139,6 +139,7 @@ export type RenderItem =
   | {
       kind: "elicitation";
       nativeDelivery?: NativePermissionDelivery;
+      terminalPrompt?: true;
       itemId: string | null;
       elicitationId: string;
       targetSessionId?: string | null;
@@ -1813,6 +1814,7 @@ function buildAssistantItems(
       items.push({
         kind: "elicitation",
         ...(b.nativeDelivery ? { nativeDelivery: b.nativeDelivery } : {}),
+        ...(b.terminalPrompt ? { terminalPrompt: true as const } : {}),
         itemId: b.ctx.itemId,
         elicitationId: b.elicitationId,
         targetSessionId: b.targetSessionId,

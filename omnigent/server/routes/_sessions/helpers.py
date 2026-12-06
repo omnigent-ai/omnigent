@@ -1492,6 +1492,7 @@ def _set_background_tasks(
 
 # Longest parked reason kept for the session list; the live stream carries it whole.
 _BLOCKED_ON_LIST_MAX_CHARS = 128
+_TERMINAL_PROMPT_MAX_CHARS = 2000
 
 
 def _set_blocked_on(session_id: str, blocked_on: str | None) -> None:
@@ -1508,6 +1509,12 @@ def _set_blocked_on(session_id: str, blocked_on: str | None) -> None:
     reason = blocked_on[:_BLOCKED_ON_LIST_MAX_CHARS] if blocked_on else ""
     _session_blocked_on_cache[session_id] = reason
     session_live_state.persist_blocked_on(session_id, reason or None)
+    from omnigent.server.terminal_prompts import terminal_prompts
+
+    # The session's pending elicitations show the prompt too, not only its list row.
+    terminal_prompts.track(
+        session_id, blocked_on[:_TERMINAL_PROMPT_MAX_CHARS] if blocked_on else None
+    )
 
 
 def _blocked_on_for(conversation_id: str, db_value: str | None) -> str | None:

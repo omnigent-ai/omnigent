@@ -1081,6 +1081,7 @@ export function InboxPage() {
             contentPreview={item.elicitation.contentPreview}
             requestedSchema={item.elicitation.requestedSchema}
             url={item.elicitation.url}
+            terminalPrompt={item.elicitation.terminalPrompt === true}
             nativeDelivery={
               verdict && item.elicitation.nativeDelivery
                 ? {
