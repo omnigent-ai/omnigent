@@ -439,9 +439,13 @@ class FactoryRuntime:
         project. A globally disabled deployment still runs no query.
         """
         del owner_id  # The project owner controls availability for every shared session.
-        if conversation.project_id is None or not self.may_be_enabled():
+        return self.session_events_open(conversation.project_id)
+
+    def session_events_open(self, project_id: str | None) -> bool:
+        """Use the existing project gate at enqueue time and again before sending."""
+        if project_id is None or not self.may_be_enabled():
             return False
-        project = self.project(conversation.project_id)
+        project = self.project(project_id)
         return project is not None and self.project_active(project)
 
     # ── Beta gate ───────────────────────────────────────────────────────────
@@ -610,7 +614,7 @@ class FactoryRuntime:
         """
         if not self.may_be_enabled() or self._session_event_sender is not None:
             return
-        sender = SessionEventSender(receiver)
+        sender = SessionEventSender(receiver, enabled=self.session_events_open)
         sender.start()
         self._session_event_sender = sender
         with self._lock:

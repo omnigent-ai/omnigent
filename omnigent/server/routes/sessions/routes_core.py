@@ -5472,27 +5472,30 @@ def register_core_routes(
             request=request,
         )
         snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
-        current = access.conversation
-        if body.archived is not None:
-            notify_session_lifecycle(
-                previous_runner_binding, "archived" if body.archived else "unarchived"
+        factory = getattr(request.app.state, "factory", None)
+        if factory is not None and factory.lifecycle_enabled():
+            current = access.conversation or dataclasses.replace(
+                previous_runner_binding,
+                project_id=snapshot.project_id,
+                title=snapshot.title,
+                labels=snapshot.labels,
             )
-        if set_project:
-            notify_session_lifecycle(previous_runner_binding, "project_changed")
-            if current is not None and current.project_id != previous_runner_binding.project_id:
-                notify_session_lifecycle(current, "project_changed")
-        if body.runner_id is not None:
-            notify_session_lifecycle(
-                previous_runner_binding, "runner_bound" if body.runner_id else "runner_unbound"
-            )
-        if (
-            current is not None
-            and is_session_closed(current.labels, current.title)
-            and not is_session_closed(
+            if body.archived is not None:
+                notify_session_lifecycle(
+                    previous_runner_binding, "archived" if body.archived else "unarchived"
+                )
+            if set_project:
+                notify_session_lifecycle(previous_runner_binding, "project_changed")
+                if current.project_id != previous_runner_binding.project_id:
+                    notify_session_lifecycle(current, "project_changed")
+            if body.runner_id is not None:
+                notify_session_lifecycle(
+                    previous_runner_binding, "runner_bound" if body.runner_id else "runner_unbound"
+                )
+            if is_session_closed(current.labels, current.title) and not is_session_closed(
                 previous_runner_binding.labels, previous_runner_binding.title
-            )
-        ):
-            notify_session_lifecycle(current, "closed")
+            ):
+                notify_session_lifecycle(current, "closed")
         return snapshot
 
     # ── POST /sessions/{source_id}/fork ─────────────────────────

@@ -3,7 +3,7 @@
 import asyncio
 from typing import TYPE_CHECKING, Any
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.planes.api import SessionEventsRequest, TurnDeliveryRequest
 from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
 
@@ -46,14 +46,14 @@ class InProcessSessionEvents:
         self._runtime = runtime
 
     async def send(self, project_id: str, request: "SessionEventsRequest") -> None:
-        if self._runtime.may_be_enabled():
-            await asyncio.to_thread(self._send, project_id, request)
+        with workspace_scope(request.workspace_id):
+            if self._runtime.may_be_enabled():
+                await asyncio.to_thread(self._send, project_id, request)
 
     def _send(self, project_id: str, request: "SessionEventsRequest") -> None:
         from datetime import date
 
         from omnigent.db.account_authority import account_authority_scope, account_generation
-        from omnigent.db.db_models import workspace_scope
         from omnigent.entities import Conversation
         from omnigent.factory.runtime import SessionCostDelta, SessionTurnEnd
 

@@ -5,9 +5,10 @@ import contextlib
 import logging
 import threading
 from collections import defaultdict, deque
+from collections.abc import Callable
 from itertools import batched
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.planes.api import SessionEvent, SessionEvents, SessionEventsRequest
 
 _logger = logging.getLogger(__name__)
@@ -24,8 +25,11 @@ class SessionEventSender:
     A failed batch is discarded; it is never retried and cannot count costs twice.
     """
 
-    def __init__(self, receiver: SessionEvents) -> None:
+    def __init__(
+        self, receiver: SessionEvents, *, enabled: Callable[[str], bool] | None = None
+    ) -> None:
         self._receiver = receiver
+        self._enabled = enabled
         self._queue: deque[tuple[int, str, SessionEvent]] = deque()
         self._lock = threading.Lock()
         self._flush_lock = asyncio.Lock()
@@ -67,6 +71,11 @@ class SessionEventSender:
             for (workspace, project), events in groups.items():
                 for batch in batched(events, BATCH_MAX):
                     try:
+                        with workspace_scope(workspace):
+                            if self._enabled is not None and not await asyncio.to_thread(
+                                self._enabled, project
+                            ):
+                                break
                         async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
                             await self._receiver.send(
                                 project,

@@ -1,15 +1,21 @@
 """Bounded delivery across the plane boundary and unchanged local hooks."""
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.planes.api import CostEvent, SessionEventsRequest, TurnEndedEvent
 from omnigent.planes.session_events import SessionEventSender
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from tests._helpers.statements import recorded_statements
 from tests.factory.test_notifications import _Board
+from tests.planes._fixtures import assert_fixture_hashes, fixture_pairs
+from tests.server.conftest import mock_llm as mock_llm
+from tests.server.conftest import runtime_init as runtime_init
 
 
 class _Transport:
@@ -107,12 +113,17 @@ async def test_gate_and_direct_hook_equivalence(db_uri: str, remote: bool) -> No
         else:
             assert [event.conversation for event in direct] == [conversation, conversation]
             assert runtime._session_event_sender is None
+        if remote:
+            # A flag can close while accepted events are waiting for their flush.
+            runtime.turn_end(conversation, None, "completed")
         board.flag_off.add("owner@example.com")
         runtime._may_be_enabled = lambda: False
         before = len(transport.batches), len(direct)
         with recorded_statements(db_uri) as statements:
             runtime.turn_end(conversation, None, "completed")
             runtime.cost_delta(conversation, None, 0.1)
+            if remote:
+                await sender.flush()
         assert not statements
         assert before == (len(transport.batches), len(direct))
     finally:
@@ -121,8 +132,10 @@ async def test_gate_and_direct_hook_equivalence(db_uri: str, remote: bool) -> No
 
 
 @pytest.mark.asyncio
-async def test_receiver_preserves_empty_turn_deduplication_and_original_cost_day(
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+async def test_receiver_preserves_turn_deduplication_and_cost_day(
     db_uri: str,
+    form: str,
 ) -> None:
     # Real beta stores catch midnight drift, replayed turns and lost integer precision.
     import time
@@ -133,12 +146,13 @@ async def test_receiver_preserves_empty_turn_deduplication_and_original_cost_day
 
     board = _Board(db_uri)
     runtime = board.factory
-    project = board.project()
-    session_id = board.session(project)
+    with workspace_scope(41):
+        project = board.project()
+        session_id = board.session(project)
     yesterday = int(time.time()) - 86400
     micros = 2**54 + 1
     request = SessionEventsRequest(
-        workspace_id=0,
+        workspace_id=41,
         events=[
             TurnEndedEvent(
                 session_id=session_id,
@@ -160,13 +174,198 @@ async def test_receiver_preserves_empty_turn_deduplication_and_original_cost_day
     runtime.start_beta_hooks()
     try:
         receiver = InProcessSessionEvents(runtime)
+        if form == "http":
+            from omnigent.planes.handlers import SharedTokenAuth, create_project_plane_app
+            from omnigent.planes.http_client import HttpSessionEvents
+
+            app = SimpleNamespace(
+                state=SimpleNamespace(
+                    factory=runtime, feature_flags=FeatureFlags(frozenset({Feature.FACTORY}))
+                )
+            )
+            internal = create_project_plane_app(app, auth=SharedTokenAuth("plane-token"))
+            receiver = HttpSessionEvents(
+                token="plane-token", transport=httpx.ASGITransport(app=internal)
+            )
         await receiver.send(project.id, request)
         await receiver.send(project.id, request)
         buffer = runtime._stores["cost_buffer"]
         assert buffer.flush() == 1
-        spend = cost.spend(runtime.beta, project.id, now=yesterday)
-        assert spend["total_micros"] == 2 * micros
-        counts = usage.telemetry(runtime.beta, project.id, now=yesterday)
-        assert counts["counts"] == {"turn.ended": 1}
+        with workspace_scope(41):
+            spend = cost.spend(runtime.beta, project.id, now=yesterday)
+            assert spend["total_micros"] == 2 * micros
+            counts = usage.telemetry(runtime.beta, project.id, now=yesterday)
+            assert counts["counts"] == {"turn.ended": 1}
+
     finally:
+        if form == "http":
+            await receiver.aclose()
         runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_private_event_auth_gate_and_validation_grid(db_uri: str) -> None:
+    # Authentication and disabled-workspace checks must run before any tenant query.
+    from omnigent.planes.handlers import SharedTokenAuth, create_project_plane_app
+
+    board = _Board(db_uri)
+
+    class WorkspaceFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return feature is Feature.FACTORY and current_workspace_id() == 41
+
+    flags = WorkspaceFlags(frozenset({Feature.FACTORY}))
+    app = SimpleNamespace(state=SimpleNamespace(factory=board.factory, feature_flags=flags))
+    internal = create_project_plane_app(app, auth=SharedTokenAuth("plane-token"))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=internal), base_url="http://plane"
+        ) as client:
+            for token, enabled, events, expected in [
+                (None, True, [], 401),
+                ("wrong", True, [], 401),
+                ("plane-token", False, [], 503),
+                ("plane-token", True, [{}], 422),
+                ("plane-token", True, [_event(0).model_dump()] * 51, 422),
+                ("plane-token", True, [], 200),
+            ]:
+                app.state.feature_flags = flags if enabled else FeatureFlags()
+                with recorded_statements(db_uri) as statements:
+                    response = await client.post(
+                        "/internal/v1/projects/project/session-events",
+                        json={"workspace_id": 41, "events": events},
+                        headers={} if token is None else {"X-Omnigent-Plane-Token": token},
+                    )
+                assert response.status_code == expected
+                assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
+                assert not statements
+            with recorded_statements(db_uri) as statements:
+                response = await client.post(
+                    "/internal/v1/projects/project/session-events",
+                    json={"workspace_id": 42, "events": []},
+                    headers={"X-Omnigent-Plane-Token": "plane-token"},
+                )
+            assert response.status_code == 503 and not statements
+    finally:
+        board.factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", 503, 401, 403, 409, 422, 200])
+async def test_http_batches_are_not_retried(failure: str | int) -> None:
+    # Ambiguous acknowledgements must not replay additive cost deltas.
+    from omnigent.planes.http_client import HttpSessionEvents
+
+    attempts: list[httpx.Request] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        assert request.extensions["timeout"]["read"] == 2.0
+        assert request.headers["X-Databricks-Omnigent-Slice-Key"] == "project"
+        if failure == "timeout":
+            raise httpx.ReadTimeout("lost", request=request)
+        return httpx.Response(int(failure), json={})
+
+    async with HttpSessionEvents(
+        token="plane-token", transport=httpx.MockTransport(server)
+    ) as client:
+        request = SessionEventsRequest(workspace_id=0, events=[_event(0)])
+        if failure == 200:
+            await client.send("project", request)
+        else:
+            with pytest.raises((RuntimeError, httpx.TimeoutException)):
+                await client.send("project", request)
+        assert len(attempts) == 1
+        if failure in (401, 403):
+            with pytest.raises(RuntimeError):
+                await client.send("project", request)
+            assert len(attempts) == 1
+
+
+@pytest.mark.asyncio
+async def test_event_fixture_replays_through_client_and_handler(db_uri: str) -> None:
+    # Frozen wire bytes cover optional boundaries and unknown fields across releases.
+    from omnigent.planes.handlers import SharedTokenAuth, create_project_plane_app
+    from omnigent.planes.http_client import HttpSessionEvents
+
+    board = _Board(db_uri)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            factory=board.factory, feature_flags=FeatureFlags(frozenset({Feature.FACTORY}))
+        )
+    )
+    internal = create_project_plane_app(app, auth=SharedTokenAuth("plane-token"))
+    try:
+        for wire, reply in fixture_pairs("session-events"):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=internal), base_url="http://plane"
+            ) as raw:
+                response = await raw.post(
+                    "/internal/v1/projects/project/session-events",
+                    json={**wire, "future_optional": True},
+                    headers={"X-Omnigent-Plane-Token": "plane-token", "X-Workspace-Id": "999"},
+                )
+                assert response.status_code == 200 and response.json() == reply
+            async with HttpSessionEvents(
+                token="plane-token", transport=httpx.ASGITransport(app=internal)
+            ) as client:
+                await client.send("project", SessionEventsRequest.model_validate(wire))
+    finally:
+        board.factory.close()
+
+
+def test_event_fixtures_are_immutable() -> None:
+    # Wire changes need a new version rather than silently changing old examples.
+    assert_fixture_hashes(
+        "session-events",
+        {
+            "session-events.request.json": (
+                "2f8f5c8994fa92334f522da55a12ec5ddeda4a7225cbb6ecb8dbcea32d064c91"
+            ),
+            "session-events.reply.json": (
+                "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356"
+            ),
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plane", ["all", "session"])
+@pytest.mark.parametrize("features", ["", "factory"])
+async def test_only_enabled_session_plane_starts_injected_sender(
+    runtime_init: None, db_uri: str, tmp_path, plane: str, features: str
+) -> None:
+    # Real startup catches accidental batching in all mode or new flag-off background work.
+    from tests.server.test_factory_lifecycle import _app
+
+    transport = _Transport()
+    app = _app(db_uri, tmp_path, features, plane=plane, session_events=transport)
+    async with app.router.lifespan_context(app):
+        assert (app.state.factory._session_event_sender is not None) is (
+            plane == "session" and features == "factory"
+        )
+        if plane == "session" and features == "factory":
+            from omnigent.server import session_hooks
+            from tests.server.helpers import create_test_session
+
+            board = _Board(db_uri)
+            try:
+                project = board.project(owner=None)
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://session"
+                ) as client:
+                    session = await create_test_session(client)
+                    response = await client.patch(
+                        f"/v1/sessions/{session['id']}", json={"project_id": project.id}
+                    )
+                    assert response.status_code == 200
+                    assert session_hooks.flush_session_hooks()
+                    await app.state.factory._session_event_sender.flush()
+                    assert [
+                        (target, event.change)
+                        for target, batch in transport.batches
+                        for event in batch.events
+                        if event.kind == "lifecycle"
+                    ] == [(project.id, "project_changed")]
+            finally:
+                board.factory.close()
