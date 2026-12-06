@@ -160,6 +160,7 @@ function settleEarlyText() {
   // Stored drafts that sent values replaced go first; early text typed since takes their place.
   for (const key of sentBeforeSettling) {
     const target = settledKey(key, owner);
+    // Another person's mark waits for them, and keeps the listener until their sign-in settles.
     if (!target) continue;
     sentBeforeSettling.delete(key);
     drafts.save(target, null);

@@ -751,16 +751,20 @@ describe("Factory ticket drafts that tell none from cleared", () => {
     expect(person.listeners.size).toBe(0);
   });
 
-  it("keeps a draft written after an early link was sent, even the saved one again", () => {
+  it("keeps a draft written after an early link or edit was sent, even the saved one again", () => {
     const link = (ticketId: string) =>
       renderHook(() => useFactoryDraft("project-1", ticketId, "pullRequestUrl"));
+    const editor = () =>
+      renderHook(() => useFactoryDraftValue("project-1", "ticket-3", "description"));
     const pull = (number: number) => `https://github.example.com/org/repo/pull/${number}`;
-    const anns = { open: link("ticket-1"), closed: link("ticket-2") };
+    const anns = { open: link("ticket-1"), closed: link("ticket-2"), editor: editor() };
     act(() => {
       anns.open.result.current[1](pull(1));
       anns.closed.result.current[1](pull(1));
+      anns.editor.result.current[1]("Who changed what");
     });
     anns.closed.unmount();
+    anns.editor.unmount();
     // identity.ts never unsettles a known person today; this guards that a newer draft stays if so.
     person.known = false;
     const sender = factoryDraftSender();
@@ -769,13 +773,20 @@ describe("Factory ticket drafts that tell none from cleared", () => {
       act(() => early.result.current[1](pull(2)));
       act(() => clearSentFactoryDrafts("project-1", ticketId, { pullRequestUrl: pull(2) }, sender));
     }
-    // Before sign-in settles, an open form writes a newer link; a closed one, the saved link again.
+    const earlyEditor = editor();
+    act(() => earlyEditor.result.current[1]("Who changed"));
+    act(() =>
+      clearSentFactoryDrafts("project-1", "ticket-3", { description: "Who changed" }, sender),
+    );
+    // Before sign-in settles, an open form writes a newer link; closed ones, the saved link
+    // again and a description cleared on purpose.
     act(() => {
       anns.open.result.current[1](pull(3));
       anns.closed.result.current[1](pull(1));
+      anns.editor.result.current[1]("");
     });
     signInSettles("ann@example.com");
-    expect(storedText().sort()).toEqual([pull(1), pull(3)]);
+    expect(storedText().sort()).toEqual(["", pull(1), pull(3)]);
   });
 
   it("drops a cleared draft with the rest when the viewer is refused the ticket", () => {
