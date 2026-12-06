@@ -8,6 +8,10 @@ until the Bash tool times out, which can be hours. Claude Code takes its shell f
 ``CLAUDE_CODE_SHELL``, so the session points that at a wrapper that runs the real
 shell with stdin from ``/dev/null``. Hooks don't run through that shell, so they
 still read their payload from stdin.
+
+Claude Code also sets ``SHELL`` to that wrapper for its commands, so the wrapper
+sets it back to the real shell. Otherwise anything a command starts that runs
+``$SHELL -c``, such as tmux for each pane, would give its commands no terminal.
 """
 
 from __future__ import annotations
@@ -87,7 +91,10 @@ def claude_empty_stdin_env(environ: Mapping[str, str] | None = None) -> dict[str
         with tempfile.NamedTemporaryFile(
             "w", dir=directory, prefix=f".{wrapper.name}.", delete=False
         ) as staged:
-            staged.write(f'#!/bin/sh\nexec {shlex.quote(real)} "$@" < /dev/null\n')
+            quoted = shlex.quote(real)
+            staged.write(
+                f'#!/bin/sh\nSHELL={quoted}; export SHELL\nexec {quoted} "$@" < /dev/null\n'
+            )
         os.chmod(staged.name, 0o700)
         os.replace(staged.name, wrapper)
     except (OSError, RuntimeError):

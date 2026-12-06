@@ -84,3 +84,14 @@ def test_the_wrapper_runs_the_shell_claude_would_pick(
     assert claude_empty_stdin_env({"SHELL": "/bin/fish", "PATH": str(tmp_path)}) == {
         "NULLCMD": ":"
     }
+
+
+def test_what_a_command_starts_gets_the_real_shell_not_the_wrapper(
+    zsh_env: dict[str, str],
+) -> None:
+    env = claude_empty_stdin_env(zsh_env)
+    wrapper = env["CLAUDE_CODE_SHELL"]
+    # Claude Code runs its commands with SHELL set to the wrapper; tmux and the like
+    # then run `$SHELL -c` for their own commands, which must keep their terminal.
+    seen = _run_with_open_stdin(wrapper, 'echo "$SHELL"', {**env, "SHELL": wrapper})
+    assert seen == _ZSH
