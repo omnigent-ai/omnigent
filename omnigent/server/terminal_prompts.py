@@ -1,18 +1,17 @@
-"""Show a prompt an agent's terminal is waiting on as a pending elicitation.
+"""Publish a dialog an agent's terminal waits on as a pending elicitation.
 
-A native harness can stop on a dialog that only its terminal shows, such as a
-hook asking for confirmation. Its runner reports the dialog with each status
-edge as ``blocked_on``, but nothing put it in the session's pending
-elicitations, so the chat, the Lead and the owner saw a running session. When a
-reason holds for :data:`TERMINAL_PROMPT_GRACE_S` and the session has no other
-pending elicitation, this publishes one marked ``terminal_prompt``, which the
-web shows as "answer it in the terminal". It clears when the reason does.
+A runner reports such a dialog with each status edge as ``blocked_on``. Once a
+reason holds for :data:`TERMINAL_PROMPT_GRACE_S` and no other elicitation is
+pending for the session, a ``terminal_prompt`` elicitation is published; it is
+answered in the terminal, so verdicts for it are refused. It is resolved when
+the reason changes or clears, and re-checked while another one is pending.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextvars
+import re
 import secrets
 import threading
 from collections.abc import Callable
@@ -27,9 +26,21 @@ from omnigent.server.schemas import ElicitationRequestEvent, ElicitationRequestP
 TERMINAL_PROMPT_GRACE_S = 15.0
 TERMINAL_PROMPT_POLICY = "terminal_prompt"
 TERMINAL_PROMPT_MESSAGE = "The agent is waiting for an answer in its terminal"
+TERMINAL_PROMPT_ID_PREFIX = "elicit_terminal_"
 # Reasons that aren't a prompt to show: a dialog the user opened, such as
 # ``/model``, and the runner's guess from the screen that input may be needed.
 _NOT_A_PROMPT = frozenset({"dialog open", "terminal prompt"})
+# An OpenCode provider retry reports its backoff the same way, with no dialog.
+PROVIDER_RETRY_REASON = re.compile(r"Retrying(?: \(attempt \d+\))?(?::|$)")
+
+
+def is_terminal_prompt_id(elicitation_id: str) -> bool:
+    """Whether *elicitation_id* names a prompt answered in the terminal, not by a verdict."""
+    return elicitation_id.startswith(TERMINAL_PROMPT_ID_PREFIX)
+
+
+def _is_prompt(reason: str | None) -> bool:
+    return bool(reason) and reason not in _NOT_A_PROMPT and not PROVIDER_RETRY_REASON.match(reason)
 
 
 class _Timer(Protocol):
@@ -78,7 +89,7 @@ class TerminalPromptTracker:
         :param reason: What the terminal is waiting on, e.g. ``"Bash command: ls"``,
             or ``None`` when the edge says it isn't waiting.
         """
-        if reason in _NOT_A_PROMPT:
+        if not _is_prompt(reason):
             reason = None
         key = (current_workspace_id(), session_id)
         with self._lock:
@@ -91,22 +102,38 @@ class TerminalPromptTracker:
             if not reason:
                 return
             prompt = _Prompt(
-                reason=reason, elicitation_id=f"elicit_terminal_{secrets.token_hex(12)}"
+                reason=reason, elicitation_id=f"{TERMINAL_PROMPT_ID_PREFIX}{secrets.token_hex(12)}"
             )
-            # Off the event loop, a thread timer has no request context: run it in this one.
-            context = contextvars.copy_context()
-            prompt.timer = self.timer_factory(
-                self.grace_s, lambda: context.run(self._publish, key, prompt)
-            )
+            self._schedule(key, prompt)
             self._prompts[key] = prompt
+
+    def relinquish(self, session_id: str) -> None:
+        """
+        Drop a session's prompt once another replica owns it, so this one can't publish it.
+
+        :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        """
+        key = (current_workspace_id(), session_id)
+        with self._lock:
+            current = self._prompts.pop(key, None)
+            if current is not None:
+                self._clear(session_id, current)
+
+    def _schedule(self, key: tuple[int, str], prompt: _Prompt) -> None:
+        # Off the event loop, a thread timer has no request context: run it in this one.
+        context = contextvars.copy_context()
+        prompt.timer = self.timer_factory(
+            self.grace_s, lambda: context.run(self._publish, key, prompt)
+        )
 
     def _publish(self, key: tuple[int, str], prompt: _Prompt) -> None:
         session_id = key[1]
         with self._lock:
             if self._prompts.get(key) is not prompt:
                 return
-            # A card from the harness itself already asks the same question.
+            # Another card is pending, perhaps the harness's own: look again later.
             if pending_elicitations.count_for(session_id):
+                self._schedule(key, prompt)
                 return
             params = ElicitationRequestParams(
                 mode="form",

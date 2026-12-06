@@ -2928,6 +2928,15 @@ async def _resolve_elicitation(
     # matches, no resolved event published) rather than 500-ing the
     # client — the runner forward still fires so the runner can reject.
     elicitation_id = data.get("elicitation_id", "")
+    from omnigent.server.terminal_prompts import is_terminal_prompt_id
+
+    # Only answering the dialog in the terminal ends such a prompt; a verdict here
+    # would clear it while the agent still waits, and a decline could stop its turn.
+    if isinstance(elicitation_id, str) and is_terminal_prompt_id(elicitation_id):
+        raise OmnigentError(
+            "This question is answered in the agent's terminal. Open the terminal to answer it.",
+            code=ErrorCode.CONFLICT,
+        )
     content = data.get("content")
     if (
         isinstance(elicitation_id, str)
@@ -10164,6 +10173,10 @@ def _relinquish_session_live_state(session_id: str) -> None:
     _session_active_response_cache.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
+    from omnigent.server.terminal_prompts import terminal_prompts
+
+    # The new owner tracks the session's terminal prompt; this replica mustn't publish it.
+    terminal_prompts.relinquish(session_id)
 
 
 def _runner_stamp_is_live_elsewhere(

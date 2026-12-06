@@ -185,15 +185,19 @@ class ElicitationController:
             )
             return
         if not request.is_supported:
-            await self._post_reply(
-                client,
-                key,
-                (
+            link = self._approve_link(request.session_id, request.elicitation_id)
+            if request.terminal_prompt:
+                waiting_on = f" ({request.content_preview})" if request.content_preview else ""
+                text = (
+                    f":computer: The agent is waiting for an answer in its terminal{waiting_on}. "
+                    f"Open the session to answer it there:\n{link}"
+                )
+            else:
+                text = (
                     ":link: Omnigent needs input I can't collect here "
-                    f"({request.message}). Open the session to respond:\n"
-                    f"{self._approve_link(request.session_id, request.elicitation_id)}"
-                ),
-            )
+                    f"({request.message}). Open the session to respond:\n{link}"
+                )
+            await self._post_reply(client, key, text)
             self._logger.info(
                 "Unsupported elicitation surfaced as web link thread=%s elicitation_id=%s mode=%s",
                 key.display(),

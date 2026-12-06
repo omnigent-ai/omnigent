@@ -90,6 +90,22 @@ _JsonMapping: TypeAlias = Mapping[str, object]
 PolicyEvaluator = Callable[[_JsonMapping], Awaitable[_JsonMapping | None]]
 
 
+def provider_retry_label(attempt: int | None, message: str | None) -> str:
+    """
+    The ``blocked_on`` text for a provider retry, e.g. ``"Retrying (attempt 2): rate limited"``.
+
+    The server recognises this shape and doesn't show it as a prompt to answer.
+
+    :param attempt: The retry attempt, or ``None`` when unknown.
+    :param message: The provider's reason, or ``None``.
+    :returns: The label, cut to the ``blocked_on`` limit.
+    """
+    label = f"Retrying (attempt {attempt})" if attempt else "Retrying"
+    if message:
+        label = f"{label}: {message}"
+    return label[:_MAX_BLOCKED_ON_CHARS]
+
+
 @dataclass
 class OpenCodeForwarderState:
     """
@@ -1306,10 +1322,7 @@ class OpenCodeNativeForwarder:
         self, turn: _SessionTurn, attempt: int | None, message: str | None
     ) -> None:
         """Show a provider retry on the running edge (``blocked_on``), deduped."""
-        label = f"Retrying (attempt {attempt})" if attempt else "Retrying"
-        if message:
-            label = f"{label}: {message}"
-        label = label[:_MAX_BLOCKED_ON_CHARS]
+        label = provider_retry_label(attempt, message)
         if label == turn.retry_label:
             return
         turn.retry_label = label

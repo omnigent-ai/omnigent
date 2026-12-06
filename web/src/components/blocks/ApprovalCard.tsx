@@ -774,9 +774,12 @@ export function ApprovalCard({
   const requesterLine = requester ? <SubagentRequesterLine {...requester} /> : null;
 
   if (status === "pending" && terminalPrompt) {
-    // Mirrored from another session, the button would open the wrong terminal.
+    // The toggle opens the root session's terminal, so a mirrored or scoped child's card
+    // (a sub-agent tab) gets no button rather than one that opens the wrong terminal.
     const openTerminal =
-      terminalFirst?.isTerminalFirst && !requester ? () => terminalFirst.setView("terminal") : null;
+      terminalFirst?.isTerminalFirst && !requester && !scopedConversationId
+        ? () => terminalFirst.setView("terminal")
+        : null;
     return (
       <Alert
         data-testid="approval-card"

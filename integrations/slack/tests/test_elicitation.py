@@ -126,3 +126,34 @@ async def test_finish_pending_no_redecline_when_verdict_delivered() -> None:
     await controller.finish_pending(omnigent, _turn(), state)  # type: ignore[arg-type]
 
     assert omnigent.resolve_calls == []
+
+
+async def test_a_terminal_prompt_links_to_the_session_and_never_posts_a_verdict() -> None:
+    replies: list[str] = []
+
+    async def _post_reply(client: Any, key: ThreadKey, text: str) -> None:
+        replies.append(text)
+
+    controller = ElicitationController(
+        ElicitationCoordinator(),
+        server_url="http://omnigent.test",
+        post_reply=_post_reply,
+        logger=logging.getLogger("test.elicitation"),
+    )
+    omnigent = _RecordingOmnigent()
+    state = ElicitationTurnState()
+    request = ElicitationRequest(
+        elicitation_id="elicit_terminal_1",
+        message="The agent is waiting for an answer in its terminal",
+        session_id="conv_1",
+        content_preview="Hook PreToolUse:Bash requires confirmation",
+        terminal_prompt=True,
+    )
+    # No card is posted (the fake Slack client has no chat_postMessage) and no
+    # waiter is registered, so nothing can time out into a decline.
+    await controller.start(omnigent, _turn(), request, state)  # type: ignore[arg-type]
+    assert len(replies) == 1
+    assert "waiting for an answer in its terminal" in replies[0]
+    assert "Hook PreToolUse:Bash requires confirmation" in replies[0]
+    assert "http://omnigent.test" in replies[0]
+    assert state.pending == {} and omnigent.resolve_calls == []

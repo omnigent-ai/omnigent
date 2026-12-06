@@ -456,10 +456,10 @@ def _reset_elicitation_state() -> Iterator[None]:
     to everything else.
     """
     yield
+    # First, so no terminal-prompt timer publishes into the index cleared next.
+    terminal_prompts.reset_for_tests()
     pending_elicitations.reset_for_tests()
     _elicitation_registry.reset_for_tests()
-    # Terminal prompts wait out a grace before publishing into the index above.
-    terminal_prompts.reset_for_tests()
     # Presence is likewise module-global (keyed by conversation/user)
     # with pending leave-grace timers that would fire into later tests.
     presence.reset_for_tests()
