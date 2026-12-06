@@ -18,6 +18,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlusIcon,
+  RotateCwIcon,
   ShareIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -41,6 +42,7 @@ export const SESSION_COMMAND_ICONS: Record<SessionCommandId, LucideIcon> = {
   // The row menu's Nests submenu.
   "move-to-nest": ListChevronsUpDownIcon,
   stop: CircleStopIcon,
+  restart: RotateCwIcon,
   archive: ArchiveIcon,
   unarchive: ArchiveRestoreIcon,
   delete: Trash2Icon,

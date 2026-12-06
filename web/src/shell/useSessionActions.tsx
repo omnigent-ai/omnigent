@@ -1,6 +1,7 @@
 // The session row actions that open a dialog or run in the background (share,
-// fork, automation, stop, archive, delete, leave), shared by the sidebar row and
-// the project board's cards so both menus confirm and act the same way.
+// fork, automation, stop, restart, archive, delete, leave), shared by the
+// sidebar row and the project board's cards so both menus confirm and act the
+// same way.
 
 import {
   createContext,
@@ -29,6 +30,7 @@ import {
   type Conversation,
   useArchiveConversation,
   useLeaveSession,
+  useRestartSession,
   useStopAndDeleteConversation,
   useStopSession,
 } from "@/hooks/useConversations";
@@ -65,6 +67,8 @@ export interface SessionActions {
   /** Archives, after the worktree prompt, or unarchives an archived session. */
   runArchive: () => void;
   runUnarchive: () => void;
+  /** Opens the restart confirmation for a running session. */
+  setRestartOpen: (open: boolean) => void;
   /** The dialogs these actions open; render them next to the menu. */
   dialogs: ReactNode;
 }
@@ -81,8 +85,8 @@ export interface SessionActions {
  * :param componentIdPrefix: Analytics prefix for the confirm buttons, e.g.
  *     ``"sidebar.conversation"``.
  * :param reportsAfterUnmount: Whether a Leave or Stop still reports how it went once the
- *     caller has unmounted, as ⌘K's action host needs: it can be replaced before they settle.
- *     A Leave then reads the open session from ``OpenSessionPublisher``, so mount it too.
+ *     caller has unmounted, as ⌘K's action host needs. A Leave then reads the open
+ *     session from ``OpenSessionPublisher``, so mount it too. Restart always reports.
  */
 export function useSessionActions({
   conversation,
@@ -111,8 +115,12 @@ export function useSessionActions({
   // the server stops the session itself once the archived flag commits, so a
   // hidden session never keeps a runner alive.
   const stopSession = useStopSession();
+  // The user-facing "Restart session" action: stop, then relaunch the runner
+  // fresh (the server's own recovery path), so it re-reads its configuration.
+  const restartSession = useRestartSession();
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [stopOpen, setStopOpen] = useState(false);
+  const [restartOpen, setRestartOpen] = useState(false);
   // Opt-in "delete local branch" checkbox (worktree sessions only).
   const [deleteBranch, setDeleteBranch] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
@@ -231,6 +239,17 @@ export function useSessionActions({
       },
       reportFailure,
     );
+  }
+
+  function confirmRestart() {
+    setRestartOpen(false);
+    const reportFailure = (err: unknown) => {
+      const detail = err instanceof Error && err.message ? `: ${err.message}` : "";
+      showToast(`Couldn't restart the session${detail}`);
+    };
+    // The stop re-flows grouped sidebars and moves kanban cards, so the report
+    // must survive this row unmounting — per-call mutate callbacks wouldn't.
+    restartSession.mutateAsync(conversation.id).catch(reportFailure);
   }
 
   const dialogs = (
@@ -434,6 +453,41 @@ export function useSessionActions({
           </DialogContent>
         )}
       </Dialog>
+      <Dialog open={restartOpen} onOpenChange={setRestartOpen}>
+        {restartOpen && (
+          <DialogContent
+            // Keep dialog clicks off the surrounding Link (same defensive
+            // handling as the delete dialog above).
+            onClick={(e) => e.stopPropagation()}
+          >
+            <DialogHeader>
+              <DialogTitle>Restart session?</DialogTitle>
+              <DialogDescription>
+                This terminates the running session for <span className="font-medium">{label}</span>
+                {conversation.host_id
+                  ? " and stops its runner, including side chats running on it."
+                  : "."}{" "}
+                It relaunches fresh, picking up configuration changes such as updated MCP servers.
+                Conversation histories are kept.
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button type="button" variant="ghost" onClick={() => setRestartOpen(false)}>
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                data-testid="restart-session-confirm"
+                onClick={confirmRestart}
+                componentId={`${componentIdPrefix}.restart`}
+              >
+                Restart session
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        )}
+      </Dialog>
     </>
   );
 
@@ -442,6 +496,7 @@ export function useSessionActions({
     setForkOpen,
     setAutomationOpen,
     setStopOpen,
+    setRestartOpen,
     setDeleteOpen,
     setLeaveOpen,
     runArchive,
