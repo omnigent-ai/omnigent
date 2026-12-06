@@ -477,6 +477,7 @@ async def test_host_tunnel_failed_heartbeat_still_times_out_silent_host(
     wall_clock_step: float,
 ) -> None:
     import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.runner.transports.ws_tunnel import diagnostics
     from omnigent.server import host_registry
 
     monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
@@ -484,21 +485,45 @@ async def test_host_tunnel_failed_heartbeat_still_times_out_silent_host(
     caplog.set_level(logging.INFO, logger=tunnel_mod.__name__)
     app, registry, store = host_app
 
+    loop = asyncio.get_running_loop()
+    heartbeat_failed = asyncio.Event()
+
     def fail_heartbeat(_host_id: str) -> None:
+        loop.call_soon_threadsafe(heartbeat_failed.set)
         raise RuntimeError("temporary store failure")
 
     monkeypatch.setattr(store, "heartbeat", fail_heartbeat)
-    comm = await _connect_route(app, _TUNNEL_PATH)
-    await _send_hello_and_wait(comm, registry, connection_id="host-silent")
+    # Freeze the clock so the silence starts after one ping and the failed heartbeat,
+    # however slowly the test runs.
+    monotonic_now = time.monotonic()
+    wall_clock_offset = 0.0
     shifted_clock = SimpleNamespace(
-        time=lambda: time.time() + wall_clock_step, monotonic=time.monotonic
+        time=lambda: time.time() + wall_clock_offset, monotonic=lambda: monotonic_now
     )
     monkeypatch.setattr(tunnel_mod, "time", shifted_clock)
     monkeypatch.setattr(host_registry, "time", shifted_clock)
+    # This case models a responsive local loop. Separate diagnostics tests cover local stalls.
+    monkeypatch.setattr(diagnostics, "_SAMPLE_INTERVAL_S", float("inf"))
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="host-silent")
+    wall_clock_offset = wall_clock_step
+    silence_started = False
     try:
+        # This wait only catches a hang while the simulated silence closes the connection.
         async with asyncio.timeout(budget(2.0)):
             while True:
                 message = await comm.receive_output(timeout=budget(2.0))
+                if (
+                    not silence_started
+                    and message["type"] == "websocket.send"
+                    and isinstance(decode_frame(message["text"]), PingFrame)
+                ):
+                    # Start the silence only after the heartbeat write has failed.
+                    await heartbeat_failed.wait()
+                    monotonic_now += (
+                        tunnel_mod.PING_INTERVAL_S * tunnel_mod.PING_MISS_THRESHOLD + 0.001
+                    )
+                    silence_started = True
                 if message["type"] == "websocket.close":
                     assert message["code"] == 4003
                     assert message["reason"] == "ping timeout"
@@ -773,6 +798,19 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
         monkeypatch.setattr(
             host_tunnel, "_DISCONNECT_CLEANUP_TIMEOUT_S", budget(0.5), raising=False
         )
+    else:
+        # The blocked cases check deadlines. These cases let shielded cleanup finish,
+        # while the outer wait still catches a hang.
+        def untimed_cleanup(_delay: float, *, shield: bool = False) -> anyio.CancelScope:
+            return anyio.move_on_after(None, shield=shield)
+
+        # host_tunnel.py uses AnyIO only for its three disconnect cleanup scopes,
+        # so this replacement affects only those scopes.
+        monkeypatch.setattr(
+            host_tunnel,
+            "anyio",
+            SimpleNamespace(**(vars(anyio) | {"move_on_after": untimed_cleanup})),
+        )
     if offline_result == "blocked":
         # Reconnects within one timestamp tick still need protection from a stale write.
         frozen_time = now_epoch()
@@ -826,8 +864,9 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
         else:
             # ASGI middleware can keep cancelling at every await during teardown.
             cancel_scopes[0].cancel()
+        # This wait catches a hang even when the cleanup scopes have no deadline.
         done, _ = await asyncio.wait({comm.future}, timeout=budget(2.0))
-        assert done
+        assert done, "Host tunnel cleanup did not finish within the outer wait"
         if cancellation == "task":
             with pytest.raises(asyncio.CancelledError):
                 comm.future.result()
@@ -1015,9 +1054,14 @@ async def test_registry_failure_marks_persisted_host_offline(
         raise RuntimeError("registry unavailable")
 
     monkeypatch.setattr(registry, "register", _fail_register)
+    # Wait until the route accepts the socket before queueing the hello frame.
     comm = await _connect_route(app, _TUNNEL_PATH)
     await comm.send_input({"type": "websocket.receive", "text": _make_hello()})
 
+    # This only catches a hang. Registration and cleanup can take several seconds
+    # under heavy load, so the guard allows 20 seconds on CI.
+    await comm.wait(timeout=budget(5.0))
+    # The route has finished, so this wait only catches a missing error frame.
     sent = await comm.receive_output(timeout=budget(1.0))
     error = decode_host_frame(sent["text"])
     assert error == HostConnectionErrorFrame(
@@ -1025,7 +1069,6 @@ async def test_registry_failure_marks_persisted_host_offline(
         error="registry unavailable",
         retryable=True,
     )
-    await _wait_offline(store, _HOST_ID)
     host = store.get_host(_HOST_ID)
     assert host is not None
     assert host.status == "offline"
