@@ -362,3 +362,60 @@ async def test_event_paging_capability_requires_no_factory_queries(
     assert response.status_code == 200
     assert response.json()["factory_ticket_events_newest_first"] is supported
     assert _counted(statements) == []
+
+
+@pytest.mark.asyncio
+async def test_end_stages_and_outcomes_round_trip_and_an_edit_leaving_them_out_keeps_them(
+    server: Any, db_uri: str
+) -> None:
+    """Stage edits preserve terminal outcomes, omitted fields and completion-based listing."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}/factory/stages"
+    names = [("open", "Open"), ("review", "Review"), ("merged", "Merged"), ("dropped", "Dropped")]
+    plain = [{"id": stage_id, "name": name} for stage_id, name in names]
+    ended = [
+        *plain[:2],
+        {**plain[2], "is_complete": True, "outcome": "done"},
+        {**plain[3], "is_complete": True, "outcome": "cancelled"},
+    ]
+    moves = {"in_progress": "open", "done": "merged"}
+    edited = await client.put(url, json={"stages": ended, "moves": moves}, headers=AS_ALICE)
+    assert edited.status_code == 200, edited.text
+    outcomes = [(stage["id"], stage["outcome"]) for stage in edited.json()["stages"]]
+    assert outcomes == [
+        ("open", None),
+        ("review", None),
+        ("merged", "done"),
+        ("dropped", "cancelled"),
+    ]
+    # Fields left out, an older server's positional flags, or null outcomes keep them all.
+    positional = [{**stage, "is_complete": stage["id"] == "dropped"} for stage in plain]
+    nulls = [{**stage, "outcome": None} for stage in ended]
+    for stages in (plain, positional, nulls):
+        kept = await client.put(url, json={"stages": stages}, headers=AS_ALICE)
+        assert kept.status_code == 200, kept.text
+        assert kept.json() == edited.json()
+    view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)).json()
+    assert view["stages"] == edited.json()
+    misplaced = {"stages": [*plain, {"id": "qa", "name": "QA"}]}
+    refused = await client.put(url, json=misplaced, headers=AS_ALICE)
+    assert refused.status_code == 400
+    assert "end stages must come after every active stage" in refused.text
+    # A ticket moved into an end stage reads with when it finished, and lists by it.
+    tickets_url = f"/v1/projects/{project_id}/tickets"
+    filed = await client.post(tickets_url, json={"title": "Ship it"}, headers=AS_ALICE)
+    ticket_id = filed.json()["id"]
+    assert filed.json()["completed_at"] is None
+    await client.patch(
+        f"{tickets_url}/{ticket_id}", json={"stage_id": "dropped"}, headers=AS_ALICE
+    )
+    read = (await client.get(f"{tickets_url}/{ticket_id}", headers=AS_ALICE)).json()
+    assert isinstance(read["completed_at"], int)
+    since = read["completed_at"]
+    listed = await client.get(tickets_url, params={"completed_since": since}, headers=AS_ALICE)
+    assert [(row["id"], row["completed_at"]) for row in listed.json()["data"]] == [
+        (ticket_id, since)
+    ]
+    later = await client.get(tickets_url, params={"completed_since": since + 1}, headers=AS_ALICE)
+    assert later.json()["data"] == []

@@ -30,6 +30,7 @@ SHAREABLE = "/home/alice/board"
 MODES: dict[str, Callable[[], Any]] = {
     "on": lambda: SharingMode.ON,
     "read_only": lambda: SharingMode.READ_ONLY,
+    "restricted_read_only": lambda: SharingMode.RESTRICTED_READ_ONLY,
     "off": lambda: SharingMode.OFF,
 }
 
@@ -162,3 +163,14 @@ async def test_a_deployment_can_lift_the_cap_after_create_app(
     capped = (LEVEL_READ, (LEVEL_READ, [LEVEL_READ]), False)
     uncapped = (LEVEL_READ, (LEVEL_MANAGE, [LEVEL_MANAGE]), True)
     assert observed == [capped, uncapped, capped, capped, uncapped, capped]
+
+
+def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(db_uri: str) -> None:
+    """Restricted mode hides home, root and unknown sessions while preserving project grants."""
+    project, sessions = _project_with_sessions(db_uri, [SHAREABLE, "/home/alice", "/", None])
+    shares = SqlProjectShareProvider(db_uri)
+    restricted = _policy(db_uri, shares, MODES["restricted_read_only"])
+    read_only = _policy(db_uri, shares, MODES["read_only"])
+    assert restricted.session_levels(BOB, sessions) == {sessions[0]: LEVEL_READ}
+    assert read_only.session_levels(BOB, sessions) == dict.fromkeys(sessions, LEVEL_READ)
+    assert _granted(restricted, project, LEVEL_READ)
