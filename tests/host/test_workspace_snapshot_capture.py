@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.host.workspace_git import snapshot_capture, snapshot_store
-from omnigent.host.workspace_git.runner import Deadline, GitRepository
+from omnigent.host.workspace_git.runner import Deadline, GitError, GitProblem, GitRepository
 from omnigent.host.workspace_git.snapshot_capture import (
     SNAPSHOT_REF,
     HeadMoved,
@@ -282,3 +282,94 @@ async def test_a_snapshot_whose_objects_went_missing_is_captured_again(
     assert snapshots.capturing(checkout)
     await poll_until_async(lambda: not snapshots.capturing(checkout), timeout_s=30)
     await asyncio.sleep(0)
+
+
+async def _settled(snapshots: WorkingCopySnapshots, checkout: GitRepository, root: Path) -> None:
+    """Ask for the snapshot and wait for the capture that starts."""
+    snapshots.latest(checkout, root)
+    await poll_until_async(lambda: not snapshots.capturing(checkout), timeout_s=30)
+
+
+async def _published_ref(snapshots: WorkingCopySnapshots, checkout: GitRepository) -> str:
+    store = snapshots.store_for(checkout)
+    assert store is not None
+    ref = await store.run(["rev-parse", SNAPSHOT_REF], deadline=Deadline(10))
+    return ref.decode().strip()
+
+
+async def test_a_store_made_again_after_it_changed_publishes_the_next_snapshot(
+    stores: SnapshotStores, tmp_path: Path
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    checkout = await GitRepository.discover(root, Deadline(10))
+    assert checkout is not None
+    clock = [1000.0]
+    snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
+    await _settled(snapshots, checkout, root)
+    first = snapshots.published(checkout)
+    assert first is not None and first.commit is not None
+    store_path = stores.path_for(checkout.top_level)
+    with (store_path / "config").open("a") as config:
+        config.write("[core]\n\tfsmonitor = true\n")
+
+    assert snapshots.store_for(checkout) is None  # nothing is read from the changed store
+    (root / "a.txt").write_text("edited again\n")
+    await _settled(snapshots, checkout, root)
+
+    second = snapshots.published(checkout)
+    assert second is not None and second.commit not in (None, first.commit)
+    assert snapshots._checkouts[checkout.top_level].failures == 0
+    assert await _published_ref(snapshots, checkout) == second.commit
+
+
+async def test_a_store_made_again_past_its_object_cap_publishes_the_next_snapshot(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    checkout = await GitRepository.discover(root, Deadline(10))
+    assert checkout is not None
+    clock = [1000.0]
+    snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
+    await _settled(snapshots, checkout, root)
+    first = snapshots.published(checkout)
+    assert first is not None
+    monkeypatch.setattr(snapshot_store, "MAX_STORE_OBJECT_BYTES", 0)
+    (root / "a.txt").write_text("edited again\n")
+    snapshots.mark_stale(checkout)  # due now; the store is made again by the cap
+
+    await _settled(snapshots, checkout, root)
+
+    second = snapshots.published(checkout)
+    assert second is not None and second.commit not in (None, first.commit)
+    assert snapshots._checkouts[checkout.top_level].failures == 0
+    assert await _published_ref(snapshots, checkout) == second.commit
+
+
+async def test_a_store_forgotten_after_a_missing_object_drops_its_snapshot_then_captures_again(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    checkout = await GitRepository.discover(root, Deadline(10))
+    assert checkout is not None
+    clock = [1000.0]
+    snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
+    await _settled(snapshots, checkout, root)
+    real_capture = snapshot_capture.capture
+
+    async def missing_object(*_args: object, **_kwargs: object) -> None:
+        raise GitError(GitProblem.MISSING_OBJECT)
+
+    monkeypatch.setattr(snapshot_capture, "capture", missing_object)
+    snapshots.mark_stale(checkout)
+    await _settled(snapshots, checkout, root)
+
+    assert snapshots.published(checkout) is None and snapshots.store_for(checkout) is None
+    monkeypatch.setattr(snapshot_capture, "capture", real_capture)
+    clock[0] += snapshot_capture.REFRESH_AFTER_S
+    await _settled(snapshots, checkout, root)
+    latest = snapshots.published(checkout)
+    assert latest is not None and latest.commit is not None
+    assert await _published_ref(snapshots, checkout) == latest.commit

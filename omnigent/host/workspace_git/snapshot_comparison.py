@@ -38,8 +38,9 @@ async def snapshot_changes(
     manager = snapshots.working_copy_snapshots()
     if manager is None:
         return None
-    latest = manager.latest(repository, workspace)
+    # The store's check first, so a store found changed is captured again right away.
     store = manager.store_for(repository)
+    latest = manager.latest(repository, workspace)
     message = SnapshotMessage(capturing=manager.capturing(repository))
     reader, head = repository, base.head
     if latest is not None and latest.head == base.head:

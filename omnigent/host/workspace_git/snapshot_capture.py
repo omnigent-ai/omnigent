@@ -22,7 +22,11 @@ from pathlib import Path
 
 from omnigent.host.workspace_git import snapshot_store
 from omnigent.host.workspace_git.runner import Deadline, GitError, GitProblem, GitRepository
-from omnigent.host.workspace_git.snapshot_store import SnapshotStores, StoreUnavailable
+from omnigent.host.workspace_git.snapshot_store import (
+    SnapshotStore,
+    SnapshotStores,
+    StoreUnavailable,
+)
 from omnigent.runner.environment_filesystem import lstat_beneath
 
 _logger = logging.getLogger(__name__)
@@ -211,15 +215,26 @@ async def publish(
     previous: WorkingCopySnapshot | None,
     deadline: Deadline,
 ) -> None:
-    """Point the store's ref at the snapshot, then prune what earlier captures left."""
+    """Point the store's ref at the snapshot, then prune what earlier captures left.
+
+    The ref's old value is read from the store itself, so a store made again since
+    ``previous`` was published starts from no ref instead of failing every swap.
+    """
+    current = await store.run_unchecked(
+        ["rev-parse", "--verify", "-q", "--end-of-options", SNAPSHOT_REF],
+        deadline=deadline,
+        background=True,
+    )
+    old = current.stdout.decode().strip() if current.success else ""
     if snapshot.commit is not None:
-        old = previous.commit if previous is not None and previous.commit else _ZERO_OBJECT
         await store.run(
-            ["update-ref", SNAPSHOT_REF, snapshot.commit, old], deadline=deadline, background=True
+            ["update-ref", SNAPSHOT_REF, snapshot.commit, old or _ZERO_OBJECT],
+            deadline=deadline,
+            background=True,
         )
-    elif previous is not None and previous.commit:
+    elif old:
         await store.run(
-            ["update-ref", "-d", SNAPSHOT_REF, previous.commit], deadline=deadline, background=True
+            ["update-ref", "-d", SNAPSHOT_REF, old], deadline=deadline, background=True
         )
     if previous is not None:
         await store.run(
@@ -240,6 +255,13 @@ class _Checkout:
     failures: int = 0
     retry_after: float = 0.0  # after a failed capture, none starts before this
     store: GitRepository | None = field(default=None, repr=False)
+    # The store the snapshot lives in; when it's made again, the snapshot is gone with it.
+    store_record: SnapshotStore | None = field(default=None, repr=False)
+
+    def drop_snapshot(self) -> None:
+        self.snapshot = None
+        self.store = None
+        self.store_record = None
 
 
 class WorkingCopySnapshots:
@@ -278,9 +300,18 @@ class WorkingCopySnapshots:
         return state is not None and state.capturing is not None and not state.capturing.done()
 
     def store_for(self, checkout: GitRepository) -> GitRepository | None:
-        """The store a published snapshot of ``checkout`` lives in."""
+        """The store a published snapshot of ``checkout`` lives in, while it passes its check.
+
+        A store changed, or removed to make room for another, serves nothing until the next
+        capture makes it again.
+        """
         state = self._checkouts.get(checkout.top_level)
-        return state.store if state is not None else None
+        if state is None or state.store is None or state.store_record is None:
+            return None
+        if not state.store_record.intact():
+            state.stale = True
+            return None
+        return state.store
 
     def mark_stale(self, checkout: GitRepository) -> None:
         """An object the snapshot needs is gone, e.g. after a gc: capture again."""
@@ -306,6 +337,9 @@ class WorkingCopySnapshots:
             deadline = Deadline(CAPTURE_BUDGET_S)
             try:
                 store = await self._stores.store_for(checkout, workspace, deadline)
+                if store is not state.store_record:
+                    state.drop_snapshot()  # made again: the old snapshot's objects are gone
+                    state.store_record = store
                 repository = await GitRepository.for_store(
                     checkout, store.path, store.index, deadline
                 )
@@ -323,6 +357,7 @@ class WorkingCopySnapshots:
                 _logger.info("Working-copy capture failed: %s", type(exc).__name__)
                 if isinstance(exc, GitError) and snapshot_store.is_missing_object_error(exc):
                     self._stores.forget(checkout.top_level)
+                    state.drop_snapshot()
                 # The last snapshot stays; the next capture waits a refresh interval.
                 state.retry_after = self._clock() + REFRESH_AFTER_S
             if not state.again:
