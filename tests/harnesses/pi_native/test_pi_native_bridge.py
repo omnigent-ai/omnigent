@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.harnesses.pi_native import bridge as pi_native_bridge
+from tests._helpers.owner_claims import claimed_pid, owner_claim_text
 
 
 def _inbox_files(bridge_dir: Path) -> list[str]:
@@ -430,7 +431,7 @@ def test_prepare_bridge_dir_writes_owner_pid_marker(
 
     bridge_dir = prepare_bridge_dir("conv_owner_marker")
 
-    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert claimed_pid(bridge_dir) == os.getpid()
 
 
 def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
@@ -453,13 +454,13 @@ def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
     dead_dir = root / "deadowner"
     dead_dir.mkdir()
     marker = dead_dir / "owner.pid"
-    marker.write_text(str(dead.pid), encoding="utf-8")
+    marker.write_text(owner_claim_text(dead.pid), encoding="utf-8")
     expired = pi_native_bridge.time.time() - pi_native_bridge._ORPHAN_RETENTION_SECONDS - 1
     os.utime(marker, (expired, expired))
 
     live_dir = root / "liveowner"
     live_dir.mkdir()
-    (live_dir / "owner.pid").write_text(str(os.getpid()), encoding="utf-8")
+    (live_dir / "owner.pid").write_text(owner_claim_text(os.getpid()), encoding="utf-8")
 
     unmarked_dir = root / "unmarked"
     unmarked_dir.mkdir()
@@ -491,7 +492,7 @@ def test_prune_uses_latest_pi_session_activity(
     sessions.mkdir(parents=True)
     marker = bridge / "owner.pid"
     if recent_marker is not None:
-        marker.write_text("999999")
+        marker.write_text(owner_claim_text(999999), encoding="utf-8")
     native_session = sessions / "session.jsonl"
     native_session.write_text('{"type":"message","message":{"usage":{"totalTokens":800000}}}\n')
     monkeypatch.setattr(pi_native_bridge, "_BRIDGE_ROOT", root)
@@ -519,7 +520,7 @@ def test_prune_retains_pi_session_on_scan_failure(
     bridge = root / "session"
     bridge.mkdir(parents=True)
     marker = bridge / "owner.pid"
-    marker.write_text("999999")
+    marker.write_text(owner_claim_text(999999), encoding="utf-8")
     # An unreadable or malformed sessions directory must not cost native history.
     (bridge / "sessions").write_text("not a directory")
     monkeypatch.setattr(pi_native_bridge, "_BRIDGE_ROOT", root)

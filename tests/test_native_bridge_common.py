@@ -12,14 +12,31 @@ from types import SimpleNamespace
 import pytest
 
 from omnigent.inner.native_attachments import attachment_cache_dir, materialize_attachment
-from omnigent.native import native_bridge_common
+from omnigent.native import native_bridge_common, owner_claim
+from tests._helpers.owner_claims import owner_claim_text
+
+
+def _claim(
+    bridge_dir: Path, pid: int, *, pid_ns: str | None = None, boot_id: str | None = None
+) -> None:
+    (bridge_dir / native_bridge_common.OWNER_PID_FILENAME).write_text(
+        owner_claim_text(pid, pid_ns=pid_ns, boot_id=boot_id), encoding="utf-8"
+    )
+
+
+def _dead_pid() -> int:
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    return dead.pid
 
 
 def test_write_owner_pid_marker_records_current_pid(tmp_path: Path) -> None:
-    """The marker names the process that prepared the dir (owner-pid invariant)."""
+    """The claim names the process that prepared the dir, with its namespace and boot."""
     native_bridge_common.write_owner_pid_marker(tmp_path)
-    marker = tmp_path / native_bridge_common.OWNER_PID_FILENAME
-    assert marker.read_text(encoding="utf-8").strip() == str(os.getpid())
+    claim = owner_claim.read_owner_claim(tmp_path)
+    assert claim is not None
+    assert (claim.pid, claim.pid_ns) == (os.getpid(), owner_claim.current_pid_namespace())
+    assert claim.boot_id == owner_claim.current_boot_id()
 
 
 def test_write_owner_pid_marker_swallows_missing_dir(tmp_path: Path) -> None:
@@ -33,19 +50,13 @@ def test_prune_removes_dead_keeps_live_and_unmarked(tmp_path: Path) -> None:
     root = tmp_path / "bridge-root"
     root.mkdir()
 
-    dead = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead.wait()
     dead_dir = root / "deadowner"
     dead_dir.mkdir()
-    (dead_dir / native_bridge_common.OWNER_PID_FILENAME).write_text(
-        str(dead.pid), encoding="utf-8"
-    )
+    _claim(dead_dir, _dead_pid())
 
     live_dir = root / "liveowner"
     live_dir.mkdir()
-    (live_dir / native_bridge_common.OWNER_PID_FILENAME).write_text(
-        str(os.getpid()), encoding="utf-8"
-    )
+    _claim(live_dir, os.getpid())
 
     unmarked_dir = root / "unmarked"
     unmarked_dir.mkdir()
@@ -83,6 +94,36 @@ def test_prune_ignores_non_dir_entries_and_bad_markers(tmp_path: Path) -> None:
     assert bad.exists()
 
 
+@pytest.mark.parametrize(
+    ("pid_ns", "boot_id", "legacy", "pruned"),
+    [
+        # A dead owner proven dead here: the only case that is reaped.
+        (None, None, False, True),
+        # From a sandbox with its own PID namespace every host process looks gone.
+        ("pid:[1]", None, False, False),
+        # A different boot can be another live kernel sharing the filesystem.
+        (None, "another-boot", False, False),
+        # An integer-only marker can't say where its owner ran.
+        (None, None, True, False),
+    ],
+)
+def test_prune_reaps_only_an_owner_proven_dead_in_its_own_namespace_and_boot(
+    tmp_path: Path, pid_ns: str | None, boot_id: str | None, legacy: bool, pruned: bool
+) -> None:
+    """Live sessions' bridges survive a sweep that can't see their runners."""
+    root = tmp_path / "bridge-root"
+    bridge_dir = root / "session"
+    bridge_dir.mkdir(parents=True)
+    pid = _dead_pid()
+    if legacy:
+        (bridge_dir / native_bridge_common.OWNER_PID_FILENAME).write_text(str(pid))
+    else:
+        _claim(bridge_dir, pid, pid_ns=pid_ns, boot_id=boot_id)
+
+    assert native_bridge_common.prune_orphaned_dirs(root) == int(pruned)
+    assert bridge_dir.exists() is not pruned
+
+
 def test_prune_missing_root_returns_zero(tmp_path: Path) -> None:
     """A never-created bridge root is a no-op, not an error."""
     assert native_bridge_common.prune_orphaned_dirs(tmp_path / "never-created") == 0
@@ -98,9 +139,7 @@ def test_prune_retains_entry_when_eligibility_check_fails(
     eligible_dir = root / "eligible"
     for bridge_dir in (failing_dir, eligible_dir):
         bridge_dir.mkdir(parents=True)
-        (bridge_dir / native_bridge_common.OWNER_PID_FILENAME).write_text(
-            "999999", encoding="utf-8"
-        )
+        _claim(bridge_dir, 999999)
     monkeypatch.setattr("omnigent.inner.terminal._process_alive", lambda _pid: False)
 
     def _should_prune(bridge_dir: Path) -> bool:
@@ -121,12 +160,11 @@ def test_prune_retains_entry_reclaimed_during_eligibility_check(
     root = tmp_path / "bridge-root"
     bridge_dir = root / "reclaimed"
     bridge_dir.mkdir(parents=True)
-    marker = bridge_dir / native_bridge_common.OWNER_PID_FILENAME
-    marker.write_text("999999", encoding="utf-8")
+    _claim(bridge_dir, 999999)
     monkeypatch.setattr("omnigent.inner.terminal._process_alive", lambda _pid: False)
 
     def _reclaim(_bridge_dir: Path) -> bool:
-        marker.write_text(str(os.getpid()), encoding="utf-8")
+        _claim(bridge_dir, os.getpid())
         return True
 
     assert native_bridge_common.prune_orphaned_dirs(root, should_prune=_reclaim) == 0

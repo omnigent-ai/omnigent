@@ -283,6 +283,8 @@ _TERMINAL_ENV_HEADERS = (
     (TERMINAL_LAUNCH_SESSION_ID_ENV, "X-Omnigent-Terminal-Launch-Session-Id"),
 )
 _TMUX_FILE = "tmux.json"
+# How often a running session's relay checks that its bridge dir still exists.
+_BRIDGE_KEEPER_INTERVAL_S = 2.0
 # Written into the pane's private dir just before Omnigent kills the pane, so the
 # runner reads the exit as Omnigent's own close rather than the terminal dying.
 _EXPECTED_CLOSE_FILE = "expected_close"
@@ -620,6 +622,14 @@ _TERMINAL_FAILURE_TAIL_LINES = 12
 _TERMINAL_FAILURE_TAIL_CHARS = 800
 _TERMINAL_FAILURE_TAIL_PREFIX = " Last terminal output:\n"
 _INVOCATION_SETTINGS_FILE = "claude-settings.json"
+# Written once per launch; a running session's relay rebuilds them if the bridge dir is deleted.
+_KEPT_LAUNCH_FILES = (
+    _CONFIG_FILE,
+    _SERVER_FILE,
+    _PERMISSION_HOOK_FILE,
+    _INVOCATION_SETTINGS_FILE,
+    _TMUX_FILE,
+)
 
 ToolExecutor = Callable[[str, _JsonObject], Awaitable[object]]
 
@@ -1511,6 +1521,11 @@ class ClaudeNativeToolRelay:
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
         self._closed = closed
+        # What a deleted bridge dir is rebuilt from: the launch files last seen there.
+        self._keeper_lock = threading.Lock()
+        self._kept_files: dict[str, tuple[tuple[int, int], str]] = {}
+        self._relay_file_stat: tuple[int, int] | None = None
+        self._owns_advertisement = True
 
     def update_tools(self, tools: list[_JsonObject], tool_executor: ToolExecutor) -> None:
         """Refresh tools on the owning event loop without changing cached relay credentials.
@@ -1523,10 +1538,105 @@ class ClaudeNativeToolRelay:
             "tools": _normalize_relay_tool_specs(tools),
             "updated_at": time.time(),
         }
-        _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
-        self._relay_info = relay_info
+        with self._keeper_lock:
+            _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
+            self._relay_info = relay_info
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
+
+    def keep_bridge_dir(self) -> list[str]:
+        """
+        Note this session's launch files, or rebuild the bridge dir if it was deleted.
+
+        A cleanup can delete a live session's whole bridge dir, which cuts its hooks
+        and Omnigent tools off until the next launch. Only a missing dir is rebuilt:
+        a relaunch into the same dir unlinks single files on purpose, and a newer
+        relay's advertisement ends this relay's keeping.
+
+        :returns: The file names written back, empty when nothing was missing.
+        """
+        with self._keeper_lock:
+            if not self._owns_advertisement:
+                return []
+            if self._bridge_dir.is_dir():
+                self._note_launch_files()
+                return []
+            relay_info = dict(self._relay_info)
+            kept = {name: text for name, (_, text) in self._kept_files.items()}
+        _ensure_secure_dir(self._bridge_dir.parent)
+        with native_bridge_common.bridge_dir_preparation_lock(self._bridge_dir):
+            # A launch that prepared the dir meanwhile owns it.
+            if self._bridge_dir.is_dir():
+                return []
+            _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
+            _write_private_file(
+                self._bridge_dir / _TOOL_RELAY_ENV_FILE,
+                _relay_env_text(self._advertised_url, str(relay_info.get("token") or "")),
+            )
+            for name, text in kept.items():
+                _write_private_file(self._bridge_dir / name, text)
+            native_bridge_common.write_owner_pid_marker(self._bridge_dir)
+        return [_TOOL_RELAY_FILE, _TOOL_RELAY_ENV_FILE, *kept]
+
+    def _note_launch_files(self) -> None:
+        """Record the launch files present now; one removed from a live dir is forgotten."""
+        try:
+            stat = (self._bridge_dir / _TOOL_RELAY_FILE).stat()
+        except FileNotFoundError:
+            pass
+        else:
+            signature = (stat.st_mtime_ns, stat.st_size)
+            if signature != self._relay_file_stat:
+                self._relay_file_stat = signature
+                url = _read_json_file(self._bridge_dir / _TOOL_RELAY_FILE).get("url")
+                if url is not None and url != self._advertised_url:
+                    # A newer relay for this bridge id advertises here now.
+                    self._owns_advertisement = False
+                    return
+        for name in _KEPT_LAUNCH_FILES:
+            path = self._bridge_dir / name
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                self._kept_files.pop(name, None)
+                continue
+            signature = (stat.st_mtime_ns, stat.st_size)
+            if self._kept_files.get(name, (None, ""))[0] == signature:
+                continue
+            try:
+                self._kept_files[name] = (signature, path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError):
+                continue
+
+    def keep_bridge_dir_until_closed(self) -> None:
+        """Check the bridge dir every few seconds until :meth:`close`."""
+        session_id = self._relay_info.get("session_id")
+        failing = False
+        while not self._closed.wait(_BRIDGE_KEEPER_INTERVAL_S):
+            try:
+                restored = self.keep_bridge_dir()
+            except Exception:
+                # Once per outage: the next attempts would only repeat it.
+                if not failing:
+                    _logger.exception(
+                        "Could not rebuild the deleted Claude bridge dir %s; its hooks and "
+                        "Omnigent tools fail until it is back; session=%s",
+                        self._bridge_dir,
+                        session_id,
+                        extra={"session_id": session_id},
+                    )
+                failing = True
+                continue
+            failing = False
+            if restored:
+                _logger.warning(
+                    "Claude bridge dir %s was deleted while its session ran; rebuilt %s; "
+                    "session=%s",
+                    self._bridge_dir,
+                    ", ".join(restored),
+                    session_id,
+                    extra={"session_id": session_id},
+                )
 
     def close(self) -> None:
         """
@@ -8609,12 +8719,8 @@ def start_tool_relay(
     if session_id is not None:
         relay_info["session_id"] = session_id
     _write_json_file(bridge_dir / _TOOL_RELAY_FILE, relay_info)
-    # token_urlsafe's alphabet is [A-Za-z0-9_-], safe inside single quotes.
     # Hooks source this file whenever they run, so it is replaced whole.
-    _write_private_file(
-        bridge_dir / _TOOL_RELAY_ENV_FILE,
-        f"OMNIGENT_RELAY_URL='{advertised_url}'\nOMNIGENT_RELAY_TOKEN='{token}'\n",
-    )
+    _write_private_file(bridge_dir / _TOOL_RELAY_ENV_FILE, _relay_env_text(advertised_url, token))
     relay = ClaudeNativeToolRelay(
         bridge_dir=bridge_dir,
         httpd=httpd,
@@ -8629,7 +8735,17 @@ def start_tool_relay(
         daemon=True,
     )
     thread.start()
+    threading.Thread(
+        target=relay.keep_bridge_dir_until_closed,
+        name="claude-native-bridge-keeper",
+        daemon=True,
+    ).start()
     return relay
+
+
+def _relay_env_text(advertised_url: str, token: str) -> str:
+    """The ``tool_relay.env`` hooks source; token_urlsafe's alphabet is safe in single quotes."""
+    return f"OMNIGENT_RELAY_URL='{advertised_url}'\nOMNIGENT_RELAY_TOKEN='{token}'\n"
 
 
 def main(argv: list[str] | None = None) -> None:

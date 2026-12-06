@@ -78,9 +78,11 @@ from omnigent.harnesses.claude_native.bridge import (
     write_tmux_target,
 )
 from omnigent.inner.native_attachments import materialize_attachment
-from omnigent.native import native_cost_popup, policy_allow_cache
+from omnigent.native import native_cost_popup, owner_claim, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 from tests._helpers.live_server import terminate_process
+from tests._helpers.owner_claims import claimed_pid, owner_claim_text
+from tests._helpers.polling import poll_until_async
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
 
 
@@ -8812,6 +8814,90 @@ async def test_start_tool_relay_accepts_codex_native_bridge_root(
             relay.close()
 
 
+def _start_kept_relay(bridge_dir: Path, session_id: str) -> Any:
+    return start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": "sys_ticket_get", "description": "Read a ticket.", "parameters": {}}],
+        tool_executor=None,
+        loop=asyncio.get_running_loop(),
+        session_id=session_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_running_relay_rebuilds_its_deleted_bridge_dir_and_nothing_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cleanup deleting a live session's bridge dir can't cut off its hooks and tools.
+
+    A relaunch unlinking one file on purpose is left alone, and a newer relay for the
+    same bridge id ends the older one's keeping.
+    """
+    # Only the explicit calls below keep the dir, not the background thread.
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_KEEPER_INTERVAL_S", 3600.0)
+    bridge_dir = claude_native_bridge.prepare_bridge_dir("conv_keep", workspace=tmp_path)
+    assert tmp_path in bridge_dir.parents
+    relay = _start_kept_relay(bridge_dir, "conv_keep")
+    newer = None
+    try:
+        permission = bridge_dir / claude_native_bridge._PERMISSION_HOOK_FILE
+        permission.write_text('{"server_url": "http://127.0.0.1:9"}', encoding="utf-8")
+        tmux = bridge_dir / claude_native_bridge._TMUX_FILE
+        tmux.write_text('{"socket_path": "/tmp/s", "tmux_target": "main"}', encoding="utf-8")
+        launch = {
+            name: (bridge_dir / name).read_text(encoding="utf-8")
+            for name in (
+                claude_native_bridge._TOOL_RELAY_FILE,
+                claude_native_bridge._TOOL_RELAY_ENV_FILE,
+                claude_native_bridge._CONFIG_FILE,
+                claude_native_bridge._PERMISSION_HOOK_FILE,
+            )
+        }
+        assert relay.keep_bridge_dir() == []
+        tmux.unlink()
+        assert relay.keep_bridge_dir() == []
+        assert not tmux.exists()
+
+        shutil.rmtree(bridge_dir)
+        assert sorted(relay.keep_bridge_dir()) == sorted(launch)
+        assert {name: (bridge_dir / name).read_text(encoding="utf-8") for name in launch} == launch
+        assert not tmux.exists()
+        claim = owner_claim.read_owner_claim(bridge_dir)
+        assert claim is not None and claim.pid == os.getpid()
+
+        newer = _start_kept_relay(bridge_dir, "conv_keep")
+        assert relay.keep_bridge_dir() == []
+        shutil.rmtree(bridge_dir)
+        assert relay.keep_bridge_dir() == []
+        assert not bridge_dir.exists()
+        assert claude_native_bridge._TOOL_RELAY_FILE in newer.keep_bridge_dir()
+        info = json.loads((bridge_dir / claude_native_bridge._TOOL_RELAY_FILE).read_text())
+        assert info["url"] == newer._advertised_url
+    finally:
+        relay.close()
+        if newer is not None:
+            newer.close()
+
+
+@pytest.mark.asyncio
+async def test_the_relay_keeper_rebuilds_a_deleted_bridge_dir_on_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without anyone calling it, a session's relay brings back hooks' relay credentials."""
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_KEEPER_INTERVAL_S", 0.05)
+    bridge_dir = claude_native_bridge.prepare_bridge_dir("conv_keeper", workspace=tmp_path)
+    assert tmp_path in bridge_dir.parents
+    relay = _start_kept_relay(bridge_dir, "conv_keeper")
+    try:
+        env_file = bridge_dir / claude_native_bridge._TOOL_RELAY_ENV_FILE
+        relay_env = env_file.read_text(encoding="utf-8")
+        shutil.rmtree(bridge_dir)
+        await poll_until_async(env_file.exists, timeout_s=5.0)
+        assert env_file.read_text(encoding="utf-8") == relay_env
+    finally:
+        relay.close()
+
+
 @pytest.mark.asyncio
 async def test_observe_tool_relay_refuses_bodies_over_one_mib(tmp_path: Path) -> None:
     """The relay is the only size limit on the curl observer hook."""
@@ -17020,7 +17106,7 @@ def test_prepare_bridge_dir_writes_owner_pid_marker(
 
     bridge_dir = prepare_bridge_dir("conv_owner", workspace=tmp_path)
 
-    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert claimed_pid(bridge_dir) == os.getpid()
 
 
 def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
@@ -17038,11 +17124,11 @@ def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
     dead.wait()
     dead_dir = root / "deadowner"
     dead_dir.mkdir()
-    (dead_dir / "owner.pid").write_text(str(dead.pid), encoding="utf-8")
+    (dead_dir / "owner.pid").write_text(owner_claim_text(dead.pid), encoding="utf-8")
 
     live_dir = root / "liveowner"
     live_dir.mkdir()
-    (live_dir / "owner.pid").write_text(str(os.getpid()), encoding="utf-8")
+    (live_dir / "owner.pid").write_text(owner_claim_text(os.getpid()), encoding="utf-8")
 
     unmarked_dir = root / "unmarked"
     unmarked_dir.mkdir()
