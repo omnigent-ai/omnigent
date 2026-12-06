@@ -17,6 +17,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
+import { useTerminalExtraKeysVisibility } from "@/hooks/useTerminalExtraKeysVisibility";
 import { Button } from "@/components/ui/button";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { toast } from "sonner";
@@ -70,6 +71,7 @@ import {
   TerminalSession,
   WS_CLOSE_WRONG_REPLICA,
 } from "./TerminalSession";
+import { TerminalExtraKeys, type ExtraKeysTarget } from "./TerminalExtraKeys";
 
 /**
  * Backoff schedule for automatic re-attach after a transport-level
@@ -325,6 +327,20 @@ export function TerminalView({
   const terminalColorsRef = useRef(terminalColors);
   terminalColorsRef.current = terminalColors;
   const sessionRef = useRef<TerminalSession | null>(null);
+  // Extra-keys row (touch devices). The row keeps its sticky-modifier rewrite
+  // here so a re-dialed session inherits it; the target resolves the live
+  // session at event time, so it is created once and never re-renders the row.
+  const showExtraKeys = useTerminalExtraKeysVisibility(readOnly);
+  const extraKeysTransformRef = useRef<((data: string) => string) | null>(null);
+  const [extraKeysTarget] = useState<ExtraKeysTarget>(() => ({
+    send: (data) => sessionRef.current?.sendUserInput(data),
+    focus: () => sessionRef.current?.focus(),
+    applicationCursor: () => sessionRef.current?.applicationCursorKeys() ?? false,
+    setTransform: (fn) => {
+      extraKeysTransformRef.current = fn;
+      sessionRef.current?.setInputTransform(fn);
+    },
+  }));
   // Stable refs so callback prop changes never recreate the WS session.
   const onStateChangeRef = useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
@@ -693,6 +709,7 @@ export function TerminalView({
           terminalColorsRef.current,
         );
         sessionRef.current = terminalSession;
+        terminalSession.setInputTransform(extraKeysTransformRef.current);
         // Relay-connected with a direct URL on offer: negotiate the
         // loopback upgrade in the background. In Chrome this is what
         // raises the Local Network Access prompt; the probe socket
@@ -919,6 +936,9 @@ export function TerminalView({
           <FileDropOverlay container={filePane} label={TERMINAL_FILE_DROP_LABEL} />
         )}
       </div>
+      {/* Not rendered at all (rather than hidden) off touch devices, so the
+          desktop terminal DOM and refit behaviour are unchanged. */}
+      {showExtraKeys && <TerminalExtraKeys target={extraKeysTarget} />}
     </div>
   );
 }
