@@ -257,7 +257,7 @@ if TYPE_CHECKING:
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
-    from omnigent.planes.api import TurnDelivery
+    from omnigent.planes.api import SessionEvents, TurnDelivery
 
 _logger = logging.getLogger(__name__)
 
@@ -2087,6 +2087,7 @@ def create_app(
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
     turn_delivery: "TurnDelivery | None" = None,
+    session_events: "SessionEvents | None" = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2283,6 +2284,7 @@ def create_app(
         ``None`` reads ``OMNIGENT_WEB_BASE_PATH``; empty/``"/"`` is a normal
         root deployment.
     :param plane: Route and worker ownership: all (default), session or project.
+    :param session_events: Optional receiver for batches sent by the session plane.
     :param host_sharded: Whether replicas sit behind a router that keys host
         and runner tunnels by host_id. When ``True``, a host-scoped request
         for a live host whose tunnel is on another replica returns 400
@@ -2658,6 +2660,8 @@ def create_app(
             )
 
         if app.state.factory is not None:
+            if plane == "session" and session_events is not None:
+                app.state.factory.start_session_events(session_events)
             app.state.factory.start_beta_hooks()
         app.state.factory_retention_task = (
             app.state.factory.start_beta_retention(enabled=factory_background_open)
@@ -2863,6 +2867,7 @@ def create_app(
                 with suppress(asyncio.CancelledError):
                     await app.state.factory_retention_task
             if app.state.factory is not None:
+                await app.state.factory.stop_session_events()
                 app.state.factory.close()
             if scheduler_start_retry is not None:
                 scheduler_start_retry.cancel()
@@ -2946,7 +2951,7 @@ def create_app(
     app.state.host_sharded = host_sharded
     from omnigent.db.db_models import current_workspace_id
     from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
-    from omnigent.planes.inprocess import InProcessTurnDelivery
+    from omnigent.planes.inprocess import InProcessSessionEvents, InProcessTurnDelivery
     from omnigent.server.startup_inputs import ManagedStartupInputs
 
     # Only managed creates accept a durable first input, and only managed hosts
@@ -3169,6 +3174,13 @@ def create_app(
             ),
         )
         if project_store is not None
+        else None
+    )
+    app.state.session_events = (
+        session_events
+        if session_events is not None
+        else InProcessSessionEvents(app.state.factory)
+        if app.state.factory is not None
         else None
     )
     # Saved inputs are delivered with the session access projects confer, as requests are.

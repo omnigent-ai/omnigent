@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import math
 import os
 import socket
 import threading
@@ -22,6 +23,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
 
@@ -56,6 +58,8 @@ from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
+from omnigent.planes.api import CostEvent, SessionEvents, TurnEndedEvent
+from omnigent.planes.session_events import SessionEventSender
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
@@ -163,6 +167,8 @@ class SessionCostDelta:
     conversation: Conversation
     owner_id: str | None
     delta_usd: float
+    day: int | None = None
+    micro_usd: int | None = None
 
 
 @dataclass(frozen=True)
@@ -307,6 +313,7 @@ class FactoryRuntime:
         self._stop_beta_hooks: Callable[[], None] | None = None
         # Set while the server shuts down, so a late cost callback can't start a new buffer.
         self._cost_buffer_closed = False
+        self._session_event_sender: SessionEventSender | None = None
 
     @property
     def conversation_store(self) -> ConversationStore | None:
@@ -432,9 +439,13 @@ class FactoryRuntime:
         project. A globally disabled deployment still runs no query.
         """
         del owner_id  # The project owner controls availability for every shared session.
-        if conversation.project_id is None or not self.may_be_enabled():
+        return self.session_events_open(conversation.project_id)
+
+    def session_events_open(self, project_id: str | None) -> bool:
+        """Use the existing project gate at enqueue time and again before sending."""
+        if project_id is None or not self.may_be_enabled():
             return False
-        project = self.project(conversation.project_id)
+        project = self.project(project_id)
         return project is not None and self.project_active(project)
 
     # ── Beta gate ───────────────────────────────────────────────────────────
@@ -595,6 +606,31 @@ class FactoryRuntime:
 
     # ── Session hooks ───────────────────────────────────────────────────────
 
+    def start_session_events(self, receiver: SessionEvents) -> None:
+        """Use a remote receiver instead of local callbacks in the session plane.
+
+        All mode never calls this method, so its direct hooks keep their timing.
+        The existing project gate still runs before anything enters the queue.
+        """
+        if not self.may_be_enabled() or self._session_event_sender is not None:
+            return
+        from omnigent.planes.inprocess import InProcessSessionEvents
+
+        sender = SessionEventSender(
+            receiver, enabled=self.session_events_open, fallback=InProcessSessionEvents(self)
+        )
+        sender.start()
+        self._session_event_sender = sender
+        with self._lock:
+            if self._unregister_hooks is None:
+                self._unregister_hooks = register_session_hooks(self)
+
+    async def stop_session_events(self) -> None:
+        """Stop the remote sender before closing the runtime."""
+        sender = self._session_event_sender
+        if sender is not None:
+            await sender.stop()
+
     def on_cost_delta(
         self, callback: Callable[[SessionCostDelta], None], *, enabled: Callable[[], bool]
     ) -> Callable[[], None]:
@@ -642,10 +678,33 @@ class FactoryRuntime:
         self, conversation: Conversation, owner_id: str | None, delta_usd: float
     ) -> None:
         """:class:`~omnigent.server.session_hooks.SessionHooks`: runs on the hook worker."""
-        if self._cost_callbacks and self.session_active(conversation, owner_id):
-            self._run_hooks(
-                self._cost_callbacks, SessionCostDelta(conversation, owner_id, delta_usd)
-            )
+        sender = self._session_event_sender
+        if (self._cost_callbacks or sender is not None) and self.session_active(
+            conversation, owner_id
+        ):
+            if sender is not None and sender.remote_ready(conversation.project_id):
+                if not math.isfinite(delta_usd):
+                    return
+                try:
+                    micros = round(delta_usd * 1_000_000)
+                except OverflowError:
+                    return
+                assert conversation.project_id is not None
+                sender.enqueue(
+                    conversation.project_id,
+                    CostEvent(
+                        session_id=conversation.id,
+                        root_session_id=conversation.root_conversation_id,
+                        owner_id=owner_id,
+                        owner_generation=account_generation(owner_id) if owner_id else None,
+                        day=datetime.now(UTC).date(),
+                        micro_usd=micros,
+                    ),
+                )
+            else:
+                self._run_hooks(
+                    self._cost_callbacks, SessionCostDelta(conversation, owner_id, delta_usd)
+                )
 
     def capture_turn_end(
         self,
@@ -658,7 +717,9 @@ class FactoryRuntime:
         capture_current: bool = False,
     ) -> Conversation | None:
         """Retain an observed boundary, or capture it while handling the terminal event."""
-        if not self._turn_callbacks or not self.may_be_enabled():
+        if (
+            not self._turn_callbacks and self._session_event_sender is None
+        ) or not self.may_be_enabled():
             return None
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
             if last_item_id is not None:
@@ -679,7 +740,7 @@ class FactoryRuntime:
     ) -> None:
         """Resolve the current owner while retaining the captured transcript boundary."""
         if (
-            not self._turn_callbacks
+            (not self._turn_callbacks and self._session_event_sender is None)
             or not self.may_be_enabled()
             or conversation.project_id is None
         ):
@@ -698,13 +759,29 @@ class FactoryRuntime:
         """Check the project gate under the event owner's authority on the hook worker."""
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
             if (
-                self._turn_callbacks
+                (self._turn_callbacks or self._session_event_sender is not None)
                 and self.may_be_enabled()
                 and self.session_active(conversation, owner_id)
             ):
-                self._run_hooks(
-                    self._turn_callbacks, SessionTurnEnd(conversation, owner_id, status)
-                )
+                sender = self._session_event_sender
+                if sender is not None and sender.remote_ready(conversation.project_id):
+                    assert conversation.project_id is not None
+                    sender.enqueue(
+                        conversation.project_id,
+                        TurnEndedEvent(
+                            session_id=conversation.id,
+                            owner_id=owner_id,
+                            owner_generation=account_generation(owner_id) if owner_id else None,
+                            status=status,
+                            at=int(time.time()),
+                            boundary=conversation.next_position,
+                            session_created_at=conversation.created_at,
+                        ),
+                    )
+                else:
+                    self._run_hooks(
+                        self._turn_callbacks, SessionTurnEnd(conversation, owner_id, status)
+                    )
 
     def on_ticket_events(
         self, listener: Callable[[TicketActivityChange], None]
@@ -1587,6 +1664,9 @@ class FactoryRuntime:
     def close(self) -> None:
         """Stop the background hooks and usage delivery, write buffered cost totals,
         and release the beta store's pool, if opened."""
+        if self._session_event_sender is not None:
+            self._session_event_sender.close()
+            self._session_event_sender = None
         stop_beta, self._stop_beta_hooks = self._stop_beta_hooks, None
         if stop_beta is not None:
             stop_beta()

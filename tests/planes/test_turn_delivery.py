@@ -1,6 +1,5 @@
 """Real queue and transport grids guard lost acknowledgements and tenant isolation."""
 
-import json
 import time
 import uuid
 from pathlib import Path
@@ -18,6 +17,7 @@ from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.planes._fixtures import assert_fixture_hashes, fixture_pairs
 from tests.server.conftest import mock_llm as mock_llm
 from tests.server.conftest import runtime_init as runtime_init
 from tests.server.test_factory_lifecycle import _app
@@ -126,7 +126,7 @@ async def test_delivery_acceptance_grid(
                         json=request.model_dump(),
                         headers={"X-Omnigent-Plane-Token": TOKEN},
                     )
-                assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
+                assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
                 assert response.status_code == (
                     200 if expected else 404 if expected is False else 503
                 )
@@ -168,13 +168,13 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -
                 )
             assert response.status_code == 401
             assert response.json()["code"] == "unauthorized"
-            assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
+            assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
             assert statements == []
         response = await client.post(
             "/internal/v1/missing", headers={"X-Omnigent-Plane-Token": TOKEN}
         )
         assert response.status_code == 404 and response.json()["code"] == "not_found"
-        assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
+        assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
         app.state.feature_flags = FeatureFlags()
         with recorded_statements(db_uri) as statements:
             response = await client.post(
@@ -216,7 +216,6 @@ async def test_golden_requests_and_replies(
     from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
     from omnigent.planes.http_client import HttpTurnDelivery
 
-    fixtures = Path(__file__).parent / "fixtures" / "v1"
     with workspace_scope(WORKSPACE):
         store = SqlAlchemyConversationStore(db_uri)
         inputs = ManagedStartupInputs(store, HostRegistry())
@@ -227,14 +226,10 @@ async def test_golden_requests_and_replies(
         app.state.factory.settings.update(PROJECT, actor_user_id=None, changes={"enabled": True})
         internal = create_session_plane_app(app, auth=SharedTokenAuth(TOKEN))
         try:
-            for file in sorted(fixtures.glob("*.request.json")):
-                wire = json.loads(file.read_text())
-                reply = json.loads(
-                    file.with_name(file.name.replace(".request", ".reply")).read_text()
-                )
+            for index, (wire, reply) in enumerate(fixture_pairs("turn-")):
                 local = reply["result"] == "delivering"
                 conv = store.create_conversation(
-                    project_id=PROJECT, agent_id=uuid.uuid4().hex, runner_id="golden-" + file.stem
+                    project_id=PROJECT, agent_id=uuid.uuid4().hex, runner_id=f"golden-{index}"
                 )
                 if local:
                     app.state.tunnel_registry[conv.runner_id] = object()
@@ -249,7 +244,7 @@ async def test_golden_requests_and_replies(
                         headers={"X-Omnigent-Plane-Token": TOKEN, "X-Workspace-Id": "999"},
                     )
                     assert response.status_code == 200 and response.json() == reply
-                    assert response.headers["X-Omnigent-Plane-Api"] == "1.0"
+                    assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
                 async with HttpTurnDelivery(
                     token=TOKEN, transport=httpx.ASGITransport(app=internal)
                 ) as client:
@@ -434,7 +429,13 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
                 assert response.status_code == 200 and response.json()["data"] == []
             continue
         variants = (
-            ["/internal", "/internal/", "/internal/v1/sessions/x/turns", "/internal/existing.txt"]
+            [
+                "/internal",
+                "/internal/",
+                "/internal/v1/sessions/x/turns",
+                "/internal/v1/projects/x/session-events",
+                "/internal/existing.txt",
+            ]
             if paths == "canonical"
             else [
                 "//internal/existing.txt",
@@ -468,11 +469,4 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
 
 def test_v1_wire_fixtures_are_immutable() -> None:
     # Keep old-wire bytes fixed; breaking edits belong in a new version directory.
-    import hashlib
-
-    fixtures = Path(__file__).parent / "fixtures" / "v1"
-    expected = FIXTURE_HASHES
-    assert {
-        file.name: hashlib.sha256(file.read_bytes()).hexdigest()
-        for file in fixtures.glob("*.json")
-    } == expected
+    assert_fixture_hashes("turn-", FIXTURE_HASHES)
