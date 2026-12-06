@@ -151,6 +151,12 @@ export function SpacePendingInputPopover({
       window.clearTimeout(armTimerRef.current);
     };
   }, [rearm]);
+  // Escape and Close return focus to the space's frame.
+  // A click outside keeps focus where the viewer put it.
+  const closeToSpace = () => {
+    areaRef.current?.querySelector("iframe")?.focus({ preventScroll: true });
+    onCloseRef.current();
+  };
   const placement = isMobile ? "sheet" : `${position.left},${position.top}`;
   useLayoutEffect(rearm, [placement, rearm]);
 
@@ -197,7 +203,7 @@ export function SpacePendingInputPopover({
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.defaultPrevented) return;
         event.preventDefault();
-        onClose();
+        closeToSpace();
       }}
       style={
         isMobile
@@ -225,7 +231,7 @@ export function SpacePendingInputPopover({
           aria-label="Close"
           title="Close"
           componentId="spaces.pending_input_popover.close"
-          onClick={onClose}
+          onClick={closeToSpace}
         >
           <XIcon className="size-3.5" />
         </Button>

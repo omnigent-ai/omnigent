@@ -245,6 +245,37 @@ describe("space tabs in a session's side panel", () => {
     );
   });
 
+  it("moves focus between the tabs with the arrow, Home and End keys, and pairs each tab with its panel", async () => {
+    renderWithSpaces(<Rail conversationId="conv_1" />);
+    const board = await screen.findByRole("tab", { name: "Board" });
+    const report = screen.getByRole("tab", { name: "Report" });
+    // One tab stop: the first tab while none is selected.
+    expect(board).toHaveAttribute("tabindex", "0");
+    expect(report).toHaveAttribute("tabindex", "-1");
+
+    board.focus();
+    fireEvent.keyDown(board, { key: "ArrowRight" });
+    expect(report).toHaveFocus();
+    // Arrows wrap around the strip.
+    fireEvent.keyDown(report, { key: "ArrowRight" });
+    expect(board).toHaveFocus();
+    fireEvent.keyDown(board, { key: "ArrowLeft" });
+    expect(report).toHaveFocus();
+    fireEvent.keyDown(report, { key: "Home" });
+    expect(board).toHaveFocus();
+    fireEvent.keyDown(board, { key: "End" });
+    expect(report).toHaveFocus();
+    // Moving focus does not select a tab; Enter or a click does.
+    expect(report).toHaveAttribute("aria-selected", "false");
+
+    fireEvent.click(report);
+    const panel = await screen.findByRole("tabpanel", { name: "Report" });
+    expect(report).toHaveAttribute("aria-controls", panel.id);
+    // The selected tab is the tab stop, so Tab returns to it.
+    expect(report).toHaveAttribute("tabindex", "0");
+    expect(board).toHaveAttribute("tabindex", "-1");
+  });
+
   it("shows a space the URL names again when it is hidden here, without taking its actions", async () => {
     vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
     vi.mocked(linkSpaceToSession).mockResolvedValue([BOARD, REPORT]);

@@ -111,7 +111,10 @@ function PublishedSpace({
   }
   if (shownContent === undefined) {
     return (
-      <div className="flex min-h-60 flex-1 items-center justify-center gap-2 text-ui text-muted-foreground">
+      <div
+        role="status"
+        className="flex min-h-60 flex-1 items-center justify-center gap-2 text-ui text-muted-foreground"
+      >
         <Loader2Icon className="size-4 animate-spin" />
         Loading space…
       </div>
@@ -265,7 +268,10 @@ export function SpaceView({
         </div>
       )}
       {comments.error !== undefined && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-sm text-destructive">
+        <div
+          role="alert"
+          className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-sm text-destructive"
+        >
           <TriangleAlertIcon className="size-3.5 shrink-0" />
           <span className="min-w-0 truncate">
             Couldn’t update the comments: {spaceErrorMessage(comments.error)}
