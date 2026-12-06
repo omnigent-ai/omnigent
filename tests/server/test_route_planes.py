@@ -135,6 +135,9 @@ def test_every_public_route_has_exactly_one_plane(
         )
         targets = target_route_planes()
         assert {key for key, value in targets.items() if value == "project"} >= PROJECT_SERVED_NOW
+        factory_mcp = next(entry for entry in recorded if entry.path == "/v1/factory/mcp")
+        assert factory_mcp.target == "project"
+        assert route_identity(factory_mcp.route) not in PROJECT_SERVED_NOW
         assert {
             route_identity(entry.route) for entry in recorded if entry.target == "shared"
         } == set(SHARED_ROUTES)

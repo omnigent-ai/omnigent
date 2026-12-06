@@ -427,6 +427,11 @@ TARGET_ROUTE_GROUPS: tuple[tuple[str, Plane, tuple[str, ...]], ...] = (
     ),
     (
         "omnigent.server.routes.mcp_gateway:create_mcp_gateway_router",
+        "project",
+        ("factory_gateway",),
+    ),
+    (
+        "omnigent.server.routes.mcp_gateway:create_mcp_gateway_router",
         "session",
         ("gateway",),
     ),
