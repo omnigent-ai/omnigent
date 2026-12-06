@@ -1351,3 +1351,94 @@ def test_queued_plain_prompt_recorded_after_a_later_one_is_still_lost(
     [skipped] = match.skipped
     assert skipped.content == [_text_block(older)]
     assert match.uncertain == []
+
+
+@pytest.mark.parametrize("deadline_owned", [False, True])
+def test_later_text_match_retains_only_a_current_receipt_deadline(deadline_owned: bool) -> None:
+    older = pending_inputs.record("conv", [_text_block("older")], stable_id="a" * 32)
+    later = pending_inputs.record("conv", [_text_block("later")], stable_id="b" * 32)
+    looked_up: list[str] = []
+
+    def has_deadline(input_id: str) -> bool:
+        looked_up.append(input_id)
+        return deadline_owned
+
+    result = pending_inputs.resolve_matching_text(
+        "conv", "later", has_receipt_deadline=has_deadline
+    )
+
+    assert result.matched is not None and result.matched.pending_id == later
+    assert [item.pending_id for item in result.skipped] == ([] if deadline_owned else [older])
+    assert [item["pending_id"] for item in pending_inputs.snapshot_for("conv")] == (
+        [older] if deadline_owned else []
+    )
+    assert looked_up == ["a" * 32]
+    assert result.retained_input_ids == (["a" * 32] if deadline_owned else [])
+
+
+def test_receipt_deadline_does_not_change_which_identical_text_is_matched() -> None:
+    first = pending_inputs.record("conv", [_text_block("same")], stable_id="a" * 32)
+    second = pending_inputs.record("conv", [_text_block("same")], stable_id="b" * 32)
+
+    result = pending_inputs.resolve_matching_text(
+        "conv", "same", has_receipt_deadline=lambda _input_id: True
+    )
+
+    assert result.matched is not None and result.matched.pending_id == first
+    assert result.skipped == []
+    assert [item["pending_id"] for item in pending_inputs.snapshot_for("conv")] == [second]
+
+
+def test_current_receipt_deadline_does_not_hide_an_older_ephemeral_input() -> None:
+    ephemeral = pending_inputs.record("conv", [_text_block("legacy")], stable_id="a" * 32)
+    owned = pending_inputs.record("conv", [_text_block("owned")], stable_id="b" * 32)
+    later = pending_inputs.record("conv", [_text_block("later")])
+
+    result = pending_inputs.resolve_matching_text(
+        "conv", "later", has_receipt_deadline=lambda input_id: input_id == "b" * 32
+    )
+
+    assert result.matched is not None and result.matched.pending_id == later
+    assert [item.pending_id for item in result.skipped] == [ephemeral]
+    assert result.retained_input_ids == ["b" * 32]
+    assert [item["pending_id"] for item in pending_inputs.snapshot_for("conv")] == [owned]
+
+
+def test_rollback_cannot_restore_a_retired_receipt_deadline() -> None:
+    older = pending_inputs.record("conv", [_text_block("older")], stable_id="a" * 32)
+    owned = {"a" * 32}
+    drained = pending_inputs.resolve("conv", older)
+    assert drained is not None
+    owned.clear()
+    pending_inputs.restore("conv", drained)
+    pending_inputs.record("conv", [_text_block("later")])
+
+    result = pending_inputs.resolve_matching_text(
+        "conv", "later", has_receipt_deadline=owned.__contains__
+    )
+
+    assert [item.pending_id for item in result.skipped] == [older]
+
+
+@pytest.mark.parametrize("quiet_kind", ["uncertain", "interrupted", "command"])
+def test_receipt_deadline_preserves_existing_quiet_settlement(quiet_kind: str) -> None:
+    older = pending_inputs.record(
+        "conv",
+        [_text_block("/probe-cmd" if quiet_kind == "command" else "older")],
+        stable_id="a" * 32,
+    )
+    if quiet_kind == "uncertain":
+        pending_inputs.mark_uncertain("conv")
+    elif quiet_kind == "interrupted":
+        pending_inputs.mark_interrupted("conv", [older])
+    later = pending_inputs.record("conv", [_text_block("later")])
+
+    result = pending_inputs.resolve_matching_text(
+        "conv", "later", claude_commands=True, has_receipt_deadline=lambda _input_id: True
+    )
+
+    assert result.matched is not None and result.matched.pending_id == later
+    assert result.skipped == []
+    assert [item.pending_id for item in result.uncertain] == [older]
+    assert result.retained_input_ids == []
+    assert pending_inputs.pending_ids("conv") == []
