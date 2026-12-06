@@ -10797,8 +10797,8 @@ async def test_full_family_moves_out_its_oldest_archived_members_then_refuses(
         assert follows_family_destinations(left)
         assert FAMILY_LEFT_LABEL_KEY not in store.fork_conversation(left.id).labels
     _, families = project_families(store, None, [store.get_conversation(source.id)], "alice")
-    assert families[source.id].model_dump(include={"member_count", "archived_count"}) == {
-        "member_count": MAX_SESSION_FAMILY_MEMBERS,
+    assert families[source.id].model_dump(include={"active_count", "archived_count"}) == {
+        "active_count": MAX_SESSION_FAMILY_MEMBERS,
         "archived_count": 0,
     }
 

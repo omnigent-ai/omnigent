@@ -2365,11 +2365,12 @@ class SessionFamily(BaseModel):
     """
     The sibling family a session belongs to.
 
-    :param member_count: Sessions in the family now, archived ones included.
-    :param archived_count: How many of them are archived. When a new member
-        would pass ``member_limit``, the ones archived longest ago leave the
-        family to make room; they aren't deleted.
-    :param member_limit: The most sessions a family holds.
+    :param active_count: Its sessions that aren't archived. Once this reaches
+        ``member_limit``, the family refuses new members.
+    :param archived_count: Its archived sessions. A new member takes the slot of
+        the one archived longest ago, which leaves the family without being
+        deleted; the family's original session never leaves.
+    :param member_limit: The most sessions a family holds, archived ones included.
     """
 
     id: str
@@ -2377,7 +2378,7 @@ class SessionFamily(BaseModel):
     representative_title: str | None = None
     pinned: bool = False
     pinned_at: str | None = None
-    member_count: int | None = None
+    active_count: int | None = None
     archived_count: int | None = None
     member_limit: int | None = None
 

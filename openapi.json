@@ -13668,6 +13668,19 @@
       "SessionFamily": {
         "description": "The sibling family a session belongs to.",
         "properties": {
+          "active_count": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its sessions that aren't archived. Once this reaches `member_limit`, the family refuses new members.",
+            "title": "Active Count"
+          },
           "archived_count": {
             "anyOf": [
               {
@@ -13678,25 +13691,12 @@
                 "type": "null"
               }
             ],
-            "description": "How many of them are archived. When a new member would pass `member_limit`, the ones archived longest ago leave the family to make room; they aren't deleted.",
+            "description": "Its archived sessions. A new member takes the slot of the one archived longest ago, which leaves the family without being deleted; the family's original session never leaves.",
             "title": "Archived Count"
           },
           "id": {
             "title": "Id",
             "type": "string"
-          },
-          "member_count": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Sessions in the family now, archived ones included.",
-            "title": "Member Count"
           },
           "member_limit": {
             "anyOf": [
@@ -13708,7 +13708,7 @@
                 "type": "null"
               }
             ],
-            "description": "The most sessions a family holds.",
+            "description": "The most sessions a family holds, archived ones included.",
             "title": "Member Limit"
           },
           "pinned": {

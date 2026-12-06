@@ -34,6 +34,7 @@ from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.hosts import create_hosts_router
 from omnigent.server.routes.skills import create_skills_router
 from omnigent.server.sharing_settings import SiblingSessionDestinations
+from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -679,21 +680,22 @@ async def test_list_hosts_reports_offline_after_disconnect(
 
 
 @pytest.mark.parametrize(
-    "nested,enabled,policy,previous_host,expected_status",
+    "membership,enabled,policy,previous_host,expected_status",
     [
-        (False, True, "current_host", None, 200),
-        (False, True, "current_host", "3" * 32, 200),
-        (True, True, "current_host", _HOST_ID, 200),
-        (True, True, "any_host", "3" * 32, 200),
-        (True, True, "current_host", "3" * 32, 403),
-        (True, True, "current_host_or_new_sandbox", "3" * 32, 403),
-        (True, False, "current_host", "3" * 32, 200),
+        ("standalone", True, "current_host", None, 200),
+        ("standalone", True, "current_host", "3" * 32, 200),
+        ("member", True, "current_host", _HOST_ID, 200),
+        ("member", True, "any_host", "3" * 32, 200),
+        ("member", True, "current_host", "3" * 32, 403),
+        ("member", True, "current_host_or_new_sandbox", "3" * 32, 403),
+        ("member", False, "current_host", "3" * 32, 200),
+        ("left", True, "current_host", "3" * 32, 403),
     ],
 )
 async def test_launch_runner_happy_path(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    nested: bool,
+    membership: str,
     enabled: bool,
     policy: str,
     previous_host: str | None,
@@ -714,11 +716,19 @@ async def test_launch_runner_happy_path(
     conv = conv_store.create_conversation(
         agent_id=None, host_id=previous_host, workspace="/tmp/source" if previous_host else None
     )
-    if nested:
+    if membership != "standalone":
         source = conv_store.create_conversation(
             agent_id=None, host_id=previous_host, workspace="/tmp/source"
         )
         conv_store.add_new_sibling(source.id, conv.id, user_id=None)
+    if membership == "left":
+        # Archived, it gives up its slot to the new member past a full family.
+        conv_store.update_conversation(conv.id, archived=True)
+        for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+            added = conv_store.create_conversation(agent_id=None)
+            conv_store.add_new_sibling(source.id, added.id, user_id=None)
+        conv_store.update_conversation(conv.id, archived=False)
+        assert conv_store.get_conversation(conv.id).family_id is None
 
     async def _respond_to_launch() -> None:
         """Read the launch frame from the host's outbound queue and respond."""
@@ -766,7 +776,7 @@ async def test_launch_runner_happy_path(
         unchanged = conv_store.get_conversation(conv.id)
         assert unchanged is not None and unchanged.runner_id is None
         assert unchanged.host_id == previous_host
-        assert unchanged.family_id == source.id
+        assert unchanged.family_id == (source.id if membership == "member" else None)
         assert "server policy" in resp.text
         assert registry.get(_HOST_ID).outbound_queue.empty()
         return

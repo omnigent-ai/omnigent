@@ -177,7 +177,7 @@ def project_families(
             representative_title=representative.title if representative else None,
             pinned=pin_key in item.labels,
             pinned_at=item.labels.get(pin_key),
-            member_count=len(members),
+            active_count=sum(not member.archived for member in members),
             archived_count=sum(member.archived for member in members),
             member_limit=MAX_SESSION_FAMILY_MEMBERS,
         )
