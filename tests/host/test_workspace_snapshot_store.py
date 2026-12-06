@@ -3,8 +3,10 @@ what makes the host refuse or remake one."""
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -198,3 +200,29 @@ async def test_a_store_past_its_object_cap_is_made_again(
     again = await stores.store_for(checkout, checkout.top_level, Deadline(10))
 
     assert not (again.path / "objects" / "ab").exists()
+
+
+def test_a_fifo_planted_as_the_checkouts_exclude_file_is_refused_without_waiting(
+    tmp_path: Path,
+) -> None:
+    root = _repository(tmp_path / "repo")
+    exclude = root / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(exist_ok=True)
+    exclude.unlink(missing_ok=True)
+    os.mkfifo(exclude)
+    checkout = asyncio.run(_checkout(root))
+    read: list[bytes] = []
+    # A thread, so a reader that waits for a writer can't hang the test's own event loop.
+    reader = threading.Thread(
+        target=lambda: read.append(snapshot_store._read_exclude(checkout)), daemon=True
+    )
+
+    reader.start()
+    reader.join(timeout=5)
+    stuck = reader.is_alive()
+    if stuck:  # let the waiting open finish, so the thread ends
+        os.close(os.open(exclude, os.O_WRONLY | os.O_NONBLOCK))
+        reader.join(timeout=5)
+
+    assert not stuck
+    assert read == [b""]

@@ -273,7 +273,9 @@ def _read_exclude(checkout: GitRepository) -> bytes:
     """The checkout's ``info/exclude``, if it's a regular file reached without a symlink."""
     path = checkout.common_directory / "info" / "exclude"
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        # O_NONBLOCK so a FIFO planted here opens at once and is refused, instead of waiting
+        # for a writer; a regular file reads the same either way.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError:
         return b""
     try:
