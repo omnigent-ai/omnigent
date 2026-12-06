@@ -2472,7 +2472,7 @@ def create_scheduled_tasks_router(
         for name in ("session_mode", "mcp_services", "max_retries", "overlap_mode"):
             if fields.get(name) is None:
                 fields.pop(name, None)
-        from omnigent.factory.slack_trigger import factory_target
+        from omnigent.factory.slack_trigger import factory_target, manager_workspace_fields
 
         factory = getattr(request.app.state, "factory", None)
         manager_preparation_enabled = (
@@ -2509,6 +2509,11 @@ def create_scheduled_tasks_router(
                 raise OmnigentError(
                     "Start the Lead, then retry this edit", code=ErrorCode.CONFLICT
                 )
+            if placement.host_id != existing.host_id:
+                for name, value in manager_workspace_fields(
+                    existing, discard_routing=True
+                ).items():
+                    fields.setdefault(name, value)
             fields["host_id"] = placement.host_id
             fields["execution_target"] = placement.execution_target
         _require_retry_support(request, fields.get("max_retries", 0))
@@ -2649,7 +2654,12 @@ def create_scheduled_tasks_router(
                 next_sandbox if continues_in_sandbox else None,
             )
         switching_to_managed = target_execution == "managed_sandbox"
-        if not switching_to_managed and "workspace" in fields and fields["workspace"] is None:
+        if (
+            not switching_to_managed
+            and "workspace" in fields
+            and "workspace" in body.model_fields_set
+            and fields.get("workspace") is None
+        ):
             # Target-dependent validation retains the schema's original 422 response.
             raise RequestValidationError(
                 [

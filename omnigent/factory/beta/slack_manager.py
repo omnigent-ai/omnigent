@@ -26,6 +26,7 @@ from omnigent.factory.slack_trigger import (
     ManagerHostUnavailableError,
     ManagerPlacement,
     PreparedManagerSession,
+    manager_workspace_fields,
 )
 from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
 
@@ -727,8 +728,7 @@ def _ensure_manager(
                 session_id=None,
                 host_id=placement.host_id,
                 execution_target=placement.execution_target,
-                workspace=None if discard_routing else snapshot.workspace,
-                base_branch=None if discard_routing else snapshot.base_branch,
+                **manager_workspace_fields(snapshot, discard_routing=discard_routing),
                 project_id=None,
             )
             try:
@@ -758,8 +758,7 @@ def _ensure_manager(
             session_id=session_id,
             host_id=prepared.host_id if prepared is not None else placement.host_id,
             execution_target=placement.execution_target,
-            workspace=None if discard_routing else snapshot.workspace,
-            base_branch=None if discard_routing else snapshot.base_branch,
+            **manager_workspace_fields(snapshot, discard_routing=discard_routing),
             project_id=None,
             guard=(
                 (lambda current: _require_snapshot(current, snapshot, snapshot.state))

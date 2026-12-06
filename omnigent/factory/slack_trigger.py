@@ -53,6 +53,16 @@ class ManagerPlacement:
     execution_target: str = "connected_host"
 
 
+def manager_workspace_fields(
+    task: ScheduledTask, *, discard_routing: bool
+) -> dict[str, str | None]:
+    """Discard the previous host's workspace and worktree branch when routing changes."""
+    return {
+        "workspace": None if discard_routing else task.workspace,
+        "base_branch": None if discard_routing else task.base_branch,
+    }
+
+
 @dataclass(frozen=True)
 class PreparedManagerSession:
     """A private continuation that its caller must attach or discard."""

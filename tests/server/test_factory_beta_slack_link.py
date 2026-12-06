@@ -1874,10 +1874,22 @@ async def test_manager_placement_follows_the_lead(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["repair", "reset"])
-@pytest.mark.parametrize("pin_state", ["valid", "deleted", "foreign", "sandbox", "revoked"])
+@pytest.mark.parametrize(
+    ("operation", "pin_state", "stale_workspace"),
+    [
+        (operation, pin_state, False)
+        for operation in ("repair", "reset")
+        for pin_state in ("valid", "deleted", "foreign", "sandbox", "revoked")
+    ]
+    + [("reset", "deleted", True)],
+)
 async def test_manager_keeps_a_valid_pin_when_the_lead_moves(
-    make: Any, operation: str, pin_state: str, db_uri: str
+    make: Any,
+    operation: str,
+    pin_state: str,
+    stale_workspace: bool,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.factory.beta.slack_manager import _usable_manager_session
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
@@ -1893,6 +1905,19 @@ async def test_manager_keeps_a_valid_pin_when_the_lead_moves(
     app.state.host_registry.online.add(other_host)
     lead = app.state.factory.identities.get_identity(project, LEAD_IDENTITY_UUID)
     app.state.factory.conversation_store.set_host_id(lead.active_session_id, other_host)
+    if stale_workspace:
+        # A host move must discard host-local paths; permissive filesystem fakes hide this.
+        from omnigent.server.routes import _workspace_validation
+
+        previous = tasks.update(previous.id, workspace="/old-host-only", base_branch="main")
+        stat = _workspace_validation._ask_host_stat
+
+        async def destination_stat(**fields: Any) -> dict[str, Any]:
+            if fields["path"] == previous.workspace:
+                return {"exists": False}
+            return await stat(**fields)
+
+        monkeypatch.setattr(_workspace_validation, "_ask_host_stat", destination_stat)
     if pin_state != "valid":
         changes = {
             "deleted": {"deleted_at": now_epoch()},
@@ -1918,6 +1943,10 @@ async def test_manager_keeps_a_valid_pin_when_the_lead_moves(
     assert saved.session_id != previous.session_id
     assert saved.state == ("paused" if operation == "repair" else "active")
     assert _usable_manager_session(app.state.factory, saved) == saved.session_id
+    if stale_workspace:
+        assert saved.workspace is None and saved.base_branch is None
+        continuation = app.state.factory.conversation_store.get_conversation(saved.session_id)
+        assert continuation.host_id == other_host
 
 
 @pytest.mark.asyncio
