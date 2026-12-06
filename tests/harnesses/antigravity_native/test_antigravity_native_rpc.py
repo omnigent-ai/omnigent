@@ -1217,6 +1217,22 @@ def test_get_trajectory_steps_raises_on_500(monkeypatch: pytest.MonkeyPatch) -> 
         rpc.get_trajectory_steps(52548, "conv-uuid")
 
 
+@pytest.mark.parametrize(("status", "accepted"), [(200, True), (503, False)])
+def test_cancel_cascade_invocation_preserves_background_tasks(
+    monkeypatch: pytest.MonkeyPatch, status: int, accepted: bool
+) -> None:
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/CancelCascadeInvocation")
+        assert json.loads(request.content) == {
+            "cascadeId": "conv-uuid",
+            "killBackgroundTasks": False,
+        }
+        return httpx.Response(status, json={})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(reply))
+    assert rpc.cancel_cascade_invocation(52548, "conv-uuid") is accepted
+
+
 def test_cancel_cascade_steps_true_on_200(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     ``cancel_cascade_steps`` POSTs ``{"cascadeId": ...}`` to
