@@ -113,7 +113,7 @@ def _query_hints(
 
 
 def test_ticket_queries_pin_their_range_and_batch_indexes(db_uri: str) -> None:
-    """Ticket queries pin their range and batch indexes."""
+    """Ticket queries compile dialect-specific range indexes and bounded read-time hints."""
     project = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
     store = SqlAlchemyProjectTicketStore(db_uri)
@@ -232,7 +232,7 @@ def test_ticket_queries_pin_their_range_and_batch_indexes(db_uri: str) -> None:
 
 
 def test_identity_queries_pin_indexes_and_order_the_delete_batch(db_uri: str) -> None:
-    """Identity queries pin indexes and order the delete batch."""
+    """Identity queries pin their indexes and delete batches in deterministic primary-key order."""
     project = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
     SqlAlchemyFactorySettingsStore(db_uri).update(
@@ -270,7 +270,7 @@ def test_identity_queries_pin_indexes_and_order_the_delete_batch(db_uri: str) ->
 def test_beta_queries_pin_indexes(
     store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, _beta_registry: None
 ) -> None:
-    """Beta queries pin indexes."""
+    """Beta queries pin dialect-specific indexes for bounded reads, expiry and project cleanup."""
     observed_names: set[str] = set()
     query = partial(_query_hints, store._engine, observed_names=observed_names)
     docs = {("beta_factory_docs", "PRIMARY")}
@@ -349,7 +349,7 @@ def test_beta_queries_pin_indexes(
 def test_sweep_project_seeks_use_the_full_primary_key_without_sorting(
     store: SqlAlchemyBetaFactoryStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Sweep project seeks use the full primary key without sorting."""
+    """Project sweep plans seek the full primary key without a sort on supported dialects."""
     dialect = store._engine.dialect.name
     if dialect not in {"sqlite", "postgresql", "mysql"}:
         pytest.skip("SQLite, PostgreSQL and MySQL execution plans")
@@ -418,7 +418,7 @@ def test_sweep_project_seeks_use_the_full_primary_key_without_sorting(
 def test_event_continuations_seek_both_ranges_with_the_primary_key(
     store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, record_property: Any
 ) -> None:
-    """Event continuations seek both ranges with the primary key."""
+    """Event continuation plans keep work bounded as earlier-day history grows."""
     dialect = store._engine.dialect.name
     if dialect not in {"sqlite", "postgresql", "mysql"}:
         pytest.skip("SQLite, PostgreSQL and MySQL execution plans")
@@ -575,7 +575,7 @@ def test_event_continuations_seek_both_ranges_with_the_primary_key(
 
 
 def test_ticket_lists_keep_their_indexes_after_filter_column_writes(db_uri: str) -> None:
-    """Ticket lists keep their indexes after filter column writes."""
+    """Filter-column updates preserve the created and stage indexes used by ticket lists."""
     project = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
     store = SqlAlchemyProjectTicketStore(db_uri)

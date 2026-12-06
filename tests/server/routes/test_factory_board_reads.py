@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ import pytest
 import pytest_asyncio
 
 from omnigent.factory import board_reads
+from omnigent.factory.beta.store import day_of
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime
@@ -198,7 +200,7 @@ async def test_actor_target_read_matrix(
 async def test_humans_and_capped_turns_cannot_read_foreign_boards(
     board: Board, db_uri: str
 ) -> None:
-    """Humans and capped turns cannot read foreign boards."""
+    """Human requests and capped role turns cannot enter foreign-board read storage."""
     response = await board.client.get(board.url("get"), headers=AS_ALICE)
     assert response.status_code == 403, response.text
     conversation = SqlAlchemyConversationStore(db_uri).get_conversation(board.session_id)
@@ -218,7 +220,7 @@ async def test_humans_and_capped_turns_cannot_read_foreign_boards(
 async def test_foreign_board_dtos_exclude_private_fields(
     board: Board, action: str, transport: str
 ) -> None:
-    """Foreign Leads receive allowlisted DTOs without raw labels, actors or internal payloads."""
+    """Foreign DTOs omit raw labels, actors and internal payloads; audits record provenance."""
     if transport == "http":
         response = await board.client.get(board.url(action), headers=board.agent)
         assert response.status_code == 200, response.text
@@ -245,6 +247,26 @@ async def test_foreign_board_dtos_exclude_private_fields(
     records = [data[key]] if action == "get" else data[key]
     assert records
     assert all(set(record) == allowed for record in records)
+
+    audit = await board.client.get(
+        f"/v1/projects/{board.target}/board-reads/audit", headers=AS_BOB
+    )
+    assert audit.status_code == 200, audit.text
+    assert [entry["action"] for entry in audit.json()["data"]] == [action]
+    beta = board.factory.beta
+    today = day_of(beta.now())
+    events = beta.read_events(
+        board.target, "board_reads", first_day=today - 1, last_day=today, limit=100
+    ).items
+    assert [event.payload for event in events] == [
+        {
+            "v": 1,
+            "source_project_id": board.source,
+            "source_session_id": board.session_id,
+            "user_id": ALICE,
+            "action": action,
+        }
+    ]
 
 
 @pytest.mark.parametrize("transport", ["http", "mcp"])
@@ -331,7 +353,7 @@ async def test_cold_gate_checks_precede_factory_and_beta_tables(
 async def test_revocation_and_invalid_origins_refuse_before_audit(
     board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    """Revocation and invalid origins refuse before audit."""
+    """Revoked authority and unverified origins are refused before any audit reservation."""
     conversations = SqlAlchemyConversationStore(db_uri)
     headers = dict(board.agent)
     if failure == "grant":
@@ -364,7 +386,7 @@ async def test_revocation_and_invalid_origins_refuse_before_audit(
 async def test_exhausted_quota_refuses_http_and_mcp_before_reading_data(
     board: Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Exhausted quota refuses http and mcp before reading data."""
+    """Exhausted read quotas reject HTTP and MCP before ticket data or audit writes."""
     beta = board.factory.beta
     now = int(beta.now())
     beta.put_doc(board.target, "board_read_window", board.source, {"v": 1, "times": [now] * 300})
@@ -399,7 +421,7 @@ async def test_exhausted_quota_refuses_http_and_mcp_before_reading_data(
 async def test_turn_actor_grants_are_checked_instead_of_the_role_owner(
     board: Board, db_uri: str
 ) -> None:
-    """Turn actor grants are checked instead of the role owner."""
+    """A role turn loses board authority when its acting user's source grant is revoked."""
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.set_labels(board.session_id, {_TURN_ACTOR_LABEL: BOB})
     # Bob owns the target and has READ on the source, despite the role running as Alice.
@@ -413,7 +435,7 @@ async def test_turn_actor_grants_are_checked_instead_of_the_role_owner(
 async def test_audit_requires_a_human_manager_and_hides_unshared_source_names(
     board: Board, db_uri: str
 ) -> None:
-    """Audit requires a human manager and hides unshared source names."""
+    """Audit access requires a human manager and hides source names without a live source grant."""
     assert (await board.client.get(board.url("get"), headers=board.agent)).status_code == 200
     url = f"/v1/projects/{board.target}/board-reads/audit"
     assert (await board.client.get(url, headers=AS_ALICE)).status_code == 403
@@ -459,7 +481,7 @@ async def test_authorized_board_read_does_not_open_foreign_sessions(
 async def test_a_designated_router_replaces_the_default_leads_read_authority(
     board: Board, db_uri: str
 ) -> None:
-    """A designated router replaces the default leads read authority."""
+    """Selecting a router transfers foreign-read authority from the default Lead."""
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     role = identities.create_identity(board.source, actor_user_id=ALICE, name="Coordinator")
     chosen = await board.client.put(
@@ -482,7 +504,7 @@ async def test_a_designated_router_replaces_the_default_leads_read_authority(
 async def test_a_role_turn_needs_its_own_target_grant_but_not_a_personal_creation_flag(
     board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A role turn needs its own target grant but not a personal creation flag."""
+    """Shared role actors need their own target grant but inherit the project owner's rollout."""
     user = "carol@example.com"
     SqlAlchemyPermissionStore(db_uri).ensure_user(user)
     _grant(db_uri, board.source, ALICE, user, LEVEL_READ)
@@ -512,7 +534,7 @@ async def test_a_role_turn_needs_its_own_target_grant_but_not_a_personal_creatio
 async def test_bad_paging_is_refused_and_off_projects_stay_dark(
     board: Board, db_uri: str, action: str, query: dict[str, Any]
 ) -> None:
-    """Bad paging is refused and off projects stay dark."""
+    """Invalid cursor values are rejected while an opted-out project stays uniformly hidden."""
     url = (
         f"/v1/projects/{board.target}/board-reads/audit"
         if action == "audit"
@@ -529,7 +551,7 @@ async def test_bad_paging_is_refused_and_off_projects_stay_dark(
 
 
 async def test_explicit_ids_and_strict_tool_arguments(board: Board, db_uri: str) -> None:
-    """Explicit ids and strict tool arguments."""
+    """Board tools require explicit IDs and reject extra arguments or malformed request state."""
     response = await board.client.get(
         board.url("list", target="a project name"), headers=board.agent
     )
@@ -563,10 +585,48 @@ async def test_explicit_ids_and_strict_tool_arguments(board: Board, db_uri: str)
     ), malformed_statements
 
 
+async def test_audit_filtered_pages_keep_the_store_cursor(board: Board) -> None:
+    from tests.factory._beta_helpers import FakeClock
+
+    beta = board.factory.beta
+    clock = FakeClock()
+    clock.now = time.time() - 100
+    beta._clock = clock
+    valid = {
+        "v": 1,
+        "source_project_id": board.source,
+        "source_session_id": board.session_id,
+        "user_id": None,
+        "action": "list",
+    }
+    for payload in (
+        {**valid, "v": 2},
+        {"v": 1, "source_project_id": ["invalid"], "action": "list"},
+        valid,
+    ):
+        assert beta.append_events(board.target, "board_reads", [payload]) == 1
+        clock.now += 1
+    url = f"/v1/projects/{board.target}/board-reads/audit"
+    after = None
+    for _ in range(2):
+        params = {"limit": 1, **({"after": after} if after else {})}
+        response = await board.client.get(url, headers=AS_BOB, params=params)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["data"] == []
+        assert page["next_cursor"] and page["next_cursor"] != after
+        after = page["next_cursor"]
+    response = await board.client.get(url, headers=AS_BOB, params={"limit": 1, "after": after})
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert [entry["source_project_id"] for entry in page["data"]] == [board.source]
+    assert page["next_cursor"] is None
+
+
 async def test_project_authentication_hides_project_state(
     board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Project authentication hides project state."""
+    """Unauthorized boards have indistinguishable responses; a closed global gate issues no SQL."""
     _grant(db_uri, board.target, BOB, ALICE, None)
     created = await board.client.post(
         "/v1/projects", headers=AS_BOB, json={"name": "Disabled board"}

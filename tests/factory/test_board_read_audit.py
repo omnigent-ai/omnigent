@@ -40,7 +40,7 @@ def _audit(store: SqlAlchemyBetaFactoryStore, target: str, clock: FakeClock) -> 
 def test_quota_is_rolling_durable_and_isolated_by_source(
     store: SqlAlchemyBetaFactoryStore, target: str, clock: FakeClock, db_uri: str
 ) -> None:
-    """Quota is rolling durable and isolated by source."""
+    """The rolling read quota survives restart and counts source projects independently."""
     source = uuid.uuid4().hex
     # Reserve the first 299 slots without doing 299 redundant transactions.
     assert store.put_doc(
@@ -65,7 +65,7 @@ def test_quota_is_rolling_durable_and_isolated_by_source(
 def test_failed_audit_rolls_back_the_quota(
     store: SqlAlchemyBetaFactoryStore, target: str, clock: FakeClock
 ) -> None:
-    """Failed audit rolls back the quota."""
+    """An oversized audit event rolls back its quota reservation in the same transaction."""
     source = uuid.uuid4().hex
     with pytest.raises(BetaValueTooLargeError):
         store.record_board_read(target, source, {"v": 1, "text": os.urandom(20_000).hex()})
@@ -87,7 +87,7 @@ def test_failed_audit_rolls_back_the_quota(
 def test_closed_gate_does_not_query(
     store: SqlAlchemyBetaFactoryStore, target: str, closed: set[str]
 ) -> None:
-    """Closed gate does not query."""
+    """A closed board-audit gate refuses the reservation without issuing SQL."""
     closed.add(target)
     with recorded_statements(engines=[store._engine]) as statements:
         assert not store.record_board_read(target, uuid.uuid4().hex, {"v": 1})
@@ -97,7 +97,7 @@ def test_closed_gate_does_not_query(
 def test_workspace_scopes_do_not_share_a_quota(
     store: SqlAlchemyBetaFactoryStore, target: str, clock: FakeClock, db_uri: str
 ) -> None:
-    """Workspace scopes do not share a quota."""
+    """Identical project IDs in different workspaces maintain independent read quotas."""
     source = uuid.uuid4().hex
     store.put_doc(target, "board_read_window", source, {"v": 1, "times": [int(clock.now)] * 300})
     with pytest.raises(BetaRateLimitError):
