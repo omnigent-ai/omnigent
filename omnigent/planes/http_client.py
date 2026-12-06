@@ -137,14 +137,21 @@ class HttpUserProjectEvents:
     ) -> None:
         # Single-user mode already uses this shared discovery-stream key.
         user_key = user_id if user_id is not None else "__all__"
+        encoded_key = quote(user_key, safe="")
+        if user_key in (".", ".."):
+            # Keep HTTP clients from normalizing a whole-segment dot identity.
+            encoded_key = encoded_key.replace(".", "%2E")
         try:
             async with asyncio.timeout(1):
                 response = await self._client.post(
-                    f"/internal/v1/users/{quote(user_key, safe='')}/projects-changed",
+                    f"/internal/v1/users/{encoded_key}/projects-changed",
                     json=request.model_dump(),
                 )
                 if response.status_code in (401, 403):
                     _logger.error("Plane authentication failed; project refresh was dropped")
+                    return
+                if response.status_code == 404:
+                    _logger.error("Project refresh was refused (HTTP 404)")
                     return
                 response.raise_for_status()
         except (httpx.HTTPError, TimeoutError) as exc:

@@ -303,8 +303,10 @@ async def test_golden_requests_and_replies(
                     )
 
                     # ASGI decodes escaped separators before matching the identity route.
-                    for user_id in ("alice@example.com", "a/b+%?#@example.test"):
-                        path = f"/internal/v1/users/{quote(user_id, safe='')}/projects-changed"
+                    for user_id in ("alice@example.com", ".", "..", "a/b+%?#@example.test"):
+                        # Encode dots explicitly so this raw fixture request keeps its segments.
+                        encoded_id = quote(user_id, safe="").replace(".", "%2E")
+                        path = f"/internal/v1/users/{encoded_id}/projects-changed"
                         async with _collect_discovery_events(user_id) as events:
                             async with HttpUserProjectEvents(
                                 token=TOKEN, transport=httpx.ASGITransport(app=internal)
