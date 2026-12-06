@@ -104,6 +104,7 @@ const { normalizedServerTarget } = require("./hostStatusIdentity");
 const { arcaTarget, createArcaIdentityStore, isArcaAgentContext } = require("./arcaIdentity");
 const {
   createHostThisMachineChecker,
+  isHostThisMachine: isHostThisMachineNow,
   SESSION_HOST_PROTOCOL,
   SSH_PREVIEW_PROTOCOL,
   TRUSTED_REMOTE_PREVIEW_PROTOCOL,
@@ -6104,7 +6105,8 @@ function registerIpc() {
     ipcMain,
     isPinnedOriginSender,
     serverUrlForEvent: senderServerUrl,
-    isHostThisMachine,
+    // Uncached: the check after the stat must see enrollment that ended during it.
+    isHostThisMachine: isHostThisMachineNow,
   });
 
   // SPA → this machine's identity: is the CLI installed, and its host id. Both

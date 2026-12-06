@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 
 const { registerTerminalLocalPaths, MAXIMUM_ITEMS } = require("../src/terminalLocalPaths");
+const { isHostThisMachine } = require("../src/hostIdentity");
 
 const SERVER = "https://omnigent.example.com";
 const LOCAL_HOST = "host_local";
@@ -25,7 +26,13 @@ function eventFrom(sender, frame = sender.mainFrame) {
  * Register the real handlers against fakes. `existing` lists the paths on disk; `stat` overrides
  * the lstat fake; `hostIsLocal` and `serverUrl` may be changed mid-request.
  */
-function harness({ platform = "darwin", existing = [], stat, trusted = () => true } = {}) {
+function harness({
+  platform = "darwin",
+  existing = [],
+  stat,
+  trusted = () => true,
+  hostCheck,
+} = {}) {
   const handlers = new Map();
   const listeners = new Map();
   const state = { hostIsLocal: true, serverUrl: SERVER, hostChecks: [], logs: [], stats: [] };
@@ -39,6 +46,7 @@ function harness({ platform = "darwin", existing = [], stat, trusted = () => tru
     serverUrlForEvent: () => state.serverUrl,
     isHostThisMachine: (input) => {
       state.hostChecks.push(input);
+      if (hostCheck) return hostCheck(input);
       return state.hostIsLocal && input.hostId === LOCAL_HOST && input.serverUrl === SERVER;
     },
     platform,
@@ -225,6 +233,32 @@ describe("terminal local paths", () => {
       slow.settleAll();
 
       assert.deepEqual(await pending, { ok: false, refused: "changed" });
+    });
+  }
+
+  // The checker main passes: it reads this machine's identity and enrollment on every call.
+  for (const [name, change] of [
+    ["enrollment ends", (cli) => (cli.enrolled = false)],
+    ["this machine's host ID changes", (cli) => (cli.hostId = "other")],
+  ]) {
+    it(`answers changed when ${name} during the stat, with the production host check`, async () => {
+      const cli = {
+        enrolled: true,
+        // Bare IDs, as config and sessions hold them; a daemon record may keep the old prefix.
+        hostId: "local",
+        readLocalHostId: () => cli.hostId,
+        liveDaemonRecordFor: (serverUrl) =>
+          cli.enrolled && serverUrl === SERVER ? { host_id: "host_local" } : null,
+      };
+      const slow = deferredStat();
+      const h = harness({ stat: slow.stat, hostCheck: (input) => isHostThisMachine(input, cli) });
+
+      const pending = h.ask(eventFrom(page()), request([FILE], { sessionHostId: "local" }));
+      change(cli);
+      slow.settleAll();
+
+      assert.deepEqual(await pending, { ok: false, refused: "changed" });
+      assert.equal(h.state.hostChecks.length, 2);
     });
   }
 
