@@ -22,6 +22,17 @@ from omnigent.planes.api import (
 _logger = logging.getLogger(__name__)
 
 
+def _plane_error(response: httpx.Response) -> PlaneError | None:
+    """Read a versioned plane error without trusting intermediary error pages."""
+    major, separator, minor = response.headers.get(PLANE_API_HEADER, "").partition(".")
+    if major != PLANE_API_VERSION.partition(".")[0] or not separator or not minor.isdecimal():
+        return None
+    try:
+        return PlaneError.model_validate(response.json())
+    except (ValueError, ValidationError):
+        return None
+
+
 class HttpTurnDelivery:
     """Accept a turn through the private API, keeping ambiguous outcomes pending."""
 
@@ -74,18 +85,8 @@ class HttpTurnDelivery:
                             return None
                         return True
                     if response.status_code in (404, 409, 422):
-                        major, separator, minor = response.headers.get(
-                            PLANE_API_HEADER, ""
-                        ).partition(".")
-                        if (
-                            major != PLANE_API_VERSION.partition(".")[0]
-                            or not separator
-                            or not minor.isdecimal()
-                        ):
-                            return None
-                        try:
-                            error = PlaneError.model_validate(response.json())
-                        except (ValueError, ValidationError):
+                        error = _plane_error(response)
+                        if error is None:
                             return None
                         expected = {404: "gone", 409: "conflict", 422: "invalid"}[
                             response.status_code
@@ -150,8 +151,14 @@ class HttpUserProjectEvents:
                 if response.status_code in (401, 403):
                     _logger.error("Plane authentication failed; project refresh was dropped")
                     return
-                if response.status_code == 404:
-                    _logger.error("Project refresh was refused (HTTP 404)")
+                if response.status_code in (404, 405):
+                    error = _plane_error(response)
+                    if response.status_code == 404 and error is not None and error.code == "gone":
+                        return
+                    from omnigent.planes.inprocess import InProcessUserProjectEvents
+
+                    _logger.warning("Project refresh endpoint is unsupported; publishing locally")
+                    await InProcessUserProjectEvents().projects_changed(user_id, request)
                     return
                 response.raise_for_status()
         except (httpx.HTTPError, TimeoutError) as exc:

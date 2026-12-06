@@ -496,7 +496,17 @@ async def _wait_for_events(events: list[dict], count: int, *, timeout: float = 2
     raise AssertionError(f"expected {count} events, saw {events}")
 
 
-@pytest_asyncio.fixture(params=["inprocess", "http", "flag-off", "unavailable"])
+@pytest_asyncio.fixture(
+    params=[
+        "inprocess",
+        "http",
+        "flag-off",
+        "unavailable",
+        "older-receiver",
+        "older-method",
+        "gone",
+    ]
+)
 async def project_events_form(
     multi_user_app: FastAPI, request: pytest.FixtureRequest
 ) -> AsyncIterator[str]:
@@ -506,15 +516,26 @@ async def project_events_form(
         frozenset() if form == "flag-off" else frozenset({Feature.FACTORY})
     )
     receiver = SimpleNamespace(
-        state=SimpleNamespace(feature_flags=FeatureFlags(frozenset({Feature.FACTORY})))
+        state=SimpleNamespace(
+            feature_flags=FeatureFlags(
+                frozenset() if form == "gone" else frozenset({Feature.FACTORY})
+            )
+        )
     )
     internal = create_session_plane_app(receiver, auth=SharedTokenAuth("events-token"))
 
     async def unavailable(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("private connection details", request=request)
 
+    async def older_receiver(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404 if form == "older-receiver" else 405, text="private receiver response"
+        )
+
     transport = (
-        httpx.MockTransport(unavailable)
+        httpx.MockTransport(older_receiver)
+        if form in ("older-receiver", "older-method")
+        else httpx.MockTransport(unavailable)
         if form in ("flag-off", "unavailable")
         else httpx.ASGITransport(app=internal)
     )
@@ -539,7 +560,7 @@ async def test_project_mutations_announce_projects_changed_to_owner(
             "/v1/projects", json={"name": "Live folder"}, headers=_as_user(ALICE)
         )
         assert created.status_code == 200
-        if project_events_form != "unavailable":
+        if project_events_form not in ("unavailable", "gone"):
             await _wait_for_events(alice_events, 1)
 
         renamed = await multi_user_client.patch(
@@ -548,18 +569,18 @@ async def test_project_mutations_announce_projects_changed_to_owner(
             headers=_as_user(ALICE),
         )
         assert renamed.status_code == 200
-        if project_events_form != "unavailable":
+        if project_events_form not in ("unavailable", "gone"):
             await _wait_for_events(alice_events, 2)
 
         deleted = await multi_user_client.delete(
             f"/v1/projects/{created.json()['id']}", headers=_as_user(ALICE)
         )
         assert deleted.status_code == 200
-        if project_events_form != "unavailable":
+        if project_events_form not in ("unavailable", "gone"):
             await _wait_for_events(alice_events, 3)
 
         assert alice_events == [{"type": "projects_changed"}] * (
-            0 if project_events_form == "unavailable" else 3
+            0 if project_events_form in ("unavailable", "gone") else 3
         )
         assert (await multi_user_client.get("/v1/projects", headers=_as_user(ALICE))).json()[
             "data"
@@ -567,6 +588,16 @@ async def test_project_mutations_announce_projects_changed_to_owner(
         assert ("Project refresh was dropped" in caplog.text) == (
             project_events_form == "unavailable"
         )
+        fallback_logs = [
+            record for record in caplog.records if "publishing locally" in record.getMessage()
+        ]
+        assert len(fallback_logs) == (
+            3 if project_events_form in ("older-receiver", "older-method") else 0
+        )
+        assert all(record.levelname == "WARNING" for record in fallback_logs)
+        assert "private receiver response" not in caplog.text
+        if project_events_form == "gone":
+            assert not any(r.name == "omnigent.planes.http_client" for r in caplog.records)
         # Give any mis-keyed publish a chance to land before asserting silence.
         await asyncio.sleep(0.05)
         assert bob_events == []
@@ -737,10 +768,10 @@ async def test_order_endpoints_enforce_owner_and_announce_changes(
                 json={"ordered_project_ids": ids},
             )
             assert response.status_code == 200
-        if project_events_form != "unavailable":
+        if project_events_form not in ("unavailable", "gone"):
             await _wait_for_events(alice_events, 2)
         assert alice_events == [{"type": "projects_changed"}] * (
-            0 if project_events_form == "unavailable" else 2
+            0 if project_events_form in ("unavailable", "gone") else 2
         )
         await asyncio.sleep(0.05)
         assert bob_events == []
