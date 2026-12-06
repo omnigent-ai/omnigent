@@ -601,20 +601,11 @@ async def test_public_create_cannot_replace_an_unfinished_role_claim(
     from omnigent.db.query_context import current_query_name
 
     def insert_after_missing_read(
-        _conn: Any, _cursor: Any, _sql: str, parameters: Any, *_args: Any
+        _conn: Any, _cursor: Any, _sql: str, _parameters: Any, *_args: Any
     ) -> None:
         # Finish the real internal create after the missing-row query, before its result is read.
-        if (
-            not inserted.is_set()
-            and (current_query_name() or "").endswith(".select_conversation_by_id")
-            and any(
-                value == claimed
-                or (
-                    isinstance(value, (bytes, bytearray, memoryview))
-                    and bytes(value).hex() == claimed
-                )
-                for value in (parameters.values() if isinstance(parameters, dict) else parameters)
-            )
+        if not inserted.is_set() and (current_query_name() or "").endswith(
+            ".select_conversation_by_id"
         ):
             inserted.set()
             loop.call_soon_threadsafe(release.set)

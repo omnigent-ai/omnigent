@@ -11,7 +11,12 @@ import pytest
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.planes.api import RoleSessionRequest, TurnDeliveryRequest
+from omnigent.planes.api import (
+    PLANE_API_HEADER,
+    PLANE_API_VERSION,
+    RoleSessionRequest,
+    TurnDeliveryRequest,
+)
 from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
@@ -451,7 +456,23 @@ def test_v1_wire_fixtures_are_immutable() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure,budget",
-    [(401, 1), (403, 1), (404, 1), (409, 1), (422, 1), (503, 2), ("timeout", 2), ("wrong-id", 1)],
+    [
+        (401, 1),
+        (403, 1),
+        (404, 1),
+        (409, 1),
+        (422, 1),
+        (503, 2),
+        ("timeout", 2),
+        ("wrong-id", 1),
+        ("bare-404", 1),
+        ("bare-422", 1),
+        ("unknown-route-404", 1),
+        ("invalid-json-422", 1),
+        ("future-major-404", 1),
+        ("future-minor-422", 1),
+        ("request-error", 2),
+    ],
 )
 async def test_role_transport_failure_grid_preserves_the_claim(
     failure: int | str, budget: int
@@ -467,7 +488,22 @@ async def test_role_transport_failure_grid_preserves_the_claim(
             raise httpx.ReadTimeout("Acknowledgement lost", request=request)
         if failure == "wrong-id":
             return httpx.Response(200, json={"session_id": "e" * 32, "created": True})
-        return httpx.Response(int(failure), json={"code": "error", "message": "Refused"})
+        if failure == "request-error":
+            raise httpx.DecodingError("Proxy decoding failed", request=request)
+        status = failure if isinstance(failure, int) else int(failure.rsplit("-", 1)[-1])
+        headers = {PLANE_API_HEADER: PLANE_API_VERSION}
+        code = {404: "gone", 422: "invalid"}.get(status, "error")
+        if str(failure).startswith("bare-"):
+            headers = {}
+        elif failure == "unknown-route-404":
+            code = "not_found"
+        elif failure == "invalid-json-422":
+            return httpx.Response(status, content=b"invalid json", headers=headers)
+        elif failure == "future-major-404":
+            headers[PLANE_API_HEADER] = "2.0"
+        elif failure == "future-minor-422":
+            headers[PLANE_API_HEADER] = "1.99"
+        return httpx.Response(status, json={"code": code, "message": "Refused"}, headers=headers)
 
     request = RoleSessionRequest(
         workspace_id=WORKSPACE,
@@ -486,6 +522,7 @@ async def test_role_transport_failure_grid_preserves_the_claim(
             404: ErrorCode.NOT_FOUND,
             409: ErrorCode.CONFLICT,
             422: ErrorCode.INVALID_INPUT,
+            "future-minor-422": ErrorCode.INVALID_INPUT,
         }.get(failure, ErrorCode.RUNNER_UNAVAILABLE)
         if failure in (401, 403):
             with pytest.raises(OmnigentError):

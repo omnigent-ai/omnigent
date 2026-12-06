@@ -144,7 +144,7 @@ class HttpRoleSessions(_HttpPlaneClient):
                             json=request.model_dump(),
                             headers=headers,
                         )
-                    except (httpx.TimeoutException, httpx.NetworkError):
+                    except httpx.RequestError:
                         if attempt == 0:
                             continue
                         break
@@ -202,6 +202,23 @@ class HttpRoleSessions(_HttpPlaneClient):
                         return reply
                     if response.status_code == 503 and attempt == 0:
                         continue
+                    if response.status_code in (404, 422):
+                        major, separator, minor = response.headers.get(
+                            PLANE_API_HEADER, ""
+                        ).partition(".")
+                        if (
+                            major != PLANE_API_VERSION.partition(".")[0]
+                            or not separator
+                            or not minor.isdecimal()
+                        ):
+                            break
+                        try:
+                            refusal = PlaneError.model_validate(response.json())
+                        except ValueError:
+                            break
+                        expected = "gone" if response.status_code == 404 else "invalid"
+                        if refusal.code != expected:
+                            break
                     code = {
                         404: ErrorCode.NOT_FOUND,
                         409: ErrorCode.CONFLICT,
