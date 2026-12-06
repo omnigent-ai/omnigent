@@ -18,9 +18,11 @@ from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.conftest import mock_llm as mock_llm
 from tests.server.conftest import runtime_init as runtime_init
+from tests.server.test_factory_lifecycle import _app
 
 TOKEN = "plane-test-token"
 PROJECT = "a" * 32
@@ -61,7 +63,7 @@ FIXTURE_HASHES = {
     ],
 )
 async def test_delivery_acceptance_grid(
-    db_uri: str, form: str, target: str, expected: bool | None
+    runtime_init: None, db_uri: str, tmp_path: Path, form: str, target: str, expected: bool | None
 ) -> None:
     # Acknowledgements can arrive after persistence; real retries must not duplicate input.
     with workspace_scope(WORKSPACE):
@@ -76,16 +78,15 @@ async def test_delivery_acceptance_grid(
         if target == "remote":
             store.touch_runner_liveness(["plane-runner"], int(time.time()))
         inputs = ManagedStartupInputs(store, HostRegistry())
-        app = SimpleNamespace(
-            state=SimpleNamespace(
-                session_inputs=inputs,
-                feature_flags=FeatureFlags(frozenset({Feature.FACTORY})),
-                host_sharded=True,
-                tunnel_registry={"plane-runner": object()}
-                if target in ("local", "other-project", "archived", "no-agent")
-                else {},
-            )
+        app = _app(db_uri, tmp_path, "factory", host_sharded=True)
+        app.state.session_inputs = inputs
+        app.state.tunnel_registry = (
+            {"plane-runner": object()}
+            if target in ("local", "other-project", "archived", "no-agent")
+            else {}
         )
+        SqlAlchemyProjectStore(db_uri).create(PROJECT, "Delivery project", None)
+        app.state.factory.settings.update(PROJECT, actor_user_id=None, changes={"enabled": True})
         request = TurnDeliveryRequest(
             workspace_id=WORKSPACE if target != "other-workspace" else WORKSPACE + 1,
             project_id=PROJECT if target != "other-project" else "b" * 32,
@@ -179,10 +180,13 @@ async def test_authentication_precedes_body_and_workspace_queries(
                 json={"workspace_id": 41},
                 headers={"X-Omnigent-Plane-Token": TOKEN},
             )
-        assert response.status_code == 503 and response.json()["code"] == "retry"
+        assert response.status_code == 404 and response.json()["code"] == "gone"
         assert statements == []
 
         class WorkspaceFlags(FeatureFlags):
+            def may_be_enabled(self, feature: Feature) -> bool:
+                return feature is Feature.FACTORY and current_workspace_id() != WORKSPACE + 1
+
             def enabled(self, feature: Feature) -> bool:
                 return feature is Feature.FACTORY and current_workspace_id() == WORKSPACE
 
@@ -199,9 +203,7 @@ async def test_authentication_precedes_body_and_workspace_queries(
                 },
                 headers={"X-Omnigent-Plane-Token": TOKEN},
             )
-        assert (
-            response.status_code == (503 if refresh_enabled is None else 404) and statements == []
-        )
+        assert response.status_code == 404 and statements == []
 
         if refresh_enabled is not None:
             # A separate process has no sender identity; shared-stream keys are not identities.
@@ -246,7 +248,9 @@ async def test_authentication_precedes_body_and_workspace_queries(
 
 
 @pytest.mark.asyncio
-async def test_golden_requests_and_replies(db_uri: str) -> None:
+async def test_golden_requests_and_replies(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
     # Frozen wire examples catch skew that a same-version round trip conceals.
     from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
     from omnigent.planes.http_client import HttpTurnDelivery
@@ -255,14 +259,11 @@ async def test_golden_requests_and_replies(db_uri: str) -> None:
     with workspace_scope(WORKSPACE):
         store = SqlAlchemyConversationStore(db_uri)
         inputs = ManagedStartupInputs(store, HostRegistry())
-        app = SimpleNamespace(
-            state=SimpleNamespace(
-                session_inputs=inputs,
-                feature_flags=FeatureFlags(frozenset({Feature.FACTORY})),
-                host_sharded=True,
-                tunnel_registry={},
-            )
-        )
+        app = _app(db_uri, tmp_path, "factory", host_sharded=True)
+        app.state.session_inputs = inputs
+        app.state.tunnel_registry = {}
+        SqlAlchemyProjectStore(db_uri).create(PROJECT, "Golden project", None)
+        app.state.factory.settings.update(PROJECT, actor_user_id=None, changes={"enabled": True})
         internal = create_session_plane_app(app, auth=SharedTokenAuth(TOKEN))
         try:
             for file in sorted(fixtures.glob("*.request.json")):
@@ -335,6 +336,7 @@ async def test_golden_requests_and_replies(db_uri: str) -> None:
     [
         ("timeout", None, 2),
         ("connection", None, 2),
+        ("protocol", None, 2),
         (503, None, 2),
         (401, None, 1),
         (403, None, 1),
@@ -360,6 +362,8 @@ async def test_transport_outcomes_are_bounded(
             raise httpx.ReadTimeout("unconfirmed", request=request)
         if failure == "connection":
             raise httpx.ConnectError("unreachable", request=request)
+        if failure == "protocol":
+            raise httpx.RemoteProtocolError("Disconnected", request=request)
         if failure == "invalid-reply":
             return httpx.Response(200, json={"result": "unknown"})
         if failure == 200:
@@ -396,12 +400,18 @@ async def test_transport_outcomes_are_bounded(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("base", ["", "/proxy/omni", "/internal"])
+@pytest.mark.parametrize("paths", ["canonical", "raw", "public"])
 async def test_public_app_refuses_private_paths_with_spa_and_prefix(
-    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    base: str,
+    paths: str,
 ) -> None:
     # A static mount can expose private-looking paths even without an API route.
     from omnigent.server import app as app_module
-    from tests.server.test_factory_lifecycle import _app
 
     spa = tmp_path / "spa"
     spa.mkdir()
@@ -409,24 +419,48 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
     (spa / "internal").mkdir()
     (spa / "internal" / "existing.txt").write_text("Must not serve")
     monkeypatch.setattr(app_module, "_WEB_UI_DIST", spa)
-    for base in ("", "/proxy/omni", "/internal"):
-        for flags in ("", "factory"):
-            public = _app(db_uri, tmp_path, flags, base_path=base)
+    from urllib.parse import unquote
+
+    for flags in ("", "factory"):
+        public = _app(db_uri, tmp_path, flags, base_path=base)
+        if paths == "public":
+            # A reserved-looking deployment prefix must still serve public routes.
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=public), base_url="http://public"
             ) as client:
-                for prefix in {"", base}:
-                    for path in (
-                        "/internal",
-                        "/internal/",
-                        "/internal/v1/sessions/x/turns",
-                        "/internal/existing.txt",
-                    ):
-                        for method in ("GET", "POST"):
-                            with recorded_statements(db_uri) as statements:
-                                response = await client.request(method, prefix + path)
-                            assert response.status_code == 404
-                            assert statements == []
+                assert (await client.get(base + "/")).status_code == 200
+                assert (await client.get(base + "/v1/projects")).status_code == 200
+            continue
+        variants = (
+            ["/internal", "/internal/", "/internal/v1/sessions/x/turns", "/internal/existing.txt"]
+            if paths == "canonical"
+            else [
+                "//internal/existing.txt",
+                "/./internal/existing.txt",
+                "/x/../internal/existing.txt",
+                "/%69nternal/existing.txt",
+                "/%2e/internal/existing.txt",
+                "/x/%2e%2e/internal/existing.txt",
+            ]
+        )
+        for prefix in {base} if base == "/internal" else {"", base}:
+            for path in variants:
+                target = prefix + path
+
+                async def raw_app(scope, receive, send, *, target=target, public=public):
+                    # Supply the decoded ASGI path directly, before a client can normalize it.
+                    scope = dict(scope, path=unquote(target), raw_path=target.encode())
+                    await public(scope, receive, send)
+
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=raw_app), base_url="http://public"
+                ) as client:
+                    for method in ("GET", "POST"):
+                        with recorded_statements(db_uri) as statements:
+                            response = await client.request(method, "/")
+                        assert response.status_code == 404, target
+                        assert response.json() == {"detail": "Not Found"}, target
+                        assert statements == []
 
 
 def test_v1_wire_fixtures_are_immutable() -> None:

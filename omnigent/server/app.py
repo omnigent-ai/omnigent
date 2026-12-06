@@ -6,6 +6,7 @@ import json
 import logging
 import mimetypes
 import os
+import posixpath
 import re
 import tarfile
 import time
@@ -806,10 +807,17 @@ class _RejectInternalPathsMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path", "")
-        private = path == "/internal" or path.startswith("/internal/")
-        if self.base_path and path.startswith(self.base_path + "/"):
-            path = path[len(self.base_path) :]
-            private |= path == "/internal" or path.startswith("/internal/")
+        canonical = posixpath.normpath("/" + path.lstrip("/"))
+        private = False
+        # Strip the deployment prefix before checking the app's reserved namespace.
+        # Check both forms so normalized prefixes cannot bypass the guard or routing.
+        for candidate in (path, canonical):
+            if self.base_path and (
+                candidate == self.base_path or candidate.startswith(self.base_path + "/")
+            ):
+                candidate = candidate[len(self.base_path) :]
+            candidate = posixpath.normpath("/" + candidate.lstrip("/"))
+            private |= candidate == "/internal" or candidate.startswith("/internal/")
         if private:
             if scope["type"] == "http":
                 response = JSONResponse({"detail": "Not Found"}, status_code=404)
