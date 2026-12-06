@@ -14,9 +14,10 @@ import contextlib
 import dataclasses
 import logging
 import os
+import re
 import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from omnigent.host.workspace_git.runner import (
     GitOutput,
     GitProblem,
     GitRepository,
+    failure,
 )
 from omnigent.host.workspace_git.snapshot_store import (
     SnapshotStore,
@@ -74,13 +76,13 @@ class WorkingCopySnapshot:
 class CapturePaths:
     """What a capture writes into its private index, decided from the disk, not from status.
 
-    :param added: Paths on disk as a file, symlink or repository, NUL-separated, to record.
-    :param removed: Every other listed path, NUL-separated, whose entry HEAD may have.
+    :param added: Paths on disk as a file, symlink or repository, to record.
+    :param removed: Every other listed path, whose entry HEAD may have.
     :param skipped: Changed files the limits left out, or that couldn't be read.
     """
 
-    added: bytes
-    removed: bytes
+    added: list[bytes]
+    removed: list[bytes]
     skipped: int
 
 
@@ -137,11 +139,7 @@ def capture_paths(
         else:
             total += found.st_size
             added.append(path)
-    return CapturePaths(
-        b"".join(item + b"\0" for item in added),
-        b"".join(item + b"\0" for item in removed),
-        skipped,
-    )
+    return CapturePaths(added, removed, skipped)
 
 
 def _index_state(git_directory: Path) -> tuple[int, ...] | None:
@@ -152,6 +150,73 @@ def _index_state(git_directory: Path) -> tuple[int, ...] | None:
     return (found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns)
 
 
+# Paths Git may refuse in one capture before the capture fails instead; each costs about one
+# more update-index call.
+MAX_REFUSED_PATHS = 64
+_REFUSED_PATH = re.compile(r"^fatal: Unable to process path (.*)$", re.MULTILINE)
+# What update-index prints for a path it leaves out yet succeeds, e.g. a symlinked .gitmodules.
+_IGNORED_PATH = re.compile(r"^Ignoring path (.*)$", re.MULTILINE)
+
+
+async def _update_index(
+    store: GitRepository,
+    options: Sequence[str],
+    paths: list[bytes],
+    refused: list[bytes],
+    deadline: Deadline,
+) -> None:
+    """Run ``update-index`` on ``paths``, leaving out each path Git refuses.
+
+    A refused batch writes nothing, so it can be tried again without the refused path. Git
+    names that path in its last line, which lets one more call drop it; when it names none
+    of them, the batch is halved until each refused path is alone. Nothing is asked of Git
+    in advance about a path, so no rule here has to predict which paths it accepts.
+
+    :param refused: Where refused paths are collected, across calls.
+    :raises GitError: When more than :data:`MAX_REFUSED_PATHS` are refused, which a fault
+        of the store rather than of any path, such as a full disk, also ends in.
+    """
+    pending = [paths]
+    while pending:
+        batch = pending.pop()
+        if not batch:
+            continue
+        output = await store.run_unchecked(
+            ["update-index", "-z", *options, "--stdin"],
+            deadline=deadline,
+            stdin=b"".join(path + b"\0" for path in batch),
+            background=True,
+        )
+        if output.success:
+            # Left out though the batch succeeded: counted like a refusal, never retried.
+            refused += [batch[i] for i in _named_paths(_IGNORED_PATH, output.stderr, batch)]
+            continue
+        named = _named_path(output.stderr, batch)
+        if named is None and len(batch) > 1:
+            middle = len(batch) // 2
+            pending += [batch[middle:], batch[:middle]]  # the first half runs first
+            continue
+        position = named or 0
+        refused.append(batch[position])
+        if len(refused) > MAX_REFUSED_PATHS:
+            raise failure(output, "update-index")
+        pending.append(batch[:position] + batch[position + 1 :])
+
+
+def _named_paths(pattern: re.Pattern[str], stderr: str, batch: list[bytes]) -> list[int]:
+    """The positions in ``batch`` of each path Git's output names in ``pattern``'s lines."""
+    names = set(pattern.findall(stderr))
+    return [i for i, path in enumerate(batch) if path.decode("utf-8", "replace") in names]
+
+
+def _named_path(stderr: str, batch: list[bytes]) -> int | None:
+    """The position in ``batch`` of the one path Git's error names, if it names exactly one."""
+    if len(_REFUSED_PATH.findall(stderr)) != 1:
+        return None
+    named = _named_paths(_REFUSED_PATH, stderr, batch)
+    return named[0] if len(named) == 1 else None
+
+
 async def _write_index(
     store: GitRepository, status: GitOutput, top_level: Path, deadline: Deadline
 ) -> CapturePaths:
@@ -160,23 +225,16 @@ async def _write_index(
     ``update-index`` takes paths, not pathspecs, so no path can fail to match: a removal
     HEAD never had is a no-op, and a file gone between the check and the add is removed.
     Removals go first, so a file that became a directory, or the reverse, never collides.
+    A path Git refuses anyway, such as a repository with no commit, keeps HEAD's entry and
+    is counted as skipped. Git never runs inside a nested repository to find out first.
     """
     paths = capture_paths(status.stdout, top_level, truncated=status.overflowed)
-    if paths.removed:
-        await store.run(
-            ["update-index", "-z", "--force-remove", "--stdin"],
-            deadline=deadline,
-            stdin=paths.removed,
-            background=True,
-        )
-    if paths.added:
-        await store.run(
-            ["update-index", "-z", "--add", "--remove", "--replace", "--stdin"],
-            deadline=deadline,
-            stdin=paths.added,
-            background=True,
-        )
-    return paths
+    refused: list[bytes] = []
+    await _update_index(store, ["--force-remove"], paths.removed, refused, deadline)
+    await _update_index(store, ["--add", "--remove", "--replace"], paths.added, refused, deadline)
+    if refused:
+        _logger.info("Git refused %d paths of a working-copy capture", len(refused))
+    return dataclasses.replace(paths, skipped=paths.skipped + len(refused))
 
 
 class HeadMoved(Exception):

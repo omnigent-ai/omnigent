@@ -9,13 +9,20 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from omnigent.host.workspace_git import snapshot_capture, snapshot_store
-from omnigent.host.workspace_git.runner import Deadline, GitError, GitProblem, GitRepository
+from omnigent.host.workspace_git.runner import (
+    Deadline,
+    GitError,
+    GitOutput,
+    GitProblem,
+    GitRepository,
+)
 from omnigent.host.workspace_git.snapshot_capture import (
     SNAPSHOT_REF,
     HeadMoved,
@@ -213,10 +220,15 @@ def test_capture_paths_sorts_listed_paths_by_what_is_on_disk(tmp_path: Path) -> 
 
     paths = capture_paths(status, tmp_path)
 
-    assert paths.added == b"kept.txt\0vendor\0"
-    assert paths.removed == (
-        b"deleted.txt\0link/f.txt\0staged-then-deleted.txt\0vanished.tmp\0plain\0pipe\0"
-    )
+    assert paths.added == [b"kept.txt", b"vendor"]
+    assert paths.removed == [
+        b"deleted.txt",
+        b"link/f.txt",
+        b"staged-then-deleted.txt",
+        b"vanished.tmp",
+        b"plain",
+        b"pipe",
+    ]
     assert paths.skipped == 0
 
 
@@ -230,7 +242,7 @@ def test_capture_paths_leaves_out_an_unreadable_file(tmp_path: Path) -> None:
     finally:
         (tmp_path / "secret.txt").chmod(0o600)
 
-    assert (paths.added, paths.removed, paths.skipped) == (b"", b"", 1)
+    assert (paths.added, paths.removed, paths.skipped) == ([], [], 1)
 
 
 def test_capture_paths_drops_the_record_an_overflowed_status_cut_short(tmp_path: Path) -> None:
@@ -239,7 +251,7 @@ def test_capture_paths_drops_the_record_an_overflowed_status_cut_short(tmp_path:
 
     paths = capture_paths(b"?? kept.txt\0?? kep", tmp_path, truncated=True)
 
-    assert (paths.added, paths.removed) == (b"kept.txt\0", b"")
+    assert (paths.added, paths.removed) == ([b"kept.txt"], [])
 
 
 async def test_an_untracked_file_that_vanishes_before_add_leaves_the_rest_of_the_capture(
@@ -619,6 +631,37 @@ _STATUS_CASES: dict[str, tuple[Callable[[Path], object], set[tuple[str, str]]]] 
         ),
         {("DU", "p.txt")},
     ),
+    "repository with no commit": (
+        lambda r: _quiet_git(r, "init", "-q", "empty"),
+        {("??", "empty/")},
+    ),
+    "crate with no commit": (
+        lambda r: (
+            _quiet_git(r, "init", "-q", "crate"),
+            _write(r, "crate/Cargo.toml", "[package]\n"),
+            _write(r, "crate/src/main.rs", "fn main() {}\n"),
+        ),
+        {("??", "crate/")},
+    ),
+    "unresolvable gitfile": (
+        lambda r: (
+            _write(r, "broken/.git", "gitdir: /nonexistent\n"),
+            _write(r, "broken/f.txt", "beside\n"),
+        ),
+        {("??", "broken/f.txt")},
+    ),
+    "empty .git directory": (
+        lambda r: ((r / "hollow" / ".git").mkdir(parents=True), _write(r, "hollow/h.txt", "h\n")),
+        {("??", "hollow/h.txt")},
+    ),
+    "symlinked .gitmodules": (
+        lambda r: (r / ".gitmodules").symlink_to("a.txt"),
+        {("??", ".gitmodules")},
+    ),
+    "unreadable file": (
+        lambda r: (_write(r, "secret.txt", "s\n"), (r / "secret.txt").chmod(0)),
+        {("??", "secret.txt")},
+    ),
     "renamed apart": (
         lambda r: _conflict(
             r,
@@ -630,29 +673,55 @@ _STATUS_CASES: dict[str, tuple[Callable[[Path], object], set[tuple[str, str]]]] 
 }
 
 
+# The paths Git leaves out of the snapshot in each case, counted in its skipped files.
+_LEFT_OUT = {
+    "repository with no commit": {"empty"},
+    "crate with no commit": {"crate"},
+    "symlinked .gitmodules": {".gitmodules"},
+    "unreadable file": {"secret.txt"},
+}
+
+
 def _blob(content: bytes) -> str:
     return hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest()
 
 
-def _disk_tree(root: Path) -> dict[str, str]:
+def _commit_of(repository: Path) -> str | None:
+    """The commit a nested repository has checked out, or None if it isn't one with a commit."""
+    found = subprocess.run(
+        ["git", "-C", str(repository), "rev-parse", "--show-toplevel", "--verify", "-q", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    lines = found.stdout.split()
+    if found.returncode != 0 or len(lines) != 2 or Path(lines[0]) != repository:
+        return None  # no commit, or Git found the repository around it instead
+    return lines[1]
+
+
+def _disk_tree(root: Path, left_out: AbstractSet[str] = frozenset()) -> dict[str, str]:
     """Each path's mode and object as Git would record the working tree on disk."""
     entries = {}
     for directory, names, files in os.walk(root):
         here = Path(directory)
-        if here == root:
-            names.remove(".git")
+        if ".git" in names:
+            names.remove(".git")  # an empty or broken one, beside files of its own
         for name in list(names):
             path = here / name
             relative = path.relative_to(root).as_posix()
-            if path.is_symlink():
+            if relative in left_out:
+                names.remove(name)
+            elif path.is_symlink():
                 names.remove(name)
                 entries[relative] = f"120000 {_blob(os.readlink(path).encode())}"
-            elif (path / ".git").exists():
+            elif (path / ".git").exists() and (commit := _commit_of(path)):
                 names.remove(name)
-                entries[relative] = f"160000 {_git(path, 'rev-parse', 'HEAD').strip()}"
+                entries[relative] = f"160000 {commit}"
         for name in files:
             path = here / name
             relative = path.relative_to(root).as_posix()
+            if relative in left_out or name == ".git":
+                continue
             if path.is_symlink():
                 entries[relative] = f"120000 {_blob(os.readlink(path).encode())}"
             else:
@@ -696,12 +765,19 @@ async def test_every_status_code_is_captured_as_the_disk_is_at_add_time(
     store = await stores.store_for(checkout, root, Deadline(10))
     repository = await GitRepository.for_store(checkout, store.path, store.index, Deadline(10))
 
-    snapshot = await capture(checkout, repository, Deadline(30))
+    try:
+        snapshot = await capture(checkout, repository, Deadline(30))
+        left_out = {path for path in _LEFT_OUT.get(case, ()) if os.path.lexists(root / path)}
+        expected = _disk_tree(root, left_out)
+    finally:
+        for unreadable in root.glob("secret.txt"):
+            unreadable.chmod(0o600)
 
     assert expected_codes <= listed
     assert snapshot is not None
     captured = await _tree(repository, snapshot.commit or snapshot.head)
-    assert captured == _disk_tree(root)
+    assert captured == expected
+    assert snapshot.skipped_files == len(left_out)
 
 
 async def test_a_global_safecrlf_never_refuses_a_file_with_mixed_line_endings(
@@ -717,3 +793,50 @@ async def test_a_global_safecrlf_never_refuses_a_file_with_mixed_line_endings(
     store, commit = await _capture(stores, root)
 
     assert commit is not None and "mixed.txt" in await _tree(store, commit)
+
+
+class _RefusingStore:
+    """A store whose update-index refuses some paths, naming them in Git's words or not."""
+
+    def __init__(self, refuses: set[bytes], *, names_them: bool) -> None:
+        self.refuses = refuses
+        self.names_them = names_them
+        self.recorded: list[bytes] = []
+        self.calls = 0
+
+    async def run_unchecked(self, arguments: list[str], **kwargs: Any) -> GitOutput:
+        self.calls += 1
+        batch = [path for path in kwargs["stdin"].split(b"\0") if path]
+        bad = [path for path in batch if path in self.refuses]
+        if not bad:
+            self.recorded += batch
+            return GitOutput(stdout=b"", returncode=0, stderr="")
+        said = (
+            f"fatal: Unable to process path {bad[0].decode()}" if self.names_them else "fatal: no"
+        )
+        return GitOutput(stdout=b"", returncode=128, stderr=said)
+
+
+@pytest.mark.parametrize("names_them", [True, False], ids=["named", "unnamed"])
+async def test_paths_git_refuses_are_left_out_and_the_rest_recorded(names_them: bool) -> None:
+    paths = [f"f{i}".encode() for i in range(1000)]
+    bad = {b"f3", b"f500", b"f999"}
+    store = _RefusingStore(bad, names_them=names_them)
+    refused: list[bytes] = []
+
+    await snapshot_capture._update_index(store, ["--add"], paths, refused, Deadline(10))  # type: ignore[arg-type]
+
+    assert set(refused) == bad
+    assert store.recorded == [path for path in paths if path not in bad]
+    # Named refusals cost one call each; unnamed ones are found by halving.
+    assert store.calls <= (4 if names_them else 3 * 2 * 10 + 1)
+
+
+async def test_more_refused_paths_than_the_cap_fail_the_capture() -> None:
+    paths = [f"f{i}".encode() for i in range(200)]
+    store = _RefusingStore(set(paths), names_them=True)  # e.g. a store that can't be written
+
+    with pytest.raises(GitError):
+        await snapshot_capture._update_index(store, ["--add"], paths, [], Deadline(10))  # type: ignore[arg-type]
+
+    assert store.calls == snapshot_capture.MAX_REFUSED_PATHS + 1
