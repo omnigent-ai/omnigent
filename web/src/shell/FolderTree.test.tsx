@@ -5,6 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { copyTextMock } = vi.hoisted(() => ({ copyTextMock: vi.fn(() => Promise.resolve()) }));
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
+const { downloadMock } = vi.hoisted(() => ({ downloadMock: vi.fn(() => Promise.resolve()) }));
+vi.mock("@/hooks/useFileContent", async (importOriginal) => ({
+  ...(await importOriginal<typeof FileContentModule>()),
+  downloadWorkspaceFile: downloadMock,
+}));
 
 // Drive lazy-directory listings from a fixture so the tree's central
 // `useWorkspaceDirectories` controller resolves nested lazy dirs without a
@@ -33,6 +38,7 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
 }));
 import { RunnerOfflineError, type WorkspaceFile } from "@/hooks/useWorkspaceChangedFiles";
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
+import type * as FileContentModule from "@/hooks/useFileContent";
 import {
   ROW_ACTION_SIZE_CLASS,
   ROW_META_SLOT_CLASS,
@@ -270,6 +276,40 @@ describe("FolderTree trailing column", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy folder path: src" }));
 
     expect(copyTextMock).toHaveBeenCalledWith("src");
+  });
+});
+
+describe("FolderTree row actions while browsing a folder other than the workspace root", () => {
+  // Tree paths are relative to the browsed folder; the server reads them as
+  // workspace-relative (or absolute), so the row actions must re-attach the
+  // browse location the way opening and deleting a file already do.
+  beforeEach(() => downloadMock.mockClear());
+
+  it("downloads a file by its workspace path inside a subfolder", () => {
+    renderTree({ files: [file("app.ts")], browseLocation: "src" });
+
+    fireEvent.click(screen.getByRole("button", { name: /download app\.ts/i }));
+
+    expect(downloadMock).toHaveBeenCalledWith("conv_abc", "src/app.ts");
+  });
+
+  it("downloads a file by its absolute path outside the workspace", () => {
+    renderTree({ files: [file("repo/data.json")], browseLocation: "/workspace" });
+
+    fireEvent.click(screen.getByRole("button", { name: "repo/" }));
+    fireEvent.click(screen.getByRole("button", { name: /download data\.json/i }));
+
+    expect(downloadMock).toHaveBeenCalledWith("conv_abc", "/workspace/repo/data.json");
+  });
+
+  it("copies file and folder paths joined with the browse location", () => {
+    renderTree({ files: [file("app.ts"), dir("lib")], browseLocation: "src" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy path: app.ts" }));
+    expect(copyTextMock).toHaveBeenLastCalledWith("src/app.ts");
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy folder path: lib" }));
+    expect(copyTextMock).toHaveBeenLastCalledWith("src/lib");
   });
 });
 
