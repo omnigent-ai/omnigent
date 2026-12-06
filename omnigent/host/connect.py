@@ -75,6 +75,7 @@ from omnigent.host.frames import (
     HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
     RUNNER_LOG_TAIL_HEADING,
+    SERVER_CAP_DISK_STATUS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
     HostAutomationRequestFrame,
@@ -86,6 +87,7 @@ from omnigent.host.frames import (
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsFrame,
     HostDetectCredentialsResultFrame,
+    HostDiskStatusFrame,
     HostFrame,
     HostFsRequestFrame,
     HostFsResultFrame,
@@ -5977,6 +5979,7 @@ class HostProcess:
         self._ensure_model_options_prewarm()
         self._ws = ws
         readiness_task = asyncio.create_task(self._harness_readiness_loop(ws))
+        disk_status_task = asyncio.create_task(self._disk_status_loop(ws))
         recovery_task = asyncio.create_task(self._session_recovery_loop(ws))
         credential_probe_task = asyncio.create_task(self._credential_probe_loop())
         try:
@@ -6025,9 +6028,12 @@ class HostProcess:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await recovery_task
             readiness_task.cancel()
+            disk_status_task.cancel()
             credential_probe_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await readiness_task
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await disk_status_task
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await credential_probe_task
             await self._cancel_all_harness_logins()
@@ -6102,6 +6108,29 @@ class HostProcess:
                 )
                 published_configured = configured
                 published_gateway = gateway
+
+    async def _disk_status_loop(
+        self,
+        ws: websockets.asyncio.client.ClientConnection,
+    ) -> None:
+        """Report free disk space on connect and every few minutes, to a server that reads it."""
+        from omnigent.host.disk_status import (
+            DISK_STATUS_INTERVAL_S,
+            host_disk_paths,
+            read_disk_volumes,
+        )
+
+        if SERVER_CAP_DISK_STATUS not in self._server_capabilities:
+            return
+        while True:
+            try:
+                volumes = await asyncio.to_thread(read_disk_volumes, host_disk_paths())
+            except Exception:
+                _logger.exception("Host disk status probe failed")
+                volumes = []
+            if volumes:
+                await self._send_text(ws, self._encode_frame(HostDiskStatusFrame(volumes=volumes)))
+            await asyncio.sleep(DISK_STATUS_INTERVAL_S)
 
     def _raise_connection_error(self, frame: HostConnectionErrorFrame) -> None:
         """Raise the lifecycle exception requested by a server error frame."""

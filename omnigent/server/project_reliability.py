@@ -65,6 +65,7 @@ from omnigent.entities.project_ticket import (
     review_stage_id,
     working_stage_ids,
 )
+from omnigent.host.frames import HostDiskVolume
 from omnigent.server import project_memory_review as memory_review
 from omnigent.server import ticket_triage
 from omnigent.server.project_identities import ORCHESTRATOR_IDENTITY_ID
@@ -96,6 +97,14 @@ _BOARD_TICKETS_MAX = 500
 # read only those changed since, reaching back a little for writes still committing.
 _FINISHED_TICKETS_MAX = 10_000
 _FINISHED_READ_OVERLAP_S = 120
+# A host filesystem is low below min(10%, 100 GiB) free and critical below min(3%, 20 GiB),
+# so a big disk warns well before it fills.
+_GIB = 1024**3
+_DISK_LINES = ((0.03, 20 * _GIB), (0.10, 100 * _GIB))
+# A warned filesystem is warned about again once it has climbed this far above the low line.
+_DISK_REARM_FACTOR = 1.25
+# Hosts report every 5 minutes; an older report is from a host that went away.
+_DISK_REPORT_MAX_AGE_S = 15 * 60
 _DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "stall_minutes": 30.0,
@@ -364,6 +373,22 @@ def _waited_roles(stages: list[dict[str, Any]], config: dict[str, Any]) -> dict[
     return {review: REVIEWER_NAME} if review else {}
 
 
+def _disk_line(total_bytes: int, fraction: float, cap: int) -> float:
+    return min(total_bytes * fraction, cap)
+
+
+def disk_level(free_bytes: int, total_bytes: int) -> int:
+    """0 when a filesystem has room, 1 when it's low, 2 when it's critically low."""
+    for level, line in zip((2, 1), _DISK_LINES, strict=True):
+        if free_bytes < _disk_line(total_bytes, *line):
+            return level
+    return 0
+
+
+def _gigabytes(size: int) -> str:
+    return f"{size / _GIB:.0f} GB" if size >= _GIB else f"{size / 1024**2:.0f} MB"
+
+
 def _when(timestamp: float) -> str:
     from datetime import UTC, datetime
 
@@ -408,6 +433,16 @@ class ProjectState:
     # looked for; ``None`` until this process has read the finished tickets once.
     finished_waits: set[str] = field(default_factory=set)
     finished_read_at: int | None = None
+    # "<host id> <mount point>" -> the low-disk warning last given for it.
+    disk_warnings: dict[str, DiskWarning] = field(default_factory=dict)
+
+
+@dataclass
+class DiskWarning:
+    """How bad a host filesystem was when last warned about (1 low, 2 critical), since when."""
+
+    level: int
+    since: float
 
 
 @dataclass
@@ -473,6 +508,9 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
                 for ticket_id, entry in project.mid_turn.items()
             },
             "stuck_waits": dict(project.stuck_waits),
+            "disk_warnings": {
+                key: asdict(warning) for key, warning in project.disk_warnings.items()
+            },
         }
         for project_id, project in state.items()
         if project.tickets
@@ -486,6 +524,7 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
         or project.session_stalls
         or project.mid_turn
         or project.stuck_waits
+        or project.disk_warnings
     }
 
 
@@ -553,6 +592,10 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
                 str(ticket_id): str(session_id)
                 for ticket_id, session_id in (entry.get("stuck_waits") or {}).items()
             }
+            disk_warnings = {
+                str(key): DiskWarning(level=int(warning["level"]), since=float(warning["since"]))
+                for key, warning in (entry.get("disk_warnings") or {}).items()
+            }
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
         loaded[str(project_id)] = ProjectState(
@@ -568,6 +611,7 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
             session_stalls=session_stalls,
             mid_turn=mid_turn,
             stuck_waits=stuck_waits,
+            disk_warnings=disk_warnings,
         )
     return loaded
 
@@ -797,6 +841,7 @@ class ReliabilityLoop:
         await self._check_review_stage(project, state)
         await self._retire_branches(project, now)
         await self._sweep_sessions(project, now)
+        await self._check_disk(project, state, now)
         if not config.enabled:
             state.tickets.clear()
             state.escalated.clear()
@@ -1180,6 +1225,23 @@ class ReliabilityLoop:
         self, project: Any, view: SessionView, name: str, minutes: int, since: float
     ) -> None:
         """Put a stalled-session notice in the project owner's Inbox; best effort."""
+        subject = name if name == "The Lead" else f"The {name} role"
+        await self._post_owner_notice(
+            project,
+            view,
+            title=f"{subject} in {project.name} may be stuck",
+            body=(
+                f"Its session has been mid-turn for {minutes} minutes with no output of its "
+                "own. It may be waiting on a terminal prompt or a command reading input. Open "
+                "the session to check, then answer the prompt or interrupt it."
+            ),
+            topic=f"stalled session {view.id} {int(since)}",
+        )
+
+    async def _post_owner_notice(
+        self, project: Any, source: SessionView | None, *, title: str, body: str, topic: str
+    ) -> None:
+        """Put a notice in the project owner's Inbox, once per *topic*; best effort."""
         from omnigent.errors import OmnigentError
         from omnigent.server.auth import RESERVED_USER_LOCAL
         from omnigent.server.inbox_dedupe import DedupeInputs, dedupe_key, normalize_topic
@@ -1188,30 +1250,22 @@ class ReliabilityLoop:
         store = getattr(self.app.state, "inbox_item_store", None)
         user_id = project.user_id or RESERVED_USER_LOCAL
         enabled = getattr(self.app.state, "inbox_items_enabled_for", None)
-        if store is None or view.agent_id is None or (enabled and not enabled(user_id)):
-            _logger.warning(
-                "Reliability: no Inbox to tell the owner that %s's session %s is stalled",
-                name,
-                view.id,
-            )
+        if (
+            store is None
+            or source is None
+            or source.agent_id is None
+            or (enabled and not enabled(user_id))
+        ):
+            _logger.warning("Reliability: no Inbox to tell the owner: %s", title)
             return
-        subject = name if name == "The Lead" else f"The {name} role"
-        inputs = DedupeInputs(
-            kind="info",
-            primary_link=None,
-            topic=normalize_topic(f"stalled session {view.id} {int(since)}"),
-        )
+        inputs = DedupeInputs(kind="info", primary_link=None, topic=normalize_topic(topic))
         item = NewInboxItem(
             user_id=user_id,
-            source_session_id=view.id,
-            agent_id=view.agent_id,
+            source_session_id=source.id,
+            agent_id=source.agent_id,
             kind="info",
-            title=f"{subject} in {project.name} may be stuck",
-            body_md=(
-                f"Its session has been mid-turn for {minutes} minutes with no output of its "
-                "own. It may be waiting on a terminal prompt or a command reading input. Open "
-                "the session to check, then answer the prompt or interrupt it."
-            ),
+            title=title,
+            body_md=body,
             links=[],
             actions=[],
             media=[],
@@ -1222,7 +1276,83 @@ class ReliabilityLoop:
         try:
             await asyncio.to_thread(store.create, item)
         except (DuplicateInboxItemError, OmnigentError):
-            _logger.info("Reliability: stalled-session notice for %s not posted", view.id)
+            _logger.info("Reliability: owner notice not posted: %s", title)
+
+    # -- host disk space -------------------------------------------------------
+
+    async def _check_disk(self, project: Any, state: ProjectState, now: float) -> None:
+        """Warn the owner and the Lead, once per level, when a host of the owner is low on disk.
+
+        Reads only what the owner's hosts last reported over their tunnels: no DB reads.
+        """
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        registry = getattr(self.app.state, "host_registry", None)
+        if registry is None:
+            return
+        reports = registry.disk_reports(project.user_id or RESERVED_USER_LOCAL)
+        for host_id, report in reports.items():
+            if now - report.received_at > _DISK_REPORT_MAX_AGE_S:
+                continue
+            for volume in report.volumes:
+                key = f"{host_id} {volume.path}"
+                warned = state.disk_warnings.get(key)
+                level = disk_level(volume.free_bytes, volume.total_bytes)
+                if warned is not None and level == 0:
+                    if volume.free_bytes >= _DISK_REARM_FACTOR * _disk_line(
+                        volume.total_bytes, *_DISK_LINES[1]
+                    ):
+                        state.disk_warnings.pop(key, None)
+                    continue
+                if level == 0 or (warned is not None and level <= warned.level):
+                    continue
+                # Every project of the owner sees the same report, so they share one notice.
+                since = warned.since if warned is not None else report.received_at
+                state.disk_warnings[key] = DiskWarning(level=level, since=since)
+                await self._warn_low_disk(project, key, report.name, volume, level, since)
+
+    async def _warn_low_disk(
+        self,
+        project: Any,
+        key: str,
+        host_name: str,
+        volume: HostDiskVolume,
+        level: int,
+        since: float,
+    ) -> None:
+        free = _gigabytes(volume.free_bytes)
+        total = _gigabytes(volume.total_bytes)
+        percent = 100 * volume.free_bytes / volume.total_bytes
+        where = f"`{volume.path}` on host {host_name}"
+        space = f"{free} free of {total} ({percent:.0f}%)"
+        router = await router_session_id(self.app, project)
+        await self._post_owner_notice(
+            project,
+            await self._session(router) if router else None,
+            title=(
+                f"Disk almost full on host {host_name}"
+                if level == 2
+                else f"Disk space is low on host {host_name}"
+            ),
+            body=(
+                f"{where} has {space}. When it fills, git writes and agent sessions on that "
+                "host fail. Free space by removing finished worktrees, stopped containers or "
+                f"old build caches. The Lead of {project.name} was told too."
+            ),
+            topic=f"low disk {key} {level} {int(since)}",
+        )
+        if router is not None:
+            await self._send(
+                router,
+                f"[{NOTE_PREFIX}] {where} has only {space}. When it fills, every git write "
+                "and session on that host fails. Remove this project's finished worktrees and "
+                "stopped test containers, and ask its workers to do the same. Don't delete "
+                "other projects' files. The owner was told too.",
+                project.user_id,
+            )
+        _logger.warning(
+            "Reliability: project %s: %s has %s", project.id, where.replace("`", ""), space
+        )
 
     # -- waiting on the owner --------------------------------------------------
 

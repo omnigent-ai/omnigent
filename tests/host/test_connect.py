@@ -46,6 +46,7 @@ from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
+    SERVER_CAP_DISK_STATUS,
     SERVER_CAP_TMUX_READINESS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
@@ -58,6 +59,7 @@ from omnigent.host.frames import (
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsFrame,
     HostDetectCredentialsResultFrame,
+    HostDiskStatusFrame,
     HostFsRequestFrame,
     HostHarnessLoginCancelFrame,
     HostHarnessLoginCancelResultFrame,
@@ -2206,6 +2208,35 @@ async def test_live_readiness_matches_server_vocabulary(
     assert sent == {"codex": True, "devin-native": expected_native}
     if not server_capabilities:
         assert all(value in _PRE_TMUX_SERVER_READINESS for value in sent.values())
+    _cleanup_host(host)
+
+
+@pytest.mark.parametrize("aware", [False, True], ids=["older-server", "disk-aware-server"])
+async def test_disk_status_goes_only_to_a_server_that_reads_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, aware: bool
+) -> None:
+    """An older server would log every report as a malformed frame, so it gets none."""
+    monkeypatch.setattr("omnigent.host.disk_status.host_disk_paths", lambda: [tmp_path])
+    host = _make_host_process()
+    host._server_capabilities = frozenset({SERVER_CAP_DISK_STATUS} if aware else ())
+    ws = _RecordingWS()
+
+    task = asyncio.create_task(host._disk_status_loop(ws))
+    try:
+        if aware:
+            await asyncio.wait_for(ws.first_send.wait(), timeout=2.0)
+        else:
+            await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        await _cancel(task)
+
+    if not aware:
+        assert ws.sent == []
+    else:
+        report = decode_host_frame(ws.sent[0])
+        assert isinstance(report, HostDiskStatusFrame)
+        [volume] = report.volumes
+        assert 0 <= volume.free_bytes <= volume.total_bytes
     _cleanup_host(host)
 
 

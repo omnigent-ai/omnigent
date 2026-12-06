@@ -11,8 +11,10 @@ from typing import Any
 import pytest
 
 from omnigent.entities.project_ticket import DEFAULT_STAGE_NAMES
+from omnigent.host.frames import HostDiskVolume
 from omnigent.server import project_memory_review as memory_review
 from omnigent.server import project_reliability as reliability
+from omnigent.server.host_registry import HostRegistry
 
 STAGES = [
     {"id": "open", "name": "Pending"},
@@ -910,6 +912,74 @@ async def test_an_idle_lead_or_one_with_output_of_its_own_is_left_alone(world) -
         world.conversations.add_item("lead", "own")
         await world.loop.check_project("p1", None, now=minute * MINUTE)
     assert _stall_alerts(world) == ([], [])
+
+
+GIB = 1024**3
+
+
+def _host_reports(world: SimpleNamespace, *, owner: str = "local") -> Any:
+    """Make the owner's host `dev-box` report its `/home` free space, then run a pass."""
+    registry = HostRegistry()
+    world.loop.app.state.host_registry = registry
+    host = SimpleNamespace(workspace_id=0, host_id="a" * 32, owner=owner, hello=SimpleNamespace())
+    host.hello.name = "dev-box"
+
+    async def report(free_gib: float, minute: int, *, reported_minute: int | None = None) -> None:
+        volume = HostDiskVolume(
+            path="/home", free_bytes=int(free_gib * GIB), total_bytes=1000 * GIB
+        )
+        at = minute if reported_minute is None else reported_minute
+        registry.record_disk_status(host, [volume], now=at * MINUTE)
+        await world.loop.check_project("p1", None, now=minute * MINUTE)
+
+    return report
+
+
+def _disk_alerts(world: SimpleNamespace) -> tuple[list[str], list[str]]:
+    """The owner's Inbox titles, and the low-disk messages the lead got."""
+    owner = [item.title for item in world.inbox.created]
+    lead = [text for sid, text in world.inputs.sent if sid == "lead" and "host dev-box" in text]
+    return owner, lead
+
+
+async def test_a_host_low_on_disk_warns_the_owner_and_the_lead_once_per_level(world) -> None:
+    report = _host_reports(world)
+    await report(150, 0)
+    assert _disk_alerts(world) == ([], [])
+    for minute in range(5, 30, 5):
+        await report(90, minute)  # under the 100 GiB line of a 1000 GiB disk
+    owner, lead = _disk_alerts(world)
+    assert owner == ["Disk space is low on host dev-box"] and len(lead) == 1
+    assert "`/home` on host dev-box has only 90 GB free of 1000 GB (9%)" in lead[0]
+    # A redeploy remembers it was told.
+    world.loop = world.new_loop()
+    await report(90, 30)
+    await report(15, 35)  # under 20 GiB: critical, so warned once more
+    owner, lead = _disk_alerts(world)
+    assert owner[1:] == ["Disk almost full on host dev-box"] and len(lead) == 2
+    await report(110, 40)  # back over the low line, but not clear of it
+    await report(90, 45)
+    assert [len(alerts) for alerts in _disk_alerts(world)] == [2, 2]
+    await report(130, 50)  # clear, so the next drop is a new warning
+    await report(90, 55)
+    assert [len(alerts) for alerts in _disk_alerts(world)] == [3, 3]
+    assert len({item.dedupe_key for item in world.inbox.created}) == 3
+
+
+async def test_a_stale_report_or_another_users_host_warns_no_one(world) -> None:
+    report = _host_reports(world)
+    await report(5, 60, reported_minute=30)  # the host went away half an hour ago
+    report = _host_reports(world, owner="someone-else")
+    await report(5, 60)
+    assert _disk_alerts(world) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("free_gib", "total_gib", "level"),
+    [(99, 1000, 1), (101, 1000, 0), (19, 1000, 2), (9, 100, 1), (11, 100, 0), (2, 100, 2)],
+)
+def test_disk_level_lines(free_gib: int, total_gib: int, level: int) -> None:
+    assert reliability.disk_level(free_gib * GIB, total_gib * GIB) == level
 
 
 def test_memory_review_is_off_unless_the_project_turns_it_on() -> None:

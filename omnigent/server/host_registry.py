@@ -43,6 +43,7 @@ from omnigent.harness_accounts import HarnessAccounts
 from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     CAP_CODEX_SIDE_CHAT,
+    HostDiskVolume,
     HostHelloFrame,
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
@@ -653,6 +654,22 @@ class HostConnection:
             _logger.exception("Host %s outbound queue diagnostics failed", self.host_id)
 
 
+@dataclass(frozen=True)
+class HostDiskReport:
+    """A host's latest free-space report.
+
+    :param name: The host's name from its hello, e.g. ``"dev-box"``.
+    :param owner: User who owns the host tunnel the report arrived on.
+    :param volumes: Free space per filesystem.
+    :param received_at: Unix time the report arrived.
+    """
+
+    name: str
+    owner: str | None
+    volumes: tuple[HostDiskVolume, ...]
+    received_at: float
+
+
 class HostRegistry:
     """Thread-safe registry of live host WebSocket connections.
 
@@ -685,6 +702,8 @@ class HostRegistry:
         # Whether each host starts at boot, as it last reported; kept across a disconnect,
         # which is when the Automations page needs it.
         self._starts_at_boot: dict[str, bool] = {}
+        # Latest free-space report per (workspace_id, canonical host_id); old ones are stale.
+        self._disk_reports: dict[tuple[int, str], HostDiskReport] = {}
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
@@ -976,8 +995,33 @@ class HostRegistry:
             reported = self._interactive_shells.get(_canonical_host_id(host_id))
         return list(reported) if reported is not None else None
 
+    def record_disk_status(
+        self, conn: HostConnection, volumes: list[HostDiskVolume], *, now: float | None = None
+    ) -> None:
+        """Keep *conn*'s latest free-space report, attributed to its owner."""
+        report = HostDiskReport(
+            name=conn.hello.name,
+            owner=conn.owner,
+            volumes=tuple(volumes),
+            received_at=time.time() if now is None else now,
+        )
+        with self._lock:
+            self._disk_reports[(conn.workspace_id, _canonical_host_id(conn.host_id))] = report
+
+    def disk_reports(
+        self, owner: str | None, workspace_id: int | None = None
+    ) -> dict[str, HostDiskReport]:
+        """The latest free-space report of each host *owner* connected, by host id."""
+        ws_id = current_workspace_id() if workspace_id is None else workspace_id
+        with self._lock:
+            return {
+                host_id: report
+                for (ws, host_id), report in self._disk_reports.items()
+                if ws == ws_id and report.owner == owner
+            }
+
     def starts_at_boot(self, host_id: str) -> bool | None:
-        """Whether *host_id* last reported a service that starts it at boot; ``None`` if unknown."""
+        """Whether *host_id* last reported starting at boot; ``None`` if unknown."""
         with self._lock:
             return self._starts_at_boot.get(_canonical_host_id(host_id))
 

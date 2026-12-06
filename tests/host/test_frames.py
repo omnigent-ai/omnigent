@@ -23,6 +23,8 @@ from omnigent.host.frames import (
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsFrame,
     HostDetectCredentialsResultFrame,
+    HostDiskStatusFrame,
+    HostDiskVolume,
     HostFsRequestFrame,
     HostFsResultFrame,
     HostFsWriteFrame,
@@ -88,6 +90,28 @@ from omnigent.host.frames import (
     parse_server_capabilities,
     workspace_missing_message,
 )
+
+
+def test_disk_status_frame_round_trip() -> None:
+    frame = HostDiskStatusFrame(
+        volumes=[HostDiskVolume(path="/home", free_bytes=3, total_bytes=10)]
+    )
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+
+
+@pytest.mark.parametrize(
+    "volumes",
+    [
+        None,
+        ["/home"],
+        [{"path": "/home", "free_bytes": True, "total_bytes": 10}],
+        [{"path": "/home", "free_bytes": -1, "total_bytes": 10}],
+        [{"path": "/home", "free_bytes": 0, "total_bytes": 0}],
+    ],
+)
+def test_disk_status_frame_rejects_malformed_volumes(volumes: object) -> None:
+    with pytest.raises(ValueError):
+        decode_host_frame(json.dumps({"kind": "host.disk_status", "volumes": volumes}))
 
 
 def test_import_local_frames_round_trip() -> None:
