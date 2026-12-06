@@ -44,6 +44,7 @@ from omnigent.stores.space_store.local import LocalSpaceStore
 PROJECT_PATHS = frozenset(
     {
         "/v1/factory/shared-with-me",
+        "/v1/factory/updates",
         "/v1/projects",
         "/v1/projects/{project_id}/factory",
         "/v1/projects/{project_id}/memory/search",  # Requires the optional memory store.
