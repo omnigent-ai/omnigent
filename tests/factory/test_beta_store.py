@@ -46,6 +46,7 @@ from omnigent.factory.beta.store import (
     BetaStoreError,
     BetaValueTooLargeError,
     SqlAlchemyBetaFactoryStore,
+    WorkerLease,
     day_of,
     is_reserved_scope,
     paired_kinds,
@@ -159,10 +160,10 @@ def test_insert_only_documents_preserve_existing_rows_and_caps(
     closed: set[str],
 ) -> None:
     for index in range(5):
-        assert store.put_doc(project, "note", f"k{index}", {"v": 2}, insert_only=True)
+        assert store.put_doc(project, "note", f"k{index}", {"v": 2}, insert_only=True) is True
     before = _docs(db_uri, project, kinds.DOC_KINDS["note"].code)
     with recorded_statements(engines=[store._engine]) as statements:
-        assert not store.put_doc(project, "note", "k0", {"v": 1}, insert_only=True)
+        assert store.put_doc(project, "note", "k0", {"v": 1}, insert_only=True) is False
     assert not any(
         sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements
     )
@@ -175,7 +176,7 @@ def test_insert_only_documents_preserve_existing_rows_and_caps(
     } == {kinds.DOC_KINDS["note"].code.to_bytes(2, "big"): 5, b"total": 5}
     closed.add(project)
     with recorded_statements(engines=[store._engine]) as statements:
-        assert not store.put_doc(project, "note", "new", {"v": 1}, insert_only=True)
+        assert store.put_doc(project, "note", "new", {"v": 1}, insert_only=True) is False
     assert statements == []
 
 
@@ -192,6 +193,22 @@ def test_document_caps_count_new_keys_exactly(
         store.put_doc(project, "note", "k5", {"v": 1})
     assert store.delete_doc(project, "note", "k0") is True
     assert store.put_doc(project, "note", "k5", {"v": 1}) is True
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(
+                SqlBetaFactoryDoc.workspace_id == 0,
+                SqlBetaFactoryDoc.project_id == project,
+                SqlBetaFactoryDoc.kind == 901,
+                SqlBetaFactoryDoc.doc_key == b"k1",
+            )
+            .values(doc_key=b"bad\xff", payload={"text": "no version"})
+        )
+    page = store.list_docs(project, "note")
+    assert page.unreadable == 1 and b"bad\xff" in page.raw_keys
+    assert store.delete_doc_by_raw_key(project, "note", b"bad\xff") is True
+    assert store.delete_doc_by_raw_key(project, "note", b"bad\xff") is False
+    assert store.put_doc(project, "note", "k6", {"v": 1}) is True
     assert store.put_doc(uuid.uuid4().hex, "note", "k6", {"v": 1}) is True
 
     # Writers race new keys past the cap of 5, and on an empty project they also
@@ -225,6 +242,36 @@ def test_document_caps_count_new_keys_exactly(
     with pytest.raises(BetaCapError):
         store.put_doc(project, "seen", "s1", {"v": 1})
     assert [doc.key for doc in store.list_docs(project, "seen").items] == ["s0"]
+
+    # Build inserts share the locked total, but stop before ordinary kinds do.
+    from dataclasses import replace
+
+    monkeypatch.setattr(beta_store, "PROJECT_DOC_CAP", 50_000)
+    build_kind = replace(kinds.DOC_KINDS["seen"], project_total_cap=6)
+    monkeypatch.setitem(kinds.DOC_KINDS, "seen", build_kind)
+    reserved = uuid.uuid4().hex
+    for index in range(4):
+        store.put_doc(reserved, "note", f"n{index}", {"v": 1})
+    store.put_doc(reserved, "seen", "seed", {"v": 1})
+    barrier = threading.Barrier(racing, timeout=30)
+
+    def build_insert(index: int) -> bool:
+        with workspace_scope(0):
+            barrier.wait()
+            try:
+                return store.put_doc(reserved, "seen", f"r{index}", {"v": 1})
+            except BetaCapError as exc:
+                assert exc.limit == "total" and exc.cap == 6
+                return False
+
+    with ThreadPoolExecutor(racing) as pool:
+        assert sorted(pool.map(build_insert, range(racing))) == [False] * 7 + [True]
+    assert store.put_doc(reserved, "note", "n4", {"v": 1}) is True
+    assert store.put_doc(reserved, "seen", "seed", {"v": 2}) is True
+    with store._session("read_build_headroom") as session:
+        assert store._room(session, 0, reserved, build_kind) == 0
+    assert len(store.list_docs(reserved, "note").items) == 5
+    assert len(store.list_docs(reserved, "seen").items) == 2
 
 
 def test_each_user_has_a_scope_with_caps_of_their_own(
@@ -949,7 +996,7 @@ def test_refusals_name_their_limit_and_when_to_retry(
 
 
 def test_oversized_values_are_refused_without_counting(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, db_uri: str
 ) -> None:
     with pytest.raises(BetaValueTooLargeError):
         store.put_doc(project, "note", "k" * 129, {"v": 1})
@@ -965,6 +1012,13 @@ def test_oversized_values_are_refused_without_counting(
     assert store.get_doc(project, "note", "big") is None
     for index in range(5):
         assert store.put_doc(project, "note", f"k{index}", {"v": 1}) is True
+    counters = _docs(db_uri, project, kinds.COUNTER_KIND_CODE)
+    for raw_key in ("k0", b"k" * 129):
+        with recorded_statements(engines=[store._engine]) as statements:
+            with pytest.raises(BetaStoreError, match="physical document key"):
+                store.delete_doc_by_raw_key(project, "note", raw_key)
+        assert statements == []
+        assert _docs(db_uri, project, kinds.COUNTER_KIND_CODE) == counters
 
 
 def test_document_writes_are_rate_limited_per_project_and_kind(
@@ -1180,7 +1234,9 @@ def test_reads_skip_payloads_they_cannot_open(
         [{"v": 1, "n": 1}],
     ]
     # Each page counts the rows it left out, so a caller can say that it did.
-    assert store.list_docs(project, "note", limit=len(docs)).unreadable == len(docs)
+    damaged = store.list_docs(project, "note", limit=len(docs))
+    assert damaged.unreadable == len(docs)
+    assert damaged.raw_keys == tuple(key for key, _ in docs)
     first_events = store.read_events(
         project, "usage", first_day=day, last_day=day, limit=len(payloads)
     )
@@ -1206,6 +1262,7 @@ def test_rows_are_scoped_to_their_workspace(
     with workspace_scope(2):
         assert store.get_doc(project, "note", "k") is None
         assert store.list_docs(project, "note").items == []
+        assert store.delete_doc_by_raw_key(project, "note", b"k") is False
         assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
         for index in range(5):
             assert store.put_doc(project, "note", f"k{index}", {"v": 1}) is True
@@ -1225,10 +1282,26 @@ def test_a_closed_gate_drops_every_call_without_a_query(
     closed.update({project, user})
     with recorded_statements(engines=[store._engine, get_or_create_engine(db_uri)]) as statements:
         assert store.put_doc(project, "note", "k2", {"v": 1}) is False
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            store.put_doc(
+                project,
+                "note",
+                "k2",
+                {"v": 1},
+                insert_only=True,
+                lease=WorkerLease("test-writer", "test-holder"),
+            )
         assert store.put_doc(user, "user_note", "k", {"v": 1}) is False
         assert store.get_doc(project, "note", "k") is None
         assert store.list_docs(project, "note").items == []
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            store.list_docs(project, "note", require_enabled=True)
         assert store.delete_doc(project, "note", "k") is False
+        assert store.delete_doc_by_raw_key(project, "note", b"k") is False
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            store.delete_doc_by_raw_key(
+                project, "note", b"k", lease=WorkerLease("test-writer", "test-holder")
+            )
         assert store.append_events(project, "usage", [{"v": 1}]) == 0
         assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
     assert statements == []
@@ -1466,6 +1539,7 @@ def test_worker_leases_do_not_use_factory_cipher(
     project: str,
     monkeypatch: pytest.MonkeyPatch,
     encrypted_default: bool,
+    clock: FakeClock,
 ) -> None:
     default_cipher = _BatchCipher()
     if encrypted_default:
@@ -1480,10 +1554,19 @@ def test_worker_leases_do_not_use_factory_cipher(
         for method in ("encrypt", "decrypt", "encrypt_many", "decrypt_many"):
             patch.setattr(cipher, method, refuse)
         assert store.acquire_lease("batch-test", "holder", 60) == {}
-        assert store.acquire_lease("batch-test", "holder", 60, state={"cursor": 1}) == {
-            "cursor": 1
-        }
+        store.checkpoint_lease("batch-test", "holder", 60, state={"cursor": 1})
+        with workspace_scope(7), pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "holder", 60, state={"cursor": 2})
+        with pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "other", 60, state={"cursor": 2})
+        clock.now += 60
+        with pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "holder", 60, state={"cursor": 2})
         store.release_lease("batch-test", "holder")
+        with pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "holder", 60, state={"cursor": 2})
         assert store.acquire_lease("batch-test", "next", 60) == {"cursor": 1}
         store.release_lease("batch-test", "next", completed=True)
+        with pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "next", 60, state={"cursor": 2})
     assert default_cipher.calls == ([("encrypt", 0, 1)] * 3 if encrypted_default else [])

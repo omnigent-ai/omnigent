@@ -1861,6 +1861,25 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ).all()
             ]
 
+    def list_project_conversation_ids_page(
+        self,
+        project_id: str,
+        *,
+        after: str | None = None,
+        include_after: bool = False,
+        limit: int = 128,
+    ) -> list[str]:
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        meta = SqlConversationMetadata
+        stmt = select(meta.id).where(
+            meta.workspace_id == current_workspace_id(), meta.project_id == project_id
+        )
+        if after is not None:
+            stmt = stmt.where(meta.id >= after if include_after else meta.id > after)
+        with self._session("list_project_conversation_ids_page") as session:
+            return list(session.scalars(stmt.order_by(meta.id).limit(limit)))
+
     def list_side_chat_ids(
         self,
         parent_id: str,

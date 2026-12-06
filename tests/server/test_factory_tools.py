@@ -170,6 +170,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
     )
     listed = await _rpc(client, agent, "tools/list")
     assert [tool["name"] for tool in listed.json()["result"]["tools"]] == [
+        "line_stats_record",
         "kpis_get",
         "kpis_set",
         "mandate_propose",

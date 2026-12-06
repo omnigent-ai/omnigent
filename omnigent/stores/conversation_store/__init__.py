@@ -947,6 +947,22 @@ class ConversationStore(ABC):
         """
         ...
 
+    def list_project_conversation_ids_page(
+        self,
+        project_id: str,
+        *,
+        after: str | None = None,
+        include_after: bool = False,
+        limit: int = 128,
+    ) -> list[str]:
+        """Return workspace-scoped project member IDs in ascending key order.
+
+        The last ID is a value cursor, so continuation survives its removal.
+        Include it when resuming a partially consumed member.
+        Includes archived, child and side-chat members without hydrating them.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def list_side_chat_ids(
         self,
