@@ -1,4 +1,4 @@
-"""The beta queue, worker leases, the expiry purge and the deleted-project sweep."""
+"""Worker leases, the expiry purge and the deleted-project sweep."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db import envelope
 from omnigent.db.beta_factory_models import (
     SqlBetaFactoryDoc,
     SqlBetaFactoryEvent,
@@ -32,7 +31,6 @@ from omnigent.factory.beta import kinds
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.kinds import (
     COUNTER_KIND_CODE,
-    DEAD_LETTER_KIND_CODE,
     EventStream,
 )
 from omnigent.factory.beta.store import (
@@ -48,8 +46,7 @@ from omnigent.factory.ticket_store import (
     SqlAlchemyProjectTicketStore,
 )
 from tests._helpers.statements import recorded_statements
-from tests.db.test_envelope import _XorCipher
-from tests.factory._beta_helpers import FakeClock, _docs, _statements
+from tests.factory._beta_helpers import FakeClock, _docs
 
 pytestmark = pytest.mark.usefixtures("_beta_registry")
 
@@ -96,539 +93,6 @@ def test_parallel_work_propagates_thread_errors() -> None:
 
     with pytest.raises(ValueError, match="worker failed"):
         _in_parallel(fail)
-
-
-def test_claims_hide_in_flight_items_until_their_lease_expires(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    first = store.enqueue("jobs", project, {"v": 1, "n": 1})
-    clock.now += 1
-    second = store.enqueue("jobs", project, {"v": 1, "n": 2})
-    later = store.enqueue("jobs", project, {"v": 1, "n": 3}, delay_seconds=300)
-    clock.now += 1
-    claimed = store.claim("jobs")
-    assert [(item.id, item.attempts) for item in claimed] == [(first, 1), (second, 1)]
-    assert claimed[0].payload == {"v": 1, "n": 1}
-    assert store.claim("jobs") == []
-    assert store.ack(claimed[0]) is True and store.ack(claimed[0]) is False
-    clock.now += 61
-    [again] = store.claim("jobs")
-    assert (again.id, again.attempts) == (second, 2)
-    store.retry(claimed[1])
-    clock.now += 10
-    assert store.claim("jobs") == []
-    assert store.ack(claimed[1]) is False
-    # Even a late failure at the attempt limit cannot delete the newer claim.
-    with monkeypatch.context() as patch:
-        patch.setitem(
-            beta_store.QUEUES,
-            "jobs",
-            replace(beta_store.QUEUES["jobs"], max_attempts=1),
-        )
-        store.retry(claimed[1])
-    assert _docs(db_uri, project, DEAD_LETTER_KIND_CODE) == {}
-    assert store.ack(again) is True
-    clock.now += 300
-    assert [item.id for item in store.claim("jobs")] == [later]
-
-    monkeypatch.setattr(beta_store, "CLAIM_MAX", 2)
-    for _ in range(3):
-        store.enqueue("jobs", project, {"v": 1})
-    assert len(store.claim("jobs", limit=10)) == 2
-
-
-def test_concurrent_claims_never_share_an_item(
-    store: SqlAlchemyBetaFactoryStore, project: str
-) -> None:
-    queued = {store.enqueue("jobs", project, {"v": 1}) for _ in range(10)}
-    first, second = _in_parallel(lambda: [item.id for item in store.claim("jobs")])
-    assert set(first).isdisjoint(second) and set(first) | set(second) == queued
-
-
-def test_postgres_claim_skips_rows_before_the_first_claimer_commits(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    if store._engine.dialect.name != "postgresql":
-        pytest.skip("PostgreSQL row locking")
-    queued = {store.enqueue("jobs", project, {"v": 1}) for _ in range(2)}
-    locked, release = threading.Event(), threading.Event()
-    first_store = SqlAlchemyBetaFactoryStore(db_uri, clock=clock, gate=lambda _: True)
-    write = first_store._write
-
-    def hold_claim(operation: str, callback: Any) -> Any:
-        def hold(session: Any) -> Any:
-            result = callback(session)
-            locked.set()
-            assert release.wait(timeout=10), "first claim was never released"
-            return result
-
-        return write(operation, hold)
-
-    def claim(source: SqlAlchemyBetaFactoryStore) -> Any:
-        with workspace_scope(0):
-            return source.claim("jobs", limit=1)
-
-    monkeypatch.setattr(first_store, "_write", hold_claim)
-    try:
-        with ThreadPoolExecutor(2) as pool:
-            first = pool.submit(claim, first_store)
-            try:
-                assert locked.wait(timeout=10), "first claim did not acquire its row"
-                # This must finish while the first transaction still owns its lock.
-                second = pool.submit(claim, store).result(timeout=5)
-                assert len(second) == 1
-            finally:
-                release.set()
-            first_items = first.result(timeout=10)
-        assert len(first_items) == 1
-        assert first_items[0].id != second[0].id
-        assert {first_items[0].id, second[0].id} == queued
-    finally:
-        first_store.close()
-
-
-@pytest.mark.parametrize("counter_key", [DEAD_LETTER_KIND_CODE.to_bytes(2, "big"), b"total"])
-def test_failed_items_back_off_then_become_dead_letters(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    counter_key: bytes,
-) -> None:
-    failing = store.enqueue("jobs", project, {"v": 1, "n": 1})
-    for attempt, backoff in ((1, 10), (2, 20), (3, None)):
-        [item] = store.claim("jobs")
-        assert item.attempts == attempt
-        store.retry(item)
-        if backoff is not None:
-            clock.now += backoff - 1
-            assert store.claim("jobs") == []
-            clock.now += 1
-    clock.now += 3_600
-    assert store.claim("jobs") == []
-    # A worker that never comes back: the claim after the last lease makes a dead letter.
-    abandoned = store.enqueue("jobs", project, {"v": 1, "n": 2})
-    for _ in range(3):
-        assert len(store.claim("jobs")) == 1
-        clock.now += 61
-    assert store.claim("jobs") == []
-    letters = _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
-    expires = day_of(clock.now) + beta_store.DEAD_LETTER_TTL_DAYS
-    assert letters[f"901:{failing}".encode()][0]["item"] == {"v": 1, "n": 1}
-    assert letters[f"901:{abandoned}".encode()] == (
-        {"v": 1, "queue": "jobs", "attempts": 3, "item": {"v": 1, "n": 2}},
-        expires,
-    )
-
-    monkeypatch.setattr(beta_store, "_DEAD_LETTERS", replace(beta_store._DEAD_LETTERS, cap=2))
-    capped = store.enqueue("jobs", project, {"v": 1})
-    for _ in range(3):
-        [item] = store.claim("jobs")
-        clock.now += 61
-    store.retry(item)
-    assert store.claim("jobs") == []
-    assert f"901:{capped}".encode() not in _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
-    assert capped in caplog.text and "BetaCapError" in caplog.text
-
-    monkeypatch.setattr(beta_store, "_DEAD_LETTERS", replace(beta_store._DEAD_LETTERS, cap=1000))
-    stuck = store.enqueue("jobs", project, {"v": 1, "private": "queue payload"})
-    for _ in range(3):
-        [last_claim] = store.claim("jobs")
-        clock.now += 61
-    docs, queue = SqlBetaFactoryDoc, SqlBetaFactoryQueue
-    counter_scope = (docs.project_id == project, docs.kind == COUNTER_KIND_CODE)
-    raw = sa.type_coerce(docs.payload, sa.LargeBinary)
-    with store._engine.begin() as connection:
-        connection.execute(
-            sa.update(docs)
-            .where(*counter_scope, docs.doc_key == counter_key)
-            .values(payload=sa.type_coerce(b"private damaged counter", sa.LargeBinary))
-        )
-        counters = dict(
-            connection.execute(sa.select(docs.doc_key, raw).where(*counter_scope)).all()
-        )
-    for _ in range(3):
-        healthy = store.enqueue("jobs", uuid.uuid4().hex, {"v": 1})
-        [claimed] = store.claim("jobs")
-        assert claimed.id == healthy and claimed.attempts == 1
-        assert store.ack(claimed)
-        with store._engine.connect() as connection:
-            assert connection.execute(sa.select(queue.id).where(queue.id == stuck)).first() is None
-            assert (
-                dict(connection.execute(sa.select(docs.doc_key, raw).where(*counter_scope)).all())
-                == counters
-            )
-        assert f"901:{stuck}".encode() not in _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
-        assert store.claim("jobs") == []
-        clock.now += 61
-    store.retry(last_claim)
-    assert "EnvelopeDecodeError" in caplog.text and project in caplog.text
-    assert stuck in caplog.text and "BetaUnreadableCounterError" in caplog.text
-    assert "private damaged counter" not in caplog.text and "queue payload" not in caplog.text
-
-
-@pytest.mark.parametrize("failure", ["kind-counter", "total-counter", "write"])
-@pytest.mark.parametrize("via_claim", [False, True], ids=["retry", "expired-claim"])
-def test_dead_letters_remain_retryable_while_the_cipher_is_unavailable(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    failure: str,
-    via_claim: bool,
-) -> None:
-    monkeypatch.setitem(
-        beta_store.QUEUES, "jobs", replace(beta_store.QUEUES["jobs"], max_attempts=1)
-    )
-    store.enqueue("jobs", project, {"v": 1})
-    [seed] = store.claim("jobs")
-    store.retry(seed)
-    cipher = _XorCipher()
-    if failure != "write":
-        docs = SqlBetaFactoryDoc
-        key = DEAD_LETTER_KIND_CODE.to_bytes(2, "big") if failure == "kind-counter" else b"total"
-        with monkeypatch.context() as patch:
-            patch.setitem(envelope._ciphers, "factory", cipher)
-            with store._engine.begin() as connection:
-                connection.execute(
-                    sa.update(docs)
-                    .where(
-                        docs.workspace_id == 0,
-                        docs.project_id == project,
-                        docs.kind == COUNTER_KIND_CODE,
-                        docs.doc_key == key,
-                    )
-                    .values(payload={"v": 1, "n": 1})
-                )
-    queued = store.enqueue("jobs", project, {"v": 1, "secret": "private queue payload"})
-    [item] = store.claim("jobs")
-    assert item.id == queued and item.attempts == 1
-    before = _raw_rows(store, SqlBetaFactoryQueue, project)
-    counters = _raw_rows(store, SqlBetaFactoryDoc, project)
-    healthy = store.enqueue("jobs", uuid.uuid4().hex, {"v": 1}) if via_claim else None
-
-    def unavailable(_plaintext: bytes) -> Any:
-        raise EnvelopeCipherUnavailableError("private cipher details")
-
-    with monkeypatch.context() as patch:
-        patch.setitem(envelope._ciphers, "factory", cipher if failure == "write" else None)
-        if failure == "write":
-            patch.setattr(cipher, "encrypt", unavailable)
-        if via_claim:
-            clock.now += 61
-            [claimed] = store.claim("jobs")
-            assert claimed.id == healthy and claimed.attempts == 1
-            assert store.ack(claimed)
-            [retained] = _raw_rows(store, SqlBetaFactoryQueue, project)
-            assert retained.attempts == item.attempts
-            assert retained.lease_until == retained.due_at == clock.now + 60
-        else:
-            store.retry(item)
-            assert _raw_rows(store, SqlBetaFactoryQueue, project) == before
-        retained_rows = _raw_rows(store, SqlBetaFactoryQueue, project)
-        store.retry(item)
-        assert _raw_rows(store, SqlBetaFactoryQueue, project) == retained_rows
-        assert _raw_rows(store, SqlBetaFactoryDoc, project) == counters
-    assert "Left a beta row in place" in caplog.text
-    assert "Dropped beta work item" not in caplog.text
-    assert (
-        "private queue payload" not in caplog.text and "private cipher details" not in caplog.text
-    )
-
-    monkeypatch.setitem(envelope._ciphers, "factory", cipher if failure != "write" else None)
-    store.retry(item)
-    assert _raw_rows(store, SqlBetaFactoryQueue, project) == []
-    letters = _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
-    assert letters[f"901:{queued}".encode()][0]["attempts"] == item.attempts
-    assert len(letters) == 2
-    counts = _docs(db_uri, project, COUNTER_KIND_CODE)
-    assert counts[DEAD_LETTER_KIND_CODE.to_bytes(2, "big")][0]["n"] == 2
-    assert counts[b"total"][0]["n"] == 2
-
-
-@pytest.mark.parametrize(
-    ("failure", "error_type"),
-    [
-        ("unreadable", None),
-        ("drop_work", sa.exc.OperationalError),
-        ("dead_letter_work", sa.exc.OperationalError),
-        ("drop_work", sa.exc.TimeoutError),
-        ("dead_letter_work", sa.exc.TimeoutError),
-    ],
-)
-def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    db_uri: str,
-    caplog: pytest.LogCaptureFixture,
-    closed: set[str],
-    clock: FakeClock,
-    monkeypatch: pytest.MonkeyPatch,
-    failure: str,
-    error_type: type[sa.exc.SQLAlchemyError] | None,
-) -> None:
-    damaged_project = uuid.uuid4().hex
-    damaged = store.enqueue("jobs", damaged_project, {"v": 1, "secret": "private payload"})
-    healthy = store.enqueue("jobs", project, {"v": 1, "ok": True})
-    if failure == "unreadable":
-        with get_or_create_engine(db_uri).begin() as connection:
-            connection.execute(
-                sa.update(SqlBetaFactoryQueue)
-                .where(SqlBetaFactoryQueue.id == damaged)
-                .values(payload=sa.type_coerce(b"private damaged payload", sa.LargeBinary))
-            )
-    elif failure == "drop_work":
-        closed.add(damaged_project)
-    else:
-        with get_or_create_engine(db_uri).begin() as connection:
-            connection.execute(
-                sa.update(SqlBetaFactoryQueue)
-                .where(SqlBetaFactoryQueue.id == damaged)
-                .values(attempts=3)
-            )
-    write = store._write
-
-    def fail_cleanup(operation: str, callback: Any) -> Any:
-        if operation != failure:
-            return write(operation, callback)
-        if error_type is sa.exc.TimeoutError:
-            raise sa.exc.TimeoutError("private checkout details")
-
-        def failed_transaction(session: Any) -> Any:
-            callback(session)
-            raise sa.exc.OperationalError("private statement", {}, RuntimeError("private payload"))
-
-        return write(operation, failed_transaction)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "_write", fail_cleanup)
-        [item] = store.claim("jobs")
-    assert item.id == healthy and item.payload == {"v": 1, "ok": True}
-    assert item.attempts == 1
-    with get_or_create_engine(db_uri).connect() as connection:
-        pending = connection.execute(
-            sa.select(
-                SqlBetaFactoryQueue.attempts,
-                SqlBetaFactoryQueue.lease_until,
-                SqlBetaFactoryQueue.due_at,
-            ).where(SqlBetaFactoryQueue.id == damaged)
-        ).first()
-    assert damaged in caplog.text
-    assert "private" not in caplog.text
-    assert all(record.exc_info is None for record in caplog.records)
-    if failure == "unreadable":
-        assert pending is None and "EnvelopeDecodeError" in caplog.text
-        return
-    assert pending is not None
-    assert pending.attempts == (3 if failure == "dead_letter_work" else 1)
-    assert pending.lease_until == pending.due_at == clock.now + 60
-    assert error_type is not None and error_type.__name__ in caplog.text
-    assert _docs(db_uri, damaged_project, DEAD_LETTER_KIND_CODE) == {}
-    assert store.ack(item)
-    clock.now += 61
-    assert store.claim("jobs") == []
-    with get_or_create_engine(db_uri).connect() as connection:
-        assert (
-            connection.execute(
-                sa.select(SqlBetaFactoryQueue.id).where(SqlBetaFactoryQueue.id == damaged)
-            ).first()
-            is None
-        )
-    letters = _docs(db_uri, damaged_project, DEAD_LETTER_KIND_CODE)
-    if failure == "dead_letter_work":
-        assert letters[f"901:{damaged}".encode()][0]["item"]["secret"] == "private payload"
-    else:
-        assert letters == {}
-
-
-@pytest.mark.parametrize("readable_count", [0, 1])
-def test_claims_keep_items_while_the_cipher_is_unavailable(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    readable_count: int,
-) -> None:
-    cipher = _XorCipher()
-    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
-    queued = []
-    for n in range(3):
-        queued.append(store.enqueue("jobs", project, {"v": 1, "n": n, "secret": "private"}))
-        clock.now += 1
-    before = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
-    decrypt = cipher.decrypt
-    calls = 0
-
-    def unavailable(metadata: dict[str, str], ciphertext: bytes) -> bytes:
-        nonlocal calls
-        calls += 1
-        if calls > readable_count:
-            raise EnvelopeCipherUnavailableError("private payload and key-service details")
-        return decrypt(metadata, ciphertext)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(cipher, "decrypt", unavailable)
-        claimed = store.claim("jobs")
-    assert [item.id for item in claimed] == queued[:readable_count]
-    assert calls == readable_count + 1
-    after = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
-    assert after.keys() == before.keys()
-    for item_id in queued[readable_count:]:
-        assert after[item_id] == before[item_id]
-    assert [record.getMessage() for record in caplog.records] == [
-        "Left a beta row in place while the cipher is unavailable "
-        f"in workspace 0, project {project}: "
-        f"jobs queue item {queued[readable_count]} (EnvelopeCipherUnavailableError)"
-    ]
-    assert all(record.exc_info is None for record in caplog.records)
-
-    recovered = store.claim("jobs")
-    assert [item.id for item in recovered] == queued[readable_count:]
-    assert [item.attempts for item in recovered] == [1] * len(recovered)
-    assert [item.payload["n"] for item in recovered] == list(range(readable_count, 3))
-    assert all(store.ack(item) for item in claimed + recovered)
-    assert _raw_rows(store, SqlBetaFactoryQueue, project) == []
-
-
-@pytest.mark.parametrize("readable_count", [1, 2])
-def test_dead_letters_retry_after_a_counter_cipher_outage(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    readable_count: int,
-) -> None:
-    cipher = _XorCipher()
-    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
-    # Seed both counters so dead-letter creation must decrypt them.
-    seeded = store.enqueue("jobs", project, {"v": 1})
-    for _ in range(3):
-        [item] = store.claim("jobs")
-        clock.now += 61
-    store.retry(item)
-    before = _raw_rows(store, SqlBetaFactoryDoc, project)
-    queued = store.enqueue("jobs", project, {"v": 1, "secret": "private"})
-    for _ in range(3):
-        [item] = store.claim("jobs")
-        clock.now += 61
-    decrypt = cipher.decrypt
-    calls = 0
-
-    def unavailable(metadata: dict[str, str], ciphertext: bytes) -> bytes:
-        nonlocal calls
-        calls += 1
-        if calls > readable_count:
-            raise EnvelopeCipherUnavailableError("private payload and key-service details")
-        return decrypt(metadata, ciphertext)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(cipher, "decrypt", unavailable)
-        assert store.claim("jobs") == []
-    [remaining] = _raw_rows(store, SqlBetaFactoryQueue, project)
-    assert remaining.id == queued and remaining.attempts == 3
-    assert remaining.lease_until == remaining.due_at == clock.now + 60
-    assert _raw_rows(store, SqlBetaFactoryDoc, project) == before
-    assert store.claim("jobs") == []
-    assert _raw_rows(store, SqlBetaFactoryQueue, project) == [remaining]
-    assert "private" not in caplog.text
-    clock.now += 61
-    assert store.claim("jobs") == []
-    assert _raw_rows(store, SqlBetaFactoryQueue, project) == []
-    letters = _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
-    assert set(letters) == {f"901:{seeded}".encode(), f"901:{queued}".encode()}
-    assert letters[f"901:{queued}".encode()][0] == {
-        "v": 1,
-        "queue": "jobs",
-        "attempts": 3,
-        "item": {"v": 1, "secret": "private"},
-    }
-
-
-@pytest.mark.parametrize("attempt", [1, 3], ids=["retry", "dead-letter"])
-def test_claims_drop_items_of_gated_off_projects(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    closed: set[str],
-    clock: FakeClock,
-    db_uri: str,
-    attempt: int,
-) -> None:
-    other = uuid.uuid4().hex
-    kept = store.enqueue("jobs", project, {"v": 1})
-    store.enqueue("jobs", other, {"v": 1})
-    closed.add(other)
-    with _statements([store._engine]) as statements:
-        assert store.enqueue("jobs", other, {"v": 1}) is None
-    assert statements == []
-    assert [item.id for item in store.claim("jobs")] == [kept]
-    closed.clear()
-    clock.now += 61
-    [previous] = store.claim("jobs")
-    assert previous.project_id == project
-    assert store.ack(previous)
-    queued = store.enqueue("jobs", project, {"v": 1})
-    for _ in range(attempt):
-        [item] = store.claim("jobs")
-        clock.now += 61
-    assert item.id == queued and item.attempts == attempt
-    closed.add(project)
-    store.retry(item)
-    with store._engine.connect() as connection:
-        assert (
-            connection.execute(
-                sa.select(SqlBetaFactoryQueue.id).where(SqlBetaFactoryQueue.id == queued)
-            ).first()
-            is None
-        )
-    assert _docs(db_uri, project, DEAD_LETTER_KIND_CODE) == {}
-    closed.clear()
-    assert store.claim("jobs") == []
-
-
-def test_claim_skips_a_corrupt_frame_without_losing_healthy_work(
-    store: SqlAlchemyBetaFactoryStore, project: str, db_uri: str
-) -> None:
-    corrupt = store.enqueue("jobs", project, {"v": 1})
-    healthy = store.enqueue("jobs", project, {"v": 1, "message": "Ready"})
-    queue = SqlBetaFactoryQueue
-    key = (
-        queue.workspace_id == 0,
-        queue.queue == beta_store.QUEUES["jobs"].code,
-        queue.id == corrupt,
-    )
-    with get_or_create_engine(db_uri).begin() as connection:
-        connection.execute(
-            sa.update(queue)
-            .where(*key)
-            .values(
-                payload=sa.literal(
-                    bytes([1, 0, 0, 1]) + b"invalid compressed frame",
-                    type_=sa.LargeBinary,
-                )
-            )
-        )
-    [claimed] = store.claim("jobs")
-    assert claimed.id == healthy and claimed.payload["message"] == "Ready"
-    with get_or_create_engine(db_uri).connect() as connection:
-        assert connection.execute(sa.select(queue.id).where(*key)).first() is None
-    assert store.ack(claimed)
-    later = store.enqueue("jobs", project, {"v": 1})
-    assert [item.id for item in store.claim("jobs")] == [later]
 
 
 @pytest.mark.parametrize(
@@ -688,7 +152,7 @@ def test_worker_leases_are_exclusive_and_keep_their_state(
         )
     assert run_purge(store, holder="cleanup", sleep=_no_sleep) == 0
     # Even with no registered consumers, abandoned leases expire in paced batches.
-    for registry in ("DOC_KINDS", "EVENT_STREAMS", "QUEUES"):
+    for registry in ("DOC_KINDS", "EVENT_STREAMS"):
         monkeypatch.setattr(beta_store, registry, {})
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
     retention = beta_store.WORKER_LEASE_RETENTION_SECONDS
@@ -696,7 +160,8 @@ def test_worker_leases_are_exclusive_and_keep_their_state(
     clock.now += retention + 61
     pauses: list[float] = []
     assert run_purge(store, holder="cleanup", sleep=pauses.append) == 2
-    assert pauses == [Pacing().pause_seconds]
+    # The full abandoned-lease batch and the retirement scan each pause.
+    assert pauses == [Pacing().pause_seconds] * 2
     assert run_sweep(store, holder="cleanup", sleep=_no_sleep) == 0
     with get_or_create_engine(db_uri).connect() as connection:
         assert list(connection.execute(sa.select(table.id)).scalars()) == [
@@ -1440,13 +905,11 @@ def test_sparse_stream_purge_uses_the_stream_led_index(
         assert_index_seek()
 
 
-@pytest.mark.parametrize("queue_stop", ["budget", "slow"])
 def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     store: SqlAlchemyBetaFactoryStore,
     clock: FakeClock,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    queue_stop: str,
 ) -> None:
     monkeypatch.setattr(beta_store, "SWEEP_PAGE_MAX", 3)
     day = day_of(clock.now)
@@ -1513,86 +976,6 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     )
     assert calls == [None]
 
-    monkeypatch.setattr(store, "deleted_projects", page)
-    monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
-    queue = SqlBetaFactoryQueue
-    queue_only = "6" * 32
-    kept_ids, removed_ids = [], []
-    # The first pages contain only reserved/live rows. A deleted project's rows
-    # may be delayed, leased or unreadable; cleanup needs only their ownership.
-    for index, owner in enumerate((WORKSPACE_SCOPE, alive, alive, queue_only, queue_only), 1):
-        item_id = store.enqueue("jobs", owner, {"v": 1}, delay_seconds=86_400)
-        stable_id = f"{index:032x}"
-        with store._engine.begin() as connection:
-            values: dict[str, Any] = {"id": stable_id, "lease_until": int(clock.now) + 100}
-            if owner == queue_only:
-                values["payload"] = sa.type_coerce(b"unreadable queue payload", sa.LargeBinary)
-            connection.execute(sa.update(queue).where(queue.id == item_id).values(**values))
-        (removed_ids if owner == queue_only else kept_ids).append(stable_id)
-    with workspace_scope(3):
-        # A project existing in another workspace does not keep this row alive.
-        removed_ids.append(store.enqueue("jobs", alive, {"v": 1}))
-    store.acquire_lease("reserved", "holder", 100)
-    reserved_rows = (
-        sa.select(
-            queue.id,
-            queue.due_at,
-            queue.lease_until,
-            sa.type_coerce(queue.payload, sa.LargeBinary),
-        )
-        .where(queue.project_id == WORKSPACE_SCOPE, queue.id != beta_store._lease_id("sweep"))
-        .order_by(queue.id)
-    )
-    with store._engine.connect() as connection:
-        reserved_before = connection.execute(reserved_rows).all()
-    sweep_queue = store.sweep_queue
-    queue_pages, project_reads = [], []
-
-    def timed_queue(state: dict[str, Any]) -> beta_store.PurgeBatch:
-        with _statements([store._engine]) as statements:
-            deleted = sweep_queue(state)
-        queue_selects = [
-            sql for sql in statements if sql.startswith("SELECT") and "beta_factory_queue" in sql
-        ]
-        project_selects = [
-            sql for sql in statements if sql.startswith("SELECT") and "projects" in sql
-        ]
-        assert len(queue_selects) == 1 and "LIMIT" in queue_selects[0]
-        assert "payload" not in queue_selects[0]
-        assert len(project_selects) <= 2
-        project_reads.append(len(project_selects))
-        queue_pages.append((deleted.deleted, dict(state)))
-        elapsed[0] += 0.6
-        return deleted
-
-    monkeypatch.setattr(store, "sweep_queue", timed_queue)
-    for _ in range(5):
-        run_sweep(
-            store,
-            holder="worker",
-            pacing=Pacing(budget_seconds=1, slow_batch_seconds=0.5 if queue_stop == "slow" else 5),
-            monotonic=lambda: elapsed[0],
-            sleep=_no_sleep,
-        )
-        if queue_pages[-1][1]["queue_complete"]:
-            break
-        with workspace_scope(0):
-            saved = store.acquire_lease("sweep", "inspect", 1)
-            assert saved is not None and saved["queue_after"] == queue_pages[-1][1]["queue_after"]
-            store.release_lease("sweep", "inspect")
-    assert queue_pages[-1][1]["queue_complete"]
-    assert queue_pages[0][0] == queue_pages[1][0] == 0
-    assert project_reads[:3] == [0, 1, 1]
-    assert sum(deleted for deleted, _ in queue_pages) == len(removed_ids)
-    with store._engine.connect() as connection:
-        assert connection.execute(reserved_rows).all() == reserved_before
-        assert set(
-            connection.execute(sa.select(queue.id).where(queue.queue == 901)).scalars()
-        ) == set(kept_ids)
-    # A completed walk wraps and reaches a new orphan before the former cursor.
-    store.enqueue("jobs", queue_only, {"v": 1})
-    assert run_sweep(store, holder="worker", sleep=_no_sleep) == 1
-
 
 def test_cross_workspace_queries_never_select_envelope_columns(
     store: SqlAlchemyBetaFactoryStore,
@@ -1604,7 +987,6 @@ def test_cross_workspace_queries_never_select_envelope_columns(
         project, title="Delivery", description="", stage_id="open", actor=EventActor()
     )
     store.put_doc(project, "note", "retained", {"v": 1})
-    store.enqueue("jobs", project, {"v": 1})
     with recorded_statements(db_uri, engines=[store._engine]) as statements:
         page = tickets.pending_notifications([NOTIFICATION_PENDING])
         event = next(event for event in page.items if event.ticket_id == ticket.id)
@@ -1643,36 +1025,6 @@ def test_cross_workspace_queries_never_select_envelope_columns(
                 assert re.search(rf"\b{table}\.workspace_id\s*=", remainder), statement
                 scoped_payload_reads.append(statement)
     assert scoped_payload_reads, "exercise workspace-bound lease reads as well as global scans"
-
-
-@pytest.mark.parametrize("age,delay", [(86_399, 0), (86_400, 0), (86_402, 86_401)])
-def test_claims_drop_aged_unavailable_items_only(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    monkeypatch: pytest.MonkeyPatch,
-    age: int,
-    delay: int,
-) -> None:
-    with monkeypatch.context() as patch:
-        patch.setitem(envelope._ciphers, "factory", _XorCipher())
-        old = store.enqueue("jobs", project, {"v": 1}, delay_seconds=delay)
-    clock.now += age - 1
-    good = store.enqueue("jobs", project, {"v": 1, "ok": True})
-    clock.now += 1
-    with monkeypatch.context() as patch:
-        patch.setitem(envelope._ciphers, "factory", _XorCipher())
-        young = store.enqueue("jobs", project, {"v": 1})
-    before = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
-    claimed = store.claim("jobs")
-    remaining = {row.id for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
-    if age < 86_400:
-        assert claimed == [] and old in remaining
-    else:
-        assert [item.id for item in claimed] == [good] and old not in remaining
-    assert young in remaining
-    after = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
-    assert after[young] == before[young]
 
 
 @pytest.mark.parametrize("phase", ["create", "enter"])
@@ -1752,3 +1104,219 @@ def test_sweep_background_provider_outage_isolated_and_retried(
     with workspace_scope(7):
         assert store.get_doc(project, "note", "x") is None
         assert store.get_doc(other_project, "note", "x") is None
+
+
+@pytest.mark.parametrize("worker", ["purge", "sweep"])
+def test_retention_workers_take_renew_and_release_their_lease(
+    store: SqlAlchemyBetaFactoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+    worker: str,
+) -> None:
+    acquired, released = [], []
+    acquire, release = store.acquire_lease, store.release_lease
+
+    def take(name: str, holder: str, seconds: int, **kwargs: Any) -> Any:
+        saved = acquire(name, holder, seconds, **kwargs)
+        assert saved is not None
+        assert acquire(name, "another-worker", seconds) is None
+        acquired.append((name, holder))
+        return saved
+
+    def finish(name: str, holder: str, *, completed: bool = False) -> None:
+        released.append((name, holder, completed))
+        release(name, holder, completed=completed)
+
+    monkeypatch.setattr(store, "acquire_lease", take)
+    monkeypatch.setattr(store, "release_lease", finish)
+    run = run_purge if worker == "purge" else run_sweep
+    with workspace_scope(3):
+        assert run(store, holder="worker", sleep=_no_sleep) == 0
+    assert len(acquired) > 1 and set(acquired) == {(worker, "worker")}
+    assert released == [(worker, "worker", True)]
+    with store._engine.connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(SqlBetaFactoryQueue.id).where(*beta_store._lease_pk(worker))
+            ).first()
+            is None
+        )
+
+
+@pytest.mark.parametrize("projects_complete", [False, True])
+@pytest.mark.parametrize("claims_complete", [False, True])
+@pytest.mark.parametrize("queue_complete", [False, True])
+def test_sweep_resumes_saved_state_with_old_queue_keys(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    projects_complete: bool,
+    claims_complete: bool,
+    queue_complete: bool,
+) -> None:
+    project = "2" * 32
+    store.put_doc(project, "note", "orphan", {"v": 1})
+    project_cursor = [0, 0, "1" * 32]
+    claim_cursor = ["slack_channel", 4, b"C0BEFORE".hex()]
+    state = {
+        "cursor": project_cursor,
+        "claims_after": claim_cursor,
+        "projects_complete": projects_complete,
+        "claims_complete": claims_complete,
+        "queue_after": [0, 100, "f" * 32],
+        "queue_complete": queue_complete,
+    }
+    assert store.acquire_lease("sweep", "previous-worker", 60, state=state) == state
+    store.release_lease("sweep", "previous-worker")
+    discovered, checked = [], []
+    discover, check = store.deleted_projects, store.sweep_claims
+
+    def projects(after: Any) -> Any:
+        discovered.append(after)
+        return discover(after)
+
+    def claims(*args: Any) -> Any:
+        checked.append((current_workspace_id(), *args))
+        return check(*args)
+
+    monkeypatch.setattr(store, "deleted_projects", projects)
+    monkeypatch.setattr(store, "sweep_claims", claims)
+    assert run_sweep(store, holder="worker", sleep=_no_sleep) == (0 if projects_complete else 3)
+    assert bool(discovered) is not projects_complete
+    assert bool(checked) is not claims_complete
+    if not projects_complete:
+        assert discovered[0] == project_cursor
+    if not claims_complete:
+        assert checked[0] == (
+            claim_cursor[1],
+            claim_cursor[0],
+            claim_cursor[2],
+        )
+    # A completed pass removes the old state; the next pass starts from the beginning.
+    assert store.acquire_lease("sweep", "next-worker", 60) == {}
+    store.release_lease("sweep", "next-worker", completed=True)
+    assert run_sweep(store, holder="worker", sleep=_no_sleep) == (3 if projects_complete else 0)
+    assert store.get_doc(project, "note", "orphan") is None
+
+
+def test_purge_still_removes_leftover_dead_letter_documents(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, db_uri: str
+) -> None:
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlBetaFactoryDoc).values(
+                workspace_id=0,
+                project_id=project,
+                kind=kinds.DEAD_LETTER_KIND_CODE,
+                doc_key=b"100:old-item",
+                payload={"v": 1},
+                updated_at=int(clock.now) - 8 * 86_400,
+                expires_day=day_of(clock.now) - 1,
+            )
+        )
+    assert run_purge(store, holder="worker", sleep=_no_sleep) == 1
+    assert _docs(db_uri, project, kinds.DEAD_LETTER_KIND_CODE) == {}
+
+
+def test_purge_retires_leftover_queue_rows_and_keeps_live_leases(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
+    queue = SqlBetaFactoryQueue
+    for workspace in (-3, 0, 7):
+        with workspace_scope(workspace):
+            assert store.acquire_lease("live-worker", "holder", 60) == {}
+        with store._engine.begin() as connection:
+            for code in (-1, 100):
+                connection.execute(
+                    sa.insert(queue).values(
+                        workspace_id=workspace,
+                        queue=code,
+                        id=uuid.uuid4().hex,
+                        project_id=project,
+                        due_at=int(clock.now),
+                        lease_until=int(clock.now) + 3600,
+                        attempts=3,
+                        payload=(
+                            {"v": 1}
+                            if code == 100
+                            else sa.type_coerce(b"unreadable retired payload", sa.LargeBinary)
+                        ),
+                        created_at=int(clock.now),
+                    )
+                )
+    live = (
+        sa.select(
+            queue.workspace_id,
+            queue.due_at,
+            queue.lease_until,
+            sa.type_coerce(queue.payload, sa.LargeBinary),
+        )
+        .where(queue.queue == 0, queue.id == beta_store._lease_id("live-worker"))
+        .order_by(queue.workspace_id)
+    )
+    with store._engine.connect() as connection:
+        before = connection.execute(live).all()
+    retire = store.retire_queue_rows
+    elapsed, pages, reads = [0.0], [], []
+
+    def retire_page(after: Any = None) -> beta_store.PurgeBatch:
+        with recorded_statements(engines=[store._engine]) as statements:
+            result = retire(after)
+        page_reads = [sql for sql in statements if sql.startswith("SELECT")]
+        assert len(page_reads) == 1
+        sql = page_reads[0]
+        assert "LIMIT" in sql and "payload" not in sql and "project_id" not in sql
+        assert "!=" not in sql and "NOT IN" not in sql
+        assert (
+            "ORDER BY beta_factory_queue.workspace_id, "
+            "beta_factory_queue.queue, beta_factory_queue.id" in sql
+        )
+        if after is not None:
+            if store._engine.dialect.name == "mysql":
+                assert "WHERE beta_factory_queue.workspace_id >" in sql
+            else:
+                assert (
+                    "WHERE (beta_factory_queue.workspace_id, "
+                    "beta_factory_queue.queue, beta_factory_queue.id) >" in sql
+                )
+        else:
+            assert "WHERE" not in sql
+        if store._engine.dialect.name == "mysql":
+            assert "FORCE INDEX (PRIMARY)" in sql
+        assert result.deleted <= result.scanned <= beta_store.DELETE_BATCH
+        reads.append(sql)
+        pages.append((after, result))
+        elapsed[0] += 1
+        return result
+
+    monkeypatch.setattr(store, "retire_queue_rows", retire_page)
+    pauses, deleted = [], 0
+    for _ in range(10):
+        deleted += run_purge(
+            store,
+            holder="worker",
+            pacing=Pacing(budget_seconds=1),
+            monotonic=lambda: elapsed[0],
+            sleep=pauses.append,
+        )
+        saved = store.acquire_lease("purge", "inspect", 60)
+        assert saved is not None
+        if not saved:
+            store.release_lease("purge", "inspect", completed=True)
+            break
+        assert saved["retired_queue_after"] == pages[-1][1].cursor
+        assert "cursor" in saved
+        store.release_lease("purge", "inspect")
+    else:
+        pytest.fail("retired queue walk never completed")
+    assert deleted == 6 and pauses
+    assert any(result.scanned > result.deleted for _, result in pages)
+    assert pages[0][0] is None and pages[1][0] == pages[0][1].cursor
+    with store._engine.connect() as connection:
+        assert connection.execute(live).all() == before
+        assert set(connection.execute(sa.select(queue.queue)).scalars()) == {0}
+    for sql in reads[:2]:
+        print(f"RETIRED_QUEUE_SQL {store._engine.dialect.name}\n{sql}\nEND_RETIRED_QUEUE_SQL")

@@ -25,6 +25,19 @@ flag change because server capabilities are cached at page boot.
 `omnigent/server/feature_flags.py` is the source of truth for known keys and
 lifecycle metadata.
 
+## Per-device UI overrides
+
+Web flags listed in `OVERRIDABLE_UI_FEATURES` (`web/src/lib/uiFeatureOverrides.ts`)
+that the server reports can be set to On, Off or Automatic in one browser from ⌘K →
+**Override UI feature flag…**, without changing the server. The choice is saved
+in that browser for the UI's exact origin, so under `just dev ui` it stays with
+the local UI address whichever `--server` is picked, and switching scheme or
+port (`--https`, `--prod`) means setting it again. It applies only while the
+QuickPick palette is on; where `quick_pick_palette` is off, search ⌘K for **Enable feature
+preview: new QuickPick command palette** first. Add a new web flag to that list
+when people should be able to try it before it ramps;
+`tests/server/test_ui_feature_overrides.py` checks which flags qualify.
+
 ## Inventory
 
 | Key | Default | Owner | Review by | Purpose |
@@ -56,13 +69,14 @@ lifecycle metadata.
 | `workspace_direct_access` | Off | Server | 0.27.0 | Lets a session's owner read its workspace straight from the host's local socket with a short-lived token the server issues (`POST /v1/sessions/{id}/workspace/direct-access`). Server-side only: every host with `omnigent[workspace-api]` opens the socket, and this flag decides whether the server issues tokens for it. Unconfined sessions only. The desktop app reads files this way when on. See `docs/workspace-fast-track.md`. |
 | `spaces` | Off | Server | 0.27.0 | Gates spaces: the `/v1/spaces` routes, their sharing routes, the web UI and the `sys_space_*` agent tools. The server must also have a space store (`omnigent server` keeps them under `<data_dir>/spaces`, or the config file's `space_location`). Runners keep the tools only when the server says spaces are on. With spaces on, sessions keep the classic workspace sidebar even where `workspace_sidebar_v2` is on, since only it has space tabs. See [Spaces](SPACES.md). |
 | `quick_pick_palette` | Off | Web | 0.24.0 | Runs ⌘K and the session switcher on the QuickPick list: the same sessions, message matches and commands, with fuzzy-ranked commands, highlighted matches and Page Up/Down. Off keeps the current palette. |
-| `floating_composer` | Off | Web | 0.27.0 | Serves `/compose/floating` in the desktop app: a floating New Agent panel with New Chat's composer, limited to this Mac and new sandboxes, which starts the session, opens it in a main window and sends the first message. The macOS app opens it with Shift+Cmd+Space once the shell change that registers the shortcut lands. Off leaves `/compose/floating` not found. |
+| `floating_composer` | Off | Web | 0.27.0 | Serves `/compose/floating` in the desktop app: a floating New Agent panel with New Chat's composer, offering the online hosts, this Mac and new sandboxes (offline hosts stay in the main window), which starts the session, opens it in a main window and sends the first message. The macOS app opens it with Shift+Cmd+Space once the shell change that registers the shortcut lands. Off leaves `/compose/floating` not found. |
 | `workspace_sidebar_v2` | Off | Web | 0.26.0 | Shows the workspace sidebar as browser-like tabs: a New Tab page, Files with a file tree and editor, Changes with the working-copy review, and each pull request as its own page, with Back and Forward. In the desktop app and desktop browsers at any width, and in split views; a narrow window shows the tabs in its Workspace drawer. Touch clients (the iOS and Android apps, and phone or tablet browsers) keep the current drawers. Off keeps the current sidebar. |
 | `sidebar_saved_views` | Off | Web | 0.28.0 | Groundwork, with nothing visible yet: the rule, stored choice and menu items for filtering the sidebar's sessions by their pull request (open, draft, merged or closed, or none), and named saved views of the sidebar's grouping, ordering, row details and filters, with their ⌘K rows, kept on this device for each server and user. The sidebar doesn't offer them yet, so turning it on changes nothing until that lands. |
 | `floating_panes` | Follows `workspace_sidebar_v2` | Web | 0.27.0 | Groundwork, with nothing visible yet: the layout that, in windows 48rem and wider, floats a session's chat and workspace sidebar as rounded cards on the left sidebar's color, below one top row. Grids and touch clients will keep their layout. Nothing reads the flag yet, so turning it on changes nothing until the layout lands. Until a deployment names it, it takes `workspace_sidebar_v2`'s value; `floating_panes` or `-floating_panes` in `OMNIGENT_FEATURES` turns it on or off. |
 | `shared_session_updates_socket` | Off | Web | 0.28.0 | A browser's tabs on one server, signed in as one user, share a single `/v1/sessions/updates` WebSocket: one tab holds it and relays the server's frames to the others. Off, every tab opens its own. A tab also keeps its own where the browser lacks Web Locks or BroadcastChannel, when the tab holding the shared socket stops answering, or when the tabs' sessions exceed the server's 500-id watch limit. Append `-shared_session_updates_socket` and reload the tabs to go back to one socket each. |
 | `pull_requests_v2` | Off | Web | 0.29.0 | Groundwork, with nothing visible yet: the new pull request page and list for the tabs sidebar (`workspace_sidebar_v2`). Nothing shows them yet, so turning it on changes nothing until they land. It doesn't follow `workspace_sidebar_v2`; name it in `OMNIGENT_FEATURES` to turn it on. |
 | `factory` | Off | Server | 0.30.0 | Groundwork for Factory projects (ticket boards, sharing and the project Lead), with nothing visible yet. The whole feature is beta, so this one flag covers its beta storage and views too. Evaluated per request: an embedded deployment can override `enabled(Feature.FACTORY)` for each caller, and background work evaluates it in the project owner's scope (`app.state.factory_enabled_for(owner)`). Turn it on with `OMNIGENT_FEATURES=factory`. |
+| `terminal_theme_colors` | Off | Web | 0.30.0 | Terminal panes (the session terminal, split panes and terminal-styled shell output in chat) take their background, text, border and selection colors from the active theme, custom themes included, in the appearance the terminal theme setting picks, and update when the theme or a custom theme's colors change, without reconnecting. Off keeps the fixed terminal palette. The cursor and ANSI colors are the same either way. Overridable per browser from ⌘K → **Override UI feature flag…**. |
 | `claude_osc_status` | On | Runner | 0.20.0 | Uses Claude OSC 7501 reports for working status, with legacy file/pane fallback. Set on the host/runner; applies to newly launched Claude-native terminals after restart. Not exposed in `/v1/info`. |
 
 At the review release, each flag must be removed by making the feature

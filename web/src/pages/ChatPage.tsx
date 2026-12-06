@@ -1,3 +1,4 @@
+import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
@@ -117,6 +118,7 @@ import {
   returnPendingInitialPrompt,
   isTempConvId,
   retryConversationLoad,
+  sendHandedOffPrompt,
   type ChatState,
   type PendingInitialPrompt,
   type PendingUserMessage,
@@ -637,6 +639,10 @@ export function ChatPage() {
   const dispatchFirstMessage = useCallback(
     (prompt: PendingInitialPrompt, agent: string) => {
       if (!effectiveConvId) return;
+      if (prompt.pendingTempId !== undefined) {
+        sendHandedOffPrompt(effectiveConvId, prompt, agent);
+        return;
+      }
       const { send, sendSlashCommand } = useChatStore.getState();
       dispatchInitialPrompt(
         prompt,
@@ -1237,8 +1243,9 @@ export function ChatPage() {
       isTempConvId(effectiveConvId) &&
       activeConversationId !== null &&
       !isTempConvId(activeConversationId);
+    // A first message held on screen, such as a handed-off launch's, stays up through the load.
     if (
-      loadingConversation ||
+      (loadingConversation && !hasPendingInitialMessage) ||
       (activeConversationId !== effectiveConvId && !promotingTempConversation)
     )
       return <HydratingPlaceholder />;
@@ -1941,7 +1948,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // preserve. The chat surface still unmounts entirely while the
   // terminal is shown (a heavy transcript shouldn't render behind it).
   return (
-    <>
+    <ChatPullRequestReferenceScope sessionId={isTempConvId(conversationId) ? null : conversationId}>
       {terminalSurfaces}
       {/* A tab dragged over a chat shown alone: its panes wait hidden, so it previews here. */}
       {floatingPanesShown && !showTerminal && !chatInPanes && conversationId && mountTerminal && (
@@ -2045,7 +2052,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
           <ConnectionIndicator liveness={liveness} onShowReconnectHelp={onShowReconnectHelp} />
         </ChatPaneBody>
       )}
-    </>
+    </ChatPullRequestReferenceScope>
   );
 });
 

@@ -5,16 +5,18 @@ from __future__ import annotations
 import json
 import uuid
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import Engine, delete, func, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlComment, current_workspace_id
 from omnigent.db.enum_codecs import decode_comment_status, encode_comment_status
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch_us,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import Comment, CommentsFingerprint
 from omnigent.entities.comment import PullRequestCommentAnchor
@@ -112,14 +114,14 @@ class SqlAlchemyCommentStore(CommentStore):
     auto-commit on success.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """Initialize the SQLAlchemy comments store.
 
         :param storage_location: SQLAlchemy database URI,
             e.g. ``"sqlite:///omnigent.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.comment_store",
@@ -129,6 +131,11 @@ class SqlAlchemyCommentStore(CommentStore):
             query_name_prefix="omnigent.comment_store",
             immediate=True,
         )
+
+    @property
+    def transaction_engine(self) -> Engine:
+        """Expose the engine for coordinated writes to core comment rows."""
+        return self._engine
 
     def get(self, comment_id: str, conversation_id: str) -> Comment | None:
         """Fetch a single comment by id, scoped to a conversation. See base class for contract."""

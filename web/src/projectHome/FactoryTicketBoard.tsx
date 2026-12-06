@@ -1,61 +1,61 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type ComponentProps,
-  type ReactNode,
-} from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   DndContext,
   DragOverlay,
   MouseSensor,
   TouchSensor,
-  useDraggable,
   useDroppable,
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  FolderIcon,
   ChevronsLeftIcon,
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
-import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
+import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
   canEditBoard,
   factoryKeys,
-  getFactorySettings,
+  formatTicketCount,
   getReadState,
   getTicketSummary,
   listTickets,
-  searchTickets,
+  ticketGroupings,
   updateTicket,
   writeErrorMessage,
   type FactoryStage,
   type StageCount,
   type Ticket,
+  type TicketGroup,
+  type TicketReadState,
 } from "@/lib/factoryApi";
-import { endStages, stageOutcome } from "@/lib/factoryStages";
-import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { FactoryShareButton } from "./FactoryShareDialog";
+import { FactoryProjectSpend } from "./FactoryProjectSpend";
+import { FactoryProjectInsights } from "./FactoryProjectInsights";
+import { FactoryNewTicketDialog, FactoryNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
+import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
+import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
+import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
+import { ProjectFilesView } from "./ProjectFilesView";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
 import {
@@ -64,23 +64,23 @@ import {
   useLanePreferences,
   usePhoneLane,
 } from "./factoryBoardLanes";
+import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
 import {
-  PROJECT_PANEL_CHAT_PARAM,
-  PROJECT_PANEL_TICKET_PARAM,
-  projectTicketPanelSearch,
-} from "./projectHomeNavigation";
-import { AmbiguousFactoryProjectError, useFactoryProject } from "./useFactoryProject";
+  AmbiguousFactoryProjectError,
+  readFactorySettings,
+  useFactoryProject,
+} from "./useFactoryProject";
+import { useFinishedFold } from "./useFinishedFold";
 
 const SEARCH_DEBOUNCE_MS = 250;
-const NEEDS_HUMAN_LABEL = "needs-human";
 
 /** One loaded page of a lane: its tickets and which of them the caller hasn't read. */
 export interface LanePage {
   tickets: Ticket[];
+  readState: TicketReadState[];
   unread: string[];
   next_cursor: string | null;
 }
-
 function FactoryBoardPlaceholder({
   children,
   composer,
@@ -95,7 +95,6 @@ function FactoryBoardPlaceholder({
     </div>
   );
 }
-
 /** The ticket board for a Factory project; any other project keeps its sessions board. */
 export function FactoryProjectGate({
   projectName,
@@ -167,7 +166,7 @@ function FactoryProjectHome({
 }) {
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
-    queryFn: () => getFactorySettings(projectId),
+    queryFn: () => readFactorySettings(projectId),
     retry: false,
     staleTime: 30_000,
   });
@@ -183,6 +182,21 @@ function FactoryProjectHome({
   if (expansion.ticketId !== ticketId) setExpansion({ ticketId, expanded: false });
   const expanded = expansion.ticketId === ticketId && expansion.expanded;
   const composerOpen = Boolean(composer);
+  const filesOpen = searchParams.get("view") === "files" && ticketId === null && !composerOpen;
+  const filesButton = useRef<HTMLButtonElement>(null);
+  const returnToFilesButton = useRef(false);
+  const closeFiles = useCallback(() => {
+    const next = new URLSearchParams(searchParams);
+    next.delete("view");
+    returnToFilesButton.current = true;
+    replaceSearchParams(next);
+  }, [searchParams, replaceSearchParams]);
+  useEffect(() => {
+    if (!filesOpen && returnToFilesButton.current) {
+      returnToFilesButton.current = false;
+      filesButton.current?.focus();
+    }
+  }, [filesOpen]);
   const [previousComposerOpen, setPreviousComposerOpen] = useState(composerOpen);
   if (previousComposerOpen !== composerOpen) {
     setPreviousComposerOpen(composerOpen);
@@ -231,9 +245,16 @@ function FactoryProjectHome({
     replaceSearchParams(next);
   }, [ticketId, chatSessionId, searchParams, replaceSearchParams]);
   useEffect(() => {
-    if (ticketId === null) return;
+    if (ticketId === null && !filesOpen) return;
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented || isKeyOwningOverlayOpen()) return;
+      if (filesOpen) {
+        if (!(event.target instanceof HTMLElement && isTextEntry(event.target))) {
+          event.preventDefault();
+          closeFiles();
+        }
+        return;
+      }
       // As the sessions board's side panel does, Escape closes a chat from its composer too.
       if (chatSessionId !== null) {
         event.preventDefault();
@@ -246,7 +267,7 @@ function FactoryProjectHome({
     }
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [ticketId, closePanel, closeChat, chatSessionId, expanded]);
+  }, [ticketId, closePanel, closeChat, chatSessionId, expanded, filesOpen, closeFiles]);
 
   if (settings.isPending) {
     return (
@@ -270,41 +291,81 @@ function FactoryProjectHome({
     );
   }
   const { stages } = settings.data.stages;
+  const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
+  // Ticket and composer navigation temporarily covers Files, preserving its folder URL.
   return (
     <div className="flex min-h-0 min-w-0 flex-1">
       <div
-        hidden={expanded}
+        hidden={expanded || (phone && (ticketId !== null || filesOpen))}
         className={cn(
           "relative min-h-0 min-w-0 flex-1",
-          expanded ? "hidden" : ticketId !== null ? "hidden md:flex" : "flex",
+          expanded || (phone && (ticketId !== null || filesOpen)) ? "hidden" : "flex",
         )}
       >
-        <FactoryTicketBoard
-          projectId={projectId}
-          projectName={projectName}
-          stages={stages}
-          canEdit={canEditBoard(level)}
-          searchQuery={searchQuery}
-          selectedTicketId={ticketId}
-          teamButton={
-            <FactoryTeamButton
+        <TicketCardRelationsProvider>
+          <FactoryNewTicketDialog projectId={projectId}>
+            <FactoryTicketBoard
               projectId={projectId}
               projectName={projectName}
-              settings={settings.data}
-              access={teamAccess(owner, level)}
+              stages={stages}
+              initialStageId={initialStageId}
+              canEdit={canEditBoard(level)}
+              groupings={ticketGroupings(settings.data)}
+              groupingsReported={settings.data.ticket_filter_groups !== undefined}
+              searchQuery={searchQuery}
+              selectedTicketId={ticketId}
+              betaViews={
+                settings.data.beta_available === true ? (
+                  <>
+                    <FactoryProjectSpend projectId={projectId} />
+                    <FactoryProjectInsights projectId={projectId} />
+                  </>
+                ) : null
+              }
+              teamButton={
+                <FactoryTeamButton
+                  projectId={projectId}
+                  projectName={projectName}
+                  settings={settings.data}
+                  access={teamAccess(owner, level)}
+                />
+              }
+              filesButton={
+                <Button
+                  ref={filesButton}
+                  size="sm"
+                  variant={filesOpen ? "secondary" : "outline"}
+                  aria-expanded={filesOpen}
+                  aria-controls={filesOpen ? `factory-project-files-${projectId}` : undefined}
+                  onClick={() => {
+                    if (filesOpen) closeFiles();
+                    else {
+                      const next = new URLSearchParams(searchParams);
+                      next.set("view", "files");
+                      next.delete(PROJECT_PANEL_TICKET_PARAM);
+                      next.delete(PROJECT_PANEL_CHAT_PARAM);
+                      useProjectComposerStore.getState().setOpen(false);
+                      replaceSearchParams(next);
+                    }
+                  }}
+                >
+                  <FolderIcon className="size-4" />
+                  Files
+                </Button>
+              }
+              shareButton={
+                <FactoryShareButton
+                  projectId={projectId}
+                  projectName={projectName}
+                  owner={owner}
+                  level={level}
+                />
+              }
+              overlayClearance={overlayClearance}
             />
-          }
-          shareButton={
-            <FactoryShareButton
-              projectId={projectId}
-              projectName={projectName}
-              owner={owner}
-              level={level}
-            />
-          }
-          overlayClearance={overlayClearance}
-        />
+          </FactoryNewTicketDialog>
+        </TicketCardRelationsProvider>
         {composer}
       </div>
       {ticketId !== null && (
@@ -313,7 +374,7 @@ function FactoryProjectHome({
           data-escape-owner=""
           className={cn(
             "flex min-h-0 min-w-0 flex-col pt-1 pr-4 pb-4 pl-4",
-            expanded ? "flex-1" : "w-full shrink-0 md:w-[28rem] md:max-w-[45vw] md:pl-0",
+            expanded ? "flex-1" : "flex-1 md:w-[28rem] md:max-w-[45vw] md:flex-none md:pl-0",
           )}
         >
           {chatSessionId !== null && (
@@ -334,6 +395,7 @@ function FactoryProjectHome({
               ticketId={ticketId}
               stages={stages}
               canEdit={canEditBoard(level)}
+              permissionLevel={level}
               activityPaused={chatSessionId !== null}
               onClose={closePanel}
               returnFocusSessionId={chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null}
@@ -348,6 +410,23 @@ function FactoryProjectHome({
           </div>
         </aside>
       )}
+      {filesOpen && (
+        <aside
+          id={`factory-project-files-${projectId}`}
+          aria-label="Files"
+          data-escape-owner=""
+          className="flex min-h-0 min-w-0 flex-1 flex-col border-l md:w-[28rem] md:max-w-[45vw] md:flex-none"
+        >
+          <ProjectFilesView
+            key={projectId}
+            projectId={projectId}
+            projectName={projectName}
+            canEdit={canEditBoard(level)}
+            level={level}
+            onClose={closeFiles}
+          />
+        </aside>
+      )}
     </div>
   );
 }
@@ -357,11 +436,16 @@ const DRAG_CLICK_SUPPRESS_MS = 250;
 
 function FactoryTicketBoard({
   teamButton,
+  filesButton,
   shareButton,
+  betaViews,
   projectId,
   projectName,
   stages,
+  initialStageId,
   canEdit,
+  groupings,
+  groupingsReported,
   searchQuery,
   selectedTicketId,
   overlayClearance,
@@ -369,40 +453,42 @@ function FactoryTicketBoard({
   projectId: string;
   projectName: string;
   stages: FactoryStage[];
+  initialStageId: string;
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
   teamButton: ReactNode;
+  filesButton: ReactNode;
   shareButton: ReactNode;
+  /** Groupings the server can page exactly; none hides the Group menu. */
+  groupings: TicketGroup[];
+  /** Whether the settings list the groups; from a server that omits them, nothing is known. */
+  groupingsReported: boolean;
+  betaViews: ReactNode;
   searchQuery: string;
   selectedTicketId: string | null;
   overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
+  // A grouping the server says it no longer offers is dropped, so it doesn't come back by
+  // itself; settings without the list (an older replica, say) only hide it meanwhile.
+  const offered = chosenGroup !== null && groupings.includes(chosenGroup);
+  if (chosenGroup !== null && !offered && groupingsReported) setChosenGroup(null);
+  const group = offered ? chosenGroup : null;
   const summary = useQuery({
     queryKey: [...factoryKeys.board(projectId), "summary"],
     queryFn: () => getTicketSummary(projectId),
   });
-  const search = useInfiniteQuery({
-    queryKey: [...factoryKeys.board(projectId), "search", searchTerm],
-    queryFn: ({ pageParam }) => searchTickets(projectId, searchTerm, pageParam),
-    initialPageParam: null as string | null,
-    getNextPageParam: (page) => page.next_cursor,
-    enabled: searchTerm !== "",
-  });
-  const results = (search.data?.pages.flatMap((page) => page.data) ?? []).filter((ticket) =>
-    stages.some((stage) => stage.id === ticket.stage_id),
-  );
-  let searchStatus = `${results.length}${search.hasNextPage ? "+" : ""} matching tickets`;
-  if (search.isPending) searchStatus = "Searching…";
-  else if (search.isError) searchStatus = "Couldn’t search tickets.";
   const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
   // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
   const ends = endStages(stages);
-  const [finishedOpen, setFinishedOpen] = useState(false);
   const phone = useIsMobileViewport();
   const [dragged, setDragged] = useState<Ticket | null>(null);
+  const activeTicket = useRef<Ticket | null>(null);
+  const pendingDrag = useRef(false);
   // A drag shows the end lanes, so a card can be dropped on the one it should finish as.
-  const folded = searchTerm === "" && ends.length > 1 && !finishedOpen && dragged === null;
+  const fold = useFinishedFold({ ends, searching: searchTerm !== "", holdOpen: dragged !== null });
+  const { folded } = fold;
   const shown = folded ? stages.filter((stage) => !ends.includes(stage)) : stages;
   const dragEndedAt = useRef(Number.NEGATIVE_INFINITY);
   const sensors = useSensors(
@@ -435,12 +521,23 @@ function FactoryTicketBoard({
           boardWidth > 0 ? boardWidth : null,
           folded ? 1 : 0,
           // End lanes someone opened stay open, so active lanes make room.
-          new Set(finishedOpen && ends.length > 1 ? ends.map((stage) => stage.id) : []),
+          new Set(fold.expanded && ends.length > 1 ? ends.map((stage) => stage.id) : []),
         )
       : new Set<string>();
   // A drag keeps the lanes as they were when it started; the end lanes it unfolds show
   // as strips, which take drops, so no open lane collapses mid-drag.
   const [dragLayout, setDragLayout] = useState<ReadonlySet<string> | null>(null);
+  useLayoutEffect(() => {
+    if (searchTerm === "") return;
+    if (pendingDrag.current || activeTicket.current !== null) {
+      // dnd-kit checks code and detaches the orphaned sensor before the next pointer event.
+      document.dispatchEvent(new KeyboardEvent("keydown", { code: "Escape" }));
+    }
+    pendingDrag.current = false;
+    activeTicket.current = null;
+    setDragged(null);
+    setDragLayout(null);
+  }, [searchTerm]);
   const collapsed = dragLayout ?? fitted;
   // Collapsing or opening a lane swaps its control, so focus follows to the new one.
   const refocusLane = useRef<string | null>(null);
@@ -460,61 +557,96 @@ function FactoryTicketBoard({
     projectId,
     stages.map((stage) => stage.id),
   );
-  // The control a person used unmounts, so focus follows to the one that replaces it.
-  const refocus = useRef(false);
-  useEffect(() => {
-    if (!refocus.current) return;
-    refocus.current = false;
-    const control = finishedOpen ? "[data-fold-finished]" : "[data-open-finished]";
-    laneRow.current?.querySelector<HTMLElement>(control)?.focus();
-  }, [finishedOpen]);
-  const toggleFinished = (open: boolean) => {
-    refocus.current = true;
-    setFinishedOpen(open);
-  };
-  const foldFinished =
-    searchTerm === "" && ends.length > 1 ? () => toggleFinished(false) : undefined;
-  return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
-        {searchTerm !== "" && (
-          <p className="text-sm text-muted-foreground" aria-live="polite">
-            {searchStatus}
-          </p>
-        )}
-        {searchTerm !== "" && search.isError && (
-          <Button
-            variant="outline"
-            size="xs"
-            onClick={() =>
-              void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
-            }
-          >
-            Try again
-          </Button>
-        )}
-        {teamButton}
-        {shareButton}
-        {move.isError && (
-          <p role="alert" className="text-sm text-destructive">
-            Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}
-          </p>
-        )}
+  const firstLaneAction = canEdit ? <FactoryNewTicketTrigger appearance="lane" /> : undefined;
+  const toolbar = (
+    <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
+      {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
+      {searchTerm === "" && groupings.length > 0 && (
+        <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+      )}
+      {teamButton}
+      {filesButton}
+      {shareButton}
+      {betaViews}
+      {move.isError && (
+        <p role="alert" className="text-sm text-destructive">
+          Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}
+        </p>
+      )}
+    </div>
+  );
+  if (searchTerm === "" && group !== null) {
+    return (
+      <div ref={fold.scope} className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {toolbar}
+        <FactoryTicketGroups
+          key={group}
+          projectId={projectId}
+          projectName={projectName}
+          // Folded end stages get no column, so their cells aren't mounted and read nothing.
+          stages={shown}
+          finished={folded ? { stages: ends, onOpen: fold.open } : undefined}
+          foldControlFor={fold.foldControlFor}
+          group={group}
+          stageCounts={counts}
+          renderCards={(tickets, emptyLabel, stage) => (
+            <TicketCards
+              tickets={tickets}
+              // Read markers page by stage only, so filtered cells show none, as search does.
+              unread={[]}
+              cancelled={stageOutcome(stages, stage) === "cancelled"}
+              selectedTicketId={selectedTicketId}
+              emptyLabel={emptyLabel}
+            />
+          )}
+          overlayClearance={overlayClearance}
+        />
       </div>
+    );
+  }
+  if (searchTerm !== "") {
+    return (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {toolbar}
+        <FactoryTicketSearchResults
+          projectId={projectId}
+          query={searchTerm}
+          stages={stages}
+          selectedTicketId={selectedTicketId}
+          overlayClearance={overlayClearance}
+        />
+      </div>
+    );
+  }
+  return (
+    <div ref={fold.scope} className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {toolbar}
       <DndContext
         sensors={sensors}
+        onDragPending={() => {
+          pendingDrag.current = true;
+        }}
+        onDragAbort={() => {
+          pendingDrag.current = false;
+        }}
         onDragStart={({ active }) => {
+          pendingDrag.current = false;
           move.reset();
           const unfolding = folded ? ends.map((stage) => stage.id) : [];
+          activeTicket.current = (active.data.current?.ticket as Ticket | undefined) ?? null;
           setDragLayout(new Set([...fitted, ...unfolding]));
-          setDragged((active.data.current?.ticket as Ticket | undefined) ?? null);
+          setDragged(activeTicket.current);
         }}
         onDragCancel={() => {
+          pendingDrag.current = false;
+          activeTicket.current = null;
           setDragged(null);
           setDragLayout(null);
         }}
         onDragEnd={({ over }) => {
-          const ticket = dragged;
+          pendingDrag.current = false;
+          const ticket = activeTicket.current;
+          activeTicket.current = null;
           setDragged(null);
           setDragLayout(null);
           dragEndedAt.current = Date.now();
@@ -528,12 +660,12 @@ function FactoryTicketBoard({
           ref={laneRow}
           data-testid="factory-ticket-board"
           className={
-            phone && searchTerm === ""
+            phone
               ? "flex min-h-0 flex-1 flex-col"
               : "flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-4 pb-4"
           }
         >
-          {phone && searchTerm === "" && phoneLane !== null ? (
+          {phone && phoneLane !== null ? (
             <LaneTabs
               lanes={stages.map((stage) => {
                 const count = counts.get(stage.id);
@@ -545,7 +677,7 @@ function FactoryTicketBoard({
                       {stage.name}
                     </span>
                   ),
-                  count: count && formatCount(count),
+                  count: count && formatTicketCount(count),
                 };
               })}
               value={phoneLane}
@@ -561,6 +693,8 @@ function FactoryTicketBoard({
                     stage={stage}
                     countLabel={undefined}
                     cancelled={stageOutcome(stages, stage) === "cancelled"}
+                    emptyLabel={emptyLaneLabel(stage, initialStageId)}
+                    emptyAction={stage.id === initialStageId ? firstLaneAction : undefined}
                     selectedTicketId={selectedTicketId}
                     overlayClearance={overlayClearance}
                   />
@@ -571,14 +705,16 @@ function FactoryTicketBoard({
             shown.map((stage) => {
               const count = counts.get(stage.id);
               const cancelled = stageOutcome(stages, stage) === "cancelled";
-              return searchTerm === "" ? (
+              return (
                 <TicketLane
                   key={stage.id}
                   projectId={projectId}
                   stage={stage}
-                  countLabel={count && formatCount(count)}
+                  countLabel={count && formatTicketCount(count)}
                   cancelled={cancelled}
-                  onFold={stage === ends[0] ? foldFinished : undefined}
+                  emptyLabel={emptyLaneLabel(stage, initialStageId)}
+                  emptyAction={stage.id === initialStageId ? firstLaneAction : undefined}
+                  onFold={fold.foldControlFor(stage)}
                   collapsed={collapsed.has(stage.id)}
                   onCollapsedChange={(collapse) => toggleLane(stage.id, collapse)}
                   draggable={dragEnabled}
@@ -587,36 +723,11 @@ function FactoryTicketBoard({
                   selectedTicketId={selectedTicketId}
                   overlayClearance={overlayClearance}
                 />
-              ) : (
-                <LaneShell
-                  key={stage.id}
-                  stage={stage}
-                  countLabel={undefined}
-                  overlayClearance={search.hasNextPage ? undefined : overlayClearance}
-                >
-                  {search.data !== undefined && (
-                    <TicketCards
-                      tickets={results.filter((ticket) => ticket.stage_id === stage.id)}
-                      unread={[]}
-                      cancelled={cancelled}
-                      selectedTicketId={selectedTicketId}
-                      emptyLabel={
-                        search.hasNextPage ? "No matching tickets yet" : "No matching tickets"
-                      }
-                    />
-                  )}
-                  {search.isPending && (
-                    <Spinner
-                      className="m-2 size-4 text-muted-foreground"
-                      aria-label={`Searching ${stage.name}`}
-                    />
-                  )}
-                </LaneShell>
               );
             })
           )}
           {folded && !(phone && searchTerm === "") && (
-            <FinishedStrip stages={ends} counts={counts} onOpen={() => toggleFinished(true)} />
+            <FinishedStrip stages={ends} counts={counts} onOpen={fold.open} />
           )}
         </div>
         <DragOverlay dropAnimation={null}>
@@ -627,27 +738,8 @@ function FactoryTicketBoard({
           )}
         </DragOverlay>
       </DndContext>
-      {searchTerm !== "" && search.hasNextPage && (
-        <div
-          className="flex shrink-0 justify-center pb-4"
-          style={{ paddingBottom: overlayClearance }}
-        >
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={search.isFetchingNextPage}
-            onClick={() => void search.fetchNextPage()}
-          >
-            {search.isFetchingNextPage ? "Searching…" : "Search more tickets"}
-          </Button>
-        </div>
-      )}
     </div>
   );
-}
-
-function formatCount(count: StageCount): string {
-  return `${count.count}${count.more ? "+" : ""}`;
 }
 
 /** Folded end lanes: their total, each stage's count in the label, and a way to open them. */
@@ -660,19 +752,7 @@ function FinishedStrip({
   counts: ReadonlyMap<string, StageCount>;
   onOpen: () => void;
 }) {
-  const known = stages.map((stage) => counts.get(stage.id));
-  const loaded = known.every((count) => count !== undefined);
-  const total = loaded
-    ? formatCount({
-        id: "finished",
-        count: known.reduce((sum, count) => sum + (count?.count ?? 0), 0),
-        more: known.some((count) => count?.more),
-      })
-    : undefined;
-  const parts = stages.map((stage, index) => {
-    const count = known[index];
-    return count ? `${formatCount(count)} ${stage.name}` : stage.name;
-  });
+  const { total, label } = finishedSummary(stages, counts);
   return (
     <section
       aria-label="Finished"
@@ -682,8 +762,8 @@ function FinishedStrip({
       <Button
         variant="ghost"
         data-open-finished=""
-        aria-label={`Finished: ${parts.join(", ")}`}
-        title={parts.join(", ")}
+        aria-label={`Finished: ${label}`}
+        title={label}
         className="h-auto flex-col gap-2 px-1 py-2 text-sm font-medium text-muted-foreground"
         onClick={onOpen}
       >
@@ -700,6 +780,8 @@ function TicketLane({
   stage,
   countLabel,
   cancelled,
+  emptyLabel,
+  emptyAction,
   onFold,
   collapsed = false,
   onCollapsedChange,
@@ -714,6 +796,8 @@ function TicketLane({
   stage: FactoryStage;
   countLabel: string | undefined;
   cancelled: boolean;
+  emptyLabel: string;
+  emptyAction?: ReactNode;
   /** Folds this and the other end lanes back into the Finished strip. */
   onFold?: () => void;
   /** Shown as a narrow strip, with its count and a way to open it. */
@@ -739,6 +823,7 @@ function TicketLane({
       ]);
       return {
         tickets: tickets.data,
+        readState: reads.data,
         unread: reads.data.filter((read) => read.unread).map((read) => read.ticket_id),
         next_cursor: tickets.next_cursor,
       };
@@ -758,7 +843,8 @@ function TicketLane({
       dragHeld={dragHeld}
       suppressClick={suppressClick}
       selectedTicketId={selectedTicketId}
-      emptyLabel="No tickets"
+      emptyLabel={emptyLabel}
+      emptyAction={emptyAction}
     />
   );
   if (lane.isPending) {
@@ -814,6 +900,13 @@ function TicketLane({
       )}
     </LaneShell>
   );
+}
+
+/** A neutral empty line that keeps the configured stage's name. */
+export function emptyLaneLabel(stage: FactoryStage, initialStageId: string): string {
+  return stage.id === initialStageId
+    ? "Nothing new right now."
+    : `Nothing in ${stage.name} right now.`;
 }
 
 function LaneShell({
@@ -940,158 +1033,5 @@ function LaneShell({
         {children}
       </div>
     </section>
-  );
-}
-
-function TicketCards({
-  tickets,
-  unread,
-  cancelled = false,
-  draggable = false,
-  dragHeld = false,
-  suppressClick,
-  selectedTicketId,
-  emptyLabel,
-}: {
-  tickets: Ticket[];
-  unread: string[];
-  /** The lane is a cancelled end stage. */
-  cancelled?: boolean;
-  /** Each card can be dragged to another lane. */
-  draggable?: boolean;
-  dragHeld?: boolean;
-  suppressClick?: () => boolean;
-  selectedTicketId: string | null;
-  emptyLabel: string;
-}) {
-  if (tickets.length === 0) {
-    return <p className="px-1.5 py-1 text-sm text-muted-foreground">{emptyLabel}</p>;
-  }
-  return (
-    <ul className="flex flex-col gap-3">
-      {tickets.map((ticket) => (
-        <li key={ticket.id}>
-          {draggable ? (
-            <DraggableTicketCard
-              ticket={ticket}
-              unread={unread.includes(ticket.id)}
-              cancelled={cancelled}
-              selected={ticket.id === selectedTicketId}
-              held={dragHeld}
-              suppressClick={suppressClick}
-            />
-          ) : (
-            <TicketCard
-              ticket={ticket}
-              unread={unread.includes(ticket.id)}
-              cancelled={cancelled}
-              selected={ticket.id === selectedTicketId}
-            />
-          )}
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-/** A card an Editor drags to another lane; it keeps its link, and a drop doesn't open it. */
-function DraggableTicketCard({
-  suppressClick,
-  held = false,
-  ...card
-}: {
-  ticket: Ticket;
-  unread: boolean;
-  cancelled: boolean;
-  selected: boolean;
-  /** Stays mounted but can't be picked up, so a move in flight keeps its focus. */
-  held?: boolean;
-  suppressClick?: () => boolean;
-}) {
-  const { setNodeRef, listeners, isDragging } = useDraggable({
-    id: card.ticket.id,
-    data: { ticket: card.ticket },
-    disabled: held,
-  });
-  return (
-    <TicketCard
-      {...card}
-      linkRef={setNodeRef}
-      // Listeners only: the card keeps its link semantics rather than dnd-kit's button role.
-      linkProps={{
-        ...listeners,
-        draggable: false,
-        onClick: (event) => {
-          if (suppressClick?.()) event.preventDefault();
-        },
-      }}
-      dragging={isDragging}
-    />
-  );
-}
-
-function TicketCard({
-  ticket,
-  unread,
-  cancelled,
-  selected,
-  linkRef,
-  linkProps,
-  dragging = false,
-}: {
-  ticket: Ticket;
-  unread: boolean;
-  cancelled: boolean;
-  selected: boolean;
-  linkRef?: (element: HTMLElement | null) => void;
-  linkProps?: Omit<ComponentProps<"a">, "ref" | "href">;
-  dragging?: boolean;
-}) {
-  const needsPerson = ticket.labels.some((label) => label.key === NEEDS_HUMAN_LABEL);
-  return (
-    <Link
-      {...linkProps}
-      ref={linkRef}
-      to={projectTicketPanelSearch(ticket.id)}
-      aria-current={selected ? "true" : undefined}
-      data-testid="factory-ticket-card"
-      data-cancelled={cancelled ? "" : undefined}
-      className={cn(
-        "flex flex-col gap-1.5 rounded-lg border bg-card p-3 text-left hover:border-muted-foreground/40",
-        cancelled && "bg-muted/40 text-muted-foreground",
-        selected && "ring-2 ring-primary",
-        dragging && "opacity-40",
-      )}
-    >
-      <span className="flex items-start gap-2">
-        <span
-          className={cn(
-            "min-w-0 flex-1 break-words",
-            unread && "font-semibold",
-            cancelled && "line-through decoration-muted-foreground/60",
-          )}
-        >
-          {ticket.title}
-        </span>
-        {cancelled && <span className="sr-only">Cancelled</span>}
-        {unread && (
-          <span className="mt-1.5 size-2 shrink-0 rounded-full bg-primary">
-            <span className="sr-only">Unread</span>
-          </span>
-        )}
-      </span>
-      {ticket.latest_update && (
-        <span className="line-clamp-2 text-sm text-muted-foreground">{ticket.latest_update}</span>
-      )}
-      <span className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        {needsPerson && <Badge variant="outline">Needs a person</Badge>}
-        {ticket.comment_count > 0 && (
-          <span>
-            {ticket.comment_count} {ticket.comment_count === 1 ? "comment" : "comments"}
-          </span>
-        )}
-        <SessionUpdatedLabel updatedAt={ticket.updated_at} />
-      </span>
-    </Link>
   );
 }
