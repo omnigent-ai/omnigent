@@ -413,3 +413,70 @@ def test_incomplete_codex_catalog_reports_warnings_and_is_cached_only_briefly(
     assert names(warnings := []) == ["later", "local", "toolkit:review"]
     assert warnings == []
     assert cli.call_count == 2
+
+
+def test_pi_host_catalog_discovers_skills_and_caches_failures_briefly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host discovery surfaces Pi host skills with ``skill:`` names and short-caches failures."""
+    from omnigent.spec import pi_skill_sources
+
+    now = [0.0]
+    monkeypatch.setattr("omnigent.host.skills.time", SimpleNamespace(monotonic=lambda: now[0]))
+    dist = tmp_path / "pi-pkg" / "dist"
+    cli = dist / "bundle" / "cli.js"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("// cli\n", encoding="utf-8")
+    core = dist / "core"
+    core.mkdir()
+    for name in ("settings-manager.js", "package-manager.js", "skills.js"):
+        (core / name).write_text("// module\n", encoding="utf-8")
+
+    monkeypatch.setattr(pi_skill_sources, "resolve_cli_binary", lambda _: str(cli))
+    monkeypatch.setattr(pi_skill_sources.shutil, "which", lambda _: "/usr/bin/node")
+    runner = Mock(side_effect=subprocess.TimeoutExpired("node", 5))
+    monkeypatch.setattr(pi_skill_sources.subprocess, "run", runner)
+
+    discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
+    frame = HostSkillsFrame("request", "pi-native", str(tmp_path))
+
+    # First attempt fails: catalog is empty with a warning and cached only briefly.
+    warnings: list[str] = []
+    assert discovery.discover(frame, tmp_path, warnings=warnings) == []
+    assert len(warnings) == 1
+    assert "Pi host skills unavailable" in warnings[0]
+    assert runner.call_count == 1
+
+    # Within the short incomplete-catalog TTL, the warning is served from cache.
+    runner.side_effect = None
+    runner.return_value = subprocess.CompletedProcess(
+        [],
+        0,
+        stdout=json.dumps(
+            {
+                "skills": [
+                    {
+                        "name": "deploy",
+                        "description": "Deploy service",
+                        "filePath": str(tmp_path / ".pi" / "skills" / "deploy" / "SKILL.md"),
+                        "baseDir": str(tmp_path / ".pi" / "skills" / "deploy"),
+                        "content": "Deploy instructions",
+                    }
+                ]
+            }
+        ),
+        stderr="",
+    )
+    cached_warnings: list[str] = []
+    assert discovery.discover(frame, tmp_path, warnings=cached_warnings) == []
+    assert cached_warnings == warnings
+    assert runner.call_count == 1
+
+    # Once the short TTL expires, retry rescans and returns the Pi skill.
+    now[0] = INCOMPLETE_CATALOG_TTL_SECONDS + 1
+    recovered_warnings: list[str] = []
+    assert discovery.discover(frame, tmp_path, warnings=recovered_warnings) == [
+        {"name": "skill:deploy", "description": "Deploy service"}
+    ]
+    assert recovered_warnings == []
+    assert runner.call_count == 2
