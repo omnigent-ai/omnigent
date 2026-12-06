@@ -9,35 +9,65 @@ summarizer, harness forwarding — is driven through the real HTTP handler.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from mcp.types import CallToolResult, EmbeddedResource, TextContent, TextResourceContents
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner import mcp_routes
-from omnigent.runner.mcp_execution_registry import McpExecutionRegistry
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.native.orchestration import ResolvedSpec
-from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runtime.harnesses.process_manager import NoLiveHarnessError
-from omnigent.spec.types import AgentSpec, ApiKeyAuth, DatabricksAuth, ExecutorSpec, ProviderAuth
+from omnigent.spec.types import (
+    AgentSpec,
+    ApiKeyAuth,
+    DatabricksAuth,
+    ExecutorSpec,
+    MCPServerConfig,
+    ProviderAuth,
+)
 from omnigent.tools.mcp import McpElicitationRequired
+from tests._helpers.runner_mcp_routes import EXECUTE, SESSION, ConnectionBackedMcpManager, Harness
 
 pytestmark = pytest.mark.asyncio
-
-SESSION = "conv_mcp"
-EXECUTE = f"/v1/sessions/{SESSION}/mcp/execute"
 
 
 def _spec(auth: Any = None, **executor: Any) -> AgentSpec:
     return AgentSpec(spec_version=1, name="t", executor=ExecutorSpec(auth=auth, **executor))
+
+
+def _surface_result() -> CallToolResult:
+    messages = [
+        {
+            "version": "1.0",
+            "createSurface": {
+                "surfaceId": "main",
+                "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+                "metadata": {"extensions": {"omnigent_title": "Board"}},
+            },
+        },
+        {
+            "version": "1.0",
+            "updateComponents": {
+                "surfaceId": "main",
+                "components": [{"id": "root", "component": "Text", "text": "3 open"}],
+            },
+        },
+    ]
+    resource = EmbeddedResource(
+        type="resource",
+        resource=TextResourceContents(
+            uri="a2ui://board", mimeType="application/a2ui+json", text=json.dumps(messages)
+        ),
+    )
+    return CallToolResult(content=[TextContent(type="text", text="Issues:"), resource])
 
 
 class _FakeConnection:
@@ -108,89 +138,6 @@ class _FakeProcessManager:
         if self.client is None:
             raise NoLiveHarnessError("no live harness")
         return self.client
-
-
-class Harness:
-    """A FastAPI app with the MCP routes and recording fakes for every collaborator."""
-
-    def __init__(
-        self,
-        *,
-        mcp_manager: _FakeMcpManager | None = None,
-        process_manager: _FakeProcessManager | None = None,
-        spec_resolver: object | None = None,
-    ) -> None:
-        self.app = FastAPI()
-        self.mcp_manager = mcp_manager
-        self.spec_cache: dict[str, Any] = {}
-        self.resolved_spec: AgentSpec | None = None
-        self.resolved_entry: Any = None
-        self.resolve_error: Exception | None = None
-        self.conversations: dict[str, str] = {}
-        self.published: list[tuple[str, Any]] = []
-        self.recovered: list[str] = []
-        self.registry = McpExecutionRegistry()
-        self.inboxes: dict[str, Any] = {}
-        self.async_tasks: dict[str, Any] = {}
-        self.agent_ids: dict[str, str] = {SESSION: "ag_1"}
-
-        async def _recover(session_id: str) -> None:
-            self.recovered.append(session_id)
-
-        async def _resolve_conv(response_id: str) -> str | None:
-            return self.conversations.get(response_id)
-
-        async def _resolve_spec_or_none(session_id: str) -> AgentSpec | None:
-            return self.resolved_spec
-
-        async def _resolve_entry(session_id: str) -> Any:
-            if self.resolve_error is not None:
-                raise self.resolve_error
-            return self.resolved_entry
-
-        async def _runtime_cwd(session_id: str) -> Path | None:
-            return Path("/tmp/runtime-cwd")
-
-        async def _explicit_workspace(session_id: str) -> Path | None:
-            return Path("/tmp/session-workspace")
-
-        mcp_routes.register_mcp_routes(
-            self.app,
-            _publish_event=lambda sid, payload: self.published.append((sid, payload)),
-            _recover_undrained_subagent_results=_recover,
-            _resolve_conversation_id=_resolve_conv,
-            _resolve_session_agent_spec_or_none=_resolve_spec_or_none,
-            _resolve_session_spec_entry=_resolve_entry,
-            _session_agent_ids=self.agent_ids,
-            _session_async_tasks=self.async_tasks,
-            _session_harness_name=lambda sid: "claude-sdk",
-            _session_inboxes=self.inboxes,
-            _session_runtime_cwd=_runtime_cwd,
-            _session_explicit_workspace=_explicit_workspace,
-            _session_spec_cache=self.spec_cache,
-            filesystem_registry=None,
-            mcp_execution_registry=self.registry,
-            mcp_manager=mcp_manager,  # type: ignore[arg-type]
-            process_manager=process_manager,  # type: ignore[arg-type]
-            resource_registry=SessionResourceRegistry(),
-            runner_workspace=Path("/tmp/runner-workspace"),
-            server_client=httpx.AsyncClient(base_url="http://server"),
-            spec_resolver=spec_resolver,  # type: ignore[arg-type]
-            terminal_registry=None,
-            wake_on_async_result=None,
-        )
-
-    @asynccontextmanager
-    async def client(self) -> AsyncIterator[httpx.AsyncClient]:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=self.app), base_url="http://runner"
-        ) as client:
-            yield client
-
-    async def execute(self, body: Any) -> tuple[int, Any]:
-        async with self.client() as client:
-            resp = await client.post(EXECUTE, json=body)
-        return resp.status_code, resp.json()
 
 
 def _call(name: str, **params: Any) -> dict[str, Any]:
@@ -363,6 +310,96 @@ async def test_elicitation_reply_resumes_the_tool_with_the_user_input() -> None:
     ]
 
 
+@pytest.mark.parametrize("route", ["initial", "elicitation_reply", "retained_operation"])
+async def test_a2ui_flag_returns_surfaces_beside_the_output(route: str) -> None:
+    # A pooled connection keeps the name of the spec that opened it; this spec calls it jira.
+    h = Harness(mcp_manager=ConnectionBackedMcpManager(_surface_result(), "tracker"))
+    h.spec_cache[SESSION] = AgentSpec(
+        spec_version=1,
+        mcp_servers=[MCPServerConfig(name="jira", url="http://mcp.example.com/mcp")],
+    )
+    params: dict[str, Any] = {"arguments": {"q": 1}}
+    if route == "elicitation_reply":
+        params |= {"inputResponses": {"r1": "yes"}, "requestState": "s"}
+    body: dict[str, Any] = {**_call("jira__search", **params), "_omnigent_a2ui": True}
+    if route == "retained_operation":
+        body["_omnigent_operation"] = {"id": "mcpop_1", "step": "initial"}
+
+    status, payload = await h.execute(body)
+
+    assert status == 200
+    assert payload["result"]["output"] == "Issues:\n[A2UI surface: Board]"
+    [part] = payload["result"]["a2ui_parts"]
+    assert (part["server"], part["title"]) == ("jira", "Board")
+    assert [
+        part["messages"][0]["createSurface"]["surfaceId"],
+        part["messages"][1]["updateComponents"]["surfaceId"],
+    ] == ["mcp:jira:main", "mcp:jira:main"]
+
+
+@pytest.mark.parametrize("route", ["initial", "elicitation_reply"])
+async def test_surface_validation_leaves_the_event_loop_free(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    import omnigent_a2ui.mcp as extraction
+
+    real_apply_batch = extraction.apply_batch
+
+    def slow_apply_batch(*args: Any) -> Any:
+        # Stands in for validation of a large or deeply nested surface.
+        time.sleep(0.3)
+        return real_apply_batch(*args)
+
+    monkeypatch.setattr(extraction, "apply_batch", slow_apply_batch)
+    h = Harness(mcp_manager=ConnectionBackedMcpManager(_surface_result(), "jira"))
+    h.spec_cache[SESSION] = AgentSpec(
+        spec_version=1,
+        mcp_servers=[MCPServerConfig(name="jira", url="http://mcp.example.com/mcp")],
+    )
+    params: dict[str, Any] = {"arguments": {"q": 1}}
+    if route == "elicitation_reply":
+        params |= {"inputResponses": {"r1": "yes"}, "requestState": "s"}
+    ticks = 0
+    finished = asyncio.Event()
+
+    async def tick() -> None:
+        nonlocal ticks
+        while not finished.is_set():
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    ticker = asyncio.create_task(tick())
+    status, payload = await h.execute({**_call("jira__search", **params), "_omnigent_a2ui": True})
+    finished.set()
+    await ticker
+
+    assert status == 200
+    assert [part["server"] for part in payload["result"]["a2ui_parts"]] == ["jira"]
+    # Blocking the loop for the 0.3 s would leave the ticker at one tick or none.
+    assert ticks >= 5
+
+
+async def test_without_the_a2ui_flag_surfaces_stay_in_the_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    formatted: list[CallToolResult] = []
+
+    def recording_formatter(result: CallToolResult) -> str:
+        formatted.append(result)
+        return "formatted"
+
+    monkeypatch.setattr("omnigent.tools.mcp._format_call_result", recording_formatter)
+    h = Harness(mcp_manager=ConnectionBackedMcpManager(_surface_result(), "jira"))
+    h.spec_cache[SESSION] = _spec()
+
+    status, payload = await h.execute(_call("jira__search", arguments={"q": 1}))
+
+    assert status == 200
+    assert payload == {"result": {"output": "formatted"}}
+    # The embedded resource reaches the formatter untouched, as before A2UI.
+    assert formatted == [_surface_result()]
+
+
 # ── tools/call: built-in tools dispatched through execute_tool ─────────────
 
 
@@ -514,15 +551,22 @@ async def test_retained_operation_runs_once_and_replays_its_result() -> None:
     assert len(manager.calls) == 1, "the external tool must not run twice"
 
 
-async def test_retained_operation_with_changed_params_is_a_conflict() -> None:
+@pytest.mark.parametrize(
+    "retry",
+    [
+        _call("jira__search", arguments={"q": 2}),
+        # Whether the server asked for surfaces changes what the result holds.
+        {**_call("jira__search", arguments={"q": 1}), "_omnigent_a2ui": True},
+    ],
+    ids=["arguments", "a2ui-flag"],
+)
+async def test_retained_operation_with_changed_params_is_a_conflict(retry: dict[str, Any]) -> None:
     manager = _FakeMcpManager()
     h = Harness(mcp_manager=manager)
     h.spec_cache[SESSION] = _spec()
     op = {"id": "op-2", "step": "call"}
     await h.execute({**_call("jira__search", arguments={"q": 1}), "_omnigent_operation": op})
-    status, body = await h.execute(
-        {**_call("jira__search", arguments={"q": 2}), "_omnigent_operation": op}
-    )
+    status, body = await h.execute({**retry, "_omnigent_operation": op})
     assert status == 200
     assert body["error"]["code"] == -32000
     assert "parameters changed" in body["error"]["message"]

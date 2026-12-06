@@ -21,6 +21,8 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import (
+    A2uiProducerData,
+    A2uiSurfaceMutationData,
     CompactionData,
     Conversation,
     ErrorData,
@@ -3360,6 +3362,34 @@ def test_resource_event_with_duplicate_message_preserves_updated_at(
     fetched = conversation_store.get_conversation(conv.id)
     assert fetched is not None
     assert fetched.updated_at == 1000
+
+
+def test_a2ui_surface_mutation_round_trips_and_dedupes(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A surface mutation persists its payload and dedupes on its stable id."""
+    conv = conversation_store.create_conversation()
+    data = A2uiSurfaceMutationData(
+        instance_id="ab" * 16,
+        surface_id="booking",
+        revision=1,
+        op_id="call_abc",
+        producer=A2uiProducerData(kind="tool", name="agent"),
+        title="Booking form",
+        catalog_id="urn:omnigent:a2ui:catalog:basic-subset:v1",
+        interactive=True,
+        messages=[{"version": "1.0", "updateDataModel": {"surfaceId": "booking", "value": None}}],
+    )
+    item = NewConversationItem(
+        type="a2ui_surface_mutation", response_id="a2ui_x", data=data, stable_id="cd" * 16
+    )
+
+    first = conversation_store.append(conv.id, [item])
+    again = conversation_store.append(conv.id, [item])
+
+    assert again[0].deduplicated is True and again[0].id == first[0].id
+    [stored] = conversation_store.list_items(conv.id).data
+    assert stored.type == "a2ui_surface_mutation" and stored.data == data
 
 
 def test_update_title_bumps_updated_at(

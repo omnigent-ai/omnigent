@@ -80,6 +80,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "factory": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
+        "a2ui": False,
     }
 
 

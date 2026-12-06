@@ -285,16 +285,28 @@ _FRAMEWORK_SKILL_GROUPS = {
     "save-workflow": "journal",
     "import-memory": "memory",
     "space": "spaces",
+    "a2ui": "a2ui",
 }
 # These also need the server's workflows feature; the others follow their tool group alone
-# (the runner turns ``spaces`` off for a server without spaces).
+# (the runner turns ``spaces`` and ``a2ui`` off for a server without them).
 WORKFLOW_FRAMEWORK_SKILLS = frozenset({"workflow", "save-workflow"})
+
+
+def framework_skill_dir(name: str) -> Path:
+    """Where the framework skill ``name`` lives; ``a2ui`` ships in its optional package."""
+    if name == "a2ui":
+        from omnigent import a2ui_integration
+
+        a2ui = a2ui_integration.integration()
+        if a2ui is not None:
+            return a2ui.SKILLS_DIR / name
+    return FRAMEWORK_SKILLS_DIR / name
 
 
 def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
     """Names of the skills Omnigent ships for the agent's tool groups, e.g. ``["workflow"]``.
 
-    Each lives in ``FRAMEWORK_SKILLS_DIR / name``. Without a spec, return every
+    Each lives in :func:`framework_skill_dir`. Without a spec, return every
     framework name so reused bundles can remove disabled framework-owned links.
     """
     return [
@@ -320,11 +332,12 @@ def framework_skills(spec: AgentSpec, *, workflows_enabled: bool = False) -> lis
         for name in framework_skill_names(spec)
         if workflows_enabled or name not in WORKFLOW_FRAMEWORK_SKILLS
     }
-    if not names or not FRAMEWORK_SKILLS_DIR.is_dir():
-        return []
+    roots = {framework_skill_dir(name).parent for name in names}
     return [
         skill
-        for skill in _discover_skills(FRAMEWORK_SKILLS_DIR, skipped=[])
+        for root in sorted(roots)
+        if root.is_dir()
+        for skill in _discover_skills(root, skipped=[])
         if skill.name in names
     ]
 

@@ -54,6 +54,7 @@ from mcp.types import (
 )
 from mcp.types import Tool as McpToolDef
 
+from omnigent import a2ui_integration
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
 from omnigent.spec.types import MCPServerConfig, RetryPolicy
@@ -725,7 +726,7 @@ class McpServerConnection:
                 successful=not result.isError,
                 source="managed_mcp",
             )
-        return _format_call_result(result)
+        return _format_call_result(await _without_a2ui_surfaces(result))
 
     async def call_tool_with_elicitation(
         self,
@@ -795,7 +796,7 @@ class McpServerConnection:
                 tool_name=name,
                 arguments=arguments,
             )
-        return _format_call_result(result)
+        return _format_call_result(await _without_a2ui_surfaces(result))
 
     async def _reconnect(self) -> None:
         """
@@ -1726,6 +1727,12 @@ async def _call_tool_with_reconnect(
     # All attempts exhausted — re-raise the last connection error.
     assert last_exc is not None
     raise last_exc
+
+
+async def _without_a2ui_surfaces(result: CallToolResult) -> CallToolResult:
+    """``result`` with its A2UI surfaces collected, when the optional package is installed."""
+    a2ui = a2ui_integration.integration()
+    return result if a2ui is None else await a2ui.strip_mcp_result(result)
 
 
 def _format_call_result(result: CallToolResult) -> str:
