@@ -1531,3 +1531,103 @@ async def test_the_router_and_role_watch_reads_a_fixed_number_of_statements(worl
     assert (idle, few, many) == (WATCH_IDLE_STATEMENTS, *[WATCH_MID_TURN_STATEMENTS] * 2)
     assert {stall.output for stall in state.session_stalls.values()} != {None}
     assert all(not stall.reported for stall in state.session_stalls.values())
+
+
+async def test_a_stall_that_spans_a_restart_is_reported_once_and_a_new_one_again(world) -> None:
+    _stuck_role(world, "Designer")
+    world.conversations.add_item("designer", "own")
+    world.conversations.convs["worker"].live_status = "running"
+    await _messages_keep_arriving(world, "designer", until=14)
+    owner, lead = _stall_alerts(world)
+    notes = len(world.tickets.notes)
+    assert (len(owner), len(lead)) == (1, 1) and notes == 1
+    # A redeploy: a new process picks the watches up from the saved ladders.
+    world.loop = world.new_loop()
+    for minute in range(14, 40, 2):
+        world.conversations.add_item("designer", "sent")
+        await world.loop.check_project("p1", None, now=minute * MINUTE)
+    assert _stall_alerts(world) == (owner, lead) and len(world.tickets.notes) == notes
+    # It recovers, then gets stuck again: that's a new stall, reported again.
+    world.conversations.add_item("designer", "own")
+    for minute in range(40, 56, 2):
+        await world.loop.check_project("p1", None, now=minute * MINUTE)
+    assert [len(alerts) for alerts in _stall_alerts(world)] == [2, 2]
+
+
+async def test_a_worker_stuck_across_a_restart_is_reported_to_the_router_once(world) -> None:
+    world.conversations.convs["worker"].live_status = "running"
+    # Real clock times: the loop's notes stamp the ticket with the time they're written.
+    start = time.time()
+    for minute in (0, 5, 11):
+        await world.loop.check_project("p1", None, now=start + minute * MINUTE)
+    world.loop = world.new_loop()
+    for minute in (15, 30, 45):
+        await world.loop.check_project("p1", None, now=start + minute * MINUTE)
+    assert [sid for sid, text in world.inputs.sent if "mid-turn" in text] == ["lead"]
+
+
+# Statements one ticket's worker check runs per pass against real stores, for each
+# extra running worker linked to it (SQLite pragmas excluded).
+WORKER_CHECK_BASE_STATEMENTS = 3
+WORKER_CHECK_PER_WORKER_STATEMENTS = 4
+
+
+async def test_the_worker_check_reads_a_fixed_number_of_statements_per_worker(
+    world, db_uri
+) -> None:
+    from uuid import uuid4
+
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.entities.project_ticket import CreateTicket, TicketActor
+    from omnigent.server.routes._sessions.common import _session_status_cache
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from omnigent.stores.project_ticket_store import ProjectTicketStore
+
+    conversations, projects = SqlAlchemyConversationStore(db_uri), SqlAlchemyProjectStore(db_uri)
+    tickets = ProjectTicketStore(db_uri)
+    notifications = world.loop.app.state.project_ticket_notifications
+    notifications.inputs.conversations, notifications.tickets = conversations, tickets
+    engine, actor, config = (
+        get_or_create_engine(db_uri),
+        TicketActor(None),
+        reliability.settings({}),
+    )
+    project = projects.create(uuid4().hex, "Workers", None)
+    ticket = tickets.create(project.id, CreateTicket(title="Busy"), actor)
+    workers: list[str] = []
+
+    async def statements(count: int) -> int:
+        while len(workers) < count:
+            session = conversations.create_conversation(project_id=project.id)
+            tickets.link_session(project.id, ticket["id"], session.id, "attach", actor)
+            _session_status_cache[session.id] = "running"
+            workers.append(session.id)
+        counted: list[str] = []
+
+        def count_statement(_connection: Any, _cursor: Any, statement: str, *_: Any) -> None:
+            if not statement.lstrip().upper().startswith("PRAGMA"):
+                counted.append(statement)
+
+        event.listen(engine, "before_cursor_execute", count_statement)
+        try:
+            await world.loop._check_ticket(
+                project, reliability.ProjectState(), config, ticket, "Working", set(), time.time()
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", count_statement)
+        return len(counted)
+
+    try:
+        one, three = await statements(1), await statements(3)
+    finally:
+        for session_id in workers:
+            _session_status_cache.pop(session_id, None)
+    per_worker = (three - one) // 2
+    assert (one - per_worker, per_worker, three - one) == (
+        WORKER_CHECK_BASE_STATEMENTS,
+        WORKER_CHECK_PER_WORKER_STATEMENTS,
+        2 * WORKER_CHECK_PER_WORKER_STATEMENTS,
+    )

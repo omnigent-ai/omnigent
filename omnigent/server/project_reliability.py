@@ -460,6 +460,19 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
             "overdue_automations": sorted(project.overdue_automations),
             "triage_woken": sorted(project.triage_woken),
             "review_stage_warned": project.review_stage_warned,
+            # Stall watches, so a stall spanning a restart is reported only once.
+            "session_stalls": {
+                session_id: asdict(stall) for session_id, stall in project.session_stalls.items()
+            },
+            "mid_turn": {
+                ticket_id: {
+                    "marks": {worker: list(mark) for worker, mark in entry.marks.items()},
+                    "since": entry.since,
+                    "reported": entry.reported,
+                }
+                for ticket_id, entry in project.mid_turn.items()
+            },
+            "stuck_waits": dict(project.stuck_waits),
         }
         for project_id, project in state.items()
         if project.tickets
@@ -470,6 +483,9 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
         or project.overdue_automations
         or project.triage_woken
         or project.review_stage_warned
+        or project.session_stalls
+        or project.mid_turn
+        or project.stuck_waits
     }
 
 
@@ -516,6 +532,27 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
             }
             triage_woken = {str(ticket_id) for ticket_id in entry.get("triage_woken") or []}
             review_stage_warned = entry.get("review_stage_warned") is True
+            session_stalls = {
+                str(session_id): SessionStall(
+                    output=None if stall["output"] is None else str(stall["output"]),
+                    status=str(stall["status"]),
+                    since=float(stall["since"]),
+                    reported=stall.get("reported") is True,
+                )
+                for session_id, stall in (entry.get("session_stalls") or {}).items()
+            }
+            mid_turn = {
+                str(ticket_id): MidTurn(
+                    marks={str(worker): tuple(mark) for worker, mark in watch["marks"].items()},
+                    since=float(watch["since"]),
+                    reported=watch.get("reported") is True,
+                )
+                for ticket_id, watch in (entry.get("mid_turn") or {}).items()
+            }
+            stuck_waits = {
+                str(ticket_id): str(session_id)
+                for ticket_id, session_id in (entry.get("stuck_waits") or {}).items()
+            }
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
         loaded[str(project_id)] = ProjectState(
@@ -528,6 +565,9 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
             overdue_automations=overdue_automations,
             triage_woken=triage_woken,
             review_stage_warned=review_stage_warned,
+            session_stalls=session_stalls,
+            mid_turn=mid_turn,
+            stuck_waits=stuck_waits,
         )
     return loaded
 
