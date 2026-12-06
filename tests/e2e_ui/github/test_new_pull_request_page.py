@@ -9,10 +9,11 @@ from the host's stats read, newest update first, and a merged PR in the theme's 
 purple. A PR opened from the list shows full width, and the list shows beside it only once
 shown in that tab, which keeps it. A PR link in the chat opens a menu that shows the PR in a
 sidebar tab. A push while Changes is open keeps the previous push's changes, marked Outdated,
-until the new ones load. With ``pull_requests_v2`` off, the same host's session shows the
-classic page in the tabs sidebar, and a checkout with no remote says so there instead of
-pointing at sign-in. On a server with sidebar v2 and Pull Requests v2 off, ⌘K's UI flag
-overrides turn each on, with floating panes, and Automatic turns them off again.
+until the new ones load, and its file filters stay across Overview and Back. With
+``pull_requests_v2`` off, the same host's session shows the classic page in the tabs sidebar,
+and a checkout with no remote says so there instead of pointing at sign-in. On a server with
+sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes,
+and Automatic turns them off again.
 
 All pull requests in a PR tab opened from a chat link steps that same tab to the list.
 """
@@ -66,8 +67,9 @@ class PullRequestSession:
 _PUSHED_HEAD = "c" * 40
 
 
-def _revision(path: str, line: str) -> dict[str, object]:
-    patch = (
+def _revision(lines: dict[str, str]) -> dict[str, object]:
+    """A revision changing each path by adding its line."""
+    patch = "".join(
         f"diff --git a/{path} b/{path}\n"
         "index e69de29..4b825dc 100644\n"
         f"--- a/{path}\n"
@@ -75,14 +77,17 @@ def _revision(path: str, line: str) -> dict[str, object]:
         "@@ -1,1 +1,2 @@\n"
         " def split(text):\n"
         f"+    {line}\n"
+        for path, line in lines.items()
     )
-    files = [{"filename": path, "status": "modified", "additions": 1, "deletions": 0}]
+    files = [
+        {"filename": path, "status": "modified", "additions": 1, "deletions": 0} for path in lines
+    ]
     return {"files": files, "patch": patch}
 
 
 _REVISIONS = {
-    HEAD: _revision("parser/split.py", "return text.split()"),
-    _PUSHED_HEAD: _revision("parser/strip.py", "return text.strip().split()"),
+    HEAD: _revision({"parser/split.py": "return text.split()"}),
+    _PUSHED_HEAD: _revision({"parser/strip.py": "return text.strip().split()"}),
 }
 
 
@@ -101,6 +106,7 @@ def _pull_request_stack(
     stats: dict[int, dict[str, Any]] | None = None,
     login: str = "contributor",
     other_logins: list[str] | None = None,
+    revisions: dict[str, dict[str, object]] = _REVISIONS,
     remote: bool = True,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
@@ -113,6 +119,7 @@ def _pull_request_stack(
     :param stats: What the list's stats read answers, by PR number.
     :param login: gh's active github.com account on the host.
     :param other_logins: More github.com accounts gh is signed in to, not active.
+    :param revisions: The PR's files and patch, by head.
     :param remote: Whether the checkout has its ``origin`` remote on github.com.
     """
     workspace = tmp_path / "workspace"
@@ -148,7 +155,7 @@ def _pull_request_stack(
         stats=stats,
         other_logins=other_logins,
     )
-    write_fake_gh(binary, {**config, "revisions": _REVISIONS})
+    write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
         "OMNIGENT_FEATURES": features,
         "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
@@ -691,6 +698,70 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     expect(sidebar.get_by_text("Outdated", exact=True)).to_have_count(0)
     expect(sidebar.get_by_text("Updating to the latest push…")).to_have_count(0)
     page.screenshot(path=str(tmp_path / "changes-latest-push.png"), animations="disabled")
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
+_TEST_FILE = "tests/test_split.py"
+
+
+@pytest.fixture
+def tested_pull_request_session(built_spa: None, tmp_path: Path) -> Iterator[PullRequestSession]:
+    """The same host and linked PR, changing a source file and its test."""
+    revisions = {
+        HEAD: _revision(
+            {"parser/split.py": "return text.split()", _TEST_FILE: "assert split('a b')"}
+        )
+    }
+    with _pull_request_stack(tmp_path, revisions=revisions) as session:
+        yield session
+
+
+def test_changes_keeps_its_file_filters_across_overview_and_history(
+    page: Page, tested_pull_request_session: PullRequestSession, tmp_path: Path
+) -> None:
+    """Changes filtered to test files still shows only them after Overview, and after Back."""
+    session = tested_pull_request_session
+    sidebar = _open_pull_request_list(page, session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    # Full screen gives the header room for its tabs, so they aren't folded into a picker.
+    full_screen = sidebar.get_by_role("button", name=re.compile(r"full screen$", re.IGNORECASE))
+    full_screen.click()
+    expect(full_screen).to_have_attribute("aria-pressed", "true")
+    row.get_by_text(_TITLE, exact=True).click()
+    overview = sidebar.get_by_role("tab", name="Overview")
+    changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
+    changes.click()
+    source = sidebar.get_by_text("parser/split.py")
+    test_file = sidebar.get_by_text(_TEST_FILE)
+    expect(source.first).to_be_visible(timeout=60_000)
+    expect(test_file.first).to_be_visible()
+
+    sidebar.get_by_role("button", name="Filter changed files").click()
+    page.get_by_role("menuitemradio", name="Show only test files").click()
+    page.keyboard.press("Escape")
+    expect(source).to_have_count(0)
+    expect(test_file.first).to_be_visible()
+
+    def expect_only_the_test_file() -> None:
+        expect(changes).to_have_attribute("aria-selected", "true")
+        expect(test_file.first).to_be_visible(timeout=30_000)
+        expect(source).to_have_count(0)
+
+    overview.click()
+    expect(overview).to_have_attribute("aria-selected", "true")
+    expect(test_file).to_have_count(0)
+    changes.click()
+    expect_only_the_test_file()
+    page.screenshot(path=str(tmp_path / "changes-after-overview.png"), animations="disabled")
+
+    overview.click()
+    expect(overview).to_have_attribute("aria-selected", "true")
+    sidebar.get_by_role("group", name="Workspace history").get_by_role(
+        "button", name="Back"
+    ).click()
+    expect_only_the_test_file()
+    page.screenshot(path=str(tmp_path / "changes-after-back.png"), animations="disabled")
     _assert_no_gh_call_failed(session.gh_binary)
 
 
