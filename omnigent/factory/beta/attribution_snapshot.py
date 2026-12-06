@@ -46,6 +46,10 @@ class SnapshotUnavailable(BetaStoreError):
     """No complete readable generation can serve this window yet."""
 
 
+class _IntermediateBuildError(SnapshotUnavailable):
+    """Persisted build data cannot be replayed safely."""
+
+
 class SnapshotCursorError(BetaStoreError):
     """A cursor cannot continue this dimension, window or generation."""
 
@@ -116,7 +120,7 @@ def _plan(payload: dict[str, Any]) -> CostPlan:
     try:
         return CostPlan.model_validate(payload)
     except ValidationError as exc:
-        raise SnapshotUnavailable("The building snapshot cannot be read safely") from exc
+        raise _IntermediateBuildError("The building snapshot cannot be read safely") from exc
 
 
 def _cursor(project: str, dimension: str, head: SnapshotHead, last: str) -> str:
@@ -348,7 +352,9 @@ class BuildStep:
             except BetaUnreadableDocumentError:
                 if suffix.startswith(("a:", "c:")):
                     return
-                raise SnapshotUnavailable("The building snapshot cannot be read safely") from None
+                raise _IntermediateBuildError(
+                    "The building snapshot cannot be read safely"
+                ) from None
             if found is not None and suffix.startswith(("a:", "c:")):
                 if not _valid_staging(found.payload, suffix[0]):
                     return
@@ -358,19 +364,19 @@ class BuildStep:
                 or payload["v"] != 1
                 or not isinstance(payload.get("applied"), dict)
             ):
-                raise SnapshotUnavailable("The building snapshot cannot be read safely")
+                raise _IntermediateBuildError("The building snapshot cannot be read safely")
             self.pending[key] = payload
         payload = self.pending[key]
         applied = payload["applied"]
         position = applied.get(self.state.phase, "")
         if not isinstance(position, str):
-            raise SnapshotUnavailable("The building snapshot cannot be read safely")
+            raise _IntermediateBuildError("The building snapshot cannot be read safely")
         if source <= position:
             return
         for field, amount in (additions or {}).items():
             previous = payload.get(field, 0)
             if type(previous) is not int:
-                raise SnapshotUnavailable("The building snapshot cannot be read safely")
+                raise _IntermediateBuildError("The building snapshot cannot be read safely")
             payload[field] = previous + amount
         payload.update(values or {})
         payload["applied"] = {**applied, self.state.phase: source}
@@ -658,7 +664,7 @@ class BuildStep:
                 require_enabled=True,
             )
             if page.unreadable:
-                raise SnapshotUnavailable("The building snapshot cannot be read safely")
+                raise _IntermediateBuildError("The building snapshot cannot be read safely")
             for row in page.items:
                 source = row.key.removeprefix(f"{self.state.generation}:s:")
                 plan = _plan(row.payload)
@@ -682,7 +688,7 @@ class BuildStep:
             require_enabled=True,
         )
         if page.unreadable:
-            raise SnapshotUnavailable("The building snapshot cannot be read safely")
+            raise _IntermediateBuildError("The building snapshot cannot be read safely")
         for row in page.items:
             plan = _plan(row.payload)
             self.state.total_micros += plan.micros
@@ -1166,7 +1172,7 @@ def refresh_snapshot(
             return _progress(saved, state, complete=True)
         try:
             next_state = BuildStep(runtime, project, state, lease).run()
-        except BetaCapError:
+        except (BetaCapError, _IntermediateBuildError):
             _abandon(runtime, project, days, saved, lease)
             completed = True
             raise

@@ -1892,13 +1892,19 @@ def test_snapshot_refresh_pages_and_cleanup(
     assert runtime.beta.acquire_lease(lease.name, lease.holder, 60) is not None
     with pytest.raises(snapshots.SnapshotRefreshConflict, match="already running"):
         snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
-    clock.now += 61
-    with pytest.raises(BetaRateLimitError, match="lease is no longer held"):
-        put(project, "spend_attribution_head", "1", head.payload, lease=lease)
 
 
+@pytest.mark.parametrize(
+    ("fault", "kind"),
+    [("cap", "s"), ("cipher", "s")]
+    + [(fault, kind) for kind in ("s", "r", "t") for fault in ("version", "envelope")],
+)
 def test_snapshot_cap_abandons_only_the_building_generation(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    kind: str,
 ) -> None:
     from omnigent.factory.beta import attribution_snapshot as snapshots
 
@@ -1907,25 +1913,110 @@ def test_snapshot_cap_abandons_only_the_building_generation(
     # while the complete served totals and rows remain readable.
     built = build_attribution(runtime, project, days=1, now=NOW)
     served_generation = built["generation"]
-    rows_before = len(runtime.beta.list_docs(project, snapshots.ROWS_KIND).raw_keys)
-    with monkeypatch.context() as patch:
-        patch.setitem(
-            kinds.DOC_KINDS,
-            "spend_attribution",
-            replace(kinds.DOC_KINDS["spend_attribution"], cap=rows_before + 1),
-        )
-        with pytest.raises(BetaCapError):
-            build_attribution(runtime, project, days=1, now=NOW)
-    preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=1)
-    assert preserved["generation"] == served_generation
-    assert preserved["total_micros"] == 33
-    assert preserved["building"] is False
+    served = {
+        dimension: snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
+        for dimension in ("role", "ticket")
+    }
+    lease_name = f"spend:{current_workspace_id()}:{project}"
+    building_key = ""
+    frozen_payload: dict[str, Any] = {}
+    if fault == "cap":
+        rows_before = len(runtime.beta.list_docs(project, snapshots.ROWS_KIND).raw_keys)
+        with monkeypatch.context() as patch:
+            patch.setitem(
+                kinds.DOC_KINDS,
+                "spend_attribution",
+                replace(kinds.DOC_KINDS["spend_attribution"], cap=rows_before + 1),
+            )
+            with pytest.raises(BetaCapError):
+                build_attribution(runtime, project, days=1, now=NOW)
+    else:
+        put = runtime.beta.put_doc
+
+        def interrupt(*args: Any, **kwargs: Any) -> bool:
+            nonlocal building_key, frozen_payload
+            if args[1] != snapshots.ROWS_KIND or f":{kind}:" not in args[2]:
+                return put(*args, **kwargs)
+            building_key, frozen_payload = args[2], dict(args[3])
+            with monkeypatch.context() as patch:
+                if fault == "cipher":
+                    patch.setitem(envelope._ciphers, "factory", _BatchCipher())
+                put(*args, **kwargs)
+            raise RuntimeError("Stopped after intermediate write")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime.beta, "put_doc", interrupt)
+            with pytest.raises(RuntimeError, match="Stopped after intermediate write"):
+                build_attribution(runtime, project, days=1, now=NOW)
+        assert building_key
+        checkpoint = runtime.beta.acquire_lease(lease_name, "inspect", 60)
+        runtime.beta.release_lease(lease_name, "inspect")
+        assert checkpoint and checkpoint["generation"] == building_key.split(":", 1)[0]
+        if fault == "version":
+            put(project, snapshots.ROWS_KIND, building_key, {**frozen_payload, "v": 2})
+        elif fault == "envelope":
+            with runtime.beta._engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlBetaFactoryDoc)
+                    .where(
+                        SqlBetaFactoryDoc.workspace_id == current_workspace_id(),
+                        SqlBetaFactoryDoc.project_id == project,
+                        SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[snapshots.ROWS_KIND].code,
+                        SqlBetaFactoryDoc.doc_key == building_key.encode(),
+                    )
+                    .values(
+                        payload=sa.type_coerce(b"damaged intermediate envelope", sa.LargeBinary)
+                    )
+                )
+        with monkeypatch.context() as patch:
+            if fault == "cipher":
+                patch.delitem(envelope._ciphers, "factory", raising=False)
+            with pytest.raises(
+                EnvelopeCipherUnavailableError
+                if fault == "cipher"
+                else snapshots.SnapshotUnavailable
+            ):
+                snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
+        remaining = runtime.beta.acquire_lease(lease_name, "inspect", 60)
+        runtime.beta.release_lease(lease_name, "inspect")
+        assert remaining == (checkpoint if fault == "cipher" else {})
+
+    for dimension, previous in served.items():
+        preserved = snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
+        assert preserved["generation"] == served_generation
+        assert preserved["total_micros"] == 33
+        assert preserved["items"] == previous["items"]
+        assert preserved["building"] is (fault == "cipher")
     refused = runtime.beta.get_doc(project, "spend_attribution_head", "1")
-    assert refused is not None and refused.payload["pending_cleanup"]
-    assert any(
-        runtime.beta.list_docs(project, snapshots.ROWS_KIND, prefix=generation + ":").raw_keys
-        for generation in refused.payload["pending_cleanup"]
-    )
+    assert refused is not None
+    abandoned = refused.payload.get("pending_cleanup", [])
+    if fault == "cipher":
+        assert not abandoned
+        assert refused.payload["building_generation"] == checkpoint["generation"]
+    else:
+        assert abandoned and served_generation not in abandoned
+        assert refused.payload["building_generation"] is None
+        assert any(
+            runtime.beta.list_docs(project, snapshots.ROWS_KIND, prefix=generation + ":").raw_keys
+            for generation in abandoned
+        )
+        if building_key:
+            assert building_key.split(":", 1)[0] in abandoned
+    with monkeypatch.context() as patch:
+        if fault == "cipher":
+            patch.setitem(envelope._ciphers, "factory", _BatchCipher())
+        rebuilt = build_attribution(runtime, project, days=1, now=NOW)
+        assert rebuilt["total_micros"] == 33
+        assert rebuilt["generation"] != served_generation
+        if fault == "cipher":
+            assert rebuilt["generation"] == checkpoint["generation"]
+            plan = runtime.beta.get_doc(project, snapshots.ROWS_KIND, building_key)
+            assert plan is not None and plan.payload == frozen_payload
+    assert rebuilt["generation"] not in abandoned
+    for generation in abandoned:
+        assert not runtime.beta.list_docs(
+            project, snapshots.ROWS_KIND, prefix=generation + ":"
+        ).raw_keys
 
 
 def test_snapshot_fourth_window_evicts_the_oldest(

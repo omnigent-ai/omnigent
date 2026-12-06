@@ -174,8 +174,7 @@ def _tickets(
     skipped: Counter[str],
     *,
     tickets: list[Any] | None = None,
-    load_links: bool = True,
-) -> tuple[list[Any], dict[str, list[Any]], list[Any]]:
+) -> tuple[list[Any], dict[str, list[Any]]]:
     tickets = (
         tickets
         if tickets is not None
@@ -187,12 +186,12 @@ def _tickets(
             project_id=project,
         )
     )
-    histories, links = {}, []
-    remaining, remaining_links = EVENT_MAX, SOURCE_MAX
+    histories = {}
+    remaining = EVENT_MAX
     for ticket in tickets:
         before = skipped["ticket_events"]
         key = (runtime.tickets, project, ticket.id, ticket.next_event_position)
-        cached = _ticket_history_cache.get(key) if not load_links else None
+        cached = _ticket_history_cache.get(key)
         events = cached[1] if cached is not None else None
         if events is None:
             try:
@@ -208,11 +207,7 @@ def _tickets(
                 raise KpiHistoryLimitError() from exc
             # Only complete histories are reusable. The current ticket inventory
             # invalidates them as soon as another committed event is appended.
-            if (
-                not load_links
-                and len(events) == ticket.next_event_position
-                and skipped["ticket_events"] == before
-            ):
+            if len(events) == ticket.next_event_position and skipped["ticket_events"] == before:
                 weight = _history_size(events)
                 if weight <= HISTORY_CACHE_BYTES:
                     _ticket_history_cache[key] = (weight, events)
@@ -220,22 +215,7 @@ def _tickets(
             raise KpiHistoryLimitError()
         remaining -= len(events) + skipped["ticket_events"] - before
         histories[ticket.id] = events
-        if not load_links:
-            continue
-        before = skipped["ticket_links"]
-        previous_links = len(links)
-        links.extend(
-            _pages(
-                runtime.tickets.ticket_sessions,
-                remaining_links,
-                skipped=skipped,
-                source="ticket_links",
-                project_id=project,
-                ticket_id=ticket.id,
-            )
-        )
-        remaining_links -= len(links) - previous_links + skipped["ticket_links"] - before
-    return tickets, histories, links
+    return tickets, histories
 
 
 def _refresh_marker(
@@ -472,7 +452,7 @@ def values(
             )
         }
     if measurable & TICKET_METRICS:
-        tickets, events, _ = _tickets(runtime, project, skipped, tickets=tickets, load_links=False)
+        tickets, events = _tickets(runtime, project, skipped, tickets=tickets)
         if role_tickets is not None:
             tickets = [ticket for ticket in tickets if ticket.id in role_tickets]
         series.update(_ticket_series(runtime, project, tickets, events, skipped))
