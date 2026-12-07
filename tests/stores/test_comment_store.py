@@ -1058,7 +1058,9 @@ def test_reply_body_limits_include_cipher_envelope(monkeypatch: pytest.MonkeyPat
             return {"algorithm": "example"}, plaintext + b"x" * 16_383
 
     validate_reply_body("a" * 12_000)
-    monkeypatch.setattr("omnigent.db.envelope._cipher", ExpandingCipher())
+    from omnigent.db import envelope
+
+    monkeypatch.setitem(envelope._ciphers, envelope.DEFAULT_ENVELOPE_DOMAIN, ExpandingCipher())
     with pytest.raises(ValueError, match=r"12,000.*encrypted storage limit"):
         validate_reply_body("A short message")
 
