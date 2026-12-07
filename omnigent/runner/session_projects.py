@@ -87,6 +87,7 @@ async def resolve_project_id(
 async def _find_project(client: httpx.AsyncClient, name: str) -> dict[str, Any] | None:
     """Return the caller's project named exactly *name*, or ``None``, reading bounded pages."""
     after: str | None = None
+    seen_cursors: set[str] = set()
     for _ in range(_MAX_LOOKUP_PAGES):
         params: dict[str, str | int] = {"limit": MAX_LISTED_SESSIONS}
         if after:
@@ -100,9 +101,13 @@ async def _find_project(client: httpx.AsyncClient, name: str) -> dict[str, Any] 
         )
         if match is not None:
             return match
-        after = page.get("last_id")
-        if not page.get("has_more") or not after:
+        if not page.get("has_more"):
             return None
+        next_after = page.get("last_id")
+        if not isinstance(next_after, str) or not next_after or next_after in seen_cursors:
+            raise ValueError("could not list projects: pagination did not advance")
+        seen_cursors.add(next_after)
+        after = next_after
     raise ValueError("could not list projects: too many to search")
 
 

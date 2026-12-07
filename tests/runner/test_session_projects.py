@@ -707,7 +707,7 @@ async def test_update_sends_title_archive_and_an_existing_project_in_one_patch()
     assert not [r for r in requests if r.method == "POST"]
 
 
-@pytest.mark.parametrize("failure", ["http-503", "page-cap"])
+@pytest.mark.parametrize("failure", ["http-503", "page-cap", "missing-cursor", "stalled-cursor"])
 async def test_project_update_writes_nothing_when_project_discovery_fails(failure, monkeypatch):
     from omnigent.runner import session_projects
 
@@ -723,7 +723,14 @@ async def test_project_update_writes_nothing_when_project_discovery_fails(failur
             if failure == "http-503":
                 return httpx.Response(503, text="unavailable")
             page = {"data": [{"id": "1" * 32, "name": "Other"}], "has_more": True}
-            return httpx.Response(200, json={**page, "last_id": "1" * 32})
+            if failure == "missing-cursor":
+                return httpx.Response(200, json=page)
+            cursor = (
+                str(len([r for r in requests if r.url.path == "/v1/projects"]))
+                if failure == "page-cap"
+                else "1" * 32
+            )
+            return httpx.Response(200, json={**page, "last_id": cursor})
         if path == "/v1/sessions":
             row = {"id": PARENT, "labels": {"omni_project": "Q3"}}
             return httpx.Response(200, json={"data": [row], "has_more": False})
@@ -735,6 +742,8 @@ async def test_project_update_writes_nothing_when_project_discovery_fails(failur
         )
     assert "could not list projects" in result["error"]
     assert [r.method for r in requests if r.method != "GET"] == []
+    if failure == "stalled-cursor":
+        assert len([r for r in requests if r.url.path == "/v1/projects"]) == 2
 
 
 async def test_archive_never_recreates_a_project_deleted_after_its_preflight():
