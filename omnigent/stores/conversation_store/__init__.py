@@ -245,6 +245,10 @@ SCHEDULED_TASK_SOURCE_LABEL_KEY = "omnigent.scheduled_task_source"
 # sibling session, directly or through other launches. Forks drop it.
 SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 
+# Server-owned: the current silent tool call and its delivered alert receipt.
+STUCK_LABEL_KEY = "omnigent.stuck"
+STUCK_NOTIFIED_LABEL_KEY = "omnigent.stuck.notified"
+
 # Compare-and-swap rounds swap_label tries before giving up on a contended label.
 _LABEL_SWAP_ATTEMPTS = 5
 
@@ -328,6 +332,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     # Closing seals only that child (a stopped side chat, a closed sub-agent);
     # forking it is how the user continues it as a session of its own.
     CLOSED_LABEL_KEY,
+    STUCK_LABEL_KEY,
+    STUCK_NOTIFIED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
@@ -2276,6 +2282,16 @@ class ConversationStore(ABC):
             with ``conversation_id`` exists.
         """
         ...
+
+    def list_tool_watch_candidates(
+        self, *, labelled: bool, after: tuple[int, str] | None = None, limit: int = 200
+    ) -> list[tuple[int, str]]:
+        """Page cross-workspace IDs of running project sessions or stuck labels.
+
+        Reads routing metadata only. Callers must gate Factory before enumeration
+        and enter the workspace's background principal before reading content.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def list_runner_session_statuses(

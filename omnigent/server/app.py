@@ -2857,10 +2857,26 @@ def create_app(
         )
         if factory_notifications is not None:
             factory_notifications.start(turn_end_enabled=factory_background_open)
+        from omnigent.factory.stuck_tool_calls import StuckToolCallCheck
+
+        stuck_tool_calls = (
+            StuckToolCallCheck(
+                app.state.factory,
+                conversation_store,
+                app.state.turn_delivery,
+                owner_scope=factory_owner_scope,
+            )
+            if app.state.factory is not None and conversation_store is not None
+            else None
+        )
+        if stuck_tool_calls is not None:
+            stuck_tool_calls.start()
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if stuck_tool_calls is not None:
+                await stuck_tool_calls.stop()
             if factory_notifications is not None:
                 await factory_notifications.stop()
             if unregister_factory_instructions is not None:
