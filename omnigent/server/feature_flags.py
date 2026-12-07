@@ -75,6 +75,7 @@ class Feature(StrEnum):
     SPACES = "spaces"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
+    PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
@@ -476,6 +477,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Show pull requests on the new page and list in the tabs sidebar",
         owner="web",
         review_by_release="0.29.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.PULL_REQUEST_OPEN_IN_OMNIGENT,
+        description="Open a pull request link in the chat's workspace sidebar on a plain click",
+        owner="web",
+        review_by_release="0.29.0",
+        follows=Feature.PULL_REQUESTS_V2,
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_DIGEST_WRITES,
