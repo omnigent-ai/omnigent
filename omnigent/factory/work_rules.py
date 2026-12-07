@@ -143,6 +143,10 @@ class WorkRules(_Rule):
                     f"keep built-in kind {kind_id}; removal needs the later reset flow"
                 )
             kind = self.kind(kind_id)
+            if kind.land.non_owner is None:
+                raise ValueError(
+                    f"kind {kind_id} is missing land.non_owner; keep an explicit profile"
+                )
             if _landing_weakened(_builtin_landing(kind_id), kind.land):
                 raise ValueError(
                     f"kind {kind_id} lowers built-in requirements; use the later reset flow"
@@ -210,7 +214,10 @@ def default_work_rules() -> WorkRules:
     """Describe today's nine kinds without changing filing or landing enforcement."""
     return WorkRules(
         format=1,
-        kinds=[KindRule(id=kind, name=kind.title()) for kind in DEFAULT_KINDS],
+        kinds=[
+            KindRule(id=kind, name="UX" if kind == "ux" else kind.title())
+            for kind in DEFAULT_KINDS
+        ],
     )
 
 
