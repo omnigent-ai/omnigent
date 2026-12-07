@@ -1011,16 +1011,50 @@ async def test_owner_pause_wins_during_repair(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "activation", ["sessionless-resume", "explicit-reset", "share-conversion", "conversion-share"]
+    "activation",
+    [
+        "sessionless-resume",
+        "explicit-reset",
+        "share-conversion",
+        "conversion-share",
+        "foreign-project-reset",
+    ],
 )
 async def test_shared_automation_cannot_resume_as_manager(
-    make: Any, monkeypatch: pytest.MonkeyPatch, activation: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, activation: str
 ) -> None:
     """Shared managers cannot prepare private continuations through Reset or Resume."""
     from omnigent.server.auth import LEVEL_READ
 
     app, client, project, binding, manager = await _manager(make)
     tasks = app.state.scheduled_task_store
+    if activation == "foreign-project-reset":
+        # Opt-in on a project the owner cannot access must not change the complete response.
+        import time
+
+        foreign = (
+            await client.post(
+                "/v1/projects", json={"name": "Private project"}, headers=BOB_HEADERS
+            )
+        ).json()["id"]
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            foreign, actor_user_id=BOB, changes={"enabled": True}
+        )
+        tasks.update(manager.id, prompt=manager.prompt.replace(project, foreign))
+        replies = []
+        fixed_time = time.time()
+        # Freeze only the external clock so ordinary response timestamps remain comparable.
+        with monkeypatch.context() as clock:
+            clock.setattr(time, "time", lambda: fixed_time)
+            for opted_in in (False, True):
+                SqlAlchemyFactorySettingsStore(db_uri).update(
+                    foreign, actor_user_id=BOB, changes={"enabled": opted_in}
+                )
+                response = await _edit(client, manager.id, {"session_id": None})
+                replies.append((response.status_code, response.json()))
+        assert replies[0] == replies[1]
+        assert replies[0][0] == 200
+        return
     response = await client.post(
         "/v1/scheduled-tasks",
         json={

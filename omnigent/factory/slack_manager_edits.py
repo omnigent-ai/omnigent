@@ -15,6 +15,7 @@ from omnigent.factory.slack_trigger import (
     manager_workspace_fields,
 )
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+from omnigent.server.auth import RESERVED_USER_LOCAL
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -113,7 +114,12 @@ async def begin_manager_edit(
     enabled = False
     if factory is not None and factory.may_be_enabled() and factory.enabled_for(existing.user_id):
         project = await asyncio.to_thread(factory.project, target[0], refresh_gate=False)
-        enabled = project is not None and factory_settings(project.config).get("enabled") is True
+        enabled = (
+            project is not None
+            and (project.user_id or RESERVED_USER_LOCAL)
+            == (existing.user_id or RESERVED_USER_LOCAL)
+            and factory_settings(project.config).get("enabled") is True
+        )
     edit = ManagerTaskEdit(factory, existing, enabled)
     if not enabled:
         return edit
