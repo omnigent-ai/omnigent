@@ -57,7 +57,10 @@ if TYPE_CHECKING:
 import httpx
 
 from omnigent.debug_logging import runner_primary_session_id
-from omnigent.entities.scheduled_task import DEFAULT_AUTOMATION_PROJECT_NAME
+from omnigent.entities.scheduled_task import (
+    DEFAULT_AUTOMATION_PROJECT_NAME,
+    create_uses_default_automation_project,
+)
 from omnigent.harness_aliases import (
     canonicalize_harness,
     is_native_harness,
@@ -5688,12 +5691,15 @@ async def _project_id_for_name(
 async def _default_automation_project_id(
     server_client: httpx.AsyncClient,
     get_info: Callable[[], Awaitable[httpx.Response]],
+    *,
+    headers: dict[str, str] | None,
 ) -> str | None:
     """
     Return the default automation project's id for a create that names no project.
 
     :param server_client: HTTP client pointed at the Omnigent server.
     :param get_info: Reads the server's cached ``/v1/info`` response.
+    :param headers: Extra headers for the create request, e.g. the orchestration source.
     :returns: The project id, creating the project if missing, or ``None`` when the
         server files no automations into projects.
     :raises ValueError: If the project can't be resolved.
@@ -5705,7 +5711,9 @@ async def _default_automation_project_id(
         return None
     if not isinstance(advertised, dict) or advertised.get("scheduled_task_projects") is not True:
         return None
-    return await _project_id_for_name(server_client, DEFAULT_AUTOMATION_PROJECT_NAME)
+    return await _project_id_for_name(
+        server_client, DEFAULT_AUTOMATION_PROJECT_NAME, headers=headers
+    )
 
 
 def _reminder_may_exist(tool_name: str, problem: str, *, details: str | None = None) -> str:
@@ -6009,13 +6017,15 @@ async def _execute_scheduled_task_tool(
                     # Older servers reject null; retain their omitted-field UTC default.
                     payload.pop("timezone", None)
             if project_name is not None:
-                payload["project_id"] = await _project_id_for_name(server_client, project_name)
+                payload["project_id"] = await _project_id_for_name(
+                    server_client, project_name, headers=mutation_headers
+                )
             elif create_without_project:
                 payload.pop("project_id")
-            elif "project_id" not in payload and payload.get("session_id") is None:
+            elif create_uses_default_automation_project(args):
                 try:
                     default_project = await _default_automation_project_id(
-                        server_client, get_server_info
+                        server_client, get_server_info, headers=mutation_headers
                     )
                 except (httpx.HTTPError, ValueError) as exc:
                     return json.dumps(
@@ -6063,7 +6073,7 @@ async def _execute_scheduled_task_tool(
                         resp = existing
                     else:
                         payload["project_id"] = await _project_id_for_name(
-                            server_client, project_name
+                            server_client, project_name, headers=mutation_headers
                         )
                 if resp is None:
                     resp = await server_client.patch(

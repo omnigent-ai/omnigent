@@ -710,7 +710,8 @@ def test_ask_on_scheduled_task_change_asks_for_create_with_preview(data_name: st
 
 
 _DEFAULT_PROJECT_LINE = (
-    "Project: Omnigent Automation (default; ask the agent for another project or none)"
+    "Project: Omnigent Automation (default if the server supports automation projects;"
+    " ask the agent for another project or none)"
 )
 
 
@@ -723,8 +724,17 @@ _DEFAULT_PROJECT_LINE = (
         ({"project_id": "proj_1"}, False),
         ({"project_id": None}, False),
         ({"session_mode": "continue", "session_id": "conv_1"}, False),
+        ({"session_id": None}, True),
     ],
-    ids=["no-project", "continue-new", "by-name", "by-id", "opted-out", "continues-a-session"],
+    ids=[
+        "no-project",
+        "continue-new",
+        "by-name",
+        "by-id",
+        "opted-out",
+        "continues-a-session",
+        "null-session-id",
+    ],
 )
 def test_create_approval_names_the_default_project(
     extra: dict[str, object], names_default: bool
