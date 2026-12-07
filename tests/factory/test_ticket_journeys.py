@@ -2,6 +2,7 @@
 
 import time
 import uuid
+from queue import SimpleQueue
 from types import SimpleNamespace
 from typing import Any
 
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from omnigent.factory import ticket_store, tickets
+from omnigent.factory.beta.store import day_of
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
@@ -67,7 +69,7 @@ async def board(server: Any, db_uri: str) -> Any:
 
 
 async def test_external_reference_replay_survives_edits(board: Any, db_uri: str) -> None:
-    """Guards durable import retries, private metadata and access across the HTTP boundary."""
+    """Guards HTTP retries, including side effects that unchanged ticket rows do not reveal."""
     reference = {
         "provider": "gitlab",
         "host": "gitlab.example.com",
@@ -82,7 +84,29 @@ async def test_external_reference_replay_survives_edits(board: Any, db_uri: str)
     assert "external_ref" not in repr(events)
     await board.request("PATCH", path, title="Edited locally", stage_id="done")
     before_replay = await board.request("GET", path + "/events")
-    replay = await board.request("POST", **body)
+
+    def filed_usage() -> list[str]:
+        assert board.factory._stores["usage_delivery"].flush()
+        today = day_of(time.time())
+        usage = board.factory.beta.read_events(
+            board.project, "usage", first_day=today - 1, last_day=today + 1
+        )
+        return [
+            event.id
+            for event in usage.items
+            if event.payload["name"] == "ticket.filed"
+            and event.payload["subject_id"] == ticket["id"]
+        ]
+
+    before_usage = filed_usage()
+    assert len(before_usage) == 1
+    notices: SimpleQueue[Any] = SimpleQueue()
+    stop = board.factory.on_ticket_events(notices.put)
+    try:
+        replay = await board.request("POST", **body)
+        assert (notices.empty(), filed_usage()) == (True, before_usage)
+    finally:
+        stop()
     assert replay["id"] == ticket["id"] and replay["title"] == "Edited locally"
     assert (await board.request("GET", path + "/events")) == before_replay
     assert (await board.request("GET", path))["external_ref"] == reference

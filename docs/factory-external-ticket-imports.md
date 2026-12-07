@@ -32,9 +32,9 @@ Lookup and single-ticket GET include `external_ref` for imported tickets. Ticket
 lists and creation responses omit it. Inaccessible projects and absent references
 return 404. Creation still requires Editor, even when its result already exists.
 A missing initial import event returns 503 on create or lookup: retry after the
-interrupted deletion finishes. Completed tickets retain their identity. Deleting
-a ticket releases it, allowing a later import to create a fresh ticket with the
-same deterministic ID and a new original create intent.
+temporary storage unavailability is resolved. References stay reserved while their
+tickets exist, including completed tickets. Tickets currently have no delete
+action, so in practice references are not released.
 
 ## Identity and retry rules
 
