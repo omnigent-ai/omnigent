@@ -526,12 +526,10 @@ def test_sweep_project_seeks_use_the_full_primary_key_without_sorting(
 
 
 @pytest.mark.parametrize("stream", [901, None], ids=["per-stream", "all-streams"])
-@pytest.mark.parametrize("missing_index", [False], ids=["indexed"])
 def test_sparse_stream_purge_uses_the_stream_led_index(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
     clock: FakeClock,
-    missing_index: bool,
     stream: int | None,
 ) -> None:
     dialect = store._engine.dialect.name
@@ -561,8 +559,6 @@ def test_sparse_stream_purge_uses_the_stream_led_index(
             ],
         )
         connection.exec_driver_sql("ANALYZE beta_factory_events")
-        if missing_index:
-            index.drop(connection)
     plans: list[str] = []
 
     def explain(conn: Any, cursor: Any, statement: str, parameters: Any, *args: Any) -> None:
@@ -582,9 +578,6 @@ def test_sparse_stream_purge_uses_the_stream_led_index(
         )
     finally:
         sa.event.remove(store._engine, "before_cursor_execute", explain)
-        if missing_index:
-            with store._engine.begin() as connection:
-                index.create(connection)
     assert len(plans) == 1
 
     def assert_index_seek() -> None:
@@ -601,8 +594,4 @@ def test_sparse_stream_purge_uses_the_stream_led_index(
             assert ("stream =" in plan) == (stream is not None), plan
             assert "Sort" not in plan and "Seq Scan" not in plan, plan
 
-    if missing_index:
-        with pytest.raises(AssertionError, match="purge needs its retention index"):
-            assert_index_seek()
-    else:
-        assert_index_seek()
+    assert_index_seek()

@@ -799,7 +799,13 @@ every replica agrees on it, and an occurrence is claimed only once
   of them is delayed.
 - A deferred occurrence stays due for its window. Each server remembers when it
   becomes claimable, so later polls skip it without validating it, checking its
-  ownership or searching its schedule again.
+  ownership or searching its schedule again. The task as read at each poll still
+  decides: one edited into a trigger automation, or a window turned off, is
+  claimed at the next poll.
+- The remembered deferrals save the schedule searches, not the reads: every poll
+  still lists each deferred task as due, so a longer window means more repeated
+  database reads. A server remembers 4,096 deferrals; past that, the oldest are
+  searched again.
 - A `fire_stagger()` that raises, or returns a value that is not a positive
   finite number, means no stagger for that poll.
 

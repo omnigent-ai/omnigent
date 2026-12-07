@@ -90,10 +90,11 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
 
 /**
  * Features that take another's override, as they follow it on the server: `floating_panes`
- * comes with Workspace sidebar v2. Each mirrors a server `follows`; a server test checks.
+ * comes with Workspace sidebar v2, and `pull_request_open_in_omnigent` with Pull Requests v2. Each mirrors a server `follows`; a server test checks.
  */
 export const UI_FEATURE_FOLLOWS: Readonly<Partial<Record<FeatureKey, FeatureKey>>> = {
   floating_panes: "workspace_sidebar_v2",
+  pull_request_open_in_omnigent: "pull_requests_v2",
 };
 
 export type UiFeatureOverrides = Readonly<Partial<Record<FeatureKey, boolean>>>;
