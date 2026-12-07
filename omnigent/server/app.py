@@ -3272,6 +3272,12 @@ def create_app(
         if plane == "project"
         else app.state.role_session_create
     )
+    if app.state.factory is not None and plane != "project":
+        from omnigent.factory.role_keepalive import FactoryRoleKeepalive
+
+        app.state.factory.role_keepalive = FactoryRoleKeepalive(
+            app, app.state.factory, factory_owner_scope
+        )
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
         inputs.session_access = app.state.factory
@@ -5979,6 +5985,10 @@ def create_app(
             interrupted_at=int(time.time()),
         )
 
+        if app.state.factory is not None:
+            for session in affected:
+                app.state.factory.role_session_ended(session, crashed=True)
+
     async def _on_runner_connect(runner_id: str, connection: RunnerSession) -> None:
         """Attach bound streams, then recover independent session trees concurrently."""
         from omnigent.entities import Conversation
@@ -6404,6 +6414,8 @@ def create_app(
 
         async def _on_hosts_changed(_host_id: str, owner: str | None) -> None:
             announce_hosts_changed(owner)
+            if app.state.factory is not None:
+                app.state.factory.wake_role_sessions(reset=host_registry.get(_host_id) is not None)
             if factory_inputs is not None:
                 factory_inputs.host_changed(app, _host_id)
 

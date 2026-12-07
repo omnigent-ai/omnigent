@@ -202,6 +202,18 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                         actor = session.labels.get(key)
                         if actor:
                             item["session_stopped_by" if stopped else "session_started_by"] = actor
+        keeper = factory_for(request, caller.project.user_id).role_keepalive
+        for item in result["data"]:
+            if not item["active_session_id"]:
+                from omnigent.factory.identity_store import identity_key
+
+                item["session_start"] = (
+                    keeper.status(
+                        caller.project.id, identity_key(item["id"]) or item["id"], item["name"]
+                    )
+                    if keeper and caller.is_owner
+                    else {"state": "waiting"}
+                )
         return result
 
     @router.post(identities_path)
@@ -209,9 +221,13 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, body: IdentityCreate, caller: manager
     ) -> dict[str, Any]:
         """Add an identity with its project-specific instructions (Manager or more)."""
-        return await run(
+        result = await run(
             request, caller, identities.create_identity, **body.model_dump(exclude_unset=True)
         )
+        factory_for(request, caller.project.user_id).wake_role_sessions(
+            caller.project.id, reset=True
+        )
+        return result
 
     @router.get(identity_path)
     async def get_identity(
@@ -229,7 +245,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         Manager or more. Agent references and owner-only overrides need the owner in
         person, and edits to the Lead, router and Reviewer need a Manager in person.
         """
-        return await run(
+        result = await run(
             request,
             caller,
             identities.update_identity,
@@ -240,6 +256,11 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                 if value is not None or key == "agent_id"
             },
         )
+
+        factory_for(request, caller.project.user_id).wake_role_sessions(
+            caller.project.id, reset=True
+        )
+        return result
 
     @router.delete(identity_path)
     async def delete_identity(

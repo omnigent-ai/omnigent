@@ -897,6 +897,25 @@ class HostStore:
             if row.status == online_code and row.updated_at >= ref - HOST_LIVENESS_TTL_S
         }
 
+    def first_online_owned_host(self, user_id: str) -> Host | None:
+        """Choose one external host in durable owner/name order on every replica."""
+        with self._session("select_role_host") as session:
+            row = session.execute(
+                select(SqlHost)
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.user_id == user_id,
+                    SqlHost.deleted_at.is_(None),
+                    SqlHost.token_hash.is_(None),
+                    SqlHost.sandbox_provider.is_(None),
+                    SqlHost.status == encode_host_status("online"),
+                    SqlHost.updated_at >= now_epoch() - HOST_LIVENESS_TTL_S,
+                )
+                .order_by(SqlHost.name)
+                .limit(1)
+            ).scalar_one_or_none()
+            return _row_to_host(row) if row is not None else None
+
     def list_hosts(self, user_id: str) -> list[Host]:
         """
         List all hosts owned by a specific user.

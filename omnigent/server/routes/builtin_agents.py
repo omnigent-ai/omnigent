@@ -581,6 +581,9 @@ def create_builtin_agents_router(
             name=spec.name,
             bundle_bytes=bundle_bytes,
         )
+        factory = getattr(request.app.state, "factory", None)
+        if factory is not None:
+            factory.wake_role_sessions(reset=True)
         # Loads (extracts) the just-written bundle; keep it off the event loop.
         return await asyncio.to_thread(_to_agent_object, agent, agent_cache)
 

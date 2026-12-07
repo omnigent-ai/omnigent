@@ -778,6 +778,24 @@ class SqlAlchemyProjectIdentityStore:
         )
         return {active: name for (_, active), name in zip(rows, names, strict=True)}
 
+    def next_project(self, after: tuple[int, str] | None = None) -> tuple[int, str] | None:
+        """Seek one identity-bearing project across workspaces using the primary key."""
+        stmt = select(SqlProjectIdentity.workspace_id, SqlProjectIdentity.project_id)
+        if after is not None:
+            stmt = stmt.where(
+                keyset_after(
+                    self._engine.dialect.name,
+                    (SqlProjectIdentity.workspace_id, SqlProjectIdentity.project_id),
+                    after,
+                )
+            )
+        stmt = stmt.order_by(
+            SqlProjectIdentity.workspace_id, SqlProjectIdentity.project_id, SqlProjectIdentity.id
+        ).limit(1)
+        with self._session("discover_role_project") as session:
+            row = session.execute(stmt).first()
+            return (row[0], row[1]) if row is not None else None
+
     def list_identities(
         self, project_id: str, *, after: str | None = None, limit: int = 50
     ) -> Page[ProjectIdentity]:

@@ -377,6 +377,7 @@ class FactoryRuntime:
         self._session_event_sender: SessionEventSender | None = None
         self._role_finishers: dict[tuple[Any, ...], asyncio.Task[None]] = {}
         self._role_finishers_closed = False
+        self.role_keepalive: Any = None
         self._unregister_delete = (
             conversation_store.on_delete(self._sessions_deleted)
             if register_session_delete_hook
@@ -425,10 +426,24 @@ class FactoryRuntime:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    def wake_role_sessions(
+        self, project_id: str | None = None, *, reset: bool = False, identity_id: str | None = None
+    ) -> None:
+        """Notify the session-plane reconciler without doing any discovery reads."""
+        if self.role_keepalive is not None:
+            self.role_keepalive.wake(project_id, reset=reset, identity_id=identity_id)
+
+    def role_session_ended(self, session: Any, *, crashed: bool = False) -> None:
+        """Report a committed deletion/archive or an authoritative process exit."""
+        if self.role_keepalive is not None:
+            self.role_keepalive.ended(session, crashed=crashed)
+
     def _sessions_deleted(self, conversations: Sequence[DeletedConversation]) -> None:
         """Release role bindings held by deleted sessions."""
         if not self.may_be_enabled() or not self.tables_ready():
             return
+        for deleted in conversations:
+            self.role_session_ended(deleted)
         codec = self._session_ids()
         active_projects: dict[str, bool] = {}
         for deleted in conversations:

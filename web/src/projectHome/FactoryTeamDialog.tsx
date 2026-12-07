@@ -2,7 +2,7 @@
 // project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
-import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { useId, useState, useRef, type FormEvent, type ReactNode, type Ref } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PlusIcon, UserIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -157,6 +157,7 @@ export function FactoryTeamDialog({
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
+    refetchInterval: 5_000,
   });
   // The new-member form or an identity's id; Routing opens over it without closing it.
   const [selected, setSelected] = useState<string>(initialSelection);
@@ -837,6 +838,7 @@ function IdentityPane({
   const agentSelectionSupported =
     identity.agent_id === null || typeof identity.agent_id === "string";
   const [saved, setSaved] = useState<string | null>(null);
+  const settingsForm = useRef<HTMLFormElement>(null);
   const edit: IdentityEdit = {};
   if (access.owner && agentSelectionSupported && agentId !== identity.agent_id)
     edit.agent_id = agentId;
@@ -912,8 +914,14 @@ function IdentityPane({
         manager={access.canManage}
         leadSessionControls={leadSessionControls}
         hasUnsavedChanges={Object.keys(edit).length > 0 || busy}
+        onChooseAgent={() => {
+          const picker =
+            settingsForm.current?.querySelector<HTMLButtonElement>('[aria-label="Agent"]');
+          picker?.focus();
+          picker?.click();
+        }}
       />
-      <form id={formId} onSubmit={submit} className="flex flex-col gap-3">
+      <form id={formId} ref={settingsForm} onSubmit={submit} className="flex flex-col gap-3">
         <InstructionsField
           label={identity.is_lead ? "Charter" : "Instructions"}
           helper={
@@ -1022,6 +1030,7 @@ function IdentitySessionAction({
   manager,
   leadSessionControls,
   hasUnsavedChanges,
+  onChooseAgent,
 }: {
   projectId: string;
   identity: ProjectIdentity;
@@ -1029,6 +1038,7 @@ function IdentitySessionAction({
   manager: boolean;
   leadSessionControls: boolean;
   hasUnsavedChanges: boolean;
+  onChooseAgent: () => void;
 }) {
   const navigate = useNavigate();
   const [connectOpen, setConnectOpen] = useState(false);
@@ -1048,10 +1058,16 @@ function IdentitySessionAction({
       void refresh();
     },
   });
-  const needsHost =
-    start.error instanceof ApiError &&
-    start.error.code === "factory_role_agent_required" &&
-    start.error.message.startsWith("Connect a host");
+  const startNeedsAgent =
+    start.error instanceof ApiError && start.error.code === "factory_role_agent_required";
+  const needsAgent =
+    !live &&
+    (startNeedsAgent || identity.session_start?.error?.code === "factory_role_agent_required");
+  const agentMessage =
+    start.error instanceof ApiError && start.error.code === "factory_role_agent_required"
+      ? start.error.message
+      : identity.session_start?.error?.message;
+  const chooseAgent = agentMessage?.startsWith("Choose an agent") === true;
   if (identity.retired) {
     return (
       <p className="text-sm text-muted-foreground">
@@ -1110,12 +1126,21 @@ function IdentitySessionAction({
           Save changes before opening or starting this session.
         </p>
       )}
-      {needsHost && (
-        <Button variant="link" className="h-auto p-0" onClick={() => setConnectOpen(true)}>
-          {`Connect a host to start the ${identity.name}`}
+      {!live && identity.session_start?.state === "starting" && (
+        <p className="text-sm text-muted-foreground">Starting session…</p>
+      )}
+      {needsAgent && (
+        <Button
+          variant="link"
+          className="h-auto p-0"
+          onClick={() => (chooseAgent ? onChooseAgent() : setConnectOpen(true))}
+        >
+          {chooseAgent
+            ? `Choose an agent for the ${identity.name}`
+            : `Connect a host to start the ${identity.name}`}
         </Button>
       )}
-      <InlineError error={needsHost ? null : start.error} />
+      <InlineError error={startNeedsAgent ? null : start.error} />
       <InlineError error={stop.error} />
       <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
         <DialogContent className="sm:max-w-lg">

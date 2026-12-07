@@ -1185,6 +1185,8 @@ export interface ProjectIdentity {
   active_session_id: string | null;
   session_started_by?: string;
   session_stopped_by?: string;
+  /** Read-only server reconciliation state while there is no live binding. */
+  session_start?: { state: "waiting" | "starting"; error?: { code: string; message: string } };
   /** Set when an agent created the identity. */
   created_by_session_id: string | null;
   /** Whether it receives the project's routed events. */

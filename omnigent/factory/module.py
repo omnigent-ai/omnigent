@@ -196,6 +196,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
+        factory.wake_role_sessions(project.id, reset=True)
         return await asyncio.to_thread(
             settings_view,
             factory.settings.snapshot(project),
@@ -231,6 +232,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
+        factory.wake_role_sessions(project.id, reset=True)
         return await asyncio.to_thread(
             settings_view,
             factory.settings.snapshot(project),

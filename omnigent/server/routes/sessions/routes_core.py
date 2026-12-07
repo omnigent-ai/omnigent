@@ -4421,6 +4421,9 @@ def register_core_routes(
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
         if archived is True:
+            factory = getattr(request.app.state, "factory", None)
+            if factory is not None and updated is not None:
+                factory.role_session_ended(updated)
             _prune_session_read_state(session_id)
             # Stop asynchronously after the archive commits and Undo grace elapses.
             # The deferred archived-flag check keeps an undone session's runner alive.
