@@ -14,10 +14,12 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from omnigent.entities import ConversationItem
 from omnigent.factory.background import background_scope
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, effective_router, retired_identities
+from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
@@ -147,9 +149,9 @@ class StuckToolCallCheck:
 
     def _save(self) -> None:
         self._state_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self._state_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(sorted(self._labelled)))
-        os.replace(temporary, self._state_path)
+        with NamedTemporaryFile("w", dir=self._state_path.parent, delete=False) as temporary:
+            json.dump(sorted(self._labelled), temporary)
+        os.replace(temporary.name, self._state_path)
 
     async def _remember(self, workspace_id: int, session_id: str) -> None:
         if (workspace_id, session_id) not in self._labelled:
@@ -225,10 +227,16 @@ class StuckToolCallCheck:
                 or router.labels.get(PROJECT_IDENTITY_LABEL_KEY) != router_role.id
             ):
                 return
+            title = defuse_tags(conv.title or "Untitled", WRAPPER_TAGS)
+            details = fenced_data(
+                "STUCK_TOOL_CALL",
+                "Session title and tool call",
+                f"Title: {title}\nTool call: {call.name} `{call.preview}`",
+            )
             text = (
-                f"[Stuck tool call] Session `{session_id}` ({conv.title or 'Untitled'}) "
-                f"has been on one tool call for {minutes} min with no output: "
-                f"{call.name} `{call.preview}`. If it is stuck, stop its turn with "
+                f"[Stuck tool call] Session `{session_id}` has been on one tool call for "
+                f"{minutes} min with no output:\n\n{details}\n\n"
+                "If it is stuck, stop its turn with "
                 f'sys_session_interrupt(session_id="{session_id}"). It keeps its context; '
                 "then message it about what to do instead."
             )
@@ -240,6 +248,7 @@ class StuckToolCallCheck:
                     user_id=project.user_id,
                     stable_id=receipt,
                     text=text,
+                    automatic="stuck_tool_call",
                 ),
             )
             if accepted is True:
