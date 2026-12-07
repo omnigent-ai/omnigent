@@ -143,9 +143,9 @@ export function useAnswerOttoPrompt(sessionId: string | null) {
 export function useSendToOtto(sessionId: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (text: string) => {
+    mutationFn: ({ text, images = [] }: { text: string; images?: File[] }) => {
       if (sessionId === null) throw new Error("Otto isn't ready yet.");
-      return sendToOtto(sessionId, text);
+      return sendToOtto(sessionId, text, images);
     },
     onSuccess: async () => {
       await Promise.all([

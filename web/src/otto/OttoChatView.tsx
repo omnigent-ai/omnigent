@@ -1,13 +1,12 @@
 // Otto's chat: only the person and Otto. Agent traffic never appears here; Otto's own
 // tool use folds into one status line per turn, and what it messaged or heard from
 // shows as quiet receipt lines under its message.
-import { type FormEvent, type KeyboardEvent, type RefObject, useRef, useState } from "react";
-import { ChevronRightIcon, SendIcon } from "lucide-react";
+import { useState } from "react";
+import { ChevronRightIcon } from "lucide-react";
 
 import { ProseMarkdown } from "@/components/blocks/ChatMarkdown";
 import { OttoIcon } from "@/components/icons/OttoIcon";
 import { Button } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/textarea";
 import { Link } from "@/lib/routing";
 import { formatMessageTimestamp } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
@@ -259,52 +258,5 @@ export function OttoGreeting({
         </div>
       </div>
     </div>
-  );
-}
-
-export function OttoComposer({
-  value,
-  onChange,
-  onSend,
-  sending,
-  inputRef,
-}: {
-  value: string;
-  onChange: (value: string) => void;
-  onSend: (text: string) => void;
-  sending: boolean;
-  inputRef?: RefObject<HTMLTextAreaElement | null>;
-}) {
-  const fallbackRef = useRef<HTMLTextAreaElement>(null);
-  const ref = inputRef ?? fallbackRef;
-  const submit = (event?: FormEvent) => {
-    event?.preventDefault();
-    const text = value.trim();
-    if (!text || sending) return;
-    onSend(text);
-  };
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-      event.preventDefault();
-      submit();
-    }
-  };
-  return (
-    <form onSubmit={submit} className="flex items-end gap-2 rounded-2xl border border-border p-2">
-      <Textarea
-        ref={ref}
-        aria-label="Message Otto"
-        placeholder="Ask Otto…"
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        onKeyDown={onKeyDown}
-        rows={1}
-        autoFocus
-        className="max-h-40 min-h-9 flex-1 resize-none border-0 shadow-none focus-visible:ring-0"
-      />
-      <Button type="submit" size="icon" aria-label="Send" disabled={!value.trim() || sending}>
-        <SendIcon aria-hidden className="size-4" />
-      </Button>
-    </form>
   );
 }

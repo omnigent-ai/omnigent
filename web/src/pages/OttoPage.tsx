@@ -13,7 +13,8 @@ import { useAppWindowFocused } from "@/lib/windowFocus";
 import { ActivityDrawer } from "@/otto/ActivityDrawer";
 import { NeedsYouList, NeedsYouPanel } from "@/otto/NeedsYouPanel";
 import { OttoAlertsBlockedNote } from "@/otto/OttoNotificationSettings";
-import { OttoChatEntries, OttoComposer, OttoGreeting } from "@/otto/OttoChatView";
+import { OttoChatEntries, OttoGreeting } from "@/otto/OttoChatView";
+import { OttoComposer } from "@/otto/OttoComposer";
 import { markOttoOpened } from "@/otto/ottoApi";
 import { OttoConfirmCard, type OttoPromptAnswer } from "@/otto/OttoConfirmCard";
 import type { OttoPrompt } from "@/otto/ottoPrompts";
@@ -88,6 +89,7 @@ export function OttoPage() {
   const promptAnnouncement = useNewestPromptAnnouncement(prompts.data);
   const isMobile = useIsMobileViewport();
   const [draft, setDraft] = useState("");
+  const [images, setImages] = useState<File[]>([]);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [activity, setActivity] = useState<{ open: boolean; counterpart: string | null }>({
     open: false,
@@ -132,12 +134,18 @@ export function OttoPage() {
     );
   };
 
-  const sendText = (text: string) => {
-    send.mutate(text, {
-      onSuccess: () => setDraft(""),
-      // A starter chip sends without the box, so a failed send puts its text there.
-      onError: () => setDraft((current) => current || text),
-    });
+  const sendText = (text: string, attached: File[] = []) => {
+    send.mutate(
+      { text, images: attached },
+      {
+        onSuccess: () => {
+          setDraft("");
+          if (attached.length) setImages([]);
+        },
+        // A starter chip sends without the box, so a failed send puts its text there.
+        onError: () => setDraft((current) => current || text),
+      },
+    );
   };
   const startDraft = (text: string) => {
     setDraft(text);
@@ -251,6 +259,9 @@ export function OttoPage() {
             </Button>
           )}
           <OttoComposer
+            sessionId={sessionId}
+            images={images}
+            onImagesChange={setImages}
             value={draft}
             onChange={setDraft}
             onSend={sendText}

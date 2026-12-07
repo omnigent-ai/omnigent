@@ -5,6 +5,7 @@
 // server's shapes into the page's.
 import type { ConversationItem } from "@/lib/conversationItems";
 import { authenticatedFetch } from "@/lib/identity";
+import { uploadFile } from "@/lib/filesApi";
 import {
   apiErrorFromResponse,
   approve,
@@ -212,10 +213,26 @@ export async function listOttoItems(sessionId: string): Promise<ConversationItem
   return (await fetchSessionItemsPage(sessionId, { limit: OTTO_CHAT_WINDOW })).items;
 }
 
-export async function sendToOtto(sessionId: string, text: string): Promise<void> {
+/** Send the person's message, with any images uploaded to Otto's session first. */
+export async function sendToOtto(
+  sessionId: string,
+  text: string,
+  images: File[] = [],
+): Promise<void> {
+  const uploaded = await Promise.all(images.map((image) => uploadFile(sessionId, image)));
   await postEvent(sessionId, {
     type: "message",
-    data: { role: "user", content: [{ type: "input_text", text }] },
+    data: {
+      role: "user",
+      content: [
+        ...(text ? [{ type: "input_text" as const, text }] : []),
+        ...uploaded.map((file) => ({
+          type: "input_image" as const,
+          file_id: file.id,
+          filename: file.filename,
+        })),
+      ],
+    },
   });
 }
 

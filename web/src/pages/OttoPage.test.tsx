@@ -24,6 +24,7 @@ import { useAppWindowFocused } from "@/lib/windowFocus";
 import { renderWithOtto } from "@/otto/testUtils";
 import { OttoPage } from "./OttoPage";
 import type * as OttoApiModule from "@/otto/ottoApi";
+import type * as ChatStoreModule from "@/store/chatStore";
 
 vi.mock("@/otto/ottoApi", async (importOriginal) => ({
   ...(await importOriginal<typeof OttoApiModule>()),
@@ -39,6 +40,14 @@ vi.mock("@/otto/ottoApi", async (importOriginal) => ({
   snoozeNeedsYou: vi.fn(),
 }));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: vi.fn(() => false) }));
+// The composer's session controls have their own tests; here Otto's session has no snapshot.
+vi.mock("@/hooks/useSession", () => ({
+  useSession: () => ({ session: null, isLoading: false, error: null }),
+}));
+vi.mock("@/store/chatStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof ChatStoreModule>()),
+  ensureConversationStreamed: vi.fn(),
+}));
 vi.mock("@/lib/windowFocus", () => ({ useAppWindowFocused: vi.fn(() => true) }));
 
 function status(overrides: Partial<OttoStatus> = {}): OttoStatus {
@@ -126,7 +135,7 @@ describe("Otto's first run", () => {
     expect(screen.getByLabelText("Message Otto")).toHaveValue("Start a project for ");
 
     fireEvent.click(within(greeting).getByRole("button", { name: "What needs me?" }));
-    await waitFor(() => expect(sendToOtto).toHaveBeenCalledWith("otto-1", "What needs me?"));
+    await waitFor(() => expect(sendToOtto).toHaveBeenCalledWith("otto-1", "What needs me?", []));
   });
 
   it("counts one visit when the page opens", async () => {
@@ -256,7 +265,7 @@ describe("Otto's chat", () => {
     const box = await screen.findByLabelText("Message Otto");
     fireEvent.change(box, { target: { value: "Remind me Friday" } });
     fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() => expect(sendToOtto).toHaveBeenCalledWith("otto-1", "Remind me Friday"));
+    await waitFor(() => expect(sendToOtto).toHaveBeenCalledWith("otto-1", "Remind me Friday", []));
     await waitFor(() => expect(box).toHaveValue(""));
   });
 });

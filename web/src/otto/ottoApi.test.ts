@@ -236,6 +236,25 @@ describe("the live client", () => {
     });
   });
 
+  it("uploads images to Otto's session, then sends them with the text", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async (url) =>
+      String(url).endsWith("/resources/files")
+        ? json({ id: "file_1", name: "board.png", bytes: 3, created_at: 1 })
+        : json({ status: "accepted" }),
+    );
+    const image = new File(["png"], "board.png", { type: "image/png" });
+
+    await sendToOtto("s1", "What's this?", [image]);
+
+    const urls = vi.mocked(authenticatedFetch).mock.calls.map(([url]) => url);
+    expect(urls).toEqual(["/v1/sessions/s1/resources/files", "/v1/sessions/s1/events"]);
+    const [, init] = vi.mocked(authenticatedFetch).mock.calls[1];
+    expect(JSON.parse(String(init?.body)).data.content).toEqual([
+      { type: "input_text", text: "What's this?" },
+      { type: "input_image", file_id: "file_1", filename: "board.png" },
+    ]);
+  });
+
   it("marks the chat seen up to an item, and reports a refusal", async () => {
     vi.mocked(authenticatedFetch).mockResolvedValue(new Response(null, { status: 204 }));
     await markOttoSeen("m3");
