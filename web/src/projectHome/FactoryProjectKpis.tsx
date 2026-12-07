@@ -217,6 +217,7 @@ function KpiEditor({
   async function acceptDefinitions(next: FactoryKpis) {
     await client.cancelQueries({ queryKey: factoryKeys.kpis(projectId), exact: true });
     client.setQueryData(factoryKeys.kpis(projectId), next);
+    await client.cancelQueries({ queryKey: factoryKeys.kpiValuesAll(projectId) });
     void client.invalidateQueries({ queryKey: factoryKeys.kpiValuesAll(projectId) });
     onClose();
   }

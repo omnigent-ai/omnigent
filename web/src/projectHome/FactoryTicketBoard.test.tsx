@@ -997,6 +997,8 @@ describe("Factory project KPI definitions", () => {
 
   it("preserves a conflicting draft, requires explicit reload and saves against that new revision", async () => {
     let revision = 1;
+    let holdNextValues = false;
+    const heldValues: (() => void)[] = [];
     const initial = { ...measured, metric: "future_metric" };
     let kpis = [initial];
     let refuseReload = false;
@@ -1010,8 +1012,8 @@ describe("Factory project KPI definitions", () => {
       level: LEVEL_MANAGE,
       betaAvailable: true,
       override: (method, path, body, url) => {
-        if (path === `${kpisPath}/values`)
-          return [
+        if (path === `${kpisPath}/values`) {
+          const snapshot: Reply = [
             200,
             {
               revision,
@@ -1033,6 +1035,14 @@ describe("Factory project KPI definitions", () => {
               })),
             },
           ];
+          if (holdNextValues) {
+            holdNextValues = false;
+            return new Promise<Reply>((resolve) => {
+              heldValues.push(() => resolve(snapshot));
+            });
+          }
+          return snapshot;
+        }
         if (path !== kpisPath) return undefined;
         if (method === "PUT") {
           const edit = body as { base_revision: number; kpis: typeof kpis };
@@ -1129,6 +1139,12 @@ describe("Factory project KPI definitions", () => {
     expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(2);
     refuseReload = false;
     deferReload = true;
+    // Reset produces an uncached first fetch; invalidation alone would reuse it.
+    holdNextValues = true;
+    await act(async () => {
+      void client.resetQueries({ queryKey: factoryKeys.kpiValues(PROJECT_ID, 30), exact: true });
+    });
+    await waitFor(() => expect(heldValues).toHaveLength(1));
     const beforeReload = valuesReads().length;
     fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
     await waitFor(() => expect(finishReload).toBeTypeOf("function"));
@@ -1145,6 +1161,11 @@ describe("Factory project KPI definitions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.getByLabelText("Window")).toHaveValue("30");
     expect(await screen.findByRole("region", { name: "A newer definition" })).toBeInTheDocument();
+    await act(async () => heldValues[0]());
+    expect(
+      client.getQueryData<{ revision: number }>(factoryKeys.kpiValues(PROJECT_ID, 30))?.revision,
+    ).toBe(revision);
+    expect(screen.getByRole("region", { name: "A newer definition" })).toBeInTheDocument();
     deferReload = false;
     deferRead = true;
     await client.invalidateQueries({ queryKey: factoryKeys.kpis(PROJECT_ID), refetchType: "none" });
@@ -1157,6 +1178,12 @@ describe("Factory project KPI definitions", () => {
     fireEvent.change(screen.getByRole("spinbutton", { name: "KPI 1 target" }), {
       target: { value: "0" },
     });
+    // Reset produces an uncached first fetch; invalidation alone would reuse it.
+    holdNextValues = true;
+    await act(async () => {
+      void client.resetQueries({ queryKey: factoryKeys.kpiValues(PROJECT_ID, 30), exact: true });
+    });
+    await waitFor(() => expect(heldValues).toHaveLength(2));
     const beforeSave = valuesReads().length;
     fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
     await waitFor(() => expect(finishSave).toBeTypeOf("function"));
@@ -1172,6 +1199,11 @@ describe("Factory project KPI definitions", () => {
     await screen.findByText("Target: At least 0 count");
     await waitFor(() => expect(valuesReads()).toHaveLength(beforeSave + 1));
     expect(valuesReads().at(-1)?.path).toBe(`${kpisPath}/values?days=30`);
+    await act(async () => heldValues[1]());
+    expect(
+      client.getQueryData<{ revision: number }>(factoryKeys.kpiValues(PROJECT_ID, 30))?.revision,
+    ).toBe(revision);
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
     await act(async () => {
       finishRead([200, { revision: 2, kpis: [{ ...measured, name: "A newer definition" }] }]);
     });
