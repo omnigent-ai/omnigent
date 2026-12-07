@@ -441,7 +441,7 @@ async def list_branch_commits(
     if request.include_working_copy and request.head_revision in ("", "HEAD"):
         from omnigent.host.workspace_git.snapshot_comparison import working_copy_entry
 
-        entry = working_copy_entry(repository, comparison.head, workspace or root)
+        entry = await working_copy_entry(repository, comparison.head, workspace or root)
         if entry is not None:
             response.working_copy.CopyFrom(entry)
     return response

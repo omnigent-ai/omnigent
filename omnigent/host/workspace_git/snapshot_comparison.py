@@ -17,6 +17,7 @@ from connectrpc.errors import ConnectError
 from omnigent.api.workspace.v1alpha1.workspace_pb2 import WorkingCopySnapshot as SnapshotMessage
 from omnigent.host.workspace_git import snapshot_store, snapshots
 from omnigent.host.workspace_git.runner import Deadline, GitError, GitRepository
+from omnigent.host.workspace_git.snapshot_capture import WorkingCopySnapshot
 from omnigent.host.workspace_git.working_copy import ComparisonBase, WorkingCopyChanges
 
 
@@ -54,21 +55,21 @@ async def snapshot_changes(
         return None
     message = SnapshotMessage(capturing=manager.capturing(repository))
     reader, head = repository, base.head
-    if latest is not None and latest.head == base.head:
-        message.captured_at_unix = int(latest.captured_at)
-        message.skipped_files = latest.skipped_files
+    if latest is not None and current and _usable(latest, store):
+        _finished(message, latest)
         if latest.commit is not None and store is not None:
             reader, head = _store_view(store, repository), latest.commit
-            message.commit = latest.commit
     committed = dataclasses.replace(base, head=head, head_is_working_copy=False)
     try:
         changes = await list_revision_changes(reader, committed, deadline)
     except GitError as error:
         if reader is repository or not snapshot_store.is_missing_object_error(error):
             raise
-        # The user's gc pruned an object the snapshot shares: committed changes for now.
+        # The user's gc pruned an object the snapshot shares: committed changes for now,
+        # which read as pending, never as finished, while a capture starts again.
         manager.mark_stale(repository)
-        message.commit = ""
+        manager.latest(repository, workspace)
+        message = SnapshotMessage(capturing=manager.capturing(repository))
         changes = await list_revision_changes(
             repository, dataclasses.replace(committed, head=base.head), deadline
         )
@@ -101,19 +102,34 @@ async def snapshot_reader(
     )
 
 
-def working_copy_entry(
+async def working_copy_entry(
     repository: GitRepository, head: str, workspace: Path
 ) -> SnapshotMessage | None:
     """The working copy as a commit above ``head``, for the Diffs page's commit list."""
     manager = snapshots.working_copy_snapshots()
     if manager is None:
         return None
+    store = await manager.store_for(repository)
     latest = manager.latest(repository, workspace)
     if (latest is None or latest.head != head) and manager.failing(repository):
         return None  # no snapshot to offer, nor one coming
     message = SnapshotMessage(capturing=manager.capturing(repository))
-    if latest is not None and latest.head == head:
-        message.captured_at_unix = int(latest.captured_at)
-        message.skipped_files = latest.skipped_files
-        message.commit = latest.commit or ""
+    if latest is not None and latest.head == head and _usable(latest, store):
+        _finished(message, latest)
     return message
+
+
+def _usable(latest: WorkingCopySnapshot | None, store: GitRepository | None) -> bool:
+    """Whether ``latest`` can be served: a clean capture, or a commit its store still has.
+
+    A snapshot whose store was evicted, or failed its check, isn't: its response must read
+    as pending, not as a finished capture that found nothing.
+    """
+    return latest is not None and (latest.commit is None or store is not None)
+
+
+def _finished(message: SnapshotMessage, latest: WorkingCopySnapshot) -> None:
+    """Describe ``latest`` in ``message`` as a finished capture."""
+    message.captured_at_unix = int(latest.captured_at)
+    message.skipped_files = latest.skipped_files
+    message.commit = latest.commit or ""

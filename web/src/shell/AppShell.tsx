@@ -242,6 +242,7 @@ import type { RightRailTab } from "./railTabs";
 import { requestSpaceRailTab, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { spaceRailKey } from "@/spaces/host/spaceSession";
 import { SpaceNewSessionPanel } from "@/spaces/ui/SpaceRailTabs";
+import { SpaceOpeningScreen } from "@/spaces/ui/SpaceOpeningScreen";
 import { useSessionSpaces } from "@/spaces/ui/spaceQueries";
 import { useAdoptStartedSpaceSession } from "@/spaces/ui/useAdoptStartedSpaceSession";
 
@@ -3585,6 +3586,8 @@ function AppShellImpl() {
       openSessionPage={openSessionPage}
     >
       <AppShellListObservers conversationId={conversationId} />
+      {/* Covers the page while a space opened from a link in this tab comes up beside its session. */}
+      <SpaceOpeningScreen />
       {/* Covers the page until the user chooses to stay in the browser. */}
       {handedOverConversation && <DesktopAppHandoffPage conversationId={handedOverConversation} />}
       {/* One for the whole window, so a grid of sidebars runs each request once. */}

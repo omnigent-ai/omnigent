@@ -23,8 +23,8 @@ def session(base: str) -> str:
     return resp.json()["session_id"]
 
 
-def space_with_session(base: str, name: str) -> tuple[str, str]:
-    """A published space, shown beside a new session, which is its space session."""
+def published_space(base: str, name: str) -> str:
+    """A published space with no session linked to it yet."""
     space = httpx.post(f"{base}/v1/spaces", json={"name": name}, timeout=10.0)
     space.raise_for_status()
     space_id = str(space.json()["id"])
@@ -40,6 +40,12 @@ def space_with_session(base: str, name: str) -> tuple[str, str]:
         timeout=15.0,
     )
     published.raise_for_status()
+    return space_id
+
+
+def space_with_session(base: str, name: str) -> tuple[str, str]:
+    """A published space, shown beside a new session, which is its space session."""
+    space_id = published_space(base, name)
     session_id = session(base)
     linked = httpx.put(
         f"{base}/v1/spaces/{space_id}/sessions/{session_id}",
