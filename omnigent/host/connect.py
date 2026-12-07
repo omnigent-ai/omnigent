@@ -964,9 +964,10 @@ _UPGRADE_BODY_MAX_CHARS = 300
 
 async def _close_working_copy_snapshots() -> None:
     """Remove this host's working-copy stores; a failure is logged, never ends shutdown."""
-    from omnigent.host.workspace_git import snapshots
-
     try:
+        # Imported here too, so even a failed import can't end shutdown early.
+        from omnigent.host.workspace_git import snapshots
+
         await snapshots.close()
     except Exception:
         _logger.warning("Couldn't remove the working-copy snapshot stores", exc_info=True)

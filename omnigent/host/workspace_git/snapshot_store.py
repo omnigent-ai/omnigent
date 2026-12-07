@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
 import hashlib
 import logging
 import os
@@ -35,7 +34,18 @@ from omnigent.host.workspace_git.runner import (
 )
 from omnigent.process_logging import data_dir
 
+try:
+    import fcntl
+except ImportError:  # Windows has no flock, so it keeps no snapshot stores.
+    fcntl = None  # type: ignore[assignment]
+
 _logger = logging.getLogger(__name__)
+
+
+def supported() -> bool:
+    """Whether this platform can lock an instance and open paths without following links."""
+    return fcntl is not None and hasattr(os, "O_NOFOLLOW")
+
 
 # Settings copied from the checkout into a store, with the values each may take; anything
 # else in the checkout's config is never read into the store.
@@ -158,6 +168,8 @@ def _remove_tree(path: Path) -> None:
 
 def _try_lock(path: Path) -> int | None:
     """Open ``path`` without following a symlink and take an exclusive lock, or ``None``."""
+    if fcntl is None or not supported():
+        return None
     try:
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except OSError:
@@ -187,6 +199,8 @@ class SnapshotInstance:
 
         :raises StoreUnavailable: When the state directory isn't private, or the lock fails.
         """
+        if not supported():
+            raise StoreUnavailable("This platform can't keep snapshot stores")
         _require_safe_rmtree()
         root = stores_root()
         _make_private_directory(root.parent)
@@ -219,6 +233,8 @@ def sweep_stale_instances(own: SnapshotInstance | None) -> int:
     Only directories owned by this user are touched, and only once their lock can be taken,
     which no live host allows. A directory still being made is left until it's old.
     """
+    if not supported():
+        return 0
     root = stores_root()
     if not _owned_directory(root):
         return 0

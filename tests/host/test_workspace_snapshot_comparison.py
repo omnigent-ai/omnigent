@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
+import subprocess
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -318,3 +320,77 @@ async def test_a_checkout_whose_store_is_refused_lists_its_working_tree_instead_
     assert edited and edited[0].HasField("working")
     assert not response.base.HasField("snapshot")
     assert not listed.HasField("working_copy")
+
+
+# Run in a fresh interpreter with fcntl blocked, as on native Windows, so imports are real.
+_WITHOUT_FCNTL = """
+import asyncio, os, sys
+sys.modules["fcntl"] = None
+from pathlib import Path
+from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
+    Comparison, ListBranchCommitsRequest, ListWorkingCopyChangesRequest, ReadBaseFileRequest,
+)
+from omnigent.host import connect, maintenance, workspace_service
+from omnigent.host.workspace_git import snapshot_store, snapshots
+from omnigent.host.workspace_git.comparison import list_branch_commits
+from omnigent.host.workspace_git.working_copy import list_working_copy_changes
+
+root = Path(sys.argv[1])
+
+async def main():
+    assert not snapshot_store.supported()
+    assert workspace_service._snapshot_features() == ()
+    assert snapshots.working_copy_snapshots() is None
+    listed = await list_working_copy_changes(
+        root, ListWorkingCopyChangesRequest(comparison=Comparison(), from_snapshot=True)
+    )
+    assert [f.path for f in listed.files] == ["a.txt"] and listed.files[0].HasField("working")
+    commits = await list_branch_commits(
+        root, ListBranchCommitsRequest(base_revision="HEAD", include_working_copy=True)
+    )
+    assert not commits.HasField("working_copy")
+    assert snapshots.sweep() == 0
+    await connect._close_working_copy_snapshots()
+
+asyncio.run(main())
+assert not (Path(os.environ["OMNIGENT_DATA_DIR"]) / "working-copy").exists()
+print("ok")
+"""
+
+
+@pytest.mark.parametrize("features", ["", "working_copy_snapshot"], ids=["flag off", "flag on"])
+def test_without_fcntl_the_workspace_service_imports_serves_and_shuts_down(
+    tmp_path: Path, features: str
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    environment = {
+        **os.environ,
+        "OMNIGENT_DATA_DIR": str(tmp_path / "data"),
+        "OMNIGENT_FEATURES": features,
+    }
+
+    finished = subprocess.run(
+        [sys.executable, "-c", _WITHOUT_FCNTL, str(root)],
+        capture_output=True,
+        text=True,
+        env=environment,
+        timeout=120,
+        check=False,
+    )
+
+    assert finished.returncode == 0, finished.stderr[-2000:]
+    assert finished.stdout.strip().endswith("ok")
+
+
+async def test_a_snapshot_module_that_cant_import_is_logged_and_shutdown_goes_on(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.host import connect, workspace_git
+
+    monkeypatch.delattr(workspace_git, "snapshots")
+    monkeypatch.setitem(sys.modules, "omnigent.host.workspace_git.snapshots", None)
+
+    await connect._close_working_copy_snapshots()
+
+    assert "Couldn't remove the working-copy snapshot stores" in caplog.text

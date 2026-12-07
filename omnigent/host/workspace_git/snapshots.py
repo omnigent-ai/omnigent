@@ -12,6 +12,7 @@ import contextlib
 import functools
 import logging
 
+from omnigent.host.workspace_git import snapshot_store
 from omnigent.host.workspace_git.snapshot_capture import WorkingCopySnapshots
 from omnigent.host.workspace_git.snapshot_store import (
     SnapshotInstance,
@@ -30,6 +31,8 @@ def enabled() -> bool:
     """Whether this host captures working-copy snapshots."""
     from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
+    if not snapshot_store.supported():
+        return False  # e.g. native Windows, whatever the flag says
     try:
         return resolve_feature_flags().enabled(Feature.WORKING_COPY_SNAPSHOT)
     except ValueError:
