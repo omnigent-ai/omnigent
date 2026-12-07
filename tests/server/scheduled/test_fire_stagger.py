@@ -16,13 +16,14 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
     ScheduledTaskDispatchHooks,
 )
-from omnigent.server.scheduled.schedule import fire_offset_seconds
+from omnigent.server.scheduled.schedule import fire_offset_seconds, is_trigger_automation
 from omnigent.stores.scheduled_task_store import sqlalchemy_store
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.scheduled.test_scheduler import FakeClock
 
 _CREATED_AT = 1_800_000_000
 _WINDOW_S = 120
+_TRIGGER_PROMPT = "This automation watches Jira and starts one Omnigent session per new item."
 
 
 @pytest.fixture
@@ -205,6 +206,83 @@ async def test_a_deferred_occurrence_is_not_searched_again_until_it_is_claimable
     # One search when the occurrence is first deferred and one when it is claimed,
     # however many polls came between.
     assert searches == [due, due + offset]
+
+
+async def _poll(scheduler: PersistentTaskScheduler) -> None:
+    await scheduler.poll_once()
+    if scheduler._recovery is not None:
+        await scheduler._recovery
+    await asyncio.gather(*list(scheduler._startups.values()))
+
+
+async def test_a_deferred_automation_edited_into_a_trigger_is_claimed_at_the_next_poll(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    # No busy hook, as with a deployment's own executor, so the edit below does
+    # not move next_run_at and the deferral remembered for it still matches.
+    task_id = uuid.uuid5(uuid.NAMESPACE_DNS, "task-0").hex
+    store.create(
+        task_id,
+        "task-0",
+        "prompt",
+        "FREQ=HOURLY",
+        None,
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+    )
+    task = store.get(task_id)
+    due = task.next_run_at
+    assert fire_offset_seconds(task.id, _WINDOW_S) > 1
+    clock = FakeClock(due)
+    claimed_at: dict[str, int] = {}
+
+    async def fire(snapshot, lease) -> None:
+        claimed_at[snapshot.id] = int(clock.now())
+        await lease.finish("running")
+
+    scheduler = PersistentTaskScheduler(
+        store, fire, AsyncMock(), now=clock.now, fire_stagger=lambda: _WINDOW_S
+    )
+    await _poll(scheduler)
+    assert claimed_at == {}
+
+    edited = store.update(task.id, prompt=_TRIGGER_PROMPT)
+    assert edited is not None
+    assert is_trigger_automation(edited)
+    assert edited.next_run_at == due
+    clock.advance(1)
+    await _poll(scheduler)
+
+    # A trigger automation is never staggered, so the old deadline no longer holds it.
+    assert claimed_at == {task.id: due + 1}
+
+
+async def test_turning_the_window_off_claims_a_deferred_occurrence_at_the_next_poll(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    [task] = _hourly_tasks(store, 1)
+    due = task.next_run_at
+    assert fire_offset_seconds(task.id, _WINDOW_S) > 1
+    clock = FakeClock(due)
+    window = float(_WINDOW_S)
+    claimed_at: dict[str, int] = {}
+
+    async def fire(snapshot, lease) -> None:
+        claimed_at[snapshot.id] = int(clock.now())
+        await lease.finish("running")
+
+    scheduler = PersistentTaskScheduler(
+        store, fire, AsyncMock(), now=clock.now, fire_stagger=lambda: window
+    )
+    await _poll(scheduler)
+    assert claimed_at == {}
+
+    window = 0
+    clock.advance(1)
+    await _poll(scheduler)
+
+    assert claimed_at == {task.id: due + 1}
 
 
 def test_the_hooks_carry_the_window_to_the_scheduler() -> None:
