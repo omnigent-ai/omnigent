@@ -558,8 +558,15 @@ def _signed_in_profile(data_dir: Path) -> ChromeBrowserHost:
     return chrome_host
 
 
+def _stopped_signed_in_profile(data_dir: Path) -> ChromeBrowserHost:
+    chrome_host = _signed_in_profile(data_dir)
+    # A stopped host has let go of its profile claim.
+    asyncio.run(chrome_host.stop())
+    return chrome_host
+
+
 def test_an_offline_reset_deletes_the_profile_and_keeps_the_port(tmp_path: Path) -> None:
-    chrome_host = _signed_in_profile(tmp_path)
+    chrome_host = _stopped_signed_in_profile(tmp_path)
 
     assert reset_chrome_browser_profile(tmp_path) is True
 
@@ -611,8 +618,18 @@ def test_an_offline_reset_refuses_while_a_host_is_running(tmp_path: Path) -> Non
     assert (chrome_host.profile_dir / "Local State").exists()
 
 
-def test_an_offline_reset_clears_state_left_without_a_profile(tmp_path: Path) -> None:
+def test_an_offline_reset_refuses_while_a_host_claims_the_profile(tmp_path: Path) -> None:
+    # A foreground host holds its claim between Chrome restarts, with no daemon record.
     chrome_host = _signed_in_profile(tmp_path)
+
+    with pytest.raises(ChromeBrowserInUseError, match="owns the Chrome browser profile"):
+        reset_chrome_browser_profile(tmp_path)
+
+    assert (chrome_host.profile_dir / "Local State").exists()
+
+
+def test_an_offline_reset_clears_state_left_without_a_profile(tmp_path: Path) -> None:
+    chrome_host = _stopped_signed_in_profile(tmp_path)
     shutil.rmtree(chrome_host.profile_dir)
 
     assert reset_chrome_browser_profile(tmp_path) is True
@@ -623,7 +640,7 @@ def test_an_offline_reset_clears_state_left_without_a_profile(tmp_path: Path) ->
 def test_host_reset_chrome_browser_flag_resets_and_exits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    chrome_host = _signed_in_profile(tmp_path)
+    chrome_host = _stopped_signed_in_profile(tmp_path)
     monkeypatch.setenv(DATA_DIR_ENV_VAR, str(tmp_path))
 
     result = CliRunner().invoke(cli_group, ["host", "--reset-chrome-browser"])

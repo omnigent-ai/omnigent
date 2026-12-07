@@ -296,8 +296,20 @@ def reset_chrome_browser_profile(data_dir: Path) -> bool:
                 f"The host's Chrome is running (pid {pid}). Stop the host first, or use "
                 "Reset browser in the Chrome browser tab."
             )
-    wipe_profile(profile_dir, state_file)
-    (root / "chrome.pid").unlink(missing_ok=True)
+    # Hold the host's profile claim, so a host can't start on the profile mid-reset.
+    claim = FileLock(str(root / "host.lock"), timeout=0, thread_local=False)
+    try:
+        claim.acquire()
+    except Timeout:
+        raise ChromeBrowserInUseError(
+            "A host on this machine owns the Chrome browser profile. Stop it first, or use "
+            "Reset browser in the Chrome browser tab."
+        ) from None
+    try:
+        wipe_profile(profile_dir, state_file)
+        (root / "chrome.pid").unlink(missing_ok=True)
+    finally:
+        claim.release(force=True)
     return True
 
 
