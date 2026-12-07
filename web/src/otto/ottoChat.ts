@@ -18,6 +18,7 @@ import {
   isFunctionCallOutputItem,
   isMessageItem,
 } from "@/lib/conversationItems";
+import { parseToolOutput } from "@/lib/toolValue";
 import { isInAppPath } from "./ottoApi";
 
 export const TELL_PERSON_TOOL = "tell_person";
@@ -34,8 +35,43 @@ export interface OttoReceipt {
   atMs: number | null;
 }
 
+/** The sign-offs a "you do it" card can offer, as the server allows them. */
+export const PERSON_SIGN_OFF_LABELS = ["risk-ok", "product-ok", "owner-ok", "push-ok"] as const;
+export type PersonSignOffLabel = (typeof PERSON_SIGN_OFF_LABELS)[number];
+
+/** The project a person-only action touches, as the person reads it. */
+export interface PersonActionProject {
+  id: string;
+  name: string;
+  /** Which ticket routes serve it: Factory's or the feature board's. */
+  board: "factory" | "board";
+}
+
+export interface PersonActionTicket {
+  id: string;
+  title: string;
+  /** The feature board's ticket number, such as 12 for T-12. */
+  number: number | null;
+}
+
+/** Something only the person can do, which their own button runs as their request. */
+export type OttoPersonAction =
+  | {
+      action: "post_comment";
+      project: PersonActionProject;
+      ticket: PersonActionTicket;
+      text: string;
+    }
+  | {
+      action: "sign_off";
+      project: PersonActionProject;
+      ticket: PersonActionTicket;
+      label: PersonSignOffLabel;
+    }
+  | { action: "factory_on"; project: PersonActionProject };
+
 /** M3 ("ask first") previews a change Otto will make once confirmed; M4 ("you do it") hands
- * the person something only they can do. Both link straight to the item for now. */
+ * the person something only they can do: a link to the item, and maybe a button for it. */
 export interface OttoCard {
   kind: "ask_first" | "you_do_it";
   title: string;
@@ -43,6 +79,8 @@ export interface OttoCard {
   /** Who asked for it, when an agent did. */
   requestedBy: string | null;
   actions: { label: string; href: string }[];
+  /** Only from the server's checked card, never from Otto's own arguments. */
+  personAction: OttoPersonAction | null;
 }
 
 /** One tool call in a turn's collapsed status line. */
@@ -160,7 +198,68 @@ function cardFromArguments(args: Record<string, unknown>): OttoCard | null {
     fields,
     requestedBy: stringField(args, "requested_by"),
     actions,
+    personAction: null,
   };
+}
+
+function objectOf(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function actionProject(value: unknown): PersonActionProject | null {
+  const project = objectOf(value);
+  if (!project) return null;
+  const { id, name, board } = project;
+  if (typeof id !== "string" || !id || typeof name !== "string") return null;
+  return board === "factory" || board === "board" ? { id, name, board } : null;
+}
+
+function actionTicket(value: unknown): PersonActionTicket | null {
+  const ticket = objectOf(value);
+  if (!ticket || typeof ticket.id !== "string" || !ticket.id) return null;
+  return {
+    id: ticket.id,
+    title: typeof ticket.title === "string" ? ticket.title : "",
+    number: typeof ticket.number === "number" ? ticket.number : null,
+  };
+}
+
+/**
+ * The person-only action in the server's answer to `assistant_propose`. The server read its
+ * project and ticket with the person's access; anything else, or a refused call, has none.
+ */
+export function personActionFromOutput(output: string | undefined): OttoPersonAction | null {
+  if (output === undefined) return null;
+  // Harnesses may wrap a tool's JSON in content blocks or a `result` field.
+  const parsed = parseToolOutput(output);
+  if (parsed.kind !== "json") return null;
+  const card = objectOf(parsed.value);
+  if (card?.object !== "assistant.card" || card.kind !== "you_do_it") return null;
+  const action = objectOf(card.do);
+  const project = actionProject(action?.project);
+  if (!action || !project) return null;
+  if (action.action === "factory_on") return { action: "factory_on", project };
+  const ticket = actionTicket(action.ticket);
+  if (!ticket) return null;
+  if (action.action === "post_comment" && typeof action.text === "string" && action.text) {
+    return { action: "post_comment", project, ticket, text: action.text };
+  }
+  const label = PERSON_SIGN_OFF_LABELS.find((known) => known === action.label);
+  if (action.action === "sign_off" && label) {
+    return { action: "sign_off", project, ticket, label };
+  }
+  return null;
+}
+
+/** Each call's output, by its call id. */
+function outputsByCall(items: ConversationItem[]): Map<string, string> {
+  const outputs = new Map<string, string>();
+  for (const item of items) {
+    if (isFunctionCallOutputItem(item)) outputs.set(item.call_id, item.output);
+  }
+  return outputs;
 }
 
 const STEP_LABELS: Record<string, string> = {
@@ -221,6 +320,7 @@ function closeTurn(turn: Turn | null, out: OttoChatEntry[]): void {
 export function toOttoChatEntries(items: ConversationItem[]): OttoChatEntry[] {
   const out: OttoChatEntry[] = [];
   const told = toldTexts(items);
+  const outputs = outputsByCall(items);
   let turn: Turn | null = null;
 
   for (const item of items) {
@@ -255,7 +355,10 @@ export function toOttoChatEntries(items: ConversationItem[]): OttoChatEntry[] {
       if (name === TELL_PERSON_TOOL) continue;
       if (name === PROPOSE_TOOL) {
         const card = cardFromArguments(args);
-        if (card) turn.entries.push({ kind: "card", id: item.id, card });
+        if (card) {
+          card.personAction = personActionFromOutput(outputs.get(item.call_id));
+          turn.entries.push({ kind: "card", id: item.id, card });
+        }
         continue;
       }
       if (background) continue;
@@ -352,6 +455,7 @@ function extrasFor(view: OttoTranscriptView, itemId: string): OttoTranscriptExtr
 export function ottoTranscriptView(items: ConversationItem[]): OttoTranscriptView {
   const view: OttoTranscriptView = { hiddenItemIds: new Set(), extrasByItemId: new Map() };
   const told = toldTexts(items);
+  const outputs = outputsByCall(items);
   const speakingCalls = new Set<string>();
   let background = false;
   let started = false;
@@ -386,6 +490,7 @@ export function ottoTranscriptView(items: ConversationItem[]): OttoTranscriptVie
         hide(item);
         const card = name === PROPOSE_TOOL ? cardFromArguments(parseArguments(item)) : null;
         if (card) {
+          card.personAction = personActionFromOutput(outputs.get(item.call_id));
           const entry = { id: item.id, card };
           if (anchor) extrasFor(view, anchor).cards.push(entry);
           else waitingCards.push(entry);

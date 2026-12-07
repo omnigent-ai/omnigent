@@ -17,6 +17,7 @@ import {
   markOttoSeen,
   openOtto,
   ottoStatusFromWire,
+  runOttoPersonAction,
   saveOttoNotificationPrefs,
   sendToOtto,
   snoozeNeedsYou,
@@ -253,6 +254,74 @@ describe("the live client", () => {
       { type: "input_text", text: "What's this?" },
       { type: "input_image", file_id: "file_1", filename: "board.png" },
     ]);
+  });
+
+  it("runs each person-only action on its project's board, as a plain person request", async () => {
+    const ticket = { id: "t1", project_id: "p1", title: "Pick a base branch", stage_id: "open" };
+    vi.mocked(authenticatedFetch).mockImplementation(async () =>
+      json({ ticket, comment: { id: "c1" }, ...ticket, enabled: true }),
+    );
+    const feature = { id: "p1", name: "web-app", board: "board" } as const;
+    const factory = { ...feature, board: "factory" } as const;
+    const onTicket = { id: "t1", title: "Pick a base branch", number: 14 };
+
+    await runOttoPersonAction(
+      { action: "post_comment", project: feature, ticket: onTicket, text: "Use main." },
+      "Use main, please.",
+    );
+    await runOttoPersonAction({
+      action: "post_comment",
+      project: factory,
+      ticket: onTicket,
+      text: "Use main.",
+    });
+    await runOttoPersonAction({
+      action: "sign_off",
+      project: feature,
+      ticket: onTicket,
+      label: "risk-ok",
+    });
+    await runOttoPersonAction({
+      action: "sign_off",
+      project: factory,
+      ticket: onTicket,
+      label: "product-ok",
+    });
+    await runOttoPersonAction({ action: "factory_on", project: feature });
+
+    const sent = vi.mocked(authenticatedFetch).mock.calls.map(([url, init]) => ({
+      url,
+      method: init?.method,
+      body: JSON.parse(String(init?.body)),
+      headers: init?.headers,
+    }));
+    expect(sent.map(({ url, method, body }) => ({ url, method, body }))).toEqual([
+      {
+        url: "/v1/projects/p1/tickets/t1/comments",
+        method: "POST",
+        body: { text: "Use main, please." },
+      },
+      {
+        url: "/v1/projects/p1/factory/tickets/t1/comments",
+        method: "POST",
+        body: { text: "Use main." },
+      },
+      {
+        url: "/v1/projects/p1/tickets/t1",
+        method: "PATCH",
+        body: { add_labels: [{ key: "risk-ok", value: "" }] },
+      },
+      {
+        url: "/v1/projects/p1/factory/tickets/t1",
+        method: "PATCH",
+        body: { add_labels: [{ key: "product-ok", value: "" }] },
+      },
+      { url: "/v1/projects/p1/factory", method: "PUT", body: { enabled: true } },
+    ]);
+    // Nothing marks these as Otto's: no session or source header rides along.
+    for (const { headers } of sent) {
+      expect(JSON.stringify(headers ?? {})).not.toMatch(/source|session/i);
+    }
   });
 
   it("marks the chat seen up to an item, and reports a refusal", async () => {

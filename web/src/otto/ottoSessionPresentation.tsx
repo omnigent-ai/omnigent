@@ -33,7 +33,7 @@ export function ottoRowExtras(
         {found
           .flatMap((entry) => entry.cards)
           .map(({ id, card }) => (
-            <OttoCardView key={id} card={card} />
+            <OttoCardView key={id} id={id} card={card} />
           ))}
       </div>,
     );

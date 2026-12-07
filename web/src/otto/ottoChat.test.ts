@@ -1,10 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-import type { ConversationItem, FunctionCallItem, MessageItem } from "@/lib/conversationItems";
+import type {
+  ConversationItem,
+  FunctionCallItem,
+  FunctionCallOutputItem,
+  MessageItem,
+} from "@/lib/conversationItems";
 import {
   baseToolName,
   latestTurnIsPersons,
   ottoTranscriptView,
+  personActionFromOutput,
   statusSummary,
   toOttoChatEntries,
   toolStepLabel,
@@ -40,6 +46,31 @@ function call(name: string, args: unknown): FunctionCallItem {
 }
 
 const doorbell = () => message("user", "You have new mail.", { is_meta: true });
+
+function output(of: FunctionCallItem, body: unknown): FunctionCallOutputItem {
+  seq += 1;
+  return {
+    id: `o${seq}`,
+    type: "function_call_output",
+    response_id: "r",
+    status: "completed",
+    call_id: of.call_id,
+    output: typeof body === "string" ? body : JSON.stringify(body),
+    created_at: 1_000 + seq,
+  };
+}
+
+const PROJECT = { id: "p1", name: "web-app", board: "board" };
+const TICKET = { id: "t1", title: "Pick a base branch", number: 14 };
+/** The server's answer to a "you do it" proposal that carries *action*. */
+const checked = (action: unknown) => ({
+  object: "assistant.card",
+  kind: "you_do_it",
+  title: "Reply on T-14",
+  fields: [],
+  actions: [],
+  do: action,
+});
 
 /** A `tell_person` call and the message the server writes for it. */
 function told(text: string, refs: unknown[] = []): ConversationItem[] {
@@ -193,6 +224,52 @@ describe("Otto's chat", () => {
     expect(latestTurnIsPersons([])).toBe(false);
   });
 
+  it("puts the person's action on a card only from the server's checked answer", () => {
+    const proposed = call("assistant_propose", {
+      kind: "you_do_it",
+      title: "Reply on T-14",
+      // Otto's own arguments never count: only the server's answer below does.
+      do: { action: "post_comment", project: "p1", ticket: "t1", text: "From the args" },
+    });
+    const reply = { action: "post_comment", project: PROJECT, ticket: TICKET, text: "Use main." };
+    const unanswered = call("assistant_propose", { kind: "you_do_it", title: "Still running" });
+
+    const entries = toOttoChatEntries([
+      doorbell(),
+      proposed,
+      output(proposed, checked(reply)),
+      unanswered,
+    ]);
+
+    expect(entries).toMatchObject([
+      { kind: "card", id: proposed.id, card: { personAction: reply } },
+      { kind: "card", card: { personAction: null } },
+    ]);
+  });
+
+  it("reads each person-only action from the server's answer, and nothing else", () => {
+    const signOff = { action: "sign_off", project: PROJECT, ticket: TICKET, label: "risk-ok" };
+    const factoryOn = { action: "factory_on", project: { ...PROJECT, board: "board" } };
+    expect(personActionFromOutput(JSON.stringify(checked(signOff)))).toEqual(signOff);
+    expect(personActionFromOutput(JSON.stringify(checked(factoryOn)))).toEqual(factoryOn);
+    // A harness that wraps the tool's JSON in content blocks.
+    const wrapped = JSON.stringify([{ type: "text", text: JSON.stringify(checked(signOff)) }]);
+    expect(personActionFromOutput(wrapped)).toEqual(signOff);
+
+    for (const refused of [
+      undefined,
+      "not json",
+      JSON.stringify({ error: "No project you can read has that ID or name" }),
+      JSON.stringify(checked({ ...signOff, label: "approved" })),
+      JSON.stringify(checked({ ...signOff, action: "merge" })),
+      JSON.stringify(checked({ ...signOff, project: { ...PROJECT, board: "elsewhere" } })),
+      JSON.stringify(checked({ action: "post_comment", project: PROJECT, ticket: TICKET })),
+      JSON.stringify({ ...checked(signOff), kind: "ask_first" }),
+    ]) {
+      expect(personActionFromOutput(refused)).toBeNull();
+    }
+  });
+
   it("drops malformed calls and receipts instead of showing them", () => {
     const entries = toOttoChatEntries([
       doorbell(),
@@ -319,6 +396,19 @@ describe("tool labels", () => {
     );
     expect(view.extrasByItemId.get(toldMessage.id)?.receipts).toMatchObject([
       { direction: "from", label: "web-app Lead" },
+    ]);
+  });
+
+  it("gives a card in the normal chat the server's checked action", () => {
+    const asked = message("user", "Reply on T-14 for me.");
+    const reply = message("assistant", "Here's a draft.");
+    const proposed = call("assistant_propose", { kind: "you_do_it", title: "Reply on T-14" });
+    const action = { action: "post_comment", project: PROJECT, ticket: TICKET, text: "Use main." };
+
+    const view = ottoTranscriptView([asked, reply, proposed, output(proposed, checked(action))]);
+
+    expect(view.extrasByItemId.get(reply.id)?.cards).toMatchObject([
+      { id: proposed.id, card: { personAction: action } },
     ]);
   });
 

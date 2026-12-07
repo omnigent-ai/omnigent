@@ -18,10 +18,12 @@ import {
   markOttoSeen,
   openOtto,
   saveOttoNotificationPrefs,
+  runOttoPersonAction,
   sendToOtto,
   snoozeNeedsYou,
   snoozeUntil,
 } from "./ottoApi";
+import type { OttoPersonAction } from "./ottoChat";
 import { type OttoNotificationPrefs, applyNotificationPrefsPatch } from "./ottoNotifications";
 import { recordSnooze } from "./ottoSeenStore";
 
@@ -221,5 +223,20 @@ export function useSaveOttoNotificationPrefs() {
       if (context?.previous) queryClient.setQueryData(key, context.previous);
     },
     onSuccess: (saved) => queryClient.setQueryData(key, saved),
+  });
+}
+
+/** Runs a "you do it" card's action as the person, then refreshes what it changes. */
+export function useRunOttoPersonAction() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ action, text }: { action: OttoPersonAction; text?: string }) =>
+      runOttoPersonAction(action, text),
+    onSuccess: async (_, { action }) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.needsYou }),
+        queryClient.invalidateQueries({ queryKey: ["factory", action.project.id] }),
+      ]);
+    },
   });
 }

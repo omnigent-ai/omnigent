@@ -39,6 +39,7 @@ describe("Otto in the normal session chat", () => {
                   fields: [],
                   requestedBy: null,
                   actions: [],
+                  personAction: null,
                 },
               },
             ],

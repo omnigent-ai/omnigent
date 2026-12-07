@@ -4,8 +4,10 @@
 // `/v1/assistant` routes and Otto's own session. The `*FromWire` mappers turn the
 // server's shapes into the page's.
 import type { ConversationItem } from "@/lib/conversationItems";
+import * as factoryApi from "@/lib/factoryApi";
 import { authenticatedFetch } from "@/lib/identity";
 import { uploadFile } from "@/lib/filesApi";
+import * as boardApi from "@/lib/projectTicketsApi";
 import {
   apiErrorFromResponse,
   approve,
@@ -20,6 +22,7 @@ import {
   notificationPrefsFromWire,
   notificationPrefsPatchToWire,
 } from "./ottoNotifications";
+import type { OttoPersonAction } from "./ottoChat";
 import { type OttoPrompt, ottoPromptsFromPending } from "./ottoPrompts";
 
 /** Whether Otto's session can take a turn right now; `not_started` until Otto is first opened. */
@@ -304,4 +307,27 @@ export async function snoozeNeedsYou(
     },
   );
   if (!res.ok) throw await apiErrorFromResponse(res);
+}
+
+/**
+ * Run a "you do it" card's action from the person's browser, as their own request, on the
+ * board its project uses. Otto only drafted it. *text* is the reply as the person edited it.
+ */
+export async function runOttoPersonAction(action: OttoPersonAction, text?: string): Promise<void> {
+  const { project } = action;
+  if (action.action === "factory_on") {
+    await factoryApi.setFactoryEnabled(project.id, true);
+    return;
+  }
+  const onFactory = project.board === "factory";
+  const ticketId = action.ticket.id;
+  if (action.action === "post_comment") {
+    const reply = text ?? action.text;
+    if (onFactory) await factoryApi.commentOnTicket(project.id, ticketId, reply);
+    else await boardApi.commentOnTicket(project.id, ticketId, { text: reply });
+    return;
+  }
+  const add_labels = [{ key: action.label, value: "" }];
+  if (onFactory) await factoryApi.updateTicket(project.id, ticketId, { add_labels });
+  else await boardApi.updateTicket(project.id, ticketId, { add_labels });
 }

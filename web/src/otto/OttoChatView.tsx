@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Link } from "@/lib/routing";
 import { formatMessageTimestamp } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
+import { OttoPersonActionView } from "./OttoPersonAction";
 import {
   type OttoCard,
   type OttoChatEntry,
@@ -127,7 +128,7 @@ const CARD_INTRO: Record<OttoCard["kind"], string> = {
   you_do_it: "Only you can do this.",
 };
 
-export function OttoCardView({ card }: { card: OttoCard }) {
+export function OttoCardView({ id, card }: { id: string; card: OttoCard }) {
   return (
     <section
       aria-label={card.title}
@@ -149,6 +150,7 @@ export function OttoCardView({ card }: { card: OttoCard }) {
           ))}
         </dl>
       )}
+      {card.personAction && <OttoPersonActionView cardId={id} action={card.personAction} />}
       {card.actions.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {card.actions.map((action, index) => (
@@ -156,7 +158,7 @@ export function OttoCardView({ card }: { card: OttoCard }) {
               key={action.href}
               asChild
               size="xs"
-              variant={index === 0 ? "default" : "outline"}
+              variant={index === 0 && !card.personAction ? "default" : "outline"}
             >
               <Link to={action.href} componentId="otto.card.open">
                 {action.label}
@@ -188,7 +190,7 @@ export function OttoChatEntries({
           case "status":
             return <StatusLine key={entry.id} steps={entry.steps} />;
           case "card":
-            return <OttoCardView key={entry.id} card={entry.card} />;
+            return <OttoCardView key={entry.id} id={entry.id} card={entry.card} />;
           case "error":
             return (
               <p key={entry.id} role="alert" className="pl-7 text-sm text-destructive">
