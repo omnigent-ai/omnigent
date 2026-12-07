@@ -58,6 +58,7 @@ from omnigent.db.envelope_rows import (
     envelope_row_query,
     flush_envelope_rows,
     get_envelope_row,
+    open_envelope_rows,
     open_envelope_rows_with_values,
     record_unreadable_row,
     select_envelope_rows,
@@ -1419,6 +1420,57 @@ class SqlAlchemyProjectTicketStore:
         page = rows[:limit]
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
         return Page([_event(row, self._session_ids) for row in page], next_cursor)
+
+    def board_context(
+        self, project_id: str, tickets: Sequence[Ticket], *, owners: bool, asks: bool
+    ) -> tuple[dict[str, str | None], dict[str, TicketEvent]]:
+        """Read a bounded candidate page's effective owners and latest asks.
+
+        Every event is one full-key index seek; envelopes open together so encrypted
+        responders do not require one external decryption request per ticket.
+        """
+        project_id = _require_id(project_id, "project")
+        if len(tickets) > TICKET_PAGE_MAX:
+            raise TicketStoreError("board context exceeds the ticket page limit")
+        if any(ticket.project_id != project_id for ticket in tickets):
+            raise TicketStoreError("board context is outside the project")
+        effective: dict[str, str | None] = {}
+        latest: dict[str, TicketEvent] = {}
+        if not tickets or not (owners or asks):
+            return effective, latest
+        with self._session("select_board_filter_context") as session:
+            if owners:
+                effective = dict(
+                    session.execute(
+                        select(
+                            SqlProjectTicket.id,
+                            func.coalesce(
+                                SqlProjectTicket.owner_id, SqlProjectTicket.requested_by
+                            ),
+                        ).where(
+                            *_project_scope(project_id),
+                            SqlProjectTicket.id.in_([ticket.id for ticket in tickets]),
+                        )
+                    )
+                    .tuples()
+                    .all()
+                )
+            if asks:
+                raw = []
+                for ticket in tickets:
+                    if not any(label["key"] == "needs-human" for label in ticket.labels):
+                        continue
+                    key = (current_workspace_id(), project_id, ticket.id)
+                    raw.extend(
+                        session.execute(
+                            envelope_row_query(
+                                _latest_event_query(key, "ask"), SqlProjectTicketEvent
+                            )
+                        )
+                    )
+                for row in open_envelope_rows(raw, SqlProjectTicketEvent):
+                    latest[row.ticket_id] = _event(row, self._session_ids)
+        return effective, latest
 
     def latest_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
         """The ticket's latest event of *kind*, served by ``ix_project_ticket_events_kind``."""
