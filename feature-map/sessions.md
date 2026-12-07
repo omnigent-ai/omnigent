@@ -596,7 +596,7 @@ the header menu), and each place is a separate entry point.
   **Publish template**, which asks them to confirm the sample data is made up.
   That link's page offers **Use this template**, with a name for the new space, **Start with
   sample data** (shown when the server says it honors it and the template has records;
-  unchecked, the new space has none), **Start the space’s session now** (unchecked, the viewer
+  unchecked, the new space has none), **Start the space’s session now** (checked by default; unchecked, the viewer
   lands on the Spaces list) and **Preview**. The
   original's data never comes with it. The link's viewers find the template under New space's
   **Shared with you**; the owner finds their own under **Your templates**. A space that asks to
