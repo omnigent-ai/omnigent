@@ -1,4 +1,4 @@
-"""Silent tool calls keep one durable alert, clear on progress, and respect Factory gates."""
+"""Alerts reach the project's router (the Lead by default) with bounded, durable checks."""
 
 import json
 import re
@@ -43,9 +43,13 @@ from tests._helpers.statements import recorded_statements
         "factory-off",
         "query-budget",
         "automatic-framing",
+        "replica-handoff",
+        "batch-budget",
     ],
 )
-async def test_stuck_tool_call_grid(db_uri: str, scenario: str, tmp_path: Path) -> None:
+async def test_stuck_tool_call_router_lead_by_default_grid(
+    db_uri: str, scenario: str, tmp_path: Path
+) -> None:
     # Real queues expose restart duplicates and quiet flag-off queries that code review can miss.
     from omnigent.factory.stuck_tool_calls import StuckToolCallCheck
 
@@ -80,7 +84,7 @@ async def test_stuck_tool_call_grid(db_uri: str, scenario: str, tmp_path: Path) 
     try:
         # Reusing IDs across two workspaces checks that labels and receipts stay scoped.
         project_id, router_id, worker_id = (uuid.uuid4().hex for _ in range(3))
-        workspaces = (0,) if scenario == "query-budget" else (0, 41)
+        workspaces = (0,) if scenario in {"query-budget", "batch-budget"} else (0, 41)
         for workspace in workspaces:
             with workspace_scope(workspace):
                 projects.create(project_id, "Tool monitoring", None)
@@ -136,6 +140,59 @@ async def test_stuck_tool_call_grid(db_uri: str, scenario: str, tmp_path: Path) 
             running_sessions=running_session_ids,
             state_path=state_path,
         )
+        if scenario == "batch-budget":
+            # A query cap must defer work without starving sessions beyond the first batch.
+            workers = [worker_id]
+            with workspace_scope(0):
+                factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, None)
+                for _ in range(36):
+                    extra = stores.create_conversation(project_id=project_id)
+                    workers.append(extra.id)
+                    stores.set_session_live_status(extra.id, "running")
+                    _session_status_cache[extra.id] = "running"
+                    stores.append(
+                        extra.id,
+                        [
+                            NewConversationItem(
+                                type="function_call",
+                                response_id="turn",
+                                data=FunctionCallData(
+                                    agent="worker",
+                                    name="Bash",
+                                    arguments='{"command": "cat"}',
+                                    call_id="call",
+                                ),
+                            )
+                        ],
+                    )
+            now[0] += 21 * 60
+            with recorded_statements(db_uri) as first_pass:
+                await check.check_once()
+            with workspace_scope(0):
+                first_labels = {
+                    sid
+                    for sid in workers
+                    if "omnigent.stuck" in stores.get_conversation(sid).labels
+                }
+            assert len(first_labels) == 32
+            assert sum(sql.lstrip().upper().startswith("SELECT") for sql in first_pass) <= 32 * 32
+            with recorded_statements(db_uri) as second_pass:
+                await check.check_once()
+            with workspace_scope(0):
+                assert all(
+                    "omnigent.stuck" in stores.get_conversation(sid).labels for sid in workers
+                )
+            assert sum(sql.lstrip().upper().startswith("SELECT") for sql in second_pass) <= 5 * 32
+            for statements, expected in ((first_pass, 32), (second_pass, 5)):
+                assert (
+                    sum(
+                        "conversation_labels.key in ("
+                        in " ".join(sql.lower().split()).replace('"', "").replace("`", "")
+                        for sql in statements
+                    )
+                    == expected
+                )
+            return
         with recorded_statements(db_uri) as quiet_queries:
             await check.check_once()
         if scenario == "query-budget":
@@ -144,14 +201,21 @@ async def test_stuck_tool_call_grid(db_uri: str, scenario: str, tmp_path: Path) 
                 for _ in range(128):
                     idle = stores.create_conversation(project_id=project_id)
                     _session_status_cache[idle.id] = "idle"
+                stores.set_labels(worker_id, {f"example.label.{i}": "unused" for i in range(128)})
             with recorded_statements(db_uri) as many_idle_queries:
                 await check.check_once()
             for statement in many_idle_queries:
                 sql = " ".join(statement.lower().split())
                 if "omnigent_conversation_metadata" in sql or "conversation_labels" in sql:
-                    where = sql.partition(" where ")[2]
+                    where = sql.partition(" where ")[2].partition(" order by ")[0]
                     assert "workspace_id" in where, sql
                     assert re.search(r"\b(?:conversation_id|id)\s*(?:=|in\s*\()", where), sql
+                    if "conversation_labels" in sql:
+                        key_filter = where.replace('"', "").replace("`", "")
+                        assert "conversation_labels.key in (" in key_filter, sql
+                        assert (
+                            key_filter.partition("conversation_labels.key in (")[2].count(",") == 1
+                        )
             reads = [sql for sql in many_idle_queries if sql.lstrip().upper().startswith("SELECT")]
             quiet_reads = [
                 sql for sql in quiet_queries if sql.lstrip().upper().startswith("SELECT")
@@ -216,6 +280,14 @@ async def test_stuck_tool_call_grid(db_uri: str, scenario: str, tmp_path: Path) 
                 running_sessions=running_session_ids,
                 state_path=state_path,
             )
+        preserved = {}
+        if scenario == "replica-handoff":
+            # Losing this replica's cache entry does not stop the persisted turn.
+            for workspace in workspaces:
+                with workspace_scope(workspace):
+                    preserved[workspace] = stores.get_conversation(worker_id).labels
+                    assert "omnigent.stuck.notified" in preserved[workspace]
+                    _session_status_cache.pop(worker_id, None)
         if scenario in {"progress", "stopped"}:
             for workspace in workspaces:
                 with workspace_scope(workspace):
@@ -246,6 +318,13 @@ async def test_stuck_tool_call_grid(db_uri: str, scenario: str, tmp_path: Path) 
                     not excluded and scenario not in {"progress", "stopped"}
                 )
                 assert len(stores.list_pending_inputs(router_id)) == (0 if excluded else 1)
+                if scenario == "replica-handoff":
+                    assert labels == preserved[workspace]
+                    assert stores.get_conversation(worker_id).live_status == "running"
+        if scenario == "replica-handoff":
+            with recorded_statements(db_uri) as after_handoff:
+                await check.check_once()
+            assert after_handoff == []
     finally:
         _session_status_cache.clear()
         await inputs.shutdown()

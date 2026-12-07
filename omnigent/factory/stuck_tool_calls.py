@@ -1,4 +1,4 @@
-"""Label silent tool calls and tell their project's router once, across restarts."""
+"""Label silent calls and notify the project's router (the Lead by default)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import time
+from bisect import bisect_right
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from omnigent.stores.conversation_store import (
 
 _logger = logging.getLogger(__name__)
 STUCK_AFTER_S = 20 * 60
+SESSIONS_PER_PASS = 32
 _CHECK_SECONDS = 60
 _SUB_AGENT_TOOLS = frozenset(
     {"task", "agent", "subagenthandback", "spawn_agent", "wait_agent", "taskoutput", "send_input"}
@@ -73,7 +75,7 @@ def open_tool_call(item: ConversationItem | None) -> OpenToolCall | None:
 
 
 class StuckToolCallCheck:
-    """Watch running Factory project sessions without changing their turns."""
+    """Alert the project's router (the Lead by default) about silent tool calls."""
 
     def __init__(
         self,
@@ -97,6 +99,7 @@ class StuckToolCallCheck:
         self._state_path = state_path or data_dir() / "reliability" / "stuck-sessions.json"
         self._labelled: set[tuple[int, str]] = set()
         self._loaded = False
+        self._cursor: tuple[int, str] | None = None
         self._task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
@@ -123,17 +126,29 @@ class StuckToolCallCheck:
             self._labelled = await asyncio.to_thread(self._load)
             self._loaded = True
         running = set(self._running_sessions())
-        for workspace_id, session_id in sorted(running | self._labelled):
+        candidates = sorted(running | self._labelled)
+        offset = bisect_right(candidates, self._cursor) if self._cursor is not None else 0
+        if offset >= len(candidates):
+            offset = 0
+        batch = candidates[offset : offset + SESSIONS_PER_PASS]
+        remaining = len(candidates) - offset - len(batch)
+        if remaining:
+            _logger.warning("Stuck tool call check deferred %d sessions", remaining)
+        for workspace_id, session_id in batch:
             if not self._factory.background_enabled():
                 return
             try:
                 with background_scope(workspace_id):
-                    if (workspace_id, session_id) in running:
-                        await self._check_session(workspace_id, session_id)
-                    else:
-                        await self._clear(workspace_id, session_id)
+                    await self._check_session(
+                        workspace_id,
+                        session_id,
+                        local_running=(workspace_id, session_id) in running,
+                    )
             except Exception:
                 _logger.warning("Could not check a silent tool call", exc_info=True)
+            self._cursor = (workspace_id, session_id)
+        if not remaining:
+            self._cursor = None
 
     def _load(self) -> set[tuple[int, str]]:
         """Recover labelled IDs so a stopped session still clears after a restart."""
@@ -165,15 +180,50 @@ class StuckToolCallCheck:
     async def _clear(self, workspace_id: int, session_id: str) -> None:
         for key in (STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY):
             await asyncio.to_thread(self._conversations.delete_label, session_id, key)
+        await self._forget(workspace_id, session_id)
+
+    async def _forget(self, workspace_id: int, session_id: str) -> None:
         if (workspace_id, session_id) in self._labelled:
             self._labelled.discard((workspace_id, session_id))
             await asyncio.to_thread(self._save)
 
-    async def _check_session(self, workspace_id: int, session_id: str) -> None:
+    @staticmethod
+    def _receipt(workspace_id: int, session_id: str, item_id: str) -> str:
+        return hashlib.sha256(
+            f"stuck-tool-v1:{workspace_id}:{session_id}:{item_id}".encode()
+        ).hexdigest()[:32]
+
+    async def _check_session(
+        self, workspace_id: int, session_id: str, *, local_running: bool
+    ) -> None:
         store = self._conversations
-        conv = await asyncio.to_thread(store.get_conversation, session_id)
+        conv = await asyncio.to_thread(
+            store.get_conversation,
+            session_id,
+            label_keys=(STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY),
+        )
         if conv is None:
             await self._clear(workspace_id, session_id)
+            return
+        if not local_running:
+            page = await asyncio.to_thread(store.list_items, session_id, limit=1, order="desc")
+            item = page.data[0] if page.data else None
+            receipt = conv.labels.get(STUCK_NOTIFIED_LABEL_KEY)
+            progressed = open_tool_call(item) is None or (
+                item is not None
+                and receipt is not None
+                and receipt != self._receipt(workspace_id, session_id, item.id)
+            )
+            # A handoff removes local ownership while the persisted turn keeps running.
+            if (
+                conv.archived
+                or conv.project_id is None
+                or conv.live_status in {"idle", "failed"}
+                or progressed
+            ):
+                await self._clear(workspace_id, session_id)
+            else:
+                await self._forget(workspace_id, session_id)
             return
         project = (
             await asyncio.to_thread(self._factory.project, conv.project_id, refresh_gate=False)
@@ -196,9 +246,7 @@ class StuckToolCallCheck:
                     await self._clear(workspace_id, session_id)
                 return
             assert item is not None
-            receipt = hashlib.sha256(
-                f"stuck-tool-v1:{workspace_id}:{session_id}:{item.id}".encode()
-            ).hexdigest()[:32]
+            receipt = self._receipt(workspace_id, session_id, item.id)
             if conv.labels.get(STUCK_NOTIFIED_LABEL_KEY) == receipt:
                 await self._remember(workspace_id, session_id)
                 return
@@ -234,7 +282,8 @@ class StuckToolCallCheck:
                 f"Title: {title}\nTool call: {call.name} `{call.preview}`",
             )
             text = (
-                f"[Stuck tool call] Session `{session_id}` has been on one tool call for "
+                "[Stuck tool call] For the project's router (the Lead by default): "
+                f"session `{session_id}` has been on one tool call for "
                 f"{minutes} min with no output:\n\n{details}\n\n"
                 "If it is stuck, stop its turn with "
                 f'sys_session_interrupt(session_id="{session_id}"). It keeps its context; '
