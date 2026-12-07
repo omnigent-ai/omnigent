@@ -2249,30 +2249,90 @@ describe("items dropped on a terminal on this machine", () => {
     expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Message" }));
   });
 
-  it("types nothing when the terminal is hidden before the answer", async () => {
-    const answer = deferredShell();
-    const view = render(
+  function fileInputTree(props: { active?: boolean; shown?: boolean }) {
+    return (
       <CapabilitiesProvider
         info={{ ...FALLBACK_SERVER_INFO, features: { terminal_file_upload: true } }}
       >
-        <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />
-      </CapabilitiesProvider>,
+        <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" {...props} />
+      </CapabilitiesProvider>
     );
+  }
+
+  async function renderShown(props: { active?: boolean; shown?: boolean }) {
+    const view = render(fileInputTree(props));
     await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
     act(() => terminalSessionMock.instances[0].onState({ kind: "connected" }));
     await act(async () => {});
+    return view;
+  }
+
+  it("types nothing when the terminal is hidden before the answer", async () => {
+    const answer = deferredShell();
+    const view = await renderShown({});
 
     fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
-    view.rerender(
-      <CapabilitiesProvider
-        info={{ ...FALLBACK_SERVER_INFO, features: { terminal_file_upload: true } }}
-      >
-        <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" active={false} />
-      </CapabilitiesProvider>,
-    );
+    view.rerender(fileInputTree({ active: false, shown: false }));
     await answer({ ok: true, paths: ["/Users/example/shot one.png"] });
 
     expect(await screen.findByText(stoppedMessage)).toBeInTheDocument();
+    expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+  });
+
+  // A split's other pane is on screen without the keyboard; a drop on it is meant for it.
+  it("types into a shown split pane that doesn't hold the keyboard", async () => {
+    capableShell();
+    render(<input aria-label="Other pane" />);
+    await renderShown({ active: false, shown: true });
+    screen.getByLabelText("Other pane").focus();
+
+    fireEvent.dragEnter(mount(), { dataTransfer: { types: ["Files"], files: [] } });
+    expect(screen.getByTestId("file-drop-overlay")).toHaveTextContent("Drop to add the path");
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+
+    await waitFor(() =>
+      expect(terminalSessionMock.instances[0].pasteCommand).toHaveBeenCalledWith(
+        "/Users/example/shot\\ one.png ",
+        expect.any(Function),
+      ),
+    );
+    expect(terminalSessionMock.instances[0].focus).toHaveBeenCalled();
+    expect(screen.queryByText(stoppedMessage)).toBeNull();
+  });
+
+  it("still types when the unfocused pane takes the keyboard before the answer", async () => {
+    const answer = deferredShell();
+    const view = await renderShown({ active: false, shown: true });
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+    view.rerender(fileInputTree({ active: true, shown: true }));
+    await answer({ ok: true, paths: ["/Users/example/shot one.png"] });
+
+    await waitFor(() =>
+      expect(terminalSessionMock.instances[0].pasteCommand).toHaveBeenCalledTimes(1),
+    );
+  });
+
+  it("types nothing when the unfocused pane stops being shown before the answer", async () => {
+    const answer = deferredShell();
+    const view = await renderShown({ active: false, shown: true });
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+    view.rerender(fileInputTree({ active: false, shown: false }));
+    await answer({ ok: true, paths: ["/Users/example/shot one.png"] });
+
+    expect(await screen.findByText(stoppedMessage)).toBeInTheDocument();
+    expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+  });
+
+  it("takes no drop on a terminal that isn't shown", async () => {
+    const ask = capableShell();
+    await renderShown({ active: false, shown: false });
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+    await act(async () => {});
+
+    expect(ask).not.toHaveBeenCalled();
     expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
   });
 

@@ -167,6 +167,11 @@ interface TerminalViewProps {
    */
   active?: boolean;
   /**
+   * Whether the terminal is on screen, holding the keyboard or not: a split's other panes
+   * are shown but not active. Drops bind to a shown terminal. Defaults to ``active``.
+   */
+  shown?: boolean;
+  /**
    * Whether the terminal grabs keyboard focus when its WS connects. Defaults
    * to ``active`` — a foreground surface claims the keyboard as it comes up.
    * The workspace-rail shell overrides this to false so a shell restored on a
@@ -198,6 +203,7 @@ export function TerminalView({
   resumePending = false,
   resumeGeneration,
   active = true,
+  shown = active,
   focusOnConnect = active,
   directAttachUrl,
 }: TerminalViewProps) {
@@ -327,6 +333,8 @@ export function TerminalView({
   onInputRef.current = onInput;
   const activeRef = useRef(active);
   activeRef.current = active;
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
   const focusOnConnectRef = useRef(focusOnConnect);
   focusOnConnectRef.current = focusOnConnect;
   useEffect(() => {
@@ -757,14 +765,15 @@ export function TerminalView({
     const session = sessionRef.current;
     const sessionHostId = getSessionHost(sessionId);
     if (!session || !sessionHostId) return null;
-    if (!activeRef.current || stateRef.current.kind !== "connected" || readOnlyRef.current) {
+    // Shown is enough: a drop on a split's unfocused pane is meant for that pane.
+    if (!shownRef.current || stateRef.current.kind !== "connected" || readOnlyRef.current) {
       return null;
     }
     const generation = attachGenerationRef.current;
     return {
       sessionHostId,
       isCurrent: () =>
-        activeRef.current &&
+        shownRef.current &&
         sessionRef.current === session &&
         attachGenerationRef.current === generation &&
         stateRef.current.kind === "connected" &&
