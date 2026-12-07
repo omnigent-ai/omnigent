@@ -8858,12 +8858,11 @@ def _resolve_claude_terminal_launch_env(
     :param require_resolved: Refuse unmodeled wrappers for strict MCP discovery.
     :returns: The effective environment, e.g.
         ``{"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/srv/claude"}``, and
-        ``False`` when an unmodeled ``env`` wrapper left it a pre-wrapper fallback.
+        ``True`` only when the command is Claude or a modeled ``env`` wrapper of it.
     """
     env = _claude_terminal_pre_wrapper_env(spec)
     wrapper = env_wrapper_environment(spec.command or "", list(spec.args), env)
-    resolved = wrapper is not None or Path(spec.command or "").name != "env"
-    if not resolved:
+    if wrapper is None and Path(spec.command or "").name == "env":
         if require_resolved:
             from omnigent.config import global_config_path
             from omnigent.mcp_disabled_servers import McpStrictModeError
@@ -8887,7 +8886,16 @@ def _resolve_claude_terminal_launch_env(
         for key in wrapper.unset:
             env.pop(key, None)
         env.update(wrapper.variables)
-    return env, resolved
+    # Only Claude itself, directly or as the target of a modeled env wrapper,
+    # is positively resolved; other wrappers may change the environment.
+    target = (
+        env_wrapper_command(
+            spec.command or "", list(spec.args), _claude_terminal_pre_wrapper_env(spec)
+        )
+        if wrapper is not None
+        else (spec.command or "", [])
+    )
+    return env, target is not None and Path(target[0]).name == "claude"
 
 
 def _publish_terminal_pending(

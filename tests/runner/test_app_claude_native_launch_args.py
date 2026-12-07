@@ -1904,46 +1904,60 @@ async def test_auto_create_claude_terminal_refuses_unresolved_strict_mcp_wrapper
     registry.launch_required_terminal.assert_not_called()
 
 
-@pytest.mark.parametrize("resolved", [True, False], ids=["resolved", "unresolved-env-v"])
+@pytest.mark.parametrize(
+    "form", ["default", "env", "env-v", "sh", "env-other"], ids=lambda form: form
+)
 async def test_auto_create_claude_terminal_preaccepts_bypass_only_for_resolved_wrapper(
-    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved: bool
+    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str
 ) -> None:
     """
-    Settings-derived bypass consent needs a resolved launch environment.
+    Settings-derived bypass consent needs a positively resolved launch environment.
 
-    An unmodeled ``env -v`` wrapper falls back to the runner's environment, whose
-    user settings Claude may never read, so consent is left to the dialog.
+    Only Claude itself, or a modeled ``env`` wrapper of it, is resolved. Opaque or
+    unmodeled wrappers may change the config dir, so consent is left to the dialog.
+    The runner and wrapper config dirs differ, and only the one Claude reads asks
+    for bypass.
 
-    :param resolved: Whether the wrapper form is modeled.
+    :param form: The launch form: the default command, a modeled ``env``, an
+        unmodeled ``env -v``, an opaque shell wrapper, or ``env`` of another program.
     """
     from unittest.mock import Mock
 
     from omnigent.runner.resource_registry import SessionResourceRegistry
     from tests._helpers.mcp_disabled_servers import isolate_claude_settings
 
+    resolved = form in {"default", "env"}
     workspace = isolate_claude_settings(monkeypatch, tmp_path / "workspace")
     runner_config = tmp_path / "runner-config"
+    wrapper_config = tmp_path / "wrapper-config"
+    bypass = json.dumps({"permissions": {"defaultMode": "bypassPermissions"}})
+    # Only the dir a resolved launch reads asks for bypass; unresolved forms must
+    # not fall back to the runner's dir, which does.
+    reads_wrapper = form == "env"
     runner_config.mkdir()
-    (runner_config / "settings.json").write_text(
-        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}})
-    )
+    wrapper_config.mkdir()
+    (runner_config / "settings.json").write_text("{}" if reads_wrapper else bypass)
+    (wrapper_config / "settings.json").write_text(bypass if reads_wrapper else "{}")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(runner_config))
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
     monkeypatch.delenv("CLAUDE_CODE_CUSTOM_OAUTH_URL", raising=False)
+    command = {"default": "claude", "sh": "sh"}.get(form, "env")
+    assignment = f"CLAUDE_CONFIG_DIR={wrapper_config}"
+
+    def launch_args(_harness, cli_args, cfg=None):
+        return {
+            "default": list(cli_args),
+            "env": [assignment, "claude", *cli_args],
+            "env-v": ["-v", assignment, "claude", *cli_args],
+            "sh": ["-c", f'{assignment} exec claude "$@"', "sh", *cli_args],
+            "env-other": [assignment, "other-tool", *cli_args],
+        }[form]
+
     monkeypatch.setattr(
-        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: "env"
+        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: command
     )
-    wrapper = [] if resolved else ["-v"]
-    monkeypatch.setattr(
-        "omnigent.harness_startup_config.resolve_harness_args",
-        lambda _harness, cli_args, cfg=None: [
-            *wrapper,
-            f"CLAUDE_CONFIG_DIR={runner_config}",
-            "claude",
-            *cli_args,
-        ],
-    )
+    monkeypatch.setattr("omnigent.harness_startup_config.resolve_harness_args", launch_args)
     registry = Mock(spec=SessionResourceRegistry)
     registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
     registry.launch_required_terminal.side_effect = RuntimeError("stop after seeding")
