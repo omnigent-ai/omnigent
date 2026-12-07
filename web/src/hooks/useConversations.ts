@@ -3156,8 +3156,7 @@ async function fetchAllProjectSessions(project: string): Promise<Conversation[]>
   return [...members.values()];
 }
 
-// Covers the network returning after a wake and a quick create committing its
-// session; an offline create reports its failure once this ends.
+// Long enough for the network to return after a wake and a quick create to commit.
 export const DROPPED_CREATE_LOOKUP_WINDOW_MS = 30_000;
 const DROPPED_CREATE_LOOKUP_INTERVAL_MS = 2_000;
 
@@ -3199,30 +3198,29 @@ export async function findDroppedCreateSession(
   else signal.addEventListener("abort", endLookup, { once: true });
   try {
     while (!lookup.signal.aborted) {
-      let res: Response | null = null;
       try {
         // eslint-disable-next-line no-await-in-loop
-        res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
+        const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
           signal: listDeadlineSignal(lookup.signal),
         });
-      } catch {
-        // Unreachable, timed out, or ended; the loop condition decides.
-      }
-      if (res?.ok) {
-        // eslint-disable-next-line no-await-in-loop
-        const page = (await res.json()) as ConversationsPage;
-        const found = page.data.find(match);
-        if (found !== undefined) return found;
-      } else if (res !== null) {
-        // eslint-disable-next-line no-await-in-loop
-        if (!isRetryableRequestError(await apiErrorFromResponse(res))) return null;
+        if (res.ok) {
+          // eslint-disable-next-line no-await-in-loop
+          const page = (await res.json()) as ConversationsPage;
+          const found = page.data.find(match);
+          if (found !== undefined) return found;
+        } else {
+          // eslint-disable-next-line no-await-in-loop
+          const failure = await apiErrorFromResponse(res);
+          if (!isRetryableRequestError(failure)) return null;
+        }
+      } catch (error) {
+        // A body that isn't JSON won't become JSON on a retry; a dropped,
+        // timed-out or ended request may recover, and the loop condition decides.
+        if (error instanceof SyntaxError) return null;
       }
       // eslint-disable-next-line no-await-in-loop
       await pauseUnlessAborted(DROPPED_CREATE_LOOKUP_INTERVAL_MS, lookup.signal);
     }
-    return null;
-  } catch {
-    // A body that isn't a session page won't become one on a retry.
     return null;
   } finally {
     clearTimeout(windowTimer);
