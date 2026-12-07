@@ -253,6 +253,10 @@ _CODEX_HOME_SYMLINK_DIRS = (
     Path("rules"),
 )
 _CODEX_MINIMAL_CONFIG_ENV = "HARNESS_CODEX_MINIMAL_CONFIG"
+# What a minimal config keeps: custom-provider routing, not MCPs or plugins.
+_CODEX_MINIMAL_CONFIG_KEYS = ("model_provider", "model_providers", "profiles")
+# A CLI that owns its config also keeps its model and profile selection.
+_CLI_OWNED_MINIMAL_CONFIG_KEYS = (*_CODEX_MINIMAL_CONFIG_KEYS, "model", "profile")
 _CODEX_PROVIDER_CONFIG_PREFIX = "model_providers."
 _BROKERED_CODEX_PROVIDER_NAME = "omnigent_brokered"
 _GATEWAY_CODEX_PROVIDER_NAME = "omnigent_databricks"
@@ -1278,6 +1282,7 @@ def _populate_codex_home_config(
     source_dir: Path,
     *,
     minimal_config: bool | None = None,
+    keep_model_selection: bool = False,
     inject_hooks: bool = False,
     extend_model_catalog: bool = False,
     supported_efforts: frozenset[str] = CODEX_EFFORTS,
@@ -1320,6 +1325,9 @@ def _populate_codex_home_config(
         skipped.
     :param minimal_config: Copy only auth and provider-routing config when
         ``True``. ``None`` preserves the environment-controlled behavior.
+    :param keep_model_selection: Also keep the top-level ``model`` and
+        ``profile`` in a minimal config, for a CLI that owns its config
+        (genie), where nothing else supplies them.
     :param inject_hooks: Skip the ``hooks.json`` symlink because the caller
         generates a merged regular file (user hooks + Omnigent hooks) at that
         path instead — see :func:`write_codex_hooks_file`. Left ``False`` when
@@ -1440,7 +1448,12 @@ def _populate_codex_home_config(
             # its timeout. auth.json alone cannot supply these provider tables.
             source_config = tomlkit.parse(source_file.read_text())
             minimal_document = tomlkit.document()
-            for key in ("model_provider", "model_providers", "profiles"):
+            kept_keys = (
+                _CLI_OWNED_MINIMAL_CONFIG_KEYS
+                if keep_model_selection
+                else _CODEX_MINIMAL_CONFIG_KEYS
+            )
+            for key in kept_keys:
                 if key in source_config:
                     minimal_document[key] = source_config[key]
             dest_path.write_text(tomlkit.dumps(minimal_document))
@@ -3553,6 +3566,7 @@ class _CodexAppServerSession:
             self._codex_home_dir,
             config_source,
             minimal_config=True if self._signer is not None or brokered_gateway else None,
+            keep_model_selection=self._cli_owns_config,
             inject_hooks=router_bridge_dir is not None,
             extend_model_catalog=(
                 not brokered_gateway and codex_extended_catalog_requested(self._env)

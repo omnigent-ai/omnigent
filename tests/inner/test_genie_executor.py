@@ -48,6 +48,19 @@ args = ["auth", "token", "--profile", "dev", "--timeout", "15s", "--output", "te
 """
 
 
+# An onboarded config where the user also picked a model and a Codex profile,
+# next to an MCP server that a minimal (title worker) config must leave out.
+_SELECTED_GENIE_CONFIG = f"""model = "genie-code-cli-primary"
+profile = "work"
+{_ONBOARDED_GENIE_CONFIG}
+[profiles.work]
+model_provider = "databricks"
+
+[mcp_servers.docs]
+command = "docs-mcp"
+"""
+
+
 def _genie_executor(**overrides: object) -> GenieExecutor:
     """Build a GenieExecutor with the genie binary resolution stubbed."""
     with patch(
@@ -249,6 +262,46 @@ class TestConfigOverridesInFile:
         assert worker_env["DATABRICKS_CONFIG_FILE"] == "/home/dev/alt.databrickscfg"
         assert worker_env["DATABRICKS_AUTH_STORAGE"] == "plaintext"
         assert "DATABRICKS_TOKEN" not in worker_env
+
+    @pytest.mark.parametrize(
+        ("session_kwargs", "keeps_selection"),
+        [
+            (
+                {
+                    "codex_path": "/usr/bin/genie",
+                    "home_env_var": GENIE_HOME_ENV_VAR,
+                    "home_dir_name": GENIE_HOME_DIR_NAME,
+                    "cli_owns_config": True,
+                },
+                True,
+            ),
+            ({"codex_path": "/usr/bin/codex"}, False),
+        ],
+        ids=["genie", "codex"],
+    )
+    async def test_title_worker_config_keeps_only_genies_model_selection(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        session_kwargs: dict[str, Any],
+        keeps_selection: bool,
+    ) -> None:
+        # Background title workers ask for a minimal config.
+        monkeypatch.setenv("HARNESS_CODEX_MINIMAL_CONFIG", "1")
+        _, config = await _start_session(
+            tmp_path, source_config=_SELECTED_GENIE_CONFIG, **session_kwargs
+        )
+        # Provider routing stays (codex adds its retry settings to the table).
+        assert config["model_provider"] == "databricks"
+        assert "databricks" in config["model_providers"]
+        assert config["profiles"] == tomllib.loads(_SELECTED_GENIE_CONFIG)["profiles"]
+        assert "mcp_servers" not in config
+        if keeps_selection:
+            # Nothing else gives genie its model: Omnigent drops per-turn picks.
+            assert (config["model"], config["profile"]) == ("genie-code-cli-primary", "work")
+        else:
+            assert "model" not in config
+            assert "profile" not in config
 
     async def test_codex_session_still_passes_c_flags(self, tmp_path: Path) -> None:
         argv, config = await _start_session(
