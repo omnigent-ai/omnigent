@@ -81,12 +81,14 @@ async def prepare_claude_caller_settings(
     )
     wrapper = env_wrapper_launch(instance.command, instance.args, launch_env)
     wrapper_start = len(instance.args) - len(wrapper.args) if wrapper is not None else 0
+    preserve_split_wrapper = False
     workspace: Path | None = environment.cwd
     if wrapper is not None and Path(wrapper.command).name.removesuffix(".exe") == "claude":
         args = wrapper.args
         if wrapper_start >= 0 and instance.args[wrapper_start:] == args:
             prefix = instance.args[:wrapper_start]
         else:
+            preserve_split_wrapper = True
             prefix = [] if wrapper.environment.inherit else ["-i"]
             for name in wrapper.environment.unset:
                 prefix.extend(["-u", name])
@@ -189,25 +191,38 @@ async def prepare_claude_caller_settings(
     kept, settings = await _run_claude_settings_step(compose)
     if settings is None:
         return
-    await validate_caller_settings(instance, settings, wrapper_prefix=prefix)
     output = instance.private_dir / "claude-caller-settings.json"
-    await _run_claude_settings_step(functools.partial(_atomic_write_user_json, output, settings))
     # Keep the canonical identity operand for older bridge readers. Claude uses
     # the final settings operand, whose lifetime is already owned by the terminal.
+    # Retain split-string references: expanded values must not enter relay argv.
+    semantic_args = args if preserve_split_wrapper else kept
+    launch_args = list(instance.args) if preserve_split_wrapper else [*prefix, *kept]
+    insertions: list[int] = []
     index = 0
-    while index < len(kept):
-        if kept[index] == "--":
+    while index < len(semantic_args):
+        if semantic_args[index] == "--":
+            if preserve_split_wrapper:
+                position = len(instance.args) - len(args) + index
+                if position < 0 or instance.args[position:] != args[index:]:
+                    _warn_unapplied_caller_settings("unsupported_env_wrapper")
+                    return
+                insertions.append(position)
             break
-        if kept[index] in _CLAUDE_REQUIRED_VALUE_FLAGS:
+        if semantic_args[index] in _CLAUDE_REQUIRED_VALUE_FLAGS:
             index += 2
-        elif kept[index] == "--settings" and index + 1 < len(kept):
-            if kept[index + 1] == str(baseline_path):
-                kept[index + 2 : index + 2] = ["--settings", str(output)]
-                index += 2
+        elif semantic_args[index] == "--settings" and index + 1 < len(semantic_args):
+            if not preserve_split_wrapper and semantic_args[index + 1] == str(baseline_path):
+                insertions.append(len(prefix) + index + 2)
             index += 2
         else:
             index += 1
-    instance.args = [*prefix, *kept]
+    if preserve_split_wrapper and not insertions:
+        insertions.append(len(launch_args))
+    for position in reversed(insertions):
+        launch_args[position:position] = ["--settings", str(output)]
+    await validate_caller_settings(instance, settings, wrapper_prefix=prefix)
+    await _run_claude_settings_step(functools.partial(_atomic_write_user_json, output, settings))
+    instance.args = launch_args
 
 
 # Required operands may start with "--"; optional operands stop at the next option.

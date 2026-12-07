@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 import shlex
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -17,6 +19,9 @@ from omnigent.harnesses.claude_native import settings_validation as validation
 from omnigent.host.harness_startup import env_wrapper_launch
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.inner.terminal import TerminalInstance
+from omnigent.terminals import program_status
+from tests._helpers.live_server import terminate_process
+from tests._helpers.polling import poll_until_async
 
 
 def _instance(tmp_path: Path, args: list[str], *, name: str = "terminal") -> TerminalInstance:
@@ -116,13 +121,13 @@ def test_settings_shaped_operands_stay_literal(flag: str) -> None:
 
 
 @pytest.mark.parametrize("source", ["file", "inline"])
-@pytest.mark.parametrize("split_wrapper", [False, True], ids=["plain", "env-split"])
+@pytest.mark.parametrize("wrapper_kind", ["plain", "env-split", "env-expanded"])
 @pytest.mark.asyncio
 async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
     tmp_path: Path,
     validator: AsyncMock,
     source: str,
-    split_wrapper: bool,
+    wrapper_kind: str,
 ) -> None:
     bridge = tmp_path / "bridge"
     bridge.mkdir(mode=0o700)
@@ -131,18 +136,48 @@ async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
     original = baseline.read_bytes()
     instances = []
     for name in ("one", "two"):
+        expanded = wrapper_kind == "env-expanded"
+        split_wrapper = wrapper_kind != "plain"
+        token, argument = f"synthetic-token-{name}", f"synthetic-argument-{name}"
+        executable = tmp_path / "claude"
+        expansion = ""
+        if expanded:
+            executable.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "capture = Path(os.environ['CAPTURE'])\n"
+                "pending = capture.with_suffix('.tmp')\n"
+                "pending.write_text(json.dumps({'token': os.environ['TOKEN'], "
+                "'args': sys.argv[1:]}))\n"
+                "pending.replace(capture)\n"
+                "input()\n"
+            )
+            executable.chmod(0o700)
+            expansion = (
+                f"TOKEN=${{SENTINEL_SRC}} "
+                f"CAPTURE={shlex.quote(str(tmp_path / f'{name}-capture.json'))} "
+            )
         content = json.dumps({"env": {"CALLER": name}, "permissions": {"allow": ["Read"]}})
         value = content
         if source == "file":
             value = f"{name}.json"
             (tmp_path / value).write_text(content)
         caller_args = (
-            ["-S", f"-i -u ERASE -C . EXAMPLE=wrapper claude --settings {shlex.quote(value)}"]
+            [
+                "-S",
+                f"-i -u ERASE -C . EXAMPLE=wrapper {expansion}"
+                f"{shlex.quote(str(executable)) if expanded else 'claude'} "
+                f"{'--model=${ARGUMENT_SRC} ' if expanded else ''}"
+                f"--settings {shlex.quote(value)}",
+            ]
             if split_wrapper
             else ["--settings", value]
         )
         instance = _instance(tmp_path, [*caller_args, "--settings", str(baseline)], name=name)
         instance.command = "env" if split_wrapper else "claude"
+        if expanded:
+            instance.env.update(SENTINEL_SRC=token, ARGUMENT_SRC=argument)
         wrapper = env_wrapper_launch(instance.command, instance.args, instance.env)
         args_start = settings.claude_settings_args_start(
             instance.command, instance.args, len(caller_args), instance.env
@@ -155,15 +190,62 @@ async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
         assert output.stat().st_mode & 0o777 == 0o600
         expected = ["--settings", str(baseline), "--settings", str(output)]
         if wrapper is not None:
+            if expanded:
+                assert all(token not in arg and argument not in arg for arg in instance.args)
             prepared = env_wrapper_launch(instance.command, instance.args, instance.env)
             assert prepared is not None
             assert prepared.environment == wrapper.environment
             assert prepared.chdir == wrapper.chdir
             assert prepared.command == wrapper.command
-            assert prepared.args == expected
-            assert validator.await_args.kwargs["wrapper_prefix"] == instance.args[:-4]
+            assert prepared.args == [*wrapper.args[:-2], *expected]
+            validation_wrapper = env_wrapper_launch(
+                instance.command, validator.await_args.kwargs["wrapper_prefix"], instance.env
+            )
+            assert validation_wrapper is not None
+            assert validation_wrapper.environment == wrapper.environment
+            assert validation_wrapper.chdir == wrapper.chdir
+            assert validation_wrapper.command == wrapper.command
+            assert validation_wrapper.args == []
         else:
             assert instance.args == expected
+        if expanded:
+            capture = tmp_path / f"{name}-capture.json"
+            master, slave = os.openpty()
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(Path(program_status.__file__)),
+                    "--state-file",
+                    str(instance.private_dir / "program-status.json"),
+                    "--app",
+                    "claude-code",
+                    "--",
+                    instance.command,
+                    *instance.args,
+                ],
+                cwd=tmp_path,
+                env=instance.env,
+                stdin=slave,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                await poll_until_async(capture.exists, timeout_s=5)
+                child = json.loads(capture.read_text())
+                assert child["token"] == token
+                assert f"--model={argument}" in child["args"]
+                assert child["args"][-4:] == expected
+                if sys.platform == "linux":
+                    relay_args = Path(f"/proc/{process.pid}/cmdline").read_bytes()
+                    assert token.encode() not in relay_args
+                    assert argument.encode() not in relay_args
+                os.write(master, b"\n")
+                _, stderr = process.communicate(timeout=5)
+                assert process.returncode == 0, stderr
+            finally:
+                terminate_process(process)
+                os.close(master)
+                os.close(slave)
         instances.append(instance)
     await instances[0].close()
     assert not instances[0].private_dir.exists()
