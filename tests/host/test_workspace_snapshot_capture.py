@@ -995,6 +995,34 @@ async def test_captures_that_time_out_back_off_until_one_finishes(
     assert state.retry_after - clock[0] == 30  # a capture that finished started the steps over
 
 
+@pytest.mark.parametrize("timeouts", [12, 1025, 10**6])
+def test_the_wait_after_any_number_of_timeouts_in_a_row_stays_at_its_cap(timeouts: int) -> None:
+    assert snapshot_capture._retry_wait(timeouts) == snapshot_capture.MAX_TIMEOUT_BACKOFF_S
+
+
+async def test_a_checkout_that_has_timed_out_for_weeks_still_waits_its_capped_backoff(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At the 30-minute cap, about three weeks of timeouts in a row: the wait still holds."""
+    root = _repository(tmp_path / "repo")
+    checkout = await _discovered(root)
+    clock = [1000.0]
+    snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
+
+    async def times_out(*_args: object, **_kwargs: object) -> None:
+        raise GitError(GitProblem.TIMEOUT)
+
+    monkeypatch.setattr(snapshot_capture, "capture", times_out)
+    state = snapshots._checkouts.setdefault(checkout.top_level, snapshot_capture._Checkout())
+    state.timeouts = 5000
+
+    await _settled(snapshots, checkout, root)
+
+    assert state.timeouts == 5001
+    assert state.retry_after == clock[0] + snapshot_capture.MAX_TIMEOUT_BACKOFF_S
+    assert snapshots.latest(checkout, root) is None and not snapshots.capturing(checkout)
+
+
 async def test_a_store_mid_capture_is_never_evicted_and_a_new_checkout_waits(
     stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1005,18 +1033,17 @@ async def test_a_store_mid_capture_is_never_evicted_and_a_new_checkout_waits(
     first_checkout, second_checkout = await _discovered(first), await _discovered(second)
     snapshots = WorkingCopySnapshots(stores, clock=lambda: 1000.0)
     real_capture = snapshot_capture.capture
-    release = asyncio.Event()
+    release, first_holds_its_store = asyncio.Event(), asyncio.Event()
 
     async def first_waits(checkout: GitRepository, *args: object, **kwargs: object) -> object:
         if checkout.top_level == first_checkout.top_level:
+            first_holds_its_store.set()  # its store is made and registered by now
             await release.wait()
         return await real_capture(checkout, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(snapshot_capture, "capture", first_waits)
     snapshots.latest(first_checkout, first)
-    await poll_until_async(
-        lambda: stores.path_for(first_checkout.top_level).exists(), timeout_s=30
-    )
+    await asyncio.wait_for(first_holds_its_store.wait(), 30)
 
     await _settled(snapshots, second_checkout, second)  # no store to be had while the first runs
 

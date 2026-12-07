@@ -48,6 +48,8 @@ CAPTURE_BUDGET_S = 900.0
 MAX_RERUNS = 3
 # After a capture runs out of time, the wait before the next doubles up to this.
 MAX_TIMEOUT_BACKOFF_S = 1800.0
+# Doublings counted at most, far past where the wait reaches its cap.
+_MAX_DOUBLINGS = 32
 # Per file, and per capture in bytes and in paths, past which files are left out.
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_CAPTURE_BYTES = 256 * 1024 * 1024
@@ -440,7 +442,9 @@ def _retry_wait(timeouts: int) -> float:
     """The wait before the next capture: a refresh interval, doubled for each timeout in a row."""
     if timeouts == 0:
         return REFRESH_AFTER_S
-    return min(REFRESH_AFTER_S * 2 ** (timeouts - 1), MAX_TIMEOUT_BACKOFF_S)
+    # Saturated before the power, which overflows a float after about 1,000 timeouts.
+    doublings = min(timeouts - 1, _MAX_DOUBLINGS)
+    return min(REFRESH_AFTER_S * 2**doublings, MAX_TIMEOUT_BACKOFF_S)
 
 
 class WorkingCopySnapshots:
