@@ -189,6 +189,15 @@ describe("useResizablePanel persistence", () => {
     rerender({ open: true });
     expect(result.current.panelWidth).toBe(380);
     expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(880);
+    available = 240;
+    rerender({ open: true });
+    expect(result.current.panelWidth).toBe(240);
+    expect(result.current.handleProps["aria-valuemin"]).toBe(240);
+    expect(result.current.handleProps["aria-valuemax"]).toBe(240);
+    expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(880);
+    available = 500;
+    rerender({ open: true });
+    expect(result.current.panelWidth).toBe(360);
     available = 1200;
     rerender({ open: true });
     expect(result.current.panelWidth).toBe(880);

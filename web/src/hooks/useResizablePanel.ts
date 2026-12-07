@@ -149,7 +149,13 @@ export function useResizablePanel(
   const noContainer = useRef<HTMLElement | null>(null);
   const containerWidth = useElementWidth(bounds?.containerRef ?? noContainer);
   const maximum = bounds
-    ? Math.max(0, Math.min(bounds.maxWidthPx, containerWidth - bounds.minSiblingWidthPx))
+    ? Math.max(
+        0,
+        Math.min(
+          bounds.maxWidthPx,
+          Math.max(Math.min(minWidthPx, containerWidth), containerWidth - bounds.minSiblingWidthPx),
+        ),
+      )
     : typeof window === "undefined"
       ? Infinity
       : window.innerWidth * MAX_WIDTH_RATIO;
