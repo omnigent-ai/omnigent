@@ -683,6 +683,29 @@ def test_removal_a_terminal_blocks_leaves_entries_and_logs_no_name(
     assert "left" in caplog.text
 
 
+def test_discard_removes_one_drop_and_frees_its_quota(anchor: Path) -> None:
+    staging = _staging(runner_quota=10)
+    kept = staging.stage(_area(anchor), "a.png", b"x" * 5)
+    dropped = staging.stage(_area(anchor), "b.png", b"x" * 5)
+
+    staging.discard(_area(anchor), dropped)
+
+    assert not dropped.parent.exists()
+    assert kept.read_bytes() == b"x" * 5
+    assert staging.stage(_area(anchor, "other"), "c.png", b"x" * 5).exists()
+
+
+def test_discard_ignores_a_path_outside_the_terminals_staging(anchor: Path, outside: Path) -> None:
+    staging = _staging()
+    kept = staging.stage(_area(anchor), "a.png", b"x")
+
+    staging.discard(_area(anchor), outside / "0123456789abcdef0123456789abcdef" / "sentinel")
+    staging.discard(_area(anchor, "other"), kept)
+
+    assert kept.exists()
+    assert (outside / "sentinel").read_text() == "keep"
+
+
 def test_a_staging_dir_the_terminal_made_read_only_refuses_rather_than_raising(
     anchor: Path,
 ) -> None:

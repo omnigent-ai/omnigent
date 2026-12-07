@@ -293,6 +293,78 @@ async def test_the_sweep_keeps_live_terminals_and_removes_the_rest(
     assert not dead.parent.exists()
 
 
+async def _stage_while(
+    client: httpx.AsyncClient, during_body: object, *, length: int = 3
+) -> httpx.Response:
+    """Stage a file whose body pauses after its first byte, running *during_body* meanwhile."""
+
+    async def body() -> AsyncIterator[bytes]:
+        yield b"p"
+        await during_body()  # type: ignore[operator]
+        yield b"ng"
+
+    return await client.post(
+        FILES.format(session="conv_abc", terminal="terminal_bash_s1"),
+        content=body(),
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Omnigent-Filename": "shot.png",
+            "Content-Length": str(length),
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_closed_while_its_file_arrives_gets_no_file(
+    client: httpx.AsyncClient, registry: TerminalRegistry, data_dir: Path
+) -> None:
+    instance = registry.get("conv_abc", "bash", "s1")
+
+    async def close() -> None:
+        assert await registry.close("conv_abc", "bash", "s1", expected=instance)
+
+    resp = await _stage_while(client, close)
+
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "not_found"
+    assert not (data_dir / STAGING_DIRNAME / "bash-s1").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_moved_to_another_session_while_its_file_arrives_gets_no_file(
+    client: httpx.AsyncClient, registry: TerminalRegistry, data_dir: Path
+) -> None:
+    async def move() -> None:
+        assert registry.transfer("conv_abc", "conv_new", "bash", "s1")
+
+    resp = await _stage_while(client, move)
+
+    assert resp.status_code == 404
+    assert not (data_dir / STAGING_DIRNAME / "bash-s1").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_moved_during_the_write_loses_only_that_file(
+    client: httpx.AsyncClient,
+    registry: TerminalRegistry,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    earlier = Path((await _stage(client)).json()["path"])
+
+    def checkpoint(step: str) -> None:
+        if step == "written":
+            assert registry.transfer("conv_abc", "conv_new", "bash", "s1")
+
+    monkeypatch.setattr(file_staging, "_checkpoint", checkpoint)
+    resp = await _stage(client)
+
+    assert resp.status_code == 404
+    # The file kept across the move stays; only the one written during it went.
+    assert earlier.read_bytes() == b"png"
+    assert [drop.name for drop in earlier.parent.parent.iterdir()] == [earlier.parent.name]
+
+
 # Windows has none of these; a module that reads one at import breaks every runner there.
 _POSIX_ONLY = ("O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC", "O_NONBLOCK", "geteuid", "fchmod")
 

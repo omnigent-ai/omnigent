@@ -959,13 +959,21 @@ def register_resource_routes(
             return _terminal_files_refused(400, "incomplete")
         content = b"".join(chunks)
         del chunks
+        # The body can take minutes: the terminal may have closed or moved meanwhile.
+        if _terminal_for_files(session_id, terminal_id) is not instance:
+            return _terminal_files_refused(404, "not_found")
+        staging = terminal_file_staging()
         try:
             area = instance.staging_area()
-            path = await asyncio.to_thread(terminal_file_staging().stage, area, name, content)
+            path = await asyncio.to_thread(staging.stage, area, name, content)
         except StagingRefused as refused:
             _logger.info("terminal file staging refused: %s", refused.code)
             status_code = {"too_large": 413, "invalid_name": 400}.get(refused.code, 409)
             return _terminal_files_refused(status_code, refused.code)
+        # Closed or moved during the write: this file goes, the terminal's earlier ones stay.
+        if _terminal_for_files(session_id, terminal_id) is not instance:
+            await asyncio.to_thread(staging.discard, area, path)
+            return _terminal_files_refused(404, "not_found")
         _logger.info("terminal file staged (%d bytes)", len(content))
         return JSONResponse(status_code=200, content={"path": str(path)})
 

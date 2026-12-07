@@ -44,6 +44,7 @@ STALE_AFTER_S = 24 * 60 * 60
 SWEEP_INTERVAL_S = 60 * 60
 # Below the staging dir: terminal key, drop dir, file. Nothing deeper is ever written.
 _LAYOUT_DEPTH = 3
+_DROP_ID = re.compile(r"[0-9a-f]{32}")
 _KEY = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
 # POSIX-only flags, absent on Windows; staging refuses there before any of them is used.
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -194,6 +195,30 @@ class TerminalFileStaging:
         with self._lock:
             self._staged.pop(area, None)
             _remove_area(area)
+
+    def discard(self, area: StagingArea, path: Path) -> None:
+        """Remove one staged file's drop, as :meth:`stage` returned it, never following a link."""
+        if not staging_supported():
+            return
+        drop_id = path.parent.name
+        in_this_terminal = path.parent.parent == area.anchor / STAGING_DIRNAME / area.key
+        if not in_this_terminal or not _DROP_ID.fullmatch(drop_id):
+            return
+        with self._lock, _opened_key_dir(area) as key_fd:
+            if key_fd is None:
+                return
+            size = 0
+            with contextlib.suppress(OSError, StagingRefused):
+                drop_fd = _open_level(key_fd, drop_id, create=False)
+                try:
+                    size = os.stat(path.name, dir_fd=drop_fd, follow_symlinks=False).st_size
+                finally:
+                    os.close(drop_fd)
+            left = _remove_entry(key_fd, drop_id, 1)
+            if area in self._staged:
+                self._staged[area] = max(0, self._staged[area] - size)
+        if left:
+            logger.warning("terminal file staging left %d entries it couldn't remove", left)
 
     def sweep(
         self,
