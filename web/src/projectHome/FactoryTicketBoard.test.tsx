@@ -6449,6 +6449,8 @@ describe("Factory board controls", () => {
 });
 
 describe("Pinned final result", () => {
+  const retryFingerprint = "retry-settings";
+
   function renderRetryError(retryAfter: string) {
     const path = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/final-result`;
     serve({
@@ -6469,7 +6471,7 @@ describe("Pinned final result", () => {
         <FactoryTicketFinalResult
           projectId={PROJECT_ID}
           ticket={{ id: TICKET_ID, stage_id: "done", last_position: 1 }}
-          stages={[{ id: "done", name: "Done", is_complete: true }]}
+          fingerprint={retryFingerprint}
           active
           updating={false}
           fallbackSessionId={null}
@@ -6485,8 +6487,13 @@ describe("Pinned final result", () => {
     expect(retry).toBeDisabled();
     const retryAt =
       client.getQueryCache().find({
-        queryKey: [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "final-result"],
-        exact: false,
+        queryKey: [
+          ...factoryKeys.ticket(PROJECT_ID, TICKET_ID),
+          "final-result",
+          "done",
+          1,
+          retryFingerprint,
+        ],
         predicate: (query) => query.state.status === "error",
       })!.state.errorUpdatedAt + 1000;
     const realNow = Date.now.bind(Date);
@@ -6509,6 +6516,7 @@ describe("Pinned final result", () => {
       await vi.advanceTimersByTimeAsync(60_100);
     });
     expect(retry).toBeDisabled();
+    expect(timers).toHaveBeenCalledWith(expect.any(Function), 2_147_483_647);
     expect(timers.mock.calls.length).toBeLessThan(5);
     expect(timers.mock.calls.every(([, delay]) => (delay ?? 0) <= 2_147_483_647)).toBe(true);
   });
