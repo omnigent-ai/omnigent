@@ -4,10 +4,11 @@
 
 import { useId, useState, type FormEvent } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
-import { PencilIcon, XIcon } from "lucide-react";
+import { HandIcon, PencilIcon, TagIcon, UserRoundIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Select,
@@ -125,17 +126,73 @@ export function TicketLabelChips({
   labels,
   ask,
   viewerId,
+  compact = false,
 }: {
   labels: readonly TicketLabel[];
   ask: TicketAsk | null | undefined;
   viewerId: string | null;
+  compact?: boolean;
 }) {
   return (
-    <span className="flex min-w-0 flex-wrap gap-1.5">
-      {orderedLabels(labels).map((label) => (
-        <LabelChip key={label.key} label={label} ask={ask} viewerId={viewerId} />
-      ))}
+    <span className={cn("flex min-w-0 flex-wrap", compact ? "gap-1" : "gap-1.5")}>
+      {orderedLabels(labels).map((label) =>
+        compact ? (
+          <CompactLabel key={label.key} label={label} ask={ask} viewerId={viewerId} />
+        ) : (
+          <LabelChip key={label.key} label={label} ask={ask} viewerId={viewerId} />
+        ),
+      )}
     </span>
+  );
+}
+
+/** Card labels expand on keyboard focus and retain their chip text in the tooltip. */
+function CompactLabel({
+  label,
+  ask,
+  viewerId,
+}: {
+  label: TicketLabel;
+  ask: TicketAsk | null | undefined;
+  viewerId: string | null;
+}) {
+  const text =
+    label.key === NEEDS_HUMAN_LABEL
+      ? needsChip(ask, viewerId).text
+      : `${label.key}${label.value ? `: ${label.value}` : ""}${label.retired ? " (retired)" : ""}`;
+  const Icon =
+    label.key === NEEDS_HUMAN_LABEL
+      ? HandIcon
+      : label.key === ASSIGNEE_LABEL
+        ? UserRoundIcon
+        : TagIcon;
+  return (
+    <TooltipProvider delayDuration={0}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            role="img"
+            aria-label={text}
+            className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md bg-muted/60 text-muted-foreground group-focus-visible/ticket-card:h-auto group-focus-visible/ticket-card:w-auto group-focus-visible/ticket-card:max-w-full group-focus-visible/ticket-card:px-1.5 group-focus-visible/ticket-card:py-1 pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1"
+          >
+            <Icon aria-hidden className="size-3.5 shrink-0" />
+            <span className="sr-only group-focus-visible/ticket-card:not-sr-only group-focus-visible/ticket-card:min-w-0 group-focus-visible/ticket-card:text-xs group-focus-visible/ticket-card:break-words pointer-coarse:not-sr-only pointer-coarse:min-w-0 pointer-coarse:text-xs pointer-coarse:break-words">
+              {text}
+            </span>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent
+          className="max-w-72 break-words"
+          onPointerDown={(event) => event.stopPropagation()}
+          onMouseDown={(event) => event.stopPropagation()}
+          onTouchStart={(event) => event.stopPropagation()}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <LabelChip label={label} ask={ask} viewerId={viewerId} />
+          {label.key === NEEDS_HUMAN_LABEL && label.value && <span>{label.value}</span>}
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
   );
 }
 
