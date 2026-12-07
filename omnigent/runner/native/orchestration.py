@@ -5614,6 +5614,7 @@ async def _auto_create_codex_terminal(
         CodexNativeBridgeState,
         clear_bridge_state,
         codex_home_for_bridge_dir,
+        compaction_model_failure_recorded,
         prepare_bridge_dir,
         read_bridge_state,
         socket_path_for_bridge_dir,
@@ -5637,8 +5638,17 @@ async def _auto_create_codex_terminal(
     app_server = _AUTO_CODEX_APP_SERVERS.get(backend_key)
     forwarder = _AUTO_FORWARDER_TASKS.get(backend_key)
     process = getattr(app_server, "proc", None)
+    compaction_failed = compaction_model_failure_recorded(bridge_dir)
+    if compaction_failed:
+        _logger.info(
+            "Relaunching Codex from Omnigent history after compaction failed on the previous "
+            "model for session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
     if (
         app_server is not None
+        and not compaction_failed
         and process is not None
         and process.returncode is None
         and forwarder is not None
@@ -8531,8 +8541,10 @@ def _is_runner_owned_codex_terminal(
     would fail fast on the saved startup error until the terminal is recreated.
     Reporting it as not owned makes the ensure close it and launch again,
     which also clears the saved error. A pane whose backend is alive (for
-    example one still waiting on a sign-in prompt) stays reusable. The saved
-    error is read from the bridge directory the session's last launch used.
+    example one still waiting on a sign-in prompt) stays reusable, unless that
+    backend failed compacting on its previous model: it retries that model
+    before every turn, so only a relaunch from Omnigent's history recovers.
+    Both records are read from the bridge directory the session's last launch used.
 
     :param resource_registry: Runner resource registry that owns private
         terminal role markers.
@@ -8540,18 +8552,24 @@ def _is_runner_owned_codex_terminal(
     :returns: ``True`` when the resource is marked as Codex native and can
         still carry chat turns.
     """
-    from omnigent.harnesses.codex_native.bridge import read_bridge_startup_error
+    from omnigent.harnesses.codex_native.bridge import (
+        compaction_model_failure_recorded,
+        read_bridge_startup_error,
+    )
 
     if (
         resource_registry.terminal_resource_role(resource.session_id, resource.id)
         != CODEX_NATIVE_TERMINAL_ROLE
     ):
         return False
+    bridge_dir = codex_native_bridge_dir(resource.session_id)
     app_server = _AUTO_CODEX_APP_SERVERS.get(resource.session_id)
     if app_server is not None:
         process = getattr(app_server, "proc", None)
-        return process is None or process.returncode is None
-    return read_bridge_startup_error(codex_native_bridge_dir(resource.session_id)) is None
+        return (
+            process is None or process.returncode is None
+        ) and not compaction_model_failure_recorded(bridge_dir)
+    return read_bridge_startup_error(bridge_dir) is None
 
 
 def _is_runner_owned_antigravity_terminal(

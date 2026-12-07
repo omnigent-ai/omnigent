@@ -21,6 +21,7 @@ from omnigent.harnesses.codex_native import forwarder as fwd
 from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
 from omnigent.harnesses.codex_native.bridge import (
     CodexNativeBridgeState,
+    compaction_model_failure_recorded,
     read_bridge_state,
     read_certificate_failure,
     record_certificate_failure,
@@ -538,6 +539,8 @@ async def test_error_during_compaction_reports_the_previous_model_it_ran_on(
     assert {key: data.get(key) for key in _COMPACTION_MODELS} == (
         _COMPACTION_MODELS if reported else _NO_COMPACTION_MODELS
     )
+    # The next terminal ensure relaunches Codex only after this model failed compacting.
+    assert compaction_model_failure_recorded(tmp_path) is reported
 
 
 @pytest.mark.asyncio
