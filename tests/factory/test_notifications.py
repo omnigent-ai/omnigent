@@ -13,7 +13,7 @@ from typing import Any, cast
 
 import pytest
 from sqlalchemy import delete
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from omnigent.db import envelope
 from omnigent.db.account_authority import current_account_user
@@ -1070,27 +1070,63 @@ async def test_an_author_who_lost_access_has_the_event_skipped(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery", ["startup", "idle", "lost-session-batch"])
+@pytest.mark.parametrize("recovery", ["startup", "idle", "lost-session-batch", "router-inflight"])
 async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, recovery: str
 ) -> None:
     """A responder's owning replica discovers durable handoffs during startup and idle polling."""
+    from starlette.datastructures import Headers
+
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.server.startup_inputs import ManagedStartupInputs
+
     monkeypatch.setattr(notifications, "DIGEST_POLL_SECONDS", 0.01)
     project = board.project()
     lead = board.lead(project)
-    responder = board.session(project)
-    ticket = board.ticket(project, responder)
+    router_inflight = recovery == "router-inflight"
+    responder = lead if router_inflight else board.session(project)
+    ticket = board.ticket(project, *([] if router_inflight else [responder]))
     other = _Board(db_uri)
     delivered = asyncio.Event()
     scanned = asyncio.Event()
     allow_recovery = asyncio.Event()
+    claimed = asyncio.Event()
+    writer_task: asyncio.Task[bool] | None = None
+    inputs = ManagedStartupInputs(board.conversations, HostRegistry())
+    attempts: list[str] = []
+    duplicate_inputs: list[bool] = []
+
+    async def save_router_input(session: Any, text: str, options: dict[str, Any]) -> None:
+        saved = await inputs.enqueue(
+            session.id,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "stable_id": options["stable_id"],
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            ),
+            user_id=options["actor"].user_id,
+            headers=Headers(),
+            first=False,
+        )
+        attempts.append(options["stable_id"])
+        duplicate_inputs.append(saved.deduplicated)
 
     async def remote(session: Any, text: str, **options: Any) -> bool | None:
         if session.id == responder:
+            if router_inflight:
+                await save_router_input(session, text, options)
+                claimed.set()
+                await asyncio.Future()
             return None
         return await board.sent(session, text, **options)
 
     async def local(session: Any, text: str, **options: Any) -> bool:
+        if router_inflight:
+            await save_router_input(session, text, options)
         accepted = await other.sent(session, text, **options)
         delivered.set()
         return accepted
@@ -1111,10 +1147,17 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         if recovery != "startup":
             receiver.start(turn_end_enabled=lambda: True)
             await asyncio.wait_for(scanned.wait(), 2)
-        board.comment(project, ticket, "Please continue")
-        assert await writer.run_pass()
+        board.comment(
+            project, ticket, "@Lead please continue" if router_inflight else "Please continue"
+        )
+        if router_inflight:
+            # An unanswered adapter must not strand a payload-free claim or duplicate its input.
+            writer_task = asyncio.create_task(writer.run_pass())
+            await asyncio.wait_for(claimed.wait(), 2)
+        else:
+            assert await writer.run_pass()
         assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
-        assert lead not in board.sent.to()
+        assert board.sent.turns == []
         if recovery == "lost-session-batch":
             # A failed HTTP hint must leave durable work for the receiver's slow poll.
             import httpx
@@ -1144,13 +1187,31 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
                 )
                 await sender.flush()
                 assert sender.lost == 1
+        scanned.clear()
         allow_recovery.set()
         if recovery == "startup":
             receiver.start(turn_end_enabled=lambda: True)
         await asyncio.wait_for(delivered.wait(), 2)
+        await asyncio.wait_for(scanned.wait(), 2)
         assert other.sent.to() == [responder]
+        if router_inflight:
+            assert writer_task is not None and not writer_task.done()
+            assert len(attempts) == 2 and attempts[0] == attempts[1]
+            assert duplicate_inputs == [False, True]
+            [message] = other.conversations.list_pending_inputs(responder)
+            assert message.type == "message" and message.id == attempts[0]
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+            await original_pass()
+            assert other.sent.to() == [responder]
+            writer_task.cancel()
+            await asyncio.gather(writer_task, return_exceptions=True)
+            assert len(other.conversations.list_pending_inputs(responder)) == 1
     finally:
+        if writer_task is not None:
+            writer_task.cancel()
+            await asyncio.gather(writer_task, return_exceptions=True)
         await receiver.stop()
+        await inputs.shutdown()
         other.factory.close()
 
 
@@ -2188,6 +2249,8 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
                         if failure == "competing-pair":
                             failed.set()
                             assert release.wait(10)
+                        if failure == "transient":
+                            raise SQLAlchemyError("pair reservation temporarily unavailable")
                         raise ticket_store.TicketValueTooLargeError("pair metadata does not fit")
                 return reserve_batch(events, **options)
 
