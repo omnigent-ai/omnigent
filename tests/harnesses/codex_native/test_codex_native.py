@@ -12502,10 +12502,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         """
         requested_urls.append(str(request.url))
         assert request.url.path == "/v1/sessions/conv_codex/items"
-        # Cold resume pages newest-first, so honor the real endpoint's
-        # order/cursor contract instead of serving fixed chronological pages.
-        # Cap pages at two items so the tool call stays on the page before
-        # its output.
+        # Serve two-item cursor pages to split the call from its output.
         return httpx.Response(
             200,
             json=_resume_items_page(

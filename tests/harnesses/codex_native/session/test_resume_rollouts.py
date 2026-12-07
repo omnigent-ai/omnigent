@@ -436,10 +436,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         """
         requested_urls.append(str(request.url))
         assert request.url.path == "/v1/sessions/conv_codex/items"
-        # Cold resume pages newest-first, so honor the real endpoint's
-        # order/cursor contract instead of serving fixed chronological pages.
-        # Cap pages at two items so the tool call stays on the page before
-        # its output.
+        # Serve two-item cursor pages to split the call from its output.
         return httpx.Response(
             200,
             json=_resume_items_page(
@@ -1619,6 +1616,7 @@ async def _tail_items_via_http(
     *,
     stop_after_latest_compaction: bool,
     page_limit: int | None = None,
+    replayed_payloads: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str | int | None]]]:
     """Fetch *items* through the resume fetcher against a fake items endpoint."""
     requests: list[dict[str, str | int | None]] = []
@@ -1641,6 +1639,7 @@ async def _tail_items_via_http(
             client,
             "conv_codex",
             stop_after_latest_compaction=stop_after_latest_compaction,
+            replayed_payloads=replayed_payloads,
         )
     return fetched, requests
 
@@ -1833,6 +1832,150 @@ async def test_tail_fetch_pages_back_to_parallel_calls_below_the_snapshot(
     assert len(requests) == 2
     assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(100, 600)]
     assert _rollout_records(fetched) == _rollout_records(items)
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_pages_back_to_a_replayed_marker_below_the_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dead-letter member of an interrupted group must not be restored.
+
+    A failed item post is replayed at the conversation's end, so its
+    interruption marker sits on an older page. Without the replay linkage
+    the tail fetch would stop before that marker and restore content the
+    full-history build excludes as cancelled.
+    """
+    _pin_rollout_timestamp(monkeypatch)
+    group = "codex_turn_cancelled"
+    items: list[dict[str, Any]] = [
+        # Index 0: the interrupted group's marker, one page below the window.
+        {
+            "id": "item_0",
+            "response_id": group,
+            "type": "message",
+            "role": "assistant",
+            "interrupted": True,
+            "content": [{"type": "output_text", "text": "cancelled mid-turn"}],
+        },
+        # Index 1: a usable snapshot from another response group.
+        {
+            "id": "item_1",
+            "response_id": "codex_turn_snap",
+            "type": "compaction",
+            "summary": "compacted",
+            "compacted_messages": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "snapshot context"}],
+                }
+            ],
+        },
+        # Index 2: the group's late member, replayed to the end of history.
+        {
+            "id": "item_2",
+            "response_id": group,
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "late cancelled partial"}],
+        },
+    ]
+    items.extend(_tail_item(i) for i in range(3, 1001))
+    replayed_payloads = [
+        {
+            "response_id": group,
+            "item_type": "message",
+            "item_data": {
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "late cancelled partial"}],
+            },
+        }
+    ]
+    fetched, requests = await _tail_items_via_http(
+        items,
+        stop_after_latest_compaction=True,
+        replayed_payloads=replayed_payloads,
+    )
+
+    # The newest 1000-item page holds the snapshot and the replayed member but
+    # not the marker, so the fetch reads one more page before stopping.
+    assert len(requests) == 2
+    assert len(fetched) == 1001
+    assert _rollout_records(fetched) == _rollout_records(items)
+    rebuilt_text = json.dumps(_rollout_records(fetched))
+    assert "late cancelled partial" not in rebuilt_text, (
+        "the interrupted group's replayed member must stay excluded"
+    )
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_keeps_a_replayed_member_of_a_completed_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replayed member of a group that was never cancelled stays restored.
+
+    The fetch pages back only far enough to establish the group's
+    interruption state — its original run shows no marker — and then keeps
+    the late member, matching the full-history build.
+    """
+    _pin_rollout_timestamp(monkeypatch)
+    group = "codex_turn_completed"
+    items: list[dict[str, Any]] = [
+        # Index 0: the group's original turn, not interrupted.
+        {
+            "id": "item_0",
+            "response_id": group,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "original group turn"}],
+        },
+        # Index 1: a usable snapshot from another response group.
+        {
+            "id": "item_1",
+            "response_id": "codex_turn_snap",
+            "type": "compaction",
+            "summary": "compacted",
+            "compacted_messages": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "snapshot context"}],
+                }
+            ],
+        },
+        # Index 2: the group's late member, replayed to the end of history.
+        {
+            "id": "item_2",
+            "response_id": group,
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "late completed partial"}],
+        },
+    ]
+    items.extend(_tail_item(i) for i in range(3, 1001))
+    replayed_payloads = [
+        {
+            "response_id": group,
+            "item_type": "message",
+            "item_data": {
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "late completed partial"}],
+            },
+        }
+    ]
+    fetched, requests = await _tail_items_via_http(
+        items,
+        stop_after_latest_compaction=True,
+        replayed_payloads=replayed_payloads,
+    )
+
+    assert len(requests) == 2
+    assert len(fetched) == 1001
+    assert _rollout_records(fetched) == _rollout_records(items)
+    rebuilt_text = json.dumps(_rollout_records(fetched))
+    assert "late completed partial" in rebuilt_text, (
+        "the completed group's replayed member must stay restored"
+    )
 
 
 @pytest.mark.asyncio

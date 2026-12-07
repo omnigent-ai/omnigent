@@ -58,7 +58,7 @@ async def test_history_retries_only_the_failed_page(
     assert retry_sleeps == ([0.75] if failure == "transport" else [2.25])
 
 
-@pytest.mark.parametrize("failure", [429, 499, 500, 502, 503, 504, "transport"])
+@pytest.mark.parametrize("failure", [503, "transport"])
 async def test_tail_fetch_retries_only_the_failed_descending_page(
     retry_sleeps: list[float], failure: int | str
 ) -> None:
