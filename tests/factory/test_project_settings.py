@@ -898,3 +898,123 @@ def test_reviewers_keep_the_first_scalar_and_bind_extras_to_it(
     project = projects.get(project_id, user_id=OWNER)
     assert project is not None
     assert "extra_reviewer_identities" not in factory_settings(project.config)
+
+
+def test_work_rules_settings_validation_grid(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    # Guards atomic, fail-closed policy validation across schema, limits and owner authority.
+    from copy import deepcopy
+
+    from omnigent.factory.work_rules import default_work_rules, project_work_rules
+
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Rules", OWNER)
+    original = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    assert original is not None
+    rules = default_work_rules()
+    with pytest.raises(OmnigentError, match="Unknown work_rules kind"):
+        rules.kind("not_configured")
+    document = rules.document()
+    invalid: list[tuple[tuple[Any, ...], Any]] = [
+        (("format",), 2),
+        (("format",), True),
+        (("format",), "1"),
+        (("approvers",), [MANAGER]),
+        (("kinds",), []),
+        (("kinds",), document["kinds"] * 4),
+        (("kinds",), document["kinds"] + [document["kinds"][0]]),
+        (("kinds", 0, "id"), "Feature"),
+        (("kinds", 0, "id"), "x" * 65),
+        (("kinds", 0, "id"), None),
+        (("kinds", 0, "id"), []),
+        (("kinds", 0, "name"), " "),
+        (("kinds", 0, "name"), "n" * 81),
+        (("kinds", 0, "file_by"), "anyone"),
+        (("kinds", 0, "start", "instructions"), "é" * 257),
+        (("kinds", 0, "start", "mode"), "allowed"),
+        (("kinds", 0, "land", "non_owner"), None),
+        (("kinds", 0, "land", "owner", "allowed"), "true"),
+        (("kinds", 0, "land", "owner", "requires"), ["product-ok"]),
+        (("kinds", 0, "land", "owner", "requires"), ["approved", "push-ok"]),
+        (("kinds", 0, "land", "owner", "requires"), ["approved", "approved"]),
+        (("kinds", 0, "land", "non_owner", "requires"), ["approved"]),
+    ]
+    # Each entry fits its field limit, but their combined stored document is too large.
+    oversized = deepcopy(document)
+    oversized["kinds"] += [
+        {"id": f"custom_{n}", "name": "Name", "start": {"instructions": "x" * 512}}
+        for n in range(23)
+    ]
+    for path, value in invalid:
+        changed = deepcopy(document)
+        target: Any = changed
+        for part in path[:-1]:
+            target = target[part]
+        target[path[-1]] = value
+        with pytest.raises(OmnigentError) as refused:
+            settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": changed})
+        assert refused.value.code == ErrorCode.INVALID_INPUT, (path, value)
+        assert "work_rules" in str(refused.value)
+    with pytest.raises(OmnigentError, match="shorten") as too_large:
+        settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": oversized})
+    assert too_large.value.code == ErrorCode.INVALID_INPUT
+    assert projects.get(project_id, user_id=OWNER) == original
+    for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
+        with pytest.raises(OmnigentError) as refused:
+            settings.update(
+                project_id,
+                actor_user_id=MANAGER,
+                actor_level=level,
+                changes={"work_rules": document},
+            )
+        assert refused.value.code == ErrorCode.FORBIDDEN
+    accepted = settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": document})
+    assert accepted is not None and project_work_rules(factory_settings(accepted.config)) == rules
+    for bad_stored in (None, {}, {"format": 2, "kinds": []}):
+        with pytest.raises(OmnigentError, match="work_rules"):
+            project_work_rules({"work_rules": bad_stored})
+
+
+def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> None:
+    # Guards the nine-index/four-landing distinction, requester gates and legacy label spelling.
+    from omnigent.factory.signoffs import land_gate, pending_sign_offs
+    from omnigent.factory.ticket_kinds import project_kinds
+    from omnigent.factory.work_rules import project_work_rules
+
+    expected = {
+        "feature": (True, True),
+        "bug": (False, False),
+        "chore": (False, False),
+        "design": (False, False),
+        "docs": (False, False),
+        "ops": (False, False),
+        "fix": (True, False),
+        "perf": (True, False),
+        "ux": (True, False),
+    }
+    assert project_kinds({}) == frozenset(expected)
+    assert project_kinds({"factory": {"kinds": ["incident"]}}) == {"incident"}
+    rules = project_work_rules({})
+    stage = default_stages().initial
+    sha = "a" * 40
+    for kind, (allowed, product) in expected.items():
+        profile = rules.kind(kind).land.non_owner
+        assert profile is not None
+        assert (profile.allowed, "product-ok" in profile.requires) == (allowed, product)
+        for requester in (OWNER, MANAGER, "github:contributor"):
+            labels = [{"key": "kind", "value": kind}, {"key": "approved", "value": sha}]
+            pending = pending_sign_offs(labels, requested_by=requester, owner=OWNER)
+            assert ("product-ok" in pending) == (product and requester != OWNER)
+            assert ("owner-ok" in pending) == requester.startswith("github:")
+            decision = land_gate(labels, stage=stage, requested_by=requester, owner=OWNER)
+            assert decision.may_land == (
+                requester == OWNER or (requester == MANAGER and allowed and not product)
+            )
+    for kind in ("unknown prose", " FEATURE ", ""):
+        labels = [{"key": "kind", "value": kind}, {"key": "approved", "value": sha}]
+        assert land_gate(labels, stage=stage, requested_by=OWNER, owner=OWNER).may_land
+        assert not land_gate(labels, stage=stage, requested_by=MANAGER, owner=OWNER).may_land
+    assert land_gate(
+        [{"key": "approved", "value": sha}], stage=stage, requested_by=None, owner=None
+    ).may_land
