@@ -720,10 +720,31 @@ class FactoryNotifications:
                         input_id,
                     )
                 except (SQLAlchemyError, ValueError, EnvelopeCipherUnavailableError):
-                    saved = False
                     _logger.warning(
                         "Expired digest receipt unavailable (%d events)", len(batch.members)
                     )
+                    self._defer_batch(input_id)
+                    return True
+                if not saved and access is not None and not own:
+                    session = await asyncio.to_thread(
+                        self._runtime.project_session, project, batch.session_id
+                    )
+                    store = self._runtime.conversation_store
+                    if session is not None and store is not None:
+                        from omnigent.stores.automatic_updates import record_expired_automatic
+
+                        try:
+                            await asyncio.to_thread(
+                                record_expired_automatic,
+                                store,
+                                session.id,
+                                trigger=input_id,
+                                since=batch.created_at,
+                            )
+                        except Exception:
+                            _logger.exception("Unable to count an expired digest")
+                            self._defer_batch(input_id)
+                            return True
                 _logger.warning(
                     "Digest retry window expired (%d events, %d saved inputs)",
                     len(batch.members),

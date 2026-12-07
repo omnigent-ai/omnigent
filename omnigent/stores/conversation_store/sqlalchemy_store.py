@@ -116,6 +116,7 @@ from omnigent.stores.conversation_store import (
     _SANDBOX_REPO_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    EXPIRED_INPUT_RESPONSE_ID,
     FAMILY_PIN_LABEL_PREFIX,
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
@@ -3407,6 +3408,106 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._conv_session_immediate, "transition_pending_input", write
         )
 
+    def record_automatic_expiry(
+        self, conversation_id: str, *, trigger: str, since: int, saved_input: bool = False
+    ) -> bool:
+        from uuid import NAMESPACE_URL, uuid5
+
+        from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, ExpiredAutomatic
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            row = None
+            if saved_input:
+                row = session.scalar(
+                    select(SqlConversationItem).where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == conversation_id,
+                        SqlConversationItem.id == trigger,
+                    )
+                )
+                if (
+                    row is None
+                    or row.response_id != PENDING_INPUT_RESPONSE_ID
+                    or row.status != encode_item_status("in_progress")
+                ):
+                    return False
+            label = session.scalar(
+                select(SqlConversationLabel)
+                .where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key == EXPIRED_AUTOMATIC_LABEL,
+                )
+                .with_for_update()
+            )
+            ledger = (
+                ExpiredAutomatic.model_validate_json(label.value) if label else ExpiredAutomatic()
+            )
+            if trigger != ledger.last and not (ledger.pending and trigger == ledger.pending.last):
+                ledger.since = min(ledger.since, since) if ledger.count else since
+                ledger.count += 1
+                ledger.trigger = uuid5(NAMESPACE_URL, f"{ledger.trigger}:{trigger}").hex
+                ledger.last = trigger
+                value = ledger.model_dump_json(by_alias=True)
+                if label is None:
+                    session.add(
+                        SqlConversationLabel(
+                            workspace_id=current_workspace_id(),
+                            conversation_id=conversation_id,
+                            key=EXPIRED_AUTOMATIC_LABEL,
+                            value=value,
+                            updated_at=now_epoch(),
+                        )
+                    )
+                else:
+                    label.value = value
+                    label.updated_at = now_epoch()
+            if row is not None:
+                row.response_id = EXPIRED_INPUT_RESPONSE_ID
+                row.status = encode_item_status("completed")
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "record_automatic_expiry", write
+        )
+
+    def replace_automatic_expiry(
+        self, conversation_id: str, *, expected: str, value: str | None
+    ) -> bool:
+        from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            label = session.get(
+                SqlConversationLabel,
+                (current_workspace_id(), conversation_id, EXPIRED_AUTOMATIC_LABEL),
+            )
+            if label is None or label.value != expected:
+                return False
+            if value is None:
+                session.delete(label)
+            else:
+                label.value = value
+                label.updated_at = now_epoch()
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "replace_automatic_expiry", write
+        )
+
+    def get_automatic_expiry(self, conversation_id: str) -> str | None:
+        from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
+
+        with self._conv_session("get_automatic_expiry") as session:
+            return session.scalar(
+                select(SqlConversationLabel.value).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key == EXPIRED_AUTOMATIC_LABEL,
+                )
+            )
+
     def get_item(self, conversation_id: str, item_id: str) -> ConversationItem | None:
         """
         Fetch one persisted item by id, or ``None`` when absent.
@@ -3499,7 +3600,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .where(
                     SqlConversationItem.workspace_id == current_workspace_id(),
                     SqlConversationItem.conversation_id == conversation_id,
-                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+                    SqlConversationItem.response_id.not_in(
+                        (PENDING_INPUT_RESPONSE_ID, EXPIRED_INPUT_RESPONSE_ID)
+                    ),
                 )
             )
             if before_position is not None:
@@ -7439,7 +7542,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .where(
                     SqlConversationItem.workspace_id == current_workspace_id(),
                     SqlConversationItem.conversation_id == source_conversation_id,
-                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+                    SqlConversationItem.response_id.not_in(
+                        (PENDING_INPUT_RESPONSE_ID, EXPIRED_INPUT_RESPONSE_ID)
+                    ),
                 )
                 .order_by(SqlConversationItem.position.asc())
             )

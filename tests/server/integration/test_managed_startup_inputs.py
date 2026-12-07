@@ -157,6 +157,222 @@ async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> 
     return response.json()["id"]
 
 
+@pytest.mark.parametrize("restart_after_save", [False, True])
+async def test_expired_automatic_windows_keep_authored_inputs_and_queue_one_catch_up(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    restart_after_save: bool,
+    scheduled_run_context: ScheduledRunLogContext,
+) -> None:
+    # Real-store windows expose replay and ledger-loss bugs across a save/send crash.
+    import time
+
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.startup_inputs import automatic_kind
+
+    clock = [1_800_000_000]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    service = ManagedStartupInputs(store, HostRegistry())
+    app = FastAPI()
+
+    async def save(
+        text: str, kind: str | None = None, *, origin: str | None = None, first: bool = False
+    ):
+        return await service.enqueue(
+            session.id,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "stable_id": uuid4().hex,
+                    "origin": origin,
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            ),
+            user_id="owner@example.com",
+            headers=Headers(),
+            first=first,
+            automatic=kind,
+        )
+
+    with scheduled_run_scope(scheduled_run_context):
+        initial = await save("The prompt this session was created for", first=True)
+    authored = [
+        initial,
+        await save("A person's instruction"),
+        await save("Another agent's instruction", origin="session_message"),
+    ]
+    first = await save("Ticket activity", "ticket_update")
+    clock[0] += 60
+    with scheduled_run_scope(scheduled_run_context):
+        await save("Scheduled activity")
+    clock[0] += 60
+    await save("Digest activity", "digest")
+    clock[0] += 86400
+    await service._expire_stale(session.id)
+    assert [item.id for item in store.list_pending_inputs(session.id)] == [
+        item.id for item in authored
+    ]
+
+    engine = get_or_create_engine(db_uri)
+
+    def lose_process(_connection, _cursor, statement, _parameters, _context, _many):
+        if statement.startswith("DELETE FROM conversation_labels"):
+            raise RuntimeError("Process stopped after saving catch-up")
+
+    if restart_after_save:
+        event.listen(engine, "before_cursor_execute", lose_process)
+        try:
+            with pytest.raises(RuntimeError, match="Process stopped after saving catch-up"):
+                await service._catch_up(app, session.id)
+        finally:
+            event.remove(engine, "before_cursor_execute", lose_process)
+        await service.shutdown()
+        service = ManagedStartupInputs(store, HostRegistry())
+        clock[0] += 3600
+
+    try:
+        await service._catch_up(app, session.id)
+        await service._catch_up(app, session.id)
+        pending = store.list_pending_inputs(session.id)
+        [note] = [item for item in pending if automatic_kind(item) == "catch_up"]
+        text = note.data.model_dump()["content"][0]["text"]
+        assert "3 automatic updates" in text
+        assert time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(first.created_at)) in text
+        assert "source of truth" in text
+        assert {item.id for item in authored} < {item.id for item in pending}
+
+        clock[0] += 60
+        second = await save("A later scheduled prompt", "scheduled_prompt")
+        clock[0] += 86400
+        await service._expire_stale(session.id)
+        await service._catch_up(app, session.id)
+        assert len(store.list_pending_inputs(session.id)) == len(authored) + 1
+        assert store.get_item(session.id, note.id) is not None
+        store.append(
+            session.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    data=note.data,
+                    stable_id=note.id,
+                    replaces_pending_id=note.id,
+                    response_id="catch-up-receipt",
+                    status="completed",
+                )
+            ],
+        )
+        await service._catch_up(app, session.id)
+        await service._catch_up(app, session.id)
+        [later] = [
+            item
+            for item in store.list_pending_inputs(session.id)
+            if automatic_kind(item) == "catch_up"
+        ]
+        assert later.id != note.id
+        text = later.data.model_dump()["content"][0]["text"]
+        assert "1 automatic update " in text
+        assert time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(second.created_at)) in text
+        assert {item.id for item in authored} < {
+            item.id for item in store.list_pending_inputs(session.id)
+        }
+    finally:
+        await service.shutdown()
+
+
+@pytest.mark.parametrize("fault", ["invalid_ledger", "full_queue", "refused_note"])
+async def test_catch_up_failures_leave_authored_inputs_deliverable(
+    auth_app: FastAPI, db_uri: str, fault: str
+) -> None:
+    # Real admission and dispatch keep housekeeping faults from hiding a person's input.
+    from sqlalchemy import insert
+    from starlette.websockets import WebSocket
+
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
+    from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
+
+    service = auth_app.state.startup_inputs
+    store = service.conversations
+    session = store.create_conversation()
+    host_id = uuid4().hex
+    frames: asyncio.Queue[Any] = asyncio.Queue()
+    host = service.hosts.register(
+        host_id,
+        WebSocket({"type": "websocket"}, frames.get, frames.put),
+        HostHelloFrame(version="test", frame_protocol_version=1, name="idle", runners=[]),
+        owner=None,
+    )
+    store.set_host_id(session.id, host_id, "/tmp/workspace")
+
+    async def save(text: str, kind: str | None = None):
+        return await service.enqueue(
+            session.id,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            ),
+            user_id="owner@example.com",
+            headers=Headers(),
+            first=False,
+            automatic=kind,
+        )
+
+    if fault == "refused_note":
+        note = await save("Catch up on missed updates", "catch_up")
+        await service._deliver(auth_app, session.id, note)
+        assert store.get_item(session.id, note.id).status == "failed"
+    human = await save("A person's instruction")
+    if fault == "invalid_ledger":
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                insert(SqlConversationLabel).values(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=session.id,
+                    key=EXPIRED_AUTOMATIC_LABEL,
+                    value="not-json",
+                    updated_at=human.created_at,
+                )
+            )
+    else:
+        store.record_automatic_expiry(session.id, trigger=uuid4().hex, since=human.created_at)
+        if fault == "full_queue":
+            store.append(
+                session.id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        data=human.data,
+                        response_id=PENDING_INPUT_RESPONSE_ID,
+                        status="in_progress",
+                    )
+                    for _ in range(MAX_PENDING_INPUTS - 1)
+                ],
+            )
+    try:
+        await service._housekeeping(auth_app, session.id)
+        queued, failed = await service.snapshot(session.id)
+        assert any(entry["content"] == human.data.model_dump()["content"] for entry in queued)
+        if fault == "refused_note":
+            assert len(failed) == 1
+            assert len(queued) == 2
+        assert await service._recover_session(auth_app, session.id, host)
+        await asyncio.gather(*service._deliveries.values())
+        assert store.get_item(session.id, human.id).status == "failed"
+        assert any(item.type == "error" for item in store.list_items(session.id).data)
+    finally:
+        await service.shutdown()
+
+
 async def test_workflow_plan_is_available_while_managed_first_input_waits_for_host(
     startup_env: _Env,
 ) -> None:
