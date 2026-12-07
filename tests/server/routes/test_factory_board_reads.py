@@ -868,15 +868,21 @@ async def test_an_outstanding_slack_input_refuses_the_otherwise_allowed_intake_r
         )
         assert not failed, output
     reserve_input(store, board.session_id, "a" * 32, LEVEL_EDIT)
+    before = board.factory.tickets.list_tickets(board.target).items
+    intake_url = f"/v1/projects/{board.target}/tickets/intake"
     if transport == "http":
         response = await board.client.get(board.url("get"), headers=board.agent)
         assert response.status_code == 403, response.text
+        filed = await board.client.post(
+            intake_url, headers=board.agent, json={"title": "Must not file"}
+        )
+        assert filed.status_code == 403 and "Capped turns cannot file" in filed.text, filed.text
+        assert board.factory.tickets.list_tickets(board.target).items == before
     else:
         failed, output = await _call(
             board.client, board.agent, "project_board_read", project_id=board.target
         )
         assert failed and "active Lead" in output, output
-        before = board.factory.tickets.list_tickets(board.target).items
         failed, output = await _call(
             board.client,
             board.agent,
@@ -889,6 +895,10 @@ async def test_an_outstanding_slack_input_refuses_the_otherwise_allowed_intake_r
     finish_input(store, board.session_id, "a" * 32)
     if transport == "http":
         assert (await board.client.get(board.url("get"), headers=board.agent)).status_code == 200
+        filed = await board.client.post(
+            intake_url, headers=board.agent, json={"title": "Now file"}
+        )
+        assert filed.status_code == 201, filed.text
     else:
         failed, output = await _call(
             board.client, board.agent, "project_board_read", project_id=board.target

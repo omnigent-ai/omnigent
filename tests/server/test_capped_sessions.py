@@ -296,10 +296,12 @@ async def test_a_forwarded_input_caps_factory_tools_and_routes_until_its_own_end
 
 
 async def _forwarded_cap_without_sign_in(client: httpx.AsyncClient, db_uri: str) -> None:
-    """On a server without sign-in, an outstanding forwarded cap refuses Manager work and
-    malformed cap data over HTTP and through the tools, until the input ends."""
+    """On a server without sign-in, an outstanding forwarded cap refuses Manager work,
+    filing in another project and malformed cap data over HTTP and through the tools,
+    until the input ends."""
     import uuid
 
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
     from omnigent.runner.identity import (
         ORCHESTRATION_SOURCE_HEADER,
@@ -308,27 +310,44 @@ async def _forwarded_cap_without_sign_in(client: httpx.AsyncClient, db_uri: str)
     )
     from omnigent.server.factory_turn_cap import finish_input, reserve_input
     from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from tests.server.helpers import create_test_session
 
-    created = await client.post("/v1/projects", json={"name": "Local board"})
-    assert created.status_code == 200, created.text
-    project_id = created.json()["id"]
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project_id, actor_user_id=None, changes={"enabled": True}
-    )
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    ids = []
+    for name in ("Local board", "Other local board"):
+        created = await client.post("/v1/projects", json={"name": name})
+        assert created.status_code == 200, created.text
+        ids.append(created.json()["id"])
+        settings.update(ids[-1], actor_user_id=None, changes={"enabled": True})
+    project_id, target_id = ids
     store = SqlAlchemyConversationStore(db_uri)
     sid = (await create_test_session(client))["id"]
     store.set_conversation_project(sid, project_id)
     token = f"runner-{uuid.uuid4().hex}"
     store.set_runner_id(sid, token_bound_runner_id(token))
+    # The session is its project's Lead, which may file tickets in another project.
+    store.set_labels(sid, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+        project_id, LEAD_IDENTITY_UUID, sid
+    )
     agent = {ORCHESTRATION_SOURCE_HEADER: sid, RUNNER_TUNNEL_TOKEN_HEADER: token}
     identities_url = f"/v1/projects/{project_id}/identities"
+    intake_url = f"/v1/projects/{target_id}/tickets/intake"
+    tickets = client._transport.app.state.factory.tickets
     reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
     refused = await client.post(identities_url, json={"name": "Worker"}, headers=agent)
     assert refused.status_code == 403 and "earlier Slack request" in refused.text, refused.text
     failed, output = await _call(client, agent, "identity_create", name="Worker")
     assert failed and "earlier Slack request" in str(output), output
+    filed = await client.post(intake_url, json={"title": "Must not file"}, headers=agent)
+    assert filed.status_code == 403 and "Capped turns cannot file" in filed.text, filed.text
+    failed, output = await _call(
+        client, agent, "project_ticket_file", project_id=target_id, title="Must not file"
+    )
+    assert failed and "Capped turns cannot file" in output, output
+    assert tickets.list_tickets(target_id).items == []
     saved = store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
     store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: "damaged"})
     refused = await client.get(f"/v1/projects/{project_id}/tickets", headers=agent)
@@ -340,3 +359,5 @@ async def _forwarded_cap_without_sign_in(client: httpx.AsyncClient, db_uri: str)
     finish_input(store, sid, "a" * 32)
     allowed = await client.post(identities_url, json={"name": "Worker"}, headers=agent)
     assert allowed.status_code in (200, 201), allowed.text
+    filed = await client.post(intake_url, json={"title": "Now file"}, headers=agent)
+    assert filed.status_code == 201, filed.text
