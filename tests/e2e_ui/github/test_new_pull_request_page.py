@@ -9,11 +9,12 @@ from the host's stats read, newest update first, and a merged PR in the theme's 
 purple. A PR opened from the list shows full width, and the list shows beside it only once
 shown in that tab, which keeps it. A PR link in the chat opens a menu that shows the PR in a
 sidebar tab. A push while Changes is open keeps the previous push's changes, marked Outdated,
-until the new ones load, and its file filters stay across Overview and Back. With
-``pull_requests_v2`` off, the same host's session shows the classic page in the tabs sidebar,
-and a checkout with no remote says so there instead of pointing at sign-in. On a server with
-sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes,
-and Automatic turns them off again.
+until the new ones load, its file filters stay across Overview and Back, and a narrow rail
+gathers its toolbar's filters and view toggles into Diff options. With ``pull_requests_v2``
+off, the same host's session shows the classic page in the tabs sidebar, and a checkout with
+no remote says so there instead of pointing at sign-in. On a server with sidebar v2 and Pull
+Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes, and Automatic turns
+them off again.
 
 All pull requests in a PR tab opened from a chat link steps that same tab to the list.
 """
@@ -39,6 +40,7 @@ from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 from tests.e2e_ui._quick_pick_palette import run_palette_command
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail
+from tests.e2e_ui.files._files_page import set_rail_width
 from tests.e2e_ui.github._gh_shim import gh_calls
 from tests.e2e_ui.github._pull_request_page_gh import (
     HEAD,
@@ -698,6 +700,51 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     expect(sidebar.get_by_text("Outdated", exact=True)).to_have_count(0)
     expect(sidebar.get_by_text("Updating to the latest push…")).to_have_count(0)
     page.screenshot(path=str(tmp_path / "changes-latest-push.png"), animations="disabled")
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_narrow_changes_toolbar_gathers_its_filters_and_views_into_diff_options(
+    page: Page, pull_request_session: PullRequestSession, tmp_path: Path
+) -> None:
+    """In a narrow rail, Changes' toolbar keeps the counts, find and the tree, and its
+    filters and view toggles move into Diff options."""
+    session = pull_request_session
+    sidebar = _open_pull_request_list(page, session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    row.get_by_text(_TITLE, exact=True).click()
+    set_rail_width(page, sidebar, 360)
+    sections = sidebar.get_by_role("combobox", name=re.compile("section", re.IGNORECASE))
+    changes_tab = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
+    # The header shows its tabs, or at this width folds them into a picker, once the PR loads.
+    expect(changes_tab.or_(sections)).to_be_visible(timeout=60_000)
+    if changes_tab.is_visible():
+        changes_tab.click()
+    else:
+        sections.click()
+        page.get_by_role("option", name=re.compile(r"^Changes")).click()
+    toolbar = sidebar.get_by_role("toolbar", name="Diff review")
+    expect(toolbar.get_by_test_id("diff-review-viewed-progress")).to_have_text(
+        "0 / 1 viewed", timeout=60_000
+    )
+    toolbar.screenshot(path=str(tmp_path / "pull-request-toolbar-360.png"), animations="disabled")
+    for gathered in ("Filter changed files", "Hide whitespace changes", "More view options"):
+        expect(toolbar.get_by_role("button", name=gathered)).to_have_count(0)
+    expect(toolbar.get_by_role("button", name="Find in changes")).to_be_visible()
+
+    options = toolbar.get_by_role("button", name="Diff options")
+    options.click()
+    menu = page.get_by_role("menu", name="Diff options")
+    skip_tests = menu.get_by_role("menuitemradio", name="Skip test files")
+    skip_tests.click()
+    # The menu stays open to show the choice, as the filter menu does on a wide review.
+    expect(skip_tests).to_have_attribute("aria-checked", "true")
+    expect(menu).to_be_visible()
+    page.screenshot(path=str(tmp_path / "pull-request-diff-options.png"), animations="disabled")
+    page.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
+    # The filter shows on the button that now holds it.
+    expect(options).to_have_attribute("data-state", "on")
     _assert_no_gh_call_failed(session.gh_binary)
 
 
