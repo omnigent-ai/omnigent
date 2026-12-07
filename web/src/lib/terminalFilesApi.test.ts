@@ -81,14 +81,33 @@ describe("sendTerminalFile", () => {
 
     const sent = await sendTerminalFile("conv_1", "terminal_bash_s1", new File(["x"], "a.png"));
 
-    expect(sent).toMatchObject({ ok: false, code: "failed" });
+    // No answer says what happened, so the file may be there.
+    expect(sent).toEqual({
+      ok: false,
+      code: "failed",
+      message: expect.any(String),
+      uncertain: true,
+    });
+  });
+
+  it("answers a refusal the server gave a code as certain", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      json(409, { detail: { code: "failed", message: "No room." } }),
+    );
+
+    const sent = await sendTerminalFile("conv_1", "terminal_bash_s1", new File(["x"], "a.png"));
+
+    expect(sent).toEqual({ ok: false, code: "failed", message: "No room." });
   });
 
   it("answers failed when the network fails, and rejects when cancelled", async () => {
     vi.mocked(authenticatedFetch).mockRejectedValueOnce(new TypeError("Failed to fetch"));
-    expect(
-      await sendTerminalFile("conv_1", "terminal_bash_s1", new File(["x"], "a.png")),
-    ).toMatchObject({ ok: false, code: "failed" });
+    expect(await sendTerminalFile("conv_1", "terminal_bash_s1", new File(["x"], "a.png"))).toEqual({
+      ok: false,
+      code: "failed",
+      message: expect.any(String),
+      uncertain: true,
+    });
 
     const controller = new AbortController();
     controller.abort();

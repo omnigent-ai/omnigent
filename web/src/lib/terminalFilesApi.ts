@@ -20,6 +20,8 @@ export type TerminalFileSent =
       code: string;
       /** What to tell the user; already worded by the server where it gave one. */
       message: string;
+      /** No answer says what happened: the host may have staged it if every byte went. */
+      uncertain?: true;
     };
 
 export interface TerminalFileGuard {
@@ -31,6 +33,7 @@ const OUTDATED_SERVER = "Update the Omnigent server to add files to terminals.";
 /** What a send that failed without a reason from the server says. */
 export const TERMINAL_FILE_FAILED = "The file couldn't be added to the terminal.";
 const FAILED = TERMINAL_FILE_FAILED;
+const UNCERTAIN: TerminalFileSent = { ok: false, code: "failed", message: FAILED, uncertain: true };
 
 function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -65,7 +68,7 @@ async function refusal(res: Response): Promise<TerminalFileSent> {
   }
   // A server without the route answers a bare 404.
   if (res.status === 404) return { ok: false, code: "server_outdated", message: OUTDATED_SERVER };
-  return { ok: false, code: "failed", message: FAILED };
+  return UNCERTAIN;
 }
 
 /**
@@ -97,7 +100,8 @@ export async function sendTerminalFile(
       });
     } catch (error) {
       if (guard.signal?.aborted) throw error;
-      return { ok: false, code: "failed", message: FAILED };
+      // The bytes may have gone and only the answer been lost.
+      return UNCERTAIN;
     }
     if (res.ok) {
       let staged: unknown;
@@ -109,7 +113,7 @@ export async function sendTerminalFile(
       }
       return typeof staged === "string" && staged.startsWith("/")
         ? { ok: true, path: staged }
-        : { ok: false, code: "failed", message: FAILED };
+        : UNCERTAIN;
     }
     if (res.status !== 429 || attempt >= BUSY_RETRIES) return refusal(res);
     // The server took none of this attempt's bytes; the resend reports from zero.

@@ -154,4 +154,21 @@ describe("stageTerminalFiles across a resend and a failing sender", () => {
       staged: 1,
     });
   });
+
+  // The first file went in full and its answer was lost; the second is a definite refusal.
+  it("counts a file sent in full whose answer was lost, but not one the host refused", async () => {
+    const lost = { ok: false, code: "failed", message: "Lost.", uncertain: true } as const;
+    const lostAnswer = await stageTerminalFiles([file("a.png")], {
+      send: sender({ "a.png": lost }),
+      signal: new AbortController().signal,
+    });
+    const refused = await stageTerminalFiles([file("a.png")], {
+      send: sender({ "a.png": { ok: false, code: "failed", message: "No room." } }),
+      signal: new AbortController().signal,
+    });
+
+    expect(lostAnswer).toMatchObject({ kind: "refused", staged: 1 });
+    expect(refused).toMatchObject({ kind: "refused", staged: 0 });
+  });
+
 });

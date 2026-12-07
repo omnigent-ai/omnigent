@@ -83,7 +83,14 @@ export async function stageTerminalFiles(
       return { kind: "cancelled", staged: paths.length + (answer.ok || sentInFull ? 1 : 0) };
     }
     if (!answer.ok) {
-      return { kind: "refused", code: answer.code, message: answer.message, staged: paths.length };
+      // A failure with no answer after every byte went may still have left the file there.
+      const maybeThere = answer.uncertain === true && sentInFull ? 1 : 0;
+      return {
+        kind: "refused",
+        code: answer.code,
+        message: answer.message,
+        staged: paths.length + maybeThere,
+      };
     }
     paths.push(answer.path);
     before += file.size;
