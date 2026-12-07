@@ -2220,7 +2220,8 @@ def register_resources_routes(
                 status_code=501,
                 detail="file store not configured",
             )
-        page = file_store.list(
+        page = await asyncio.to_thread(
+            file_store.list,
             session_id=session_id,
             limit=limit,
             after=after,
@@ -2469,7 +2470,7 @@ def register_resources_routes(
                 status_code=501,
                 detail="file store not configured",
             )
-        stored = file_store.get(file_id, session_id=session_id)
+        stored = await asyncio.to_thread(file_store.get, file_id, session_id=session_id)
         if stored is None:
             raise OmnigentError(
                 "File not found",

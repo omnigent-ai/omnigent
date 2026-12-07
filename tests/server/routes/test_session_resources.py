@@ -2467,6 +2467,8 @@ async def file_client(
 @pytest.mark.asyncio
 async def test_upload_and_list_session_files(
     file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """POST + GET /resources/files round-trips through server."""
     resp = await file_client.post(
@@ -2480,11 +2482,21 @@ async def test_upload_and_list_session_files(
     assert body["session_id"] == "79b22ebd2309e48fdeb450c65611d51b"
     assert body["name"] == "report.txt"
     file_id = body["id"]
+    original_list = file_store.list
+    list_threads: list[int] = []
+
+    def record_list(**kwargs: Any) -> Any:
+        list_threads.append(threading.get_ident())
+        return original_list(**kwargs)
+
+    monkeypatch.setattr(file_store, "list", record_list)
+    event_loop_thread = threading.get_ident()
 
     list_resp = await file_client.get(
         "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
     )
     assert list_resp.status_code == 200
+    assert list_threads and all(thread_id != event_loop_thread for thread_id in list_threads)
     ids = [f["id"] for f in list_resp.json()["data"]]
     assert file_id in ids
 
@@ -2492,6 +2504,8 @@ async def test_upload_and_list_session_files(
 @pytest.mark.asyncio
 async def test_get_session_file_validates_ownership(
     file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """GET /resources/files/{id} 404s for wrong session."""
     upload = await file_client.post(
@@ -2499,11 +2513,21 @@ async def test_get_session_file_validates_ownership(
         files={"file": ("owned.txt", b"data", "text/plain")},
     )
     file_id = upload.json()["id"]
+    original_get = file_store.get
+    get_threads: list[int] = []
+
+    def record_get(*args: Any, **kwargs: Any) -> Any:
+        get_threads.append(threading.get_ident())
+        return original_get(*args, **kwargs)
+
+    monkeypatch.setattr(file_store, "get", record_get)
+    event_loop_thread = threading.get_ident()
 
     resp = await file_client.get(
         f"/v1/sessions/5d29bee4350489d66feafecfebd94a97/resources/files/{file_id}",
     )
     assert resp.status_code == 404
+    assert get_threads and all(thread_id != event_loop_thread for thread_id in get_threads)
 
 
 @pytest.mark.asyncio
