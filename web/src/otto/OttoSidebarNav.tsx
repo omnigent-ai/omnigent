@@ -16,6 +16,13 @@ import { useOttoEnabled, useOttoStatus } from "./ottoQueries";
 
 export const OTTO_PATH = "/otto";
 
+/** Whether the current route is Otto's page, under the app's mount path. */
+export function useIsOttoPage(): boolean {
+  const { pathname } = useLocation();
+  const rebasePath = useRebasePath();
+  return pathname === rebasePath(OTTO_PATH);
+}
+
 export function needsYouCountLabel(count: number): string {
   return count === 1 ? "1 item needs you" : `${count} items need you`;
 }
@@ -29,10 +36,8 @@ export function OttoSidebarNav({
 }) {
   const enabled = useOttoEnabled();
   const status = useOttoStatus();
-  const { pathname } = useLocation();
-  const rebasePath = useRebasePath();
+  const active = useIsOttoPage();
   if (!enabled) return null;
-  const active = pathname === rebasePath(OTTO_PATH);
   const count = status.data?.needsYouCount ?? 0;
   const unread = status.data?.unread === true;
   const working = status.data?.state === "working" || status.data?.state === "starting";

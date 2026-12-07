@@ -9,6 +9,7 @@ vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 // nav button) used to stay selected next to the clicked session.
 
 import type * as SessionsApiModule from "@/lib/sessionsApi";
+import type * as OttoApiModule from "@/otto/ottoApi";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -39,9 +40,14 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApiModule>()),
   getSessionSlim: vi.fn(),
 }));
+vi.mock("@/otto/ottoApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof OttoApiModule>()),
+  getOttoStatus: vi.fn(),
+}));
 
 import { useConversations } from "@/hooks/useConversations";
 import { getSessionSlim } from "@/lib/sessionsApi";
+import { getOttoStatus } from "@/otto/ottoApi";
 import { Sidebar } from "./Sidebar";
 
 const SELECTED = "bg-[var(--sidebar-active)]";
@@ -101,7 +107,7 @@ function PathProbe() {
   return null;
 }
 
-function renderAt(route: string, { hold = false } = {}) {
+function renderAt(route: string, { hold = false, otto = false } = {}) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const page = (
     <>
@@ -114,11 +120,15 @@ function renderAt(route: string, { hold = false } = {}) {
       <Route path="/c/:conversationId" element={page} />
       <Route path="/projects/:projectName" element={page} />
       <Route path="/inbox" element={page} />
+      <Route path="/otto" element={page} />
+      <Route path="/" element={page} />
     </Routes>
   );
   return render(
     <QueryClientProvider client={qc}>
-      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { project_kanban: true } }}>
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { project_kanban: true, assistant: otto } }}
+      >
         <SidebarDataProvider>
           <TooltipProvider>
             <MemoryRouter initialEntries={[route]}>
@@ -168,6 +178,16 @@ beforeEach(() => {
     ]),
   );
   vi.mocked(getSessionSlim).mockImplementation((id: string) => Promise.resolve(snapshot(id)));
+  vi.mocked(getOttoStatus).mockResolvedValue({
+    sessionId: "s_otto",
+    state: "ready",
+    offlineReason: null,
+    needsYouCount: 0,
+    unread: false,
+    unreadItemId: null,
+    unreadPreview: null,
+    firstRun: false,
+  });
 });
 
 afterEach(cleanup);
@@ -212,5 +232,28 @@ describe("only one sidebar row is selected", () => {
     await waitFor(() => expect(currentPath).toBe("/c/conv_fork"));
     expect(projectRow("Automation")).not.toHaveAttribute("aria-current");
     expect(selectedElements()).toEqual([forkRow()]);
+  });
+});
+
+describe("Otto's row and New session", () => {
+  const ottoRow = () => screen.getByTestId("otto-nav");
+  const newSessionRow = () => screen.getByTestId("new-chat-button");
+
+  it("selects only Otto on Otto's page", async () => {
+    renderAt("/otto", { otto: true });
+    await waitFor(() => expect(getOttoStatus).toHaveBeenCalled());
+    expect(ottoRow()).toHaveAttribute("aria-current", "page");
+    expect(newSessionRow()).not.toHaveClass(SELECTED);
+    expect(selectedElements()).toEqual([ottoRow()]);
+  });
+
+  it("moves the selection from New session to Otto when Otto is clicked", async () => {
+    renderAt("/", { otto: true });
+    await waitFor(() => expect(getOttoStatus).toHaveBeenCalled());
+    expect(selectedElements()).toEqual([newSessionRow()]);
+
+    fireEvent.click(ottoRow());
+    await waitFor(() => expect(currentPath).toBe("/otto"));
+    expect(selectedElements()).toEqual([ottoRow()]);
   });
 });

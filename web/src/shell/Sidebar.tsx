@@ -363,7 +363,7 @@ import {
 } from "@/lib/sidebarViewPreferences";
 import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigation";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
-import { OttoSidebarNav } from "@/otto/OttoSidebarNav";
+import { OttoSidebarNav, useIsOttoPage } from "@/otto/OttoSidebarNav";
 import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
 import { useExtensions } from "@/extensions/ExtensionProvider";
 import { extensionPathParts, resolveExtensionPageFromPath } from "@/extensions/catalog";
@@ -771,6 +771,8 @@ function useActiveNavItem(): {
   // /space (list), /space/new and /space/:spaceId.
   const isSpacePage = !isExtensionRoute && (leaf === "space" || segments.at(-2) === "space");
   const isUsagePage = !isExtensionRoute && leaf === "usage";
+  // Otto's page is its own sidebar row's, not a new session.
+  const isOttoPage = useIsOttoPage();
   // A ticket's short link, /tickets/T-412, leads to its project; it isn't a new session.
   const isTicketLink = !isExtensionRoute && segments.at(-2) === "tickets";
   const activeExtensionPageId =
@@ -788,6 +790,7 @@ function useActiveNavItem(): {
     !isWorkflowsPage &&
     !isSpacePage &&
     !isUsagePage &&
+    !isOttoPage &&
     !isTicketLink &&
     !isExtensionRoute;
   const searchParams = new URLSearchParams(location.search);
