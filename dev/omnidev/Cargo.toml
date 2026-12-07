@@ -16,7 +16,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 ratatui = "0.30"
-ansi-to-tui = "8"
+ansi-to-tui = "9"
 unicode-width = "0.2"
 notify = "8"
 notify-debouncer-full = "0.7"
