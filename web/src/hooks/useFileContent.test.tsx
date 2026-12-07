@@ -25,6 +25,7 @@ vi.mock("@/lib/nativeBridge", async (importOriginal) => ({
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { isDatabricksWorkspace } from "@/lib/host";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
+import { ApiError } from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
 import {
   canDownloadImage,
@@ -342,7 +343,13 @@ describe("downloadWorkspaceFile", () => {
       }),
     );
 
-    await expect(downloadWorkspaceFile("sess_x", "missing.txt")).rejects.toThrow("Access removed");
+    const refusal = downloadWorkspaceFile("sess_x", "missing.txt");
+    await expect(refusal).rejects.toBeInstanceOf(ApiError);
+    await expect(refusal).rejects.toMatchObject({
+      status: 403,
+      code: "forbidden",
+      message: "Access removed",
+    });
   });
 });
 
