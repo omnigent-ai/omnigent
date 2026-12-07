@@ -1578,15 +1578,21 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
         batch_writes_enabled=lambda: board.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
     )
     if first_comment == "inserted":
+        from threading import Lock
+
         reserve = board.factory.tickets.reserve_notification_batch
         inserted = False
+        insertion_lock = Lock()
 
         def insert_before_reservation(events, **options):
             nonlocal inserted
-            if not inserted and any(event.ticket_id == first["id"] for event in events):
-                # Commit after the final absent-comment read, before the creation freeze.
-                inserted = True
-                board.comment(project, first["id"], "@Coordinator please triage this new ticket")
+            with insertion_lock:
+                if not inserted and any(event.ticket_id == first["id"] for event in events):
+                    # Every reservation must wait until the injected comment has committed.
+                    board.comment(
+                        project, first["id"], "@Coordinator please triage this new ticket"
+                    )
+                    inserted = True
             return reserve(events, **options)
 
         monkeypatch.setattr(
