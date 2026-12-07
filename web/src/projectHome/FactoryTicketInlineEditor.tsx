@@ -3,6 +3,8 @@ import { PencilIcon, PlusIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { cn } from "@/lib/utils";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 
 export type TicketEditField = "title" | "description";
@@ -26,6 +28,7 @@ function cancelOnEscape(event: KeyboardEvent, busy: boolean, onCancel: () => voi
 /** Controlled presentation; the panel owns drafts, writes and explicit focus requests. */
 export function FactoryTicketTitle({
   title,
+  barPrefix,
   value,
   formId,
   inputRef,
@@ -38,6 +41,8 @@ export function FactoryTicketTitle({
   triggerRef,
 }: InlineEditProps & {
   title: string;
+  /** Desktop bar prefix; phones keep the full editable heading. */
+  barPrefix?: string;
   value: string;
   formId: string;
   inputRef?: Ref<HTMLInputElement>;
@@ -59,27 +64,52 @@ export function FactoryTicketTitle({
       />
     );
   }
-  return (
-    <h2
+  const Heading = barPrefix ? "div" : "h2";
+  const heading = (
+    <Heading
       aria-label={title}
-      className="min-w-0 flex-1 text-base leading-snug font-semibold wrap-anywhere"
+      title={barPrefix ? `${barPrefix} · ${title}` : undefined}
+      className={
+        barPrefix
+          ? "flex min-w-0 flex-1 items-baseline gap-1.5 text-sm text-muted-foreground"
+          : "min-w-0 flex-1 text-base leading-snug font-semibold wrap-anywhere"
+      }
     >
+      {barPrefix && <span className="shrink-0 whitespace-nowrap tabular-nums">{barPrefix} · </span>}
       {canEdit ? (
         <button
           ref={triggerRef}
           type="button"
           aria-label={`Edit title: ${title}`}
           disabled={busy}
-          className="group inline-flex max-w-full items-start gap-2 rounded-sm text-left outline-none hover:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+          className={cn(
+            "group inline-flex max-w-full gap-2 rounded-sm text-left outline-none hover:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+            barPrefix ? "min-w-0 items-center font-medium text-foreground" : "items-start",
+          )}
           onClick={() => onStart("title")}
         >
-          <span className="min-w-0">{title}</span>
+          <span className={cn("min-w-0", barPrefix && "truncate")}>{title}</span>
           <PencilIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
         </button>
       ) : (
-        title
+        <span className={cn(barPrefix && "min-w-0 truncate font-medium text-foreground")}>
+          {title}
+        </span>
       )}
-    </h2>
+    </Heading>
+  );
+  return barPrefix ? (
+    <>
+      <h2 className="sr-only">{title}</h2>
+      <Tooltip>
+        <TooltipTrigger asChild>{heading}</TooltipTrigger>
+        <TooltipContent>
+          {barPrefix} · {title}
+        </TooltipContent>
+      </Tooltip>
+    </>
+  ) : (
+    heading
   );
 }
 

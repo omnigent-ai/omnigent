@@ -35,6 +35,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { canReturnFocusTo } from "@/lib/focusReturn";
@@ -141,6 +142,7 @@ export function FactoryTicketPanel({
   }, [activityPaused, client, projectId, ticketId]);
   const editor = useTicketEditor(projectId, ticketId, canEdit && !activityPaused);
   const viewerId = useViewerId();
+  const phone = useIsMobileViewport();
   const identities = useFactoryIdentities(projectId);
   const assigneeLabelId = useId();
   const labelWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
@@ -404,6 +406,16 @@ export function FactoryTicketPanel({
       titleContent={
         <FactoryTicketTitle
           title={ticket.title}
+          barPrefix={
+            phone
+              ? undefined
+              : [
+                  ticket.number != null ? `T-${ticket.number}` : null,
+                  stage?.name ?? ticket.stage_id,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+          }
           value={title}
           formId={formId}
           inputRef={editor.titleInputRef}
