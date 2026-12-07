@@ -4865,6 +4865,7 @@ def test_augment_claude_args_preaccepts_only_resolvable_settings_bypass(
         '{"permissions":{"disableBypassPermissionsMode":"disable"}}',
         '{"env":{"CLAUDE_CODE_SAFE_MODE":"1"}}',
         '{"policyHelper":"/example/policy-helper"}',
+        '{"policyHelpers":{"default":{"permissions":{"defaultMode":"plan"}}}}',
     ],
 )
 def test_bypass_settings_do_not_guess_with_broken_or_disabling_policy(

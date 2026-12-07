@@ -3379,7 +3379,7 @@ def _preaccept_settings_bypass(
             settings_env.get("CLAUDE_CODE_SAFE_MODE", "")
         ).lower() in {"1", "true", "yes", "on"}:
             return False
-        if payload.get("policyHelper"):
+        if payload.get("policyHelper") or payload.get("policyHelpers"):
             return False
         permissions = payload.get("permissions", {})
         if not isinstance(permissions, dict):
