@@ -199,13 +199,17 @@ export function FactoryProjectKpiValues({
   projectId,
   embedded = false,
   active = true,
+  window,
 }: {
   projectId: string;
   embedded?: boolean;
   active?: boolean;
+  window?: { days: number; onChange: (days: number) => void };
 }) {
   const [open, setOpen] = useState(false);
-  const [days, setDays] = useState(7);
+  const [localDays, setLocalDays] = useState(7);
+  const days = window?.days ?? localDays;
+  const setDays = window?.onChange ?? setLocalDays;
   const client = useQueryClient();
   const refusalKey = factoryKeys.kpiValuesRefusal(projectId);
   type Refusal = "denied" | "history" | null;
@@ -269,18 +273,27 @@ export function FactoryProjectKpiValues({
   const content = (
     <>
       <div className="flex flex-wrap items-center gap-2">
-        <label htmlFor={`kpi-days-${projectId}`} className="text-sm">
-          Window
-        </label>
-        <select
-          id={`kpi-days-${projectId}`}
-          value={days}
-          onChange={(event) => setDays(Number(event.target.value))}
-          className="h-8 rounded-md border border-border/60 bg-background px-2 text-sm shadow-xs"
-        >
-          <option value={7}>Last 7 completed days</option>
-          <option value={30}>Last 30 completed days</option>
-        </select>
+        {!window && (
+          <>
+            <label htmlFor={`kpi-days-${projectId}`} className="text-sm">
+              Window
+            </label>
+            <select
+              id={`kpi-days-${projectId}`}
+              value={days}
+              onChange={(event) => setDays(Number(event.target.value))}
+              className="h-8 rounded-md border border-border/60 bg-background px-2 text-sm shadow-xs"
+            >
+              <option value={7}>Last 7 completed days</option>
+              <option value={30}>Last 30 completed days</option>
+            </select>
+          </>
+        )}
+        {window && (
+          <p className="text-xs text-muted-foreground">
+            Last {days} days, through yesterday (UTC).
+          </p>
+        )}
         <Button
           variant="ghost"
           size="sm"
