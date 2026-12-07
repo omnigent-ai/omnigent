@@ -134,9 +134,14 @@ describe("useTerminalPaneHotkeys", () => {
     expect(actions.splitPane).toHaveBeenCalledExactlyOnceWith("b", "columns");
   });
 
-  it.each([false, true])(
-    "routes body-focus split keys after a sidebar input loses focus (input removed: %s)",
-    async (removed) => {
+  it.each([
+    { removed: false, pointer: "none", destination: "main" },
+    { removed: true, pointer: "none", destination: "sidebar" },
+    { removed: true, pointer: "chat", destination: "main" },
+    { removed: true, pointer: "sidebar", destination: "sidebar" },
+  ] as const)(
+    "routes body-focus split keys (input removed: $removed, pointer: $pointer)",
+    async ({ removed, pointer, destination }) => {
       let main: ReturnType<typeof setup>;
       let sidebar: ReturnType<typeof setup>;
       const actionsFor = (view: () => ReturnType<typeof setup>, newKey: string): PaneCommands => ({
@@ -172,13 +177,23 @@ describe("useTerminalPaneHotkeys", () => {
         sidebar.target.update(() => undefined);
         sidebar.byTestId("terminal-a").focus();
       });
-      // TerminalView replaces xterm's children during a reattach. Keep the pane, remove its input.
+      // A reattach replaces the input without focusing its replacement.
       await act(async () => {
         const input = sidebar.byTestId("terminal-a");
-        if (removed) input.remove();
+        if (removed) input.replaceWith(input.cloneNode(true));
         else input.blur();
       });
       expect(document.activeElement).toBe(document.body);
+      if (pointer !== "none") {
+        const text = document.createElement("span");
+        text.textContent = "Chat text";
+        main.byTestId("composer").parentElement!.appendChild(text);
+        act(() => {
+          const target = pointer === "chat" ? text : sidebar.panes;
+          target.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+        });
+        expect(document.activeElement).toBe(document.body);
+      }
       act(() => {
         document.body.dispatchEvent(
           new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...SPLIT_RIGHT }),
@@ -188,8 +203,10 @@ describe("useTerminalPaneHotkeys", () => {
         layout: { axis: "columns", ratio: 0.5, children: ["a", key] },
         focusedKey: key,
       });
-      expect(main.read()).toEqual(removed ? undefined : expected("main-new"));
-      expect(sidebar.read()).toEqual(removed ? expected("sidebar-new") : undefined);
+      expect(main.read()).toEqual(destination === "main" ? expected("main-new") : undefined);
+      expect(sidebar.read()).toEqual(
+        destination === "sidebar" ? expected("sidebar-new") : undefined,
+      );
     },
   );
 

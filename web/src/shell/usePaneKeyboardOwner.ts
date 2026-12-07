@@ -25,9 +25,17 @@ export function usePaneKeyboardOwner(hostRef: RefObject<HTMLElement | null>): ()
         if (left.isConnected && document.activeElement === document.body) owner.current = null;
       });
     };
+    // An outside click also releases a pane whose removed input left focus on body.
+    const onPointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Node) || !hostRef.current?.contains(event.target)) {
+        owner.current = null;
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("focusin", onFocusIn, true);
     document.addEventListener("focusout", onFocusOut, true);
     return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("focusin", onFocusIn, true);
       document.removeEventListener("focusout", onFocusOut, true);
     };
