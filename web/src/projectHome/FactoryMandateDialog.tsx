@@ -71,7 +71,11 @@ export function FactoryMandateDialog({
       onClose();
     },
   });
-  let content = <Spinner className="size-5 text-muted-foreground" aria-label="Loading mandate" />;
+  let content = (
+    <div className="flex min-h-48 items-center justify-center">
+      <Spinner className="size-5 text-muted-foreground" aria-label="Loading mandate" />
+    </div>
+  );
   if (loaded !== null) {
     content = (
       <MandateForm
@@ -104,16 +108,14 @@ export function FactoryMandateDialog({
         <DialogHeader>
           <DialogTitle>Mandate</DialogTitle>
           <DialogDescription>
-            {loaded !== null && !loaded.canEdit && (
-              <span className="mb-1 block font-medium" data-testid="factory-mandate-read-only">
-                Only a Manager or the project owner changes the mandate.{" "}
-              </span>
-            )}
-            What <span className="font-medium">{projectName}</span> is for. Every agent session in
-            it follows the mandate, the Lead included. It takes precedence over conflicting
-            repository instructions such as CLAUDE.md, but never over safety rules or approval
-            prompts. Running sessions keep the previous mandate until they’re restarted.
+            Every agent session in <span className="font-medium">{projectName}</span> follows the
+            mandate, the Lead included. Running sessions pick up changes when they restart.
           </DialogDescription>
+          {loaded !== null && !loaded.canEdit && (
+            <p className="text-sm text-muted-foreground" data-testid="factory-mandate-read-only">
+              Only a Manager or the project owner changes the mandate.
+            </p>
+          )}
         </DialogHeader>
         {content}
       </DialogContent>
@@ -137,10 +139,8 @@ function MandateForm({
   onClose: () => void;
 }) {
   const [draft, setDraft] = useState(initial);
-  // An existing mandate opens rendered for reading; a blank one opens ready to write.
-  const [mode, setMode] = useState<"preview" | "edit">(
-    canEdit && !initial.trim() ? "edit" : "preview",
-  );
+  // Editors open on Write, as the app's other Markdown editors do; others read it rendered.
+  const [mode, setMode] = useState<"write" | "preview">(canEdit ? "write" : "preview");
   const bytes = encoder.encode(draft).length;
   const tooLarge = bytes > MANDATE_MAX_BYTES;
   const large = !tooLarge && bytes > MANDATE_LARGE_BYTES;
@@ -151,14 +151,14 @@ function MandateForm({
   return (
     <form onSubmit={submit} className="flex flex-col gap-2">
       {canEdit && (
-        <Tabs value={mode} onValueChange={(value) => setMode(value as "preview" | "edit")}>
+        <Tabs value={mode} onValueChange={(value) => setMode(value as "write" | "preview")}>
           <TabsList aria-label="Mandate view">
+            <TabsTrigger value="write">Write</TabsTrigger>
             <TabsTrigger value="preview">Preview</TabsTrigger>
-            <TabsTrigger value="edit">Edit</TabsTrigger>
           </TabsList>
         </Tabs>
       )}
-      {mode === "edit" && canEdit ? (
+      {mode === "write" && canEdit ? (
         <Textarea
           aria-label="Mandate"
           value={draft}
@@ -177,6 +177,7 @@ function MandateForm({
           {draft.trim() ? (
             <FilePathAwareMessageResponse
               mode="static"
+              breaks
               literalHtml
               className={MANDATE_PREVIEW_CLASS}
             >
@@ -184,12 +185,13 @@ function MandateForm({
             </FilePathAwareMessageResponse>
           ) : (
             <p className="text-sm text-muted-foreground">
-              {canEdit ? "No mandate yet. Choose Edit to write one." : "No mandate yet."}
+              {canEdit ? "No mandate yet. Choose Write to add one." : "No mandate yet."}
             </p>
           )}
         </div>
       )}
-      {canEdit && (
+      {/* Only a long mandate shows its size: over the limit, Save can't send it. */}
+      {canEdit && (tooLarge || (large && mode === "write")) && (
         <p
           className={tooLarge ? "text-sm text-destructive" : "text-sm text-muted-foreground"}
           data-testid="factory-mandate-size"

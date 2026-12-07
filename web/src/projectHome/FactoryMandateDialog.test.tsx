@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -49,10 +49,13 @@ function serve({
   mandate,
   level,
   refuseSave = false,
+  saveGate,
 }: {
   mandate: string;
   level: number;
   refuseSave?: boolean;
+  /** Holds the save's response until it settles. */
+  saveGate?: Promise<void>;
 }) {
   const state = { mandate, recorded: [] as Recorded[] };
   const settings = () => ({
@@ -77,6 +80,7 @@ function serve({
       } else if (url.pathname === `${PROJECT}/factory`) {
         reply = [200, settings()];
       } else if (url.pathname === `${PROJECT}/factory/settings` && method === "PATCH") {
+        await saveGate;
         if (refuseSave) reply = [403, { error: { code: "forbidden", message: "Mandate refused" } }];
         else {
           state.mandate = (body as { mandate: string }).mandate;
@@ -116,12 +120,16 @@ async function openMenu() {
   );
 }
 
-async function openMandate(item: "Edit mandate" | "View mandate") {
+/** Opens the mandate as an editor, who starts on Write. */
+async function openMandateEditor() {
   await openMenu();
-  fireEvent.click(await screen.findByRole("menuitem", { name: item }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Edit mandate" }));
   const dialog = await screen.findByRole("dialog", { name: "Mandate" });
-  await within(dialog).findByRole("region", { name: "Mandate preview" });
-  return dialog;
+  return { dialog, field: await within(dialog).findByRole("textbox", { name: "Mandate" }) };
+}
+
+function chooseTab(dialog: HTMLElement, name: "Write" | "Preview") {
+  fireEvent.mouseDown(within(dialog).getByRole("tab", { name }), { button: 0 });
 }
 
 const writes = (recorded: Recorded[]) => recorded.filter((request) => request.method !== "GET");
@@ -140,16 +148,23 @@ describe("Factory mandate dialog", () => {
     ownership.owned = owned;
     const server = serve({ mandate: "Keep payments **safe**.", level: LEVEL_MANAGE });
     renderHeader();
-    let dialog = await openMandate("Edit mandate");
+    const { dialog, field: opened } = await openMandateEditor();
 
-    const preview = within(dialog).getByRole("region", { name: "Mandate preview" });
+    expect(within(dialog).getByRole("tab", { name: "Write" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(opened).toHaveValue("Keep payments **safe**.");
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    // A short mandate shows no size.
+    expect(within(dialog).queryByTestId("factory-mandate-size")).toBeNull();
+    chooseTab(dialog, "Preview");
+    const preview = await within(dialog).findByRole("region", { name: "Mandate preview" });
     expect(
       within(preview).getByText("safe", { selector: '[data-streamdown="strong"]' }),
     ).toBeVisible();
-    fireEvent.mouseDown(within(dialog).getByRole("tab", { name: "Edit" }), { button: 0 });
+    chooseTab(dialog, "Write");
     const field = await within(dialog).findByRole("textbox", { name: "Mandate" });
-    expect(field).toHaveValue("Keep payments **safe**.");
-    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
     fireEvent.change(field, { target: { value: "Keep payments safe and fast." } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
 
@@ -161,10 +176,8 @@ describe("Factory mandate dialog", () => {
         body: { mandate: "Keep payments safe and fast." },
       },
     ]);
-    dialog = await openMandate("Edit mandate");
-    expect(within(dialog).getByRole("region", { name: "Mandate preview" })).toHaveTextContent(
-      "Keep payments safe and fast.",
-    );
+    const reopened = await openMandateEditor();
+    expect(reopened.field).toHaveValue("Keep payments safe and fast.");
   });
 
   it.each([
@@ -199,36 +212,39 @@ describe("Factory mandate dialog", () => {
     expect(writes(server.recorded)).toEqual([]);
   });
 
-  it("keeps the draft and the dialog open when the server refuses the save", async () => {
-    const server = serve({ mandate: "", level: LEVEL_MANAGE, refuseSave: true });
+  it("locks the draft while saving, then keeps it when the server refuses", async () => {
+    let finishSave = () => {};
+    const saveGate = new Promise<void>((resolve) => {
+      finishSave = resolve;
+    });
+    const server = serve({ mandate: "", level: LEVEL_MANAGE, refuseSave: true, saveGate });
     renderHeader();
-    await openMenu();
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit mandate" }));
-    const dialog = await screen.findByRole("dialog", { name: "Mandate" });
-
-    // A blank mandate opens ready to write.
-    const field = await within(dialog).findByRole("textbox", { name: "Mandate" });
+    const { dialog, field } = await openMandateEditor();
     fireEvent.change(field, { target: { value: "Ship small changes." } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    // While the save is pending, the draft and Cancel are locked and Escape keeps the dialog.
+    await waitFor(() => expect(writes(server.recorded)).toHaveLength(1));
+    expect(field).toHaveAttribute("readonly");
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: "Mandate" })).toBe(dialog);
+    await act(async () => finishSave());
 
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
       "You can't do this: Mandate refused",
     );
-    expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toHaveValue(
-      "Ship small changes.",
-    );
+    expect(field).toHaveValue("Ship small changes.");
+    expect(field).not.toHaveAttribute("readonly");
     expect(writes(server.recorded)).toHaveLength(1);
   });
 
   it("won't save a mandate over the server's size limit", async () => {
     const server = serve({ mandate: "", level: LEVEL_MANAGE });
     renderHeader();
-    await openMenu();
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit mandate" }));
-    const dialog = await screen.findByRole("dialog", { name: "Mandate" });
+    const { dialog, field } = await openMandateEditor();
 
     // Each "é" takes two UTF-8 bytes, so half the limit in characters is just over it.
-    const field = await within(dialog).findByRole("textbox", { name: "Mandate" });
     fireEvent.change(field, { target: { value: "é".repeat(MANDATE_MAX_BYTES / 2 + 1) } });
     expect(within(dialog).getByTestId("factory-mandate-size")).toHaveTextContent(
       `${(MANDATE_MAX_BYTES + 2).toLocaleString()} / ${MANDATE_MAX_BYTES.toLocaleString()} bytes`,
