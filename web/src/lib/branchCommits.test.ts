@@ -109,6 +109,7 @@ describe("fetchBranchCommits", () => {
     }));
     await expect(fetchBranchCommits(SESSION)).resolves.toMatchObject({
       workingCopy: { capturedAtMs: 1_700_000_000_000 },
+      capturingWorkingCopy: false,
     });
     answering(() => ({
       base: BASE,
@@ -116,7 +117,11 @@ describe("fetchBranchCommits", () => {
       truncated: false,
       workingCopy: { commit: "", capturedAtUnix: 1_700_000_000n, capturing: true, skippedFiles: 0 },
     }));
-    await expect(fetchBranchCommits(SESSION)).resolves.toMatchObject({ workingCopy: null });
+    // Clean so far, with a capture running: no row, but the list knows to ask again.
+    await expect(fetchBranchCommits(SESSION)).resolves.toMatchObject({
+      workingCopy: null,
+      capturingWorkingCopy: true,
+    });
   });
 
   it("asks for the range it's given", async () => {

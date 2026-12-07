@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import os
 import shutil
@@ -330,33 +331,6 @@ async def test_requests_never_wait_and_a_later_one_sees_the_snapshot(
     assert later is not None and later.commit is not None
 
 
-async def test_a_snapshot_whose_objects_went_missing_is_captured_again(
-    stores: SnapshotStores, tmp_path: Path
-) -> None:
-    root = _repository(tmp_path / "repo")
-    (root / "a.txt").write_text("edited\n")
-    checkout = await GitRepository.discover(root, Deadline(10))
-    assert checkout is not None
-    snapshots = WorkingCopySnapshots(stores)
-    snapshots.latest(checkout, root)
-    await poll_until_async(lambda: not snapshots.capturing(checkout), timeout_s=30)
-
-    first = snapshots.published(checkout)
-    (root / "a.txt").write_text("edited again\n")
-
-    snapshots.mark_stale(checkout)
-    snapshots.latest(checkout, root)
-
-    assert snapshots.capturing(checkout)
-    await poll_until_async(lambda: not snapshots.capturing(checkout), timeout_s=30)
-    republished = snapshots.published(checkout)
-    assert first is not None and republished is not None
-    assert republished.commit not in (None, first.commit)
-    store = await snapshots.store_for(checkout)
-    assert store is not None
-    assert await _published_ref(snapshots, checkout) == republished.commit
-
-
 async def _settled(snapshots: WorkingCopySnapshots, checkout: GitRepository, root: Path) -> None:
     """Ask for the snapshot and wait for the capture that starts."""
     snapshots.latest(checkout, root)
@@ -370,48 +344,40 @@ async def _published_ref(snapshots: WorkingCopySnapshots, checkout: GitRepositor
     return ref.decode().strip()
 
 
-async def test_a_store_made_again_after_it_changed_publishes_the_next_snapshot(
-    stores: SnapshotStores, tmp_path: Path
+def _rewrite_config(stores: SnapshotStores, checkout: GitRepository, _monkeypatch: object) -> None:
+    with (stores.path_for(checkout.top_level) / "config").open("a") as config:
+        config.write("[core]\n\tfsmonitor = true\n")
+
+
+def _exceed_object_cap(
+    _stores: object, _checkout: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(snapshot_store, "MAX_STORE_OBJECT_BYTES", 0)
+
+
+@pytest.mark.parametrize(
+    "remake", [_rewrite_config, _exceed_object_cap], ids=["config changed", "past its object cap"]
+)
+async def test_a_store_made_again_publishes_the_next_snapshot(
+    stores: SnapshotStores,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    remake: Callable[[SnapshotStores, GitRepository, pytest.MonkeyPatch], None],
 ) -> None:
     root = _repository(tmp_path / "repo")
     (root / "a.txt").write_text("edited\n")
     checkout = await GitRepository.discover(root, Deadline(10))
     assert checkout is not None
-    clock = [1000.0]
-    snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
+    snapshots = WorkingCopySnapshots(stores, clock=lambda: 1000.0)
     await _settled(snapshots, checkout, root)
     first = snapshots.published(checkout)
     assert first is not None and first.commit is not None
-    store_path = stores.path_for(checkout.top_level)
-    with (store_path / "config").open("a") as config:
-        config.write("[core]\n\tfsmonitor = true\n")
 
-    assert await snapshots.store_for(checkout) is None  # nothing is read from the changed store
+    remake(stores, checkout, monkeypatch)
+    if remake is _rewrite_config:
+        assert await snapshots.store_for(checkout) is None  # nothing read from a changed store
     (root / "a.txt").write_text("edited again\n")
-    await _settled(snapshots, checkout, root)
-
-    second = snapshots.published(checkout)
-    assert second is not None and second.commit not in (None, first.commit)
-    assert snapshots._checkouts[checkout.top_level].failures == 0
-    assert await _published_ref(snapshots, checkout) == second.commit
-
-
-async def test_a_store_made_again_past_its_object_cap_publishes_the_next_snapshot(
-    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = _repository(tmp_path / "repo")
-    (root / "a.txt").write_text("edited\n")
-    checkout = await GitRepository.discover(root, Deadline(10))
-    assert checkout is not None
-    clock = [1000.0]
-    snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
-    await _settled(snapshots, checkout, root)
-    first = snapshots.published(checkout)
-    assert first is not None
-    monkeypatch.setattr(snapshot_store, "MAX_STORE_OBJECT_BYTES", 0)
-    (root / "a.txt").write_text("edited again\n")
-    snapshots.mark_stale(checkout)  # due now; the store is made again by the cap
-
+    snapshots.mark_stale(checkout)
     await _settled(snapshots, checkout, root)
 
     second = snapshots.published(checkout)
@@ -905,6 +871,30 @@ async def test_a_sha256_checkout_is_captured_in_a_store_of_the_same_format(
     assert set(await _tree(store, commit)) == {"a.txt", "new.txt"}
 
 
+async def _backdated(store: GitRepository, checkout: GitRepository, commit: str) -> str:
+    """The same tree and parent as ``commit``, committed at a fixed time long ago."""
+    tree = (await store.run(["rev-parse", f"{commit}^{{tree}}"], deadline=Deadline(10))).decode()
+    parent = (await store.run(["rev-parse", f"{commit}^"], deadline=Deadline(10))).decode()
+    made = subprocess.run(
+        ["git", "commit-tree", tree.strip(), "-p", parent.strip(), "-m", "Uncommitted changes"],
+        env={
+            **os.environ,
+            "GIT_DIR": str(store.git_directory),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(checkout.common_directory / "objects"),
+            "GIT_AUTHOR_NAME": "Earlier",
+            "GIT_AUTHOR_EMAIL": "earlier@example.com",
+            "GIT_COMMITTER_NAME": "Earlier",
+            "GIT_COMMITTER_EMAIL": "earlier@example.com",
+            "GIT_AUTHOR_DATE": "2001-01-01T00:00:00Z",
+            "GIT_COMMITTER_DATE": "2001-01-01T00:00:00Z",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return made.stdout.strip()
+
+
 async def test_a_capture_with_nothing_changed_keeps_the_same_commit(
     stores: SnapshotStores, tmp_path: Path
 ) -> None:
@@ -914,8 +904,13 @@ async def test_a_capture_with_nothing_changed_keeps_the_same_commit(
     assert checkout is not None
     snapshots = WorkingCopySnapshots(stores)
     await _settled(snapshots, checkout, root)
-    first = snapshots.published(checkout)
-    await asyncio.sleep(1.1)  # a commit made a second later has another name
+    captured = snapshots.published(checkout)
+    store = await snapshots.store_for(checkout)
+    assert captured is not None and captured.commit is not None and store is not None
+    # A commit no new capture could make again, so keeping it can only be reuse.
+    earlier = await _backdated(store, checkout, captured.commit)
+    state = snapshots._checkouts[checkout.top_level]
+    state.snapshot = dataclasses.replace(captured, commit=earlier)
 
     snapshots.mark_stale(checkout)
     await _settled(snapshots, checkout, root)
@@ -925,7 +920,9 @@ async def test_a_capture_with_nothing_changed_keeps_the_same_commit(
     await _settled(snapshots, checkout, root)
     changed = snapshots.published(checkout)
 
-    assert first is not None and unchanged is not None and changed is not None
+    assert unchanged is not None and changed is not None
     # The same commit, so a listing made from it, and its comparison, stay current.
-    assert unchanged.commit == first.commit and unchanged.captured_at >= first.captured_at
-    assert changed.commit not in (None, first.commit)
+    assert unchanged.commit == earlier
+    # A real change is captured and published again, after a recapture asked for it.
+    assert changed.commit not in (None, earlier, captured.commit)
+    assert await _published_ref(snapshots, checkout) == changed.commit

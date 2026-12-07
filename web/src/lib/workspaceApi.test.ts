@@ -49,6 +49,8 @@ import {
   resolveWorkingCopyBaseViaWorkspaceApi,
   searchFilesViaWorkspaceApi,
   searchTextViaWorkspaceApi,
+  servesWorkingCopySnapshotsViaWorkspaceApi,
+  WORKING_COPY_SNAPSHOT_FEATURE,
 } from "./workspaceApi";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
@@ -1474,6 +1476,28 @@ describe("Git comparisons through the workspace API", () => {
     expect(fromSnapshot).toEqual([true]);
     expect(base).toMatchObject({ path: "src/a.ts", encoding: "utf-8", content: "hi", bytes: 2 });
   });
+
+  it.each([
+    ["advertises", [WORKING_COPY_SNAPSHOT_FEATURE], true],
+    ["doesn't advertise", [], false],
+  ])(
+    "says whether a host keeps snapshots when it %s them, without listing anything",
+    async (_case, features, keeps) => {
+      enable("workspace_api_server_access");
+      serveMethods({
+        GetCapabilities: () =>
+          new Response(capabilitiesBody("ListWorkingCopyChanges", ...features), {
+            headers: PROTO_HEADERS,
+          }),
+      });
+
+      await expect(
+        servesWorkingCopySnapshotsViaWorkspaceApi(`s-snapshots-${String(keeps)}`),
+      ).resolves.toBe(keeps);
+      // Only the capability check: the probe never asks the host to list the working copy.
+      expect(methodCalls("ListWorkingCopyChanges")).toHaveLength(0);
+    },
+  );
 
   it("asks for a named head's commits only of a host that lists one", async () => {
     enable("workspace_api_server_access");
