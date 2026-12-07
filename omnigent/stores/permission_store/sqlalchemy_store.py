@@ -1056,6 +1056,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
             row = session.get(SqlUser, (current_workspace_id(), user_id))
             return _to_account(row) if row is not None and row.deleted_at is None else None
 
+    def validate_account_authority(self, user_id: str | None) -> None:
+        """Validate the captured actor under the same account lock as grant writes."""
+        run_write_transaction(
+            self._session_immediate,
+            "validate_account_authority",
+            lambda session: require_active_account(session, user_id),
+        )
+
     def deleted_accounts(self, user_ids: Sequence[str]) -> set[str]:
         """Return the given IDs a deleted account's key matches. See base class.
 

@@ -10,6 +10,7 @@ import {
   type SetStateAction,
 } from "react";
 import { useDraggable } from "@dnd-kit/core";
+import { MessageSquareIcon } from "lucide-react";
 import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
@@ -32,6 +33,7 @@ export interface TicketCardsProps {
   emptyLabel: string;
   /** An action shown with the empty state, such as filing in the first stage. */
   emptyAction?: ReactNode;
+  desktopPresentation?: boolean;
 }
 
 interface TicketRelation {
@@ -89,6 +91,7 @@ export function TicketCards({
   selectedTicketId,
   emptyLabel,
   emptyAction,
+  desktopPresentation = false,
 }: TicketCardsProps) {
   const sharedRelations = useContext(TicketCardRelationsContext);
   const [localHovered, setLocalHovered] = useState<TicketRelation | null>(null);
@@ -115,6 +118,7 @@ export function TicketCards({
           ticket,
           unread: unread.includes(ticket.id),
           cancelled,
+          desktopPresentation,
           selected: ticket.id === selectedTicketId,
           related:
             activeRelation !== null &&
@@ -184,6 +188,7 @@ export interface TicketCardProps {
     "ref" | "href" | "onMouseEnter" | "onMouseLeave" | "onFocus" | "onBlur"
   >;
   dragging?: boolean;
+  desktopPresentation?: boolean;
 }
 
 /** A compact board card using only data already included in the ticket list response. */
@@ -198,6 +203,7 @@ export function TicketCard({
   linkRef,
   linkProps,
   dragging = false,
+  desktopPresentation = false,
 }: TicketCardProps) {
   useEffect(() => {
     onHover?.(refreshing(ticket));
@@ -225,7 +231,7 @@ export function TicketCard({
       onFocus={() => onFocus?.(relationOf(ticket))}
       onBlur={() => onFocus?.(releasing(ticket.id))}
       className={cn(
-        "flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs outline-none transition-colors",
+        "group/ticket-card flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs outline-none transition-colors",
         "hover:border-primary/60 hover:bg-primary/5 hover:ring-2 hover:ring-primary/15",
         "focus-visible:border-primary/60 focus-visible:bg-primary/5 focus-visible:ring-2 focus-visible:ring-ring",
         related && "border-muted-foreground/50 bg-muted/30",
@@ -237,7 +243,7 @@ export function TicketCard({
       <span className="flex items-start gap-2">
         <span
           className={cn(
-            "line-clamp-2 min-w-0 flex-1 font-medium break-words",
+            "line-clamp-2 min-w-0 flex-1 font-medium leading-snug break-words",
             unread && "font-semibold",
             cancelled && "line-through decoration-muted-foreground/60",
           )}
@@ -252,14 +258,21 @@ export function TicketCard({
         )}
       </span>
       {ticket.labels.length > 0 && (
-        <TicketLabelChips labels={ticket.labels} ask={undefined} viewerId={null} />
+        <TicketLabelChips
+          labels={ticket.labels}
+          ask={undefined}
+          viewerId={null}
+          compact={desktopPresentation}
+        />
       )}
       {ticket.latest_update && (
         <span className="line-clamp-1 text-sm text-muted-foreground">{ticket.latest_update}</span>
       )}
       <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
-          <SessionUpdatedLabel updatedAt={ticket.updated_at} />
+          <span className="shrink-0 whitespace-nowrap">
+            <SessionUpdatedLabel updatedAt={ticket.updated_at} />
+          </span>
           {ticket.requested_by && (
             <span
               className="flex min-w-0 items-center gap-1"
@@ -275,8 +288,21 @@ export function TicketCard({
           )}
         </span>
         {ticket.comment_count > 0 && (
-          <span className="shrink-0">
-            {ticket.comment_count} {ticket.comment_count === 1 ? "comment" : "comments"}
+          <span
+            className="flex shrink-0 items-center gap-1 tabular-nums"
+            title={`${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`}
+          >
+            {desktopPresentation ? (
+              <>
+                <MessageSquareIcon aria-hidden className="size-3.5" />
+                <span aria-hidden>{ticket.comment_count}</span>
+                <span className="sr-only">
+                  {`${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`}
+                </span>
+              </>
+            ) : (
+              `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`
+            )}
           </span>
         )}
       </span>

@@ -206,12 +206,19 @@ the header menu), and each place is a separate entry point.
   **Cancel** to discard inline edits and keep the comment draft. Inline edits
   resume after closing/reopening the ticket,
   and a pending save stays disabled through a remount. Expansion preserves input
-  and focus. Activity names each entry's role or person, says what changed, tags
+  and focus. On desktop, drag **Resize ticket panel** or use its Left/Right keys
+  (20px steps), Home (minimum), or End (maximum) to adjust the board/ticket split.
+  The width is remembered independently of session panels, clamped to leave
+  board space, and restored after Expand/Restore or a temporary viewport squeeze.
+  Resizing retains mounted drafts and scroll; phones keep the full-width ticket.
+  Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
   long ones, and folds runs of agent notes until opened or linked to. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
-  role), Ctrl+Enter or Cmd+Enter posts it (and, in the New ticket description,
-  files the ticket), and the question's **Reply in your own words** goes to it. Unsent
+  role) and follows the normal composer send-key setting: Enter posts by default,
+  Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
+  Mobile Enter adds a line. Ctrl/Cmd+Enter in the New ticket description still
+  files the ticket, and the question's **Reply in your own words** goes to the comment box. Unsent
   comments and new tickets stay as drafts in this browser window for the
   signed-in person, and a ticket's or project's go once
   the viewer is refused it. Viewers can read; Editors and Managers can create,
@@ -231,6 +238,13 @@ the header menu), and each place is a separate entry point.
   read it. Disabled beta and older servers without beta availability show no
   spend control.
   The board’s **Team** button opens the mandate, roles and role-session controls.
+  Under **Reviews changes**, the project owner can use **Add reviewer** and each
+  role's **Remove** button to keep an ordered list of up to five reviewers.
+  Any selected reviewer can approve changes; tickets entering review go to the
+  first listed role. Additional reviewers must be roles created by a person.
+  Removing one preserves the remaining order; removing all leaves review to the
+  project owner. Shared callers can read the selection but cannot change it.
+  Older servers offer a single-reviewer selector instead.
   A beta-enabled project also offers **Summary → Insights**: a read-only view of
   recorded ticket, session, message, role and board activity over seven UTC days.
   It identifies incomplete collections and read limits. Opening it loads the

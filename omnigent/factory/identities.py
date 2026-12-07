@@ -169,7 +169,13 @@ def list_identities(
     return {
         "object": "list",
         "data": [
-            identity_view(item, settings, router_id, owner=caller.is_owner) for item in page.items
+            identity_view(
+                item,
+                settings,
+                router_id,
+                owner=caller.is_owner,
+            )
+            for item in page.items
         ],
         "next_cursor": page.next_cursor,
         "router_identity_id": api_identity_id(router_id) if router_id else None,

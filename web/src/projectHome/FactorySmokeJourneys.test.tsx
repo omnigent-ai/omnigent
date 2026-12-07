@@ -16,9 +16,11 @@ import {
   type Ticket,
   type TicketEdit,
   type TicketEvent,
+  type TicketPullRequestRead,
 } from "@/lib/factoryApi";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
+import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { FactoryOptInField } from "./FactoryOptInField";
 import { FactoryShareButton } from "./FactoryShareDialog";
@@ -122,11 +124,14 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     stages: structuredClone(STAGES),
     events: [comment(0, "Initial report")],
     outputs: [] as { url: string }[],
+    statuses: null as TicketPullRequestRead[] | null,
     shares: [] as FactoryShare[],
     links: [] as SlackLink[],
     seen: -1,
     refuseEdit: false,
     editGate: null as Promise<void> | null,
+    commentGate: null as Promise<void> | null,
+    refuseComment: false,
     requests: [] as string[],
   };
   const settings = () => ({
@@ -227,6 +232,8 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
       );
     }
     if (path === `${TICKET}/comments` && method === "POST") {
+      if (state.commentGate) await state.commentGate;
+      if (state.refuseComment) return json({ detail: "Comment unavailable" }, 503);
       const entry = comment(state.events.length, body.text);
       state.events.push(entry);
       state.ticket.last_position = entry.position;
@@ -241,14 +248,15 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     if (path === `${TICKET}/pull-requests/status`)
       return json(
         page(
-          state.outputs.map(({ url }) => ({
-            url,
-            state: "OPEN",
-            is_draft: false,
-            merge_state_status: null,
-            checks_supported: true,
-            checks: { failing: 0, pending: 0, total: 1, partial: false },
-          })),
+          state.statuses ??
+            state.outputs.map(({ url }) => ({
+              url,
+              state: "OPEN" as const,
+              is_draft: false,
+              merge_state_status: null,
+              checks_supported: true,
+              checks: { failing: 0, pending: 0, total: 1, partial: false },
+            })),
         ),
       );
     if (
@@ -380,6 +388,7 @@ afterEach(() => {
   setOmnigentHostConfig({});
   clients.splice(0).forEach((client) => client.clear());
   clearFactoryDraftsForTests();
+  localStorage.removeItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY);
   vi.unstubAllGlobals();
   expect(unhandled).toEqual([]);
 });
@@ -447,7 +456,7 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   await screen.findByRole("option", { name: "Engineer" });
   fireEvent.keyDown(box, { key: "Enter" });
   expect(box).toHaveValue("Ask @Engineer ");
-  fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+  fireEvent.keyDown(box, { key: "Enter" });
   expect(await screen.findByText("Ask @Engineer", { selector: "p" })).toBeVisible();
   expect(box).toHaveValue("");
 
@@ -466,6 +475,76 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   expect(await screen.findByRole("heading", { name: "Fix the redirect loop" })).toBeVisible();
   expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("");
 });
+
+it.each([
+  { submitWithModEnter: false, mobile: false },
+  { submitWithModEnter: true, mobile: false },
+  { submitWithModEnter: false, mobile: true },
+  { submitWithModEnter: true, mobile: true },
+])(
+  "sends ticket comments with the composer preference ($submitWithModEnter, mobile=$mobile)",
+  async ({ submitWithModEnter, mobile }) => {
+    // The real textarea, mention menu and mutation guard must agree on who handles Enter.
+    localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, String(submitWithModEnter));
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: mobile && query.startsWith("(max-width:"),
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    const server = serve();
+    await resolveIdentity();
+    mount(<TicketView />);
+    const box = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Comment" });
+    const sendKey = { key: "Enter", ctrlKey: submitWithModEnter };
+    fireEvent.keyDown(box, sendKey);
+    expect(server.ticket.comment_count).toBe(0);
+    fireEvent.change(box, { target: { value: "x".repeat(2000) } });
+    fireEvent.keyDown(box, { key: "Enter", altKey: true });
+    expect(box.value).toHaveLength(2000);
+    box.setSelectionRange(1999, 2000);
+    fireEvent.keyDown(box, { key: "Enter", altKey: true });
+    expect(box.value).toBe("x".repeat(1999) + "\n");
+    fireEvent.change(box, { target: { value: "Ask @eng" } });
+    await screen.findByRole("option", { name: "Engineer" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box).toHaveValue("Ask @Engineer ");
+    if (!submitWithModEnter && !mobile) {
+      for (const modifiers of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+        expect(fireEvent.keyDown(box, { ...sendKey, ...modifiers })).toBe(true);
+      }
+    }
+    expect(fireEvent.keyDown(box, { ...sendKey, repeat: true })).toBe(mobile);
+    if (submitWithModEnter || mobile) expect(fireEvent.keyDown(box, { key: "Enter" })).toBe(true);
+    if (mobile) expect(fireEvent.keyDown(box, { key: "Enter", ctrlKey: true })).toBe(true);
+    fireEvent.keyDown(box, { key: "Enter", altKey: true });
+    expect(box).toHaveValue("Ask @Engineer \n");
+    expect(server.ticket.comment_count).toBe(0);
+
+    let release!: () => void;
+    server.commentGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (mobile) fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    else fireEvent.keyDown(box, sendKey);
+    await screen.findByRole("button", { name: "Posting…" });
+    fireEvent.change(box, { target: { value: "Next draft" } });
+    fireEvent.keyDown(box, sendKey);
+    expect(server.requests.filter((request) => request === `POST ${TICKET}/comments`)).toHaveLength(
+      1,
+    );
+    await act(async () => release());
+    expect(await screen.findByText("Ask @Engineer", { selector: "p" })).toBeVisible();
+    expect(box).toHaveValue("Next draft");
+    expect(server.ticket.comment_count).toBe(1);
+
+    server.commentGate = null;
+    server.refuseComment = true;
+    if (mobile) fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    else fireEvent.keyDown(box, sendKey);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Comment unavailable");
+    expect(box).toHaveValue("Next draft");
+  },
+);
 
 it("reads activity, loads earlier history and follows an output link", async () => {
   // Paging through rendered Markdown and outputs exercises the real activity/query composition.
@@ -661,4 +740,41 @@ it.each([
   await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(screen.queryByRole("region", { name: /Slack channels/ })).toBeNull();
   expect(server.enabled).toBe(false);
+});
+
+// A mixed-provider journey guards URL matching, unavailable lifecycle claims and retry recovery.
+it("keeps mixed PR links usable while GitLab status fails and recovers", async () => {
+  const server = serve();
+  const publicMr = "https://gitlab.com/team/app/-/merge_requests/1";
+  const privateMr = "https://gitlab.com/team/app/-/merge_requests/2";
+  const brokenMr = "https://gitlab.example.test/team/nested/app/-/merge_requests/3";
+  server.outputs = [PR, publicMr, privateMr, brokenMr].map((url) => ({ url }));
+  const open = {
+    state: "OPEN" as const,
+    is_draft: false,
+    merge_state_status: null,
+    checks: { failing: 0, pending: 0, total: 0 },
+  };
+  server.statuses = [
+    { ...open, url: PR },
+    { ...open, url: publicMr, pipeline: { status: "manual" } },
+    { url: privateMr, availability: "unavailable", reason: "inaccessible" },
+    { url: brokenMr, availability: "unavailable", reason: "timeout" },
+  ];
+  await resolveIdentity();
+  mount(<TicketView />);
+  const region = await screen.findByRole("region", { name: "Pull requests" });
+  expect(await within(region).findByText("Pipeline manual")).toBeVisible();
+  const links = within(region).getAllByRole("link");
+  expect(links.map((link) => link.getAttribute("href"))).toEqual(
+    server.outputs.map(({ url }) => url),
+  );
+  expect(links[2]).toHaveTextContent("Unavailable: private or no access");
+  expect(links[2]).not.toHaveTextContent("Open");
+  expect(links[3]).toHaveTextContent("Status unavailable");
+  server.statuses[3] = { ...open, url: brokenMr, pipeline: { status: "success" } };
+  fireEvent.click(within(region).getByRole("button", { name: `Retry status for ${brokenMr}` }));
+  expect(await within(region).findByText("Pipeline success")).toBeVisible();
+  expect(within(region).queryByText("Status unavailable. Try again.")).not.toBeInTheDocument();
+  expect(within(region).getByText("Unavailable: private or no access")).toBeVisible();
 });

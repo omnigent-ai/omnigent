@@ -305,6 +305,7 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
 _PATH_HELP = (
     "Shared notes are under /project/, and each role's notes are under /identities/<role>/. "
     "A path under neither is taken to be in your role's own area."
+    " Save a checkpoint at working-state to restore it in your role's next session."
 )
 _PAGING_HELP = (
     "path_prefix must be an absolute path, such as /project for shared notes or "
