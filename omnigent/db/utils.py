@@ -1353,14 +1353,36 @@ def _is_serialization_failure(exc: DBAPIError) -> bool:
     )
 
 
+# MySQL: too many connections, user connection limit, cannot connect, server gone or lost.
+_TRANSIENT_MYSQL_ERROR_CODES = frozenset({1040, 1203, 2002, 2003, 2006, 2013})
+# SQLSTATE: connection exception class, too many connections, server shutting down or starting.
+_TRANSIENT_SQLSTATE_PREFIXES = ("08", "53300", "57P01", "57P02", "57P03")
+_SQLITE_BUSY = 5
+
+
 def is_transient_database_error(exc: BaseException) -> bool:
     """Return whether ``exc`` is a connection-level database failure that a retry may clear.
 
-    Covers a database that refused or dropped the connection (for example, its
-    connection limit was reached) and a local pool that timed out waiting for one.
+    Covers a database that refused, dropped or could not accept the connection (for
+    example, its connection limit was reached), a busy SQLite database, and a local
+    pool that timed out waiting for a connection. Other driver errors, such as a
+    missing table or denied access, are not transient.
     """
-    return isinstance(exc, (OperationalError, PoolTimeoutError)) or (
-        isinstance(exc, DBAPIError) and exc.connection_invalidated
+    if isinstance(exc, PoolTimeoutError):
+        return True
+    if not isinstance(exc, DBAPIError):
+        return False
+    if exc.connection_invalidated:
+        return True
+    original = exc.orig
+    args = getattr(original, "args", ())
+    mysql_code = args[0] if args and isinstance(args[0], int) else None
+    sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+    sqlite_code = getattr(original, "sqlite_errorcode", None)
+    return (
+        mysql_code in _TRANSIENT_MYSQL_ERROR_CODES
+        or (isinstance(sqlstate, str) and sqlstate.startswith(_TRANSIENT_SQLSTATE_PREFIXES))
+        or (isinstance(sqlite_code, int) and (sqlite_code & 0xFF) == _SQLITE_BUSY)
     )
 
 

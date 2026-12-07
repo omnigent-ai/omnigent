@@ -78,7 +78,7 @@ _PRIVATE_MESSAGE = "private-policy-store-connection-details"
         ),
         (
             OperationalError(
-                "SELECT 1", {}, Exception(f"(1040, Too many connections) {_PRIVATE_MESSAGE}")
+                "SELECT 1", {}, Exception(1040, f"Too many connections {_PRIVATE_MESSAGE}")
             ),
             "the policy check could not run because of a temporary database error; please try "
             "again in a moment (policy evaluation error: OperationalError).",

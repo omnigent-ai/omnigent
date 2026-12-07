@@ -2714,7 +2714,7 @@ async def test_unhandled_database_outage_tells_the_user_to_retry(app: FastAPI) -
     )
 
     outage = await handler(
-        request, OperationalError("SELECT 1", {}, Exception("(1040, Too many connections)"))
+        request, OperationalError("SELECT 1", {}, Exception(1040, "Too many connections"))
     )
     fault = await handler(request, RuntimeError("boom"))
 
