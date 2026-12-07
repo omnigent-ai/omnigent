@@ -517,16 +517,18 @@ describe("useTerminalFileInput sending files to another computer", () => {
   }
 
   function renderRemote(terminal: { target: TerminalDropTarget }, readOnly = false) {
-    render(
+    const harness = (enabled: boolean) => (
       <Harness
-        enabled
+        enabled={enabled}
         readOnly={readOnly}
         onSurfaceDrop={onSurfaceDrop}
         onEnginePaste={onEnginePaste}
         localPathsAvailable
         dropTarget={() => terminal.target}
-      />,
+      />
     );
+    const view = render(harness(true));
+    return { unmount: view.unmount, turnOff: () => view.rerender(harness(false)) };
   }
 
   const staged = (name: string): Sent => ({ ok: true, path: `/staged/drop/${name}` });
@@ -638,6 +640,26 @@ describe("useTerminalFileInput sending files to another computer", () => {
     expect(terminal.sends[0].signal.aborted).toBe(true);
     expect(terminal.typed).toEqual([]);
     expect(toast.dismiss).toHaveBeenCalledWith(expect.stringMatching(/^terminal-files:send:/));
+  });
+
+  // Closing the terminal or turning the feature off ends the send and everything queued.
+  it.each([
+    ["the terminal unmounts", (view: ReturnType<typeof renderRemote>) => view.unmount()],
+    ["the feature turns off", (view: ReturnType<typeof renderRemote>) => view.turnOff()],
+  ])("stops the send and the queued one when %s", async (_case, tearDown) => {
+    const terminal = remoteTerminal();
+    const view = renderRemote(terminal);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    fireEvent.drop(screen.getByTestId("pane"), {
+      dataTransfer: fileDrag([new File(["b"], "b.png")]),
+    });
+    await act(async () => {});
+    await act(async () => tearDown(view));
+
+    expect(terminal.sends.map((send) => send.file.name)).toEqual(["shot.png"]);
+    expect(terminal.sends[0].signal.aborted).toBe(true);
+    expect(terminal.typed).toEqual([]);
   });
 
   it("says the file may already be there when Cancel comes after its bytes went", async () => {

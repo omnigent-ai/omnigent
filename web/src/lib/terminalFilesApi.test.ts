@@ -52,16 +52,17 @@ describe("sendTerminalFile", () => {
     expect(headers["X-Omnigent-Filename"]).toBe("image.png");
   });
 
-  it("answers the server's refusal code and message", async () => {
-    vi.mocked(authenticatedFetch).mockResolvedValue(
-      json(409, { detail: { code: "sandbox_unsupported", message: "Not in this sandbox." } }),
-    );
+  // A refusal the server gave a code says what happened: certain, never `uncertain`.
+  it.each([
+    ["sandbox_unsupported", "Not in this sandbox."],
+    ["failed", "No room."],
+  ])("answers the server's refusal %s and its message as certain", async (code, message) => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(json(409, { detail: { code, message } }));
 
-    expect(await sendTerminalFile("conv_1", "terminal_bash_s1", new File(["x"], "a.png"))).toEqual({
-      ok: false,
-      code: "sandbox_unsupported",
-      message: "Not in this sandbox.",
-    });
+    const sent = await sendTerminalFile("conv_1", "terminal_bash_s1", new File(["x"], "a.png"));
+
+    expect(sent).toEqual({ ok: false, code, message });
+    expect(sent).not.toHaveProperty("uncertain");
   });
 
   it("asks to update a server that doesn't have the route", async () => {
@@ -88,16 +89,6 @@ describe("sendTerminalFile", () => {
       message: expect.any(String),
       uncertain: true,
     });
-  });
-
-  it("answers a refusal the server gave a code as certain", async () => {
-    vi.mocked(authenticatedFetch).mockResolvedValue(
-      json(409, { detail: { code: "failed", message: "No room." } }),
-    );
-
-    const sent = await sendTerminalFile("conv_1", "terminal_bash_s1", new File(["x"], "a.png"));
-
-    expect(sent).toEqual({ ok: false, code: "failed", message: "No room." });
   });
 
   it("answers failed when the network fails, and rejects when cancelled", async () => {
