@@ -44,8 +44,8 @@ export interface TerminalFileInputOptions {
   readOnly: boolean;
   /** One notice per terminal, so repeated gestures replace it instead of stacking. */
   noticeId: string;
-  /** Whether this shell can answer dropped items' own paths. */
-  localPathsAvailable?: boolean;
+  /** Whether this shell can answer dropped items' own paths; null while it's still asked. */
+  localPathsAvailable?: boolean | null;
   /** The terminal a gesture lands on, or null when it can't take typing now. */
   dropTarget?: () => TerminalDropTarget | null;
 }
@@ -249,6 +249,8 @@ export function useTerminalFileInput({
       const bound = options.dropTarget?.() ?? null;
       if (bound === null || landedOn === null) return notify(files, "unsupported");
       const place = { pane: landedOn, focus };
+      // Not yet known whether the shell types paths: never send a copy of a local file.
+      if (options.localPathsAvailable === null) return notify(files, "not-ready");
       if (options.localPathsAvailable) {
         // Not yet known whether this is a session here: never send a copy of a local file.
         if (bound.hostIsThisMachine === null) return notify(files, "not-ready");

@@ -47,6 +47,7 @@ import {
   TERMINAL_LOCAL_PATH_DROP_LABEL,
 } from "@/lib/terminalFileInput";
 import { sendTerminalFile } from "@/lib/terminalFilesApi";
+import { hasTerminalLocalPathsBridge } from "@/lib/nativeBridge";
 import { terminalLocalPathsAvailable } from "@/lib/terminalLocalPaths";
 import { type TerminalDropTarget, useTerminalFileInput } from "./useTerminalFileInput";
 import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
@@ -771,7 +772,10 @@ export function TerminalView({
   const serverInfo = useServerInfo();
   const fileInputEnabled = isFeatureEnabled(serverInfo, "terminal_file_upload");
   const [filePane, setFilePane] = useState<HTMLDivElement | null>(null);
-  const [localPathsAvailable, setLocalPathsAvailable] = useState(false);
+  // Null while the desktop shell is asked, so a drop then never sends a copy of a local file.
+  const [localPathsAvailable, setLocalPathsAvailable] = useState<boolean | null>(() =>
+    hasTerminalLocalPathsBridge() ? null : false,
+  );
   useEffect(() => {
     if (!fileInputEnabled) return;
     let current = true;
@@ -830,7 +834,9 @@ export function TerminalView({
   });
   const dropLabel = terminalDropLabel(
     readOnly,
-    localPathsAvailable && desktopHostId !== null && getSessionHost(sessionId) === desktopHostId,
+    localPathsAvailable === true &&
+      desktopHostId !== null &&
+      getSessionHost(sessionId) === desktopHostId,
   );
 
   // An early attach can be refused before its shell exists (4404 before
