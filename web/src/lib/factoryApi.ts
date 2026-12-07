@@ -1106,14 +1106,35 @@ export interface FactoryAttentionItem {
 }
 
 export interface FactoryAttentionPage {
+  available?: boolean;
   data: FactoryAttentionItem[];
   next_cursor: string | null;
 }
 
-export function listFactoryAttention(after: string | null): Promise<FactoryAttentionPage> {
-  return request(
-    `/v1/factory/attention?limit=100${after ? `&after=${encodeURIComponent(after)}` : ""}`,
-  );
+export async function listFactoryAttention(after: string | null): Promise<FactoryAttentionPage> {
+  try {
+    return await request(
+      `/v1/factory/attention?limit=100${after ? `&after=${encodeURIComponent(after)}` : ""}`,
+    );
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404)
+      return { data: [], next_cursor: null, available: false };
+    throw error;
+  }
+}
+
+export type FactoryAttentionMarker = Pick<FactoryAttentionItem, "session_id" | "message_id">;
+export interface FactoryAttentionClearResult {
+  cleared: FactoryAttentionMarker[];
+  deferred: FactoryAttentionMarker[];
+  retry_after_seconds: number;
+}
+export function clearFactoryAttentionBatch(
+  entries: FactoryAttentionItem[],
+): Promise<FactoryAttentionClearResult> {
+  return send("/v1/factory/attention/clear", "POST", {
+    entries: entries.map(({ session_id, message_id }) => ({ session_id, message_id })),
+  });
 }
 
 export function clearFactoryAttention(item: FactoryAttentionItem): Promise<{ cleared: boolean }> {

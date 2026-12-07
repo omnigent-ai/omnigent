@@ -59,14 +59,22 @@ def add_routes(router, gate) -> None:
 
     from omnigent.db.utils import now_epoch
     from omnigent.errors import ErrorCode, OmnigentError
-    from omnigent.factory.beta.store import day_of
+    from omnigent.factory.beta.kinds import DOC_KINDS
+    from omnigent.factory.beta.store import _retry_after, day_of
     from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
     from omnigent.server.routes._auth_helpers import require_user
     from omnigent.server.routes.scheduled_task_permissions import request_from_agent
-    from omnigent.util.session_lifecycle import is_session_closed
+    from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
     class ClearAttention(BaseModel):
         message_id: str = Field(min_length=1, max_length=256)
+
+    class AttentionMarker(BaseModel):
+        session_id: str = Field(min_length=1, max_length=256)
+        message_id: str = Field(min_length=1, max_length=256)
+
+    class ClearAttentionBatch(BaseModel):
+        entries: list[AttentionMarker] = Field(min_length=1, max_length=100)
 
     def caller(request: Request) -> str | None:
         user = require_user(request, gate.auth_provider)
@@ -92,7 +100,9 @@ def add_routes(router, gate) -> None:
         ]
         store = factory.conversation_store
         sessions = (
-            store.get_conversations([doc.key for doc in pending]) if store is not None else {}
+            store.get_conversations([doc.key for doc in pending], label_keys=(CLOSED_LABEL_KEY,))
+            if store is not None
+            else {}
         )
         permissions = request.app.state.permission_store
         roots = list({row.root_conversation_id for row in sessions.values()})
@@ -169,4 +179,25 @@ def add_routes(router, gate) -> None:
             "cleared": await asyncio.to_thread(
                 request.app.state.factory.beta.clear_attention, user, session_id, body.message_id
             )
+        }
+
+    @router.post("/v1/factory/attention/clear")
+    async def attention_clear_batch(
+        request: Request, body: ClearAttentionBatch, user: Annotated[str | None, Depends(caller)]
+    ):
+        cleared, deferred = await asyncio.to_thread(
+            request.app.state.factory.beta.clear_attention_batch,
+            user,
+            [(item.session_id, item.message_id) for item in body.entries],
+        )
+
+        def markers(pairs):
+            return [{"session_id": sid, "message_id": mid} for sid, mid in pairs]
+
+        return {
+            "cleared": markers(cleared),
+            "deferred": markers(deferred),
+            "retry_after_seconds": _retry_after(DOC_KINDS["attention"].writes_per_second)
+            if deferred
+            else 0,
         }

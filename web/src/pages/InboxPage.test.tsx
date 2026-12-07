@@ -2657,35 +2657,49 @@ function InboxCountProbe() {
 }
 
 it("shows Factory attention with the shared Inbox badge and marks it read", async () => {
-  let pending = true;
-  const item = {
-    session_id: "factory-session",
-    message_id: "message-1",
+  let items = Array.from({ length: 50 }, (_, n) => ({
+    session_id: `factory-${n}`,
+    message_id: `message-${n}`,
     project_id: "board",
     project_name: "Release board",
-    title: "Check the release",
+    title: n === 0 ? "Check the release" : `Release ${n}`,
     status: "completed",
     updated_at: 100,
-  };
+  }));
+  let batches = 0;
   vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
     if (init?.method === "POST") {
-      pending = false;
-      return new Response(JSON.stringify({ cleared: true }));
+      const requested = JSON.parse(init.body as string).entries;
+      const cleared = requested.slice(0, batches++ === 0 ? 20 : 100);
+      items = items.filter(
+        (item) =>
+          !cleared.some((entry: { session_id: string }) => entry.session_id === item.session_id),
+      );
+      return new Response(
+        JSON.stringify({
+          cleared,
+          deferred: requested.slice(cleared.length),
+          retry_after_seconds: 0,
+        }),
+      );
     }
-    return new Response(JSON.stringify({ data: pending ? [item] : [], next_cursor: null }));
+    return new Response(JSON.stringify({ data: items, next_cursor: null }));
   });
   onTestFinished(() => {
     vi.unstubAllGlobals();
   });
   renderPage(undefined, false, { factory: true });
   expect(await screen.findByText("Check the release")).toBeInTheDocument();
-  expect(screen.getByTestId("inbox-badge")).toHaveTextContent("1");
+  expect(screen.getByTestId("inbox-badge")).toHaveTextContent("50");
   fireEvent.click(screen.getByText("Check the release"));
   expect(screen.getByRole("link", { name: /Open session/ })).toHaveAttribute(
     "href",
-    "/c/factory-session",
+    "/c/factory-0",
   );
   fireEvent.click(screen.getByRole("button", { name: /Mark all as read/i }));
-  await waitFor(() => expect(screen.queryByText("Check the release")).not.toBeInTheDocument());
-  expect(screen.getByTestId("inbox-badge")).toHaveTextContent("0");
+  await waitFor(() => expect(screen.getByTestId("inbox-badge")).toHaveTextContent("30"));
+  expect(await screen.findByText(/30 Factory sessions are still unread/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /Retry remaining Factory sessions/i }));
+  await waitFor(() => expect(screen.getByTestId("inbox-badge")).toHaveTextContent("0"));
+  expect(batches).toBe(2);
 });

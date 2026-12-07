@@ -956,37 +956,72 @@ class SqlAlchemyBetaFactoryStore:
         return self._write("put_attention", write)
 
     def clear_attention(self, owner_id: str | None, session_id: str, message_id: str) -> bool:
-        """Acknowledge only the viewed turn, retaining its deduplication marker and expiry."""
+        """Acknowledge the viewed turn with the same separate budget as bulk clearing."""
+        cleared, deferred = self.clear_attention_batch(owner_id, [(session_id, message_id)])
+        if deferred:
+            raise BetaRateLimitError(
+                "too many attention acknowledgements",
+                retry_after_seconds=_retry_after(DOC_KINDS["attention"].writes_per_second),
+            )
+        return bool(cleared)
+
+    def clear_attention_batch(
+        self, owner_id: str | None, entries: list[tuple[str, str]]
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        """Compare and clear at most 100 markers, returning cleared and deferred pairs.
+
+        Acknowledgements use the kind's rate and burst in their own bucket, so
+        reading an Inbox cannot consume the tokens reserved for new completions.
+        Unchanged markers consume no token and never defer a newer user turn.
+        """
+        if not 1 <= len(entries) <= 100:
+            raise BetaStoreError("an attention batch needs between 1 and 100 entries")
+        entries = list(dict.fromkeys(entries))
         scope = self.get_user_scope(owner_id)
         if scope is None:
-            return False
+            return [], []
         spec = _doc_kind("attention", scope)
-        key = _key(spec, session_id)
+        keys = {sid: _key(spec, sid) for sid, _ in entries}
         workspace = current_workspace_id()
+        table = SqlBetaFactoryDoc
 
-        def write(session: Session) -> bool:
+        def write(session: Session) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
             require_active_account(session, owner_id)
-            row = session.execute(
+            rows = session.execute(
                 select(*_DOC_COLUMNS)
-                .where(*_doc_pk(workspace, scope, spec.code, key))
+                .where(
+                    table.workspace_id == workspace,
+                    table.project_id == scope,
+                    table.kind == spec.code,
+                    table.doc_key.in_(sorted(keys.values())),
+                )
+                .order_by(table.doc_key)
                 .with_for_update()
-            ).first()
-            doc = self._doc(scope, "attention", row) if row is not None else None
-            if (
-                doc is None
-                or doc.payload.get("message_id") != message_id
-                or not doc.payload.get("pending")
-            ):
-                return False
-            self._take_write(workspace, scope, "attention", spec)
-            session.execute(
-                update(SqlBetaFactoryDoc)
-                .where(*_doc_pk(workspace, scope, spec.code, key))
-                .values(payload={**doc.payload, "pending": False})
+            ).all()
+            docs = {doc.key: doc for row in rows if (doc := self._doc(scope, "attention", row))}
+            matching = [
+                (sid, mid)
+                for sid, mid in entries
+                if (doc := docs.get(sid)) is not None
+                and doc.payload.get("message_id") == mid
+                and doc.payload.get("pending")
+            ]
+            allowed = self._limits.take(
+                ("attention-clear", workspace, scope, spec.code),
+                spec.writes_per_second,
+                spec.burst,
+                len(matching),
             )
-            return True
+            cleared, deferred = matching[:allowed], matching[allowed:]
+            for sid, _mid in cleared:
+                session.execute(
+                    update(table)
+                    .where(*_doc_pk(workspace, scope, spec.code, keys[sid]))
+                    .values(payload={**docs[sid].payload, "pending": False})
+                )
+            return cleared, deferred
 
-        return self._write("clear_attention", write)
+        return self._write("clear_attention_batch", write)
 
     def append_kpi_revision(
         self,

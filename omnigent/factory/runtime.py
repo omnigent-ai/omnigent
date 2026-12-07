@@ -722,8 +722,6 @@ class FactoryRuntime:
         ) or not self.may_be_enabled():
             return None
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
-            if not self.enabled_for(owner_id):
-                return None
             if last_item_id is not None:
                 before_position = store.transcript_boundary_after_item(session_id, last_item_id)
             if before_position is None and not capture_current:
@@ -748,8 +746,6 @@ class FactoryRuntime:
         ):
             return
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
-            if not self.enabled_for(owner_id):
-                return
             owner = store.get_session_owner_authority(
                 conversation.root_conversation_id, owner_only=True
             )

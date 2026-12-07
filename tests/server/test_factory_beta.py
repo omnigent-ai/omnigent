@@ -428,6 +428,17 @@ async def test_attention_turns_and_viewed_messages(make: Any, db_uri: str, mode:
     assert session_hooks.flush_session_hooks()
     [entry] = (await client.get("/v1/factory/attention")).json()["data"]
     assert entry["message_id"] == new.id
+    bulk = "/v1/factory/attention/clear"
+    assert (
+        await client.post(
+            bulk, json={"entries": [{"session_id": session_id, "message_id": items[0].id}]}
+        )
+    ).json()["cleared"] == []
+    result = await client.post(
+        bulk, json={"entries": [{"session_id": session_id, "message_id": new.id}]}
+    )
+    assert result.status_code == 200, result.text
+    assert result.json()["cleared"] == [{"session_id": session_id, "message_id": new.id}]
 
 
 @pytest.mark.parametrize(
@@ -450,6 +461,7 @@ async def test_attention_lists_only_live_owned_sessions(
 ) -> None:
     # A private marker must not reveal a session after ownership or visibility changes.
     from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     if state in {"project-hidden", "project-shared"}:
@@ -476,13 +488,39 @@ async def test_attention_lists_only_live_owned_sessions(
     if state == "archived":
         store.update_conversation(session.id, archived=True)
     elif state == "closed":
-        store.update_conversation(session.id, title="Private result:closed:" + session.id)
+        store.set_labels(session.id, {CLOSED_LABEL_KEY: "true"})
     elif state == "moved":
         store.set_conversation_project(session.id, None)
     headers = {"X-Forwarded-Email": BOB} if state == "other-user" else {}
     if state == "agent":
         headers["X-Omnigent-Orchestration-Source"] = session.id
-    response = await client.get("/v1/factory/attention?limit=1", headers=headers)
+    # Check the actual SQL boundary, including the sole bound label key.
+    from sqlalchemy import event
+
+    label_reads: list[tuple[str, list[str]]] = []
+
+    def capture(
+        _conn: Any, _cursor: Any, sql: str, _params: Any, context: Any, _many: Any
+    ) -> None:
+        if "conversation_labels" in sql and sql.lstrip().upper().startswith("SELECT"):
+            values = [
+                value
+                for params in context.compiled_parameters
+                for key, value in params.items()
+                if key.startswith("key_")
+            ]
+            label_reads.append((sql.replace('"', "").replace("`", ""), values))
+
+    store.set_labels(session.id, {f"unrelated-{n}": "value" for n in range(30)})
+    event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        response = await client.get("/v1/factory/attention?limit=1", headers=headers)
+    finally:
+        event.remove(store._engine, "before_cursor_execute", capture)
+    if state == "owner":
+        assert label_reads and all(
+            ".key IN (" in sql and keys == [CLOSED_LABEL_KEY] for sql, keys in label_reads
+        )
     if state == "agent":
         assert response.status_code == 403
     else:

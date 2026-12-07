@@ -6,6 +6,7 @@ import {
   useQueryClient,
   type InfiniteData,
 } from "@tanstack/react-query";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
@@ -14,6 +15,7 @@ import { useRebasePath } from "@/lib/routing";
 import {
   listFactoryAttention,
   clearFactoryAttention,
+  clearFactoryAttentionBatch,
   type FactoryAttentionPage,
   type FactoryAttentionItem,
 } from "@/lib/factoryApi";
@@ -35,7 +37,14 @@ export function useFactoryAttention(
     viewer,
   ]);
   const key = ["factory-attention", scope] as const;
-  const enabled = identityReady && info !== "loading" && info.factory_available === true;
+  const supported =
+    client.getQueryData<Pages>(key)?.pages.every((page) => page.available !== false) ?? true;
+  const enabled =
+    identityReady &&
+    info !== "loading" &&
+    info.factory_available === true &&
+    isFeatureEnabled(info, "factory") &&
+    supported;
   const query = useInfiniteQuery({
     queryKey: key,
     queryFn: ({ pageParam }) => listFactoryAttention(pageParam),
@@ -43,7 +52,8 @@ export function useFactoryAttention(
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     enabled: enabled && !observeOnly,
     staleTime: 10_000,
-    refetchInterval: observeOnly ? false : 15_000,
+    refetchInterval: (state) =>
+      !enabled || observeOnly || state.state.status === "error" ? false : 15_000,
     retry: 1,
   });
   const pending = useRef(new Set<string>());
@@ -73,6 +83,67 @@ export function useFactoryAttention(
       void client.invalidateQueries({ queryKey: key });
     },
   });
+  const bulk = useMutation({
+    mutationFn: clearFactoryAttentionBatch,
+    onSuccess: async (result, entries) => {
+      await client.cancelQueries({ queryKey: key });
+      const done = entries.filter(
+        (item) =>
+          !result.deferred.some(
+            (row) => row.session_id === item.session_id && row.message_id === item.message_id,
+          ),
+      );
+      client.setQueryData<Pages>(
+        key,
+        (old) =>
+          old && {
+            ...old,
+            pages: old.pages.map((page) => ({
+              ...page,
+              data: page.data.filter(
+                (item) =>
+                  !done.some(
+                    (row) =>
+                      row.session_id === item.session_id && row.message_id === item.message_id,
+                  ),
+              ),
+            })),
+          },
+      );
+      void client.invalidateQueries({ queryKey: key });
+    },
+  });
+  const { mutateAsync: clearBatch } = bulk;
+  const acknowledgeMany = useCallback(
+    async (targets: FactoryAttentionItem[]) => {
+      if (!enabled) return { remaining: targets, retryAfterSeconds: 0 };
+      for (let offset = 0; offset < Math.min(targets.length, 500); offset += 100) {
+        const batch = targets.slice(offset, offset + 100);
+        try {
+          // Each bounded reply decides whether the next batch can proceed.
+          // oxlint-disable-next-line no-await-in-loop -- Preserve the server's rate-limit boundary.
+          const result = await clearBatch(batch);
+          if (result.deferred.length)
+            return {
+              remaining: [
+                ...batch.filter((item) =>
+                  result.deferred.some(
+                    (row) =>
+                      row.session_id === item.session_id && row.message_id === item.message_id,
+                  ),
+                ),
+                ...targets.slice(offset + 100),
+              ],
+              retryAfterSeconds: result.retry_after_seconds,
+            };
+        } catch {
+          return { remaining: targets.slice(offset), retryAfterSeconds: 1 };
+        }
+      }
+      return { remaining: targets.slice(500), retryAfterSeconds: 0 };
+    },
+    [enabled, clearBatch],
+  );
   const { mutate } = clear;
   const acknowledge = useCallback(
     (item: FactoryAttentionItem) => {
@@ -97,13 +168,13 @@ export function useFactoryAttention(
         ).values(),
       ]
     : [];
-  const { hasNextPage, isFetchingNextPage, fetchNextPage } = query;
+  const { hasNextPage, isFetchingNextPage, fetchNextPage, isError } = query;
   const pageCount = query.data?.pages.length ?? 0;
   // Five bounded pages cover this kind's hard cap of 500, including acknowledged markers.
   useEffect(() => {
-    if (enabled && !observeOnly && hasNextPage && !isFetchingNextPage && pageCount < 5)
+    if (enabled && !observeOnly && !isError && hasNextPage && !isFetchingNextPage && pageCount < 5)
       void fetchNextPage();
-  }, [enabled, observeOnly, hasNextPage, isFetchingNextPage, pageCount, fetchNextPage]);
+  }, [enabled, observeOnly, isError, hasNextPage, isFetchingNextPage, pageCount, fetchNextPage]);
   const opened = items.find((item) => item.session_id === viewed?.id);
   useEffect(() => {
     if (!opened) return;
@@ -118,6 +189,7 @@ export function useFactoryAttention(
     ...query,
     items,
     acknowledge,
+    acknowledgeMany,
     enabled,
     isLoading: enabled && query.isLoading,
     isError: enabled && query.isError,

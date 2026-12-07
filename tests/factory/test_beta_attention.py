@@ -8,7 +8,12 @@ import pytest
 
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta.kinds import DOC_KINDS
-from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore, day_of
+from omnigent.factory.beta.store import (
+    BetaRateLimitError,
+    BetaStoreError,
+    SqlAlchemyBetaFactoryStore,
+    day_of,
+)
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import FakeClock
 
@@ -89,3 +94,29 @@ def test_closed_project_makes_no_attention_statement(
     with recorded_statements(engines=[get_or_create_engine(db_uri), store._engine]) as statements:
         assert not store.put_attention(project, "alice", "session", "message", "completed")
     assert statements == []
+
+
+def test_clear_batches_respect_limits_without_starving_completions(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+) -> None:
+    # Clearing a full Inbox crosses the real burst; deferred markers must remain retryable.
+    markers = [(f"session{n:02}", f"message{n}") for n in range(50)]
+    for sid, mid in markers:
+        assert store.put_attention(project, "alice", sid, mid, "completed")
+        clock.now += 1
+    clock.now += 10
+    cleared, deferred = store.clear_attention_batch("alice", markers)
+    assert cleared == markers[:20] and deferred == markers[20:]
+    assert store.put_attention(project, "alice", "fresh", "new", "completed")
+    assert store.clear_attention_batch("alice", deferred) == ([], deferred)
+    with pytest.raises(BetaRateLimitError):
+        store.clear_attention("alice", *deferred[0])
+    with pytest.raises(BetaStoreError, match="100"):
+        store.clear_attention_batch("alice", markers * 3)
+    clock.now += 10
+    cleared, deferred = store.clear_attention_batch("alice", deferred)
+    assert cleared == markers[20:40] and deferred == markers[40:]
+    clock.now += 5
+    assert store.clear_attention_batch("alice", deferred) == (markers[40:], [])
+    for sid, _ in markers:
+        assert store.get_doc(_scope(store, "alice"), "attention", sid).payload["pending"] is False

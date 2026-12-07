@@ -278,6 +278,11 @@ export function InboxPage() {
   }, [proactiveInbox.enabled]);
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
+  const [markingFactory, setMarkingFactory] = useState(false);
+  const [factoryRemaining, setFactoryRemaining] = useState<{
+    items: FactoryAttentionItem[];
+    retryAt: number;
+  } | null>(null);
   // Manual expand/collapse toggles keyed by entry key. Anything not in
   // the map falls back to the default: expanded only for the newest
   // approval. Keying by id (not index) keeps a user's explicit toggles
@@ -487,6 +492,33 @@ export function InboxPage() {
       showToast(MARK_ALL_STOPPED_PARTWAY);
     }
   };
+  const markFactoryRead = async (targets: FactoryAttentionItem[]) => {
+    if (markingFactory || !factoryAttention.enabled) return;
+    setMarkingFactory(true);
+    try {
+      const delay = Math.max(0, (factoryRemaining?.retryAt ?? 0) - Date.now());
+      if (delay)
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, delay);
+        });
+      const result = await factoryAttention.acknowledgeMany(targets);
+      for (const item of targets) {
+        if (
+          !result.remaining.some(
+            (row) => row.session_id === item.session_id && row.message_id === item.message_id,
+          )
+        )
+          markConversationRead(item.session_id, item.updated_at);
+      }
+      setFactoryRemaining(
+        result.remaining.length
+          ? { items: result.remaining, retryAt: Date.now() + result.retryAfterSeconds * 1000 }
+          : null,
+      );
+    } finally {
+      setMarkingFactory(false);
+    }
+  };
   const markAllRead = () => {
     const clearedKeys = new Set(unreadSessionsToClear.map(({ row }) => `unread:${row.id}`));
     const clearedSessions = new Set(unreadSessionsToClear.map(({ row }) => row.id));
@@ -496,10 +528,7 @@ export function InboxPage() {
     setReplyDrafts((prev) => keep(prev, clearedSessions));
     setReplyStatuses((prev) => keep(prev, clearedSessions));
     for (const { row } of unreadSessionsToClear) markConversationRead(row.id, row.updated_at);
-    for (const item of visibleFactory) {
-      factoryAttention.acknowledge(item);
-      markConversationRead(item.session_id, item.updated_at);
-    }
+    if (visibleFactory.length) void markFactoryRead(visibleFactory);
     markCommentsSeen(visibleComments.map(({ comment }) => comment.id));
     for (const item of visibleAutomations) automationInbox.markRead(item.runId);
     if (unreadSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)) {
@@ -1101,7 +1130,7 @@ export function InboxPage() {
             variant="outline"
             size="xs"
             className={`ml-auto ${OUTLINE_ACTION}`}
-            disabled={markingAll}
+            disabled={markingAll || markingFactory}
             onClick={markAllRead}
             componentId="inbox.mark_all_read"
             data-testid="inbox-mark-all-read"
@@ -1111,6 +1140,21 @@ export function InboxPage() {
         )}
       </div>
 
+      {showUnread && factoryAttention.enabled && factoryRemaining && (
+        <div role="status" className="mb-4 text-ui text-muted-foreground">
+          {factoryRemaining.items.length} Factory sessions are still unread.
+          <Button
+            variant="outline"
+            size="sm"
+            className="ml-2"
+            disabled={markingFactory}
+            onClick={() => void markFactoryRead(factoryRemaining.items)}
+            componentId="inbox.retry_factory_clear"
+          >
+            Retry remaining Factory sessions
+          </Button>
+        </div>
+      )}
       <Tabs
         value={filter}
         onValueChange={(value) => {
