@@ -19,7 +19,11 @@ from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
-from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_STARTED_BY_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.budgets import budget
@@ -750,6 +754,56 @@ async def test_side_chat_recovery_requires_ownership_of_source_runner(
         get_client.assert_not_awaited()
 
     router.runner_owner.assert_called_with("runner-replacement")
+    saved = store.get_conversation(side.id)
+    assert saved is not None
+    assert saved.runner_id == ("runner-replacement" if recovers else None)
+
+
+@pytest.mark.parametrize(
+    ("side_chat_owner", "recovers"),
+    [(_OWNER, True), (_OTHER, False)],
+    ids=["owner-owns-it", "member-owns-it"],
+)
+async def test_a_members_side_chat_rides_the_runner_of_the_owner_it_belongs_to(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, side_chat_owner: str, recovers: bool
+) -> None:
+    """A member's side chat of the owner's session is the owner's, so the owner's runner takes it.
+
+    The member only edits it. Who started it never stands in for ownership: a side chat
+    the member owns still can't take the owner's runner.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    source, side = _source_and_side_chat(store, db_uri)
+    store.clear_runner_id(side.id)
+    store.set_labels(side.id, {SIDE_CHAT_STARTED_BY_LABEL_KEY: _OTHER})
+    unbound = store.get_conversation(side.id)
+    assert unbound is not None and unbound.runner_id is None
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for user in (_OWNER, _OTHER):
+        permissions.ensure_user(user)
+    permissions.grant(_OWNER, source.id, LEVEL_OWNER)
+    permissions.grant(_OTHER, source.id, LEVEL_EDIT)
+    permissions.grant(side_chat_owner, side.id, LEVEL_OWNER)
+    router = Mock()
+    router.host_is_on_another_replica.return_value = False
+    router.runner_owner.return_value = _OWNER
+    runner_client = object()
+    monkeypatch.setattr(
+        orchestration, "ensure_runner_connected", AsyncMock(return_value=(runner_client, source))
+    )
+    monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner_client))
+
+    if recovers:
+        client, _ = await _recover(
+            store, unbound, user_id=_OTHER, permission_store=permissions, runner_router=router
+        )
+        assert client is runner_client
+    else:
+        with pytest.raises(OmnigentError) as raised:
+            await _recover(
+                store, unbound, user_id=_OTHER, permission_store=permissions, runner_router=router
+            )
+        assert "another user's runner" in str(raised.value)
     saved = store.get_conversation(side.id)
     assert saved is not None
     assert saved.runner_id == ("runner-replacement" if recovers else None)

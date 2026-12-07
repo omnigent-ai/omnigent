@@ -476,6 +476,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_STARTED_BY_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     SpawnTreeUsage,
@@ -6552,7 +6553,16 @@ async def _recover_side_chat_runner_via_source(
             )
         if not reuse_existing and user_id is not None and runner_router is not None:
             runner_owner = runner_router.runner_owner(source.runner_id)
-            if runner_owner is not None and runner_owner != user_id:
+            # A member's side chat of the project's Lead or a role is the owner's own
+            # session, so it rides the owner's runner as their other side chats do.
+            side_chat_owner = (
+                await asyncio.to_thread(
+                    conversation_store.get_session_owner, side_chat.id, owner_only=True
+                )
+                if (side_chat.labels or {}).get(SIDE_CHAT_STARTED_BY_LABEL_KEY)
+                else None
+            ) or user_id
+            if runner_owner is not None and runner_owner != side_chat_owner:
                 _logger.info(
                     "Side chat %s not recovered: source runner %s has another owner",
                     side_chat.id,

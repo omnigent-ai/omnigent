@@ -18,6 +18,7 @@ import type { McpServerStartup } from "./events";
 import { authenticatedFetch, authorLabelId } from "./identity";
 import { isAndroidShell, isElectronShell, isIOSShell } from "@/lib/nativeBridge";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "./sessionHost";
+import { isOwnerLevel } from "./permissionsApi";
 import { backgroundSessionTitlesRequestHeaders } from "./backgroundSessionTitlesPreferences";
 import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentTools/preferences";
 import { timezoneRequestHeaders } from "./timezones";
@@ -1331,7 +1332,9 @@ export async function createSideChat(
     sideChat: true,
     config: settings,
   });
-  if (runnerId) {
+  // A project member's side chat belongs to the owner, so only the owner attaches its
+  // runner; the server binds it to the source's runner on its first message instead.
+  if (runnerId && isOwnerLevel(fork.permissionLevel)) {
     await updateSession(fork.id, { runnerId });
   }
   return { childSessionId: fork.id };

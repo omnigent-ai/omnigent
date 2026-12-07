@@ -70,12 +70,18 @@ from omnigent.server.schemas import (
     SideChatSummary,
 )
 from omnigent.stores import AgentStore, ConversationStore
-from omnigent.stores.conversation_store import runner_seen_is_fresh
+from omnigent.stores.conversation_store import (
+    SIDE_CHAT_STARTED_BY_LABEL_KEY,
+    runner_seen_is_fresh,
+)
 from omnigent.stores.permission_store import PermissionStore
 
 # ``?descendants=true`` depth: the default matches the CLI tree and the web
 # Agents rail; the cap bounds the in-memory walk.
 _DEFAULT_DESCENDANT_DEPTH = 3
+# How far a member's side-chat listing looks: pages of the parent's side chats, and their size.
+_SIDE_CHAT_SCAN_PAGES = 5
+_SIDE_CHAT_SCAN_PAGE = 100
 _MAX_DESCENDANT_DEPTH = 10
 # ``?descendants=true`` reads at most this many sub-agents of one spawn tree;
 # a bigger tree gets the one-level listing instead, which clients walk.
@@ -502,6 +508,40 @@ def register_items_routes(
             has_more=start + limit < len(ordered),
         )
 
+    def _side_chats_started_by(
+        user_id: str, parent_id: str, after: str | None, limit: int
+    ) -> tuple[list[str], dict[str, Any], bool]:
+        """The side chats of *parent_id* that *user_id* started and may still open."""
+        from omnigent.stores.project_store.access import same_user_id
+
+        mine: list[str] = []
+        rows: dict[str, Any] = {}
+        if permission_store is None:
+            return mine, rows, False
+        cursor = after
+        for _ in range(_SIDE_CHAT_SCAN_PAGES):
+            page = conversation_store.list_side_chat_ids(
+                parent_id, after=cursor, limit=_SIDE_CHAT_SCAN_PAGE
+            )
+            if not page:
+                return mine, rows, False
+            found = conversation_store.get_conversations(page)
+            for side_id in page:
+                row = found.get(side_id)
+                starter = (row.labels or {}).get(SIDE_CHAT_STARTED_BY_LABEL_KEY) if row else None
+                if starter is None or not same_user_id(starter, user_id):
+                    continue
+                if not check_session_access(
+                    user_id, side_id, LEVEL_EDIT, permission_store, conversation_store, row
+                ):
+                    continue
+                if len(mine) == limit:
+                    return mine, rows, True
+                mine.append(side_id)
+                rows[side_id] = row
+            cursor = page[-1]
+        return mine, rows, False
+
     # ── GET /sessions/{session_id}/side_chats ────────────────────
 
     @router.get(
@@ -518,9 +558,9 @@ def register_items_routes(
         """
         List the side chats available in a session's Workspace rail.
 
-        Only the owner of the session's root starts side chats there, so only
-        that owner gets any, in id order; anyone else, admins included, gets an
-        empty page. Opening and closing tabs is local to each device.
+        The owner of the session's root gets every one, in id order. A project member
+        gets those they started there, which the project owner owns; anyone else, admins
+        included, gets an empty page. Opening and closing tabs is local to each device.
 
         :param request: Inbound HTTP request; carries the caller identity.
         :param session_id: Parent session id, e.g. ``"conv_abc123"``.
@@ -539,21 +579,26 @@ def register_items_routes(
         )
         if parent is None:
             raise _session_not_found()
-        # Only the owner of the parent's root starts its side chats, so they are all theirs.
-        if not await asyncio.to_thread(
+        owner = await asyncio.to_thread(
             _is_session_owner,
             user_id,
             parent,
             auth_provider=auth_provider,
             permission_store=permission_store,
-        ):
-            return PaginatedList(data=[], has_more=False)
-        ids = await asyncio.to_thread(
-            conversation_store.list_side_chat_ids, parent.id, after=after, limit=limit + 1
         )
-        has_more = len(ids) > limit
-        ids = ids[:limit]
-        rows = await asyncio.to_thread(conversation_store.get_conversations, ids)
+        if owner:
+            ids = await asyncio.to_thread(
+                conversation_store.list_side_chat_ids, parent.id, after=after, limit=limit + 1
+            )
+            has_more = len(ids) > limit
+            ids = ids[:limit]
+            rows = await asyncio.to_thread(conversation_store.get_conversations, ids)
+        elif user_id is None:
+            return PaginatedList(data=[], has_more=False)
+        else:
+            ids, rows, has_more = await asyncio.to_thread(
+                _side_chats_started_by, user_id, parent.id, after, limit
+            )
         return PaginatedList(
             data=[
                 SideChatSummary(

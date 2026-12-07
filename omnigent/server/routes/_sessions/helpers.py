@@ -11594,6 +11594,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
+        SIDE_CHAT_STARTED_BY_LABEL_KEY,
         SLACK_RESPONDER_LABEL_KEY,
         SLACK_RESPONDER_ROLE_LABEL_KEY,
         STUCK_LABEL_KEY,
@@ -11622,6 +11623,8 @@ def _reject_server_reserved_label_seed(
         STUCK_LABEL_KEY,
         # Selects a persona that the project owner wrote for a role.
         PROJECT_IDENTITY_LABEL_KEY,
+        # Lets the member who started an owner's side chat list it.
+        SIDE_CHAT_STARTED_BY_LABEL_KEY,
         # Lets a session reply in one Slack thread.
         SLACK_RESPONDER_LABEL_KEY,
         # Picks which role's memory a Slack responder may read.

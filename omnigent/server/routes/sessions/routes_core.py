@@ -320,6 +320,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_STARTED_BY_LABEL_KEY,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     follows_family_destinations,
@@ -352,6 +353,22 @@ from omnigent.version import VERSION
 
 # Harnesses whose sessions offer ``/rewind``.
 _REWIND_HARNESSES = frozenset({"claude-sdk", "claude-native"})
+# What a project member can't choose for a side chat of the owner's Lead or role: it runs
+# on the owner's host as the owner's session, with the source's agent and launch settings.
+_MEMBER_SIDE_CHAT_FIXED_FIELDS = frozenset(
+    {
+        "agent_id",
+        "terminal_launch_args",
+        "codex_bypass_sandbox",
+        "host_type",
+        "sandbox_provider",
+        "sandbox_profile_id",
+        "sandbox_profile_revision",
+        "host_id",
+        "workspace",
+        "workspaces",
+    }
+)
 
 
 def _permission_harness_for_session(
@@ -1464,17 +1481,61 @@ def register_core_routes(
 
     def _side_chat_allowed_sync(user_id: str | None, conversation: Conversation) -> bool:
         """Synchronous :func:`side_chat_allowed` for an already-read *conversation*."""
-        return _is_session_owner(
-            user_id,
-            conversation,
-            auth_provider=auth_provider,
-            permission_store=permission_store,
+        return (
+            _is_session_owner(
+                user_id,
+                conversation,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
+            or _member_side_chat_owner_sync(user_id, conversation) is not None
         )
+
+    def _member_side_chat_owner_sync(
+        user_id: str | None, conversation: Conversation
+    ) -> str | None:
+        """Whose side chat a project member starts from the project's Lead or a role.
+
+        A member with edit access may start one; it belongs to the project owner, who runs
+        and pays for it like their own. ``None`` for anyone else or any other session.
+        """
+        from omnigent.server.role_side_chat import project_role_of_session
+        from omnigent.stores.project_store.access import same_user_id
+
+        if user_id is None or project_store is None or permission_store is None:
+            return None
+        if (
+            conversation.parent_conversation_id is not None
+            or conversation.side_chat_parent_id is not None
+            or not conversation.project_id
+        ):
+            return None
+        project = project_store.get(conversation.project_id, user_id=user_id)
+        if project is None or not project.user_id or same_user_id(project.user_id, user_id):
+            return None
+        session_id = normalize_uuid(conversation.id) or conversation.id
+        if project_role_of_session(project, session_id, conversation_store, project_store) is None:
+            return None
+        if not check_session_access(
+            user_id,
+            conversation.id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+            conversation=conversation,
+        ):
+            return None
+        owner = conversation_store.get_session_owner(conversation.id, owner_only=True)
+        return owner if owner is not None and same_user_id(owner, project.user_id) else None
 
     async def side_chat_allowed(
         user_id: str | None, session_id: str, conversation: Conversation | None = None
     ) -> bool:
-        """Whether *user_id* may start side chats in a session: its root's owner only."""
+        """Whether *user_id* may start side chats in a session.
+
+        Its root's owner may; so may a project member with edit access, in the project's
+        Lead or role sessions.
+        """
         if auth_provider is None or permission_store is None:
             return True
         conv = conversation or await asyncio.to_thread(
@@ -5398,6 +5459,9 @@ def register_core_routes(
                     f"Session not found: {source_id!r}",
                     code=ErrorCode.NOT_FOUND,
                 )
+        # Who the fork belongs to: the caller, except a member's side chat of the
+        # project's Lead or a role, which is the project owner's.
+        fork_owner = user_id
         if body.side_chat and not await asyncio.to_thread(
             _is_session_owner,
             user_id,
@@ -5405,9 +5469,19 @@ def register_core_routes(
             auth_provider=auth_provider,
             permission_store=permission_store,
         ):
-            raise OmnigentError(
-                "Only the session's owner can start a side chat", code=ErrorCode.FORBIDDEN
-            )
+            fork_owner = await asyncio.to_thread(_member_side_chat_owner_sync, user_id, source)
+            if fork_owner is None:
+                raise OmnigentError(
+                    "Only the session's owner can start a side chat", code=ErrorCode.FORBIDDEN
+                )
+            # It runs on the owner's host with the session's own settings.
+            chosen = body.model_fields_set & _MEMBER_SIDE_CHAT_FIXED_FIELDS
+            if chosen:
+                raise OmnigentError(
+                    "A side chat in someone else's session keeps its own settings; "
+                    f"leave out {', '.join(sorted(chosen))}",
+                    code=ErrorCode.FORBIDDEN,
+                )
         if source.agent_id is None:
             raise OmnigentError(
                 "Source session has no agent binding — cannot fork.",
@@ -5431,7 +5505,7 @@ def register_core_routes(
             from omnigent.server.auth import RESERVED_USER_LOCAL
 
             assert source.inference_snapshot is not None
-            if source.inference_snapshot["owner_id"] != (user_id or RESERVED_USER_LOCAL):
+            if source.inference_snapshot["owner_id"] != (fork_owner or RESERVED_USER_LOCAL):
                 raise OmnigentError(
                     "This session's inference configuration belongs to another user. "
                     "Start a new session to use your own provider connection.",
@@ -5558,7 +5632,7 @@ def register_core_routes(
                 conversation=source,
             )
         )
-        needs_own_copy = redacted_fork or agent_needs_own_copy(base_agent, user_id)
+        needs_own_copy = redacted_fork or agent_needs_own_copy(base_agent, fork_owner)
         if needs_own_copy and artifact_store is None:
             raise OmnigentError("artifact store is not configured", code=ErrorCode.INTERNAL_ERROR)
 
@@ -5727,6 +5801,8 @@ def register_core_routes(
         if body.side_chat:
             extra_labels[SIDE_CHAT_LABEL_KEY] = "1"
             extra_labels[SIDE_CHAT_SOURCE_LABEL_KEY] = source_id
+            if user_id is not None and fork_owner != user_id:
+                extra_labels[SIDE_CHAT_STARTED_BY_LABEL_KEY] = user_id
 
         # A managed fork's chosen sandbox host id is born with the row, as on a
         # create: the caller routes the fork by it until its host binds, so no
@@ -5832,7 +5908,7 @@ def register_core_routes(
         try:
             fork_resolution = await resolve_project_session_create(
                 body=fork_create_body,
-                user_id=user_id,
+                user_id=fork_owner,
                 project_store=project_store,
             )
         except OmnigentError as exc:
@@ -5961,7 +6037,7 @@ def register_core_routes(
                 conversation_id=fork_id,
                 project_id=fork_project_id,
                 file_id_map=fork_file_id_map,
-                created_by=user_id,
+                created_by=fork_owner,
                 side_chat_parent_id=source.id if body.side_chat else None,
             )
         except LookupError as exc:
@@ -6037,9 +6113,9 @@ def register_core_routes(
         # both create paths: a managed-guard failure (misconfigured server,
         # unconfigured provider) must not leave the just-forked session
         # unowned and thus invisible to the caller.
-        if permission_store is not None and user_id is not None and not continue_source:
-            await asyncio.to_thread(permission_store.ensure_user, user_id)
-            await asyncio.to_thread(permission_store.grant, user_id, new_conv.id, LEVEL_OWNER)
+        if permission_store is not None and fork_owner is not None and not continue_source:
+            await asyncio.to_thread(permission_store.ensure_user, fork_owner)
+            await asyncio.to_thread(permission_store.grant, fork_owner, new_conv.id, LEVEL_OWNER)
         from omnigent.server.managed_hosts import read_managed_repo_workspaces
 
         # Provision in the background with the caller's credentials. Use explicit

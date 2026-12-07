@@ -178,9 +178,9 @@ export function useCanComment(conversationId: string): boolean {
 }
 
 /**
- * Whether the viewer can start side chats in a session: only the owner of its
- * root can. Uses the server's answer, falling back to the viewer's permission
- * level for servers that don't send one.
+ * Whether the viewer can start side chats in a session: the owner of its root, and
+ * project members in the project's Lead and role sessions. Uses the server's answer,
+ * falling back to the viewer's permission level for servers that don't send one.
  */
 export function useCanStartSideChat(
   sessionId: string | null | undefined,

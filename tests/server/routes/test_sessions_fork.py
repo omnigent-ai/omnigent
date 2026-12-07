@@ -50,11 +50,17 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_STARTED_BY_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.server.helpers import create_test_agent
+from tests.server.routes.test_project_file_comments import _agent_session
+from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
+from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
+from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
+from tests.server.routes.test_projects_crud import project_agents as project_agents
 
 # ── Minimal store stubs ──────────────────────────────────────────
 
@@ -747,6 +753,98 @@ async def test_side_chats_are_listed_for_their_parent_on_every_device(
     sidebar_ids = {row["id"] for row in sidebar.json()["data"]}
     assert plain_fork["id"] in sidebar_ids
     assert not sidebar_ids & {side_chat["id"], another_side_chat["id"], other_side_chat["id"]}
+
+
+@pytest.mark.asyncio
+async def test_a_project_member_starts_side_chats_of_the_lead_and_roles_that_the_owner_owns(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Edit members may ask the Lead or a role in a side chat; it's the owner's, run as theirs."""
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    client = multi_user_client
+    owner, member = _as_user(ALICE), _as_user(BOB)
+    viewer, stranger = ({"X-Forwarded-Email": f"zz-{name}@example.com"} for name in ("v", "s"))
+    project = (
+        await client.post("/v1/projects", json={"name": "zz-side (throwaway)"}, headers=owner)
+    ).json()
+    project_id, lead_id = project["id"], project["main_session_id"]
+    shared = await client.post(
+        f"/v1/projects/{project_id}/shares", json={"user_id": BOB}, headers=owner
+    )
+    assert shared.status_code == 200, shared.text
+    role = (
+        await client.post(
+            f"/v1/projects/{project_id}/identities",
+            json={"name": "zz Designer", "instructions": "You design."},
+            headers=owner,
+        )
+    ).json()
+    role_session = _agent_session(db_uri, project_id, role["id"])
+    SqlAlchemyProjectStore(db_uri).set_identity_session(
+        project_id,
+        role["id"],
+        role_session,
+        user_id=ALICE,
+        expected_session_id=role.get("active_session_id"),
+    )
+    ordinary = _agent_session(db_uri, project_id)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("zz-v@example.com")
+    permissions.grant("zz-v@example.com", lead_id, LEVEL_READ)
+
+    async def side_chat(source_id: str, headers: dict, **body: Any) -> httpx.Response:
+        return await client.post(
+            f"/v1/sessions/{source_id}/fork", json={"side_chat": True, **body}, headers=headers
+        )
+
+    for source_id, headers, allowed in (
+        (lead_id, owner, True),
+        (lead_id, member, True),
+        (role_session, member, True),
+        (ordinary, member, False),
+        (lead_id, viewer, False),
+    ):
+        snapshot = await client.get(f"/v1/sessions/{source_id}", headers=headers)
+        assert snapshot.json()["side_chat_allowed"] is allowed, (source_id, headers)
+    # Only the Lead and roles, only for edit members, and only with the source's settings.
+    assert (await side_chat(ordinary, member)).status_code == 403
+    assert (await side_chat(lead_id, viewer)).status_code == 403
+    assert (await side_chat(lead_id, stranger)).status_code in (403, 404)
+    bypass = await side_chat(
+        lead_id, member, terminal_launch_args=["--permission-mode", "bypassPermissions"]
+    )
+    assert bypass.status_code == 403 and "terminal_launch_args" in bypass.text
+
+    started = await side_chat(lead_id, member)
+    assert started.status_code == 201, started.text
+    side = started.json()
+    # The owner owns it, so it runs and is billed as theirs; the member edits it via the project.
+    assert permissions.get(ALICE, side["id"]).level == LEVEL_OWNER
+    assert permissions.get(BOB, side["id"]) is None
+    assert side["permission_level"] == LEVEL_EDIT
+    labels = SqlAlchemyConversationStore(db_uri).get_conversation(side["id"]).labels
+    assert labels[SIDE_CHAT_STARTED_BY_LABEL_KEY] == BOB
+    role_side = (await side_chat(role_session, member)).json()
+    own = (await side_chat(lead_id, owner)).json()
+    assert SIDE_CHAT_STARTED_BY_LABEL_KEY not in (
+        SqlAlchemyConversationStore(db_uri).get_conversation(own["id"]).labels
+    )
+    # The rail: the member sees the ones they started; the owner sees all of them.
+    assert await _side_chat_ids(client, lead_id, headers=member) == {side["id"]}
+    assert await _side_chat_ids(client, lead_id, headers=owner) == {side["id"], own["id"]}
+    assert await _side_chat_ids(client, role_session, headers=member) == {role_side["id"]}
+    forged = await client.patch(
+        f"/v1/sessions/{own['id']}",
+        json={"labels": {SIDE_CHAT_STARTED_BY_LABEL_KEY: BOB}},
+        headers=owner,
+    )
+    assert forged.status_code == 400, forged.text
+    # Leaving the project ends the member's access to it.
+    left = await client.delete(f"/v1/projects/{project_id}/shares/{BOB}", headers=owner)
+    assert left.status_code == 200, left.text
+    gone = await client.get(f"/v1/sessions/{side['id']}", headers=member)
+    assert gone.status_code in (403, 404), gone.text
 
 
 @pytest.mark.asyncio

@@ -1034,6 +1034,16 @@ describe("createSideChat", () => {
     },
   );
 
+  it("leaves a member's side chat, which the owner owns, for the server to bind", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockJsonResponse(source))
+      .mockResolvedValueOnce(mockJsonResponse({ ...fork, permission_level: 2 }));
+
+    await expect(createSideChat(source.id)).resolves.toEqual({ childSessionId: fork.id });
+    // Only the owner attaches a runner; the first message binds it to the source's.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("allows an in-process session to use normal dispatch without a host or runner id", async () => {
     fetchMock
       .mockResolvedValueOnce(

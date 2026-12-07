@@ -141,6 +141,10 @@ SIDE_CHAT_LABEL_KEY = "omnigent.side_chat"
 # Server-owned routing ancestry; it does not require a workspace or own a runner.
 SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
 
+# Server-owned: the project member who started a side chat that belongs to the project
+# owner, from the project's Lead or a role. The rail lists it for them too.
+SIDE_CHAT_STARTED_BY_LABEL_KEY = "omnigent.side_chat.started_by"
+
 # Server-owned: "<slack link id>:<thread ts>" for the session that answers one Slack
 # thread. It may reply only in that thread, so clients can't set it and forks drop it.
 SLACK_RESPONDER_LABEL_KEY = "omnigent.slack_responder"
@@ -326,6 +330,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     CLOSED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_STARTED_BY_LABEL_KEY,
     SLACK_RESPONDER_LABEL_KEY,
     SLACK_RESPONDER_ROLE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
