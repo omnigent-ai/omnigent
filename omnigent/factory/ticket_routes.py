@@ -336,6 +336,13 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         """One ticket, with its open ask."""
         return await run(request, caller, tickets.get_ticket, ticket_id)
 
+    @router.get(ticket_path + "/final-result")
+    async def final_result(
+        request: Request, ticket_id: TicketId, caller: reader
+    ) -> dict[str, Any]:
+        """The current completion's final update, or an explicit bounded-read status."""
+        return await run(request, caller, tickets.final_result, ticket_id)
+
     @router.patch(ticket_path)
     async def update_ticket(
         request: Request, ticket_id: TicketId, body: TicketEdit, caller: editor

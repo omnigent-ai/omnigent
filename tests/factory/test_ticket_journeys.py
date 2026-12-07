@@ -829,3 +829,236 @@ async def test_public_gitlab_pipeline_summary_and_retry_grid(
         )
         route.mock(side_effect=reply)
         assert (await call("GET", ticket + "/pull-requests/status"))["data"] == data
+
+
+@pytest.mark.parametrize(
+    ("case", "state"),
+    [
+        ("present", "present"),
+        ("retained-stage-settings", "present"),
+        ("reopened", "not_completed"),
+        ("racing-reopen", "present"),
+        ("recompleted-empty", "absent"),
+        ("recompleted-final", "present"),
+        ("no-final", "absent"),
+        ("reclassified-reopen", "absent"),
+        ("unrecorded-moves", "unavailable"),
+        ("truncated", "unavailable"),
+        ("budget-edge", "present"),
+        ("undecodable", "unavailable"),
+        ("cipher-outage", "retryable"),
+    ],
+)
+async def test_pinned_result_read_grid(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, server: Any, case: str, state: str
+) -> None:
+    """Guards encrypted lifecycle selection, privacy and fixed query cost across real routes."""
+    from omnigent.db import envelope
+    from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    call = board.request
+    ticket = "/" + (await call("POST", title="Pinned result"))["id"]
+    await call("PATCH", ticket, stage_id="done")
+    newest = FINAL + " The second result supersedes the first."
+    if case != "no-final":
+        await call("POST", ticket + "/comments", text=FINAL, final=True)
+        await call("POST", ticket + "/comments", text=newest, final=True)
+    if case == "retained-stage-settings":
+        # Retained-stage edits change the answer without moving the ticket or its activity.
+        snapshots = []
+        for complete in (True, False, True):
+            board.factory.settings.update_stages(
+                board.project,
+                actor=ticket_store.EventActor(user_id=ALICE),
+                document={
+                    "stages": [
+                        {"id": "open", "name": "Open"},
+                        {
+                            "id": "done",
+                            "name": "Done",
+                            "is_complete": complete,
+                            "outcome": "done" if complete else None,
+                        },
+                        {
+                            "id": "archived",
+                            "name": "Archived",
+                            "is_complete": True,
+                            "outcome": "done",
+                        },
+                    ]
+                },
+                moves={},
+            )
+            with recorded_statements(db_uri) as reads:
+                snapshots.append(await call("GET", ticket + "/final-result"))
+            assert sum("FROM project_tickets" in sql for sql in reads) == 1
+            assert sum("FROM project_ticket_events" in sql for sql in reads) == int(complete)
+        original, active, restored = snapshots
+        assert [entry["state"] for entry in snapshots] == ["present", "not_completed", "present"]
+        assert len({(entry["stage_id"], entry["last_position"]) for entry in snapshots}) == 1
+        assert original["stage_settings_fingerprint"] != active["stage_settings_fingerprint"]
+        assert active["stage_settings_fingerprint"] != restored["stage_settings_fingerprint"]
+        # Identical restored settings make the original answer current again.
+        assert original == restored
+    if case in {"reopened", "recompleted-empty", "recompleted-final"}:
+        await call("PATCH", ticket, stage_id="open")
+        if case != "reopened":
+            await call("PATCH", ticket, stage_id="done")
+        if case == "recompleted-final":
+            newest = FINAL + " This is the result of the new completion."
+            await call("POST", ticket + "/comments", text=newest, final=True)
+    if case == "reclassified-reopen":
+        await call("PATCH", ticket, stage_id="review")
+        await call("PATCH", ticket, stage_id="done")
+        board.factory.settings.update_stages(
+            board.project,
+            actor=ticket_store.EventActor(user_id=ALICE),
+            document={
+                "stages": [
+                    {"id": "open", "name": "Open"},
+                    {"id": "review", "name": "Review", "is_complete": True, "outcome": "done"},
+                    {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
+                ]
+            },
+            moves={},
+        )
+    if case == "unrecorded-moves":
+        await call("PATCH", ticket, stage_id="open")
+        # Reach the real capacity through the reserved completion write, without 2,000 requests.
+        with board.factory.tickets._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(SqlProjectTicket.id == ticket[1:])
+                .values(next_event_position=ticket_store.TICKET_EVENT_CAP - 2)
+            )
+        await call("PATCH", ticket, stage_id="done", comment=newest, final=True)
+        for stages, moves in (
+            (
+                [
+                    {"id": "open", "name": "Open"},
+                    {"id": "review", "name": "Review"},
+                    {"id": "complete", "name": "Complete", "is_complete": True, "outcome": "done"},
+                ],
+                {"done": "open"},
+            ),
+            (
+                [
+                    {"id": "review", "name": "Review"},
+                    {"id": "complete", "name": "Complete", "is_complete": True, "outcome": "done"},
+                ],
+                {"open": "complete"},
+            ),
+        ):
+            board.factory.settings.update_stages(
+                board.project,
+                actor=ticket_store.EventActor(user_id=ALICE),
+                document={"stages": stages},
+                moves=moves,
+            )
+    # Bulk ordinary activity exercises the page limit without hundreds of HTTP writes.
+    count = {"truncated": 100, "budget-edge": 99, "unrecorded-moves": 0}.get(case, 1)
+    board.factory.tickets.edit_ticket(
+        board.project,
+        ticket[1:],
+        edit=lambda _project, _ticket, _latest: ticket_store.TicketChange(
+            events=[("comment", {"text": "Later ordinary note", "audience": "agents"})] * count
+        ),
+        actor=ticket_store.EventActor(user_id=ALICE),
+    )
+    before = await call("GET", ticket)
+    if case == "undecodable":
+        # Corrupt only event bytes; ticket/project/ask envelopes remain readable.
+        with board.factory.tickets._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicketEvent)
+                .where(
+                    SqlProjectTicketEvent.ticket_id == ticket[1:],
+                    SqlProjectTicketEvent.kind == ticket_store.EVENT_KINDS["comment"],
+                )
+                .values(payload=sa.type_coerce(sa.literal(b"broken"), sa.LargeBinary))
+            )
+    # A real committed reopen between the two SELECTs must not mix activity revisions.
+    reopened = False
+
+    def reopen_between_reads(connection: Any, cursor: Any, sql: str, *args: Any) -> None:
+        nonlocal reopened
+        if case == "cipher-outage" and "FROM project_ticket_events" in sql:
+            cipher.failure = "decrypt"
+        if case == "racing-reopen" and not reopened and "FROM project_ticket_events" in sql:
+            reopened = True
+            board.factory.tickets.edit_ticket(
+                board.project,
+                ticket[1:],
+                actor=ticket_store.EventActor(user_id=ALICE),
+                edit=lambda *_args: ticket_store.TicketChange(
+                    stage_id="open", payload={"stage": {"id": "open", "is_complete": False}}
+                ),
+            )
+
+    engine = board.factory.tickets._engine
+    sa.event.listen(engine, "before_cursor_execute", reopen_between_reads)
+    try:
+        with recorded_statements(db_uri) as statements:
+            response = await board.client.get(
+                board.path + ticket + "/final-result", headers=AS_ALICE
+            )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", reopen_between_reads)
+        cipher.failure = None
+    if case == "cipher-outage":
+        assert response.status_code == 503, response.text
+        assert response.headers["Retry-After"] == "1"
+        assert response.json()["error"]["code"] == "storage_unavailable"
+        recovered = await call("GET", ticket + "/final-result")
+        assert (
+            recovered["state"] == "present"
+            and recovered["last_position"] == before["last_position"]
+        )
+        return
+    assert response.status_code == 200, response.text
+    result = response.json()
+    ticket_reads = [sql for sql in statements if "FROM project_tickets" in sql]
+    event_reads = [sql for sql in statements if "FROM project_ticket_events" in sql]
+    if not reopened:
+        assert len(ticket_reads) == 1
+        assert len(event_reads) == (
+            0 if state == "not_completed" or case == "unrecorded-moves" else 1
+        )
+    assert result["state"] == state
+    assert result["stage_id"] == before["stage_id"]
+    assert result["last_position"] == before["last_position"]
+    if state == "present":
+        assert result["result"]["text"] == newest
+        assert result["result"]["position"] < result["last_position"]
+        assert result["result"]["user_id"] == ALICE
+    else:
+        assert result["result"] is None
+    if state == "unavailable":
+        assert result["reason"] == (
+            "unreadable_history" if case == "undecodable" else "history_limit"
+        )
+    # The new read never changes the ordinary ticket or synthesizes a result field there.
+    after = await call("GET", ticket)
+    if reopened:
+        assert after["stage_id"] == "open"
+        assert after["last_position"] > result["last_position"]
+        assert (await call("GET", ticket + "/final-result"))["state"] == "not_completed"
+    else:
+        assert after == before
+    assert "final_result" not in (await call("GET"))["data"][0]
+    await call("GET", ticket + "/final-result", user=AS_BOB, status=404)
+    _share(db_uri, board.project, LEVEL_READ)
+    assert (await call("GET", ticket + "/final-result", user=AS_BOB))["state"] == (
+        "not_completed" if reopened else state
+    )
+    if case == "present":
+        off_client, _, _ = await server("")
+        with recorded_statements(db_uri) as gated:
+            refused = await off_client.get(board.path + ticket + "/final-result", headers=AS_ALICE)
+        assert refused.status_code == 404
+        assert not any("FROM project_ticket" in sql for sql in gated)
+    board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
+    await call("GET", ticket + "/final-result", status=404)

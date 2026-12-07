@@ -1330,8 +1330,9 @@ class SqlAlchemyProjectTicketStore:
         since_position: int | None = None,
         limit: int = 50,
         newest_first: bool = False,
+        before_position: int | None = None,
     ) -> Page[TicketEvent]:
-        """Page events by position, reading the same index backwards for *newest_first*."""
+        """Page events by position, optionally below a ticket snapshot's watermark."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return Page([])
@@ -1366,6 +1367,8 @@ class SqlAlchemyProjectTicketStore:
             )
         if since_position is not None and (newest_first or not use_cursor):
             stmt = stmt.where(SqlProjectTicketEvent.position > since_position)
+        if before_position is not None:
+            stmt = stmt.where(SqlProjectTicketEvent.position < before_position)
         order = (SqlProjectTicketEvent.position, SqlProjectTicketEvent.id)
         stmt = stmt.order_by(
             *(column.desc() if newest_first else column for column in order)

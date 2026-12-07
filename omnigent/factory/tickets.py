@@ -31,7 +31,11 @@ from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
 from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
-from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopeDecodeError, get_envelope_cipher
+from omnigent.db.envelope import (
+    FACTORY_ENVELOPE_DOMAIN,
+    EnvelopeDecodeError,
+    get_envelope_cipher,
+)
 from omnigent.db.envelope_rows import record_unreadable_row
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -108,6 +112,8 @@ logger = logging.getLogger(__name__)
 TITLE_MAX_CHARS = 160
 DESCRIPTION_MAX_CHARS = 3_000
 COMMENT_MAX_CHARS = 2_000
+#: Maximum activity entries inspected for a pinned result, plus one truncation sentinel.
+FINAL_RESULT_EVENT_LIMIT = 100
 LABELS_MAX = 20
 LABEL_KEY_MAX_CHARS = 64
 LABEL_VALUE_MAX_CHARS = 256
@@ -1156,6 +1162,85 @@ def _view_roles(
             raise name
         decoded[identity_id] = name
     return Roles(decoded, frozenset(retired_identities(factory_settings(project.config))))
+
+
+def final_result(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
+    """Read at most one activity page; never mistake incomplete history for absence.
+
+    The watermark identifies result-relevant state, not a unique generation. Its
+    settings fingerprint covers resolved stage ids and completion flags, the only
+    current stage fields selection reads. Restoring identical settings restores
+    the same result, so A to B to A safely reuses A's fingerprint. Clients compare
+    it together with the ticket's stage id and activity position.
+    """
+    require_level(caller, LEVEL_READ)
+    ticket = _found(factory, caller, ticket_id)
+    stages = _stages(caller.project)
+    stage_settings = sorted((stage.id, stage.is_complete) for stage in stages.stages)
+    response: dict[str, Any] = {
+        "stage_id": ticket.stage_id,
+        "last_position": ticket.next_event_position - 1,
+        "stage_settings_fingerprint": hashlib.sha256(
+            json.dumps(stage_settings, separators=(",", ":")).encode()
+        ).hexdigest(),
+        "state": "not_completed",
+        "result": None,
+    }
+    stage = stages.get(ticket.stage_id)
+    if stage is None or not stage.is_complete:
+        return response
+    # Stage removal can move a full ticket without recording an event. Its old
+    # final and unchanged watermark cannot establish lifecycle continuity.
+    if ticket.next_event_position >= TICKET_EVENT_CAP:
+        return {**response, "state": "unavailable", "reason": "history_limit"}
+    try:
+        page = factory.tickets.list_events(
+            caller.project.id,
+            ticket.id,
+            limit=FINAL_RESULT_EVENT_LIMIT,
+            newest_first=True,
+            before_position=ticket.next_event_position,
+        )
+    except EnvelopeDecodeError:
+        return {**response, "state": "unavailable", "reason": "unreadable_history"}
+    for event in page.items:
+        payload = event.payload
+        if event.kind == "comment" and payload.get("final") is True:
+            text = payload.get("text")
+            if not isinstance(text, str) or not text.strip():
+                return {**response, "state": "unavailable", "reason": "unreadable_history"}
+            return {
+                **response,
+                "state": "present",
+                "result": {
+                    "event_id": event.id,
+                    "position": event.position,
+                    "text": text,
+                    "user_id": event.actor.user_id,
+                    "session_id": event.actor.session_id,
+                    "created_at": event.created_at,
+                },
+            }
+        if event.kind == "updated" and "stage" in payload:
+            moved_to = payload["stage"]
+            previous = payload.get("previous_stage")
+            if not isinstance(moved_to, Mapping) or (
+                previous is not None and not isinstance(previous, Mapping)
+            ):
+                return {**response, "state": "unavailable", "reason": "unreadable_history"}
+            # Current definitions may reclassify a historical active stage as an
+            # end stage; only its recorded flag can prove that interval's boundary.
+            if not isinstance(moved_to.get("is_complete"), bool) or (
+                isinstance(previous, Mapping) and not isinstance(previous.get("is_complete"), bool)
+            ):
+                return {**response, "state": "unavailable", "reason": "unreadable_history"}
+            if moved_to["is_complete"] is False or (
+                isinstance(previous, Mapping) and previous["is_complete"] is False
+            ):
+                return {**response, "state": "absent"}
+    if page.next_cursor is not None:
+        return {**response, "state": "unavailable", "reason": "history_limit"}
+    return {**response, "state": "absent"}
 
 
 def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
