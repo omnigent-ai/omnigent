@@ -126,7 +126,12 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   let createAction = null;
   if (projectId !== null && canEdit) {
     createAction = (
-      <FactoryProjectActions key={projectId} projectId={projectId} compact={isMobile} />
+      <FactoryProjectActions
+        key={projectId}
+        projectId={projectId}
+        compact={isMobile}
+        onNewTicket={() => useProjectComposerStore.getState().setOpen(false)}
+      />
     );
   } else if (canCreateSession) {
     createAction = (
