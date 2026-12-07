@@ -497,17 +497,53 @@ it("shares a project and links then unlinks its Slack channel", async () => {
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
   const slack = await screen.findByRole("region", { name: /Slack channels/ });
-  fireEvent.change(within(slack).getByRole("textbox", { name: "Channel ID" }), {
-    target: { value: "C0123ABCD" },
+  const channel = within(slack).getByRole("textbox", { name: "Channel link or ID" });
+  const workspace = within(slack).getByRole("textbox", { name: "Workspace ID (optional)" });
+  fireEvent.change(channel, { target: { value: "C0123ABCD" } });
+  expect(channel).toHaveValue("C0123ABCD");
+  fireEvent.change(workspace, { target: { value: "T0789IJKL" } });
+  fireEvent.change(channel, {
+    target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
   });
+  expect(channel).toHaveValue("C0123ABCD");
+  expect(workspace).toHaveValue("T0123ABCD");
+  fireEvent.change(channel, { target: { value: "G0456EFGH" } });
+  expect(workspace).toHaveValue("");
+  fireEvent.change(channel, {
+    target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
+  });
+  // A new Copy-link URL must not inherit the previous link's workspace.
+  fireEvent.change(channel, {
+    target: { value: "https://example.enterprise.slack.com/archives/G0456EFGH?from=channel" },
+  });
+  expect(channel).toHaveValue("G0456EFGH");
+  expect(workspace).toHaveValue("");
   fireEvent.change(within(slack).getByRole("textbox", { name: "Channel name (optional)" }), {
     target: { value: "project-updates" },
   });
   fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
   expect(await within(slack).findByText("#project-updates")).toBeVisible();
+  expect(server.links[0]).toMatchObject({ channel_id: "G0456EFGH", team_id: null });
+  await waitFor(() => expect(channel).toHaveValue(""));
   fireEvent.click(within(slack).getByRole("button", { name: "Unlink #project-updates" }));
   await within(slack).findByText("No Slack channels linked.");
   expect(server.links).toEqual([]);
+  fireEvent.change(channel, {
+    target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
+  });
+  fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
+  expect(await within(slack).findByText("C0123ABCD")).toBeVisible();
+  expect(server.links[0]).toMatchObject({ channel_id: "C0123ABCD", team_id: "T0123ABCD" });
+  await waitFor(() => expect(channel).toHaveValue(""));
+  fireEvent.change(channel, {
+    target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
+  });
+  fireEvent.change(workspace, { target: { value: "T0789IJKL" } });
+  fireEvent.change(channel, {
+    target: { value: "https://example.slack.com/archives/C0789IJKL" },
+  });
+  expect(channel).toHaveValue("C0789IJKL");
+  expect(workspace).toHaveValue("T0789IJKL");
 });
 
 it.each([

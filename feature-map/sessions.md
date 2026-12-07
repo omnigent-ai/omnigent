@@ -243,6 +243,10 @@ the header menu), and each place is a separate entry point.
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
   channels · Beta** in Project settings to link or unlink a channel immediately.
+  Paste a Slack channel link or enter its ID; client links also fill the workspace
+  ID, while Copy-link URLs need no workspace ID.
+  A client link replaces the workspace ID, including a manually entered value;
+  archive links and raw channel IDs preserve a manually entered workspace ID.
   `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers that main flow and
   keeps the section unmounted without Slack requests when project Factory or
   beta storage is off. The server's ownership, channel uniqueness and route
