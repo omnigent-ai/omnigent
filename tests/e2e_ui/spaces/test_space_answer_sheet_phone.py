@@ -62,6 +62,7 @@ def test_phone_answer_sheet_takes_a_tap_on_an_option(page: Page, spaces_server: 
 
     # The live-status consent dialog's buttons are touch-sized on a phone.
     frame.get_by_role("button", name="Show live status").click()
+    _expect_touch_size(page.get_by_role("button", name="Close", exact=True), "consent Close")
     _expect_touch_size(page.get_by_role("button", name="Allow", exact=True), "consent Allow")
     _expect_touch_size(
         page.get_by_role("button", name="Don’t allow", exact=True), "consent decline"
@@ -84,7 +85,8 @@ def test_phone_answer_sheet_takes_a_tap_on_an_option(page: Page, spaces_server: 
     expect(popover.get_by_text("Ready in a moment")).to_be_hidden()
     form.get_by_text("Parquet", exact=True).tap()
     expect(form.get_by_role("radio", name="Parquet")).to_be_checked()
-
+    # Choosing an option is a change, so the sheet waits for its quiet interval before Submit.
+    _when_armed(popover)
     form.locator(_SUBMIT).click()
     verdict = _answered(question, question_sink)["hookSpecificOutput"]["decision"]
     assert verdict["updatedInput"]["answers"] == {_FORMAT_QUESTION: "Parquet"}, verdict

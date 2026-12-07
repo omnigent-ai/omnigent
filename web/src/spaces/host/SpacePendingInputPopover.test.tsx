@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import type { Conversation } from "@/hooks/useConversations";
 import * as viewport from "@/hooks/useIsMobileViewport";
+import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import type { InboxItem } from "@/lib/inbox";
 import { collectInboxItems } from "@/lib/inbox";
 import {
@@ -24,6 +25,9 @@ vi.mock("@/lib/sessionsApi", async (importActual) => ({
 vi.mock("@/hooks/useIsMobileViewport", async (importActual) => ({
   ...(await importActual<typeof viewport>()),
   useIsMobileViewport: vi.fn(() => false),
+}));
+vi.mock("@/hooks/useIOSNativeKeyboardInset", () => ({
+  useIOSNativeKeyboardInset: vi.fn(() => 0),
 }));
 
 function conversation(overrides: Partial<Conversation> = {}): Conversation {
@@ -201,21 +205,21 @@ describe("SpacePendingInputPopover", () => {
     }
   });
 
-  it("a rejected tap doesn't restart the wait, so a tap once it ends goes through", () => {
+  it("a stream of presses 200 ms apart never answers, but a press after a pause does", () => {
     vi.useFakeTimers();
     try {
       renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
       const approveButton = screen.getByRole("button", { name: /^(Accept|Approve|Allow)/ });
 
-      // Two taps 100 ms apart land inside the 250 ms wait: each is rejected.
-      act(() => vi.advanceTimersByTime(100));
-      press(approveButton);
-      act(() => vi.advanceTimersByTime(100));
-      press(approveButton);
+      // Each press lands inside the wait that the one before it restarted, so none answers.
+      for (let index = 0; index < 4; index += 1) {
+        press(approveButton);
+        act(() => vi.advanceTimersByTime(200));
+      }
       expect(sessionsApi.approve).not.toHaveBeenCalled();
 
-      // The wait ended 250 ms after the popover last changed, not 250 ms after the last tap.
-      act(() => vi.advanceTimersByTime(60));
+      // Once the viewer has paused past the wait, a press answers.
+      act(() => vi.advanceTimersByTime(100));
       expect(armed()).toBe(true);
       press(approveButton);
       expect(sessionsApi.approve).toHaveBeenCalledWith(
@@ -225,6 +229,40 @@ describe("SpacePendingInputPopover", () => {
       );
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("answers a tap spaced 300 ms after an early one", () => {
+    vi.useFakeTimers();
+    try {
+      renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+      const approveButton = screen.getByRole("button", { name: /^(Accept|Approve|Allow)/ });
+
+      press(approveButton);
+      expect(sessionsApi.approve).not.toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(300));
+      press(approveButton);
+      expect(sessionsApi.approve).toHaveBeenCalledWith(
+        "sess_1",
+        "eli_1",
+        expect.objectContaining({ action: "accept" }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the sheet's header above the on-screen keyboard on a phone", () => {
+    vi.mocked(viewport.useIsMobileViewport).mockReturnValue(true);
+    vi.mocked(useIOSNativeKeyboardInset).mockReturnValue(300);
+    try {
+      renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+      const popover = screen.getByTestId("space-pending-input-popover");
+      expect(popover.style.bottom).toBe("300px");
+      expect(popover.style.maxHeight).toContain("100vh - 300px");
+      expect(popover.style.maxHeight).toContain("safe-area-inset-top");
+    } finally {
+      vi.mocked(useIOSNativeKeyboardInset).mockReturnValue(0);
     }
   });
 
