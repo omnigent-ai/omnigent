@@ -89,7 +89,7 @@ import {
   useBrowseLocationChanges,
 } from "./filesPane/browseLocations";
 import { sessionChoiceCount, workingCopyComparisonsAt } from "@/lib/workingCopyComparisons";
-import { unrepresentableNote, WorkingCopyDiffReviewBody } from "./WorkingCopyDiffReview";
+import { leftOutNote, WorkingCopyDiffReviewBody } from "./WorkingCopyDiffReview";
 import { useLastInteractedSurface } from "./useLastInteractedSurface";
 import {
   landingStands,
@@ -411,7 +411,7 @@ function ComparisonNotes({
   asleep: boolean;
 }) {
   const listing = hostListing(comparison);
-  const leftOut = listing ? unrepresentableNote(listing.unrepresentableNames) : null;
+  const leftOut = listing ? leftOutNote(listing) : null;
   return (
     <>
       <ComparisonStatusRow view={view} asleep={asleep} />
@@ -932,6 +932,8 @@ function ChangesReviewAt({
     [view, changes.comparison, sandboxAsleep],
   );
   const typedHead = view.revisions.custom?.head ?? "";
+  // Committed changes alone until the host's first capture: not a clean working copy yet.
+  const snapshotPending = hostListing(changes.comparison)?.snapshotPending ?? false;
   const presentation = useMemo((): DiffReviewPresentation => {
     const base = view.trigger.base;
     return {
@@ -947,13 +949,18 @@ function ChangesReviewAt({
               title: "No Changes",
               message: `${typedHead} has no changes since it left ${base}.`,
             }
-          : {
-              title: "Working Copy Is Clean",
-              message:
-                base === null
-                  ? "There are no changes in the working copy."
-                  : `There are no changes compared with ${base}.`,
-            },
+          : snapshotPending
+            ? {
+                title: "Reading the Working Copy",
+                message: "Uncommitted changes appear here once the host has read them.",
+              }
+            : {
+                title: "Working Copy Is Clean",
+                message:
+                  base === null
+                    ? "There are no changes in the working copy."
+                    : `There are no changes compared with ${base}.`,
+              },
         noSearchMatches: (query) => ({
           title: "No Matching Files",
           message: `No changed files match “${query}”.`,
@@ -971,7 +978,7 @@ function ChangesReviewAt({
       },
       treeColumn: CHANGES_REVIEW_TREE_WIDTH,
     };
-  }, [view.trigger.base, typedHead, renderToolbar]);
+  }, [view.trigger.base, typedHead, snapshotPending, renderToolbar]);
   // A commit's review: the same chrome, without the session comparison's notes.
   const commitPresentation = useMemo(
     (): DiffReviewPresentation => ({
@@ -1051,6 +1058,11 @@ function ChangesReviewAt({
           onChoose={(commit) => {
             setChosenCommit({ oid: commit.oid, open: true });
             setCommitFocus({ target: "commit" });
+          }}
+          // The host's snapshot of the working copy: its uncommitted changes, in Changes.
+          onChooseWorkingCopy={() => {
+            view.showLastCommit();
+            showSection("changes", false);
           }}
         />
       )}

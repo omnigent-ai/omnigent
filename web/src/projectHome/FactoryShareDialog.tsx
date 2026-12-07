@@ -1,7 +1,15 @@
 // Who a Factory project is shared with, and at which level. Only a Manager, the owner
 // included, may see or change it; the server enforces every level and sharing mode.
 
-import { type FormEvent, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  type FormEvent,
+  type Ref,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   replaceEqualDeep,
   useInfiniteQuery,
@@ -64,7 +72,7 @@ interface ShareChange {
 }
 
 /** A route this server lacks answers without an error code; Factory refusals carry one. */
-function sharingUnsupported(cause: unknown): boolean {
+export function sharingUnsupported(cause: unknown): boolean {
   return cause instanceof ApiError && [404, 405].includes(cause.status) && cause.code === null;
 }
 
@@ -74,11 +82,13 @@ export function FactoryShareButton({
   projectName,
   owner,
   level,
+  buttonRef,
 }: {
   projectId: string;
   projectName: string;
   owner: boolean;
   level: number;
+  buttonRef?: Ref<HTMLButtonElement>;
 }) {
   const [open, setOpen] = useState(false);
   const allowed = canManageShares(level);
@@ -87,7 +97,7 @@ export function FactoryShareButton({
   if (!allowed) return null;
   return (
     <>
-      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+      <Button ref={buttonRef} size="sm" variant="outline" onClick={() => setOpen(true)}>
         <ShareIcon /> Share
       </Button>
       {open && (

@@ -19,7 +19,7 @@ import {
   type TicketAsk,
   type TicketLabel,
 } from "@/lib/factoryApi";
-import { Link } from "@/lib/routing";
+import { Link, useSearchParams } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 import { findCachedListRow } from "@/lib/sessionListCache";
 import { getSessionSharePath } from "@/lib/shareLink";
@@ -161,11 +161,12 @@ export function ticketRoleCards({
 
 /** The session's chat: beside the ticket on wide screens, the full session on phones. */
 function useChatHref(ticketId: string) {
+  const [search] = useSearchParams();
   const phone = useIsMobileViewport();
   return (sessionId: string) =>
     phone
       ? getSessionSharePath(encodeURIComponent(sessionId))
-      : projectTicketChatSearch(ticketId, sessionId);
+      : projectTicketChatSearch(ticketId, sessionId, search);
 }
 
 /** The session's status as its row reports it; nothing is assumed for one not read. */

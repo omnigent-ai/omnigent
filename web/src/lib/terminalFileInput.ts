@@ -97,25 +97,58 @@ export function terminalFileItemsLabel(names: readonly string[]): string {
   return `${first} and ${names.length - 1} more`;
 }
 
+/** Why files pasted or dropped on a terminal weren't added to its input. */
+export type TerminalFilesNoticeReason =
+  /** The terminal can't take these files: a paste, or a session that isn't on this machine. */
+  | "unsupported"
+  | "read-only"
+  /** A name holds a character no terminal input can carry safely. */
+  | "unsafe-name"
+  /** The drop's terminal reconnected, ended or changed while its paths were looked up. */
+  | "abandoned"
+  | "failed";
+
 /** What a paste or drop of `files` on a terminal says, as nothing is added to its input. */
 export function terminalFilesNotice(
   files: readonly File[],
-  { readOnly }: { readOnly: boolean },
+  reason: TerminalFilesNoticeReason,
 ): TerminalFilesNotice {
   const names = files.map(attachmentFilename);
+  const several = names.length > 1;
   const label = terminalFileItemsLabel(names);
-  const wasnt = names.length > 1 ? "weren't" : "wasn't";
-  if (readOnly) {
-    return {
-      title: "This terminal is view-only",
-      description: `You can't type in it, so ${label} ${wasnt} added.`,
-    };
+  const wasnt = several ? "weren't" : "wasn't";
+  const it = several ? "them" : "it";
+  switch (reason) {
+    case "read-only":
+      return {
+        title: "This terminal is view-only",
+        description: `You can't type in it, so ${label} ${wasnt} added.`,
+      };
+    case "unsafe-name":
+      return {
+        title: "This name can't be typed safely",
+        description: `${label} ${wasnt} added because a name has characters a terminal can't take, such as control or invisible characters. Rename ${it}, or attach ${it} in the chat instead.`,
+      };
+    case "abandoned":
+      return {
+        title: "The drop stopped",
+        description: `${label} ${wasnt} added because the terminal changed while ${several ? "they were" : "it was"} being added. Drop ${it} again.`,
+      };
+    case "failed":
+      return {
+        title: "Couldn't add the dropped items",
+        description: `${label} ${wasnt} added. Try dropping ${it} again.`,
+      };
+    case "unsupported":
+      return {
+        title: "Files can't be added to a terminal yet",
+        description: `${label} ${wasnt} added. Attach ${it} in the chat instead.`,
+      };
   }
-  return {
-    title: "Files can't be added to a terminal yet",
-    description: `${label} ${wasnt} added. Attach ${names.length > 1 ? "them" : "it"} in the chat instead.`,
-  };
 }
 
-/** The drop cue's label while a file drag is over a terminal. */
+/** The drop cue's label while a file drag is over a terminal that can't take it. */
 export const TERMINAL_FILE_DROP_LABEL = "Files can't be added to a terminal yet";
+
+/** The drop cue's label over a terminal on this machine, where a drop types the items' paths. */
+export const TERMINAL_LOCAL_PATH_DROP_LABEL = "Drop to add the path";
