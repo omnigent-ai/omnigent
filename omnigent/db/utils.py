@@ -1366,7 +1366,9 @@ def is_transient_database_error(exc: BaseException) -> bool:
     Covers a database that refused, dropped or could not accept the connection (for
     example, its connection limit was reached), a busy SQLite database, and a local
     pool that timed out waiting for a connection. Other driver errors, such as a
-    missing table or denied access, are not transient.
+    missing table or denied access, are not transient. Neither is a failed Postgres
+    connection attempt without a SQLSTATE: psycopg reports refused connections and
+    failed logins the same way.
     """
     if isinstance(exc, PoolTimeoutError):
         return True
