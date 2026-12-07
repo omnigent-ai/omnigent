@@ -320,8 +320,10 @@ instead of treating one comparison clip as complete feature verification.
 
 ### File comment replies
 
-On servers advertising `comment_replies`, select a file comment in the Comments
-panel to read its thread. Replies remain oldest-first; long threads initially
+Threads require the default-off `comment_replies` release feature. Enable it on
+the server with `OMNIGENT_FEATURES=comment_replies`; the server then advertises the
+`comment_replies` and `comment_send_cards` capabilities. Select a file comment in
+the Comments panel to read its thread. Replies remain oldest-first; long threads initially
 show the latest three with **Show earlier replies** above them. Unselected cards
 show the reply count and last author. Local PR review comments use their existing
 review conversation UI instead.
