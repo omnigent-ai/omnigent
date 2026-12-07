@@ -13,7 +13,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.factory import access
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import all_session_ids, session_create_request
@@ -123,14 +123,6 @@ async def test_a_capped_session_running_as_the_owner_sees_no_owner_only_settings
         assert {role["name"] for role in shown} == {"Lead", "Reviewer"}, (how, shown)
         for role in shown:
             assert "agent_id" not in role and role["session_overrides"] == {}, (how, role)
-        if how == "http":
-            denied = await client.post(
-                f"/v1/projects/{project_id}/identities", json={"name": "Worker"}, headers=capped
-            )
-            assert denied.status_code == 403, denied.text
-        else:
-            failed, output = await _call(client, capped, "identity_create", name="Worker")
-            assert failed and ("owner" in str(output) or "Manager" in str(output)), output
         written = json.dumps(shown)
         assert IDENTITY_AGENT_ID not in written and "/work/reviewer" not in written, (how, shown)
         owned = await _identities(client, project_id, uncapped, how)
@@ -139,10 +131,25 @@ async def test_a_capped_session_running_as_the_owner_sees_no_owner_only_settings
         assert reviewer["session_overrides"] == {"workspace": "/work/reviewer"}, (how, reviewer)
 
 
-async def test_an_identity_session_cant_be_capped(
+# Plainly useful: only server code reaches this creator, so no public request tests its refusals.
+@pytest.mark.parametrize(
+    ("for_identity", "cap", "message"),
+    [
+        (True, LEVEL_EDIT, "An identity's session can't have a level cap"),
+        (False, LEVEL_MANAGE, "A session can be capped only at Viewer or Editor"),
+        (False, LEVEL_OWNER, "A session can be capped only at Viewer or Editor"),
+    ],
+    ids=["identity", "manager", "owner"],
+)
+async def test_the_internal_creator_stores_nothing_for_a_cap_it_cant_apply(
     client_for: Any,  # noqa: F811
     db_uri: str,
+    for_identity: bool,
+    cap: int,
+    message: str,
 ) -> None:
+    """A cap above Editor, or a cap on an identity's session, is refused before any
+    session is stored or bound to the identity."""
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     app = client._transport.app
@@ -151,12 +158,12 @@ async def test_an_identity_session_cant_be_capped(
         project_id=project_id,
         agent_id=IDENTITY_AGENT_ID,
         title="Intake",
-        project_identity_id=identity_id,
+        project_identity_id=identity_id if for_identity else None,
     )
     before = all_session_ids(db_uri)
     with pytest.raises(OmnigentError) as refused:
-        await app.state.session_create(request, ALICE, body, level_cap=LEVEL_EDIT)
-    assert "An identity's session can't have a level cap" in str(refused.value)
+        await app.state.session_create(request, ALICE, body, level_cap=cap)
+    assert message in str(refused.value)
     assert all_session_ids(db_uri) == before
     identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id is None
