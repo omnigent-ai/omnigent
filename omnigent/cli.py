@@ -5184,6 +5184,12 @@ def server(
     )
 
     if pair_lease is not None:
+        from omnigent.server.managed_hosts import parse_sandbox_config
+
+        try:
+            pair_sandbox_config = parse_sandbox_config(cfg.get("sandbox"))
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
         arguments = [
             "--host",
             host,
@@ -5213,6 +5219,9 @@ def server(
             port=port,
             listener=listener,
             canonical=_is_canonical_local_server,
+            shutdown_drain_s=(
+                pair_sandbox_config.shutdown_drain_s if pair_sandbox_config is not None else 0
+            ),
         )
         return
 

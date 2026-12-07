@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
+import math
 import os
 import secrets
 import signal
@@ -26,6 +28,10 @@ TOKEN = "OMNIGENT_PLANE_TOKEN"
 INTERNAL_SOCKET = "OMNIGENT_PLANE_INTERNAL_SOCKET"
 PROJECT_SOCKET = "OMNIGENT_PLANE_PROJECT_SOCKET"
 PUBLIC_FD = "OMNIGENT_PLANE_PUBLIC_FD"
+PAIR_REAP_S = 2.0
+PAIR_STOP_MARGIN_S = 2.0
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -129,6 +135,7 @@ class PairLease:
         self.signature = config_signature
         self.record = root / "plane-pair.json"
         self.local = False
+        self.shutdown_grace_s: float | None = None
         self._lock: Any = None
 
     def __enter__(self) -> PairLease:
@@ -165,7 +172,7 @@ class PairLease:
     def write(self, children: list[subprocess.Popen[bytes]], url: str, *, ready: bool) -> None:
         from omnigent.host.local_server import server_config_signature
 
-        value = {
+        value: dict[str, Any] = {
             "parent": _identity(os.getpid()),
             "children": [_identity(child.pid) for child in children],
             "signature": self.signature,
@@ -175,6 +182,8 @@ class PairLease:
         }
         if self.local:
             value["local_signature"] = server_config_signature(two_process=True)
+        if self.shutdown_grace_s is not None:
+            value["shutdown_grace_s"] = self.shutdown_grace_s
         temporary = self.record.with_suffix(".tmp")
         descriptor = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "w") as output:
@@ -246,6 +255,57 @@ def child_command(
     return [sys.executable, "-P", "-m", "omnigent.cli", "server", *args], environment
 
 
+def shutdown_grace(drain_s: float) -> float:
+    """Return the time allowed for each child's graceful shutdown."""
+    from omnigent.host.local_server import _STOP_GRACE_S
+    from omnigent.server.graceful_shutdown import SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S
+
+    # Lifespan draining follows uvicorn's connection wait; retain the usual teardown allowance.
+    return drain_s + SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S + _STOP_GRACE_S
+
+
+def stop_recorded_pair(root: Path, pid: int) -> bool:
+    """Stop a matching pair, falling back to legacy stop for older records."""
+    record = _read(root / "plane-pair.json")
+    grace = record.get("shutdown_grace_s")
+    if (
+        not isinstance(grace, (float, int))
+        or isinstance(grace, bool)
+        or not math.isfinite(grace)
+        or grace < 0
+        or record.get("parent", {}).get("pid") != pid
+    ):
+        return False
+    parent = _process(record["parent"])
+    if parent is None:
+        # A reused supervisor PID is unsafe even for the legacy pid-only stop path.
+        return True
+    # Keep the snapshot: the supervisor can remove its record while stop is waiting.
+    entries = [record["parent"], *record.get("children", [])]
+    with contextlib.suppress(psutil.Error):
+        parent.terminate()
+    psutil.wait_procs([parent], timeout=grace + PAIR_REAP_S + PAIR_STOP_MARGIN_S)
+    survivors = []
+    for entry in entries:
+        if (process := _process(entry)) is not None:
+            with contextlib.suppress(psutil.Error):
+                process.kill()
+            survivors.append(process)
+    psutil.wait_procs(survivors, timeout=PAIR_REAP_S)
+    return True
+
+
+def validate_socket_paths(root: Path) -> None:
+    """Reject paths that cannot fit in the platform's Unix socket address."""
+    limit = 104 if sys.platform == "darwin" else 108
+    for name in ("plane-session.sock", "plane-project.sock"):
+        if len(os.fsencode(root / name)) >= limit:
+            raise click.ClickException(
+                f"Two-process socket paths must be shorter than {limit} bytes; "
+                "choose a shorter OMNIGENT_DATA_DIR."
+            )
+
+
 def run_pair(
     lease: PairLease,
     *,
@@ -254,9 +314,12 @@ def run_pair(
     port: int,
     listener: socket.socket | None,
     canonical: bool,
+    shutdown_drain_s: float = 0,
 ) -> None:
     """Start project first, then session, and stop the pair on any child exit."""
     children: list[subprocess.Popen[bytes]] = []
+    validate_socket_paths(lease.root)
+    lease.shutdown_grace_s = shutdown_grace(shutdown_drain_s)
     lease.local = canonical or os.environ.get("OMNIGENT_PLANE_LOCAL_PAIR") == "1"
     read_fd, write_fd = os.pipe()
     shutdown = threading.Event()
@@ -317,12 +380,10 @@ def run_pair(
     finally:
         os.close(write_fd)
         os.close(read_fd)
-        from omnigent.host.local_server import _STOP_GRACE_S
-
-        # Share one budget across both children, leaving managed stop a 30% margin.
+        # Both children share deadlines, including time for application lifespan cleanup.
         started = time.monotonic()
-        terminate_deadline = started + _STOP_GRACE_S * 0.4
-        reap_deadline = started + _STOP_GRACE_S * 0.7
+        terminate_deadline = started + lease.shutdown_grace_s
+        reap_deadline = terminate_deadline + PAIR_REAP_S
         for child in children:
             if child.poll() is None:
                 child.terminate()
@@ -332,7 +393,10 @@ def run_pair(
             except subprocess.TimeoutExpired:
                 child.kill()
         for child in children:
-            child.wait(timeout=max(0, reap_deadline - time.monotonic()))
+            try:
+                child.wait(timeout=max(0, reap_deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                _logger.warning("Plane child %s did not exit after SIGKILL", child.pid)
         if canonical:
             from omnigent.host.local_server import clear_local_server_record
 

@@ -619,6 +619,72 @@ def test_spawn_local_server_preserves_runtime_and_workspace(
     assert Path(observed["data"]) == local_server._local_data_dir()
 
 
+@pytest.mark.posix_only
+@pytest.mark.parametrize(
+    "record_kind", ["absent", "legacy", "pair", "wrong-child", "wrong-parent"]
+)
+def test_managed_stop_respects_recorded_pair_identities(tmp_path, monkeypatch, record_kind):
+    # Real disposable processes reveal unsafe PID reuse and survivors after a supervisor timeout.
+    import contextlib
+    import sys
+
+    import psutil
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    for attr, name in (
+        ("_LOCAL_SERVER_PID_PATH", "local_server.pid"),
+        ("_LOCAL_SERVER_SIG_PATH", "local_server.sig"),
+        ("_LOCAL_SERVER_BASE_PATH_PATH", "local_server.base_path"),
+        ("_LOCAL_SERVER_LOG_REF_PATH", "local_server.logpath"),
+    ):
+        monkeypatch.setattr(local_server, attr, tmp_path / name)
+    processes = []
+
+    def launch(ignore_term=False):
+        script = "import signal, time\n"
+        if ignore_term:
+            script += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        script += "print('ready', flush=True)\ntime.sleep(120)\n"
+        process = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
+        processes.append(process)
+        assert process.stdout.readline() == b"ready\n"
+        return process
+
+    try:
+        parent = launch(record_kind in ("pair", "wrong-child"))
+        child = launch()
+        parent_identity = {"pid": parent.pid, "created": psutil.Process(parent.pid).create_time()}
+        child_identity = {"pid": child.pid, "created": psutil.Process(child.pid).create_time()}
+        if record_kind == "wrong-child":
+            child_identity["created"] -= 1
+        if record_kind == "wrong-parent":
+            parent_identity["created"] -= 1
+        record = {"parent": parent_identity, "children": [child_identity], "shutdown_grace_s": 0}
+        if record_kind == "legacy":
+            del record["shutdown_grace_s"]
+        if record_kind != "absent":
+            (tmp_path / "plane-pair.json").write_text(json.dumps(record))
+        (tmp_path / "local_server.pid").write_text(f"{parent.pid}\n8000\n")
+
+        local_server.stop_local_omnigent_server()
+
+        if record_kind == "wrong-parent":
+            assert parent.poll() is None
+        else:
+            assert parent.wait(timeout=2) is not None
+        if record_kind == "pair":
+            assert child.wait(timeout=2) is not None
+        else:
+            assert child.poll() is None
+        assert not (tmp_path / "local_server.pid").exists()
+    finally:
+        for process in processes:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            process.wait(timeout=5)
+            process.stdout.close()
+
+
 def test_stop_local_omnigent_server_waits_for_process_exit(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

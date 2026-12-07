@@ -15,6 +15,35 @@ from omnigent.cli import _HostDaemonRecord, _SessionPagesResult, cli
 from omnigent.host.local_server import LocalServerInfo, LocalServerStartup
 
 
+@pytest.mark.parametrize("drain_s", [0.0, 5.0, 20.0])
+def test_pair_shutdown_covers_application_drain(drain_s):
+    # The process deadline must cover lifespan work after uvicorn's separate connection drain.
+    from omnigent.host.local_server import _STOP_GRACE_S
+    from omnigent.planes.supervisor import shutdown_grace
+    from omnigent.server.graceful_shutdown import SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S
+
+    assert shutdown_grace(drain_s) >= (
+        drain_s + SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S + _STOP_GRACE_S
+    )
+
+
+@pytest.mark.parametrize("extra_byte", [False, True])
+def test_plane_socket_path_length_boundary(extra_byte):
+    # Unix sockets count encoded bytes, so a valid data directory can still exceed the limit.
+    import os
+    import sys
+
+    from omnigent.planes.supervisor import validate_socket_paths
+
+    limit = 104 if sys.platform == "darwin" else 108
+    root = Path("/é" + "x" * (limit - len(os.fsencode("/é/plane-project.sock")) - 1))
+    if extra_byte:
+        with pytest.raises(ClickException, match="shorter OMNIGENT_DATA_DIR"):
+            validate_socket_paths(Path(str(root) + "x"))
+    else:
+        validate_socket_paths(root)
+
+
 @pytest.mark.parametrize("plane", ["project", "session"])
 @pytest.mark.parametrize("order", ["plane-first", "background-first", "alias"])
 def test_split_plane_background_refuses_before_dispatch(monkeypatch, plane, order):

@@ -517,6 +517,10 @@ def stop_local_omnigent_server() -> None:
     server rather than reusing the stopped one. Best-effort: a missing or
     dead server is a no-op.
 
+    A matching two-process record supplies a longer shutdown window for the
+    configured application drain and teardown. Stop also kills recorded
+    children whose process identities still match after that window.
+
     This is pidfile-scoped by design. An orphan whose pidfile was lost is
     NOT visible here — :func:`stop_untracked_local_server` covers that, and
     the off-switch (``omnigent stop`` / ``server stop``) calls both.
@@ -526,7 +530,10 @@ def stop_local_omnigent_server() -> None:
     existing = _read_local_server_pid_file()
     if existing is not None:
         pid, _port = existing
-        _terminate_pid(pid)
+        from omnigent.planes.supervisor import stop_recorded_pair
+
+        if not stop_recorded_pair(_local_data_dir(), pid):
+            _terminate_pid(pid)
     with contextlib.suppress(OSError):
         _LOCAL_SERVER_PID_PATH.unlink()
     with contextlib.suppress(OSError):
