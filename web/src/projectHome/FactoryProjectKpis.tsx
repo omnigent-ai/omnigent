@@ -59,6 +59,7 @@ export function FactoryProjectKpis({
   const [editing, setEditing] = useState<EditableKpis | null>(null);
   const [rows, setRows] = useState<Draft[]>([]);
   const [saveError, setSaveError] = useState<Error | null>(null);
+  const [reloadError, setReloadError] = useState<Error | null>(null);
   const busy = useIsMutating({ mutationKey: [...factoryKeys.kpis(projectId), "edit"] }) > 0;
   const kpis = useQuery({
     queryKey: factoryKeys.kpis(projectId),
@@ -69,7 +70,9 @@ export function FactoryProjectKpis({
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  const denied = kpis.error instanceof ApiError && [401, 403, 404].includes(kpis.error.status);
+  const denied = [kpis.error, reloadError].some(
+    (error) => error instanceof ApiError && [401, 403, 404].includes(error.status),
+  );
   useEffect(() => {
     if (denied) {
       setOpen(false);
@@ -90,6 +93,7 @@ export function FactoryProjectKpis({
           setRows={setRows}
           saveError={saveError}
           setSaveError={setSaveError}
+          onReloadError={setReloadError}
           onClose={() => {
             setEditing(null);
             setSaveError(null);
@@ -189,6 +193,7 @@ function KpiEditor({
   setRows,
   saveError,
   setSaveError,
+  onReloadError,
   onClose,
 }: {
   projectId: string;
@@ -197,6 +202,7 @@ function KpiEditor({
   setRows: Dispatch<SetStateAction<Draft[]>>;
   saveError: Error | null;
   setSaveError: (error: Error | null) => void;
+  onReloadError: (error: Error) => void;
   onClose: () => void;
 }) {
   const client = useQueryClient();
@@ -216,6 +222,7 @@ function KpiEditor({
   const reload = useMutation({
     mutationKey: [...factoryKeys.kpis(projectId), "edit"],
     mutationFn: () => getFactoryKpis(projectId),
+    onError: onReloadError,
     onSuccess: acceptDefinitions,
   });
   const refused = saveError instanceof ApiError && saveError.status === 409;

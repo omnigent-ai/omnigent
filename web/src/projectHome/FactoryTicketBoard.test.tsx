@@ -1402,13 +1402,16 @@ describe("Factory project KPI definitions", () => {
   );
 
   it.each([
-    { status: 401, cached: true },
-    { status: 403, cached: true },
-    { status: 404, cached: true },
-    { status: 404, cached: false },
+    { status: 401, cached: true, reload: false },
+    { status: 401, cached: true, reload: true },
+    { status: 403, cached: true, reload: false },
+    { status: 403, cached: true, reload: true },
+    { status: 404, cached: true, reload: false },
+    { status: 404, cached: true, reload: true },
+    { status: 404, cached: false, reload: false },
   ])(
-    "hides the dialog and trigger when the server refuses the read ($status, cached: $cached)",
-    async ({ status, cached }) => {
+    "hides the dialog and trigger when the server refuses the read ($status, cached: $cached, reload: $reload)",
+    async ({ status, cached, reload }) => {
       let denied = !cached;
       serve({
         owned: true,
@@ -1427,9 +1430,12 @@ describe("Factory project KPI definitions", () => {
         fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
         expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue(measured.name);
         denied = true;
-        await act(async () => {
-          await client.invalidateQueries({ queryKey: factoryKeys.kpis(PROJECT_ID) });
-        });
+        if (reload)
+          fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
+        else
+          await act(async () => {
+            await client.invalidateQueries({ queryKey: factoryKeys.kpis(PROJECT_ID) });
+          });
       }
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       expect(screen.queryByRole("button", { name: "KPIs · Beta" })).toBeNull();
