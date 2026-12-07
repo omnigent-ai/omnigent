@@ -1620,6 +1620,10 @@ class HostProcess:
         zygote_pid = self._zygote.unreaped_pid if self._zygote is not None else None
         if zygote_pid is not None:
             pids.add(zygote_pid)
+        # asyncio collects the host-owned Chrome's exit; the supervisor reads its code.
+        chrome_pid = self._chrome_browser.child_pid if self._chrome_browser is not None else None
+        if chrome_pid is not None:
+            pids.add(chrome_pid)
         pids.update(
             pid
             for active in self._active_harness_logins.values()

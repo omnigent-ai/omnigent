@@ -23,7 +23,7 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 
 ## Driving it with the repro environment
 
-Preconditions: a server started with `OMNIGENT_FEATURES=chrome_browser`, and a host whose runner has `OMNIGENT_CHROME_BROWSER_CDP_URL` pointing at a Chrome started with `--remote-debugging-port` and its own `--user-data-dir`.
+Preconditions: a server started with `OMNIGENT_FEATURES=chrome_browser`, and a host that either owns its Chrome (`chrome_browser: host` under `host:` in `config.yaml`, or a foreground `omnigent host --chrome-browser`) or whose runner has `OMNIGENT_CHROME_BROWSER_CDP_URL` pointing at a Chrome started with `--remote-debugging-port` and its own `--user-data-dir`.
 
 - Runner bridge (frame pacing, input translation, navigation rules, tab switching, refused tabs, screencast restart on resize, dialogs): `uv run --no-sync pytest tests/runner/test_chrome_browser.py`.
 - Host-owned Chrome (fixed port, restarts, leftover Chrome, stale lock, port taken, hold for setup, session tab cleanup) against a fake Chrome process: `uv run --no-sync pytest tests/host/test_chrome_browser_host.py tests/runner/test_chrome_browser_state.py`.

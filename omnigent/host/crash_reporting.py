@@ -436,8 +436,9 @@ def _exit_on_signal(signum: int) -> None:
         _die_by_signal(signum)
     try:
         _run_hangup_callback(signum)
-        _run_signal_exit_callback()
         report_host_exit("signal", exit_code=exit_code, signal=signal.Signals(signum).name)
+        # After the exit row is queued, before the drain that delivers it.
+        _run_signal_exit_callback()
         drain_debug_sink()
         for handler in logging.getLogger().handlers:
             with contextlib.suppress(Exception):

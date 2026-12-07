@@ -153,6 +153,8 @@ async def test_a_new_host_keeps_the_port_and_stops_the_chrome_the_last_one_left(
     supervisor = first._supervisor
     assert supervisor is not None
     supervisor.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await supervisor
     first._process = None
     first._profile_lock.release(force=True)
 
@@ -170,6 +172,8 @@ async def test_a_new_host_keeps_the_port_and_stops_the_chrome_the_last_one_left(
         )
     finally:
         await second.stop()
+        with contextlib.suppress(psutil.Error):
+            psutil.Process(leftover_pid).kill()
 
 
 async def test_a_second_host_on_the_machine_leaves_the_first_hosts_chrome_alone(
@@ -376,6 +380,9 @@ async def test_closing_a_session_closes_only_its_tabs(host: ChromeBrowserHost) -
         viewer.disconnect()
     for bridge in bridges:
         await asyncio.wait_for(bridge, timeout=5)
+    async with httpx.AsyncClient(trust_env=False) as client:
+        kept = (await client.get(f"{host.cdp_url}/json/close/{tabs['session-b'][0]}")).status_code
+    assert kept == 200, "session-b's tab should still be open"
 
 
 def test_host_owned_chrome_is_off_unless_turned_on(tmp_path: Path) -> None:

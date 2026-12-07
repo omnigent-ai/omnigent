@@ -53,7 +53,7 @@ _STARTUP_TIMEOUT_S: Final[float] = 45.0
 _STARTUP_POLL_S: Final[float] = 0.15
 _STOP_GRACE_S: Final[float] = 3.0
 # Shorter on a stop signal, whose exit watchdog allows a few seconds in all.
-_SIGNAL_STOP_GRACE_S: Final[float] = 1.0
+_SIGNAL_STOP_GRACE_S: Final[float] = 0.5
 _PROBE_TIMEOUT_S: Final[float] = 2.0
 _RESTART_BACKOFF_S: Final[tuple[float, ...]] = (1.0, 2.0, 5.0, 15.0, 30.0, 60.0)
 # A Chrome that ran this long before exiting restarts from the shortest delay.
@@ -157,6 +157,11 @@ def _free_loopback_port() -> int:
 
 def _port_is_free(port: int) -> bool:
     """Whether Chrome could listen on *port*, which nothing else listens on."""
+    # On macOS a loopback bind can succeed beside a wildcard listener; a connect can't.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+        client.settimeout(_PROBE_TIMEOUT_S)
+        if client.connect_ex((_LOOPBACK, port)) == 0:
+            return False
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         # As Chrome does, so connections a crashed Chrome left closing don't count.
         if sys.platform != "win32":
@@ -326,6 +331,12 @@ class ChromeBrowserHost:
             return None
         return process.pid
 
+    @property
+    def child_pid(self) -> int | None:
+        """The pid of our Chrome child until asyncio has collected its exit status."""
+        process = self._process
+        return process.pid if process is not None and process.returncode is None else None
+
     def runner_env(self) -> dict[str, str]:
         """Variables that point a runner at this Chrome and its state file."""
         return {
@@ -394,13 +405,15 @@ class ChromeBrowserHost:
         takes the process lock; it stops whichever Chrome on our profile is recorded.
         """
         process = self._process
-        for pid in {process.pid if process is not None else None, _read_pid(self._pid_file)}:
+        for pid in (process.pid if process is not None else None, _read_pid(self._pid_file)):
             if pid is None:
                 continue
             with contextlib.suppress(psutil.Error):
                 chrome = psutil.Process(pid)
                 if _owns_profile(chrome, self._profile_dir):
+                    # One Chrome at most, so the stop stays within about a second.
                     _terminate_tree(chrome, grace_s=_SIGNAL_STOP_GRACE_S)
+                    return
 
     async def hold_for_setup(self) -> None:
         """Stop Chrome and keep it stopped, so setup can use the profile.
@@ -528,7 +541,8 @@ class ChromeBrowserHost:
                     profile_directory=state.profile_directory,
                 )
             )
-            with open(self._log_file, "ab") as log:
+            # A fresh log per launch: the tab shows this launch's output, and it stays small.
+            with open(self._log_file, "wb") as log:
                 process = await asyncio.create_subprocess_exec(
                     *command,
                     stdin=asyncio.subprocess.DEVNULL,

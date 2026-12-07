@@ -5299,6 +5299,28 @@ def test_reap_orphans_never_steals_tracked_runner_exit_code(tmp_path: Path) -> N
     runner.wait()
 
 
+def test_reap_orphans_never_steals_the_host_owned_chrome_exit_code() -> None:
+    """The host's Chrome supervisor reads Chrome's exit code; the reaper leaves it."""
+
+    class _Chrome:
+        child_pid: int | None = None
+
+    host = _make_host_process()
+    chrome = subprocess.Popen(["python3", "-c", "import sys; sys.exit(42)"])
+    host._chrome_browser = _Chrome()  # type: ignore[assignment]
+    host._chrome_browser.child_pid = chrome.pid
+    import psutil
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and psutil.Process(chrome.pid).status() != "zombie":
+        host._reap_orphans_once()
+        time.sleep(0.05)
+    # Chrome has exited and is reapable; the reaper must still leave it.
+    host._reap_orphans_once()
+
+    assert chrome.wait(timeout=5) == 42
+
+
 def test_reaper_does_not_steal_host_owned_subprocess_exit_code(tmp_path: Path) -> None:
     """The reaper must not reap a host-owned subprocess's child (#1782).
 
