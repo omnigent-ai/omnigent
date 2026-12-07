@@ -41,7 +41,11 @@ from omnigent.entities import (
     SlashCommandData,
     TerminalCommandData,
 )
-from omnigent.entities.conversation import StartupInputOptions
+from omnigent.entities.conversation import (
+    StartupInputOptions,
+    client_set_server_only_flags,
+    server_only_flags_error,
+)
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
 
@@ -1522,6 +1526,24 @@ class SessionEventInput(BaseModel):
         return data
 
 
+def _reject_client_message_flags(
+    initial_input: SessionStartupInput | None,
+) -> SessionStartupInput | None:
+    """Refuse server-only message flags on a client-supplied ``initial_input``.
+
+    Only public create requests call this. Startup inputs queued internally, or
+    replayed from a bound runner, are not checked again.
+
+    :param initial_input: The ``initial_input`` from a create request, or ``None``.
+    :returns: The input unchanged when it carries no server-only flags.
+    :raises ValueError: If a message input sets ``is_meta`` or ``user_authored``.
+    """
+    if initial_input is not None and initial_input.type == "message":
+        if flags := client_set_server_only_flags(initial_input.data):
+            raise ValueError(server_only_flags_error(flags))
+    return initial_input
+
+
 class SessionStartupInput(SessionEventInput):
     """A first user input the server accepts durably before provisioning a host."""
 
@@ -1835,6 +1857,13 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     harness_override: str | None = None
     smart_routing_message: str | None = None
 
+    @field_validator("initial_input")
+    @classmethod
+    def _refuse_server_only_initial_flags(
+        cls, initial_input: SessionStartupInput | None
+    ) -> SessionStartupInput | None:
+        return _reject_client_message_flags(initial_input)
+
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
         if self.initial_input is not None and (self.host_type != "managed" or self.initial_items):
@@ -2086,6 +2115,13 @@ class SessionCreateMetadata(_SandboxProfileSelection):
     model_config = ConfigDict(extra="forbid")
 
     initial_input: SessionStartupInput | None = None
+
+    @field_validator("initial_input")
+    @classmethod
+    def _refuse_server_only_initial_flags(
+        cls, initial_input: SessionStartupInput | None
+    ) -> SessionStartupInput | None:
+        return _reject_client_message_flags(initial_input)
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
