@@ -614,7 +614,8 @@ def create_spaces_router(
     async def copy_space(app_id: str, request: Request) -> Response:
         """Make a copy the caller owns of a published space they can read, from
         ``{"name"?, "include_data"?}``: its published code and, with ``include_data``, its
-        records. Answers the copy with 201."""
+        records. With ``include_data`` the space must also approve ``data.read``, else 403.
+        Answers the copy with 201."""
         body = await _body(request)
         result = await run(request, lambda service: service.copy(app_id, body))
         note(space_id=result.get("id"))

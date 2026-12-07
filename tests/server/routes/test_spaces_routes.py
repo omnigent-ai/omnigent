@@ -1081,6 +1081,36 @@ async def test_a_viewer_copies_a_shared_space_with_its_data(client: httpx.AsyncC
     assert (await client.get(f"/v1/spaces/{copy['id']}", headers=_as(ALICE))).status_code == 404
 
 
+async def test_a_copy_with_data_needs_the_data_read_approval(client: httpx.AsyncClient) -> None:
+    created = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+    base = f"/v1/spaces/{created.json()['id']}"
+    revision = await client.post(
+        f"{base}/revisions",
+        json={
+            "html": "<main>Board</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.write"],
+            "collections": _CARDS,
+        },
+        headers=_as(ALICE),
+    )
+    published = await client.post(
+        f"{base}/publish",
+        json={"revision_id": revision.json()["id"], "if_version": None},
+        headers=_as(ALICE),
+    )
+    assert published.status_code == 200, published.text
+    await client.put(f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE))
+
+    refused = await client.post(f"{base}/copy", json={"include_data": True}, headers=_as(BOB))
+
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["error"]["code"] == "PERMISSION_DENIED"
+    assert (await client.get("/v1/spaces", headers=_as(BOB))).json()["items"] == []
+    copied = await client.post(f"{base}/copy", json={}, headers=_as(BOB))
+    assert copied.status_code == 201, copied.text
+
+
 async def test_a_template_grantee_creates_their_own_space_without_opening_it(
     client: httpx.AsyncClient, events: list[object]
 ) -> None:
