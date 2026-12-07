@@ -10,6 +10,7 @@ import {
   ContentEncoding,
   EntryType,
   FileSearchMode,
+  FileSearchSource,
   SearchOrder,
   WorkspaceService,
   type ComparisonSchema,
@@ -611,6 +612,19 @@ export interface FoundEntries {
   truncated: boolean;
 }
 
+/**
+ * Whether a search left out files its source covers. Git's index never lists untracked files,
+ * so an index-only search leaving them out is complete; a failed untracked listing isn't.
+ */
+function leftFilesOut(response: {
+  indexIncomplete: boolean;
+  untrackedUnavailable: boolean;
+  source: FileSearchSource;
+}): boolean {
+  const untrackedLeftOutByChoice = response.source === FileSearchSource.GIT_INDEX;
+  return response.indexIncomplete || (response.untrackedUnavailable && !untrackedLeftOutByChoice);
+}
+
 export interface FileSearchOptions {
   /** Workspace-relative directory to search under, ``""`` for the root. */
   path: string;
@@ -619,8 +633,14 @@ export interface FileSearchOptions {
   exclude: string;
   /** Maximum entries, 1 to 500. */
   limit: number;
-  /** Search what Git ignores too, as REST does; otherwise only what Git lists. */
+  /** Search what Git ignores too, as REST does; only when searching the working tree. */
   includeGitIgnored?: boolean;
+  /**
+   * Search only Git's index, never walking the disk, so a large checkout answers at once:
+   * untracked and ignored files are left out, and the result says files may be missing.
+   * Otherwise the working tree is searched, untracked files included.
+   */
+  indexedOnly?: boolean;
 }
 
 /**
@@ -634,7 +654,14 @@ export interface FileSearchOptions {
 export function searchFilesViaWorkspaceApi(
   sessionId: string,
   query: string,
-  { path, include, exclude, limit, includeGitIgnored = true }: FileSearchOptions,
+  {
+    path,
+    include,
+    exclude,
+    limit,
+    includeGitIgnored = true,
+    indexedOnly = false,
+  }: FileSearchOptions,
   signal?: AbortSignal,
 ): Promise<FoundEntries | null> {
   return viaWorkspaceApi(
@@ -649,6 +676,8 @@ export function searchFilesViaWorkspaceApi(
           path,
           include: splitGlobList(include),
           exclude: splitGlobList(exclude),
+          // Named either way: a host's default is Git's index alone.
+          source: indexedOnly ? FileSearchSource.GIT_INDEX : FileSearchSource.WORKING_TREE,
           // The REST search walks ignored files too, so by default they stay findable.
           includeGitIgnored,
         },
@@ -661,7 +690,7 @@ export function searchFilesViaWorkspaceApi(
           result.entry ? [listedEntry(result.entry)] : [],
         ),
         hasMore: response.truncated,
-        truncated: response.indexIncomplete || response.untrackedUnavailable,
+        truncated: leftFilesOut(response),
       };
     },
     { signal, features: ["search_files.substring"] },
@@ -714,7 +743,15 @@ export function rankFilesViaWorkspaceApi(
     "searchFiles",
     async (client) => {
       const response = await client.searchFiles(
-        { query, mode: FileSearchMode.FUZZY, maximumResults: limit, path, includeGitIgnored },
+        {
+          query,
+          mode: FileSearchMode.FUZZY,
+          maximumResults: limit,
+          path,
+          includeGitIgnored,
+          // Ranking is for typing, so it never waits on walking the disk.
+          source: FileSearchSource.GIT_INDEX,
+        },
         { signal },
       );
       if (response.refreshing) return null;
@@ -731,7 +768,7 @@ export function rankFilesViaWorkspaceApi(
             : [],
         ),
         hasMore: response.truncated,
-        truncated: response.indexIncomplete || response.untrackedUnavailable,
+        truncated: leftFilesOut(response),
       };
     },
     {
@@ -878,9 +915,31 @@ export function listWorkingCopyChangesViaWorkspaceApi(
   return viaWorkspaceApi(
     sessionId,
     "listWorkingCopyChanges",
-    (client) => client.listWorkingCopyChanges({ comparison, repository }, { signal }),
+    // Every reader of this listing reads a snapshot's head side from the snapshot, so it
+    // asks for one; a host without snapshots ignores the field and lists the working tree.
+    (client) =>
+      client.listWorkingCopyChanges({ comparison, repository, fromSnapshot: true }, { signal }),
     { ...GIT_OPTIONS, signal, features: comparisonFeatures(comparison, repository) },
   );
+}
+
+/** Lists working-copy comparisons from a snapshot commit instead of the working tree. */
+export const WORKING_COPY_SNAPSHOT_FEATURE = "comparison.working_copy_snapshot";
+
+/**
+ * Whether the session's host lists the working copy from snapshot commits, so its
+ * uncommitted changes come from the host rather than the runner's walk of the working tree.
+ */
+export async function servesWorkingCopySnapshotsViaWorkspaceApi(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const served = await viaWorkspaceApi(sessionId, "listWorkingCopyChanges", async () => true, {
+    ...GIT_OPTIONS,
+    signal,
+    features: [WORKING_COPY_SNAPSHOT_FEATURE],
+  });
+  return served === true;
 }
 
 /**
@@ -956,7 +1015,13 @@ export function listBranchCommitsViaWorkspaceApi(
     "listBranchCommits",
     (client) =>
       client.listBranchCommits(
-        { baseRevision: range.base, headRevision: range.head, repository },
+        // The Commits list shows the working copy's snapshot, where the host keeps one.
+        {
+          baseRevision: range.base,
+          headRevision: range.head,
+          repository,
+          includeWorkingCopy: true,
+        },
         { signal },
       ),
     {
