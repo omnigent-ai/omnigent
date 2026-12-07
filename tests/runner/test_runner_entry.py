@@ -26,6 +26,13 @@ import httpx
 import pytest
 
 from omnigent.errors import OmnigentError
+from omnigent.inner.datamodel import (
+    HostWritePathSpec,
+    OSEnvSandboxSpec,
+    OSEnvSpec,
+    TerminalEnvSpec,
+    WritePathSpec,
+)
 from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.native import native_terminal
 from omnigent.policies.registry import (
@@ -37,15 +44,18 @@ from omnigent.runner import subagent_work
 from omnigent.runner._entry import (
     _DEFAULT_RUNNER_IDLE_TIMEOUT_S,
     _DEFAULT_RUNNER_THREADPOOL_MAX_WORKERS,
+    AgentSpecFetchError,
     _agent_cache_dest,
     _AgentSpecCache,
     _apply_host_interactive_shells,
+    _apply_host_sandbox_grants,
     _host_interactive_shells_from_env,
     _ignore_finish_work_signal_until_handled,
     _InitialAuthTokenFactory,
     _install_crash_logging,
     _install_signal_handlers,
     _load_runner_idle_timeout_s_from_config,
+    _load_runner_sandbox_grants_from_config,
     _make_auth_token_factory,
     _make_managed_mint_factory,
     _ManagedMintTokenFactory,
@@ -86,6 +96,7 @@ from omnigent.runner.transports.ws_tunnel.serve import (
     RunnerTunnelAuthRejectedError,
 )
 from omnigent.spec.tar_utils import ExtractionError
+from omnigent.spec.types import AgentSpec
 from omnigent.util import event_loop_watchdog as watchdog
 from tests._helpers.session import bundle_files
 from tests.budgets import budget
@@ -130,6 +141,90 @@ def test_apply_host_interactive_shells_only_replaces_native_wrappers(
     assert native.terminals["zsh"].command is not None
     assert native.terminals["zsh"].command.endswith("zsh")
     assert custom.terminals == {"project": custom_terminal}
+
+
+def test_apply_host_sandbox_grants_extends_every_declared_sandbox(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Host grants reach the agent, its terminals, and nested agents, each path once."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        "runner:\n"
+        "  sandbox_grants:\n"
+        "    read_paths: [/srv/example/repo/.git]\n"
+        "    write_paths: [/srv/example/cache, /srv/example/tmp]\n",
+        encoding="utf-8",
+    )
+    shared = OSEnvSandboxSpec(
+        read_paths=["docs"],
+        write_paths=[WritePathSpec("/srv/example/cache", copy_on_write=True)],
+    )
+    nested = OSEnvSandboxSpec(type="none")
+    spec = AgentSpec(
+        spec_version=1,
+        os_env=OSEnvSpec(sandbox=shared),
+        terminals={
+            "shell": TerminalEnvSpec(os_env=OSEnvSpec(sandbox=shared)),
+            "inherited": TerminalEnvSpec(os_env="inherit"),
+            "unsandboxed": TerminalEnvSpec(os_env=OSEnvSpec()),
+        },
+        sub_agents=[
+            AgentSpec(
+                spec_version=1,
+                sub_agents=[
+                    AgentSpec(
+                        spec_version=1,
+                        terminals={"shell": TerminalEnvSpec(os_env=OSEnvSpec(sandbox=nested))},
+                    )
+                ],
+            )
+        ],
+    )
+
+    _apply_host_sandbox_grants(spec)
+
+    assert shared.read_paths == ["docs", "/srv/example/repo/.git"]
+    assert shared.write_path_specs == [
+        WritePathSpec("/srv/example/cache", copy_on_write=True),
+        HostWritePathSpec("/srv/example/tmp"),
+    ]
+    assert shared.host_write_paths == ["/srv/example/tmp"]
+    assert nested == OSEnvSandboxSpec(
+        type="none",
+        read_paths=["/srv/example/repo/.git"],
+        write_paths=["/srv/example/cache", "/srv/example/tmp"],
+        host_write_paths=["/srv/example/cache", "/srv/example/tmp"],
+    )
+    assert spec.terminals is not None
+    assert spec.terminals["inherited"].os_env == "inherit"
+    assert spec.terminals["unsandboxed"].os_env == OSEnvSpec()
+    assert spec.sub_agents[0].os_env is None
+
+
+@pytest.mark.parametrize(
+    ("field", "expected"),
+    [
+        ("read_paths", {"read_paths": ["/srv/example/repo"]}),
+        (
+            "write_paths",
+            {"write_paths": ["/srv/example/repo"], "host_write_paths": ["/srv/example/repo"]},
+        ),
+    ],
+)
+def test_apply_host_sandbox_grants_leaves_unlisted_grant_kind_unset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, field: str, expected: dict[str, list[str]]
+) -> None:
+    """A grant kind the host does not list keeps its authored ``None``."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        f"runner:\n  sandbox_grants:\n    {field}: [/srv/example/repo]\n",
+        encoding="utf-8",
+    )
+    sandbox = OSEnvSandboxSpec()
+
+    _apply_host_sandbox_grants(AgentSpec(spec_version=1, os_env=OSEnvSpec(sandbox=sandbox)))
+
+    assert sandbox == OSEnvSandboxSpec(**expected)
 
 
 class _TrackingTerminalRegistry:
@@ -2261,6 +2356,140 @@ def test_runner_threadpool_rejects_invalid_env(
         _runner_threadpool_max_workers()
 
 
+@pytest.mark.parametrize(
+    "config_text",
+    [
+        pytest.param(None, id="no-config"),
+        pytest.param("runner:\n  idle_timeout_s: 5\n", id="no-sandbox-grants"),
+        pytest.param("runner:\n  sandbox_grants:\n", id="empty-sandbox-grants"),
+    ],
+)
+def test_load_runner_sandbox_grants_defaults_to_no_grants(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config_text: str | None
+) -> None:
+    """Hosts without ``runner.sandbox_grants`` grant nothing extra."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    if config_text is not None:
+        (tmp_path / "config.yaml").write_text(config_text, encoding="utf-8")
+
+    assert _load_runner_sandbox_grants_from_config() == ([], [])
+
+
+def test_load_runner_sandbox_grants_reads_absolute_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Configured grants keep their order and drop repeated entries."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        "runner:\n"
+        "  sandbox_grants:\n"
+        "    read_paths: [/srv/example/repo/.git, /srv/example/config, /srv/example/repo/.git]\n"
+        "    write_paths: [/srv/example/cache]\n",
+        encoding="utf-8",
+    )
+
+    assert _load_runner_sandbox_grants_from_config() == (
+        ["/srv/example/repo/.git", "/srv/example/config"],
+        ["/srv/example/cache"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("grants_yaml", "message"),
+    [
+        pytest.param(" [/srv/example]", "runner.sandbox_grants must be a mapping", id="list"),
+        pytest.param(
+            "\n    write_files: [/srv/example/file]",
+            "runner.sandbox_grants.write_files is not supported",
+            id="unknown-key",
+        ),
+        pytest.param(
+            "\n    read_paths: /srv/example",
+            "runner.sandbox_grants.read_paths must be a list",
+            id="not-a-list",
+        ),
+        pytest.param(
+            "\n    read_paths: [relative/dir]",
+            "runner.sandbox_grants.read_paths entries must be absolute paths",
+            id="relative",
+        ),
+        pytest.param(
+            "\n    write_paths: ['~/cache']",
+            "runner.sandbox_grants.write_paths entries must be absolute paths",
+            id="home",
+        ),
+        pytest.param(
+            "\n    read_paths: ['']",
+            "runner.sandbox_grants.read_paths entries must be absolute paths",
+            id="empty",
+        ),
+        pytest.param(
+            "\n    read_paths: [42]",
+            "runner.sandbox_grants.read_paths entries must be absolute paths",
+            id="non-string",
+        ),
+        pytest.param(
+            "\n    write_paths: [{path: /srv/example/cache, copy_on_write: true}]",
+            "runner.sandbox_grants.write_paths entries must be absolute paths",
+            id="copy-on-write",
+        ),
+    ],
+)
+def test_load_runner_sandbox_grants_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, grants_yaml: str, message: str
+) -> None:
+    """Invalid host sandbox grants fail loud and name the offending field."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        f"runner:\n  sandbox_grants:{grants_yaml}\n", encoding="utf-8"
+    )
+
+    with pytest.raises(RuntimeError, match=message):
+        _load_runner_sandbox_grants_from_config()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(r"\srv\example\cache", id="no-drive"),
+        pytest.param(r"\cache\..\data", id="no-drive-parent"),
+        pytest.param(r"C:cache", id="drive-relative"),
+    ],
+)
+def test_load_runner_sandbox_grants_rejects_windows_paths_without_drive_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, path: str
+) -> None:
+    """On Windows a grant must start at a drive root or UNC share, not just a backslash."""
+    monkeypatch.setattr("omnigent.runner._entry.IS_WINDOWS", True)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        f"runner:\n  sandbox_grants:\n    write_paths: ['{path}']\n", encoding="utf-8"
+    )
+
+    with pytest.raises(RuntimeError, match="write_paths entries must be absolute paths"):
+        _load_runner_sandbox_grants_from_config()
+
+
+def test_load_runner_sandbox_grants_reads_windows_drive_and_unc_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fully qualified Windows drive and UNC paths are valid host grants."""
+    monkeypatch.setattr("omnigent.runner._entry.IS_WINDOWS", True)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        "runner:\n"
+        "  sandbox_grants:\n"
+        "    read_paths: ['C:\\srv\\example\\repo\\.git']\n"
+        "    write_paths: ['\\\\example-host\\share\\cache']\n",
+        encoding="utf-8",
+    )
+
+    assert _load_runner_sandbox_grants_from_config() == (
+        [r"C:\srv\example\repo\.git"],
+        [r"\\example-host\share\cache"],
+    )
+
+
 @pytest.mark.asyncio
 async def test_inactivity_monitor_requests_shutdown_when_idle() -> None:
     """Expired idle timeout requests graceful runner shutdown.
@@ -3326,6 +3555,41 @@ async def test_resolve_agent_spec_from_server_extracts_each_fetch_separately(
     ]
 
 
+async def test_resolve_agent_spec_from_server_applies_host_sandbox_grants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Grants from the host's config reach the sandbox of a server-fetched bundle."""
+    config_home = tmp_path / "config-home"
+    config_home.mkdir()
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
+    (config_home / "config.yaml").write_text(
+        "runner:\n  sandbox_grants:\n    read_paths: [/srv/example/repo/.git]\n",
+        encoding="utf-8",
+    )
+    bundle = bundle_files(
+        {
+            "config.yaml": (
+                b"spec_version: 1\nname: sandboxed-agent\n"
+                b"executor:\n  config:\n    harness: claude-sdk\n"
+                b"os_env:\n  type: caller_process\n"
+                b"  sandbox:\n    type: none\n    read_paths: [docs]\n"
+            )
+        }
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=bundle)),
+        base_url="http://server.test",
+    ) as client:
+        resolved = await _resolve_agent_spec_from_server(
+            client, _AgentSpecCache(tmp_path / "cache"), "ag_sandboxed", session_id="conv_test"
+        )
+
+    assert resolved is not None and resolved.spec.os_env is not None
+    assert resolved.spec.os_env.sandbox is not None
+    assert resolved.spec.os_env.sandbox.read_paths == ["docs", "/srv/example/repo/.git"]
+
+
 @pytest.mark.parametrize(
     "cached_config",
     [None, b"name: truncated-agent\n", b"spec_version: [\n", b"\xff"],
@@ -3680,7 +3944,7 @@ async def test_resolve_agent_spec_from_server_raises_when_throttling_persists(
         transport=httpx.MockTransport(_handler),
         base_url="http://server.test",
     ) as client:
-        with pytest.raises(RuntimeError, match="HTTP 429"):
+        with pytest.raises(AgentSpecFetchError, match="HTTP 429"):
             await _resolve_agent_spec_from_server(
                 client, _AgentSpecCache(tmp_path), "ag_throttled", session_id="conv_test"
             )
@@ -3690,10 +3954,10 @@ async def test_resolve_agent_spec_from_server_raises_when_throttling_persists(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [401, 403, 500, 502])
+@pytest.mark.parametrize("status_code", [401, 403, 500, 502, None])
 async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
     tmp_path: Path,
-    status_code: int,
+    status_code: int | None,
 ) -> None:
     """Auth and server failures are not reported as missing agents.
 
@@ -3711,6 +3975,8 @@ async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
         :returns: A response with ``status_code``.
         """
         assert request.url.path == "/v1/sessions/conv_test/agent/contents"
+        if status_code is None:
+            raise httpx.ConnectError("connection unavailable", request=request)
         return httpx.Response(status_code)
 
     async with httpx.AsyncClient(
@@ -3723,7 +3989,13 @@ async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
             )
 
     message = str(exc_info.value)
-    assert f"HTTP {status_code}" in message
+    assert isinstance(exc_info.value, AgentSpecFetchError) is (
+        status_code is None or status_code >= 500
+    )
+    if status_code is None:
+        assert isinstance(exc_info.value.__cause__, httpx.ConnectError)
+    else:
+        assert f"HTTP {status_code}" in message
     assert "/v1/sessions/conv_test/agent/contents" in message
 
 
@@ -4189,14 +4461,76 @@ async def test_runner_keeps_user_inbox_tools_only_when_the_server_turns_them_on(
     assert [advertised(result.spec) for result in results] == [False, True, False]
 
 
+@pytest.mark.asyncio
+async def test_runner_offers_memory_tools_only_when_the_server_says_memory_is_available(tmp_path):
+    from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
+    from omnigent.tools.manager import ToolManager
+    from tests.server.helpers import build_agent_bundle
+
+    bundle = build_agent_bundle("memory-agent")
+    # "1" is on; "0" and no header (an older server, with no /v1/memory) are off.
+    # The search header adds memory_search on top of the other four.
+    gate_headers = [
+        {MEMORY_HEADER: "1", MEMORY_SEARCH_HEADER: "1"},
+        {MEMORY_HEADER: "1", MEMORY_SEARCH_HEADER: "0"},
+        {MEMORY_HEADER: "1"},
+        {MEMORY_HEADER: "0", MEMORY_SEARCH_HEADER: "1"},
+        {},
+    ]
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=bundle,
+            headers={
+                "X-Agent-Version": "1",
+                "X-Agent-Session-Scoped": "true",
+                **gate_headers.pop(0),
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server.test"
+    ) as client:
+        results = [
+            await _resolve_agent_spec_from_server(
+                client, _AgentSpecCache(tmp_path), "ag_memory", session_id="session"
+            )
+            for _ in range(5)
+        ]
+
+    def advertised(spec):
+        names = {schema["function"]["name"] for schema in ToolManager(spec).get_tool_schemas()}
+        return ("memory_write" in names, "memory_search" in names)
+
+    assert [advertised(result.spec) for result in results] == [
+        (True, True),
+        (True, False),
+        (True, False),
+        (False, False),
+        (False, False),
+    ]
+
+
 async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path):
     import json
 
-    from omnigent.mcp_selection import MCP_SELECTION_HEADER, MCP_SELECTION_PREFIX
+    from omnigent.mcp_selection import (
+        FACTORY_MCP_SELECTION,
+        FACTORY_MCP_SERVICE,
+        MCP_SELECTION_HEADER,
+        MCP_SELECTION_PREFIX,
+    )
     from tests.server.helpers import build_agent_bundle
 
     bundle = build_agent_bundle("selected-agent")
-    labels = [{MCP_SELECTION_PREFIX + "tracker": "1"}, {MCP_SELECTION_PREFIX + "tracker": "0"}, {}]
+    labels = [
+        {MCP_SELECTION_PREFIX + "tracker": "1"},
+        {MCP_SELECTION_PREFIX + "tracker": "0"},
+        {},
+        # The server's Factory service loads like any registry selection.
+        {FACTORY_MCP_SELECTION: "1"},
+    ]
 
     def handler(request):
         assert request.headers[MCP_SELECTION_HEADER] == "1"
@@ -4217,14 +4551,15 @@ async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path
             await _resolve_agent_spec_from_server(
                 client, _AgentSpecCache(tmp_path), "ag_selected", session_id="session"
             )
-            for _ in range(3)
+            for _ in range(4)
         ]
     assert [[s.name for s in result.spec.mcp_servers] for result in results] == [
         ["tracker"],
         [],
         [],
+        [FACTORY_MCP_SERVICE],
     ]
-    assert len({result.workdir for result in results}) == 3
+    assert len({result.workdir for result in results}) == 4
     assert "registry" not in (results[0].workdir / "config.yaml").read_text()
 
 

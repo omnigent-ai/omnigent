@@ -3,7 +3,8 @@
  * card on the `/tasks` list. Shows the task's header (title + share / edit /
  * delete / Run now), a status line (pause-resume toggle + Active/Paused pill + the
  * human-readable schedule + relative next-run), the Prompt, a Configuration
- * block with saved launch settings, and the run history.
+ * block with saved launch settings, and the run history: a chart of runs per
+ * day by outcome, where the server enables it, above the list of runs.
  *
  * All data + mutations come from the existing scheduled-tasks hooks; editing
  * reuses `CreateScheduledTaskDialog` in its edit mode. For an automation shared
@@ -15,12 +16,13 @@
  * an invented summary line.
  */
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   CalendarOffIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
   Loader2Icon,
+  MessageSquareIcon,
   PencilIcon,
   PlayIcon,
   ShareIcon,
@@ -35,7 +37,17 @@ import { Switch } from "@/components/ui/switch";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { showToast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AutomationPaletteCommands } from "@/components/scheduled/AutomationPaletteCommands";
+import { OVERLAP_MODE_LABELS } from "@/components/scheduled/AutomationOverlapField";
+import { retrySummary } from "@/components/scheduled/AutomationRetryField";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
+import { RunHistoryChart } from "@/components/scheduled/RunHistoryChart";
+import { RunPullRequests } from "@/components/scheduled/RunPullRequests";
+import {
+  type AutomationDetailActionId,
+  automationDetailActionAvailable,
+  automationDetailActions,
+} from "@/components/scheduled/automationDetailActions";
 import {
   automationOwnerName,
   isSharedWithViewer,
@@ -58,14 +70,16 @@ import {
   RunWorkflowButton,
   useRunTaskMenus,
 } from "@/components/workflows/RunTasks";
-import { planRunControl } from "@/shell/PlanRunButton";
+import { planRunButtonState, planRunControl } from "@/shell/PlanRunButton";
 import { WorkflowGraphOverlay } from "@/components/workflows/WorkflowStepsGraph";
 import {
   useDeleteScheduledTask,
   useRunScheduledTaskNow,
   useScheduledTask,
   scheduledTaskRunsKey,
+  useScheduledTaskRunPullRequests,
   useScheduledTaskRuns,
+  useScheduledTaskRunStats,
   useScheduledTaskRunSteps,
   useUpdateScheduledTask,
 } from "@/hooks/useScheduledTasks";
@@ -77,6 +91,7 @@ import {
 import { useNow } from "@/hooks/useNow";
 import { useSession } from "@/hooks/useSession";
 import { useViewerId } from "@/hooks/useViewerId";
+import { usePlanStopping } from "@/hooks/usePlanStopping";
 import { useSessionWorking } from "@/hooks/useSessionWorking";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useHosts } from "@/hooks/useHosts";
@@ -86,6 +101,8 @@ import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import { canonicalNativeHarness, nativePermissionOptions } from "@/lib/nativeHarnessModes";
 import { formatStatusEffortLabel, formatStatusModelLabel } from "@/lib/composerModelLabel";
 import { formatSessionCostUsd } from "@/lib/formatCost";
+import { DEFAULT_RUN_HISTORY_DAYS } from "@/lib/runHistory";
+import { groupRunsBySession } from "@/lib/runSessionGroups";
 import {
   describeRunFailure,
   describeSchedule,
@@ -95,15 +112,14 @@ import {
 } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { AUTOMATION_SHARE_PARAM } from "@/lib/automationFromSession";
-import {
-  isFeatureEnabled,
-  isSharingOff,
-  sandboxOptionLabel,
-  SHARING_OFF_REASON,
-} from "@/lib/capabilities";
-import { canShareAutomation } from "@/lib/permissionsApi";
-import { ScheduledTaskApiError } from "@/lib/scheduledTasksApi";
-import type { ScheduledTaskRun, ScheduledTaskRunSteps } from "@/lib/scheduledTasksApi";
+import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
+import { automationShareDisabledReason, canShareAutomation } from "@/lib/permissionsApi";
+import { isRunStatsUnsupported, ScheduledTaskApiError } from "@/lib/scheduledTasksApi";
+import type {
+  ScheduledTaskRun,
+  ScheduledTaskRunPullRequest,
+  ScheduledTaskRunSteps,
+} from "@/lib/scheduledTasksApi";
 import {
   latestStatusText,
   stepProgress,
@@ -155,6 +171,20 @@ function TaskDetail({ taskId }: { taskId: string }) {
   const runStepsEnabled =
     isFeatureEnabled(info, "workflows") && !(task != null && isSharedWithViewer(task));
   const runSteps = useScheduledTaskRunSteps(taskId, runs, runStepsEnabled);
+  // PRs are session content too, so a viewer gets none.
+  const runPullRequestsEnabled =
+    info !== "loading" &&
+    info.scheduled_task_run_pull_requests === true &&
+    !(task != null && isSharedWithViewer(task));
+  const runPullRequests = useScheduledTaskRunPullRequests(taskId, runs, runPullRequestsEnabled);
+  // Run counts hold no session content, so a viewer gets the chart too. An
+  // automation that has never run has nothing to chart.
+  const runHistoryChartEnabled =
+    isFeatureEnabled(info, "automation_run_history_chart") && (runs?.length ?? 0) > 0;
+  const [runHistoryDays, setRunHistoryDays] = useState(DEFAULT_RUN_HISTORY_DAYS);
+  const runStats = useScheduledTaskRunStats(taskId, runHistoryDays, runs, runHistoryChartEnabled);
+  // An older server, or a store that can't count runs, gets the run list alone.
+  const showRunHistoryChart = runHistoryChartEnabled && !isRunStatsUnsupported(runStats.error);
 
   const updateMutation = useUpdateScheduledTask();
   const deleteMutation = useDeleteScheduledTask();
@@ -360,12 +390,24 @@ function TaskDetail({ taskId }: { taskId: string }) {
   const scheduleSummary = describeSchedule(task.rrule, task.timezone);
   const readOnly = isSharedWithViewer(task);
   const canShare = canShareAutomation(info, viewerId, task.ownerUserId);
-  // As for sessions, sharing off disables Share rather than hiding it.
-  const sharingOff = isSharingOff(info);
+  // As for sessions, a reason such as sharing off disables Share rather than hiding it.
+  const shareDisabledReason = automationShareDisabledReason(info, task);
   const nextRun = formatNextRunAt(task.nextRunAt, now);
   // A single per-task busy flag: the header actions disable while any of this
   // task's mutations are in flight.
   const busy = updateMutation.isPending || deleteMutation.isPending || runNowMutation.isPending;
+  // The header buttons' states, shared with ⌘K's automation commands.
+  const actions = automationDetailActions({
+    readOnly,
+    busy,
+    triggerMode,
+    runStarting: awaitingRunRow,
+    paused,
+    canShare,
+    shareDisabledReason,
+  });
+  const actionAvailable = (id: AutomationDetailActionId) =>
+    automationDetailActionAvailable(actions, id);
 
   function handlePauseToggle() {
     updateMutation.mutate({
@@ -432,9 +474,36 @@ function TaskDetail({ taskId }: { taskId: string }) {
     });
   }
 
+  function renderRun(run: ScheduledTaskRun, showCost: boolean) {
+    return (
+      <RunRow
+        key={run.id}
+        run={run}
+        now={now}
+        highlighted={run.id === highlightedRunId}
+        showCost={showCost}
+        steps={runStepsEnabled ? runSteps.get(run.id) : undefined}
+        pullRequests={
+          runPullRequestsEnabled ? runPullRequests.get(run.id)?.pullRequests : undefined
+        }
+      />
+    );
+  }
+
   return (
     <PageScroll contentClassName="px-6" data-testid="task-detail-page">
       <BackLink />
+      <AutomationPaletteCommands
+        taskId={task.id}
+        actions={actions}
+        run={{
+          "run-now": handleRunNow,
+          edit: () => setEditOpen(true),
+          share: () => setShareOpen(true),
+          pause: handlePauseToggle,
+          resume: handlePauseToggle,
+        }}
+      />
 
       {/* Header: title + right-aligned actions. */}
       <div className="mt-4 flex items-start justify-between gap-4">
@@ -466,14 +535,14 @@ function TaskDetail({ taskId }: { taskId: string }) {
             </DisabledActionTooltip>
           ) : (
             canShare &&
-            (sharingOff ? (
+            (shareDisabledReason ? (
               <Tooltip>
                 <TooltipTrigger asChild>
                   {/* Disabled buttons don't receive pointer events, so the wrapper
                       owns hover/focus for the explanatory tooltip. */}
                   <span
                     tabIndex={0}
-                    aria-label={`Share automation disabled: ${SHARING_OFF_REASON}`}
+                    aria-label={`Share automation disabled: ${shareDisabledReason}`}
                     className="inline-flex"
                   >
                     <Button
@@ -487,7 +556,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
                     </Button>
                   </span>
                 </TooltipTrigger>
-                <TooltipContent>{SHARING_OFF_REASON}</TooltipContent>
+                <TooltipContent>{shareDisabledReason}</TooltipContent>
               </Tooltip>
             ) : (
               <Button
@@ -507,7 +576,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
               size="icon-sm"
               aria-label="Edit automation"
               data-testid="task-detail-edit"
-              disabled={busy || readOnly}
+              disabled={!actionAvailable("edit")}
               onClick={() => setEditOpen(true)}
             >
               <PencilIcon className="size-4" />
@@ -523,7 +592,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
               size="icon-sm"
               aria-label="Delete automation"
               data-testid="task-detail-delete"
-              disabled={busy || readOnly}
+              disabled={!actionAvailable("delete")}
               onClick={handleDelete}
             >
               <Trash2Icon className="size-4" />
@@ -533,7 +602,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
             <OwnerOnly readOnly={readOnly} label="Run now" reason={OWNER_ONLY_REASONS.runNow}>
               <Button
                 data-testid="task-detail-run-now"
-                disabled={busy || awaitingRunRow || readOnly}
+                disabled={!actionAvailable("run-now")}
                 onClick={handleRunNow}
               >
                 {runNowMutation.isPending || awaitingRunRow ? (
@@ -566,7 +635,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
             aria-label={paused ? "Resume automation" : "Pause automation"}
             data-testid="task-detail-pause-toggle"
             checked={!paused}
-            disabled={busy || readOnly}
+            disabled={!actionAvailable(paused ? "resume" : "pause")}
             onCheckedChange={handlePauseToggle}
           />
         </OwnerOnly>
@@ -690,6 +759,25 @@ function TaskDetail({ taskId }: { taskId: string }) {
                 />
               )}
             <ConfigField label="Timezone" value={task.timezone} testId="task-detail-timezone" />
+            <ConfigField
+              label="Cost limit per run"
+              value={task.maxCostUsd == null ? "No limit" : formatSessionCostUsd(task.maxCostUsd)}
+              testId="task-detail-cost-limit"
+            />
+            {(task.maxRetries ?? 0) > 0 && (
+              <ConfigField
+                label="Retries"
+                value={retrySummary(task.maxRetries ?? 0)}
+                testId="task-detail-retries"
+              />
+            )}
+            {(task.overlapMode ?? "allow") !== "allow" && (
+              <ConfigField
+                label="Overlapping runs"
+                value={OVERLAP_MODE_LABELS[task.overlapMode ?? "allow"]}
+                testId="task-detail-overlap"
+              />
+            )}
           </dl>
           {task.sessionMode === "continue" && task.sessionId && (
             <p className="mt-3 text-xs text-muted-foreground">
@@ -704,12 +792,6 @@ function TaskDetail({ taskId }: { taskId: string }) {
 
       {/* Runs. */}
       <h2 className="mb-2 text-sm font-medium text-muted-foreground">Runs</h2>
-      {runs?.some((run) => run.sessionCostUsd != null) && (
-        <p className="mb-2 text-xs text-muted-foreground">
-          Session cost is each session’s current recorded total. Runs sharing a session show the
-          same total. Separate sub-agent sessions are excluded.
-        </p>
-      )}
       {runsLoading ? (
         <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
           <Loader2Icon className="size-4 animate-spin" />
@@ -724,17 +806,36 @@ function TaskDetail({ taskId }: { taskId: string }) {
           No runs yet.
         </p>
       ) : (
-        <ul className="flex flex-col gap-1" data-testid="task-detail-runs">
-          {(runs ?? []).map((run) => (
-            <RunRow
-              key={run.id}
-              run={run}
-              now={now}
-              highlighted={run.id === highlightedRunId}
-              steps={runStepsEnabled ? runSteps.get(run.id) : undefined}
+        <>
+          {showRunHistoryChart && (
+            <RunHistoryChart
+              stats={runStats.data}
+              isError={runStats.isError}
+              isStale={runStats.isPlaceholderData}
+              days={runHistoryDays}
+              onDaysChange={setRunHistoryDays}
             />
-          ))}
-        </ul>
+          )}
+          <ul className="flex flex-col gap-1" data-testid="task-detail-runs">
+            {groupRunsBySession(
+              runs ?? [],
+              task.sessionMode === "continue" ? (task.sessionId ?? null) : null,
+            ).map((entry) =>
+              entry.kind === "run" ? (
+                renderRun(entry.run, true)
+              ) : (
+                <RunSessionGroup
+                  key={`session:${entry.sessionId}`}
+                  sessionId={entry.sessionId}
+                  runs={entry.runs}
+                  readOnly={readOnly}
+                >
+                  {entry.runs.map((run) => renderRun(run, false))}
+                </RunSessionGroup>
+              ),
+            )}
+          </ul>
+        </>
       )}
 
       {!readOnly && (
@@ -745,7 +846,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
           sessionLink={sessionLink}
         />
       )}
-      {canShare && !sharingOff && (
+      {canShare && !shareDisabledReason && (
         <PermissionsModal
           automation={task}
           open={shareOpen || shareRequested}
@@ -846,12 +947,66 @@ function useRunUnread(run: ScheduledTaskRun): boolean {
 }
 
 /**
+ * Runs that went into one session, listed under a link to it with its running
+ * total, so the total reads as the session's rather than each run's.
+ */
+function RunSessionGroup({
+  sessionId,
+  runs,
+  readOnly,
+  children,
+}: {
+  sessionId: string;
+  runs: readonly ScheduledTaskRun[];
+  readOnly: boolean;
+  children: ReactNode;
+}) {
+  // The session is the owner's, so a viewer has no title for it.
+  const { session } = useSession(readOnly ? null : sessionId);
+  const title = session?.title || "Continued session";
+  // Every run in the group reports the same session total.
+  const totalCostUsd = runs.find((run) => run.sessionCostUsd != null)?.sessionCostUsd ?? null;
+  return (
+    <li className="flex flex-col gap-1" data-testid="run-session-group">
+      <Link
+        to={`/c/${encodeURIComponent(sessionId)}`}
+        data-testid="run-session-group-open"
+        className="flex items-center gap-3 rounded-lg px-2 py-2 transition-colors hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
+      >
+        <span className="flex size-5 shrink-0 items-center justify-center">
+          <MessageSquareIcon
+            aria-hidden="true"
+            className="size-4 text-muted-foreground"
+            strokeWidth={1.75}
+          />
+        </span>
+        <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+          <span className="min-w-0 truncate text-sm font-medium">{title}</span>
+          {totalCostUsd != null && (
+            <span className="text-xs text-muted-foreground" data-testid="run-session-group-cost">
+              {formatSessionCostUsd(totalCostUsd)} total
+            </span>
+          )}
+        </span>
+      </Link>
+      <ul
+        aria-label={`Runs in ${title}`}
+        className="ml-[17px] flex flex-col gap-1 border-l border-border pl-1.5"
+      >
+        {children}
+      </ul>
+    </li>
+  );
+}
+
+/**
  * One run in the history list. Layout (LEFT status column + whole-row click):
  * - LEADING: a single status icon chosen by priority (see `RunStatusIcon`) —
  *   failed triangle > skipped circle-slash > succeeded-unread blue dot >
  *   succeeded-read grey dot — each with an explanatory tooltip.
- * - BODY: the fire timestamp, the duration (muted), and — for skipped/failed —
- *   the stage the fire stopped at and why, derived from `errorCode`.
+ * - BODY: the fire timestamp, the duration (muted), the cost of a run that has
+ *   its session to itself, and — for skipped/failed — the stage the fire stopped
+ *   at and why, derived from `errorCode`.
  *
  * When the run produced a conversation the ENTIRE row is the click target
  * (a real `<Link>`: keyboard-focusable, Enter/Space activate natively) that
@@ -871,13 +1026,19 @@ function RunRow({
   run,
   now,
   highlighted,
+  showCost,
   steps,
+  pullRequests,
 }: {
   run: ScheduledTaskRun;
   now: Date;
   highlighted: boolean;
+  /** `false` for a run listed under its shared session, which shows the session's total. */
+  showCost: boolean;
   /** The run's latest plan, independent of the automation's current prompt. */
   steps?: ScheduledTaskRunSteps;
+  /** The PRs the run created or worked on. */
+  pullRequests?: readonly ScheduledTaskRunPullRequest[];
 }) {
   const timestamp = formatRunTimestamp(run.firedAt ?? run.scheduledAt, now);
   // A workflow run's tasks, as the workflow's page shows them.
@@ -894,16 +1055,40 @@ function RunRow({
   const statusText = useMemo(() => (steps ? latestStatusText(steps.statuses) : null), [steps]);
   const sessionId = run.conversationId;
   const showTasks = progress.length > 0 && sessionId != null;
+  const showPullRequests = (pullRequests?.length ?? 0) > 0;
+  // The PR summary and task buttons are controls of their own, so they sit over
+  // the row's link rather than in it.
+  const overlaid = showTasks || showPullRequests;
+  // The run's first line leaves room for the PR summary over its right end.
+  const summaryRef = useRef<HTMLSpanElement>(null);
+  const [summaryWidth, setSummaryWidth] = useState(0);
+  useLayoutEffect(() => {
+    const element = summaryRef.current;
+    if (!element) {
+      setSummaryWidth(0);
+      return;
+    }
+    const measure = () => setSummaryWidth(element.getBoundingClientRect().width);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [showPullRequests]);
   const [graphOpen, setGraphOpen] = useState(false);
   // The saved workflow the run's plan follows, when the Workflows page can open it.
   const workflowId = isFeatureEnabled(useServerInfo(), "workflows")
     ? (steps?.workflowId ?? null)
     : null;
   // Stop while the run's session works; play once it stopped with tasks left.
-  const control =
-    showTasks && steps?.isCurrent && steps.planId
-      ? planRunControl(progress, steps.statuses, sessionWorking, steps.planGraphRevision)
-      : null;
+  const canAct = showTasks && steps?.isCurrent === true && !!steps.planId;
+  const stopping = usePlanStopping(canAct ? (sessionId ?? null) : null, sessionWorking);
+  const control = canAct
+    ? planRunButtonState(
+        planRunControl(progress, steps.statuses, sessionWorking, steps.planGraphRevision),
+        stopping,
+      )
+    : null;
   // What the run's buttons and task menus refresh once its session takes them.
   const refreshKeys = [
     scheduledTaskRunsKey(run.scheduledTaskId),
@@ -914,10 +1099,13 @@ function RunRow({
     steps?.isCurrent ? sessionId : null,
     refreshKeys,
     steps?.planId ?? null,
+    stopping,
   );
-  // Room on the row's link for the buttons over its right end.
-  const buttonPadding = ["", "pr-11", "pr-18", "pr-25"][
-    1 + (workflowId ? 1 : 0) + (control ? 1 : 0)
+  // Room on the row's link for the buttons over its right end, in icon widths;
+  // "Stopping…" takes about four.
+  const controlWidth = control === "stopping" ? 4 : Number(control !== null);
+  const buttonPadding = ["", "pr-11", "pr-18", "pr-25", "pr-32", "pr-39", "pr-46"][
+    1 + (workflowId ? 1 : 0) + controlWidth
   ];
   const duration = formatRunDuration(run.firedAt, run.finishedAt);
   // Unread only applies to a succeeded run that produced a conversation.
@@ -934,16 +1122,25 @@ function RunRow({
         <RunStatusIcon run={run} unread={unread} showSessionActivity={showSessionActivity} />
       </span>
       <span className="flex min-w-0 flex-1 flex-col">
-        <span className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <span
+          className="flex flex-wrap items-baseline gap-x-2 gap-y-1"
+          style={summaryWidth ? { paddingRight: summaryWidth } : undefined}
+        >
           <span className="text-sm font-normal">{timestamp ?? "—"}</span>
+          {(run.retryAttempt ?? 0) > 0 && (
+            <span className="text-xs text-muted-foreground" data-testid="run-retry-attempt">
+              Retry {run.retryAttempt}
+            </span>
+          )}
           {duration && (
             <span className="text-xs text-muted-foreground" data-testid="run-duration">
               {duration}
             </span>
           )}
-          {run.sessionCostUsd != null && (
+          {showCost && run.sessionCostUsd != null && (
             <span className="text-xs text-muted-foreground" data-testid="run-cost">
-              Session cost {formatSessionCostUsd(run.sessionCostUsd)}
+              {formatSessionCostUsd(run.sessionCostUsd)}
+              {inFlightLabel !== undefined && " so far"}
             </span>
           )}
           {inFlightLabel && !(run.conversationPendingApprovals ?? 0) && (
@@ -1016,8 +1213,10 @@ function RunRow({
       className={cn(
         "relative rounded-lg",
         highlighted && "animate-message-highlight",
-        // The row's timeline sits under its link, so the whole row lights up, once.
-        showTasks && "transition-colors hover:bg-muted has-[a:focus-visible]:bg-muted",
+        // The row's timeline, PRs and buttons sit over or under its link, so the whole
+        // row lights up, once.
+        overlaid &&
+          "transition-colors hover:bg-muted has-[a:focus-visible]:bg-muted has-[button:focus-visible]:bg-muted",
       )}
       style={highlighted ? { animationDuration: `${RUN_HIGHLIGHT_DURATION_MS}ms` } : undefined}
     >
@@ -1028,7 +1227,9 @@ function RunRow({
           className={cn(
             commonClassName,
             "cursor-pointer focus-visible:outline-none",
-            showTasks ? buttonPadding : "transition-colors hover:bg-muted focus-visible:bg-muted",
+            showTasks
+              ? buttonPadding
+              : !overlaid && "transition-colors hover:bg-muted focus-visible:bg-muted",
           )}
         >
           {body}
@@ -1037,30 +1238,39 @@ function RunRow({
         <div className={commonClassName}>{body}</div>
       )}
       {showTasks && (
-        <>
-          <RunTimeline
-            sessionId={sessionId}
-            progress={progress}
-            menuActionFor={taskMenus}
-            className="pr-3 pb-2.5 pl-10"
-          />
-          <div className="absolute top-1.5 right-2 z-10 flex items-center gap-0.5">
-            {control && steps?.planId && (
-              <RunPlanButton
-                sessionId={sessionId}
-                runId={steps.planId}
-                planName={steps?.planName ?? null}
-                control={control}
-                refreshKeys={refreshKeys}
+        <RunTimeline
+          sessionId={sessionId}
+          progress={progress}
+          menuActionFor={taskMenus}
+          className="pr-3 pb-2.5 pl-10"
+        />
+      )}
+      {overlaid && (
+        <div className="absolute top-1.5 right-2 z-10 flex items-center gap-0.5">
+          {showPullRequests && pullRequests && (
+            <span ref={summaryRef} className="flex h-7 min-w-0 items-center pr-2 pl-3">
+              <RunPullRequests pullRequests={pullRequests} nowMs={now.getTime()} />
+            </span>
+          )}
+          {showTasks && (
+            <>
+              {control && steps?.planId && (
+                <RunPlanButton
+                  sessionId={sessionId}
+                  runId={steps.planId}
+                  planName={steps?.planName ?? null}
+                  control={control}
+                  refreshKeys={refreshKeys}
+                />
+              )}
+              {workflowId && <RunWorkflowButton workflowId={workflowId} />}
+              <RunGraphButton
+                runName={`the ${timestamp ?? ""} run`}
+                onClick={() => setGraphOpen(true)}
               />
-            )}
-            {workflowId && <RunWorkflowButton workflowId={workflowId} />}
-            <RunGraphButton
-              runName={`the ${timestamp ?? ""} run`}
-              onClick={() => setGraphOpen(true)}
-            />
-          </div>
-        </>
+            </>
+          )}
+        </div>
       )}
       {graphOpen && showTasks && steps && (
         <WorkflowGraphOverlay

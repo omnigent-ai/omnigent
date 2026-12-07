@@ -72,6 +72,7 @@ from omnigent.onboarding.harness_install import (
 )
 from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import AuthProvider
 from omnigent.server.feature_flags import (
     Feature,
@@ -1220,6 +1221,7 @@ def create_hosts_router(
         # a runner on another user's host. 401 instead.
         user_id = require_user(request, auth_provider)
 
+        await require_session_scope(request, body.session_id)
         # Authorize against BOTH the host and the session before
         # spawning anything (see _host_launch for the threat model).
         target = await asyncio.to_thread(

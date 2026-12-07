@@ -349,6 +349,11 @@ def test_session_grid_drag_persist_live_updates_and_close(
         move_title = first_cell.get_by_role("button", name="Move Grid session 0", exact=True)
         move_title.focus()
         page.keyboard.press("Space")
+        expect(move_title).to_have_attribute("aria-pressed", "true")
+        # The keyboard sensor attaches its listener on the next timer turn.
+        page.evaluate(
+            "() => new Promise(resolve => setTimeout(() => requestAnimationFrame(resolve)))"
+        )
         page.keyboard.press("ArrowLeft")
         expect(page.get_by_test_id("grid-move-ghost")).to_be_visible()
         page.keyboard.press("Space")
@@ -625,7 +630,7 @@ def test_grid_mobile_entry_points(
             "Emulation.setTouchEmulationEnabled", {"enabled": True}
         )
     assert page.evaluate("matchMedia('(pointer: coarse)').matches") == touch
-    desktop = width >= 768 and not touch
+    desktop = width >= 1181
     with ExitStack() as stack:
         sessions = [
             stack.enter_context(
@@ -649,13 +654,13 @@ def test_grid_mobile_entry_points(
             [s.session_id for s in sessions],
         )
         page.reload()
-        if width < 768:
+        if width < 1181:
             page.get_by_role("button", name="Open sidebar", exact=True).click()
         row = page.locator(f'aside [data-sidebar-session-id="{sessions[1].session_id}"]')
         expect(row).to_be_visible()
         expect(page.get_by_role("region", name="Grids")).to_have_count(int(desktop))
         expect(page.locator("[data-grid-session]")).to_have_count(int(desktop))
-        if width < 768:
+        if width < 1181:
             row.click(button="right")
         else:
             row.get_by_test_id("conversation-actions").click()
