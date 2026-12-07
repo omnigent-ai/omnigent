@@ -258,6 +258,8 @@ async def test_a_stream_ends_at_its_limit_and_asking_again_joins_the_same_captur
     monkeypatch.setattr(snapshot_subscriptions, "HEARTBEAT_S", 0.05)
     snapshots = WorkingCopySnapshots(stores)
     gate = _Gate(monkeypatch)
+    snapshots.latest(checkout, root)  # the capture starts, so its store is made, first
+    await gate.started(1)
 
     first = await _collect(await snapshots.request_capture(checkout, root))
     again = await snapshots.request_capture(checkout, root)
@@ -267,7 +269,7 @@ async def test_a_stream_ends_at_its_limit_and_asking_again_joins_the_same_captur
     assert len(first) >= 3  # the first message, then heartbeats while nothing changed
     assert all(update.phase is CapturePhase.QUEUED for update in first)
     assert first[-1].still_running and not any(update.still_running for update in first[:-1])
-    assert rest[0].joined and rest[0].capture_id == first[0].capture_id
+    assert first[0].joined and rest[0].joined and rest[0].capture_id == first[0].capture_id
     assert rest[-1].phase is CapturePhase.DONE and gate.runs == 1
 
 
@@ -329,6 +331,62 @@ async def test_callers_past_the_checkout_or_host_limit_are_told_to_ask_later(
     open_ones[0].close()  # one leaves: there's room again
     assert (await anext((await snapshots.request_capture(other_checkout, other)).updates())).joined
     await snapshots.cancel_captures()
+
+
+@pytest.mark.parametrize(
+    ("per_checkout", "per_host"), [(16, 64), (16, 10)], ids=["checkout limit", "host limit"]
+)
+async def test_callers_asking_at_once_never_exceed_the_limits(
+    stores: SnapshotStores,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    per_checkout: int,
+    per_host: int,
+) -> None:
+    monkeypatch.setattr(snapshot_capture, "MAX_SUBSCRIPTIONS_PER_CHECKOUT", per_checkout)
+    monkeypatch.setattr(snapshot_capture, "MAX_SUBSCRIPTIONS_PER_HOST", per_host)
+    root, checkout = await _edited(tmp_path)
+    snapshots = WorkingCopySnapshots(stores)
+    _Gate(monkeypatch)  # holds the capture, so every caller let in stays subscribed
+
+    handles = await asyncio.gather(*(snapshots.request_capture(checkout, root) for _ in range(40)))
+
+    limit = min(per_checkout, per_host)
+    assert len(snapshots._checkouts[checkout.top_level].subscriptions) == limit
+    refused = [handle for handle in handles if handle._subscription is None]
+    assert len(refused) == 40 - limit
+    for handle in refused:
+        assert [(each.phase, each.problem) for each in await _collect(handle)] == [
+            (CapturePhase.FAILED, CaptureProblem.BUSY)
+        ]
+    await snapshots.cancel_captures()
+
+
+async def test_asking_again_for_a_checkout_still_changing_answers_with_its_last_snapshot(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Asking can't restart a capture that just gave up on an agent committing in a loop."""
+    root, checkout = await _edited(tmp_path)
+    clock = [1000.0]
+    snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
+    runs = []
+
+    async def head_moves(*_args: object, **_kwargs: object) -> None:
+        runs.append(1)
+        raise HeadMoved
+
+    monkeypatch.setattr(snapshot_capture, "capture", head_moves)
+    await _collect(await snapshots.request_capture(checkout, root))
+    ran = len(runs)
+    answers = []
+    for step in (0, snapshot_capture.RETRY_BYPASS_INTERVAL_S, snapshot_capture.REFRESH_AFTER_S):
+        clock[0] += step
+        answers.append(await _collect(await snapshots.request_capture(checkout, root)))
+
+    assert [[(each.phase, each.reused) for each in answer] for answer in answers[:2]] == [
+        [(CapturePhase.DONE, True)]
+    ] * 2
+    assert len(runs) == 2 * ran  # once the wait ended, asking captured again
 
 
 async def test_a_workspace_a_sandbox_could_reach_the_store_from_never_joins(

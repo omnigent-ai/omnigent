@@ -474,6 +474,7 @@ class _Checkout:
     subscriptions: list[Subscription] = field(default_factory=list)
     last_problem: CaptureProblem = CaptureProblem.GIT_FAILED
     last_bypass: float = float("-inf")  # when an asked-for capture last skipped the wait
+    still_changing: bool = False  # the last capture stopped at its rerun cap, not failed
 
     def running(self) -> bool:
         return self.capturing is not None and not self.capturing.done()
@@ -546,20 +547,22 @@ class WorkingCopySnapshots:
         HEAD; otherwise one follow-up runs after it, which the handle follows too. With no
         capture running, one that finished under :data:`REUSE_WITHIN_S` ago answers instead,
         and the wait after a failure is kept: after a timeout always, otherwise skipped at
-        most once per :data:`RETRY_BYPASS_INTERVAL_S`.
+        most once per :data:`RETRY_BYPASS_INTERVAL_S`. A checkout still changing after the
+        rerun cap answers with its last snapshot until its wait ends.
         """
         state = self._checkouts.setdefault(checkout.top_level, _Checkout())
+        path = self._stores.path_for(checkout.top_level)
+        if await asyncio.to_thread(reachable_by_sandboxes, path, workspace):
+            return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
+        index_state = _index_state(checkout.git_directory)
+        head = await _head(checkout)
+        # Counted after the awaits: from here on nothing yields before the caller subscribes.
         open_on_host = sum(len(each.subscriptions) for each in self._checkouts.values())
         if (
             len(state.subscriptions) >= MAX_SUBSCRIPTIONS_PER_CHECKOUT
             or open_on_host >= MAX_SUBSCRIPTIONS_PER_HOST
         ):
             return _answer(CapturePhase.FAILED, problem=CaptureProblem.BUSY)
-        path = self._stores.path_for(checkout.top_level)
-        if await asyncio.to_thread(reachable_by_sandboxes, path, workspace):
-            return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
-        index_state = _index_state(checkout.git_directory)
-        head = await _head(checkout)
         if state.running():
             subscription = Subscription(index_state, head, joined=True)
             if index_state != state.started_index or state.run_head not in (None, head):
@@ -574,6 +577,9 @@ class WorkingCopySnapshots:
                     problem=CaptureProblem.TIMED_OUT,
                     retry_at=state.retry_after,
                 )
+            if state.still_changing:
+                # It kept changing through every rerun: the last snapshot, until the wait ends.
+                return _answer(CapturePhase.DONE, snapshot=state.snapshot, reused=True)
             if now - state.last_bypass < RETRY_BYPASS_INTERVAL_S:
                 return _answer(CapturePhase.FAILED, problem=state.last_problem)
             state.last_bypass = now
@@ -600,6 +606,7 @@ class WorkingCopySnapshots:
         """Start a capture of ``checkout``: the one way a capture begins."""
         state.started_index = _index_state(checkout.git_directory)
         state.again = False
+        state.still_changing = False
         self._begin_run(state)
         state.capturing = asyncio.create_task(self._capture(state, checkout, workspace))
 
@@ -762,6 +769,7 @@ class WorkingCopySnapshots:
                 # It ran to the end without timing out, so the timeouts in a row end too.
                 state.again = False
                 state.timeouts = 0
+                state.still_changing = True
                 state.retry_after = self._clock() + REFRESH_AFTER_S
                 state.tell(CapturePhase.DONE, snapshot=state.snapshot, reused=True)
                 return
