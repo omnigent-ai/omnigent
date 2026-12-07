@@ -1229,10 +1229,18 @@ class SysProjectBoardReadTool(_TicketTool):
 
 class ReplyInSlack(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    thread: str = Field(
+    thread: str | None = Field(
+        default=None,
         min_length=1,
         max_length=32,
         description="The thread ts shown in the Slack message you were handed.",
+    )
+    channel: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=82,
+        description="Instead of thread, for the project's Lead only: post a new top-level "
+        "message in the project's linked channel, given as its ID or #name.",
     )
     message: str = Field(
         min_length=1,
@@ -1254,6 +1262,14 @@ class ReplyInSlack(BaseModel):
         description="A ticket you filed for this thread, so later updates can find it.",
     )
 
+    @model_validator(mode="after")
+    def _one_target(self) -> "ReplyInSlack":
+        if (self.thread is None) == (self.channel is None):
+            raise ValueError("Give either thread, to reply, or channel, for a new post")
+        if self.channel is not None and (self.needs_response or self.ticket_id):
+            raise ValueError("needs_response and ticket_id are for thread replies")
+        return self
+
 
 class SysSlackReplyTool(_TicketTool):
     tool_name = "sys_slack_reply"
@@ -1261,8 +1277,10 @@ class SysSlackReplyTool(_TicketTool):
         "As a Slack thread's responder, or the project's Lead, reply in a Slack thread this "
         "project was asked in through its linked channel. The reply is queued and posted as "
         "@omni by the channel watcher on its next run. Use it only for the thread you were "
-        "handed; it can't start new threads or post anywhere else. Pass needs_response=true "
-        "only when you need the thread's author to answer you."
+        "handed. Pass needs_response=true only when you need the thread's author to answer "
+        "you. The project's Lead alone may instead pass channel, the linked channel, to post "
+        "a new top-level message there; replies to it come back like any Slack request. It "
+        "can't post in any other channel."
     )
     arguments = ReplyInSlack
 

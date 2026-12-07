@@ -83,6 +83,7 @@ def test_mentions_start_threads_and_follow_ups_need_no_mention(db_uri: str) -> N
             "last_seen_ts": root.ts,
             "worker_session_id": None,
             "has_pending_replies": False,
+            "lead_post": False,
         }
     ]
 
@@ -134,6 +135,56 @@ def test_outbox_lease_uncertain_and_retry(db_uri: str) -> None:
     assert relay.ack_reply(binding, reply_id, slack_ts="1700000003.000100") == "posted"
     assert relay.claim_replies(binding) == []
     assert relay.ack_reply(binding, reply_id, failed="late") == "posted"
+
+
+def test_a_lead_post_is_leased_apart_from_replies_and_becomes_a_thread_once_posted(
+    db_uri: str,
+) -> None:
+    relay = SlackRelayStore(db_uri)
+    binding = _binding(db_uri)
+    post_id = relay.enqueue_post(binding, lambda post_id: f"Merged.\n_footer {post_id}_")
+
+    # Thread workers never lease it; the watcher's post lease does.
+    assert relay.claim_replies(binding) == []
+    first = relay.claim_posts(binding)
+    assert [(post.id, post.check_first) for post in first] == [(post_id, False)]
+    assert relay.claim_posts(binding) == []  # still leased
+    assert relay.ack_reply(binding, post_id, uncertain=True) == "uncertain"
+    assert relay.claim_posts(binding)[0].check_first  # look for it before posting again
+    assert relay.state(binding)["threads"] == []
+
+    posted = "1700000100.000100"
+    assert relay.ack_reply(binding, post_id, slack_ts=posted) == "posted"
+    assert relay.claim_posts(binding) == []
+    [thread] = relay.state(binding)["threads"]
+    assert thread["thread_ts"] == posted and thread["lead_post"] is True
+    assert relay.lead_post_text(binding, posted) == f"Merged.\n_footer {post_id}_"
+    assert relay.lead_post_text(binding, "1700000000.000100") is None
+    # Replies to it are relayed like any thread's; the bot behind the post is never tagged.
+    reply = _event("1700000101.000100", thread=posted)
+    assert relay.classify(binding, [reply]) == ([reply], [])
+    mentions = []
+    relay.enqueue_reply(
+        binding, posted, lambda _, mention: mentions.append(mention) or "ok", needs_response=True
+    )
+    assert mentions == [None]
+
+
+def test_the_reply_tool_takes_a_thread_or_the_leads_channel_but_not_both() -> None:
+    from pydantic import ValidationError
+
+    from omnigent.tools.builtins.project_tickets import ReplyInSlack
+
+    assert ReplyInSlack(thread="1700000000.000100", message="Done.").channel is None
+    assert ReplyInSlack(channel="C0001", message="Merged.").thread is None
+    for arguments in (
+        {"message": "Neither."},
+        {"thread": "1700000000.000100", "channel": "C0001", "message": "Both."},
+        {"channel": "C0001", "message": "Merged.", "needs_response": True},
+        {"channel": "C0001", "message": "Merged.", "ticket_id": "t1"},
+    ):
+        with pytest.raises(ValidationError):
+            ReplyInSlack(**arguments)
 
 
 def test_failed_replies_retry_then_stop(db_uri: str) -> None:

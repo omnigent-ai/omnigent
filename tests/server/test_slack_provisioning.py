@@ -305,8 +305,21 @@ def test_create_sends_the_managed_contract(db_uri: str) -> None:
             "records from an incomplete read as ignored, processed or deduplicated",
         ):
             assert rule in flat, rule
-    # The main session only discovers messages and starts or wakes workers.
-    assert "Never forward events, register\nworkers, fetch or acknowledge replies, post" in manager
+    # The main session discovers messages, starts or wakes workers, and posts only the
+    # Lead's queued top-level posts: as the bot, acked with their ts, never resent blind.
+    flat_manager = " ".join(manager.split())
+    assert (
+        "Never forward events, register workers, fetch or acknowledge thread replies, post "
+        "anything else" in flat_manager
+    )
+    for rule in (
+        "/posts` on every run",
+        "call sys_slack_reply with channel_id",
+        "never post it again blindly",
+        "never with a Slack posting tool or your own identity",
+        "lead_post true started from the Lead's own post",
+    ):
+        assert rule in flat_manager, rule
     assert "Start each match's worker with the\ntrigger's create clause" in manager
     assert "has_pending_replies" in manager and "FULL CURRENT worker instructions" in manager
     assert "/identity" in manager and "bot_user_id" in manager

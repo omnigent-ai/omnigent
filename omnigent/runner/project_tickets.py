@@ -291,7 +291,12 @@ async def execute_ticket_tool(
         if name == "sys_session_interrupt":
             return await _interrupt_session(body, project_id, request)
         if name == "sys_slack_reply":
-            sent = await request("POST", f"/v1/projects/{project_id}/slack/replies", json=body)
+            # A channel instead of a thread is the Lead's new top-level post.
+            if "channel" in body:
+                post = {"channel": body["channel"], "message": body["message"]}
+                sent = await request("POST", f"/v1/projects/{project_id}/slack/posts", json=post)
+            else:
+                sent = await request("POST", f"/v1/projects/{project_id}/slack/replies", json=body)
             return json.dumps(sent, ensure_ascii=False)
         if name == "sys_project_board_read":
             return await _read_other_board(body, ticket_id, project_id, request)

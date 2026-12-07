@@ -39,6 +39,11 @@ THREAD_OPEN_SECONDS = 7 * 24 * 3600
 BATCH_LIMIT = 40
 REPLY_LEASE_SECONDS = 300
 REPLY_ATTEMPTS_MAX = 3
+# An outbox row for the Lead's new top-level post, which has no thread until it's posted.
+# Not a Slack ts, so no thread's worker ever leases it.
+TOP_LEVEL_POST = "top-level"
+# A tracked thread's root author when that root is the Lead's own post, posted as the bot.
+LEAD_POST_AUTHOR = "lead-post"
 
 
 def _ts_key(ts: str) -> tuple[int, int]:
@@ -75,6 +80,7 @@ class RelayReply:
     thread_ts: str
     text: str
     check_first: bool
+    created_at: int = 0
 
 
 class SlackRelayStore:
@@ -134,6 +140,7 @@ class SlackRelayStore:
                         "last_seen_ts": thread.last_seen_ts,
                         "worker_session_id": thread.worker_session_id,
                         "has_pending_replies": thread.thread_ts in pending_threads,
+                        "lead_post": thread.root_user == LEAD_POST_AUTHOR,
                     }
                     for thread in page
                 ],
@@ -324,10 +331,11 @@ class SlackRelayStore:
                     code=ErrorCode.NOT_FOUND,
                 )
             mention = None
-            # A hidden root author can't be tagged; their next real request still can be.
+            # A hidden root author can't be tagged, nor the bot behind the Lead's own post;
+            # a hidden author's next real request still can be.
             if (
                 needs_response
-                and thread.root_user != ANONYMOUS_AUTHOR
+                and thread.root_user not in (ANONYMOUS_AUTHOR, LEAD_POST_AUTHOR)
                 and thread.mentioned_request_ts != thread.request_ts
             ):
                 mention = thread.root_user
@@ -352,13 +360,65 @@ class SlackRelayStore:
 
         return run_write_transaction(self._session_immediate, "enqueue_slack_reply", write)
 
+    def enqueue_post(self, binding_id: str, render: Any) -> str:
+        """Queue the Lead's new top-level post in the linked channel; returns its id.
+
+        ``render(post_id)`` builds the Slack text. Once posted, the ack tracks it as a thread.
+        """
+        now = now_epoch()
+        post_id = uuid.uuid4().hex
+
+        def write(session: Session) -> str:
+            session.add(
+                SqlProjectSlackOutbox(
+                    workspace_id=current_workspace_id(),
+                    id=post_id,
+                    binding_id=binding_id,
+                    thread_ts=TOP_LEVEL_POST,
+                    text=render(post_id),
+                    state="pending",
+                    attempts=0,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            return post_id
+
+        return run_write_transaction(self._session_immediate, "enqueue_slack_lead_post", write)
+
+    def claim_posts(self, binding_id: str, *, limit: int = 5) -> list[RelayReply]:
+        """Lease the Lead's top-level posts waiting to be posted, like :meth:`claim_replies`."""
+        return self.claim_replies(binding_id, limit=limit, thread_ts=TOP_LEVEL_POST)
+
+    def lead_post_text(self, binding_id: str, thread_ts: str) -> str | None:
+        """The text of the Lead's post that started *thread_ts*, or ``None`` for other threads."""
+        with self._session("get_slack_lead_post") as session:
+            return session.scalar(
+                select(SqlProjectSlackOutbox.text).where(
+                    SqlProjectSlackOutbox.workspace_id == current_workspace_id(),
+                    SqlProjectSlackOutbox.binding_id == binding_id,
+                    SqlProjectSlackOutbox.thread_ts == TOP_LEVEL_POST,
+                    SqlProjectSlackOutbox.slack_ts == thread_ts,
+                )
+            )
+
+    def is_lead_post(self, binding_id: str, reply_id: str) -> bool:
+        with self._session("get_slack_outbox_kind") as session:
+            row = session.get(SqlProjectSlackOutbox, (current_workspace_id(), reply_id))
+            return (
+                row is not None
+                and row.binding_id == binding_id
+                and row.thread_ts == TOP_LEVEL_POST
+            )
+
     def claim_replies(
         self, binding_id: str, *, limit: int = 10, thread_ts: str | None = None
     ) -> list[RelayReply]:
         """Lease up to *limit* replies to post, oldest first.
 
         A reply whose earlier lease ran out, or whose post was uncertain, comes
-        back with ``check_first`` so the watcher looks for it before reposting.
+        back with ``check_first`` so the watcher looks for it before reposting. With no
+        *thread_ts*, the Lead's queued top-level posts are left for :meth:`claim_posts`.
         """
         now = now_epoch()
 
@@ -369,7 +429,9 @@ class SlackRelayStore:
                     SqlProjectSlackOutbox.workspace_id == current_workspace_id(),
                     SqlProjectSlackOutbox.binding_id == binding_id,
                     SqlProjectSlackOutbox.state.in_(("pending", "claimed", "uncertain")),
-                    *([SqlProjectSlackOutbox.thread_ts == thread_ts] if thread_ts else []),
+                    SqlProjectSlackOutbox.thread_ts == thread_ts
+                    if thread_ts
+                    else SqlProjectSlackOutbox.thread_ts != TOP_LEVEL_POST,
                 )
                 .order_by(SqlProjectSlackOutbox.created_at)
                 .limit(max(limit * 3, limit))
@@ -385,7 +447,9 @@ class SlackRelayStore:
                 row.attempts += 1
                 row.lease_until = now + REPLY_LEASE_SECONDS
                 row.updated_at = now
-                claimed.append(RelayReply(row.id, row.thread_ts, row.text, check_first))
+                claimed.append(
+                    RelayReply(row.id, row.thread_ts, row.text, check_first, row.created_at)
+                )
             return claimed
 
         return run_write_transaction(self._session_immediate, "claim_slack_replies", write)
@@ -399,17 +463,36 @@ class SlackRelayStore:
         failed: str | None = None,
         uncertain: bool = False,
     ) -> str:
-        """Settle a claimed reply; returns its new state."""
+        """Settle a claimed reply; returns its new state.
+
+        A posted top-level Lead post becomes a tracked thread, so replies to it are relayed.
+        """
         now = now_epoch()
 
         def write(session: Session) -> str:
-            row = session.get(SqlProjectSlackOutbox, (current_workspace_id(), reply_id))
+            workspace = current_workspace_id()
+            row = session.get(SqlProjectSlackOutbox, (workspace, reply_id))
             if row is None or row.binding_id != binding_id:
                 raise OmnigentError("No such reply", code=ErrorCode.NOT_FOUND)
             if row.state == "posted":
                 return row.state
             if slack_ts:
                 row.state, row.slack_ts, row.last_error = "posted", slack_ts, None
+                if row.thread_ts == TOP_LEVEL_POST and (
+                    session.get(SqlProjectSlackThread, (workspace, binding_id, slack_ts)) is None
+                ):
+                    session.add(
+                        SqlProjectSlackThread(
+                            workspace_id=workspace,
+                            binding_id=binding_id,
+                            thread_ts=slack_ts,
+                            root_user=LEAD_POST_AUTHOR,
+                            request_ts=slack_ts,
+                            last_seen_ts=slack_ts,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
             elif uncertain:
                 row.state = "uncertain"
             else:

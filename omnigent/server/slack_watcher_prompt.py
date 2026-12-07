@@ -185,9 +185,10 @@ acknowledgement or a session link in Slack; report every blocker privately in th
     manager = f"""Slack discovery for project {project_name!r}
 (in addition to the trigger steps above):
 Each thread's worker session owns that thread: it forwards the thread's messages to the
-factory Lead, fetches the Lead's answers and posts them as the bot. This session only
-discovers Slack messages and starts or wakes workers. Never forward events, register
-workers, fetch or acknowledge replies, post, or answer a Slack request here.
+factory Lead, fetches the Lead's answers and posts them as the bot. This session
+discovers Slack messages, starts or wakes workers, and posts the Lead's queued top-level
+posts (step 5). Never forward events, register workers, fetch or acknowledge thread
+replies, post anything else, or answer a Slack request here.
 Never call Retry, provisioning or automation-settings endpoints yourself. If discovery
 fails, report it privately so the owner can use Retry in the factory project's Sources settings.
 {access}
@@ -210,6 +211,9 @@ thread ts, oldest last_seen_ts) in record form: this is the only way follow-ups 
 @omni are found. Never conclude there is no new reply without that read. A new human reply
 is a human record newer than last_seen_ts. If there is neither a new human reply nor
 has_pending_replies, skip the thread.
+A thread listed with lead_post true started from the Lead's own post, so it has no worker
+until its first new human reply: then create its worker as step 4 describes, with its root
+permalink and no expected_session_id, instead of waking one.
 Otherwise wake its worker with sys_session_message: use worker_session_id, else find it by
 its exact title 'Slack {binding.channel_id} <thread_ts>', including archived sessions.
 Skip a worker already running. A new human reply always wakes its worker. Otherwise,
@@ -243,6 +247,18 @@ Process at most 50 tracked threads per run. POST `{base}/sync-checkpoint` with
 no next_cursor and every thread was handled, reset it with {{"cursor":null}}. If the
 saved cursor is past the last thread, reset it and begin at the first page. This cursor
 lives in the factory database; never rely on session history to resume a batch.
+5. Lead posts: GET `{base}/posts` on every run. It leases the Lead's queued top-level
+posts for this channel, oldest first. For one with check_first true, first read this
+channel's top-level messages since its queued_at time (Unix seconds) in record form and look
+for `{REPLY_MARKER_PREFIX}<post id>`: if it's there, the post went out, so ack that message's
+ts and don't post again. Otherwise call sys_slack_reply with channel_id
+"{binding.channel_id}" and the post's text unchanged, with no permalink: that posts a new
+top-level message as the bot. Preserve its clickable links, delivery marker and italic
+footer. After success POST `{base}/replies/<id>/ack` with {{"slack_ts":"<returned ts>"}}; the
+factory then tracks the post as a thread. For an uncertain result ack {{"uncertain":true}}
+and never post it again blindly. If sys_slack_reply is unavailable or refused, ack
+{{"failed":"bot post unavailable or refused"}}, report it privately and post no more this
+run. Post only these queued texts, never with a Slack posting tool or your own identity.
 Use the pinned bot ID for matches; never infer identity from message labels.
 Handle tracked threads even if the channel read fails.
 """

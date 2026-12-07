@@ -7,7 +7,8 @@ A paused or removed link refuses every call.
 Each Slack thread's messages reach that thread's own responder session as marked,
 untrusted turns naming their Slack author, so a reply carries none of the Lead's
 unrelated context. The responder answers with ``sys_slack_reply``, which queues the
-reply here; the watcher posts it as ``@omni`` and acks it.
+reply here; the watcher posts it as ``@omni`` and acks it. The Lead alone may also queue
+a new top-level post in the linked channel; once posted, it is tracked like any thread.
 """
 
 from __future__ import annotations
@@ -41,7 +42,11 @@ from omnigent.server.slack_responder import (
 )
 from omnigent.server.slack_watcher_prompt import REPLY_MARKER_PREFIX
 from omnigent.server.system_turns import system_turn
-from omnigent.stores.project_slack_relay_store import ANONYMOUS_AUTHOR, SlackEvent
+from omnigent.stores.project_slack_relay_store import (
+    ANONYMOUS_AUTHOR,
+    LEAD_POST_AUTHOR,
+    SlackEvent,
+)
 from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
 if TYPE_CHECKING:
@@ -53,6 +58,8 @@ if TYPE_CHECKING:
 
 # Messages one Slack person may send one project per rolling hour.
 SLACK_MESSAGES_PER_PERSON_HOUR = 10
+# New top-level posts the Lead may queue for one link per rolling hour.
+SLACK_LEAD_POSTS_PER_LINK_HOUR = 10
 # Leave room for the footer under the managed service's 3,000-character bot reply cap.
 SLACK_REPLY_MAX_CHARS = 2400
 _TEXT_MAX_CHARS = 4000
@@ -60,6 +67,8 @@ _MARKDOWN_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
 _BOLD = re.compile(r"\*\*([^*\n]+)\*\*")
 _TS = r"^\d{6,12}(?:\.\d{1,8})?$"
 _USER_MENTION = re.compile(r"<@([UW][A-Z0-9]{2,30})(?:\|[^<>\r\n]+)?>")
+# The managed bot refuses posts that name tools.
+_TOOL_NAME = re.compile(r"\b(?:sys_[a-z0-9]+(?:_[a-z0-9]+)+|mcp__[A-Za-z0-9_]+)")
 
 
 class RelayEvent(BaseModel):
@@ -128,6 +137,17 @@ class SlackReply(BaseModel):
     needs_response: bool = Field(
         default=False, description="Tag the thread's author: the reply needs their answer."
     )
+
+
+class SlackPost(BaseModel):
+    """The Lead's new top-level message in the project's linked Slack channel."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    channel: str = Field(
+        min_length=1, max_length=82, description="The linked channel, as its ID or #name."
+    )
+    message: str = Field(min_length=1, max_length=SLACK_REPLY_MAX_CHARS)
 
 
 def rate_limit_key(event: SlackEvent) -> str:
@@ -220,6 +240,17 @@ def responder_role_text(role: AnsweringRole) -> str:
     return "\n".join(lines) + "\n\n"
 
 
+def lead_post_text(post: str) -> str:
+    """How a responder learns that its thread replies to the Lead's own top-level post."""
+    body = "\n".join(line for line in post.splitlines() if REPLY_MARKER_PREFIX not in line)
+    return (
+        "This thread started with the project Lead's own post, below. Replies in it answer "
+        "the Lead: when one answers a question the post asked, or asks the Lead to act, pass "
+        "it to the Lead as described below.\n"
+        f"<<<LEAD_POST\n{defang_markers(body.strip())}\nLEAD_POST>>>\n\n"
+    )
+
+
 def responder_turn_text(
     binding: SlackBinding,
     event: SlackEvent,
@@ -227,18 +258,29 @@ def responder_turn_text(
     follow_up: bool,
     role: AnsweringRole | None = None,
     open_channel: Project | None = None,
+    lead_post: str | None = None,
 ) -> str:
-    """The turn a thread's responder gets for one Slack message: the message, then its rules."""
+    """The turn a thread's responder gets for one Slack message: the message, then its rules.
+
+    *lead_post* is the Lead's post a thread started from, given with its first reply.
+    """
     channel = f"#{binding.channel_name}" if binding.channel_name else binding.channel_id
     author = (
         f"{event.user_name} (Slack user {event.user})"
         if event.user_name
         else f"Slack user {event.user}"
     )
-    where = "a reply in the Slack thread you answer" if follow_up else "an @omni request"
+    if follow_up:
+        where = "a reply in the Slack thread you answer"
+    elif lead_post is not None:
+        where = "a reply to the Lead's post"
+    else:
+        where = "an @omni request"
     text = event.text if len(event.text) <= _TEXT_MAX_CHARS else event.text[:_TEXT_MAX_CHARS] + "…"
     text = defang_markers(text)
     role_text = responder_role_text(role) if role is not None and not follow_up else ""
+    if lead_post is not None and not follow_up:
+        role_text = lead_post_text(lead_post) + role_text
     if open_channel is not None:
         role_text = open_channel_text(open_channel) + role_text
     return (
@@ -291,6 +333,7 @@ def create_slack_relay_router(
 ) -> APIRouter:
     router = APIRouter()
     limiter = MentionRateLimiter(limit=SLACK_MESSAGES_PER_PERSON_HOUR, window_seconds=3600)
+    lead_posts = MentionRateLimiter(limit=SLACK_LEAD_POSTS_PER_LINK_HOUR, window_seconds=3600)
     new_responders = MentionRateLimiter(limit=NEW_RESPONDERS_PER_LINK_HOUR, window_seconds=3600)
 
     async def responder_project(request: Request, responder_id: str) -> Project:
@@ -472,6 +515,8 @@ def create_slack_relay_router(
             if notifications is None:
                 raise OmnigentError(unavailable, code=ErrorCode.RUNNER_UNAVAILABLE)
             role = await asyncio.to_thread(answering_role, project, project_store)
+            # Lead-post threads whose first reply this call already handed on.
+            introduced: set[str] = set()
             for event in deliver:
                 if not limiter.allow(binding.id, rate_limit_key(event)):
                     outcomes[event.ts] = "rate_limited"
@@ -489,6 +534,21 @@ def create_slack_relay_router(
                     outcomes[event.ts] = "rate_limited"
                     continue
                 thread = await asyncio.to_thread(relay_store.thread, binding.id, event.thread_ts)
+                # A Lead post's thread is tracked from its posting, before anyone replies.
+                lead_post = None
+                if (
+                    thread is not None
+                    and thread.root_user == LEAD_POST_AUTHOR
+                    and thread.request_ts == thread.thread_ts
+                    and event.thread_ts not in introduced
+                ):
+                    introduced.add(event.thread_ts)
+                    lead_post = (
+                        await asyncio.to_thread(
+                            relay_store.lead_post_text, binding.id, event.thread_ts
+                        )
+                        or ""
+                    )
                 delivered = await notifications.deliver_to_session(
                     request.app,
                     project,
@@ -499,9 +559,10 @@ def create_slack_relay_router(
                         responder_turn_text(
                             binding,
                             event,
-                            follow_up=thread is not None,
+                            follow_up=thread is not None and lead_post is None,
                             role=role,
                             open_channel=None if channel_is_members_only(project) else project,
+                            lead_post=lead_post,
                         ),
                         "Slack",
                     ),
@@ -558,11 +619,32 @@ def create_slack_relay_router(
             ]
         }
 
+    @router.get("/slack-relay/{binding_id}/posts")
+    async def slack_relay_posts(request: Request, binding_id: str) -> dict[str, Any]:
+        """Lease the Lead's top-level posts waiting to be posted in the linked channel.
+
+        Each is acked like a reply, with the posted message's ts.
+        """
+        binding, _ = await relay_link(request, binding_id)
+        posts = await asyncio.to_thread(relay_store.claim_posts, binding.id)
+        return {
+            "channel_id": binding.channel_id,
+            "posts": [
+                {
+                    "id": post.id,
+                    "text": post.text,
+                    "check_first": post.check_first,
+                    "queued_at": post.created_at,
+                }
+                for post in posts
+            ],
+        }
+
     @router.post("/slack-relay/{binding_id}/replies/{reply_id}/ack")
     async def slack_relay_ack(
         request: Request, binding_id: str, reply_id: str, body: RelayAck
     ) -> dict[str, Any]:
-        """Settle a leased reply: posted, failed (retried a few times), or uncertain."""
+        """Settle a leased reply or Lead post: posted, failed (retried a few times), uncertain."""
         binding, project = await relay_link(request, binding_id)
         try:
             reply_hex = uuid_to_bytes(reply_id).hex()
@@ -577,10 +659,11 @@ def create_slack_relay_router(
             uncertain=body.uncertain,
         )
         if state in ("posted", "failed"):
+            post = await asyncio.to_thread(relay_store.is_lead_post, binding.id, reply_hex)
             await asyncio.to_thread(
                 slack_store.record,
                 project.id,
-                f"reply_{state}",
+                f"{'lead_post' if post else 'reply'}_{state}",
                 binding_id=binding.id,
                 detail={"reply_id": reply_hex, "error": body.failed}
                 if body.failed
@@ -680,6 +763,93 @@ def create_slack_relay_router(
             "object": "project.slack_reply",
             "id": reply_id,
             "state": "pending",
+            "note": "Queued; the channel watcher posts it on its next run.",
+        }
+
+    @router.post("/projects/{project_id}/slack/posts", status_code=201)
+    async def post_in_slack(request: Request, project_id: str, body: SlackPost) -> dict[str, Any]:
+        """As the project's Lead, post a new top-level message in its linked Slack channel.
+
+        Only the Lead may, never a thread's responder or a person, and only in the channel
+        linked now. The watcher posts it as ``@omni`` with the project footer; replies to it
+        then reach a responder like any other thread.
+        """
+        from omnigent.server.routes.project_lead_messages import calling_lead
+
+        refusal = "Only the project's Lead can post new Slack messages"
+        if await asyncio.to_thread(calling_responder_lineage, request, conversations):
+            raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN)
+        _, _, project = await calling_lead(
+            request,
+            "Posting in Slack",
+            refusal=refusal,
+            people_hint="New Slack posts come from the project's Lead; people post in Slack",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            projects=project_store,
+            permissions=permissions,
+        )
+        try:
+            path_project = uuid_to_bytes(project_id).hex()
+        except InvalidUuidError:
+            raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN) from None
+        if path_project != project.id:
+            raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN)
+        binding = await asyncio.to_thread(slack_store.get, project.id)
+        if binding is None or binding.state != "active":
+            raise OmnigentError(
+                "This project's Slack link is off; the post wasn't sent",
+                code=ErrorCode.CONFLICT,
+            )
+        channel = body.channel.strip()
+        linked = {
+            binding.channel_id,
+            *([f"#{binding.channel_name}"] if binding.channel_name else []),
+        }
+        if channel not in linked:
+            raise OmnigentError(
+                "Posts go only to this project's linked Slack channel, "
+                + " or ".join(sorted(linked)),
+                code=ErrorCode.FORBIDDEN,
+            )
+        if _TOOL_NAME.search(body.message):
+            raise OmnigentError(
+                "Slack posts can't name tools; describe what happened in plain words",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if not lead_posts.allow(binding.id, "lead"):
+            raise OmnigentError(
+                f"The Lead may queue {SLACK_LEAD_POSTS_PER_LINK_HOUR} Slack posts an hour; "
+                "try again later",
+                code=ErrorCode.QUEUE_FULL,
+            )
+        provisioner = getattr(request.app.state, "slack_provisioner", None)
+        base_url = (
+            provisioner.config.relay_url if provisioner is not None else str(request.base_url)
+        )
+        post_id = await asyncio.to_thread(
+            relay_store.enqueue_post,
+            binding.id,
+            lambda post_id: render_reply(
+                body.message,
+                project=project,
+                base_url=base_url,
+                reply_id=post_id,
+                mention_user=None,
+            ),
+        )
+        await asyncio.to_thread(
+            slack_store.record,
+            project.id,
+            "lead_post_queued",
+            binding_id=binding.id,
+            detail={"post_id": post_id},
+        )
+        return {
+            "object": "project.slack_post",
+            "id": post_id,
+            "state": "pending",
+            "channel": binding.channel_id,
             "note": "Queued; the channel watcher posts it on its next run.",
         }
 

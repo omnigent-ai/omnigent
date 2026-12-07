@@ -19047,6 +19047,31 @@
         "title": "SlackLinkBody",
         "type": "object"
       },
+      "SlackPost": {
+        "additionalProperties": false,
+        "description": "The Lead's new top-level message in the project's linked Slack channel.",
+        "properties": {
+          "channel": {
+            "description": "The linked channel, as its ID or #name.",
+            "maxLength": 82,
+            "minLength": 1,
+            "title": "Channel",
+            "type": "string"
+          },
+          "message": {
+            "maxLength": 2400,
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "channel",
+          "message"
+        ],
+        "title": "SlackPost",
+        "type": "object"
+      },
       "SlackReply": {
         "additionalProperties": false,
         "description": "The Lead's reply in a Slack thread it was asked in.",
@@ -29642,6 +29667,61 @@
           }
         },
         "summary": "Enable Project Slack",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/slack/posts": {
+      "post": {
+        "description": "As the project's Lead, post a new top-level message in its linked Slack channel.\n\nOnly the Lead may, never a thread's responder or a person, and only in the channel\nlinked now. The watcher posts it as `@omni` with the project footer; replies to it\nthen reach a responder like any other thread.",
+        "operationId": "post_in_slack_v1_projects__project_id__slack_posts_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SlackPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post In Slack V1 Projects  Project Id  Slack Posts Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post In Slack",
         "tags": [
           "projects"
         ]
@@ -40624,6 +40704,51 @@
         ]
       }
     },
+    "/v1/slack-relay/{binding_id}/posts": {
+      "get": {
+        "description": "Lease the Lead's top-level posts waiting to be posted in the linked channel.\n\nEach is acked like a reply, with the posted message's ts.",
+        "operationId": "slack_relay_posts_v1_slack_relay__binding_id__posts_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "binding_id",
+            "required": true,
+            "schema": {
+              "title": "Binding Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Slack Relay Posts V1 Slack Relay  Binding Id  Posts Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Slack Relay Posts",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
     "/v1/slack-relay/{binding_id}/replies": {
       "get": {
         "description": "Lease the replies waiting to be posted.",
@@ -40688,7 +40813,7 @@
     },
     "/v1/slack-relay/{binding_id}/replies/{reply_id}/ack": {
       "post": {
-        "description": "Settle a leased reply: posted, failed (retried a few times), or uncertain.",
+        "description": "Settle a leased reply or Lead post: posted, failed (retried a few times), uncertain.",
         "operationId": "slack_relay_ack_v1_slack_relay__binding_id__replies__reply_id__ack_post",
         "parameters": [
           {

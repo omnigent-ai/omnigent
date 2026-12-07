@@ -547,6 +547,89 @@ async def test_each_thread_has_its_own_responder_that_answers_only_there(
     assert up.json()["delivered"] == 1 and len(responders.started) == 3
 
 
+async def test_only_the_lead_posts_in_its_linked_channel_and_replies_reach_a_responder(
+    multi_user_app, multi_user_client, db_uri, monkeypatch
+):
+    """The Lead's new post goes out once as the bot; replies to it reach a thread responder."""
+    client = multi_user_client
+    project = await _project(client, ALICE, "zz-slack-lead-posts (throwaway)")
+    base = f"/v1/projects/{project['id']}/slack"
+    assert (await client.put(base, json=LINK, headers=_as_user(ALICE))).status_code == 200
+    slack = multi_user_app.state.project_slack_store
+    binding = slack.set_state(project["id"], "active", actor_user_id=ALICE)
+    slack.pin_bot_identity(
+        binding.id, channel_id="C0ZZTEST1", slack_team_id="T0ZZTEST1", bot_user_id="U0BOT"
+    )
+    inbox = _Inbox()
+    monkeypatch.setattr(multi_user_app.state, "project_ticket_notifications", inbox, raising=False)
+    responders = _responder_sessions(multi_user_app, db_uri, monkeypatch)
+    relay = f"/v1/slack-relay/{binding.id}"
+    watcher = _as_user(ALICE)
+    lead = _lead_headers(db_uri, project, ALICE)
+    post = {"channel": "C0ZZTEST1", "message": "Ticket 12 is merged."}
+
+    # People, forged Lead headers and a thread's responder can't post.
+    forged = {ORCHESTRATION_SOURCE_HEADER: project["main_session_id"]}
+    for headers in (_as_user(ALICE), {**_as_user(ALICE), **forged}, {**_as_user(BOB), **forged}):
+        assert (await client.post(f"{base}/posts", json=post, headers=headers)).status_code == 403
+    ask = {"ts": THREAD, "thread_ts": THREAD, "user": "UZZANN", "text": "<@U0BOT> hi"}
+    asked = await client.post(f"{relay}/events", headers=watcher, json={"events": [ask]})
+    assert asked.json()["delivered"] == 1, asked.text
+    responder = _session_headers(db_uri, responders.started[0], ALICE)
+    refused = await client.post(f"{base}/posts", json=post, headers=responder)
+    assert refused.status_code == 403, refused.text
+    # Only in the linked channel, and never naming tools.
+    for channel in ("C0ZZOTHER", "#general"):
+        elsewhere = await client.post(
+            f"{base}/posts", json={**post, "channel": channel}, headers=lead
+        )
+        assert elsewhere.status_code == 403 and "linked Slack channel" in elsewhere.text
+    tools = await client.post(
+        f"{base}/posts", json={**post, "message": "I ran sys_ticket_list."}, headers=lead
+    )
+    assert tools.status_code == 400, tools.text
+    queued = await client.post(f"{base}/posts", json=post, headers=lead)
+    assert queued.status_code == 201, queued.text
+    post_id = queued.json()["id"]
+
+    # The watcher leases it with its footer and marker; thread workers never see it.
+    leased = (await client.get(f"{relay}/posts", headers=watcher)).json()
+    assert leased["channel_id"] == "C0ZZTEST1"
+    [item] = leased["posts"]
+    assert item["id"] == post_id and not item["check_first"]
+    assert item["text"].startswith("Ticket 12 is merged.\n_<")
+    assert f"#omni-reply-{post_id}|via " in item["text"]
+    assert (await client.get(f"{relay}/replies", headers=watcher)).json()["replies"] == []
+    # An uncertain post comes back to be looked for, never posted again blind.
+    ack = f"{relay}/replies/{post_id}/ack"
+    uncertain = await client.post(ack, json={"uncertain": True}, headers=watcher)
+    assert uncertain.json()["state"] == "uncertain"
+    assert (await client.get(f"{relay}/posts", headers=watcher)).json()["posts"][0]["check_first"]
+    posted_ts = "1790000100.000100"
+    posted = await client.post(ack, json={"slack_ts": posted_ts}, headers=watcher)
+    assert posted.json()["state"] == "posted"
+    assert (await client.get(f"{relay}/posts", headers=watcher)).json()["posts"] == []
+
+    # It's tracked as a thread: a reply with no mention reaches a fresh responder, not the Lead.
+    threads = (await client.get(f"{relay}/state", headers=watcher)).json()["threads"]
+    assert [thread["lead_post"] for thread in threads if thread["thread_ts"] == posted_ts] == [
+        True
+    ]
+    reply = {"ts": "1790000101.000100", "thread_ts": posted_ts, "user": "UZZBEN", "text": "Which?"}
+    sent = await client.post(f"{relay}/events", headers=watcher, json={"events": [reply]})
+    assert sent.json()["delivered"] == 1, sent.text
+    assert len(responders.started) == 2 and inbox.targets[-1] == responders.started[1]
+    assert project["main_session_id"] not in inbox.targets
+    turn = inbox.turns[-1][1]
+    assert "a reply to the Lead's post" in turn
+    assert "<<<LEAD_POST\nTicket 12 is merged.\nLEAD_POST>>>" in turn
+    assert "#omni-reply-" not in turn
+    # A later reply is a plain follow-up for the same responder.
+    later = {**reply, "ts": "1790000102.000100", "text": "Got it."}
+    await client.post(f"{relay}/events", headers=watcher, json={"events": [later]})
+    assert inbox.targets[-1] == responders.started[1] and "LEAD_POST" not in inbox.turns[-1][1]
+
+
 async def test_clients_cannot_make_a_session_a_slack_responder(
     multi_user_app, multi_user_client, db_uri
 ):
