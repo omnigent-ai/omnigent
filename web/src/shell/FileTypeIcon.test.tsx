@@ -45,6 +45,16 @@ describe("FileTypeIcon", () => {
     expect(document.querySelectorAll("[data-icon-sprite]")).toHaveLength(1);
   });
 
+  it.each([
+    ["api/service.proto", "protobuf"],
+    ["config/deploy.jsonnet", "jsonnet"],
+  ])("gives %s the trees' colored %s glyph, as on a workspace tab", (path, token) => {
+    expect(treeFileIcon(path)).toEqual({
+      name: `file-tree-builtin-${token}`,
+      color: expect.stringContaining("light-dark("),
+    });
+  });
+
   it("falls back to the themed group glyph where the tree has only its gray default", () => {
     expect(treeFileIcon("src/Main.java")).toBeNull();
     const { container } = renderIcon("src/Main.java");
