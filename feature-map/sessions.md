@@ -215,8 +215,10 @@ the header menu), and each place is a separate entry point.
   final and work updates, renders comments as Markdown with **Show more** for
   long ones, and folds runs of agent notes until opened or linked to. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
-  role), Ctrl+Enter or Cmd+Enter posts it (and, in the New ticket description,
-  files the ticket), and the question's **Reply in your own words** goes to it. Unsent
+  role) and follows the normal composer send-key setting: Enter posts by default,
+  Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
+  Mobile Enter adds a line. Ctrl/Cmd+Enter in the New ticket description still
+  files the ticket, and the question's **Reply in your own words** goes to the comment box. Unsent
   comments and new tickets stay as drafts in this browser window for the
   signed-in person, and a ticket's or project's go once
   the viewer is refused it. Viewers can read; Editors and Managers can create,
