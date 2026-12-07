@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { triggerBrowserDownload, type FileContentResponse } from "@/hooks/useFileContent";
+import { downloadApiFile } from "@/hooks/useFileContent";
 import type { Comment } from "@/hooks/useComments";
 import {
   addProjectFileComment,
@@ -35,11 +35,20 @@ import {
 import { classifyImage, loadImageSource, mimeEssence } from "@/lib/imageSource";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { ApiError } from "@/lib/sessionsApi";
+import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { decodePdfAnchor, displayAnchorContent } from "@/shell/pdfCommentHelpers";
 import type { ActiveSelection } from "@/shell/codeViewerHelpers";
 import { FileError, FilePages, fileReadDenied, refreshProjectFileLists } from "./ProjectFiles";
+import { ProjectLinkForm } from "./ProjectLinks";
+
+import { allowedVideoType } from "@/lib/videoFetch";
+import { FACTORY_MEDIA_MAX_BYTES } from "./factoryTicketMediaFormat";
 
 const COMMENT_ANCHOR_MAX_CHARS = 2_000;
+const TEXT_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
+const PDF_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
+const IMAGE_PREVIEW_MAX_BYTES = 10 * 1024 * 1024;
 
 type FileSelection = Omit<ActiveSelection, "anchor_content"> & { anchor_content: string | null };
 
@@ -49,24 +58,6 @@ const PdfViewer = lazy(() =>
 const FileMarkdown = lazy(() =>
   import("./FactoryTicketMarkdown").then((module) => ({ default: module.TicketMarkdown })),
 );
-
-/** Adapt raw authorized bytes to the existing PDF viewer's filesystem-independent data shape. */
-async function pdfContent(blob: Blob, file: ProjectFile): Promise<FileContentResponse> {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  const chunks: string[] = [];
-  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
-    chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 0x8000)));
-  }
-  const content = btoa(chunks.join(""));
-  return {
-    object: "session.environment.filesystem.file_content",
-    path: file.filename,
-    content_type: file.content_type,
-    encoding: "base64",
-    content,
-    bytes: blob.size,
-  };
-}
 
 export function ProjectFileViewer({
   projectId,
@@ -99,9 +90,15 @@ export function ProjectFileViewer({
     >
       <DialogContent className="flex h-[85vh] max-w-[95vw] flex-col sm:max-w-6xl">
         <DialogHeader>
-          <DialogTitle>{file.data?.title || file.data?.filename || "File"}</DialogTitle>
+          <DialogTitle>
+            {!accessLost && (file.data?.title || file.data?.filename)
+              ? file.data.title || file.data.filename
+              : "File"}
+          </DialogTitle>
           <DialogDescription>
-            {file.data?.description || "Project file preview and comments"}
+            {!accessLost && file.data?.description
+              ? file.data.description
+              : "Project file preview and comments"}
           </DialogDescription>
         </DialogHeader>
         <div
@@ -126,6 +123,7 @@ export function ProjectFileViewer({
             level={level}
             selectionActionContainer={selectionActionContainer}
             onDeleted={onDeleted}
+            onReadDenied={file.refetch}
           />
         )}
       </DialogContent>
@@ -139,14 +137,18 @@ function FileBody({
   level,
   selectionActionContainer,
   onDeleted,
+  onReadDenied,
 }: {
   projectId: string;
   file: ProjectFile;
   level: number;
   selectionActionContainer: HTMLElement | null;
   onDeleted: (fileId: string) => void;
+  onReadDenied: () => Promise<unknown>;
 }) {
   const canEdit = canEditBoard(level);
+  const isLink = file.type === "link";
+  const [editingLink, setEditingLink] = useState(false);
   const [folder, setFolder] = useState(file.folder);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [selection, setSelection] = useState<FileSelection | null>(null);
@@ -159,24 +161,35 @@ function FileBody({
   const client = useQueryClient();
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId);
   const canModifyComment = (comment: Comment) =>
-    canEdit && (comment.created_by == null || comment.created_by === viewerId);
+    canEdit &&
+    (comment.created_by === null ||
+      comment.created_by === undefined ||
+      comment.created_by === viewerId);
   const mime = mimeEssence(file.content_type);
   const isPdf = mime === "application/pdf";
   const isImage = classifyImage(mime).kind === "raster";
+  const videoType = allowedVideoType(mime, file.filename);
   const isMarkdown =
     mime === "text/markdown" || (mime === "text/plain" && /\.md$/i.test(file.filename));
   const isText =
     (mime.startsWith("text/") && mime !== "text/html") ||
     ["application/json", "application/xml"].includes(mime);
-  const previewable = isImage || isPdf || isText;
+  let previewLimit = TEXT_PREVIEW_MAX_BYTES;
+  if (isPdf) previewLimit = PDF_PREVIEW_MAX_BYTES;
+  else if (isImage) previewLimit = IMAGE_PREVIEW_MAX_BYTES;
+  else if (videoType) previewLimit = FACTORY_MEDIA_MAX_BYTES;
+  const supportedPreview = isImage || isPdf || isText || Boolean(videoType);
+  const previewable = !isLink && supportedPreview && file.bytes <= previewLimit;
   const content = useQuery({
     queryKey: [...factoryKeys.file(projectId, file.id), "content"],
     queryFn: async ({ signal }) => {
       const blob = await readProjectFileContent(file.url, signal);
+      if (videoType && blob.size > FACTORY_MEDIA_MAX_BYTES)
+        throw new Error("File is too large to preview. Download to open it.");
       return {
         blob,
         text: isText ? await blob.text() : "",
-        pdf: isPdf ? await pdfContent(blob, file) : null,
+        pdf: isPdf ? blob : null,
       };
     },
     retry: false,
@@ -186,12 +199,18 @@ function FileBody({
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [imageError, setImageError] = useState<unknown>(null);
   useEffect(() => {
-    if (!isImage || !content.data) return;
+    if ((!isImage && !videoType) || !content.data || content.isError) return;
     const controller = new AbortController();
     setImageUrl(null);
     setImageError(null);
     let objectUrl: string | null = null;
-    void loadImageSource(content.data.blob, { type: mime, signal: controller.signal })
+    void (
+      videoType
+        ? Promise.resolve({
+            url: URL.createObjectURL(new Blob([content.data.blob], { type: videoType })),
+          })
+        : loadImageSource(content.data.blob, { type: mime, signal: controller.signal })
+    )
       .then((image) => {
         if (controller.signal.aborted) URL.revokeObjectURL(image.url);
         else {
@@ -206,14 +225,18 @@ function FileBody({
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [isImage, mime, content.data]);
+  }, [isImage, videoType, mime, content.data, content.isError]);
   const comments = useInfiniteQuery({
     queryKey: [...factoryKeys.file(projectId, file.id), "comments"],
     queryFn: ({ pageParam }) => listProjectFileComments(projectId, file.id, pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
     retry: false,
+    enabled: !isLink,
   });
+  useEffect(() => {
+    if (fileReadDenied(content.error) || fileReadDenied(comments.error)) void onReadDenied();
+  }, [comments.error, content.error, onReadDenied]);
   useEffect(() => {
     const loadedIds = new Set(
       comments.data?.pages.flatMap((page) => page.data.map((comment) => comment.id)),
@@ -297,9 +320,9 @@ function FileBody({
     },
   });
   const download = useMutation({
-    mutationFn: async () => {
-      const blob = await readProjectFileContent(file.url);
-      triggerBrowserDownload(blob, file.filename);
+    mutationFn: () => downloadApiFile(file.url, file.filename),
+    onError: (error) => {
+      if (fileReadDenied(error)) void onReadDenied();
     },
   });
   const entries = [
@@ -309,7 +332,9 @@ function FileBody({
       ),
     ).values(),
   ].sort((left, right) => left.created_at - right.created_at || left.id.localeCompare(right.id));
-  const lostAccess = [content.error, comments.error, download.error].some(fileReadDenied);
+  const lostAccess = [content.error, comments.error].some(
+    (error) => error instanceof ApiError && [401, 403].includes(error.status),
+  );
   // A redacted PDF anchor may retain offsets but no longer contain valid geometry.
   const pdfComments = entries.filter((comment) => decodePdfAnchor(comment.anchor_content) !== null);
   const pdfSelection = useMemo(
@@ -319,17 +344,147 @@ function FileBody({
         : null,
     [selection],
   );
+  const renderPreview = () => {
+    if (isLink) {
+      const destination = file.link_url;
+      const parsed = destination ? parseHttpUrl(destination) : null;
+      const safe =
+        destination &&
+        parsed &&
+        !parsed.username &&
+        !parsed.password &&
+        /^https?:\/\//i.test(destination) &&
+        !/[\s\\]/.test(destination) &&
+        !Array.from(destination).some(
+          (character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
+        );
+      return (
+        <div className="space-y-4">
+          {canEdit && editingLink ? (
+            <ProjectLinkForm
+              projectId={projectId}
+              file={file}
+              onDone={() => setEditingLink(false)}
+            />
+          ) : (
+            <>
+              {safe ? (
+                <a
+                  href={destination}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="break-all text-sm underline"
+                >
+                  Open link: {destination}
+                </a>
+              ) : (
+                <p role="alert">This link cannot be opened safely.</p>
+              )}
+              {canEdit && (
+                <div>
+                  <Button size="sm" variant="outline" onClick={() => setEditingLink(true)}>
+                    Edit link
+                  </Button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      );
+    }
+    if (!previewable)
+      return (
+        <p>
+          {supportedPreview
+            ? "File is too large to preview. Download to open it."
+            : "Preview unavailable for this file type. Download to open it."}
+        </p>
+      );
+    if (content.isPending) return <p role="status">Loading preview…</p>;
+    if (content.isError)
+      return (
+        <>
+          <FileError error={content.error} />
+          <Button variant="outline" onClick={() => void content.refetch()}>
+            Retry preview
+          </Button>
+        </>
+      );
+    if (lostAccess || !content.data) return null;
+    if (videoType)
+      return imageUrl ? (
+        <video
+          src={imageUrl}
+          controls
+          preload="metadata"
+          aria-label={file.title || file.filename}
+          className="max-h-full max-w-full"
+        />
+      ) : null;
+    if (isImage)
+      return imageUrl ? (
+        <img src={imageUrl} alt={file.title || file.filename} className="max-w-full" />
+      ) : null;
+    if (isPdf && content.data.pdf)
+      return (
+        <Suspense fallback={<p>Loading PDF…</p>}>
+          <PdfViewer
+            data={content.data.pdf}
+            selectionActionContainer={selectionActionContainer}
+            canComment={canEdit}
+            comments={pdfComments}
+            activeSelection={pdfSelection}
+            onSetActiveSelection={canEdit ? setSelection : undefined}
+          />
+        </Suspense>
+      );
+    if (isMarkdown && !source)
+      return (
+        <Suspense fallback={<p>Loading Markdown…</p>}>
+          <FileMarkdown>{content.data.text}</FileMarkdown>
+        </Suspense>
+      );
+    return (
+      <pre
+        className="whitespace-pre-wrap break-words text-sm"
+        onMouseUp={(event) => {
+          if (!canEdit) return;
+          const selected = window.getSelection();
+          if (!selected?.rangeCount || selected.isCollapsed) return;
+          const range = selected.getRangeAt(0);
+          if (
+            !event.currentTarget.contains(range.startContainer) ||
+            !event.currentTarget.contains(range.endContainer)
+          )
+            return;
+          const before = range.cloneRange();
+          before.selectNodeContents(event.currentTarget);
+          before.setEnd(range.startContainer, range.startOffset);
+          const start = before.toString().length;
+          setSelection({
+            start_index: start,
+            end_index: start + range.toString().length,
+            anchor_content: range.toString(),
+          });
+        }}
+      >
+        {content.data.text}
+      </pre>
+    );
+  };
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={download.isPending || lostAccess}
-          onClick={() => download.mutate()}
-        >
-          Download
-        </Button>
+        {!isLink && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={download.isPending || lostAccess}
+            onClick={() => download.mutate()}
+          >
+            Download
+          </Button>
+        )}
         {isMarkdown && (
           <Button size="sm" variant="outline" onClick={() => setSource((current) => !current)}>
             {source ? "Preview Markdown" : "Show source"}
@@ -387,215 +542,159 @@ function FileBody({
           aria-label="File preview"
           className="min-h-48 min-w-0 flex-1 overflow-auto rounded-lg border p-3"
         >
-          {!previewable && <p>Preview unavailable for this file type. Download to open it.</p>}
-          {previewable && content.isPending && <p role="status">Loading preview…</p>}
-          {content.isError && (
-            <>
-              <FileError error={content.error} />
-              <Button variant="outline" onClick={() => void content.refetch()}>
-                Retry preview
-              </Button>
-            </>
-          )}
-          {!lostAccess &&
-            !content.isError &&
-            content.data &&
-            (isImage ? (
-              imageUrl && (
-                <img src={imageUrl} alt={file.title || file.filename} className="max-w-full" />
-              )
-            ) : isPdf && content.data.pdf ? (
-              <Suspense fallback={<p>Loading PDF…</p>}>
-                <PdfViewer
-                  data={content.data.pdf}
-                  selectionActionContainer={selectionActionContainer}
-                  canComment={canEdit}
-                  comments={pdfComments}
-                  activeSelection={pdfSelection}
-                  onSetActiveSelection={canEdit ? setSelection : undefined}
-                />
-              </Suspense>
-            ) : isMarkdown && !source ? (
-              <Suspense fallback={<p>Loading Markdown…</p>}>
-                <FileMarkdown>{content.data.text}</FileMarkdown>
-              </Suspense>
-            ) : (
-              <pre
-                className="whitespace-pre-wrap break-words text-sm"
-                onMouseUp={(event) => {
-                  if (!canEdit) return;
-                  const selected = window.getSelection();
-                  if (!selected?.rangeCount || selected.isCollapsed) return;
-                  const range = selected.getRangeAt(0);
-                  if (
-                    !event.currentTarget.contains(range.startContainer) ||
-                    !event.currentTarget.contains(range.endContainer)
-                  )
-                    return;
-                  const before = range.cloneRange();
-                  before.selectNodeContents(event.currentTarget);
-                  before.setEnd(range.startContainer, range.startOffset);
-                  const start = before.toString().length;
-                  setSelection({
-                    start_index: start,
-                    end_index: start + range.toString().length,
-                    anchor_content: range.toString(),
-                  });
+          {renderPreview()}
+        </section>
+        {!isLink && (
+          <section aria-label="File comments" className="flex flex-col gap-3 md:w-80 md:shrink-0">
+            <h3 className="text-sm font-medium">Comments</h3>
+            {!lostAccess &&
+              entries.map((comment) => (
+                <article key={comment.id} className="space-y-2 rounded-lg border p-3 text-sm">
+                  <p className="text-xs text-muted-foreground">
+                    {comment.created_by || "Unknown author"} ·{" "}
+                    {comment.status === "addressed" ? "Resolved" : "Open"}
+                  </p>
+                  {comment.anchor_content && (
+                    <blockquote className="break-words text-xs text-muted-foreground">
+                      {displayAnchorContent(comment.anchor_content)}
+                    </blockquote>
+                  )}
+                  {canEdit && editingComment === comment.id ? (
+                    <form
+                      className="space-y-2"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        if (editedBody.trim())
+                          commentWrite.mutate({ kind: "edit", comment, body: editedBody });
+                      }}
+                    >
+                      <Textarea
+                        aria-label="Edit file comment"
+                        maxLength={2000}
+                        value={editedBody}
+                        onChange={(event) => setEditedBody(event.target.value)}
+                      />
+                      <Button
+                        type="submit"
+                        size="sm"
+                        disabled={!editedBody.trim() || commentWrite.isPending}
+                      >
+                        Save comment
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={commentWrite.isPending}
+                        onClick={() => setEditingComment(null)}
+                      >
+                        Cancel edit
+                      </Button>
+                    </form>
+                  ) : (
+                    <p className="whitespace-pre-wrap break-words">{comment.body}</p>
+                  )}
+                  {canEdit && (
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={commentWrite.isPending}
+                        onClick={() => commentWrite.mutate({ kind: "status", comment })}
+                      >
+                        {comment.status === "draft" ? "Resolve" : "Reopen"}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          setSelection({
+                            start_index: comment.start_index,
+                            end_index: comment.end_index,
+                            anchor_content: comment.anchor_content,
+                          })
+                        }
+                      >
+                        Reply
+                      </Button>
+                      {canModifyComment(comment) && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={commentWrite.isPending}
+                          onClick={() => {
+                            setEditingComment(comment.id);
+                            setEditedBody(comment.body);
+                          }}
+                        >
+                          Edit comment
+                        </Button>
+                      )}
+                      {(level >= LEVEL_MANAGE || canModifyComment(comment)) && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={commentWrite.isPending}
+                          onClick={() => commentWrite.mutate({ kind: "delete", comment })}
+                        >
+                          Delete comment
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </article>
+              ))}
+            <FilePages query={comments} label="comments" />
+            {canEdit && !lostAccess && (
+              <form
+                className="space-y-2"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (body.trim() && !selectionTooLong)
+                    commentWrite.mutate({ kind: "add", body, selection });
                 }}
               >
-                {content.data.text}
-              </pre>
-            ))}
-        </section>
-        <section aria-label="File comments" className="flex flex-col gap-3 md:w-80 md:shrink-0">
-          <h3 className="text-sm font-medium">Comments</h3>
-          {!lostAccess &&
-            entries.map((comment) => (
-              <article key={comment.id} className="space-y-2 rounded-lg border p-3 text-sm">
-                <p className="text-xs text-muted-foreground">
-                  {comment.created_by || "Unknown author"} ·{" "}
-                  {comment.status === "addressed" ? "Resolved" : "Open"}
-                </p>
-                {comment.anchor_content && (
-                  <blockquote className="break-words text-xs text-muted-foreground">
-                    {displayAnchorContent(comment.anchor_content)}
-                  </blockquote>
-                )}
-                {canEdit && editingComment === comment.id ? (
-                  <form
-                    className="space-y-2"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      if (editedBody.trim())
-                        commentWrite.mutate({ kind: "edit", comment, body: editedBody });
-                    }}
-                  >
-                    <Textarea
-                      aria-label="Edit file comment"
-                      maxLength={2000}
-                      value={editedBody}
-                      onChange={(event) => setEditedBody(event.target.value)}
-                    />
-                    <Button
-                      type="submit"
-                      size="sm"
-                      disabled={!editedBody.trim() || commentWrite.isPending}
-                    >
-                      Save comment
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      disabled={commentWrite.isPending}
-                      onClick={() => setEditingComment(null)}
-                    >
-                      Cancel edit
-                    </Button>
-                  </form>
-                ) : (
-                  <p className="whitespace-pre-wrap break-words">{comment.body}</p>
-                )}
-                {canEdit && (
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={commentWrite.isPending}
-                      onClick={() => commentWrite.mutate({ kind: "status", comment })}
-                    >
-                      {comment.status === "draft" ? "Resolve" : "Reopen"}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() =>
-                        setSelection({
-                          start_index: comment.start_index,
-                          end_index: comment.end_index,
-                          anchor_content: comment.anchor_content,
-                        })
-                      }
-                    >
-                      Reply
-                    </Button>
-                    {canModifyComment(comment) && (
+                {selection &&
+                  (selection.start_index !== 0 ||
+                    selection.end_index !== 0 ||
+                    selection.anchor_content) && (
+                    <div className="text-xs">
+                      Comment on selected range ({selection.start_index}–{selection.end_index}){" "}
                       <Button
+                        type="button"
                         size="sm"
                         variant="ghost"
-                        disabled={commentWrite.isPending}
-                        onClick={() => {
-                          setEditingComment(comment.id);
-                          setEditedBody(comment.body);
-                        }}
+                        onClick={() => setSelection(null)}
                       >
-                        Edit comment
+                        Clear selection
                       </Button>
-                    )}
-                    {(level >= LEVEL_MANAGE || canModifyComment(comment)) && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={commentWrite.isPending}
-                        onClick={() => commentWrite.mutate({ kind: "delete", comment })}
-                      >
-                        Delete comment
-                      </Button>
-                    )}
-                  </div>
+                    </div>
+                  )}
+                {selectionTooLong && (
+                  <p role="alert" className="text-sm text-destructive">
+                    This selection is too long to quote. Select a smaller range, or clear selection
+                    to comment on the whole file.
+                  </p>
                 )}
-              </article>
-            ))}
-          <FilePages query={comments} label="comments" />
-          {canEdit && !lostAccess && (
-            <form
-              className="space-y-2"
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (body.trim() && !selectionTooLong)
-                  commentWrite.mutate({ kind: "add", body, selection });
-              }}
-            >
-              {selection &&
-                (selection.start_index !== 0 ||
-                  selection.end_index !== 0 ||
-                  selection.anchor_content) && (
-                  <div className="text-xs">
-                    Comment on selected range ({selection.start_index}–{selection.end_index}){" "}
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => setSelection(null)}
-                    >
-                      Clear selection
-                    </Button>
-                  </div>
-                )}
-              {selectionTooLong && (
-                <p role="alert" className="text-sm text-destructive">
-                  This selection is too long to quote. Select a smaller range, or clear selection to
-                  comment on the whole file.
-                </p>
-              )}
-              <Textarea
-                aria-label="File comment"
-                placeholder="Add a file comment"
-                maxLength={2000}
-                value={body}
-                onChange={(event) => setBody(event.target.value)}
-              />
-              <Button
-                type="submit"
-                size="sm"
-                disabled={!body.trim() || selectionTooLong || commentWrite.isPending}
-              >
-                Post comment
-              </Button>
-            </form>
-          )}
-          {commentWrite.isError && <FileError error={commentWrite.error} />}
-        </section>
+                <Textarea
+                  aria-label="File comment"
+                  placeholder="Add a file comment"
+                  maxLength={2000}
+                  value={body}
+                  onChange={(event) => setBody(event.target.value)}
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={!body.trim() || selectionTooLong || commentWrite.isPending}
+                >
+                  Post comment
+                </Button>
+              </form>
+            )}
+            {commentWrite.isError && <FileError error={commentWrite.error} />}
+          </section>
+        )}
       </div>
     </>
   );

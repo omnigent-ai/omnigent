@@ -756,9 +756,8 @@ def test_transcript_shape_treats_unsearchable_ancestor_and_unreadable_file_as_un
 def test_clear_after_directory_removal_delivers_the_first_new_turn(tmp_path: Path) -> None:
     """A /clear whose transcript directory is missing still forwards the first turn once it lands.
 
-    The clear seeds the new conversation's zero-offset checkpoint even though the
-    directory does not exist yet; the reattached forwarder must not skip the turn
-    Claude writes after the directory reappears.
+    Reattach first records a zero-offset checkpoint for the missing transcript;
+    the first turn written after that checkpoint must not be skipped as old history.
     """
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
@@ -776,7 +775,32 @@ def test_clear_after_directory_removal_delivers_the_first_new_turn(tmp_path: Pat
     )
 
     async def _writer() -> None:
-        await asyncio.sleep(0.3)
+        checkpoint: dict[str, Any] | None = None
+
+        def attached() -> bool:
+            nonlocal checkpoint
+            state = forwarder._read_forward_state(bridge_dir)
+            checkpoint = (
+                None
+                if state is None
+                else {
+                    "transcript_path": str(state.transcript_path),
+                    "byte_offset": state.byte_offset,
+                }
+            )
+            return (
+                state is not None
+                and state.transcript_path == transcript_path
+                and state.byte_offset == 0
+            )
+
+        try:
+            await poll_until_async(attached, timeout_s=budget(10.0), interval_s=0.02)
+        except AssertionError as exc:
+            raise AssertionError(
+                f"Checkpoint readiness timed out: expected {transcript_path} at offset 0; "
+                f"last observed checkpoint: {checkpoint!r}"
+            ) from exc
         slug.mkdir(parents=True)
         lines = [
             {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "first"}},

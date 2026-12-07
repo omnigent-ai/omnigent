@@ -27,6 +27,7 @@ from omnigent.factory.access import (
 from omnigent.factory.project_settings import FactorySettingsSnapshot, factory_turned_on
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
 from omnigent.factory.stages import STAGES_MAX, Stage, project_stages, review_stage
+from omnigent.factory.work_rules import WorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.projects import shared_project_response
@@ -63,6 +64,7 @@ class FactorySettingsChange(BaseModel):
     mandate: str | None = None
     board_readers: list[str] | None = Field(default=None, max_length=MAX_LEVELS_BATCH)
     review_stage: str | None = Field(default=None, max_length=64)
+    work_rules: WorkRules | None = None
 
 
 class StageEdit(BaseModel):
@@ -95,6 +97,7 @@ def settings_view(
         "mandate": mandate if isinstance(mandate, str) else "",
         "stages": stages.view(),
         "review_stage": reviewed.id if reviewed is not None else None,
+        "work_rules": project_work_rules(settings).document(),
         "permission_level": caller.level,
         # This server filters tickets; ticket_filter_groups names the fields it compares
         # exactly here, which leaves out owner on MySQL until that column is exact.
@@ -181,7 +184,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def update_factory_settings(
         request: Request, body: FactorySettingsChange, caller: person
     ) -> dict[str, Any]:
-        """Change the mandate (Manager or owner), or the board readers or review stage
+        """Change the mandate (Manager or owner), or board readers, review stage or work rules
         (owner), in person."""
         changes = body.model_dump(exclude_unset=True)
         factory = factory_for(request, caller.project.user_id)
@@ -337,9 +340,10 @@ def register(app: FastAPI, access: FactoryAccess) -> None:
     from omnigent.factory.intake_routes import create_intake_router
     from omnigent.factory.project_agents import create_project_agent_router
     from omnigent.factory.ticket_routes import create_ticket_router
-    from omnigent.factory.ticket_updates import socket_tickets
+    from omnigent.factory.ticket_updates import create_updates_router
 
-    app.state.session_updates_extension = socket_tickets
+    if app.state.factory is not None and app.state.factory.may_be_enabled():
+        app.include_router(create_updates_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_board_read_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_intake_router(access), prefix="/v1", tags=["factory"])

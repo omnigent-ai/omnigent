@@ -7,6 +7,8 @@ every value. A field the request sets itself always wins.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from collections.abc import Collection, Mapping
 from typing import Any
@@ -92,3 +94,23 @@ def identity_create_fields(
     if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         raise _invalid("An identity's sessions can't use a mode that skips approval")
     return fields
+
+
+def identity_start_key(
+    identity_id: str,
+    active_session_id: str | None,
+    fields: Mapping[str, Any],
+    *,
+    generated_worktree: bool = False,
+) -> str:
+    """Join only starts with the same binding and resolved launch settings."""
+    stable = dict(fields)
+    if generated_worktree and isinstance(stable.get("git"), dict):
+        stable["git"] = {
+            key: value for key, value in stable["git"].items() if key != "branch_name"
+        }
+    encoded = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(encoded).hexdigest()[:16]
+    return (
+        f"{identity_id}:{active_session_id if active_session_id is not None else 'none'}:{digest}"
+    )

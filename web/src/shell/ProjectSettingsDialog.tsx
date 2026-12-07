@@ -5,6 +5,7 @@
 import { ChevronDownIcon } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import {
   Dialog,
   DialogContent,
@@ -579,7 +580,17 @@ export function ProjectSettingsDialog({
                 // (full width, bordered, h-8) so the control right-aligns with
                 // the host / effort dropdowns instead of floating mid-row.
                 triggerClassName="h-8 w-full justify-between rounded-md border border-input bg-transparent px-3 text-foreground hover:bg-transparent hover:text-foreground"
-                triggerLabelClassName="max-w-none text-ui"
+                triggerLabelClassName="max-w-none flex-1 text-ui"
+                triggerIcon={
+                  selectedAgent ? (
+                    <span
+                      className="flex size-4 shrink-0 items-center justify-center"
+                      data-testid="project-settings-agent-icon"
+                    >
+                      <ComposerAgentIcon agent={selectedAgent} />
+                    </span>
+                  ) : undefined
+                }
               />
               {agentId && (
                 <Button

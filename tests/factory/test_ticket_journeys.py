@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from omnigent.factory import ticket_store, tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -61,7 +62,12 @@ async def board(server: Any, db_uri: str) -> Any:
         return response.json() if response.content else None
 
     return SimpleNamespace(
-        request=request, client=client, factory=app.state.factory, project=project, path=path
+        request=request,
+        client=client,
+        app=app,
+        factory=app.state.factory,
+        project=project,
+        path=path,
     )
 
 
@@ -597,19 +603,462 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
     )
     headers = {**AS_ALICE, **({header: "present"} if header else {})}
     listeners, allowed = len(runtime._ticket_listeners), header is None
+    watch = {
+        "type": "watch",
+        "session_ids": [],
+        "tickets": [{"project_id": project, "ticket_id": ticket.id}],
+    }
+    with recorded_statements(db_uri) as statements:
+        if allowed:
+            with TestClient(app).websocket_connect(
+                "/v1/factory/updates", headers=headers
+            ) as socket:
+                socket.send_json(watch)
+                socket.send_json({"type": "watch", "session_ids": []})
+                snapshots, deadline = 0, time.monotonic() + 5
+                while snapshots < 2:
+                    snapshots += receive_json_before(socket, deadline)["type"] == "snapshot"
+                assert len(runtime._ticket_listeners) == listeners + 1
+        else:
+            with pytest.raises(WebSocketDisconnect) as rejected:
+                with TestClient(app).websocket_connect("/v1/factory/updates", headers=headers):
+                    pytest.fail("Agent requests must be rejected before accepting the socket")
+            assert rejected.value.code == 1008
+        assert any("FROM project_tickets" in sql for sql in statements) is allowed
+    assert len(runtime._ticket_listeners) == listeners
+    # Old ticket watch fields must not disrupt ordinary session snapshots or read Factory data.
     with TestClient(app).websocket_connect("/v1/sessions/updates", headers=headers) as socket:
         with recorded_statements(db_uri) as statements:
-            socket.send_json(
-                {
-                    "type": "watch",
-                    "session_ids": [],
-                    "tickets": [{"project_id": project, "ticket_id": ticket.id}],
-                }
+            socket.send_json(watch)
+            assert receive_json_before(socket, time.monotonic() + 5) == {
+                "type": "snapshot",
+                "items": [],
+            }
+            assert len(runtime._ticket_listeners) == listeners
+        assert not any("FROM project_tickets" in sql for sql in statements)
+
+
+async def test_cleanup_request_stops_at_its_batch_cap(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cleanup stops at its batch cap and reports more work for oversized ticket histories."""
+    from omnigent.db.db_models import SqlProjectTicketEvent
+    from omnigent.factory import ticket_routes
+
+    # Isolate the batch cap from the independent deadline on slower databases.
+    monkeypatch.setattr(ticket_routes, "DELETE_REQUEST_SECONDS", 3600.0)
+    store = board.factory.tickets
+    filed = await board.request("POST", title="Large history")
+    count = ticket_store.DELETE_BATCH * ticket_routes.DELETE_BATCHES_PER_REQUEST
+    with store._engine.begin() as connection:
+        template = dict(
+            connection.execute(
+                sa.select(SqlProjectTicketEvent.__table__).where(
+                    SqlProjectTicketEvent.ticket_id == filed["id"]
+                )
             )
-            socket.send_json({"type": "watch", "session_ids": []})
-            snapshots, deadline = 0, time.monotonic() + 5
-            while snapshots < 2:
-                snapshots += receive_json_before(socket, deadline)["type"] == "snapshot"
-            assert len(runtime._ticket_listeners) == listeners + int(allowed)
-            assert any("FROM project_tickets" in sql for sql in statements) is allowed
-    assert len(runtime._ticket_listeners) == listeners
+            .mappings()
+            .one()
+        )
+        connection.execute(
+            sa.insert(SqlProjectTicketEvent.__table__),
+            [
+                {**template, "id": uuid.uuid4().hex, "position": position}
+                for position in range(1, count + 1)
+            ],
+        )
+    progress = await board.request("POST", ":delete-all")
+    assert progress == {"deleted": 0, "removed_rows": count, "remaining": 1}
+    assert store.get_ticket(board.project, filed["id"]) is not None
+    assert (await board.request("POST", ":delete-all"))["remaining"] == 0
+
+
+async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards provider/access isolation across mixed pages and caller credentials."""
+    import httpx
+    import respx
+
+    from omnigent.connections.github import GithubConnectionStore
+    from omnigent.factory import gitlab_status
+    from omnigent.server.github_app import GitHubTokenSet
+    from tests.server.test_github_store import SecretBox
+
+    gitlab_status._cache.clear()
+    board.app.state.github_store = GithubConnectionStore(db_uri, SecretBox("test-key"))
+    board.app.state.github_store.upsert(
+        ALICE,
+        github_login="reader",
+        github_user_id=7,
+        tokens=GitHubTokenSet("caller-github-token", None, None, None, "repo"),
+    )
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITLAB_HOSTS", "gitlab.example.test:8443")
+    monkeypatch.setenv("GITLAB_TOKEN", "unused-host-token")
+    github_pr_status.clear_cache()
+    call = board.request
+    ticket = "/" + (await call("POST", title="Read linked merge requests"))["id"]
+    urls = [
+        "https://gitlab.com/team/app/-/merge_requests/1",
+        "https://gitlab.example.test:8443/team/nested/app/-/merge_requests/2",
+        "https://unknown.example.test/team/app/-/merge_requests/3",
+        *[f"https://gitlab.com/team/app/-/merge_requests/{n}" for n in range(4, 10)],
+        "https://github.com/example/repo/pull/7",
+    ]
+    await call(
+        "POST",
+        ticket + "/comments",
+        text="Linked work",
+        outputs=[{"type": "pull_request", "url": url} for url in urls],
+    )
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert request.url.host != "unknown.example.test"
+        if request.url.host == "api.github.com":
+            assert request.headers.get("authorization") in ("Bearer caller-github-token", None)
+            return httpx.Response(200, json={"state": "closed", "merged_at": "today"})
+        assert "authorization" not in request.headers and "private-token" not in request.headers
+        number = int(request.url.path.rsplit("/", 1)[1])
+        if number in (4, 5, 6):
+            return httpx.Response({4: 401, 5: 403, 6: 404}[number], json={"title": "Private"})
+        if number == 7:
+            raise httpx.ReadTimeout("unavailable")
+        if number == 8:
+            return httpx.Response(
+                302, headers={"location": "https://unknown.example.test/private"}
+            )
+        if number == 9:
+            return httpx.Response(200, content=b"x" * 300_000)
+        return httpx.Response(
+            200,
+            json={
+                "iid": number,
+                "web_url": urls[number - 1],
+                "state": "opened",
+                "draft": False,
+                "head_pipeline": {"status": "success"},
+            },
+        )
+
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.route().mock(side_effect=reply)
+        data = (await call("GET", ticket + "/pull-requests/status"))["data"]
+        assert [row["url"] for row in data] == list(reversed(urls))
+        by_url = {row["url"]: row for row in data}
+        assert by_url[urls[0]]["pipeline"] == {"status": "success"}
+        assert by_url[urls[1]]["state"] == "OPEN"
+        assert by_url[urls[2]]["reason"] == "unsupported_host"
+        for url in urls[3:6]:
+            assert by_url[url] == {
+                "url": url,
+                "availability": "unavailable",
+                "reason": "inaccessible",
+            }
+        assert by_url[urls[6]]["reason"] == "timeout"
+        assert by_url[urls[7]]["reason"] == "provider_error"
+        assert by_url[urls[8]]["reason"] == "provider_error"
+        assert by_url[urls[9]]["state"] == "MERGED"
+        await call("GET", ticket + "/pull-requests/status", user=AS_BOB, status=404)
+        await call(
+            "GET", ticket + "/pull-requests/status", user=_from_agent(db_uri, ALICE), status=403
+        )
+        _share(db_uri, board.project, LEVEL_READ)
+        assert (await call("GET", ticket + "/pull-requests/status", user=AS_BOB))["data"] == data
+
+
+async def test_public_gitlab_pipeline_summary_and_retry_grid(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards pipeline variants and retry: missing CI must never imply success."""
+    import httpx
+    import respx
+
+    from omnigent.factory import gitlab_status
+
+    gitlab_status._cache.clear()
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITLAB_HOSTS", "")
+    states = [
+        "success",
+        "failed",
+        "canceled",
+        "skipped",
+        "manual",
+        "running",
+        "pending",
+        "new_state",
+        None,
+    ]
+    call = board.request
+    ticket = "/" + (await call("POST", title="Read pipeline states"))["id"]
+    urls = [f"https://gitlab.com/team/app/-/merge_requests/{n + 20}" for n in range(len(states))]
+    await call(
+        "POST",
+        ticket + "/comments",
+        text="Pipeline variants",
+        outputs=[{"type": "pull_request", "url": url} for url in urls],
+    )
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        number = int(request.url.path.rsplit("/", 1)[1])
+        state = states[number - 20]
+        return httpx.Response(
+            200,
+            json={
+                "iid": number,
+                "web_url": urls[number - 20],
+                "state": "merged" if number == 20 else "opened",
+                "work_in_progress": number == 21,
+                "head_pipeline": {"status": state} if state else None,
+            },
+        )
+
+    with respx.mock(assert_all_called=False) as upstream:
+        route = upstream.route().mock(side_effect=reply)
+        data = (await call("GET", ticket + "/pull-requests/status"))["data"]
+        assert [row["pipeline"] for row in reversed(data)] == [
+            {"status": state if state != "new_state" else "unknown"} if state else None
+            for state in states
+        ]
+        assert data[-1]["state"] == "MERGED" and data[-2]["is_draft"] is True
+        # A transient failure isn't cached; the next view can recover without stale private data.
+        gitlab_status._cache.clear()
+        route.respond(503)
+        assert all(
+            row["reason"] == "provider_error"
+            for row in (await call("GET", ticket + "/pull-requests/status"))["data"]
+        )
+        route.mock(side_effect=reply)
+        assert (await call("GET", ticket + "/pull-requests/status"))["data"] == data
+
+
+@pytest.mark.parametrize(
+    ("case", "state"),
+    [
+        ("present", "present"),
+        ("retained-stage-settings", "present"),
+        ("reopened", "not_completed"),
+        ("racing-reopen", "present"),
+        ("recompleted-empty", "absent"),
+        ("recompleted-final", "present"),
+        ("no-final", "absent"),
+        ("reclassified-reopen", "absent"),
+        ("unrecorded-moves", "unavailable"),
+        ("truncated", "unavailable"),
+        ("budget-edge", "present"),
+        ("undecodable", "unavailable"),
+        ("cipher-outage", "retryable"),
+    ],
+)
+async def test_pinned_result_read_grid(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, server: Any, case: str, state: str
+) -> None:
+    """Guards encrypted lifecycle selection, privacy and fixed query cost across real routes."""
+    from omnigent.db import envelope
+    from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    call = board.request
+    ticket = "/" + (await call("POST", title="Pinned result"))["id"]
+    await call("PATCH", ticket, stage_id="done")
+    newest = FINAL + " The second result supersedes the first."
+    if case != "no-final":
+        await call("POST", ticket + "/comments", text=FINAL, final=True)
+        await call("POST", ticket + "/comments", text=newest, final=True)
+    if case == "retained-stage-settings":
+        # Retained-stage edits change the answer without moving the ticket or its activity.
+        snapshots = []
+        for complete in (True, False, True):
+            board.factory.settings.update_stages(
+                board.project,
+                actor=ticket_store.EventActor(user_id=ALICE),
+                document={
+                    "stages": [
+                        {"id": "open", "name": "Open"},
+                        {
+                            "id": "done",
+                            "name": "Done",
+                            "is_complete": complete,
+                            "outcome": "done" if complete else None,
+                        },
+                        {
+                            "id": "archived",
+                            "name": "Archived",
+                            "is_complete": True,
+                            "outcome": "done",
+                        },
+                    ]
+                },
+                moves={},
+            )
+            with recorded_statements(db_uri) as reads:
+                snapshots.append(await call("GET", ticket + "/final-result"))
+            assert sum("FROM project_tickets" in sql for sql in reads) == 1
+            assert sum("FROM project_ticket_events" in sql for sql in reads) == int(complete)
+        original, active, restored = snapshots
+        assert [entry["state"] for entry in snapshots] == ["present", "not_completed", "present"]
+        assert len({(entry["stage_id"], entry["last_position"]) for entry in snapshots}) == 1
+        assert original["stage_settings_fingerprint"] != active["stage_settings_fingerprint"]
+        assert active["stage_settings_fingerprint"] != restored["stage_settings_fingerprint"]
+        # Identical restored settings make the original answer current again.
+        assert original == restored
+    if case in {"reopened", "recompleted-empty", "recompleted-final"}:
+        await call("PATCH", ticket, stage_id="open")
+        if case != "reopened":
+            await call("PATCH", ticket, stage_id="done")
+        if case == "recompleted-final":
+            newest = FINAL + " This is the result of the new completion."
+            await call("POST", ticket + "/comments", text=newest, final=True)
+    if case == "reclassified-reopen":
+        await call("PATCH", ticket, stage_id="review")
+        await call("PATCH", ticket, stage_id="done")
+        board.factory.settings.update_stages(
+            board.project,
+            actor=ticket_store.EventActor(user_id=ALICE),
+            document={
+                "stages": [
+                    {"id": "open", "name": "Open"},
+                    {"id": "review", "name": "Review", "is_complete": True, "outcome": "done"},
+                    {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
+                ]
+            },
+            moves={},
+        )
+    if case == "unrecorded-moves":
+        await call("PATCH", ticket, stage_id="open")
+        # Reach the real capacity through the reserved completion write, without 2,000 requests.
+        with board.factory.tickets._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(SqlProjectTicket.id == ticket[1:])
+                .values(next_event_position=ticket_store.TICKET_EVENT_CAP - 2)
+            )
+        await call("PATCH", ticket, stage_id="done", comment=newest, final=True)
+        for stages, moves in (
+            (
+                [
+                    {"id": "open", "name": "Open"},
+                    {"id": "review", "name": "Review"},
+                    {"id": "complete", "name": "Complete", "is_complete": True, "outcome": "done"},
+                ],
+                {"done": "open"},
+            ),
+            (
+                [
+                    {"id": "review", "name": "Review"},
+                    {"id": "complete", "name": "Complete", "is_complete": True, "outcome": "done"},
+                ],
+                {"open": "complete"},
+            ),
+        ):
+            board.factory.settings.update_stages(
+                board.project,
+                actor=ticket_store.EventActor(user_id=ALICE),
+                document={"stages": stages},
+                moves=moves,
+            )
+    # Bulk ordinary activity exercises the page limit without hundreds of HTTP writes.
+    count = {"truncated": 100, "budget-edge": 99, "unrecorded-moves": 0}.get(case, 1)
+    board.factory.tickets.edit_ticket(
+        board.project,
+        ticket[1:],
+        edit=lambda _project, _ticket, _latest: ticket_store.TicketChange(
+            events=[("comment", {"text": "Later ordinary note", "audience": "agents"})] * count
+        ),
+        actor=ticket_store.EventActor(user_id=ALICE),
+    )
+    before = await call("GET", ticket)
+    if case == "undecodable":
+        # Corrupt only event bytes; ticket/project/ask envelopes remain readable.
+        with board.factory.tickets._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicketEvent)
+                .where(
+                    SqlProjectTicketEvent.ticket_id == ticket[1:],
+                    SqlProjectTicketEvent.kind == ticket_store.EVENT_KINDS["comment"],
+                )
+                .values(payload=sa.type_coerce(sa.literal(b"broken"), sa.LargeBinary))
+            )
+    # A real committed reopen between the two SELECTs must not mix activity revisions.
+    reopened = False
+
+    def reopen_between_reads(connection: Any, cursor: Any, sql: str, *args: Any) -> None:
+        nonlocal reopened
+        if case == "cipher-outage" and "FROM project_ticket_events" in sql:
+            cipher.failure = "decrypt"
+        if case == "racing-reopen" and not reopened and "FROM project_ticket_events" in sql:
+            reopened = True
+            board.factory.tickets.edit_ticket(
+                board.project,
+                ticket[1:],
+                actor=ticket_store.EventActor(user_id=ALICE),
+                edit=lambda *_args: ticket_store.TicketChange(
+                    stage_id="open", payload={"stage": {"id": "open", "is_complete": False}}
+                ),
+            )
+
+    engine = board.factory.tickets._engine
+    sa.event.listen(engine, "before_cursor_execute", reopen_between_reads)
+    try:
+        with recorded_statements(db_uri) as statements:
+            response = await board.client.get(
+                board.path + ticket + "/final-result", headers=AS_ALICE
+            )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", reopen_between_reads)
+        cipher.failure = None
+    if case == "cipher-outage":
+        assert response.status_code == 503, response.text
+        assert response.headers["Retry-After"] == "1"
+        assert response.json()["error"]["code"] == "storage_unavailable"
+        recovered = await call("GET", ticket + "/final-result")
+        assert (
+            recovered["state"] == "present"
+            and recovered["last_position"] == before["last_position"]
+        )
+        return
+    assert response.status_code == 200, response.text
+    result = response.json()
+    ticket_reads = [sql for sql in statements if "FROM project_tickets" in sql]
+    event_reads = [sql for sql in statements if "FROM project_ticket_events" in sql]
+    if not reopened:
+        assert len(ticket_reads) == 1
+        assert len(event_reads) == (
+            0 if state == "not_completed" or case == "unrecorded-moves" else 1
+        )
+    assert result["state"] == state
+    assert result["stage_id"] == before["stage_id"]
+    assert result["last_position"] == before["last_position"]
+    if state == "present":
+        assert result["result"]["text"] == newest
+        assert result["result"]["position"] < result["last_position"]
+        assert result["result"]["user_id"] == ALICE
+    else:
+        assert result["result"] is None
+    if state == "unavailable":
+        assert result["reason"] == (
+            "unreadable_history" if case == "undecodable" else "history_limit"
+        )
+    # The new read never changes the ordinary ticket or synthesizes a result field there.
+    after = await call("GET", ticket)
+    if reopened:
+        assert after["stage_id"] == "open"
+        assert after["last_position"] > result["last_position"]
+        assert (await call("GET", ticket + "/final-result"))["state"] == "not_completed"
+    else:
+        assert after == before
+    assert "final_result" not in (await call("GET"))["data"][0]
+    await call("GET", ticket + "/final-result", user=AS_BOB, status=404)
+    _share(db_uri, board.project, LEVEL_READ)
+    assert (await call("GET", ticket + "/final-result", user=AS_BOB))["state"] == (
+        "not_completed" if reopened else state
+    )
+    if case == "present":
+        off_client, _, _ = await server("")
+        with recorded_statements(db_uri) as gated:
+            refused = await off_client.get(board.path + ticket + "/final-result", headers=AS_ALICE)
+        assert refused.status_code == 404
+        assert not any("FROM project_ticket" in sql for sql in gated)
+    board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
+    await call("GET", ticket + "/final-result", status=404)

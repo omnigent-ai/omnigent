@@ -61,6 +61,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests.budgets import budget
 from tests.server.scheduled.test_dispatch_scheduler import _drain
 from tests.server.scheduled.test_fire import (
     _WORKFLOW_STEPS,
@@ -1569,7 +1570,23 @@ async def test_replacement_registration_timeout_preserves_provider_guidance(
     )
     host_id = claimed.lease.run.host_id
     hosts = HostStore(db_uri)
-    fake = FakeSandboxLauncher()
+    loop = asyncio.get_running_loop()
+    registration_timeout = asyncio.timeout(None)
+
+    # Expire the registration timeout only after the fake has recorded the host start,
+    # so the test always checks the timeout's outcome.
+    def expire_registration(_invocation: Any) -> None:
+        loop.call_soon_threadsafe(registration_timeout.reschedule, loop.time())
+
+    fake = FakeSandboxLauncher(on_host_start=expire_registration)
+    # Only this module's asyncio binding is replaced; the event loop and other
+    # modules keep the real timeout.
+    # This relies on fire.py's only asyncio.timeout call being the registration wait.
+    monkeypatch.setattr(
+        fire_mod,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"timeout": lambda _delay: registration_timeout})),
+    )
     hosts.register_managed_host(
         host_id=host_id,
         name="durable-host",
@@ -1610,7 +1627,7 @@ async def test_replacement_registration_timeout_preserves_provider_guidance(
         registration_timeout_s=0.5,
     )
     try:
-        await asyncio.wait_for(executor.fire(claimed.task, claimed.lease), 10)
+        await asyncio.wait_for(executor.fire(claimed.task, claimed.lease), budget(10))
     finally:
         await _drain_managed_launches()
     [run] = _runs(store, claimed.task)

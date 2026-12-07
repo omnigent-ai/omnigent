@@ -1,5 +1,5 @@
-// A pull request's own header actions, beside its sections: the Pull Request Actions menu, which
-// holds Refresh Pull Request, its links and its removals. Each runs the same command ⌘K and the
+// A pull request's own header actions, beside its sections: the Pull request actions menu, which
+// holds Refresh pull request, its links and its removals. Each runs the same command ⌘K and the
 // list's row menus offer, so their labels and availability can't drift.
 
 import { Loader2Icon, MoreHorizontalIcon, Trash2Icon, type LucideIcon } from "lucide-react";
@@ -28,7 +28,7 @@ import { PULL_REQUEST_COMMAND_ICONS } from "./pullRequestCommands/icons";
 import type { PullRequestCommandSection } from "./pullRequestCommands/model";
 import type { PullRequestInViewCommand } from "./pullRequestCommands/usePullRequestInViewCommands";
 
-export const PULL_REQUEST_ACTIONS_LABEL = "Pull Request Actions";
+export const PULL_REQUEST_ACTIONS_LABEL = "Pull request actions";
 
 /** The session's merged and closed pull requests' removal, as the header's menu offers it. */
 export interface PullRequestHeaderRemoveFinished {
@@ -186,7 +186,7 @@ export function PullRequestRefreshNotice({
         disabled={refreshing}
         onClick={onTryAgain}
       >
-        Try Again
+        Try again
       </Button>
     </div>
   );

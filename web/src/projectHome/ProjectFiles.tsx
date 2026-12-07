@@ -1,4 +1,4 @@
-import { UploadIcon } from "lucide-react";
+import { LinkIcon, UploadIcon } from "lucide-react";
 import { useRef } from "react";
 import {
   useMutation,
@@ -8,6 +8,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
+import { factoryFileAccept } from "@/lib/attachments";
 import { WorkspaceFileIcon } from "@/shell/WorkspaceFileIcon";
 import { formatBytes } from "@/shell/fileStatusUtils";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
@@ -117,7 +118,7 @@ export function ProjectFileUpload({
         ref={input}
         type="file"
         hidden
-        accept="image/*,application/pdf,text/*,.md,.json,.csv,.log"
+        accept={factoryFileAccept()}
         aria-label={ticketId ? "Upload attachment" : "Upload project file"}
         onChange={(event) => {
           const file = event.target.files?.[0];
@@ -165,13 +166,19 @@ export function ProjectFileRow({
         className="flex min-w-0 flex-1 items-center gap-3 text-left hover:underline"
         onClick={() => onOpen(file.id)}
       >
-        <WorkspaceFileIcon
-          path={file.filename}
-          mimeType={file.content_type}
-          className="size-4 shrink-0"
-        />
+        {file.type === "link" ? (
+          <LinkIcon className="size-4 shrink-0" />
+        ) : (
+          <WorkspaceFileIcon
+            path={file.filename}
+            mimeType={file.content_type}
+            className="size-4 shrink-0"
+          />
+        )}
         <span className="min-w-0 flex-1 break-words text-sm">{file.title || file.filename}</span>
-        <span className="shrink-0 text-xs text-muted-foreground">{formatBytes(file.bytes)}</span>
+        <span className="shrink-0 text-xs text-muted-foreground">
+          {file.type === "link" ? "Link" : formatBytes(file.bytes)}
+        </span>
         <span className="hidden text-xs text-muted-foreground sm:inline">
           <SessionUpdatedLabel updatedAt={file.created_at} />
         </span>

@@ -305,6 +305,13 @@ describe("a space beside a session", () => {
     expect(screen.queryByText("Updating to the new version…")).toBeNull();
   });
 
+  it("names the space while its page loads", () => {
+    vi.mocked(getSpaceContent).mockReturnValueOnce(new Promise(() => {}));
+    renderView();
+    expect(screen.getByText(BOARD.name)).toBeVisible();
+    expect(screen.getByText("Loading space…")).toBeVisible();
+  });
+
   it("waits for another space's own page instead of showing the previous space's", async () => {
     const { rerender } = renderWithSpaces(
       <SpaceView
@@ -327,6 +334,8 @@ describe("a space beside a session", () => {
       />,
     );
     expect(screen.getByText("Loading space…")).toBeVisible();
+    // The wait is announced to screen readers, not only drawn.
+    expect(screen.getByText("Loading space…")).toHaveAttribute("role", "status");
     expect(screen.queryByTestId("space-frame")).toBeNull();
   });
 
@@ -364,6 +373,7 @@ describe("a space beside a session", () => {
 
     await waitFor(() => expect(createSpaceComment).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.getByText(/The server is unreachable/)).toBeInTheDocument());
+    expect(screen.getByRole("alert")).toHaveTextContent("The server is unreachable");
     // The text and the selection it was on are still there.
     expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Move it to Done");
     expect(screen.getByText("Ship it")).toBeInTheDocument();
@@ -608,6 +618,24 @@ describe("a space with nothing published", () => {
     expect(
       await screen.findByText("The space’s owner hasn’t published a version yet."),
     ).toBeInTheDocument();
+  });
+
+  it("shows an owner's template draft above the space, with its preview and publish", async () => {
+    vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: null, status: "none" });
+    const template = { ...draft, share_mode: "template" as const, pending_revision_id: "rev-2" };
+    vi.mocked(getSpace).mockResolvedValue(template);
+    renderView(template);
+
+    expect(await screen.findByRole("region", { name: "Template draft" })).toBeInTheDocument();
+  });
+
+  it("doesn't show a template draft where no revision is pending", async () => {
+    vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: null, status: "none" });
+    vi.mocked(getSpace).mockResolvedValue(draft);
+    renderView(draft);
+
+    expect(await screen.findByText("Tell this session what it should build.")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Template draft" })).toBeNull();
   });
 
   it("reloads the space once a version is published", async () => {

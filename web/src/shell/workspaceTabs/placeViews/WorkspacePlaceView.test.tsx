@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState, type ComponentProps } from "react";
+import { useContext, useState, type ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 import { isMacPlatform } from "@/lib/hotkeys";
 import type { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
 import type * as ReviewLayout from "@/components/diff-review/reviewLayout";
@@ -32,6 +33,8 @@ const captured = vi.hoisted(() => ({
   list: null as ComponentProps<typeof PullRequestPanel> | null,
   page: null as ComponentProps<typeof PullRequestPageBody> | null,
   review: null as ComponentProps<typeof ChangesReview> | null,
+  /** Whose filters the review remembers, as the review reads it. */
+  filterMemoryScope: undefined as string | null | undefined,
 }));
 
 // Unmeasured counts as wide; a test sets a width to see the narrow page's popover tree.
@@ -98,6 +101,7 @@ vi.mock("@/pullRequestPage/PullRequestPageBody", () => ({
 vi.mock("@/shell/ChangesReview", () => ({
   ChangesReview: (props: ComponentProps<typeof ChangesReview>) => {
     captured.review = props;
+    captured.filterMemoryScope = useContext(ReviewFilterMemoryScope);
     return <div data-testid="changes-review" />;
   },
 }));
@@ -228,12 +232,15 @@ describe("Files tab", () => {
     expect(captured.tree?.activePath).toBeUndefined();
   });
 
-  it("opens tree clicks in this tab and ⌘-clicks in a new one", () => {
+  it("opens tree clicks in this tab, by its id, and ⌘-clicks in a new one", () => {
     const { onOpen } = renderView({ kind: "files" });
     captured.tree!.onFileSelect("src/a.ts");
     captured.tree!.onFileSelect("src/b.ts", { newTab: true });
     expect(onOpen.mock.calls).toEqual([
-      [{ place: { kind: "files", path: "src/a.ts" } }, { opener: "user", origin: "files-tree" }],
+      [
+        { place: { kind: "files", path: "src/a.ts" }, tab: "tab_1" },
+        { opener: "user", origin: "files-tree" },
+      ],
       [{ place: { kind: "files", path: "src/b.ts" } }, { opener: "user", disposition: "new" }],
     ]);
   });
@@ -335,11 +342,25 @@ describe("Files tab", () => {
     expect(screen.getByTestId("file-tree")).toBeInTheDocument();
   });
 
-  it("keeps the toggle when no file is open", async () => {
+  it("always shows the tree with no file open, with no toggle in the toolbar or ⌘K", () => {
+    // Hidden beside a file on this device; with no file it shows anyway.
+    window.localStorage.setItem("omnigent:files-tree-visible", "false");
     renderView({ kind: "files" });
-    await userEvent.click(screen.getByRole("button", { name: "Hide Files tree" }));
-    expect(screen.queryByTestId("file-tree")).toBeNull();
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
     expect(screen.getByText("Open a file")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(Show|Hide) Files tree$/ })).toBeNull();
+    expect(toggleCommands().filter((command) => command.availability?.available)).toEqual([]);
+    pressToggleChord();
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
+  });
+
+  it("is only the tree on a narrow page with no file open", () => {
+    pageWidth.value = 400;
+    renderView({ kind: "files" });
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Workspace files" })).toBeNull();
+    expect(screen.queryByText("Open a file")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Go to file/ })).toBeNull();
   });
 
   it("keeps Reveal active file in ⌘K while the tree is hidden, and shows the tree for it", async () => {
@@ -710,5 +731,18 @@ describe("Changes tab", () => {
     renderView({ kind: "changes" }, { onCommentOnFile });
     await screen.findByTestId("changes-review");
     expect(captured.review?.onCommentOnFile).toBe(onCommentOnFile);
+  });
+});
+
+describe("review filter memory", () => {
+  it("keeps each tab's review filters apart with Pull Requests v2, and none without it", async () => {
+    renderView({ kind: "changes" });
+    await screen.findByTestId("changes-review");
+    expect(captured.filterMemoryScope).toBeNull();
+    cleanup();
+    captured.filterMemoryScope = undefined;
+    pullRequestsV2.on = true;
+    renderView({ kind: "changes" });
+    await waitFor(() => expect(captured.filterMemoryScope).toBe("conv_1\u0000tab_1"));
   });
 });

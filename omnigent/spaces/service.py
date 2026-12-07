@@ -109,6 +109,10 @@ MAX_VERIFIED_REVISION_BYTES = 8 * 1024 * 1024
 MAX_NAMESPACE_ENTRIES = 1024
 MAX_COLLECTIONS = 16
 MAX_COLLECTION_IDENTITIES = 128
+# The most published revisions a publication keeps, newest last. A publication is one document
+# with a size limit, so the list is short; a pending draft that was published before it is
+# cleared by the next publish instead (see ``_clear_pending``).
+MAX_PUBLISHED_REVISIONS = 64
 MAX_SCHEMA_BYTES = 16 * 1024
 _DATA_STORE_LIMITS = StoreLimits(
     max_records_per_collection=1000, max_list_entries=MAX_NAMESPACE_ENTRIES
@@ -201,6 +205,21 @@ class SpaceError(Exception):
         super().__init__(message)
         self.code = code
         self.status = status
+
+
+def _require_approved(revision: dict, publication: dict, capability: str) -> None:
+    """Refuse a data call that the published space doesn't declare and have approved.
+
+    :raises SpaceError: ``PERMISSION_DENIED`` with status 403 otherwise.
+    """
+    if capability not in revision["capabilities"] or capability not in publication["value"].get(
+        "approved_capabilities", []
+    ):
+        raise SpaceError(
+            "PERMISSION_DENIED",
+            "The published space is not approved for this capability",
+            403,
+        )
 
 
 class FrontendRevisionChanged(Conflict):
@@ -774,6 +793,10 @@ def _page_limit(value: Any, most: int) -> int:
     return value
 
 
+# How many times a pending draft write retries after losing to another upload.
+_PENDING_ATTEMPTS = 3
+# Prefix of the cursor that continues the viewer's own templates (see ``templates``).
+_OWNER_CURSOR = "owner:"
 # Shelf lists keep their order in one document, so a page cursor is a position in it.
 _POSITION_CURSOR = re.compile(r"p([0-9]{1,4})")
 
@@ -979,7 +1002,84 @@ class SpaceService:
             "share_mode": self._reconciled_settings(space)["mode"],
             "template_id": self.store.template_id(space.id),
             "draft": self._draft(space, publication),
+            "pending_revision_id": self._pending_revision(space, permissions, publication),
         }
+
+    def _note_pending(self, space: Space, revision_id: str) -> None:
+        """Record the viewer's pending template revision; failures are logged."""
+        self._write_pending(space, revision_id)
+
+    def _clear_pending(self, space: Space, published: list[str]) -> None:
+        """Forget the viewer's pending draft when it is one of *published*, the revisions the
+        publication names as published. Each publish clears such a draft, so one that a failed
+        clear left behind is cleared by the next publish. Best effort, as :meth:`_note_pending`."""
+        self._write_pending(space, None, cleared=published)
+
+    def _write_pending(
+        self, space: Space, revision_id: str | None, *, cleared: list[str] | None = None
+    ) -> None:
+        if self._settings(space)["mode"] != "template":
+            return
+        store = ImmutableDocumentStore(
+            self._own(space, writing=True), USER_SESSION_ROOT, limits=_STATE_STORE_LIMITS
+        )
+        for _ in range(_PENDING_ATTEMPTS):
+            try:
+                current = store.get("pending", "current")
+                if cleared is not None:
+                    pointed = current.value.get("revision_id") if current is not None else None
+                    if not isinstance(pointed, str) or pointed not in cleared:
+                        return
+                    value = {"revision_id": None}
+                    operation_id = "pending-cleared-" + _digest([pointed])
+                else:
+                    value = {"revision_id": revision_id}
+                    operation_id = "pending-" + _digest([revision_id])
+                if current is None:
+                    store.create("pending", "current", value, operation_id, self.viewer.user_id)
+                else:
+                    store.replace(
+                        "pending",
+                        "current",
+                        value,
+                        current.version,
+                        operation_id,
+                        self.viewer.user_id,
+                    )
+                return
+            except Conflict:
+                continue  # Another upload wrote it first: read it again.
+            except (StoreError, OSError):
+                break
+        _log.warning("could not update a template's pending draft", exc_info=True)
+
+    def _pending_revision(
+        self, space: Space, permissions: SpacePermissions, publication: dict | None
+    ) -> str | None:
+        """The viewer's newest draft of a template they may publish, while it is unpublished;
+        ``None`` otherwise, so a space's response reads the same for everyone else. Publishing
+        clears it (:meth:`_clear_pending`), so an older revision republished later doesn't bring
+        it back."""
+        if not permissions.publish or self._settings(space)["mode"] != "template":
+            return None
+        current = ImmutableDocumentStore(
+            self._own(space), USER_SESSION_ROOT, limits=_STATE_STORE_LIMITS
+        ).get("pending", "current")
+        revision_id = current.value.get("revision_id") if current is not None else None
+        if not isinstance(revision_id, str):
+            return None
+        # Published, even when clearing the pending draft failed or an older one was republished.
+        if publication is not None:
+            published = publication["value"].get("published")
+            if publication["value"]["revision_id"] == revision_id or (
+                isinstance(published, list) and revision_id in published
+            ):
+                return None
+        try:
+            self._own(space).read_json(f"{DRAFTS_ROOT}/{_revision_id(revision_id)}.json")
+        except NotFound:
+            return None
+        return revision_id
 
     def _draft(self, space: Space, publication: dict | None) -> dict | None:
         """The viewer's own space that nothing has built yet: never published, and no space
@@ -1003,16 +1103,23 @@ class SpaceService:
 
     # -- spaces ---------------------------------------------------------------
 
-    def create(self, name: Any, description: Any = None) -> dict:
+    def create(self, name: Any, description: Any = None, as_template: Any = False) -> dict:
         """A new private space. With a *description*, it is the build the viewer means to
-        start: kept with the space while nothing builds it, so it can be resumed."""
+        start: kept with the space while nothing builds it, so it can be resumed. With
+        *as_template*, it is a template from the start: its share mode is set here and
+        never changes (see :meth:`set_share_mode`)."""
         text = _draft_description(description)
+        if not isinstance(as_template, bool):
+            raise InvalidInput("as_template must be a boolean")
         space = self.store.create(
             self.viewer.user_id, _space_name(name), owner_registration=self.viewer.registration
         )
         self._after_owned_write()
         # The name, mode and owner a template reads from code/ alone.
-        self._save_settings(space, mode="space", name=space.name)
+        if as_template:
+            self._make_template(space)
+        else:
+            self._save_settings(space, mode="space", name=space.name)
         if text:
             try:
                 with self._writing_own_files():
@@ -1031,6 +1138,40 @@ class SpaceService:
                     self._forget_own(space.id)
                 raise
         return self._app(space, self.access.permissions(self.viewer.user_id, space))
+
+    def _make_template(self, space: Space) -> None:
+        """Save a new space's template mode under its lifecycle lock. Until then the space is
+        discoverable and reads as a space, so an ordinary grant or an agent's publish can land
+        meanwhile. After the save, the space is removed if it was published or an ordinary grant
+        was found.
+
+        :raises Conflict: ``busy`` when either was found.
+        """
+        try:
+            with self._lifecycle(space):
+                self._save_settings(space, mode="template", name=space.name)
+                published = self._publication(space) is not None
+                if not published and not self.access.has_grants_outside_mode(space.id, "template"):
+                    return
+        except BaseException:
+            # Unchecked, so the space can't be left as a template with ordinary grants.
+            self._discard_new_space(space)
+            raise
+        self._discard_new_space(space)
+        raise Conflict(
+            "Someone changed the space while it was being created; try again",
+            reason="busy",
+        )
+
+    def _discard_new_space(self, space: Space) -> None:
+        """Remove a space that creation failed to finish, its grants first, so a cleanup that
+        fails part-way leaves no grant on it. Best effort, each step on its own."""
+        with contextlib.suppress(Exception):
+            self.access.forget(space.id)
+        with contextlib.suppress(Exception):
+            self.store.delete(space.id)
+        with contextlib.suppress(Exception):
+            self._forget_own(space.id)
 
     def _after_owned_write(self) -> None:
         """A write for the viewer's registration that lands after that account was deleted
@@ -1219,40 +1360,23 @@ class SpaceService:
         return self._app(space, permissions)
 
     def set_share_mode(self, app_id: str, body: dict) -> dict:
-        """Switch how the space is shared, ``{"mode": "space" | "template"}``; needs manage.
+        """Answer the space for ``{"mode": "space" | "template"}``, which must be its own mode:
+        a space is shared as a space or as a template only from its creation, so any change
+        is refused. Needs manage.
 
-        :raises Conflict: ``grants_exist`` while it is shared with anyone: the grants of one
-            mode mean something else in the other, so they are removed first.
+        :raises Conflict: ``mode_fixed`` for a change of mode.
         """
         space, permissions = self._resolve(app_id)
         self._require(permissions, "manage")
         mode = body.get("mode")
         if mode not in SHARE_MODES:
             raise InvalidInput("mode must be space or template")
-        # Under the lock every grant takes, so no grant of the old mode lands meanwhile.
-        with self._lifecycle(space):
-            previous = self._settings(space)["mode"]
-            if mode != previous:
-                if self.access.has_grants(space.id):
-                    raise Conflict(
-                        "Remove everyone it is shared with before changing how it is shared",
-                        reason="grants_exist",
-                    )
-                self._save_settings(space, mode=mode)
-                # A store whose grants don't take this lock (one backed by folder permissions)
-                # can land a grant of the old mode between the check and the save: checked
-                # again once saved, and the switch undone if one did or the check failed.
-                try:
-                    mismatched = self.access.has_grants_outside_mode(space.id, mode)
-                except BaseException:
-                    self._save_settings(space, mode=previous)
-                    raise
-                if mismatched:
-                    self._save_settings(space, mode=previous)
-                    raise Conflict(
-                        "Someone was given access while the share mode was changing; try again",
-                        reason="busy",
-                    )
+        if mode != self._settings(space)["mode"]:
+            raise Conflict(
+                "A space is shared as a space or a template from its creation; "
+                "its mode cannot change",
+                reason="mode_fixed",
+            )
         return self._app(space, permissions)
 
     @contextlib.contextmanager
@@ -1300,14 +1424,17 @@ class SpaceService:
         """Make a copy the viewer owns: the published revision, published again in the copy,
         and with ``include_data`` the records of its collections. Comments, grants, the
         action ledger and space sessions stay with the source, and the copy keeps no link
-        to it. Needs read access to a published space.
+        to it. Needs read access to a published space; with ``include_data`` the published
+        revision must also declare and have approved ``data.read``.
 
         :param body: ``{"name"?, "include_data"?}``; the name defaults to ``Copy of <name>``.
         :returns: The copy, as :meth:`get` answers it.
+        :raises SpaceError: ``PERMISSION_DENIED`` (403) with ``include_data`` when ``data.read``
+            is not approved; nothing is created.
         :raises CapacityExceeded: When the data to copy exceeds :data:`MAX_COPIED_RECORDS`
             records; nothing is created.
         """
-        space, _, revision, _ = self._active(app_id)
+        space, _, revision, publication = self._active(app_id)
         include_data = body.get("include_data", False)
         if not isinstance(include_data, bool):
             raise InvalidInput("include_data must be a boolean")
@@ -1317,6 +1444,9 @@ class SpaceService:
             if name is not None
             else ("Copy of " + space.name)[:MAX_SPACE_NAME_CHARS]
         )
+        if include_data:
+            # Reading records is what data.read approves, as it is for any other reader.
+            _require_approved(revision, publication, "data.read")
         # Read before creating anything, so a refused copy leaves no space behind. Viewer
         # collections' records are each viewer's own and are never copied.
         shared = set(revision["collections"]) - set(revision.get("collection_scopes", {}))
@@ -1509,19 +1639,71 @@ class SpaceService:
 
     def template(self, template_id: str) -> dict:
         """A template the viewer opened by its link: its name, owner and published revision's
-        summary. Records the link on the viewer's shelf (``shelf/templates/all``)."""
+        summary, with the revision's page (``html``, ``sdk_version``) and ``collection_defaults``.
+        Records the link on the viewer's shelf (``shelf/templates/all``)."""
         found = self._template(template_id)
         self._shelve_template(found[0], found[1])
-        return self._template_item(*found)
+        item = self._template_item(*found)
+        revision = found[2]
+        item["revision"] = {
+            **item["revision"],
+            "html": revision["html"],
+            "sdk_version": revision.get("sdk_version", 1),
+            "collection_defaults": revision.get("collection_defaults", {}),
+        }
+        return item
+
+    def _owned_templates(self, limit: int, cursor: str | None) -> tuple[list[dict], str | None]:
+        """One page of the viewer's own spaces, the published templates among them as
+        :meth:`template` answers them with ``shared_via`` ``"owner"``, and the cursor of the next
+        page of spaces. Unpublished templates are left out: they have nothing to use."""
+        spaces, next_cursor = self.store.list_owned_page(
+            self.viewer.user_id,
+            limit=limit,
+            after=cursor,
+            owner_registration=self.viewer.registration,
+        )
+        owned: list[dict] = []
+        for space in spaces:
+            if self._settings(space)["mode"] != "template":
+                continue
+            try:
+                found = self._template(self.store.template_id(space.id))
+            except (NotFound, Conflict, CorruptData):
+                continue
+            owned.append({**self._template_item(*found), "shared_via": "owner"})
+        return owned, next_cursor
 
     def templates(self, limit: Any = MAX_SHARED_SPACES, cursor: Any = None) -> dict:
-        """One page of the templates shared with the viewer, for New space, each as
-        :meth:`template` answers it with ``shared_via``. From their grants where shares can be
-        listed, else from the template links they opened, each checked again (ones they can no
-        longer use are forgotten). A page can be short and continue."""
+        """One page of the templates for New space, each as :meth:`template` answers it with
+        ``shared_via``: first the viewer's own published templates, paged over their spaces,
+        then the templates shared with them (see :meth:`_shared_templates`). Each page holds at
+        most *limit* templates and can be short; follow ``next_cursor`` until it is null.
+
+        The cursor ``owner:<cursor>`` continues the viewer's own spaces from *cursor*, and
+        ``owner:`` alone means they are all listed; any other cursor continues the shared list.
+        """
         if cursor is not None and not isinstance(cursor, str):
             raise InvalidInput("Invalid cursor")
         limit = _page_limit(limit, MAX_SHARED_SPACES)
+        if cursor is not None and not cursor.startswith(_OWNER_CURSOR):
+            return self._shared_templates(limit, cursor)
+        owned: list[dict] = []
+        if cursor != _OWNER_CURSOR:
+            token = None if cursor is None else cursor[len(_OWNER_CURSOR) :]
+            owned, next_owned = self._owned_templates(limit, token)
+            if next_owned is not None:
+                return {"items": owned, "next_cursor": _OWNER_CURSOR + next_owned}
+        left = limit - len(owned)
+        if left == 0:
+            return {"items": owned, "next_cursor": _OWNER_CURSOR}
+        shared = self._shared_templates(left, None)
+        return {"items": owned + shared["items"], "next_cursor": shared["next_cursor"]}
+
+    def _shared_templates(self, limit: int, cursor: str | None) -> dict:
+        """One page of the templates shared with the viewer, from their grants where shares can
+        be listed, else from the template links they opened, each checked again (ones they can
+        no longer use are forgotten). A page can be short and continue."""
         items: list[dict] = []
         if self.access.lists_shared:
             page = self.access.shared_with(self.viewer.user_id, limit=limit, cursor=cursor)
@@ -1591,22 +1773,29 @@ class SpaceService:
 
     def use_template(self, template_id: str, body: dict) -> dict:
         """Make a space the viewer owns from a template: its published revision, published
-        again, with the revision's ``collection_defaults`` as its records. The template's own
-        records are never read. The new space keeps ``{"template_id", "revision_id"}`` as its
-        source; revoking or deleting the template leaves it as it is.
+        again, with the revision's ``collection_defaults`` as its records unless
+        ``sample_data`` is false. The template's own records are never read. The new space
+        keeps ``{"template_id", "revision_id"}`` as its source; revoking or deleting the
+        template leaves it as it is.
 
-        :param body: ``{"name"?}``; the name defaults to the template's.
+        :param body: ``{"name"?, "sample_data"?}``; the name defaults to the template's, and
+            ``sample_data`` to true.
         :returns: The new space, as :meth:`get` answers it.
         """
         found_id, settings, revision = self._template(template_id)
         name = body.get("name")
         default_name = settings.get("name") if isinstance(settings.get("name"), str) else "Space"
         name = _space_name(name) if name is not None else default_name[:MAX_SPACE_NAME_CHARS]
-        records = [
-            (collection, record["id"], record["value"])
-            for collection, entries in sorted(revision.get("collection_defaults", {}).items())
-            for record in entries
-        ]
+        sample_data = body.get("sample_data", True)
+        if not isinstance(sample_data, bool):
+            raise InvalidInput("sample_data must be a boolean")
+        records = []
+        if sample_data:
+            records = [
+                (collection, record["id"], record["value"])
+                for collection, entries in sorted(revision.get("collection_defaults", {}).items())
+                for record in entries
+            ]
         source = {"template_id": found_id, "revision_id": revision["id"]}
         return self._create_copy(name, revision, records, source)
 
@@ -2066,6 +2255,7 @@ class SpaceService:
             files = self._own(space, writing=True)
             files.mkdirs(DRAFTS_ROOT)
             files.create_json(f"{DRAFTS_ROOT}/{revision_id}.json", _stored_revision(value))
+            self._note_pending(space, revision_id)
         # Naming the scopes back lets a client tell a server that kept them from an older one
         # that dropped the field and would make every collection shared.
         return {
@@ -2075,12 +2265,27 @@ class SpaceService:
             "collection_defaults": {name: len(records) for name, records in defaults.items()},
         }
 
-    def publish(self, app_id: str, body: dict, *, outcome: WriteOutcome | None = None) -> dict:
+    def publish(
+        self,
+        app_id: str,
+        body: dict,
+        *,
+        outcome: WriteOutcome | None = None,
+        from_agent: bool = False,
+    ) -> dict:
         """Publish a revision. With *outcome*, its ``created`` says whether this call published
-        it; a replay of an earlier identical publish does not."""
+        it; a replay of an earlier identical publish does not. With *from_agent*, an agent's
+        call: a template is published only by its owner, so that is refused for one."""
         space, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
         with self._lifecycle(space):
+            # Under the lock, so a template's mode saved meanwhile is the one checked.
+            if from_agent and self._settings(space)["mode"] == "template":
+                raise SpaceError(
+                    "PERMISSION_DENIED",
+                    "An agent cannot publish a template; its owner publishes it",
+                    403,
+                )
             return self._publish(space, permissions, body, outcome=outcome)
 
     def _promote_draft(self, space: Space, revision: dict) -> None:
@@ -2149,11 +2354,17 @@ class SpaceService:
             revision.get("collection_scopes", {}),
             revision.get("constraints", []),
         )
+        # Every revision published so far, kept in the publication itself: written with it, so a
+        # revision is recorded as published exactly when its publication is.
+        published = list(previous.value.get("published", [])) if previous is not None else []
+        if revision["id"] not in published:
+            published = [*published, revision["id"]][-MAX_PUBLISHED_REVISIONS:]
         value = {
             "revision_id": revision["id"],
             "digest": hashlib.sha256(canonical_bytes(revision)).hexdigest(),
             "approved_capabilities": approved,
             "collection_identities": identities,
+            "published": published,
         }
         operation_id = "publish-" + _digest(
             {"revision": revision["id"], "expected": expected, "actor": self.viewer.user_id}
@@ -2196,6 +2407,7 @@ class SpaceService:
                 self.viewer.user_id,
                 outcome=outcome,
             )
+        self._clear_pending(space, published)
         return self._app(space, permissions)
 
     def _active(
@@ -2836,15 +3048,7 @@ class SpaceService:
         writes = {"data.v1.create", "data.v1.replace", "data.v1.delete"}
         if method not in reads | writes:
             raise SpaceError("UNSUPPORTED", "This space operation is not supported", 400)
-        required = "data.write" if method in writes else "data.read"
-        if required not in revision["capabilities"] or required not in publication["value"].get(
-            "approved_capabilities", []
-        ):
-            raise SpaceError(
-                "PERMISSION_DENIED",
-                "The published space is not approved for this capability",
-                403,
-            )
+        _require_approved(revision, publication, "data.write" if method in writes else "data.read")
         if method == "data.v1.changes":
             return self._changes(space, revision, params)
         collection = _identifier(params.get("collection"), "collection")

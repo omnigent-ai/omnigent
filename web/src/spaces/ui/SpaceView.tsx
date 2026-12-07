@@ -15,6 +15,7 @@ import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceBuildingState } from "./SpaceBuildingState";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SpaceCommentsButton } from "./SpaceToolbar";
+import { TemplateDraftBanner } from "./TemplateDraftBanner";
 import { spaceErrorMessage, useSpaceNavigate } from "./spaceNavigation";
 import { SPACES_KEY, permissionsKey, spaceContentKey, spaceContentQuery } from "./spaceQueries";
 import { useSpaceComments } from "./useSpaceComments";
@@ -111,9 +112,12 @@ function PublishedSpace({
   }
   if (shownContent === undefined) {
     return (
-      <div className="flex min-h-60 flex-1 items-center justify-center gap-2 text-ui text-muted-foreground">
-        <Loader2Icon className="size-4 animate-spin" />
-        Loading space…
+      <div className="flex min-h-60 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+        <p className="text-ui font-medium">{space.name}</p>
+        <p role="status" className="flex items-center gap-2 text-ui text-muted-foreground">
+          <Loader2Icon className="size-4 animate-spin" />
+          Loading space…
+        </p>
       </div>
     );
   }
@@ -265,7 +269,10 @@ export function SpaceView({
         </div>
       )}
       {comments.error !== undefined && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-sm text-destructive">
+        <div
+          role="alert"
+          className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-sm text-destructive"
+        >
           <TriangleAlertIcon className="size-3.5 shrink-0" />
           <span className="min-w-0 truncate">
             Couldn’t update the comments: {spaceErrorMessage(comments.error)}
@@ -275,6 +282,9 @@ export function SpaceView({
       {/* Below md the panel stacks under the space; from md it sits beside it. */}
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {space.pending_revision_id && (
+            <TemplateDraftBanner space={space} onPublished={onReloadSpace} />
+          )}
           {space.published_revision ? (
             <PublishedSpace
               // A new revision of this space keeps its state; another space, or the viewer's

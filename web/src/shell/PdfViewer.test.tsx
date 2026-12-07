@@ -12,6 +12,7 @@ import type { FileContentResponse } from "@/hooks/useFileContent";
 vi.hoisted(() => {
   globalThis.Worker = vi.fn() as unknown as typeof Worker;
 });
+const { renderedPdfFiles } = vi.hoisted(() => ({ renderedPdfFiles: [] as unknown[] }));
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
   getCurrentUserId: () => "owner@example.test",
@@ -22,19 +23,24 @@ vi.mock("react-pdf", () => ({
   pdfjs: { GlobalWorkerOptions: {} },
   Document: ({
     children,
+    file,
     onLoadSuccess,
   }: {
     children: ReactNode;
+    file: unknown;
     onLoadSuccess: (doc: { numPages: number }) => void;
-  }) => (
-    <div>
-      <p>PDF document</p>
-      <button type="button" onClick={() => onLoadSuccess({ numPages: 1 })}>
-        Load PDF
-      </button>
-      {children}
-    </div>
-  ),
+  }) => {
+    renderedPdfFiles.push(file);
+    return (
+      <div>
+        <p>PDF document</p>
+        <button type="button" onClick={() => onLoadSuccess({ numPages: 1 })}>
+          Load PDF
+        </button>
+        {children}
+      </div>
+    );
+  },
   Page: ({ children, pageNumber }: { children: ReactNode; pageNumber: number }) => (
     <div data-page-number={pageNumber}>
       <span>Selected PDF text</span>
@@ -67,12 +73,19 @@ afterEach(() => {
   window.getSelection()?.removeAllRanges();
   vi.restoreAllMocks();
   vi.clearAllMocks();
+  renderedPdfFiles.length = 0;
 });
 
 it("uses explicit project permissions without looking up a synthetic session", () => {
   render(<PdfDocumentViewer data={data} canComment={false} />);
   expect(screen.getByText("PDF document")).toBeInTheDocument();
   expect(useCanEdit).not.toHaveBeenCalled();
+});
+
+it("passes an already fetched project PDF Blob through without base64 conversion", () => {
+  const blob = new Blob(["%PDF"], { type: "application/pdf" });
+  render(<PdfDocumentViewer data={blob} canComment={false} />);
+  expect(renderedPdfFiles).toContain(blob);
 });
 
 it("retains session permission lookup for workspace PDFs", () => {

@@ -1022,10 +1022,6 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         ? { binding: { kind: "browser-view" as const, viewKey: newViewKey() } }
         : {}),
     };
-    // Only one Files tab navigates in place.
-    if (tab.role === "files" && knownTabs().some((existing) => existing.role === "files")) {
-      delete tab.role;
-    }
     // Reopening after the last tab closed puts the strip back as it was.
     takeEmptyNewTabsPlace();
     const at = Math.min(entry.index, tabs.length);
@@ -1139,7 +1135,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     commit();
   }
 
-  /** The open tab that shows a settings page: the Files tab for Files, else the page itself. */
+  /** The open tab that shows a settings page: the first Files tab for Files, else the page itself. */
   function settingsPageTab(page: DefaultWorkspaceTab): WorkspaceTab | undefined {
     if (page === "files") return knownTabs().find((tab) => tab.role === "files");
     const identity = placeIdentity(settingsPagePlace(page));
@@ -1392,10 +1388,9 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       // A shell, agent or chat that a tab already shows, such as one the shell list added
       // while its launch was still answering. A blank browser page is always a new one.
       if (binding) return binding.kind !== "browser-view" && canShow(planTab(candidate), place);
-      if (identity === null || candidate.binding) return false;
-      return identity === "files"
-        ? candidate.role === "files"
-        : placeIdentity(candidate.place) === identity;
+      // Files isn't single-instance: each New tab picked as Files is a fresh one.
+      if (identity === null || identity === "files" || candidate.binding) return false;
+      return placeIdentity(candidate.place) === identity;
     });
     if (existing) {
       const shown = transact(() => {
@@ -1408,7 +1403,6 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       if (shown !== null) onTabReplaced?.(tabId, shown);
       return shown;
     }
-    const filesTab = knownTabs().some((candidate) => candidate.role === "files");
     const next: WorkspaceTab = {
       id: binding ? newTabId() : tabId,
       place,
@@ -1416,9 +1410,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       ...(binding ? { binding } : {}),
       // A pinned New tab stays pinned as whatever it turns into.
       ...(isPinnedTab(tab) ? { pinned: true as const } : {}),
-      ...(place.kind === "files" && place.path === undefined && !filesTab
-        ? { role: "files" as const }
-        : {}),
+      ...(place.kind === "files" && place.path === undefined ? { role: "files" as const } : {}),
     };
     tabs = tabs.map((candidate) => (candidate.id === tabId ? next : candidate));
     if (selectedTabId === tabId) markSelected(next.id);

@@ -41,8 +41,8 @@ function Page({ sidebar = FOLDER }: { sidebar?: ReactNode }) {
   );
 }
 
-function ResizablePage({ fillWhenNarrow = false }: { fillWhenNarrow?: boolean }) {
-  const state = useWorkspaceSidebar(STORAGE_KEY, { fillWhenNarrow });
+function ResizablePage({ alwaysShown = false }: { alwaysShown?: boolean }) {
+  const state = useWorkspaceSidebar(STORAGE_KEY, { alwaysShown });
   const resize = useWorkspaceSidebarWidth(state, FILES_TREE_WIDTH);
   return (
     <WorkspaceSidebarLayout
@@ -227,7 +227,7 @@ describe("WorkspaceSidebarLayout resize", () => {
     expect(handle()).toBeNull();
     view.unmount();
 
-    render(<ResizablePage fillWhenNarrow />);
+    render(<ResizablePage alwaysShown />);
     expect(screen.getByRole("button", { name: "Folder" })).toBeInTheDocument();
     expect(handle()).toBeNull();
   });
