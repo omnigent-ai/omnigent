@@ -48,6 +48,17 @@ async function afterPack(context) {
         "pnpm install --frozen-lockfile --filter ./web --filter ./web/electron --cpu x64 --cpu arm64",
     );
   }
+  if (process.env.OMNIGENT_BUILD_OWL_TABS === "1") {
+    if (KEYCHAIN_BINDING_ARCHS[context.arch]?.join() !== process.arch) {
+      throw new Error("Build the native tab host and Electron package on the same target architecture.");
+    }
+    const build = path.join(__dirname, "../native/owl/.build");
+    const destination = path.join(resourcesDir, "owl-browser");
+    fs.mkdirSync(destination, { recursive: true });
+    fs.copyFileSync(path.join(build, "omnigent_browser.node"), path.join(destination, "omnigent_browser.node"));
+    fs.cpSync(path.join(build, "host/Build/Products/Debug/Omnigent Web Host.app"),
+      path.join(destination, "Omnigent Web Host.app"), { recursive: true, verbatimSymlinks: true });
+  }
   fs.copyFileSync(
     path.join(__dirname, "..", "icons", "Assets.car"),
     path.join(resourcesDir, "Assets.car"),

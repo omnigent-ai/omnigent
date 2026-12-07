@@ -85,6 +85,7 @@ function agentPartition(scope, viewId) {
 let registrySeq = 0;
 
 function createBrowserViewRegistry({
+  nativePanes,
   WebContentsViewCtor, // (opts) => new WebContentsView(opts) — injectable for tests
   createBoundsController, // bounds-controller factory (createBrowserViewBoundsController)
   attachToHost, // (view) => mainWindow.contentView.addChildView(view)
@@ -245,17 +246,31 @@ function createBrowserViewRegistry({
     if (entries.size >= cap) {
       return { ok: false, error: "browser view cap reached — close one", cap };
     }
-    const view = WebContentsViewCtor({
-      webPreferences: {
-        // Per-conversation storage isolation — see agentPartition.
-        partition: agentPartition(partitionScope, conversationId),
-        nodeIntegration: false,
-        contextIsolation: true,
-        sandbox: true,
-      },
-    });
+    const partition = agentPartition(partitionScope, conversationId);
+    const openLinkTab = (url) => {
+      if (!/^https?:\/\//i.test(url)) return;
+      if (openTabSupported) sendToRenderer("browser-open-tab", { conversationId, url });
+      else get(conversationId)?.view.webContents.loadURL(url);
+    };
+    const view =
+      nativePanes?.make(partition, openLinkTab) ??
+      WebContentsViewCtor({
+        webPreferences: {
+          // Per-conversation storage isolation — see agentPartition.
+          partition,
+          nodeIntegration: false,
+          contextIsolation: true,
+          sandbox: true,
+        },
+      });
     const entry = makeEntry(conversationId, view);
     entries.set(conversationId, entry);
+    if (view.nativeBrowserPane) {
+      view.webContents.on("native-navigation-blocked", (url, error) => {
+        entry.agentNavBlockedError = error;
+        sendToRenderer("browser-nav-blocked", { conversationId, url, error });
+      });
+    }
     installWindowOpenPolicy(entry);
     attachViewContextMenu(entry);
     attachAgentNavGuard(conversationId, entry);
@@ -683,7 +698,12 @@ function createBrowserViewRegistry({
         return { ok: false, error: verdict.error };
       }
     }
-    const result = getOrCreate(conversationId);
+    let result;
+    try {
+      result = getOrCreate(conversationId);
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
     if (!result.ok) return result;
     const { entry, created } = result;
     // Latch policy for this URL's redirect chain; URL-less remounts keep the prior state.
@@ -841,6 +861,7 @@ function createBrowserViewRegistry({
     for (const conversationId of [...entries.keys()]) {
       close(conversationId, reason);
     }
+    nativePanes?.clear();
   }
 
   return {
@@ -848,6 +869,17 @@ function createBrowserViewRegistry({
     get,
     getOrCreate,
     openOrNavigate,
+    prepareBrowserView:
+      nativePanes &&
+      ((id, url, context) => {
+        const entry = get(id);
+        if (entry ? !entry.view.nativeBrowserPane : entries.size >= cap) return;
+        return nativePanes.prepare(
+          agentPartition(partitionScope, id),
+          url,
+          allowsLocalhost(context),
+        );
+      }),
     beginAgentNavigation,
     needsAgentViewRevocation,
     revokeAgentView,

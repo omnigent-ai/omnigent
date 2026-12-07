@@ -55,7 +55,9 @@ function createAgentNavigation({
   // viewport. Size it off-screen; setActive re-applies the pane's real bounds.
   function ensureAgentViewport(conversationId) {
     const entry = entries.get(conversationId);
-    if (!entry || isActive(conversationId)) return;
+    if (!entry) return;
+    entry.view.renderOffscreen?.();
+    if (isActive(conversationId)) return;
     try {
       const bounds = entry.view.getBounds?.();
       if (bounds && bounds.width > 0 && bounds.height > 0) return;

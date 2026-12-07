@@ -681,6 +681,8 @@ function registerDesignToolsIpc({ ipcMain, gateRegistry, tools: given }) {
     const viewId = args?.conversationId;
     const entry = typeof viewId === "string" ? g.registry.get(viewId) : null;
     if (!entry) return { ok: false, error: "No browser view" };
+    if (entry.view.nativeBrowserPane)
+      return { ok: false, error: "Design tools are unavailable for native browser tabs." };
     try {
       const tools = designTools();
       if (args.op === "start") {
