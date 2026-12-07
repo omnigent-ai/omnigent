@@ -1600,7 +1600,7 @@ it("opens and edits saved links without content or comment requests", async () =
   expect(link).toHaveAttribute("rel", "noopener noreferrer");
   fireEvent.click(screen.getByRole("button", { name: "Design notes" }));
   expect(await screen.findByRole("heading", { name: "Edit link" })).toBeInTheDocument();
-  expect(screen.getByText("Existing description")).toBeInTheDocument();
+  expect(await screen.findByText("Existing description")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Download" })).not.toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Revised title" } });
   fireEvent.change(screen.getByLabelText("URL"), {
