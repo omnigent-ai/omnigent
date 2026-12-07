@@ -245,34 +245,21 @@ async def test_only_the_owner_may_send(
     permissions = _StubPermissionStore()
     if level is not None:
         permissions.add_grant(OWNER, SESSION, level)
-
-    resp = await _post(
-        _app(permissions=permissions), headers=_headers(**{"X-Forwarded-Email": OWNER})
-    )
-
-    assert resp.status_code == status, resp.text
-    assert len(runner) == (2 if status == 200 else 0)
-
-
-@pytest.mark.asyncio
-async def test_an_agent_acting_as_the_owner_only_stages_and_types_nothing(
-    runner: list[httpx.Request],
-) -> None:
-    """Without runner headers an agent is the owner: it stages a file and gets only a path."""
-    permissions = _StubPermissionStore()
-    permissions.add_grant(OWNER, SESSION, LEVEL_OWNER)
     app = _app(permissions=permissions)
 
-    own = await _post(app, headers=_headers(**{"X-Forwarded-Email": OWNER}))
+    resp = await _post(app, headers=_headers(**{"X-Forwarded-Email": OWNER}))
     other = await _post(
         app,
         headers=_headers(**{"X-Forwarded-Email": OWNER}),
         path=f"/v1/sessions/{OTHER_SESSION}/resources/terminals/terminal_other_s1/files",
     )
 
-    assert own.status_code == 200 and set(own.json()) == {"path"}
+    assert resp.status_code == status, resp.text
+    # The owner gets only a path, never anything typed; no grant on another session reaches it.
+    if status == 200:
+        assert set(resp.json()) == {"path"}
     assert other.status_code in {403, 404}
-    assert [request.url.path for request in runner] == [FILES, FILES]
+    assert [request.url.path for request in runner] == ([FILES, FILES] if status == 200 else [])
 
 
 # --- Length and stream ---
