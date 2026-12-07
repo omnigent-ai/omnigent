@@ -356,6 +356,7 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
         "loop",
         "long",
         "long-owner-off",
+        "long-collaborator-off",
         "long-retired",
         "long-fair",
         "long-gated",
@@ -365,6 +366,8 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
         "ticket-delivery",
         "scheduled",
         "queued-human",
+        "subagent-wakes",
+        "relayed-human",
     ],
 )
 @pytest.mark.asyncio
@@ -376,8 +379,8 @@ async def test_attention_turns_and_viewed_messages(
     from omnigent.entities import MessageData, NewConversationItem
     from tests._helpers.statements import recorded_statements
 
-    owner_only = mode in {"long", "long-owner-off"}
-    event_owner = ALICE if owner_only else None
+    owner_only = mode in {"long", "long-owner-off", "long-collaborator-off"}
+    event_owner = BOB if mode == "long-collaborator-off" else ALICE if owner_only else None
     app, client, _project, session_id = await make(
         "" if mode == "off" else "factory", opted_in=True, people=owner_only
     )
@@ -386,7 +389,11 @@ async def test_attention_turns_and_viewed_messages(
         from omnigent.server.auth import LEVEL_OWNER
 
         session_id = store.create_conversation(project_id=_project).id
-        SqlAlchemyPermissionStore(db_uri).grant(ALICE, session_id, LEVEL_OWNER)
+        SqlAlchemyPermissionStore(db_uri).grant(event_owner, session_id, LEVEL_OWNER)
+        if mode == "long-collaborator-off":
+            SqlProjectShareProvider(db_uri).grant(
+                app.state.factory.project(_project), BOB, LEVEL_READ, actor=ALICE
+            )
     items = store.append(
         session_id,
         [
@@ -505,12 +512,16 @@ async def test_attention_turns_and_viewed_messages(
 
             beta = app.state.factory.beta
             [saved_cursor] = beta.list_docs(_project, "attention_cursor").items
-            owner_enabled = mode != "long-owner-off"
+            owner_enabled = mode not in {"long-owner-off", "long-collaborator-off"}
 
             class OwnerFlags(FeatureFlags):
                 def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
                     if feature is Feature.FACTORY:
-                        return owner_enabled and user_id == ALICE
+                        return (
+                            user_id == ALICE
+                            if mode == "long-collaborator-off"
+                            else (owner_enabled and user_id == ALICE)
+                        )
                     return super().enabled_for(feature, user_id)
 
             app.state.feature_flags = OwnerFlags()
@@ -527,6 +538,12 @@ async def test_attention_turns_and_viewed_messages(
                 [unchanged] = beta.list_docs(_project, "attention_cursor").items
                 assert unchanged.payload == saved_cursor.payload
                 assert not any("FROM conversation_items" in sql for sql in maintenance_sql)
+                assert not any(
+                    "SELECT beta_factory_docs.doc_key" in sql
+                    and "payload" in sql
+                    and "expires_day" in sql
+                    for sql in maintenance_sql
+                )
                 from omnigent.db.account_authority import account_authority_scope
 
                 with account_authority_scope(ALICE, None):
@@ -742,6 +759,81 @@ async def test_attention_turns_and_viewed_messages(
     assert (await client.post(path, json={"message_id": expected_message})).json() == {
         "cleared": True
     }
+    if mode in {"subagent-wakes", "relayed-human"}:
+        # Older runners persist wakes as user input; a genuine peer relay must still count.
+        import asyncio
+        import json
+
+        from omnigent.runner.subagent_work import (
+            _deliver_subagent_wake_post,
+            _format_async_result_wake_notice,
+            _format_subagent_wake_notice,
+        )
+        from omnigent.runtime.subagent_block_notifier import (
+            SubagentBlockNotifier,
+            _format_block_notice,
+            _format_resolution_notice,
+        )
+        from omnigent.server.routes._sessions.helpers import _build_new_item
+        from omnigent.server.schemas import SessionEventInput
+
+        child = store.create_conversation(parent_conversation_id=session_id, title="worker:review")
+        notices = (
+            ["[Message from session " + child.id + "]\nPlease check the user's requested change"]
+            if mode == "relayed-human"
+            else [
+                _format_block_notice(child, {"params": {"message": "Approve access"}}),
+                *[
+                    _format_resolution_notice(child, action)
+                    for action in (None, "accept", "decline", "cancel")
+                ],
+                *[
+                    _format_subagent_wake_notice(
+                        agent="worker", title=title, status=status, pending=1
+                    )
+                    for title in ("review", "")
+                    for status in ("completed", "failed", "cancelled")
+                ],
+                _format_async_result_wake_notice(
+                    handle_id="handle_123", tool_name="sys_os_shell", status="completed", pending=2
+                ),
+            ]
+        )
+
+        received = []
+
+        def receive(request):
+            event = SessionEventInput.model_validate(json.loads(request.content))
+            received.extend(store.append(session_id, [_build_new_item(event, "wake")]))
+            return httpx.Response(200, json={})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(receive), base_url="http://runner"
+        ) as runner:
+
+            async def dispatch(parent_id, _child, notice):
+                return await _deliver_subagent_wake_post(runner, parent_id, notice)
+
+            notifier = SubagentBlockNotifier(
+                conversation_store=store, wake_dispatch=dispatch, loop=asyncio.get_running_loop()
+            )
+            try:
+                for notice in notices:
+                    await notifier._deliver_with_retry(session_id, child, notice, armed_id=None)
+                    session_hooks.notify_turn_end(
+                        store.get_conversation(session_id), event_owner, "completed"
+                    )
+                    assert session_hooks.flush_session_hooks()
+                    rows = (await client.get("/v1/factory/attention")).json()["data"]
+                    if mode == "relayed-human":
+                        assert len(rows) == 1 and rows[0]["message_id"] == received[-1].id
+                        assert (
+                            await client.post(path, json={"message_id": received[-1].id})
+                        ).json()["cleared"]
+                    else:
+                        assert rows == [], notice
+            finally:
+                notifier.close()
     if mode in {"ticket-delivery", "scheduled", "queued-human"}:
         # Real queue data must retain automatic provenance without changing queued human data.
         from omnigent.server.routes._sessions.helpers import _build_new_item

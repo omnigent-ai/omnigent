@@ -1482,6 +1482,12 @@ def _format_subagent_wake_notice(*, agent: str, title: str, status: str, pending
     )
 
 
+def is_subagent_completion_wake_text(text: str) -> bool:
+    """Recognize a child completion notice, including notices from older runners."""
+    target = _inbox_result_wake_target(text, "[System: sub-agent ")
+    return target is not None and bool(target.rpartition("/")[0])
+
+
 def _format_async_result_wake_notice(
     *, handle_id: str, tool_name: str, status: str, pending: int
 ) -> str:
@@ -1501,6 +1507,33 @@ def _format_async_result_wake_notice(
         f"[System: background task {handle_id} ({tool_name}) finished ({status}) — "
         f"{pending} {noun} waiting in inbox. Call sys_read_inbox to collect.]"
     )
+
+
+def is_async_result_wake_text(text: str) -> bool:
+    """Recognize the framework's background-task completion notice."""
+    target = _inbox_result_wake_target(text, "[System: background task ")
+    if target is None or not target.endswith(")"):
+        return False
+    handle, separator, tool = target[:-1].rpartition(" (")
+    return bool(handle and separator and tool)
+
+
+def _inbox_result_wake_target(text: str, prefix: str) -> str | None:
+    """Parse the fixed envelope with linear string operations on untrusted text."""
+    suffix = " waiting in inbox. Call sys_read_inbox to collect.]"
+    if not text.startswith(prefix) or not text.endswith(suffix):
+        return None
+    body = text[len(prefix) : -len(suffix)]
+    finished, separator, pending = body.rpartition(" — ")
+    count, space, noun = pending.partition(" ")
+    if not (separator and space and count.isascii() and count.isdecimal()):
+        return None
+    if noun != ("result" if count == "1" else "results"):
+        return None
+    target, separator, status = finished.rpartition(" finished (")
+    if not separator or status not in {"completed)", "failed)", "cancelled)"}:
+        return None
+    return target
 
 
 # Max length of a child message preview mirrored to the parent stream.

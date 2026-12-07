@@ -144,6 +144,11 @@ def turn_end(runtime: "FactoryRuntime", event: "SessionTurnEnd") -> None:
 
 
 def _human_input(data: MessageData) -> bool:
+    from omnigent.runner.subagent_work import (
+        is_async_result_wake_text,
+        is_subagent_completion_wake_text,
+    )
+    from omnigent.runtime.subagent_block_notifier import is_subagent_approval_wake_text
     from omnigent.server.scheduled.fire import is_unattended_run_text
 
     return (
@@ -151,7 +156,12 @@ def _human_input(data: MessageData) -> bool:
         and data.origin is None
         and (not data.is_meta or data.user_authored)
         and not any(
-            is_unattended_run_text(part["text"])
+            (
+                is_unattended_run_text(part["text"])
+                or is_subagent_approval_wake_text(part["text"])
+                or is_subagent_completion_wake_text(part["text"])
+                or is_async_result_wake_text(part["text"])
+            )
             for part in data.content
             if isinstance(part.get("text"), str)
         )
@@ -165,6 +175,25 @@ def _cursor_key(session_id: str, owner_id: str | None) -> str:
         b"local" if owner_id is None else b"user:" + owner_id.encode()
     ).hexdigest()[:32]
     return f"{session_id}:{owner}"
+
+
+def resume_eligible(
+    runtime: "FactoryRuntime", project_id: str, key: str, conversation: Conversation
+) -> bool:
+    """Resolve the root owner with one bounded core lookup before opening a cursor."""
+    sessions = runtime.conversation_store
+    if (
+        sessions is None
+        or not runtime.beta_ready()
+        or conversation.project_id != project_id
+        or conversation.archived
+    ):
+        return False
+    owner = sessions.get_session_owner_authority(
+        conversation.root_conversation_id, owner_only=True
+    )
+    owner_id = owner.user_id if owner else None
+    return runtime.enabled_for(owner_id) and key == _cursor_key(conversation.id, owner_id)
 
 
 def resume(

@@ -781,6 +781,7 @@ class SqlAlchemyBetaFactoryStore:
         read_sessions: Callable[[list[str]], Mapping[str, Any]] | None = None,
         resume_attention: Callable[[str, str, dict[str, Any], Any], None] | None = None,
         resume_ready: Callable[[], bool] | None = None,
+        attention_eligible: Callable[[str, str, Any], bool] | None = None,
     ) -> None:
         self._engine = create_small_pool_engine(
             storage_location, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
@@ -798,6 +799,7 @@ class SqlAlchemyBetaFactoryStore:
         self._limits = _PodLimits(clock)
         self._read_sessions = read_sessions
         self._resume_attention = resume_attention
+        self._attention_eligible = attention_eligible
         self._resume_ready = resume_ready or (lambda: self._gate(WORKSPACE_SCOPE))
 
     def close(self) -> None:
@@ -2909,6 +2911,13 @@ class SqlAlchemyBetaFactoryStore:
                             if conversation is None:
                                 continue
                             try:
+                                if (
+                                    self._attention_eligible is None
+                                    or not self._attention_eligible(
+                                        row.project_id, key, conversation
+                                    )
+                                ):
+                                    continue
                                 doc = self.get_doc(row.project_id, "attention_cursor", key)
                             except Exception:  # noqa: BLE001 - Keep cursor failures isolated.
                                 resumed += 1
