@@ -65,6 +65,11 @@ function instructionBytes(text: string): number {
   return encoder.encode(text.trim()).length;
 }
 
+/** Whether the server refuses *text* as a role's instructions: too many trimmed bytes or characters. */
+function instructionsTooLong(text: string): boolean {
+  return instructionBytes(text) > INSTRUCTIONS_MAX_BYTES || text.length > INSTRUCTIONS_MAX_CHARS;
+}
+
 interface RoleTemplate {
   name: string;
   instructions: string;
@@ -501,7 +506,7 @@ function NewMemberForm({
   const [overrides, setOverrides] = useState<SessionOverrides>({});
   const [agentId, setAgentId] = useState<string | null>(null);
   const submittedOverrides = normalizedOverrides(overrides);
-  const tooLarge = instructionBytes(instructions) > INSTRUCTIONS_MAX_BYTES;
+  const tooLarge = instructionsTooLong(instructions);
   const create = useMutation({
     mutationFn: () =>
       createIdentity(projectId, {
@@ -687,7 +692,7 @@ function InstructionsField({
   readOnly: boolean;
 }) {
   const bytes = instructionBytes(value);
-  const tooLarge = bytes > INSTRUCTIONS_MAX_BYTES;
+  const tooLarge = instructionsTooLong(value);
   return (
     <label className="flex flex-col gap-1 text-sm">
       <span className="font-medium">{label}</span>
@@ -806,7 +811,7 @@ function IdentityPane({
     edit.session_overrides !== undefined &&
     typeof overrides.permission_mode === "string" &&
     APPROVAL_SKIPPING_MODES.has(overrides.permission_mode);
-  const tooLarge = instructionBytes(instructions) > INSTRUCTIONS_MAX_BYTES;
+  const tooLarge = instructionsTooLong(instructions);
   const customSettings =
     agentId !== null ||
     Object.keys(submittedOverrides).length > 0 ||

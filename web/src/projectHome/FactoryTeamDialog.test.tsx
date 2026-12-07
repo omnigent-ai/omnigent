@@ -44,6 +44,8 @@ const NEW_SESSION = "conv_new";
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
 // Every Factory route a project home could call; none may be called while it's off.
 const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/identities\b/;
+/** The id the fake server gives the next role a test creates. */
+const CREATED_ID = "33333333333333333333333333333333";
 const VIEWER = 1;
 const EDITOR = 2;
 const MANAGER = 3;
@@ -189,7 +191,7 @@ function serve({
       return [200, path.endsWith("/summary") ? { stages: [] } : list([])];
     }
     if (path === `${PROJECT}/identities` && method === "POST") {
-      const created = identity({ id: "33333333333333333333333333333333", ...(body as object) });
+      const created = identity({ id: CREATED_ID, ...(body as object) });
       storedIdentities = [...storedIdentities, created];
       return [201, created];
     }
@@ -2016,7 +2018,6 @@ describe("Factory routing and opt-in", () => {
 });
 
 describe("the Team's layout", () => {
-  const CREATED_ID = "33333333333333333333333333333333";
   const ENGINEER = ROLE_TEMPLATES.find((template) => template.name === "Engineer")!;
 
   it("creates a member from a template, renames it in place, retires and restores it, and routes to it", async () => {
@@ -2123,7 +2124,6 @@ describe("the Team's layout", () => {
     ]);
     expect(within(nav).getByRole("button", { name: "Build engineer" })).toBeInTheDocument();
 
-    // Routing has its own entry.
     fireEvent.click(within(nav).getByRole("button", { name: "Routing" }));
     const routing = within(dialog).getByRole("region", { name: "Routing" });
     fireEvent.change(within(routing).getByRole("combobox", { name: "Receives routed events" }), {
@@ -2240,12 +2240,15 @@ describe("the Team's layout", () => {
     expect(field).toHaveAttribute("maxLength", "8000");
     fireEvent.change(field, { target: { value: "x".repeat(6_000) } });
     expect(within(dialog).queryByTestId("factory-team-instructions-size")).toBeNull();
-    // Surrounding space doesn't count, as the server trims it.
-    fireEvent.change(field, { target: { value: `${"x".repeat(8_000)}   ` } });
+    // Surrounding space doesn't count, as the server trims it: 8,004 bytes as typed.
+    fireEvent.change(field, { target: { value: `    ${"é".repeat(3_998)}    ` } });
     expect(within(dialog).getByTestId("factory-team-instructions-size")).toHaveTextContent(
-      "8,000 / 8,000 bytes",
+      "7,996 / 8,000 bytes",
     );
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeEnabled();
+    // jsdom skips maxLength, which stands in for text past the routes' character cap.
+    fireEvent.change(field, { target: { value: `${"x".repeat(7_990)}${" ".repeat(20)}` } });
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
     // Each "é" takes two bytes.
     fireEvent.change(field, { target: { value: "é".repeat(4_001) } });
     expect(within(dialog).getByTestId("factory-team-instructions-size")).toHaveTextContent(
