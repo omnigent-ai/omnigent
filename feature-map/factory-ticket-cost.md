@@ -1,34 +1,42 @@
 # Factory ticket cost
 
-## How to get to it
+Ticket properties show approximate cost from a completed attribution snapshot, including its stored date range and limitations.
 
-On a Factory project with beta availability, open a ticket. Its properties show
-an approximate cost from the existing completed thirty-day attribution snapshot.
-Choose the value for the stored UTC range, calculation time and limitations.
-A missing group in a partial generation is unknown rather than zero.
+## Sub-features
 
-## Data and access
+- `cost-property`: human Viewers read an exact stored ticket allocation.
+- `cost-details`: stored UTC dates, calculation time and approximation limits.
+- `cost-unknown`: missing/partial/damaged data stays unknown; known zero is retained.
+- `cost-refusal`: cached amounts disappear after denied access; manual retry reads only.
 
-Human project Viewers can read a ticket's cost. The read checks project and
-Factory access and ticket membership, then reads the completed head, one exact
-generation/ticket group and the head again. A replaced head refuses the read.
-Opening a ticket never scans source sessions, pages through groups or builds a
-snapshot. Retry reads the last completed result; an Editor must explicitly
-refresh attribution when no completed snapshot exists.
+## How to get to it (user POV)
 
-Allocation is approximate: root session-day spend follows ticket activity and
-then overlapping links. It is not the lifetime total of linked sessions.
-Missing, damaged and skipped data remain explicit. Refusals hide cached amounts.
-Older servers without the additive route leave the cost unavailable.
+Open a ticket from a Factory board or direct link with beta availability. Choose
+Ticket cost in its properties to inspect the completed thirty-day snapshot.
+The details explain the allocation and include Retry cost read.
 
-## Verification
+## Driving it with the repro environment
 
-The existing Factory board scenarios cover the exact read, stored dates, unknown
-amount, no refresh write and hidden cache after refusal. Snapshot tests cover the
-exact lookup budget, known zero, partial/corrupt rows and replacement; the route
-journey covers Viewer access, project scope and missing snapshots.
+Preconditions: Factory/beta is available, a project and ticket exist, and the
+backend contains the additive cost route. Run `just dev` from this checkout,
+using the shared local database. A priced example needs a completed attribution
+snapshot; missing snapshots must display Cost unavailable.
 
-From this checkout run `just dev` for a backend containing the new route. Open an
-existing ticket in a Factory project with a completed attribution snapshot and
-inspect Ticket cost. Compare its displayed window with the calculation time;
-retry must not calculate a new snapshot or change description/comment drafts.
+Open an existing ticket and inspect Ticket cost. Choose it to compare stored UTC
+window and calculation time. Retry must only read the last completed snapshot:
+it must not calculate spend or change unsent description/comment drafts. Revoke
+access in an authorized test project and confirm cached amounts disappear.
+
+Existing snapshot cases cover exact lookup budget, known zero, partial/corrupt
+rows and replacement. The HTTP journey covers Viewer permission, project scope
+and missing snapshots. Existing board scenarios cover exact reads, stored dates,
+unknown amounts, no calculation on open and cache refusal.
+
+## Gotchas
+
+The estimate allocates root session-day costs by ticket activity and overlapping
+links; it is not lifetime linked-session spend. Reads check head, exact ticket
+group and head again, without listing groups or scanning source sessions. An
+Editor refresh is a separate explicit calculation. Missing groups are zero only
+in a complete undamaged generation. Older servers lacking the additive route
+leave cost unavailable. Serena's Summary tables are a separate surface.

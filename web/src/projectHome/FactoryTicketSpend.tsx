@@ -5,11 +5,11 @@ import {
   factoryKeys,
   formatMicroUsd,
   formatUtcDay,
-  getFactorySettings,
   getFactoryTicketSpend,
   writeErrorMessage,
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
+import { readFactorySettings } from "./useFactoryProject";
 
 const DAYS = 30;
 const denied = (error: unknown) =>
@@ -25,7 +25,7 @@ export function FactoryTicketSpend({
 }) {
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
-    queryFn: () => getFactorySettings(projectId),
+    queryFn: () => readFactorySettings(projectId),
     retry: false,
   });
   const available =
