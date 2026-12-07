@@ -25,17 +25,28 @@ def _require_reader(caller: FactoryCaller) -> None:
 
 
 def mark_seen(
-    factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str, position: int
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    ticket_id: str,
+    position: int,
+    *,
+    incarnation: str | None = None,
 ) -> dict[str, Any]:
     """Record that the caller has read *ticket_id* up to *position*, at most its latest."""
     _require_reader(caller)
     if caller.source_session_id is not None:
         raise OmnigentError("Only a person can mark a ticket read", code=ErrorCode.FORBIDDEN)
-    ticket, incarnation = factory.tickets.ticket_for_read_marker(caller.project.id, ticket_id)
+    ticket, current_incarnation = factory.tickets.ticket_for_read_marker(
+        caller.project.id, ticket_id
+    )
     if ticket is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
+    if incarnation is not None and incarnation != current_incarnation:
+        return {"ticket_id": ticket.id, "seen_position": None}
     seen_to = min(max(position, 0), ticket.next_event_position - 1)
-    marker_key = f"{ticket.id}:{incarnation}" if incarnation is not None else ticket.id
+    marker_key = (
+        f"{ticket.id}:{current_incarnation}" if current_incarnation is not None else ticket.id
+    )
     state = factory.seen.update(
         _reader(caller),
         caller.project.id,

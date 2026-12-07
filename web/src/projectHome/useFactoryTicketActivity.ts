@@ -133,5 +133,12 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
     const entries = pages?.flatMap((page) => page.data) ?? [];
     return loadsOlder ? entries.reverse() : entries;
   }, [pages, loadsOlder, push.removed]);
-  return { ...query, events, loadsOlder };
+  return {
+    ...query,
+    events,
+    loadsOlder,
+    incarnation:
+      push.incarnation ??
+      client.getQueryData<string>([...factoryKeys.ticket(projectId, ticketId), "incarnation"]),
+  };
 }

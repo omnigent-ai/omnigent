@@ -837,8 +837,12 @@ export function markTicketSeen(
   projectId: string,
   ticketId: string,
   position: number,
-): Promise<{ ticket_id: string; seen_position: number }> {
-  return send(ticketPath(projectId, ticketId, "/seen"), "POST", { position });
+  incarnation?: string,
+): Promise<{ ticket_id: string; seen_position: number | null }> {
+  return send(ticketPath(projectId, ticketId, "/seen"), "POST", {
+    position,
+    ...(incarnation === undefined ? {} : { incarnation }),
+  });
 }
 
 /** One page of projects shared with the caller while Factory is enabled. */

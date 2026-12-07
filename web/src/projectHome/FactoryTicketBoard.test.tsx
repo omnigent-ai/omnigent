@@ -19,6 +19,7 @@ import {
 import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { factoryUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
+import type * as TicketActivityUpdatesModule from "@/lib/ticketActivityUpdates";
 import { saveScrollTop } from "@/shell/useScrollRestore";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { TicketLabelChips } from "./FactoryTicketLabelControls";
@@ -2846,10 +2847,50 @@ describe("Factory ticket board levels", () => {
   it("shows a Viewer the board and the ticket read-only, and marks what they read", async () => {
     const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
     const pullRequest = "https://github.com/example/repo/pull/7";
+    const actual = await vi.importActual<typeof TicketActivityUpdatesModule>(
+      "@/lib/ticketActivityUpdates",
+    );
+    vi.mocked(watchTicketActivity).mockImplementation(actual.watchTicketActivity);
+    const emitFrame = captureSessionFrames();
+    let replacement = false;
+    let replacementPosition = 0;
+    let serverSeen: number | null = null;
+    let finishAck!: (reply: Reply) => void;
+    let ackPosition: number | undefined;
     const recorded = serve({
       owned: false,
       level: LEVEL_READ,
-      override: (_method, path) => {
+      override: (_method, path, body, url) => {
+        if (replacement) {
+          const fresh = ticket({ last_position: replacementPosition });
+          const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+          if (path === `/v1/projects/${PROJECT_ID}/tickets`)
+            return [200, list(url.searchParams.get("stage_id") === "open" ? [fresh] : [])];
+          if (path === `/v1/projects/${PROJECT_ID}/read-state`)
+            return [
+              200,
+              list(
+                url.searchParams.get("stage_id") === "open"
+                  ? [
+                      {
+                        ticket_id: TICKET_ID,
+                        last_position: replacementPosition,
+                        seen_position: serverSeen,
+                        unread: serverSeen === null || serverSeen < replacementPosition,
+                      },
+                    ]
+                  : [],
+              ),
+            ];
+          if (path === ticketPath) return [200, fresh];
+          if (path === `${ticketPath}/events`)
+            return [200, list(events.slice(0, replacementPosition + 1))];
+          if (path === `${ticketPath}/seen` && (body as { incarnation?: string }).incarnation)
+            return new Promise<Reply>((resolve) => {
+              finishAck = resolve;
+              ackPosition = (body as { position: number }).position;
+            });
+        }
         if (path === `${ticketPath}/pull-requests`)
           return [200, { object: "list", data: [{ url: pullRequest }], next_cursor: null }];
         if (path === `${ticketPath}/pull-requests/status`) {
@@ -2860,7 +2901,7 @@ describe("Factory ticket board levels", () => {
         return undefined;
       },
     });
-    renderHome(true);
+    const client = renderHome(true, "/projects/Payments", { push: true });
     expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
       "Unread",
     );
@@ -2888,6 +2929,70 @@ describe("Factory ticket board levels", () => {
     ]);
     // Reading it clears its card's unread dot.
     const lane = screen.getByRole("region", { name: "Open" });
+    await waitFor(() =>
+      expect(
+        within(lane).getByRole("link", { name: /Fix the login redirect/ }),
+      ).not.toHaveTextContent("Unread"),
+    );
+    // A delayed acknowledgement for a replaced import must leave its unread dot intact.
+    replacement = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: [...factoryKeys.board(PROJECT_ID), "lane"] });
+    });
+    await waitFor(() =>
+      expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
+        "Unread",
+      ),
+    );
+    act(() =>
+      emitFrame({
+        type: "ticket_activity",
+        project_id: PROJECT_ID,
+        ticket_id: TICKET_ID,
+        position: 0,
+        incarnation: "shown-import",
+      }),
+    );
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "POST",
+        path: `${ticketPath}/seen`,
+        body: { position: 0, incarnation: "shown-import" },
+      }),
+    );
+    await waitFor(() => expect(ackPosition).toBe(0));
+    await act(async () => finishAck([200, { ticket_id: TICKET_ID, seen_position: null }]));
+    expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
+      "Unread",
+    );
+    // Cache eviction must not discard the live watch's token or reject a valid acknowledgement.
+    client.removeQueries({
+      queryKey: [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "incarnation"],
+      exact: true,
+    });
+    // New rendered activity reuses the retained token after the cache entry is gone.
+    replacementPosition = 1;
+    act(() =>
+      emitFrame({
+        type: "ticket_activity",
+        project_id: PROJECT_ID,
+        ticket_id: TICKET_ID,
+        position: 1,
+        incarnation: "shown-import",
+      }),
+    );
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "POST",
+        path: `${ticketPath}/seen`,
+        body: { position: 1, incarnation: "shown-import" },
+      }),
+    );
+    await waitFor(() => expect(ackPosition).toBe(1));
+    // An accepted import read still clears the dot if its reply arrives after panel close.
+    fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+    serverSeen = 1;
+    await act(async () => finishAck([200, { ticket_id: TICKET_ID, seen_position: 1 }]));
     await waitFor(() =>
       expect(
         within(lane).getByRole("link", { name: /Fix the login redirect/ }),

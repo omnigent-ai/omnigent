@@ -164,7 +164,7 @@ export function FactoryTicketActivity({
   const recordAdjustment = useCallback((scroller: HTMLElement) => {
     programmaticScroll.current = { scroller, top: scroller.scrollTop };
   }, []);
-  useMarkSeen(projectId, ticketId, entries.at(-1)?.position);
+  useMarkSeen(projectId, ticketId, entries.at(-1)?.position, query.incarnation);
   const keepPlace = useKeepPlaceWhenEarlierLoads(
     listRef,
     entries[0]?.position,
@@ -457,13 +457,27 @@ function ActivityPageLoader({
 }
 
 /** Mark only the rendered boundary read; a partial legacy page keeps the unread dot. */
-function useMarkSeen(projectId: string, ticketId: string, lastPosition: number | undefined) {
+function useMarkSeen(
+  projectId: string,
+  ticketId: string,
+  lastPosition: number | undefined,
+  incarnation: string | undefined,
+) {
   const queryClient = useQueryClient();
+  const currentIncarnation = useRef(incarnation);
+  currentIncarnation.current = incarnation;
   useEffect(() => {
     if (lastPosition === undefined) return;
+    let active = true;
     const laneKey = [...factoryKeys.board(projectId), "lane"];
-    markTicketSeen(projectId, ticketId, lastPosition)
+    markTicketSeen(projectId, ticketId, lastPosition, incarnation)
       .then(async ({ seen_position }) => {
+        if (seen_position === null || currentIncarnation.current !== incarnation) return;
+        if (incarnation !== undefined && !active) {
+          // Read back authoritative state instead of applying a previous import's reply.
+          await queryClient.invalidateQueries({ queryKey: laneKey });
+          return;
+        }
         // A stale lane response must not restore a marker the server acknowledged.
         const interrupted = queryClient
           .getQueryCache()
@@ -518,5 +532,8 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
       })
       // A read marker that doesn't stick leaves the dot; the ticket still reads fine.
       .catch(() => undefined);
-  }, [projectId, ticketId, lastPosition, queryClient]);
+    return () => {
+      active = false;
+    };
+  }, [projectId, ticketId, lastPosition, incarnation, queryClient]);
 }

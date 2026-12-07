@@ -264,6 +264,10 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri
         await call("PATCH", ticket, add_labels=[label], user=_token_only(ALICE), status=403)
         assert label in (await call("PATCH", ticket, add_labels=[label]))["labels"]
     await call("POST", ticket + "/seen", position=0)
+    assert await call("POST", ticket + "/seen", position=0, incarnation="stale-import") == {
+        "ticket_id": ticket[1:],
+        "seen_position": None,
+    }
     await call("POST", ticket + "/seen", user=_from_agent(db_uri, ALICE), position=0, status=403)
     board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
     await call("GET", ticket, status=404)

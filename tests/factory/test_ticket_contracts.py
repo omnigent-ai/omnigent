@@ -968,6 +968,23 @@ def test_external_reference_round_trip_and_lifetime(
         for row in inbox.read_state(factory, owner)["data"]
         if row["ticket_id"] == recreated["id"]
     )["unread"]
+    # A delayed acknowledgement must name the activity lifetime it actually displayed.
+    before_ack = factory.seen.get(ALICE, owner.project.id).seen.copy()
+    ignored = inbox.mark_seen(factory, owner, recreated["id"], 2, incarnation=incarnation)
+    assert ignored == {"ticket_id": recreated["id"], "seen_position": None}
+    assert factory.seen.get(ALICE, owner.project.id).seen == before_ack
+    assert next(
+        row
+        for row in inbox.read_state(factory, owner)["data"]
+        if row["ticket_id"] == recreated["id"]
+    )["unread"]
+    # Older clients omit the lifetime and deliberately retain their existing semantics.
+    assert inbox.mark_seen(factory, owner, recreated["id"], 2)["seen_position"] == 0
+    assert not next(
+        row
+        for row in inbox.read_state(factory, owner)["data"]
+        if row["ticket_id"] == recreated["id"]
+    )["unread"]
     assert factory.tickets.ticket_sessions(owner.project.id, recreated["id"]).items == []
     assert (
         factory.tickets.list_events_of_kind(owner.project.id, recreated["id"], "output").items
@@ -1001,7 +1018,7 @@ def test_external_reference_round_trip_and_lifetime(
     assert next(
         row for row in inbox.read_state(factory, owner)["data"] if row["ticket_id"] == current.id
     )["unread"]
-    inbox.mark_seen(factory, owner, current.id, 2)
+    inbox.mark_seen(factory, owner, current.id, 2, incarnation=current_incarnation)
     assert not next(
         row for row in inbox.read_state(factory, owner)["data"] if row["ticket_id"] == current.id
     )["unread"]

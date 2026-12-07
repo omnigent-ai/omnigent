@@ -154,6 +154,7 @@ class SeenMark(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     position: int = Field(ge=0, le=2**31 - 1)
+    incarnation: Id | None = None
 
 
 class SessionLink(BaseModel):
@@ -542,7 +543,14 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         request: Request, ticket_id: TicketId, body: SeenMark, caller: person
     ) -> dict[str, Any]:
         """Record that the caller, in person, has read a ticket up to ``position``."""
-        return await run(request, caller, inbox.mark_seen, ticket_id, body.position)
+        return await run(
+            request,
+            caller,
+            inbox.mark_seen,
+            ticket_id,
+            body.position,
+            incarnation=body.incarnation,
+        )
 
     @router.get("/projects/{project_id}/read-state")
     async def read_state(
