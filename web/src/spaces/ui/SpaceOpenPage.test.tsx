@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SpaceApiError, getSpace, getSpaceContent, getSpaceShelf } from "@/spaces/api/spaceApi";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
+import { resetSpaceRailRequests, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { SpaceOpenPage } from "./SpaceOpenPage";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceSessionModule from "@/spaces/host/spaceSession";
@@ -39,7 +40,10 @@ function StateProbe() {
   );
 }
 
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  resetSpaceRailRequests();
+});
 
 describe("a space's link", () => {
   it("starts loading the space's content before the session opens", async () => {
@@ -109,6 +113,37 @@ describe("a space's link", () => {
     );
 
     expect(await screen.findByLabelText("keep sidebar")).toHaveTextContent("false");
+  });
+
+  it("shows the opening screen for a link opened fresh", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen).mockResolvedValue(undefined);
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+    await waitFor(() =>
+      expect(useSpaceRailRequest.getState().opening).toMatchObject({
+        spaceId: "board",
+        name: "Launch board",
+      }),
+    );
+  });
+
+  it("shows no opening screen for a space opened from inside Omnigent", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen).mockResolvedValue(undefined);
+    renderWithSpaces(<SpaceOpenPage />, {
+      path: { pathname: "/space/board", state: { keepSidebar: true } },
+      route: "/space/:spaceId",
+    });
+    await waitFor(() => expect(openSpaceFullScreen).toHaveBeenCalled());
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
+  });
+
+  it("ends the opening screen when the space can't be opened", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen).mockRejectedValue(new Error("Could not link the space."));
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+    expect(await screen.findByText("Could not link the space.")).toBeInTheDocument();
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
   });
 
   it("keeps the sidebar open for a pinned row", async () => {

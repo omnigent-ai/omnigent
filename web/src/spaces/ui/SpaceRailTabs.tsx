@@ -17,6 +17,7 @@ import { isTempConvId } from "@/lib/tempConversationId";
 import {
   SPACE_FULL_SCREEN_PARAM,
   clearSpaceRailRequest,
+  endSpaceOpening,
   spaceCount,
   noteSpaceFullScreenUnavailable,
   requestSpaceRailTab,
@@ -557,6 +558,9 @@ export function useSpaceRailTabState(
       : showing && onTab && (!requested.maximize || attemptsRef.current.maximized);
     if (attemptsRef.current.count >= MAX_SHOW_ATTEMPTS) {
       clearSpaceRailRequest();
+      // The space never came up here, so the opening screen (if one is showing) gives way.
+      const requestedSpace = spaceIdFromRailKey(requested.key);
+      if (requestedSpace !== null) endSpaceOpening(requestedSpace);
       return undefined;
     }
     if (shown) {
@@ -662,6 +666,7 @@ export function useSpaceRailTabState(
         })
         .catch(() => {
           if (useSpaceRailRequest.getState().requested === request) clearSpaceRailRequest();
+          endSpaceOpening(urlSpace);
           if (navigationRef.current === marker)
             toast.error("This space can't be shown in this session");
         });

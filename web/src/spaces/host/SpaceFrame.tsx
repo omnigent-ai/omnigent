@@ -33,6 +33,7 @@ import { randomUUID } from "@/lib/randomUUID";
 import { useNavigate, useRebasePath } from "@/lib/routing";
 import {
   noteSpaceFrameConnected,
+  noteSpaceStartFailed,
   requestSpaceCreateSessionMenu,
   type SpacePromptReview,
   spaceFillsScreen,
@@ -1046,11 +1047,14 @@ export function SpaceFrame({
         });
   }, [HostFrame, mount, preview]);
 
-  // A document whose hello never arrives within the connect budget: its SDK did not connect.
+  // A document whose hello never arrives within the connect budget: its SDK did not connect. The
+  // space then never shows, so an opening screen waiting on it gives way (see `beginSpaceOpening`).
   useEffect(() => {
     if (preview) return undefined;
     const timer = window.setTimeout(() => {
-      if (!handshakeDoneRef.current) reportFrameError("connect_timeout");
+      if (handshakeDoneRef.current) return;
+      reportFrameError("connect_timeout");
+      noteSpaceStartFailed(latestRef.current.app.id);
     }, SPACE_LIMITS.connectTimeoutMs);
     return () => window.clearTimeout(timer);
   }, [mount, preview, reportFrameError]);

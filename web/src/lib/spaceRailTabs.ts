@@ -52,6 +52,21 @@ interface SpaceRailState {
    * after the move to the new session's page and before the session shows the space itself.
    */
   handoffCover: string | null;
+  /**
+   * A space opened from a link in this tab, until its frame connects beside the session or the
+   * open fails. Until then the page shows the opening screen, not the session it moves to.
+   */
+  opening: SpaceOpening | null;
+}
+
+/** A space whose link was opened in this tab; see `opening`. */
+export interface SpaceOpening {
+  spaceId: string;
+  /** The space's name, once it is known. */
+  name: string | null;
+  /** The space's frame connections and failed starts when the open began. */
+  connections: number;
+  failures: number;
 }
 
 /** A message space code wrote for a new session, and the space it came from. */
@@ -76,6 +91,7 @@ export const useSpaceRailRequest = create<SpaceRailState>(() => ({
   failedStarts: {},
   fullScreenUnavailable: null,
   handoffCover: null,
+  opening: null,
 }));
 
 /**
@@ -248,6 +264,36 @@ export function noteSpaceHandoffCover(conversationId: string | null): void {
   useSpaceRailRequest.setState({ handoffCover: conversationId });
 }
 
+/**
+ * Starts the opening screen for a space whose link was opened in this tab. The frame counts
+ * taken now are the baseline a connection after this point is measured from.
+ */
+export function beginSpaceOpening(spaceId: string, name: string | null): void {
+  const state = useSpaceRailRequest.getState();
+  if (state.opening?.spaceId === spaceId) {
+    if (name !== null && state.opening.name !== name)
+      useSpaceRailRequest.setState({ opening: { ...state.opening, name } });
+    return;
+  }
+  useSpaceRailRequest.setState({
+    opening: {
+      spaceId,
+      name,
+      connections: spaceCount(state.frameConnections, spaceId),
+      failures: spaceCount(state.failedStarts, spaceId),
+    },
+    // A "can't show it" mark left by an earlier visit would end this open at once.
+    ...(state.fullScreenUnavailable?.spaceId === spaceId ? { fullScreenUnavailable: null } : {}),
+  });
+}
+
+/** Ends the opening screen, for `spaceId` only when given; a no-op for any other space. */
+export function endSpaceOpening(spaceId?: string): void {
+  const opening = useSpaceRailRequest.getState().opening;
+  if (opening === null || (spaceId !== undefined && opening.spaceId !== spaceId)) return;
+  useSpaceRailRequest.setState({ opening: null });
+}
+
 export function clearSpaceRailRequest(): void {
   useSpaceRailRequest.setState({ requested: null });
 }
@@ -267,5 +313,6 @@ export function resetSpaceRailRequests(): void {
     failedStarts: {},
     fullScreenUnavailable: null,
     handoffCover: null,
+    opening: null,
   });
 }
