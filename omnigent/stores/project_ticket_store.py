@@ -1611,7 +1611,10 @@ class ProjectTicketStore:
     ) -> tuple[builtins.list[tuple[str, int]], bool]:
         """The label keys the project's tickets use, by key, each with how many distinct values
         it has on unfinished tickets: the lanes grouping by it makes. At most *limit* of the
-        most used keys, and whether more exist."""
+        most used keys, and whether more exist.
+
+        Not in production yet: the production data store can't serve this aggregate cheaply,
+        so expect to add a production version of this listing later."""
         tickets: Counter[str] = Counter()
         values: dict[str, set[str]] = {}
         with self._session("list_ticket_label_keys") as session:

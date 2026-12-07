@@ -471,7 +471,10 @@ export interface TicketLabelKey {
   value_count: number;
 }
 
-/** The label keys the project's tickets use, by key; the most used 200 when there are more. */
+/**
+ * The label keys the project's tickets use, by key; the most used 200 when there are more.
+ * Not in production yet: expect to add the server's listing to the production store later.
+ */
 export function listTicketLabelKeys(projectId: string) {
   return request<{ data: TicketLabelKey[]; has_more: boolean }>(`${path(projectId)}/label-keys`);
 }
