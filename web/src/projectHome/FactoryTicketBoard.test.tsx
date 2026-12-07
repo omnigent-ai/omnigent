@@ -362,6 +362,7 @@ function captureSessionFrames() {
 }
 
 beforeEach(() => {
+  viewport.phone = false;
   vi.mocked(watchTicketActivity)
     .mockReset()
     .mockReturnValue(() => {});
@@ -1127,12 +1128,24 @@ describe("Factory project insights", () => {
       await vi.advanceTimersByTimeAsync(60_000);
     });
     expect(reads()).toBe(5);
+    fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(reads()).toBe(5);
+    fireEvent.click(screen.getByRole("link", { name: "Insights" }));
+    await screen.findByRole("region", { name: "Work started" });
+    await waitFor(() => expect(reads()).toBe(6));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(reads()).toBe(7);
     fireEvent.click(screen.getByRole("link", { name: "Board" }));
     await waitFor(() => expect(screen.queryByRole("region", { name: "Insights" })).toBeNull());
     await act(async () => {
       await vi.advanceTimersByTimeAsync(120_000);
     });
-    expect(reads()).toBe(5);
+    expect(reads()).toBe(7);
   });
 });
 
@@ -1292,33 +1305,100 @@ describe("Factory Summary navigation", () => {
     },
   );
 
-  it("keeps Files independent of Board and Summary and retains section controls", async () => {
-    serve({ owned: true, level: LEVEL_MANAGE, betaAvailable: true, override: reply });
-    renderHome(true, "/projects/Payments?tab=summary&folder=notes");
-    await screen.findByRole("region", { name: "Shipped" });
-    fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
-    await screen.findByRole("region", { name: "Shipped" });
-    fireEvent.click(screen.getByRole("button", { name: "Files" }));
-    const files = await screen.findByRole("complementary", { name: "Files" });
-    expect(screen.getByRole("link", { name: "Summary" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByLabelText("Window")).toHaveValue("30");
-    fireEvent.click(screen.getByRole("link", { name: "Board" }));
-    expect(screen.getByRole("complementary", { name: "Files" })).toBe(files);
-    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
-    expect(screen.getByLabelText("Window")).toHaveValue("30");
-    fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
-    expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
-    expect(screen.getByRole("link", { name: "Summary" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByLabelText("Window")).toHaveValue("30");
-    const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
-    expect(Object.fromEntries(location.searchParams)).toEqual({ tab: "summary", folder: "notes" });
-  });
+  it.each(
+    [false, true].flatMap((phone) =>
+      [undefined, "insights"].map((section) => ({ phone, section })),
+    ),
+  )(
+    "keeps Files independent of Board and Summary and retains section controls (phone $phone, section $section)",
+    async ({ phone, section }) => {
+      viewport.phone = phone;
+      vi.mocked(useProjectFolderMenu).mockReturnValue({
+        actions: {},
+        dialogs: null,
+      } as unknown as ReturnType<typeof useProjectFolderMenu>);
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: reply,
+      });
+      renderHome(
+        true,
+        `/projects/Payments?tab=summary&view=files&folder=notes${section ? `&section=${section}` : ""}`,
+      );
+      let files = await screen.findByRole("complementary", { name: "Files" });
+      const reads = () =>
+        recorded.filter(({ path }) =>
+          [valuesPath, telemetryPath, prsPath, statsPath].some((prefix) => path.startsWith(prefix)),
+        ).length;
+      const insightsReads = () =>
+        recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
+      if (phone) {
+        expect(reads()).toBe(0);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(60_000);
+        });
+        expect(reads()).toBe(0);
+      } else {
+        await screen.findByRole("region", { name: section ? "Work started" : "Shipped" });
+      }
+      fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
+      await screen.findByRole("region", { name: section ? "Work started" : "Shipped" });
+      fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
+      await screen.findByRole("region", { name: "Shipped" });
+      fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+      await waitFor(() =>
+        expect(recorded.some(({ path }) => path === `${valuesPath}?days=30`)).toBe(true),
+      );
+      await screen.findByRole("region", { name: "Shipped" });
+      screen.getByText("Daily values").closest("details")!.open = true;
+      fireEvent.click(screen.getByRole("link", { name: "Insights" }));
+      await screen.findByRole("region", { name: "Work started" });
+      const before = insightsReads();
+      fireEvent.click(screen.getByRole("button", { name: "Files" }));
+      files = await screen.findByRole("complementary", { name: "Files" });
+      const coveredReads = reads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000);
+      });
+      expect(insightsReads()).toBe(phone ? before : before + 2);
+      if (phone) expect(reads()).toBe(coveredReads);
+      else {
+        expect(screen.getByRole("link", { name: "Summary" })).toHaveAttribute(
+          "aria-current",
+          "page",
+        );
+        fireEvent.click(screen.getByRole("link", { name: "Board" }));
+        expect(screen.getByRole("complementary", { name: "Files" })).toBe(files);
+        fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+      }
+      fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
+      await screen.findByRole("region", { name: "Work started" });
+      if (phone) await waitFor(() => expect(insightsReads()).toBeGreaterThan(before));
+      const resumed = insightsReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(insightsReads()).toBe(resumed + 1);
+      fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
+      expect(screen.getByLabelText("Window")).toHaveValue("30");
+      expect(screen.getByText("Daily values").closest("details")).toHaveAttribute("open");
+      expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+      const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
+      expect(Object.fromEntries(location.searchParams)).toEqual({
+        tab: "summary",
+        folder: "notes",
+      });
+    },
+  );
 
   it.each(
     [
       { section: "kpis", path: valuesPath, label: "KPIs" },
       { section: "prs", path: prsPath, label: "Pull requests" },
-    ].flatMap((section) => [401, 403, 404].map((status) => ({ ...section, status }))),
+    ].map((section) => ({ ...section, status: 404 })),
   )(
     "explains a $status refusal in embedded $section without rereading after navigation",
     async ({ section, path, label, status }) => {

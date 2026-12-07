@@ -188,6 +188,7 @@ function FactoryProjectHome({
     searchParams.get("tab") === "summary" &&
     ticketId === null &&
     !composerOpen;
+  const mainAreaVisible = !expanded && !(phone && (ticketId !== null || filesOpen));
   function viewHref(summary: boolean) {
     const next = new URLSearchParams(searchParams);
     if (summary) next.set("tab", "summary");
@@ -310,11 +311,8 @@ function FactoryProjectHome({
   return (
     <div className="flex min-h-0 min-w-0 flex-1">
       <div
-        hidden={expanded || (phone && (ticketId !== null || filesOpen))}
-        className={cn(
-          "relative min-h-0 min-w-0 flex-1",
-          expanded || (phone && (ticketId !== null || filesOpen)) ? "hidden" : "flex",
-        )}
+        hidden={!mainAreaVisible}
+        className={cn("relative min-h-0 min-w-0 flex-1", mainAreaVisible ? "flex" : "hidden")}
       >
         <TicketCardRelationsProvider>
           <FactoryNewTicketDialog projectId={projectId}>
@@ -365,7 +363,7 @@ function FactoryProjectHome({
                     key={projectId}
                     projectId={projectId}
                     permissionLevel={level}
-                    active={summaryOpen}
+                    active={summaryOpen && mainAreaVisible}
                   />
                 ) : null
               }

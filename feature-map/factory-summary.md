@@ -11,7 +11,8 @@ above it on narrow layouts.
   direct links and keep the KPI window and expanded daily values when switching.
   Files opens and closes independently of the selected Board / Summary tab.
 - `lazy-reads`: Only the selected Summary section starts reads; hidden insights
-  stop polling. Factory and beta availability still gate the entire view.
+  stop polling. Files covering Summary on a phone also pauses its reads without
+  losing section controls. Factory and beta availability still gate the entire view.
 - `kpis`: Seven or thirty completed UTC days, daily details, target comparisons,
   refresh, partial results and unavailable or unreadable definitions.
 - `insights`: Seven days including today in UTC, collected event counts, partial
