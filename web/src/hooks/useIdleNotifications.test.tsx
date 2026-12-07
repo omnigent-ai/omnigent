@@ -790,6 +790,69 @@ describe("useIdleNotifications background-work hold", () => {
   });
 });
 
+describe("useIdleNotifications launch hand-over", () => {
+  function launching(status: Conversation["status"], startup?: string): Conversation {
+    return { ...conv("a", status), labels: startup ? { "omnigent.startup": startup } : {} };
+  }
+
+  it("stays quiet while a launch hands over its queued input, then notifies when that turn ends", async () => {
+    setConversations([launching("running", "pending")]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    // Another server replica lists the sandbox idle until the agent starts the input.
+    setConversations([launching("idle", "ready")]);
+    rerender();
+    await settle();
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+
+    setConversations([launching("running")]);
+    rerender();
+    setConversations([launching("idle")]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it("notifies a held launch turn-end once the startup label clears", async () => {
+    setConversations([launching("running", "pending")]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([launching("idle", "ready")]);
+    rerender();
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+
+    setConversations([launching("idle")]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["a launch without a queued input is ready", launching("idle")],
+    ["a launch fails handing over its input", launching("failed", "ready")],
+  ])("notifies when %s", async (_, ended) => {
+    setConversations([launching("running", "pending")]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([ended]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it("holds one turn-end per startup label, so a label a failed input keeps can't silence later turns", async () => {
+    setConversations([launching("running", "pending")]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([launching("idle", "ready")]);
+    rerender();
+    setConversations([launching("running", "ready")]);
+    rerender();
+    setConversations([launching("idle", "ready")]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+});
+
 describe("useIdleNotifications offline-runner suppression", () => {
   it("does NOT notify a transition on a session whose runner is offline (stale reconciliation)", async () => {
     // A dead-runner session flipping running -> failed is the server

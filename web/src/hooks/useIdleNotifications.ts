@@ -81,6 +81,12 @@ const ELICITATION_BODY = "Agent is asking for your input.";
 // fire a notification per step.
 const IDLE_SETTLE_MS = 10_000;
 
+/** Whether a managed launch is still handing over its queued first input. */
+function isHandingOverLaunch(row: Conversation): boolean {
+  const startup = row.labels?.["omnigent.startup"];
+  return startup === "pending" || startup === "ready";
+}
+
 /**
  * Attach a one-shot listener that requests notification permission on the
  * first user gesture, then removes itself. Only prompts when the grant is
@@ -165,8 +171,9 @@ export function useIdleNotifications(activeConversationId?: string): void {
   // Each session's own last observed mute, kept after a row leaves the list so a
   // preview still loading for a muted session stays silent. Project mutes are read live.
   const mutedSessions = useRef<Set<string>>(new Set());
-  // Turn-ends held while the session's background work runs, each with its time and
-  // whether it was already read when held; scheduled like a fresh turn-end once that work ends.
+  // Turn-ends held while the session's background work runs or its launch hands over its
+  // input, each with its time and whether it was already read when held; scheduled like
+  // a fresh turn-end once the hold ends.
   const heldTurnEnds = useRef<Map<string, { updatedAt: number; seenWhenHeld: boolean }>>(new Map());
   const holdTurnEnd = (row: Conversation) => {
     heldTurnEnds.current.set(row.id, {
@@ -174,6 +181,13 @@ export function useIdleNotifications(activeConversationId?: string): void {
       seenWhenHeld: hasSeenSince(row.id, row.updated_at),
     });
   };
+  // Sessions that resumed after a launch hold, so a startup label a failed input
+  // leaves behind can't hold their later turn-ends too. Reset once the label clears.
+  const launchHoldsSpent = useRef<Set<string>>(new Set());
+  // A launch going idle before its queued input starts isn't a finished turn.
+  const isTurnEndHeld = (row: Conversation) =>
+    isHeldForBackgroundWork(row) ||
+    (row.status !== "failed" && isHandingOverLaunch(row) && !launchHoldsSpent.current.has(row.id));
 
   useLazyPermissionRequest();
 
@@ -261,7 +275,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
         // Background work started during the settle window or the preview fetch:
         // wait for it too.
         const heldNow = () => {
-          if (!isHeldForBackgroundWork(latestRow())) return false;
+          if (!isTurnEndHeld(latestRow())) return false;
           holdTurnEnd(latestRow());
           return true;
         };
@@ -283,12 +297,16 @@ export function useIdleNotifications(activeConversationId?: string): void {
 
   // Drop held turn-ends whose session resumed, left the list, was read, or is muted
   // or offline (an offline runner's background flag reads false); deliver the
-  // rest once their background work ends.
+  // rest once their hold ends.
   const settleHeldTurnEnds = () => {
     const conversations = latestConversations.current;
     if (conversations === null) return;
     const rows = new Map(conversations.map((conversation) => [conversation.id, conversation]));
     const viewedId = windowFocusedRef.current ? activeIdRef.current : undefined;
+    for (const id of launchHoldsSpent.current) {
+      const row = rows.get(id);
+      if (row === undefined || !isHandingOverLaunch(row)) launchHoldsSpent.current.delete(id);
+    }
     for (const [id, held] of heldTurnEnds.current) {
       const row = rows.get(id);
       if (
@@ -302,7 +320,8 @@ export function useIdleNotifications(activeConversationId?: string): void {
         id === viewedId
       ) {
         heldTurnEnds.current.delete(id);
-      } else if (!isHeldForBackgroundWork(row)) {
+        if (row?.status === "running" && isHandingOverLaunch(row)) launchHoldsSpent.current.add(id);
+      } else if (!isTurnEndHeld(row)) {
         heldTurnEnds.current.delete(id);
         scheduleTurnEnd(row);
       }
@@ -446,7 +465,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
         // don't beep again for another finish (no new banner increments). This
         // is what collapses an async task's multiple turn-ends into one beep.
         if (notifiedSessions.current.has(id)) continue;
-        if (isHeldForBackgroundWork(conversation)) {
+        if (isTurnEndHeld(conversation)) {
           holdTurnEnd(conversation);
           continue;
         }
