@@ -21,7 +21,12 @@ from fastapi import Request
 from omnigent.db.db_models import current_workspace_id
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.background import background_scope
-from omnigent.factory.identity_sessions import role_host_id, start_identity_session
+from omnigent.factory.identity_sessions import (
+    HostDiscoveryPending,
+    role_host_id,
+    start_identity_session,
+    unplaced_native_role_session,
+)
 from omnigent.factory.identity_store import retired_identities
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
@@ -57,6 +62,7 @@ class FactoryRoleKeepalive:
     ) -> None:
         self.app, self.runtime, self.owner_scope = app, runtime, owner_scope
         self._wall_clock = time.time
+        self._host_cursors: OrderedDict[tuple[int, str, str], str] = OrderedDict()
         self._cursor: tuple[int, str] | None = None
         self._discover_next = False
         self._role_cursors: OrderedDict[tuple[int, str], str | None] = OrderedDict()
@@ -102,6 +108,24 @@ class FactoryRoleKeepalive:
                 self._trim(self._pending)
         self._wake()
 
+    def host_for_owner(self, owner_id: str, project_id: str) -> str | None:
+        """Continue the canonical owner walk without starting from a local tunnel list."""
+        key = (current_workspace_id(), owner_id, project_id)
+        with self._lock:
+            after = self._host_cursors.get(key)
+        selected = self.app.state.host_store.first_online_owned_host(owner_id, after=after)
+        with self._lock:
+            # A concurrent start or availability event may already have advanced/reset it.
+            if self._host_cursors.get(key) == after:
+                if selected.next_after is not None:
+                    self._host_cursors[key] = selected.next_after
+                    self._trim(self._host_cursors)
+                else:
+                    self._host_cursors.pop(key, None)
+        if selected.next_after is not None:
+            raise HostDiscoveryPending()
+        return selected.host.host_id if selected.host else None
+
     def owner_available(self, owner_id: str | None) -> None:
         """Queue a bounded owner-project walk, without borrowing a request's authority."""
         if not self.open():
@@ -110,6 +134,9 @@ class FactoryRoleKeepalive:
         if not self.runtime.authenticated and owner_id == RESERVED_USER_LOCAL:
             owner_id = None
         with self._lock:
+            for key in list(self._host_cursors):
+                if key[:2] == (workspace, owner_id or RESERVED_USER_LOCAL):
+                    self._host_cursors.pop(key, None)
             self._owner_wakes[(workspace, owner_id)] = None
             self._trim(self._owner_wakes)
             for key, state in self._retry.items():
@@ -253,15 +280,30 @@ class FactoryRoleKeepalive:
         for identity in page.items:
             if not self.open() or attempts >= STARTS_PER_PASS:
                 break
+            previous_role = self._role_cursors.get(key)
             self._role_cursors[key] = f"{identity.created_at}:{identity.id}"
             if identity.id in retired or (not ALL_ROLES and not identity.is_lead):
                 continue
             request = Request(
                 {"type": "http", "app": self.app, "headers": [], "method": "POST", "path": "/"}
             )
-            host_id = await asyncio.to_thread(role_host_id, request, project, identity)
+            try:
+                host_id = await asyncio.to_thread(role_host_id, request, project, identity)
+            except HostDiscoveryPending:
+                self._role_cursors[key] = previous_role
+                return
+            if host_id is None:
+                sandbox = identity.session_overrides.get("host_id") or project.config.get(
+                    "host_id"
+                )
+                if sandbox != "__sandbox__" and project.config.get("host_type") != "managed":
+                    self._state((*key, identity.id)).error = {
+                        "code": "factory_role_agent_required",
+                        "message": f"Connect a host to start the {identity.name}",
+                    }
+                continue
             # Background work cannot redirect a create to a different pod or create an unbound row.
-            if host_id is None or self.app.state.host_registry.get(host_id) is None:
+            if self.app.state.host_registry.get(host_id) is None:
                 continue
             host = self.app.state.host_registry.get(host_id)
             if (
@@ -294,7 +336,14 @@ class FactoryRoleKeepalive:
                 and not session.archived
                 and not is_session_closed(session.labels, session.title)
             )
-            if live and session is not None and session.id != crashed:
+            if (
+                live
+                and session is not None
+                and session.id != crashed
+                and not await asyncio.to_thread(
+                    unplaced_native_role_session, self.runtime, session
+                )
+            ):
                 state.error = None
                 state.ended = None
                 if time.time() - session.created_at >= 600:
@@ -318,13 +367,12 @@ class FactoryRoleKeepalive:
                 with self.owner_scope(project.user_id):
                     async with asyncio.timeout(START_SECONDS):
                         if live and session is not None and session.id == crashed:
-                            current = await asyncio.to_thread(store.get_conversation, session.id)
-                            if current is None or current.runner_id != session.runner_id:
+                            archived = await self.app.state.session_archive(
+                                request, project.user_id, session.id, expected_runner=session
+                            )
+                            if not archived:
                                 self._crashed.pop(state_key, None)
                                 continue
-                            await self.app.state.session_archive(
-                                request, project.user_id, session.id
-                            )
                         await start_identity_session(
                             request,
                             self.runtime,

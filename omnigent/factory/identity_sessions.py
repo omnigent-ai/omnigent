@@ -169,6 +169,27 @@ async def _adopt_role_session(
     return await _ready_role_session(factory, project_id, identity_id, started)
 
 
+class HostDiscoveryPending(OmnigentError):
+    """An owner-host scan needs another bounded pass before deciding placement."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Host discovery is still in progress; retry shortly", code=ErrorCode.RUNNER_UNAVAILABLE
+        )
+
+
+def unplaced_native_role_session(factory: FactoryRuntime, session: Conversation) -> bool:
+    """Recognize stranded built-in templates without changing intentional SDK sessions."""
+    if session.host_id is not None or session.runner_id is not None or not session.agent_id:
+        return False
+    agent = factory.agent_store.get(session.agent_id) if factory.agent_store else None
+    return bool(
+        agent
+        and agent.operator_authored
+        and agent.name in {native.agent_name for native in NATIVE_CODING_AGENTS}
+    )
+
+
 def role_host_id(request: Request, project: Any, identity: ProjectIdentity) -> str | None:
     """Use saved placement, then an ordinary connected host belonging to the owner."""
     saved = identity.session_overrides.get("host_id") or project.config.get("host_id")
@@ -177,8 +198,15 @@ def role_host_id(request: Request, project: Any, identity: ProjectIdentity) -> s
     if saved:
         return saved
     store = request.app.state.host_store
-    host = store.first_online_owned_host(project.user_id or RESERVED_USER_LOCAL) if store else None
-    return host.host_id if host else None
+    if store is None:
+        return None
+    keeper = request.app.state.factory.role_keepalive
+    if keeper is not None:
+        return keeper.host_for_owner(project.user_id or RESERVED_USER_LOCAL, project.id)
+    selected = store.first_online_owned_host(project.user_id or RESERVED_USER_LOCAL)
+    if selected.next_after is not None:
+        raise HostDiscoveryPending()
+    return selected.host.host_id if selected.host else None
 
 
 def default_project_agent(
@@ -353,13 +381,45 @@ async def _start_identity_session(
 
     snapshot = await asyncio.to_thread(check_existing_start)
 
-    host_id = await asyncio.to_thread(role_host_id, request, project, snapshot)
+    saved_host = snapshot.session_overrides.get("host_id") or project.config.get("host_id")
+    host_id = (
+        required_host_id
+        if required_host_id is not None and not saved_host
+        else await asyncio.to_thread(role_host_id, request, project, snapshot)
+    )
+    if host_id is not None and request.app.state.host_store is not None:
+        # Ownership precedes every readiness read, without imposing replica placement here.
+        from omnigent.server.routes._host_launch import resolve_host_owner
+
+        await asyncio.to_thread(
+            resolve_host_owner,
+            user_id=caller.user_id,
+            host_id=host_id,
+            host_store=request.app.state.host_store,
+        )
     if required_host_id is not None and (
         host_id != required_host_id or request.app.state.host_registry.get(host_id) is None
     ):
         raise WrongReplicaError(
             "The role host changed; retry on its owning replica", host_id=required_host_id
         )
+
+    existing = (
+        await asyncio.to_thread(factory._sessions.get_conversation, snapshot.active_session_id)
+        if factory._sessions is not None and snapshot.active_session_id
+        else None
+    )
+    if (
+        host_id is not None
+        and existing is not None
+        and not existing.archived
+        and await asyncio.to_thread(unplaced_native_role_session, factory, existing)
+    ):
+        archived = await request.app.state.session_archive(
+            request, caller.user_id, existing.id, expected_runner=existing
+        )
+        if not archived:
+            raise OmnigentError("The role's runner changed; retry", code=ErrorCode.CONFLICT)
 
     def settings_for(identity: ProjectIdentity) -> tuple[IdentityStart, Agent | None]:
         start, agent = factory.identity_session_settings(
@@ -373,6 +433,12 @@ async def _start_identity_session(
         fields = dict(start.fields)
         configured = fields.get("agent_id") or project.config.get("agent_id")
         if not configured:
+            sandbox = saved_host == "__sandbox__" or project.config.get("host_type") == "managed"
+            if host_id is None and not sandbox:
+                raise OmnigentError(
+                    f"Connect a host to start the {identity.name}",
+                    code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+                )
             agent = default_project_agent(request, factory, host_id)
             if agent is None:
                 raise OmnigentError(

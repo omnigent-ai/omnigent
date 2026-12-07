@@ -205,18 +205,19 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         keeper = factory_for(request, caller.project.user_id).role_keepalive
         unbound = [item for item in result["data"] if not item["active_session_id"]]
         host_store = request.app.state.host_store
-        has_host = (
-            bool(
-                await asyncio.to_thread(
-                    host_store.first_online_owned_host,
-                    caller.project.user_id or RESERVED_USER_LOCAL,
-                )
+        host_selection = (
+            await asyncio.to_thread(
+                host_store.first_online_owned_host,
+                caller.project.user_id or RESERVED_USER_LOCAL,
             )
             if unbound and caller.is_owner and host_store
-            else False
+            else None
+        )
+        host_absent = host_selection is None or (
+            host_selection.host is None and host_selection.next_after is None
         )
         for item in result["data"]:
-            if not item["active_session_id"]:
+            if caller.is_owner and not item["active_session_id"]:
                 from omnigent.factory.identity_store import identity_key
 
                 start_state: dict[str, Any] = (
@@ -229,7 +230,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                     item.get("session_overrides", {}).get("host_id")
                     or caller.project.config.get("host_id")
                 ) == "__sandbox__" or caller.project.config.get("host_type") == "managed"
-                if caller.is_owner and not has_host and not sandbox:
+                if host_absent and not sandbox:
                     start_state["error"] = {
                         "code": "factory_role_agent_required",
                         "message": f"Connect a host to start the {item['name']}",

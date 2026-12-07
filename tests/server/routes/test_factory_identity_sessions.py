@@ -4175,7 +4175,7 @@ async def test_first_run_team_keeps_role_sessions_alive(
     client_for: Any, db_uri: str, form: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A real first-run journey guards server-only recovery, authority and concurrent starts.
-    client = client_for("factory", seed_agents=False)
+    client = client_for("factory")
     app = client._transport.app
     factory = app.state.factory
     store = factory.conversation_store
@@ -4207,15 +4207,6 @@ async def test_first_run_team_keeps_role_sessions_alive(
             == "factory_role_agent_required"
         )
         assert store.list_conversations().data == []
-        factory.artifact_store.put(
-            f"{NATIVE_AGENT_ID}/bundle",
-            bundle_files(
-                {"config.yaml": _spec(CLAUDE_NATIVE_AGENT_NAME, "harness: claude-native")}
-            ),
-        )
-        factory.agent_store.create(
-            NATIVE_AGENT_ID, CLAUDE_NATIVE_AGENT_NAME, f"{NATIVE_AGENT_ID}/bundle"
-        )
         # Host protocol is the outside boundary; no daemon or model runs in this journey.
         host_id = _online_host(app, monkeypatch)
         # A second pod holds a later-sorting host; both must choose the first from storage.
@@ -4314,6 +4305,10 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "remote-host",
         "revoked-owner",
         "crash-backoff",
+        "crash-interleaving",
+        "host-scan",
+        "foreign-host",
+        "unplaced-native",
         "separate-plane",
         "sandbox-default",
         "archive-undo",
@@ -4361,7 +4356,7 @@ async def test_factory_role_keepalive_gates(
             assert bound and factory.conversation_store.get_conversation(bound).host_id == host_id
             return
         if gate != "remote-host":
-            _online_host(app, monkeypatch)
+            host_id = _online_host(app, monkeypatch)
         if gate == "factory-off":
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
         elif gate == "background-off":
@@ -4380,6 +4375,153 @@ async def test_factory_role_keepalive_gates(
                         account_generation="revoked",
                     )
                 )
+        if gate == "foreign-host":
+            # A foreign host must be rejected before its readiness can affect the response.
+            from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+            from tests.server.integration.test_sessions_permissions import _register_online_host
+
+            foreign_id = uuid.uuid4().hex
+            _register_online_host(app, foreign_id, BOB)
+            project = factory.project(pid)
+            factory._project_store.update(
+                pid,
+                user_id=ALICE,
+                config={"factory": project.config["factory"], "host_id": foreign_id},
+            )
+            errors = []
+            for ready in (False, True):
+                readiness = {native.harness: ready for native in NATIVE_CODING_AGENTS}
+                app.state.host_store.upsert_on_connect(
+                    foreign_id, f"{BOB}-laptop", BOB, configured_harnesses=readiness
+                )
+                app.state.host_registry.get(foreign_id).hello.configured_harnesses = readiness
+                response = await _start(client, pid, "orchestrator")
+                assert response.status_code == 403, response.text
+                errors.append(response.json())
+            assert errors[0] == errors[1]
+            assert not factory.conversation_store.list_conversations().data
+            return
+        if gate == "host-scan":
+            # Ineligible prefixes must consume bounded pages without pretending the walk is done.
+            from omnigent.db.db_models import SqlHost
+            from omnigent.db.utils import get_or_create_engine
+
+            for index in range(25):
+                app.state.host_store.upsert_on_connect(uuid.uuid4().hex, f"000-{index:03}", ALICE)
+            with get_or_create_engine(db_uri).begin() as connection:
+                connection.execute(
+                    sa.update(SqlHost).where(SqlHost.name.like("000-%")).values(status=2)
+                )
+            factory.wake_role_sessions(pid)
+            with recorded_statements(db_uri) as queries:
+                await keeper.run_pass()
+            assert not factory.conversation_store.list_conversations().data
+            team = await client.get(f"/v1/projects/{pid}/identities", headers=HEADERS)
+            assert all(not item["session_start"].get("error") for item in team.json()["data"])
+            # Exhausting a later page is evidence of absence, unlike an unfinished page.
+            host = app.state.host_store.get_host(host_id)
+            app.state.host_store.set_offline(host_id)
+            factory.wake_role_sessions(pid)
+            await keeper.run_pass()
+            absent = await client.get(f"/v1/projects/{pid}/identities", headers=HEADERS)
+            lead = next(item for item in absent.json()["data"] if item["id"] == "orchestrator")
+            assert lead["session_start"]["error"]["code"] == "factory_role_agent_required"
+            app.state.host_store.upsert_on_connect(host_id, host.name, ALICE)
+            factory.role_owner_available(ALICE)
+            # A second same-owner project must not consume this project's continuation.
+            other = await client.post(
+                "/v1/projects",
+                headers=HEADERS,
+                json={
+                    "name": "Other project",
+                    "config": {"agent_id": PROJECT_AGENT_ID, "workspace": "/work/other"},
+                },
+            )
+            other_id = other.json()["id"]
+            assert (
+                await client.put(
+                    f"/v1/projects/{other_id}/factory", headers=HEADERS, json={"enabled": True}
+                )
+            ).status_code == 200
+            from omnigent.factory.role_keepalive import FactoryRoleKeepalive
+
+            keeper.detach()
+            keeper = FactoryRoleKeepalive(app, factory, keeper.owner_scope)
+            factory.role_keepalive = keeper
+            keeper.attach(lambda: None)
+            for _ in range(12):
+                await keeper.run_pass()
+            assert all(
+                item.active_session_id
+                for project_id in (pid, other_id)
+                for item in factory.identities.list_identities(project_id).items
+            )
+            host_reads = [sql for sql in queries if "FROM hosts" in sql and "ORDER BY" in sql]
+            assert host_reads and all("LIMIT" in sql for sql in host_reads)
+            for sql in host_reads:
+                predicate = sql.split("WHERE", 1)[1].split("ORDER BY", 1)[0]
+                assert "status" not in predicate and "deleted_at" not in predicate
+            return
+        if gate == "unplaced-native":
+            # An old seeded-template binding must not strand the role when its host arrives.
+            store = factory.conversation_store
+            stranded = store.create_conversation(
+                project_id=pid,
+                agent_id=NATIVE_AGENT_ID,
+                labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+            )
+            app.state.permission_store.grant(ALICE, stranded.id, LEVEL_OWNER)
+            factory.identities.set_active_session(pid, LEAD_IDENTITY_UUID, stranded.id)
+            factory.wake_role_sessions(pid)
+            await keeper.run_pass()
+            replacement = factory.identities.get_identity(
+                pid, LEAD_IDENTITY_UUID
+            ).active_session_id
+            assert replacement and replacement != stranded.id
+            assert store.get_conversation(stranded.id).archived
+            assert store.get_conversation(replacement).host_id
+            return
+        if gate == "crash-interleaving":
+            # SQL-boundary recovery after the reconciler's read must win over archival.
+            from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+            from omnigent.db.utils import get_or_create_engine
+
+            store = factory.conversation_store
+            factory.wake_role_sessions(pid)
+            await keeper.run_pass()
+            original = factory.identities.get_identity(pid, _role).active_session_id
+            with get_or_create_engine(db_uri).begin() as connection:
+                connection.execute(
+                    sa.update(SqlConversation)
+                    .where(SqlConversation.id == original)
+                    .values(created_at=int(time.time()) - 601)
+                )
+            snapshot = store.get_conversation(original)
+            factory.role_session_ended(snapshot, crashed=True)
+            recovered_runner = uuid.uuid4().hex
+            injected = []
+
+            def recover(connection, _cursor, statement, *_args):
+                if not injected and "FROM session_permissions" in statement:
+                    injected.append(True)
+                    connection.execute(
+                        sa.update(SqlConversationMetadata)
+                        .where(SqlConversationMetadata.id == original)
+                        .values(runner_id=recovered_runner)
+                    )
+
+            engine = get_or_create_engine(db_uri)
+            sa.event.listen(engine, "before_cursor_execute", recover)
+            try:
+                factory.wake_role_sessions(pid)
+                await keeper.run_pass()
+            finally:
+                sa.event.remove(engine, "before_cursor_execute", recover)
+            assert injected
+            recovered = store.get_conversation(original)
+            assert recovered.runner_id == recovered_runner and not recovered.archived
+            assert factory.identities.get_identity(pid, _role).active_session_id == original
+            return
         if gate == "sandbox-default":
             project = factory.project(pid)
             factory._project_store.update(

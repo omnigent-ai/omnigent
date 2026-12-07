@@ -117,6 +117,14 @@ class Host:
     account_generation: str | None = None
 
 
+@dataclass(frozen=True)
+class OwnedHostSelection:
+    """One bounded discovery step; a continuation means the answer is still unknown."""
+
+    host: Host | None
+    next_after: str | None = None
+
+
 ManagedSandboxScanCursor = tuple[str, int, str]
 ManagedSandboxScanRow = tuple[int, Host]
 
@@ -897,24 +905,33 @@ class HostStore:
             if row.status == online_code and row.updated_at >= ref - HOST_LIVENESS_TTL_S
         }
 
-    def first_online_owned_host(self, user_id: str) -> Host | None:
-        """Choose one external host in durable owner/name order on every replica."""
+    def first_online_owned_host(
+        self, user_id: str, *, after: str | None = None
+    ) -> OwnedHostSelection:
+        """Inspect at most twenty candidates using the existing owner/name index.
+
+        Eligibility is checked after the indexed page, so an ineligible prefix
+        cannot turn LIMIT 1 into an unbounded scan. Callers retain next_after
+        across background passes and do not treat it as proof of absence.
+        """
         with self._session("select_role_host") as session:
-            row = session.execute(
-                select(SqlHost)
-                .where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    SqlHost.user_id == user_id,
-                    SqlHost.deleted_at.is_(None),
-                    SqlHost.token_hash.is_(None),
-                    SqlHost.sandbox_provider.is_(None),
-                    SqlHost.status == encode_host_status("online"),
-                    SqlHost.updated_at >= now_epoch() - HOST_LIVENESS_TTL_S,
-                )
-                .order_by(SqlHost.name)
-                .limit(1)
-            ).scalar_one_or_none()
-            return _row_to_host(row) if row is not None else None
+            query = select(SqlHost).where(
+                SqlHost.workspace_id == current_workspace_id(), SqlHost.user_id == user_id
+            )
+            if after is not None:
+                query = query.where(SqlHost.name > after)
+            rows = session.execute(query.order_by(SqlHost.name).limit(20)).scalars().all()
+            now = now_epoch()
+            for row in rows:
+                if (
+                    row.deleted_at is None
+                    and row.token_hash is None
+                    and row.sandbox_provider is None
+                    and row.status == encode_host_status("online")
+                    and row.updated_at >= now - HOST_LIVENESS_TTL_S
+                ):
+                    return OwnedHostSelection(_row_to_host(row))
+            return OwnedHostSelection(None, rows[-1].name if len(rows) == 20 else None)
 
     def list_hosts(self, user_id: str) -> list[Host]:
         """

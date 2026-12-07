@@ -960,16 +960,23 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
         assert single.status_code == 200, single.text
         listing = await client.get(_url(project_id), headers=headers)
         assert listing.status_code == 200, listing.text
+        listed = next(item for item in listing.json()["data"] if item["id"] == owner_view["id"])
+        if turn_user == ALICE:
+            assert listed.pop("session_start") == {
+                "state": "waiting",
+                "error": {
+                    "code": "factory_role_agent_required",
+                    "message": "Connect a host to start the Helper",
+                },
+            }
+        else:
+            assert "session_start" not in listed
         _as(db_uri, session, turn_user)
         failed, page = await _call(client, session, "identity_list")
         assert not failed, page
         return [
             single.json(),
-            *(
-                item
-                for item in (*listing.json()["data"], *page["data"])
-                if item["id"] == owner_view["id"]
-            ),
+            *(item for item in (listed, *page["data"]) if item["id"] == owner_view["id"]),
         ]
 
     for shown in await views(AS_ALICE, ALICE) + await views(_from_agent(db_uri, ALICE), ALICE):
