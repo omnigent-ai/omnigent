@@ -16,6 +16,7 @@ import {
   listFactoryMergedPrs,
   rebuildFactoryMergedPrs,
   type FactoryMergedPrPage,
+  type FactoryPrBuild,
 } from "@/lib/factoryApi";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { ApiError } from "@/lib/sessionsApi";
@@ -51,6 +52,7 @@ export function FactoryProjectPrMetrics({
   permissionLevel: number;
 }) {
   const [open, setOpen] = useState(false);
+  const [build, setBuild] = useState<FactoryPrBuild | null>(null);
   const client = useQueryClient();
   const mergedKey = factoryKeys.mergedPrs(projectId);
   const merged = useInfiniteQuery({
@@ -78,6 +80,7 @@ export function FactoryProjectPrMetrics({
   const rebuild = useMutation({
     mutationFn: () => rebuildFactoryMergedPrs(projectId),
     onMutate: () => client.cancelQueries({ queryKey: mergedKey, exact: true }),
+    onSuccess: setBuild,
     // Recheck an interrupted marker without delaying publication of a refusal.
     onSettled: () => {
       void client.resetQueries({ queryKey: mergedKey, exact: true });
@@ -95,18 +98,102 @@ export function FactoryProjectPrMetrics({
     merged.error.status === 400 &&
     merged.error.code === "invalid_input";
   const consistent = !cursorRefused && sameSnapshot(pages);
+  const notBuilt =
+    !merged.isFetchNextPageError &&
+    merged.error instanceof ApiError &&
+    merged.error.status === 409 &&
+    merged.error.code === "conflict";
+  const building = build?.building === true || pages[0]?.refresh?.building === true;
   // Never expose a mixed snapshot's rows or its continuation cursor.
-  const prs = consistent
-    ? [...new Map(pages.flatMap((page) => page.items).map((pr) => [pr.url, pr])).values()].filter(
-        (pr) => parseHttpUrl(pr.url) !== null,
-      )
-    : [];
+  const prs =
+    consistent && !notBuilt
+      ? [
+          ...new Map(pages.flatMap((page) => page.items).map((pr) => [pr.url, pr])).values(),
+        ].flatMap((pr) => {
+          const parsed = parseHttpUrl(pr.url);
+          return parsed ? [{ pr, parsed }] : [];
+        })
+      : [];
   const commits = [
     ...new Map(
       (stats.data?.pages ?? []).flatMap((page) => page.items).map((row) => [row.sha, row]),
     ).values(),
   ];
   const changed = cursorRefused || (pages.length > 1 && !consistent);
+  function rebuildLabel() {
+    if (rebuild.isPending) return "Rebuilding…";
+    return building ? "Continue rebuild" : "Rebuild PR list";
+  }
+  function renderPrList() {
+    if (rebuild.isPending) return <p role="status">Rebuilding the recorded PR list…</p>;
+    if (merged.isPending) return <p role="status">Loading recorded PRs…</p>;
+    if (notBuilt) {
+      return <p role="status">No PR list has been calculated yet. An Editor can rebuild it.</p>;
+    }
+    if (!consistent && pages.length > 0) {
+      return (
+        <div role="status" className="text-sm">
+          {changed
+            ? "The recorded PR list changed while loading. Reload it to start again."
+            : "The recorded PR list is incomplete or unavailable. Reload it or ask an Editor to rebuild it."}
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={merged.isFetching}
+            onClick={() => void client.resetQueries({ queryKey: mergedKey, exact: true })}
+          >
+            Reload PR list
+          </Button>
+        </div>
+      );
+    }
+    if (!consistent) return null;
+    return (
+      <>
+        <p className="text-xs text-muted-foreground">
+          {prs.length} visible {prs.length === 1 ? "PR" : "PRs"} loaded · Recorded{" "}
+          {recordedDate(pages[0].refresh?.refreshed_at)}
+        </p>
+        {prs.length === 0 && (
+          <p className="text-sm">No visible merged pull requests in these pages.</p>
+        )}
+        <ul className="divide-y rounded-lg border">
+          {prs.map(({ pr, parsed }) => (
+            <li key={pr.url}>
+              <TicketPullRequestLink url={pr.url} parsed={parsed} compact />
+              <p className="px-2 pb-2 text-xs text-muted-foreground">
+                Recorded merge: {recordedDate(pr.merged_at)} · {pr.ticket_count} linked{" "}
+                {pr.ticket_count === 1 ? "ticket" : "tickets"}
+              </p>
+            </li>
+          ))}
+        </ul>
+        {pages.some((page) => page.unreadable > 0) && (
+          <p className="text-xs text-muted-foreground">
+            Some recorded PR entries could not be read and are excluded.
+          </p>
+        )}
+        {merged.hasNextPage && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={merged.isFetching}
+            onClick={() => void merged.fetchNextPage()}
+          >
+            {merged.isFetchingNextPage ? "Loading…" : "Load more PRs"}
+          </Button>
+        )}
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={merged.isFetching}
+          onClick={() => void client.resetQueries({ queryKey: mergedKey, exact: true })}
+        >
+          Reload PR list
+        </Button>
+      </>
+    );
+  }
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -132,88 +219,35 @@ export function FactoryProjectPrMetrics({
                 disabled={rebuild.isPending || merged.isFetching}
                 onClick={() => rebuild.mutate()}
               >
-                {rebuild.isPending ? "Rebuilding…" : "Rebuild PR list"}
+                {rebuildLabel()}
               </Button>
             )}
           </div>
           {rebuild.isError && (
             <p role="alert">Could not rebuild the PR list. You can retry the rebuild.</p>
           )}
-          {merged.isError && !cursorRefused && (
+          {building && (
+            <p role="status" className="text-sm">
+              Rebuild unfinished. Continue rebuild to publish the updated PR list. Any entries below
+              are from the previous snapshot.
+            </p>
+          )}
+          {merged.isError && !cursorRefused && !notBuilt && (
             <div role="alert" className="text-sm">
               Could not update the PR list. Any entries below are from the previous successful read.
-              <Button variant="ghost" size="sm" onClick={() => void merged.refetch()}>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={rebuild.isPending || merged.isFetching}
+                onClick={() =>
+                  void (merged.isFetchNextPageError ? merged.fetchNextPage() : merged.refetch())
+                }
+              >
                 Retry PR list
               </Button>
             </div>
           )}
-          {merged.isPending ? (
-            <p role="status">Loading recorded PRs…</p>
-          ) : rebuild.isPending ? (
-            <p role="status">Rebuilding the recorded PR list…</p>
-          ) : !consistent && pages.length > 0 ? (
-            <div role="status" className="text-sm">
-              {changed
-                ? "The recorded PR list changed while loading. Reload it to start again."
-                : "The recorded PR list is incomplete or unavailable. Reload it or ask an Editor to rebuild it."}
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={merged.isFetching}
-                onClick={() => void client.resetQueries({ queryKey: mergedKey, exact: true })}
-              >
-                Reload PR list
-              </Button>
-            </div>
-          ) : consistent ? (
-            <>
-              <p className="text-xs text-muted-foreground">
-                {prs.length} visible {prs.length === 1 ? "PR" : "PRs"} loaded · Recorded{" "}
-                {recordedDate(pages[0].refresh?.refreshed_at)}
-              </p>
-              {prs.length === 0 && (
-                <p className="text-sm">No visible merged pull requests in these pages.</p>
-              )}
-              <ul className="divide-y rounded-lg border">
-                {prs.map((pr) => {
-                  const parsed = parseHttpUrl(pr.url);
-                  if (!parsed) return null;
-                  return (
-                    <li key={pr.url}>
-                      <TicketPullRequestLink url={pr.url} parsed={parsed} compact />
-                      <p className="px-2 pb-2 text-xs text-muted-foreground">
-                        Recorded merge: {recordedDate(pr.merged_at)} · {pr.ticket_count} linked
-                        tickets
-                      </p>
-                    </li>
-                  );
-                })}
-              </ul>
-              {pages.some((page) => page.unreadable > 0) && (
-                <p className="text-xs text-muted-foreground">
-                  Some recorded PR entries could not be read and are excluded.
-                </p>
-              )}
-              {merged.hasNextPage && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={merged.isFetching}
-                  onClick={() => void merged.fetchNextPage()}
-                >
-                  {merged.isFetchingNextPage ? "Loading…" : "Load more PRs"}
-                </Button>
-              )}
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={merged.isFetching}
-                onClick={() => void client.resetQueries({ queryKey: mergedKey, exact: true })}
-              >
-                Reload PR list
-              </Button>
-            </>
-          ) : null}
+          {renderPrList()}
         </section>
         <section aria-label="Recorded commit reports" className="space-y-3 border-t pt-4">
           <h3 className="text-sm font-medium">Commit line counts</h3>
@@ -224,7 +258,14 @@ export function FactoryProjectPrMetrics({
           {stats.isError && (
             <div role="alert" className="text-sm">
               Could not update commit reports. Previously loaded reports remain below.
-              <Button variant="ghost" size="sm" onClick={() => void stats.refetch()}>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={stats.isFetching}
+                onClick={() =>
+                  void (stats.isFetchNextPageError ? stats.fetchNextPage() : stats.refetch())
+                }
+              >
                 Retry commit reports
               </Button>
             </div>

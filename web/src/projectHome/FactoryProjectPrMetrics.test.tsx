@@ -166,7 +166,6 @@ it("paginates commit reports and retries a failed continuation independently of 
   failContinuation = false;
   fireEvent.click(screen.getByRole("button", { name: "Retry commit reports" }));
   await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-  fireEvent.click(screen.getByRole("button", { name: "Load more commit reports" }));
   expect(await screen.findByRole("row", { name: /bbbbbbbbbbbb 3 2 13 12 4/ })).toBeInTheDocument();
   expect(screen.getByRole("row", { name: /aaaaaaaaaaaa 3 2 13 12 4/ })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Load more commit reports" })).toBeNull();
@@ -174,7 +173,6 @@ it("paginates commit reports and retries a failed continuation independently of 
   expect(requested.filter(({ path }) => path.startsWith(STATS)).map(({ path }) => path)).toEqual([
     `${STATS}?limit=50`,
     `${STATS}?after=stats%2Bnext&limit=50`,
-    `${STATS}?limit=50`,
     `${STATS}?after=stats%2Bnext&limit=50`,
   ]);
   expect(requested.filter(({ path }) => path.startsWith(PR))).toHaveLength(1);
@@ -249,12 +247,9 @@ it.each([
     });
     const { client, requested } = setup(
       (url, method) => {
-        const refused =
-          method === "POST"
-            ? source === "rebuild"
-            : source === "prs"
-              ? url.pathname === PR
-              : source === "stats" && url.pathname === STATS;
+        let refused = source === "stats" && url.pathname === STATS;
+        if (source === "prs") refused = url.pathname === PR;
+        if (method === "POST") refused = source === "rebuild";
         if (refused) {
           if (source === "rebuild") rebuilding = true;
           return [status, { error: { code: "forbidden", message: "Unavailable" } }];
@@ -340,38 +335,62 @@ it("retains a successful list on a transient failure and reloads explicitly", as
   expect(screen.queryByRole("link", { name: /example\/repo #7/ })).toBeNull();
 });
 
-it("rechecks the marker after a refused rebuild, then lets an Editor retry", async () => {
-  let attempts = 0;
-  const { requested } = setup((url, method) => {
-    if (method === "POST") {
-      attempts += 1;
-      return attempts === 1
-        ? [503, { error: { message: "Interrupted" } }]
-        : [200, page([], "B").refresh];
+it.each([false, true])(
+  "rechecks a refused rebuild and explicitly continues each build step (first build: %s)",
+  async (firstBuild) => {
+    let attempts = 0;
+    const { requested } = setup((url, method) => {
+      if (method === "POST") {
+        attempts += 1;
+        if (attempts === 1) return [503, { error: { message: "Interrupted" } }];
+        if (attempts === 2)
+          return [
+            200,
+            { complete: false, building: true, progress: { phase: "tickets", sources_read: 8 } },
+          ];
+        return [200, { ...page([], "B").refresh, building: false, progress: null }];
+      }
+      if (url.pathname !== PR) return emptyStats;
+      if (attempts >= 3) return [200, page([SECOND], "B")];
+      if (firstBuild)
+        return [
+          409,
+          {
+            error: {
+              code: "conflict",
+              message: "This hasn't been calculated yet; an Editor can refresh it",
+            },
+          },
+        ];
+      return [200, { ...page([FIRST]), refresh: { ...page().refresh!, building: attempts > 0 } }];
+    }, LEVEL_EDIT);
+    fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+    if (firstBuild) {
+      expect(await screen.findByText(/No PR list has been calculated yet/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Retry PR list" })).toBeNull();
+    } else {
+      await screen.findByRole("link", { name: /example\/repo #7/ });
     }
-    if (url.pathname !== PR) return emptyStats;
-    return [
-      200,
-      attempts === 0
-        ? page([FIRST])
-        : attempts === 1
-          ? { ...page([FIRST]), refresh: { complete: false, generation: "B" } }
-          : page([SECOND], "B"),
-    ];
-  }, LEVEL_EDIT);
-  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
-  await screen.findByRole("link", { name: /example\/repo #7/ });
-  fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
-  expect(await screen.findByText(/Could not rebuild the PR list/)).toBeInTheDocument();
-  expect(
-    await screen.findByText(/The recorded PR list is incomplete or unavailable/),
-  ).toBeInTheDocument();
-  expect(screen.queryByRole("link")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
-  expect(await screen.findByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
-  expect(screen.queryByRole("link", { name: /example\/repo #7/ })).toBeNull();
-  expect(requested.filter(({ method }) => method === "POST")).toEqual([
-    { path: `${PR}/refresh`, method: "POST" },
-    { path: `${PR}/refresh`, method: "POST" },
-  ]);
-});
+    fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
+    expect(await screen.findByText(/Could not rebuild the PR list/)).toBeInTheDocument();
+    const retryName = firstBuild ? "Rebuild PR list" : "Continue rebuild";
+    await waitFor(() => expect(screen.getByRole("button", { name: retryName })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: retryName }));
+    expect(await screen.findByText(/Rebuild unfinished/)).toBeInTheDocument();
+    const continueButton = screen.getByRole("button", { name: "Continue rebuild" });
+    await waitFor(() => expect(continueButton).toBeEnabled());
+    await act(async () => {});
+    expect(attempts).toBe(2);
+    if (!firstBuild)
+      expect(screen.getByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+    fireEvent.click(continueButton);
+    expect(await screen.findByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /example\/repo #7/ })).toBeNull();
+    expect(screen.queryByText(/Rebuild unfinished/)).toBeNull();
+    expect(requested.filter(({ method }) => method === "POST")).toEqual([
+      { path: `${PR}/refresh`, method: "POST" },
+      { path: `${PR}/refresh`, method: "POST" },
+      { path: `${PR}/refresh`, method: "POST" },
+    ]);
+  },
+);

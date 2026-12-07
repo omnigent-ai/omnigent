@@ -158,10 +158,16 @@ export interface FactoryMergedPr {
 
 export interface FactoryPrRefresh {
   complete: boolean;
+  building?: boolean;
   generation?: string | null;
   refreshed_at?: number | null;
   count?: number | null;
   skipped_invalid_urls?: number | null;
+}
+
+export interface FactoryPrBuild extends FactoryPrRefresh {
+  building: boolean;
+  progress: { phase: string; sources_read: number } | null;
 }
 
 export interface FactoryMetricPage<T> {
@@ -459,12 +465,15 @@ export function listFactoryMergedPrs(
   after: string | null = null,
   signal?: AbortSignal,
 ): Promise<FactoryMergedPrPage> {
-  return request(projectPath(projectId, `/factory/beta/merged-prs${query({ after, limit: 50 })}`), {
-    signal,
-  });
+  return request(
+    projectPath(projectId, `/factory/beta/merged-prs${query({ after, limit: PAGE })}`),
+    {
+      signal,
+    },
+  );
 }
 
-export function rebuildFactoryMergedPrs(projectId: string): Promise<FactoryPrRefresh> {
+export function rebuildFactoryMergedPrs(projectId: string): Promise<FactoryPrBuild> {
   return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), { method: "POST" });
 }
 
@@ -473,9 +482,12 @@ export function listFactoryLineStats(
   after: string | null = null,
   signal?: AbortSignal,
 ): Promise<FactoryMetricPage<FactoryCommitLineStats>> {
-  return request(projectPath(projectId, `/factory/beta/line-stats${query({ after, limit: 50 })}`), {
-    signal,
-  });
+  return request(
+    projectPath(projectId, `/factory/beta/line-stats${query({ after, limit: PAGE })}`),
+    {
+      signal,
+    },
+  );
 }
 
 /** The owner's opt-in state; an off or unavailable Factory project reads as absent. */
