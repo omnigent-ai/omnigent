@@ -191,6 +191,36 @@ export interface FactoryCommitLineStats {
   files: number;
 }
 
+export const FACTORY_KPI_METRICS = {
+  merged_prs: { label: "Merged PRs", unit: "count" },
+  spend_usd: { label: "Spend", unit: "USD" },
+  tickets_shipped: { label: "Tickets shipped", unit: "count" },
+  rework_tickets: { label: "Rework tickets", unit: "count" },
+  time_to_merged_median_hours: { label: "Median time to merge", unit: "hours" },
+  time_to_merged_p90_hours: { label: "90th percentile time to merge", unit: "hours" },
+  changes_landed: { label: "Changes landed", unit: "count" },
+  daily_active_humans: { label: "Daily active people", unit: "count" },
+  spend_per_finished_ticket_usd: { label: "Spend per finished ticket", unit: "USD" },
+  none: { label: "Not measured yet", unit: "" },
+} as const;
+
+export interface FactoryKpi {
+  name: string;
+  metric: keyof typeof FACTORY_KPI_METRICS;
+  why: string;
+  target: number | null;
+  direction: "at_least" | "at_most" | null;
+  not_measured_reason: string | null;
+}
+
+/** Definitions only; measured values are provided separately. */
+export interface FactoryKpis {
+  revision: number | null;
+  kpis: FactoryKpi[];
+  readable?: boolean;
+  unreadable_reason?: string;
+}
+
 export interface TicketLabel {
   key: string;
   value: string;
@@ -262,19 +292,30 @@ export interface TicketSession {
 }
 
 /**
- * One linked pull request's GitHub state as the viewer saw it: read when the ticket opens (reusing
+ * One linked pull request's state as the viewer saw it: read when the ticket opens (reusing
  * one from the last minute), when its page's links change, and when a chat over it closes. The
  * server may answer with its own read from the last minute, or five without a GitHub account.
  */
 export interface TicketPullRequestStatus {
   url: string;
+  availability?: "available";
   state: "OPEN" | "CLOSED" | "MERGED";
   is_draft: boolean;
   merge_state_status: string | null;
   /** False when GitHub wouldn't show the head commit's checks. */
   checks_supported?: boolean;
   checks: { failing: number; pending: number; total: number; partial?: boolean };
+  /** Public GitLab head pipeline; null means no pipeline summary was available. */
+  pipeline?: { status: string } | null;
 }
+
+export type TicketPullRequestRead =
+  | TicketPullRequestStatus
+  | {
+      url: string;
+      availability: "unavailable";
+      reason: "unsupported_host" | "inaccessible" | "rate_limited" | "timeout" | "provider_error";
+    };
 
 export interface TicketReadState {
   ticket_id: string;
@@ -342,6 +383,8 @@ export const factoryKeys = {
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
+  ticketSpend: (projectId: string, ticketId: string, days: number) =>
+    ["factory", projectId, "ticket-spend", ticketId, days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
   kpiValues: (projectId: string, days: number) =>
@@ -351,6 +394,8 @@ export const factoryKeys = {
   mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
   prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
   lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
+  kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
+  kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>
@@ -365,6 +410,8 @@ export const factoryKeys = {
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
   files: (projectId: string) => ["factory", projectId, "files"] as const,
   fileList: (projectId: string) => ["factory", projectId, "files", "list"] as const,
+  savedLinksAvailable: (projectId: string) =>
+    ["factory", projectId, "files", "links-available"] as const,
   folders: (projectId: string) => ["factory", projectId, "files", "folders"] as const,
   file: (projectId: string, fileId: string) =>
     ["factory", projectId, "files", "detail", fileId] as const,
@@ -451,6 +498,35 @@ export function getFactorySpend(projectId: string, days: number): Promise<Factor
   return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
 }
 
+/** One ticket's allocated share of a completed snapshot, never linked-session lifetime spend. */
+export interface FactoryTicketSpendSnapshot {
+  generation: string;
+  ticket_id: string;
+  micros: number | null;
+  first_day: number;
+  last_day: number;
+  as_of: number;
+  partial: boolean;
+  skipped: number;
+  page_skipped: number;
+  approximate: true;
+  approximation_reasons: string[];
+  limitations: string;
+}
+
+export function getFactoryTicketSpend(
+  projectId: string,
+  ticketId: string,
+  days: number,
+): Promise<FactoryTicketSpendSnapshot> {
+  return request(
+    projectPath(
+      projectId,
+      `/factory/beta/spend/attribution/tickets/${encodeURIComponent(ticketId)}${query({ days })}`,
+    ),
+  );
+}
+
 export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
   return request(projectPath(projectId, `/telemetry${query({ days })}`));
 }
@@ -491,6 +567,43 @@ export function listFactoryLineStats(
       signal,
     },
   );
+}
+
+export function getFactoryKpis(projectId: string): Promise<FactoryKpis> {
+  return request(projectPath(projectId, "/kpis"));
+}
+
+/** Append a revision only if nobody has changed the definitions since this edit began. */
+export async function setFactoryKpis(
+  projectId: string,
+  kpis: FactoryKpi[],
+  baseRevision: number,
+): Promise<FactoryKpis> {
+  const res = await authenticatedFetch(projectPath(projectId, "/kpis"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kpis, base_revision: baseRevision }),
+  });
+  if (!res.ok) {
+    // KPI form validation uses FastAPI's structured detail rather than an error envelope.
+    if (res.status === 422) {
+      const body = (await res
+        .clone()
+        .json()
+        .catch(() => null)) as {
+        detail?: { msg?: unknown }[];
+      } | null;
+      if (Array.isArray(body?.detail)) {
+        const message = body.detail
+          .map((issue) => issue?.msg)
+          .filter((item) => typeof item === "string")
+          .join(" ");
+        if (message) throw new ApiError(message, res.status, null);
+      }
+    }
+    throw await apiErrorFromResponse(res);
+  }
+  return (await res.json()) as FactoryKpis;
 }
 
 /** The owner's opt-in state; an off or unavailable Factory project reads as absent. */
@@ -657,7 +770,7 @@ export function getTicketPullRequestStatuses(
   projectId: string,
   ticketId: string,
   after: string | null = null,
-): Promise<{ data: TicketPullRequestStatus[] }> {
+): Promise<{ data: TicketPullRequestRead[] }> {
   return request(ticketPath(projectId, ticketId, `/pull-requests/status${query({ after })}`));
 }
 
@@ -964,6 +1077,8 @@ export interface ProjectFile {
   title: string;
   description: string;
   kind: "upload" | "artifact";
+  type?: "file" | "link";
+  link_url?: string | null;
   content_type: string;
   bytes: number;
   ticket_id: string | null;
@@ -1040,6 +1155,27 @@ export function uploadProjectFile(
     ticketId ? ticketPath(projectId, ticketId, "/attachments") : projectPath(projectId, "/files"),
     { method: "POST", body },
   );
+}
+
+export interface ProjectLinkFields {
+  title: string;
+  link_url: string;
+  description: string;
+}
+
+export function saveProjectLink(
+  projectId: string,
+  fields: ProjectLinkFields & { folder?: string; ticket_id?: string },
+): Promise<ProjectFile> {
+  return send(projectPath(projectId, "/files/links"), "POST", fields);
+}
+
+export function updateProjectLink(
+  projectId: string,
+  fileId: string,
+  fields: ProjectLinkFields,
+): Promise<ProjectFile> {
+  return send(filePath(projectId, fileId, "/link"), "PATCH", fields);
 }
 
 export function moveProjectFile(

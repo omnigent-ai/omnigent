@@ -82,6 +82,11 @@ from omnigent.factory.ticket_store import (
     move_locked_ticket,
     parse_id,
 )
+from omnigent.factory.work_rules import (
+    WORK_RULES_SETTING,
+    check_work_rules_change,
+    validate_work_rules,
+)
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.access import GRANTABLE_LEVELS
@@ -118,6 +123,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         "mandate",
         "board_readers",
         "landing",
+        WORK_RULES_SETTING,
         ROUTER_SETTING,
         REVIEWER_SETTING,
         EXTRA_REVIEWERS_SETTING,
@@ -261,6 +267,8 @@ def _checked(key: str, value: object, project_id: str) -> object:
         raise _invalid("enabled must be true or false")
     if key == "mandate":
         return validate_mandate(value)
+    if key == WORK_RULES_SETTING:
+        return validate_work_rules(value).document()
     if key == REVIEWER_SETTING:
         if not isinstance(value, str) or not _PROJECT_ID.fullmatch(value):
             raise _invalid(f"{REVIEWER_SETTING} must be an identity id")
@@ -488,6 +496,8 @@ class SqlAlchemyFactorySettingsStore:
                     )
                 # Discard keys an older server could have accepted before owner opt-in.
                 settings = {}
+            if WORK_RULES_SETTING in checked:
+                check_work_rules_change(settings, checked[WORK_RULES_SETTING])
             if EXTRA_REVIEWERS_SETTING not in checked:
                 normalize_extra_reviewers(session, project_id, settings)
             for key, value in checked.items():

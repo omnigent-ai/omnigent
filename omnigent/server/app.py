@@ -257,7 +257,7 @@ if TYPE_CHECKING:
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
-    from omnigent.planes.api import SessionEvents, TurnDelivery
+    from omnigent.planes.api import RoleSessions, SessionEvents, TurnDelivery
 
 _logger = logging.getLogger(__name__)
 
@@ -2092,6 +2092,7 @@ def create_app(
     project_access_provider: ProjectAccessProvider | None = None,
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
+    role_sessions: "RoleSessions | None" = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2534,6 +2535,9 @@ def create_app(
                 with suppress(asyncio.CancelledError):
                     await metrics_publish_task
                 if app_inst.state.factory is not None:
+                    await app_inst.state.factory.stop_role_starts()
+                await app_inst.state.role_session_create.aclose()
+                if app_inst.state.factory is not None:
                     app_inst.state.factory.close()
                 await pull_request_refresher.aclose()
                 await background_title_coordinator.shutdown()
@@ -2871,6 +2875,9 @@ def create_app(
                 with suppress(asyncio.CancelledError):
                     await app.state.factory_retention_task
             if app.state.factory is not None:
+                await app.state.factory.stop_role_starts()
+            await app.state.role_session_create.aclose()
+            if app.state.factory is not None:
                 await app.state.factory.stop_session_events()
                 app.state.factory.close()
             if scheduler_start_retry is not None:
@@ -3161,6 +3168,7 @@ def create_app(
             access_provider=app.state.project_access_provider,
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
+            register_session_delete_hook=plane != "project",
             authenticated=auth_provider is not None,
             project_store=project_store,
             session_ids=lambda: (
@@ -3188,6 +3196,16 @@ def create_app(
         else None
     )
     # Saved inputs are delivered with the session access projects confer, as requests are.
+    from omnigent.planes.inprocess import InProcessRoleSessions
+
+    app.state.role_session_create = InProcessRoleSessions(app, conversation_store)
+    app.state.role_sessions = (
+        role_sessions
+        if role_sessions is not None
+        else None
+        if plane == "project"
+        else app.state.role_session_create
+    )
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
         inputs.session_access = app.state.factory
@@ -4869,6 +4887,9 @@ def create_app(
                 app.state, "runner_event_ingest", handler
             ),
             register_session_create=lambda handler: setattr(app.state, "session_create", handler),
+            register_session_archive=lambda handler: setattr(
+                app.state, "session_archive", handler
+            ),
         ),
         prefix="/v1",
         tags=["sessions"],

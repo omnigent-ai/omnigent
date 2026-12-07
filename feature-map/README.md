@@ -113,6 +113,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 
 ## Features
 
+- [Factory ticket cost](./factory-ticket-cost.md) covers the ticket property and its access/recovery states.
+
 - [Factory project Summary](./factory-summary.md) covers KPI values, activity
   insights and recorded PR metrics under one project view.
 

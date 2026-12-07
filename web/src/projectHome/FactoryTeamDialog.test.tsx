@@ -4,6 +4,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { factoryKeys } from "@/lib/factoryApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import {
   APPROVAL_SKIPPING_MODES,
@@ -1407,23 +1408,33 @@ describe("the Factory Team", () => {
     ]);
   });
 
-  it.each(["retire", "restore", "delete"])(
-    "keeps a successful %s visible when the following refresh fails",
-    async (action) => {
+  it.each([
+    { action: "retire", reviewerMode: "scalar" },
+    { action: "restore", reviewerMode: "scalar" },
+    { action: "delete", reviewerMode: "list" },
+    { action: "delete", reviewerMode: "scalar" },
+  ])(
+    "keeps a successful $action visible when the following refresh fails ($reviewerMode reviewers)",
+    async ({ action, reviewerMode }) => {
       let changed = false;
+      const legacyDeletion = action === "delete" && reviewerMode === "scalar";
       const recorded = serve({
         owned: true,
         identities: [
           LEAD,
-          REVIEWER,
+          { ...REVIEWER, reviewer: !legacyDeletion },
           {
             ...DESIGNER,
+            reviewer: legacyDeletion,
             agent_id: null,
             session_overrides: { agent_id: "ag_claude" },
             retired: action === "restore" ? { retired_at: 1, reason: "Paused" } : null,
           },
         ],
-        reviewerIds: action === "delete" ? [DESIGNER_ID, "orchestrator"] : undefined,
+        reviewerIds:
+          action === "delete" && reviewerMode === "list"
+            ? [DESIGNER_ID, "orchestrator"]
+            : undefined,
         override: (method, path) => {
           if (method === "POST" || method === "DELETE") changed = true;
           return changed && method === "GET" && path === `${PROJECT}/identities`
@@ -1431,8 +1442,13 @@ describe("the Factory Team", () => {
             : undefined;
         },
       });
-      renderHome();
+      const client = renderHome();
       const dialog = await openTeam();
+      if (legacyDeletion) {
+        expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveValue(
+          DESIGNER_ID,
+        );
+      }
       pick(dialog, action === "restore" ? "Designer(retired)" : "Designer");
       if (action === "restore") {
         fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
@@ -1454,16 +1470,27 @@ describe("the Factory Team", () => {
           }),
         ).toBeNull();
         expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toBeInTheDocument();
-        const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
-        expect(within(reviewers).getAllByRole("listitem")).toHaveLength(1);
-        expect(within(reviewers).getByText("Lead (first)")).toBeInTheDocument();
-        fireEvent.change(within(reviewers).getByRole("combobox"), {
-          target: { value: REVIEWER_ID },
-        });
-        await waitFor(() => expect(within(reviewers).getAllByRole("listitem")).toHaveLength(2));
-        expect(JSON.parse(writes(recorded).at(-1)!.body!)).toEqual({
-          identity_ids: ["orchestrator", REVIEWER_ID],
-        });
+        if (reviewerMode === "list") {
+          const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
+          expect(within(reviewers).getAllByRole("listitem")).toHaveLength(1);
+          expect(within(reviewers).getByText("Lead (first)")).toBeInTheDocument();
+          fireEvent.change(within(reviewers).getByRole("combobox"), {
+            target: { value: REVIEWER_ID },
+          });
+          await waitFor(() => expect(within(reviewers).getAllByRole("listitem")).toHaveLength(2));
+          expect(JSON.parse(writes(recorded).at(-1)!.body!)).toEqual({
+            identity_ids: ["orchestrator", REVIEWER_ID],
+          });
+        } else {
+          const cached = client.getQueryData(factoryKeys.identities(PROJECT_ID));
+          expect(cached).toMatchObject({ reviewer_identity_id: null });
+          expect(cached).not.toHaveProperty("reviewer_identity_ids");
+          const reviewer = within(dialog).getByRole("combobox", { name: "Reviews changes" });
+          expect(reviewer).toHaveValue("");
+          fireEvent.change(reviewer, { target: { value: REVIEWER_ID } });
+          await waitFor(() => expect(reviewer).toHaveValue(REVIEWER_ID));
+          expect(JSON.parse(writes(recorded).at(-1)!.body!)).toEqual({ identity_id: REVIEWER_ID });
+        }
       } else if (action === "retire") {
         expect(within(dialog).getByText("Retired: Paused")).toBeInTheDocument();
         await waitFor(() =>
@@ -1794,6 +1821,13 @@ describe("Factory routing and opt-in", () => {
     fireEvent.change(within(reviewers).getByRole("combobox"), { target: { value: DESIGNER_ID } });
     await waitFor(() => expect(within(reviewers).getByRole("combobox")).toBeDisabled());
     expect(within(reviewers).getAllByRole("listitem")).toHaveLength(1);
+    // Programmatic changes must not overlap a pending whole-list write.
+    await act(async () => {
+      fireEvent.change(within(reviewers).getByRole("combobox"), {
+        target: { value: "orchestrator" },
+      });
+    });
+    expect(writes(recorded)).toHaveLength(1);
     await act(async () =>
       rejectWrite!([400, { error: { message: "Reviewer is no longer eligible" } }]),
     );

@@ -13,17 +13,21 @@ import {
 } from "@dnd-kit/core";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlignLeftIcon,
   FolderIcon,
   ChevronsLeftIcon,
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
+  PanelsTopLeftIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
@@ -44,6 +48,7 @@ import {
   type TicketReadState,
 } from "@/lib/factoryApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
+import { useScrollRestore } from "@/shell/useScrollRestore";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryProjectSummary } from "./FactoryProjectSummary";
@@ -64,6 +69,7 @@ import {
   useLanePreferences,
   usePhoneLane,
 } from "./factoryBoardLanes";
+import { LANE_DIVIDER_CLASS } from "./factoryBoardStyles";
 import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
@@ -173,14 +179,30 @@ function FactoryProjectHome({
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
-  // A role's chat opened from the ticket takes the panel's place; phones open the session.
+  const boardRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const previousTicket = useRef(ticketId);
+  // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
-  const chatSessionId =
-    ticketId !== null && !phone ? searchParams.get(PROJECT_PANEL_CHAT_PARAM) : null;
+  const chatSessionId = ticketId !== null ? searchParams.get(PROJECT_PANEL_CHAT_PARAM) : null;
   const [expansion, setExpansion] = useState({ ticketId, expanded: false });
   // Each newly selected ticket starts restored, including browser-history navigation.
   if (expansion.ticketId !== ticketId) setExpansion({ ticketId, expanded: false });
   const expanded = expansion.ticketId === ticketId && expansion.expanded;
+  const splitRef = useRef<HTMLDivElement>(null);
+  const resize = useResizablePanel(
+    ticketId !== null && !expanded && !phone,
+    40,
+    360,
+    "factoryTicketPanelWidthPx",
+    {
+      containerRef: splitRef,
+      minSiblingWidthPx: 320,
+      maxWidthPx: 960,
+      defaultWidthPx: 448,
+      label: "Resize ticket panel",
+    },
+  );
   const composerOpen = Boolean(composer);
   const filesOpen = searchParams.get("view") === "files" && ticketId === null && !composerOpen;
   const summaryOpen =
@@ -189,6 +211,33 @@ function FactoryProjectHome({
     ticketId === null &&
     !composerOpen;
   const mainAreaVisible = !expanded && !(phone && (ticketId !== null || filesOpen));
+  const boardHidden = !mainAreaVisible || summaryOpen;
+  useLayoutEffect(() => {
+    const active = document.activeElement;
+    if (
+      (phone || expanded) &&
+      ticketId !== null &&
+      active instanceof HTMLElement &&
+      boardRef.current?.contains(active)
+    ) {
+      panelRef.current?.focus();
+    }
+    if (
+      !boardHidden &&
+      ticketId === null &&
+      previousTicket.current !== null &&
+      active === document.body
+    ) {
+      const links = boardRef.current?.querySelectorAll<HTMLAnchorElement>("a[href]");
+      const card = Array.from(links ?? []).find(
+        (link) =>
+          new URL(link.href).searchParams.get(PROJECT_PANEL_TICKET_PARAM) ===
+          previousTicket.current,
+      );
+      card?.focus();
+    }
+    previousTicket.current = ticketId;
+  }, [ticketId, phone, expanded, boardHidden]);
   function viewHref(summary: boolean) {
     const next = new URLSearchParams(searchParams);
     if (summary) next.set("tab", "summary");
@@ -275,13 +324,13 @@ function FactoryProjectHome({
         closeChat();
       } else if (!(event.target instanceof HTMLElement && isTextEntry(event.target))) {
         event.preventDefault();
-        if (expanded) setExpansion({ ticketId, expanded: false });
+        if (expanded && !phone) setExpansion({ ticketId, expanded: false });
         else closePanel();
       }
     }
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [ticketId, closePanel, closeChat, chatSessionId, expanded, filesOpen, closeFiles]);
+  }, [ticketId, closePanel, closeChat, chatSessionId, expanded, phone, filesOpen, closeFiles]);
 
   if (settings.isPending) {
     return (
@@ -309,8 +358,9 @@ function FactoryProjectHome({
   const level = settings.data.permission_level;
   // Ticket and composer navigation temporarily covers Files, preserving its folder URL.
   return (
-    <div className="flex min-h-0 min-w-0 flex-1">
+    <div ref={splitRef} className="flex min-h-0 min-w-0 flex-1">
       <div
+        ref={boardRef}
         hidden={!mainAreaVisible}
         className={cn("relative min-h-0 min-w-0 flex-1", mainAreaVisible ? "flex" : "hidden")}
       >
@@ -326,6 +376,7 @@ function FactoryProjectHome({
               groupingsReported={settings.data.ticket_filter_groups !== undefined}
               searchQuery={searchQuery}
               selectedTicketId={ticketId}
+              scrollPaused={boardHidden}
               betaViews={
                 settings.data.beta_available === true ? (
                   <FactoryProjectSpend projectId={projectId} />
@@ -335,23 +386,25 @@ function FactoryProjectHome({
                 settings.data.beta_available === true ? (
                   <nav
                     aria-label="Project views"
-                    className="flex items-center gap-1 rounded-lg bg-muted p-1"
+                    data-variant="default"
+                    className={cn(tabsListVariants(), "h-8 shrink-0")}
                   >
                     {[false, true].map((summary) => (
-                      <Button
+                      <Link
                         key={String(summary)}
-                        asChild
-                        size="sm"
-                        variant={summaryOpen === summary ? "secondary" : "ghost"}
+                        to={viewHref(summary)}
+                        aria-current={summaryOpen === summary ? "page" : undefined}
+                        data-active={summaryOpen === summary ? "" : undefined}
+                        className={tabsTriggerClassName("gap-1.5 px-3")}
+                        onClick={() => useProjectComposerStore.getState().setOpen(false)}
                       >
-                        <Link
-                          to={viewHref(summary)}
-                          aria-current={summaryOpen === summary ? "page" : undefined}
-                          onClick={() => useProjectComposerStore.getState().setOpen(false)}
-                        >
-                          {summary ? "Summary" : "Board"}
-                        </Link>
-                      </Button>
+                        {summary ? (
+                          <AlignLeftIcon className="size-3.5" aria-hidden="true" />
+                        ) : (
+                          <PanelsTopLeftIcon className="size-3.5" aria-hidden="true" />
+                        )}
+                        {summary ? "Summary" : "Board"}
+                      </Link>
                     ))}
                   </nav>
                 ) : null
@@ -363,6 +416,7 @@ function FactoryProjectHome({
                     key={projectId}
                     projectId={projectId}
                     permissionLevel={level}
+                    owner={owner}
                     active={summaryOpen && mainAreaVisible}
                   />
                 ) : null
@@ -414,13 +468,23 @@ function FactoryProjectHome({
       </div>
       {ticketId !== null && (
         <aside
+          ref={panelRef}
+          tabIndex={-1}
           aria-label="Ticket"
           data-escape-owner=""
           className={cn(
-            "flex min-h-0 min-w-0 flex-col pt-1 pr-4 pb-4 pl-4",
-            expanded ? "flex-1" : "flex-1 md:w-[28rem] md:max-w-[45vw] md:flex-none md:pl-0",
+            "relative flex min-h-0 min-w-0 flex-col",
+            phone ? "w-full flex-1" : "pt-1 pr-4 pb-4 pl-4",
+            !phone && (expanded ? "flex-1" : "shrink-0 pl-0"),
           )}
+          style={!phone && !expanded ? { width: resize.panelWidth } : undefined}
         >
+          {!phone && !expanded && (
+            <div
+              {...resize.handleProps}
+              className="absolute inset-y-0 -left-1 z-20 w-2 touch-none cursor-col-resize rounded hover:bg-primary/15 focus-visible:bg-primary/15 focus-visible:outline-2 focus-visible:outline-ring"
+            />
+          )}
           {chatSessionId !== null && (
             <ProjectSessionPanel
               key={chatSessionId}
@@ -495,6 +559,7 @@ function FactoryTicketBoard({
   groupingsReported,
   searchQuery,
   selectedTicketId,
+  scrollPaused,
   overlayClearance,
 }: {
   projectId: string;
@@ -516,6 +581,7 @@ function FactoryTicketBoard({
   summaryView: ReactNode;
   searchQuery: string;
   selectedTicketId: string | null;
+  scrollPaused: boolean;
   overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
@@ -657,6 +723,7 @@ function FactoryTicketBoard({
             renderCards={(tickets, emptyLabel, stage) => (
               <TicketCards
                 tickets={tickets}
+                desktopPresentation={!phone}
                 // Read markers page by stage only, so filtered cells show none, as search does.
                 unread={[]}
                 cancelled={stageOutcome(stages, stage) === "cancelled"}
@@ -725,7 +792,7 @@ function FactoryTicketBoard({
             className={
               phone
                 ? "flex min-h-0 flex-1 flex-col"
-                : "flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-4 pb-4"
+                : "flex min-h-0 flex-1 justify-center-safe gap-4 overflow-x-auto overflow-y-hidden px-4 pb-4"
             }
           >
             {phone && phoneLane !== null ? (
@@ -752,6 +819,7 @@ function FactoryTicketBoard({
                   return (
                     <TicketLane
                       inTab
+                      scrollPaused={scrollPaused}
                       projectId={projectId}
                       stage={stage}
                       countLabel={undefined}
@@ -771,6 +839,7 @@ function FactoryTicketBoard({
                 return (
                   <TicketLane
                     key={stage.id}
+                    scrollPaused={scrollPaused}
                     projectId={projectId}
                     stage={stage}
                     countLabel={count && formatTicketCount(count)}
@@ -796,7 +865,13 @@ function FactoryTicketBoard({
           <DragOverlay dropAnimation={null}>
             {dragged && (
               <div className="w-64 rotate-1 shadow-xl">
-                <TicketCard ticket={dragged} unread={false} cancelled={false} selected={false} />
+                <TicketCard
+                  ticket={dragged}
+                  unread={false}
+                  cancelled={false}
+                  selected={false}
+                  desktopPresentation
+                />
               </div>
             )}
           </DragOverlay>
@@ -821,7 +896,7 @@ function FinishedStrip({
     <section
       aria-label="Finished"
       data-testid="factory-lane-finished"
-      className="flex w-12 shrink-0 flex-col items-center rounded-xl bg-muted/30 py-2"
+      className={cn("relative flex w-12 shrink-0 flex-col items-center py-2", LANE_DIVIDER_CLASS)}
     >
       <Button
         variant="ghost"
@@ -853,6 +928,7 @@ function TicketLane({
   dragHeld = false,
   suppressClick,
   inTab = false,
+  scrollPaused = false,
   selectedTicketId,
   overlayClearance,
 }: {
@@ -874,6 +950,7 @@ function TicketLane({
   suppressClick?: () => boolean;
   /** Fills a phone's lane tab, whose trigger already names it. */
   inTab?: boolean;
+  scrollPaused?: boolean;
   selectedTicketId: string | null;
   overlayClearance?: string;
 }) {
@@ -900,6 +977,7 @@ function TicketLane({
   const pages = lane.data?.pages ?? [];
   let content: ReactNode = (
     <TicketCards
+      desktopPresentation={!inTab}
       tickets={pages.flatMap((page) => page.tickets)}
       unread={pages.flatMap((page) => page.unread)}
       cancelled={cancelled}
@@ -934,6 +1012,8 @@ function TicketLane({
       onCollapsedChange={onCollapsedChange}
       droppable={draggable}
       inTab={inTab}
+      scrollKey={scrollPaused ? null : JSON.stringify(["factory-lane", projectId, stage.id])}
+      scrollReady={lane.data !== undefined}
       overlayClearance={overlayClearance}
     >
       {content}
@@ -981,6 +1061,8 @@ function LaneShell({
   onCollapsedChange,
   droppable = false,
   inTab = false,
+  scrollKey = null,
+  scrollReady = false,
   children,
   overlayClearance,
 }: {
@@ -992,9 +1074,13 @@ function LaneShell({
   /** A dragged card can be dropped here, moving it to this stage. */
   droppable?: boolean;
   inTab?: boolean;
+  scrollKey?: string | null;
+  scrollReady?: boolean;
   children: ReactNode;
   overlayClearance?: string;
 }) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const onScroll = useScrollRestore(scrollRef, collapsed ? null : scrollKey, scrollReady);
   const drop = useDroppable({
     id: `lane:${stage.id}`,
     data: { stageId: stage.id },
@@ -1009,7 +1095,8 @@ function LaneShell({
         data-testid={`factory-lane-${stage.id}`}
         data-collapsed=""
         className={cn(
-          "flex w-12 shrink-0 flex-col items-center rounded-xl bg-muted/30 py-2",
+          "relative flex w-12 shrink-0 flex-col items-center py-2",
+          LANE_DIVIDER_CLASS,
           dropTarget && "ring-2 ring-primary",
         )}
       >
@@ -1054,20 +1141,22 @@ function LaneShell({
       className={cn(
         inTab
           ? "flex min-h-0 flex-1 flex-col px-4 pt-3"
-          : "flex max-w-[calc(440px+1rem)] min-w-52 flex-1 basis-0 flex-col rounded-xl bg-muted/30 px-2 pt-2",
+          : "relative flex max-w-[calc(440px+1rem)] min-w-52 flex-1 basis-0 flex-col px-2 pt-3",
+        !inTab && LANE_DIVIDER_CLASS,
         dropTarget && "ring-2 ring-primary",
       )}
     >
       {!inTab && (
-        <div className="flex shrink-0 items-center gap-1 px-1.5 pt-1.5 pb-3">
+        <div className="flex h-6 shrink-0 items-center gap-1 mb-3">
           <h2 className="flex min-w-0 flex-1 items-center justify-between gap-2 text-sm font-medium text-muted-foreground">
-            <StageBadge stage={stage} showInstructions />
+            <StageBadge stage={stage} showInstructions className="h-6 rounded-md px-2.5" />
             {countLabel !== undefined && <span className="tabular-nums">{countLabel}</span>}
           </h2>
           {onFold && (
             <Button
               variant="ghost"
               size="icon-xs"
+              className="size-6"
               data-fold-finished=""
               aria-label="Fold finished stages"
               title="Fold finished stages"
@@ -1080,6 +1169,7 @@ function LaneShell({
             <Button
               variant="ghost"
               size="icon-xs"
+              className="size-6"
               data-lane-toggle={stage.id}
               aria-label={`Collapse ${stage.name}`}
               title={`Collapse ${stage.name}`}
@@ -1091,6 +1181,8 @@ function LaneShell({
         </div>
       )}
       <div
+        ref={scrollRef}
+        onScroll={onScroll}
         className="-mx-2 flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2"
         style={{ paddingBottom: overlayClearance }}
       >
