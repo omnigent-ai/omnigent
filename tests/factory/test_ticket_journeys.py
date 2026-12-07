@@ -661,6 +661,11 @@ async def test_filter_routes_bind_capabilities_lanes_and_counts(
     settings_path = f"/v1/projects/{board.project}/factory"
     settings = (await board.client.get(settings_path, headers=AS_ALICE)).json()
     assert settings["ticket_filters"] and settings["ticket_filter_groups"] == ["owner"]
+    # Capability values must match the filters clients can safely offer.
+    assert settings["ticket_action_filters"] == {
+        "needs": ["you", "input"],
+        "unknown_counts": True,
+    }
     _share(db_uri, board.project, LEVEL_EDIT)
     for user in (AS_ALICE, AS_ALICE, AS_BOB):
         await call("POST", title="Owned", user=user)
@@ -1364,6 +1369,8 @@ async def test_board_action_filters_page_and_count_the_same_asks(
 ) -> None:
     """Guards caller-relative paging and clearing across real routes, lanes and ask events."""
     from omnigent.db.db_models import SqlProjectTicket
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
     if encrypted:
         from omnigent.db import envelope
@@ -1441,7 +1448,24 @@ async def test_board_action_filters_page_and_count_the_same_asks(
             "more": False,
             "complete": True,
         }
-    await call("POST", "/" + asked["id"] + "/comments", user=AS_BOB, text="Answered")
+    # Latest responders replace the old routing; a stored self-mention must not match its asker.
+    project = SqlAlchemyProjectStore(db_uri).get(board.project, user_id=ALICE)
+    assert project is not None
+    agent_session = _from_agent(db_uri, BOB)[ORCHESTRATION_SOURCE_HEADER]
+    for session_id, responders in ((agent_session, [ALICE]), (None, [ALICE, BOB])):
+        board.factory.tickets.append_event(
+            board.project,
+            asked["id"],
+            kind="ask",
+            actor=ticket_store.EventActor(user_id=BOB, session_id=session_id),
+            payload={"reason": "question", "responders": responders, "question": "Rerouted ask"},
+        )
+        for viewer in (ALICE, BOB):
+            listed = tickets.list_tickets(
+                board.factory, FactoryCaller(viewer, project, LEVEL_READ), needs="you"
+            )
+            assert (asked["id"] in {row["id"] for row in listed["data"]}) == (viewer == ALICE)
+    await call("POST", "/" + asked["id"] + "/comments", text="Answered")
     assert [row["id"] for row in (await call("GET", "?needs=input"))["data"]] == [second["id"]]
     # Exact owner matching excludes an unowned ticket even when its requester is the viewer.
     with board.factory.tickets._engine.begin() as connection:

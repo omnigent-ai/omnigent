@@ -59,7 +59,6 @@ describe("shortcut registry", () => {
       "approval.decline",
       "question.next",
       "question.pickOption",
-      "question.cancel",
       "model.picker",
       "model.cycle",
       "effort.cycle",

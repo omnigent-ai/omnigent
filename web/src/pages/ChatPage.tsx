@@ -32,6 +32,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
+import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -313,6 +314,10 @@ import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatal
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
+import {
+  ComposerContextTray,
+  useComposerContextTray,
+} from "@/components/composer/ComposerContextTray";
 import { ComposerGitStatusSource } from "@/components/composer/ComposerGitStatusSource";
 import type { ComposerGitStatus } from "@/hooks/useComposerGitStatus";
 import { composerContextFromLabels } from "@/lib/composerContextAdapters";
@@ -4217,6 +4222,20 @@ function ComposerImpl(
     clearText: () => setValue(""),
   });
   const showMcpServers = mcpPanelRequested && !slashCompletion.inline;
+  // The context tray and the slash menu share the slot above the card: one opening closes the other.
+  const contextTray = useComposerContextTray(conversationId ?? null);
+  const composerContextTrayOpen =
+    contextTray.open &&
+    !slashCompletion.open &&
+    !isMobile &&
+    conversationId != null &&
+    composerContextWindow != null &&
+    composerContextWindow > 0 &&
+    composerTokensUsed != null;
+  const { setOpen: setContextTrayOpen } = contextTray;
+  useEffect(() => {
+    if (slashCompletion.open) setContextTrayOpen(false);
+  }, [slashCompletion.open, setContextTrayOpen]);
   // Clear on both edges: a popup that rejects after the panel closes would
   // otherwise greet the next open with a stale message.
   const { clearError: clearLiveMcpReconnectError } = liveMcpReconnect;
@@ -4796,6 +4815,15 @@ function ComposerImpl(
       dismissBtwSidechat();
       return;
     }
+    if (
+      e.key === "Escape" &&
+      composerContextTrayOpen &&
+      !isKeyOwningOverlayOpen(composerFormRef.current)
+    ) {
+      e.preventDefault();
+      contextTray.close(true);
+      return;
+    }
     // Over a full screen space, Esc closes the composer's popover; the draft stays.
     if (e.key === "Escape" && onEscape) {
       e.preventDefault();
@@ -4992,7 +5020,7 @@ function ComposerImpl(
         formComposingRef.current = false;
       }}
       onKeyDown={
-        onEscape
+        onEscape || composerContextTrayOpen
           ? (event) => {
               if (event.key !== "Escape" || event.defaultPrevented) return;
               // An Escape that cancels IME composition stays with the input method.
@@ -5002,8 +5030,13 @@ function ComposerImpl(
                 !composerFormRef.current?.contains(event.target)
               )
                 return;
-              event.preventDefault();
-              onEscape();
+              if (composerContextTrayOpen && !isKeyOwningOverlayOpen(composerFormRef.current)) {
+                event.preventDefault();
+                contextTray.close(true);
+              } else if (onEscape) {
+                event.preventDefault();
+                onEscape();
+              }
             }
           : undefined
       }
@@ -5109,6 +5142,9 @@ function ComposerImpl(
                   <ComposerContextRing
                     contextWindow={composerContextWindow}
                     tokensUsed={composerTokensUsed}
+                    onToggleBreakdown={conversationId ? contextTray.toggle : undefined}
+                    breakdownOpen={contextTray.open}
+                    triggerRef={contextTray.ringRef}
                   />
                 </div>
               </ComposerWorkspaceBar>
@@ -5261,6 +5297,17 @@ function ComposerImpl(
                   onMcpReconnect={isReadOnly ? undefined : liveMcpReconnect.reconnect}
                   mcpReconnectingName={liveMcpReconnect.reconnectingName}
                   mcpReconnectError={liveMcpReconnect.error}
+                />
+              )}
+              {/* Context usage — the ring's tray, in the slash menu's slot when that is closed. */}
+              {composerContextTrayOpen && (
+                <ComposerContextTray
+                  sessionId={conversationId}
+                  turnActive={computeIsTurnActive(sessionStatus, isStreaming)}
+                  contextWindow={composerContextWindow}
+                  tokensUsed={composerTokensUsed}
+                  anchorRef={contextTray.ringRef}
+                  onClose={contextTray.close}
                 />
               )}
               {/* "@"-file-mention browser - sessions gated by ``mentionEnabled``.

@@ -228,6 +228,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _HOST_LAUNCH_RESULT_TIMEOUT_S,
     _KIMI_NATIVE_HARNESS,
     _LABEL_VALUE_MAX_LEN,
+    _LAST_CONTEXT_WINDOW_LABEL_KEY,
     _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY,
     _LAST_TASK_ERROR_AT_LABEL_KEY,
     _LAST_TASK_ERROR_CAUSE_LABEL_KEY,
@@ -343,6 +344,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_metadata_logging import harness_attributes
+from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
 from omnigent.spec.types import (
     AgentSpec,
@@ -11510,6 +11512,33 @@ def _spec_harness(spec: AgentSpec) -> str:
     return canonicalize_harness(harness) or harness
 
 
+def _session_model_and_context_window(
+    conv: Conversation, spec: AgentSpec | None
+) -> tuple[str | None, int | None]:
+    from omnigent.llms.context_window import resolve_effective_context_window
+    from omnigent.onboarding.provider_config import harness_owns_its_credential
+
+    owns_model = spec is not None and harness_owns_its_credential(
+        conv.harness_override or _spec_harness(spec)
+    )
+    model = spec.executor.model if spec is not None and not owns_model else None
+    raw_window = conv.labels.get(_LAST_CONTEXT_WINDOW_LABEL_KEY)
+    if isinstance(raw_window, str) and raw_window.isdigit() and (observed := int(raw_window)) > 0:
+        return model, observed
+    if spec is None:
+        return model, None
+    try:
+        window = resolve_effective_context_window(
+            None if owns_model else spec.executor.context_window,
+            model,
+            model_override=conv.model_override,
+        )
+    except Exception:  # noqa: BLE001
+        _logger.debug("Could not resolve a context window for %s", conv.id, exc_info=True)
+        window = None
+    return model, window
+
+
 def _spec_config_flag_explicitly_disabled(spec: AgentSpec, key: str) -> bool:
     """
     Return whether an ``executor.config`` flag is explicitly set false.
@@ -12445,13 +12474,17 @@ async def _notify_runner_of_bundled_child(
             if conversation is not None:
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
-                body = await with_session_instructions(
-                    build_runner_session_init_payload(
+                body = await with_execution_source(
+                    await with_session_instructions(
+                        build_runner_session_init_payload(
+                            conversation,
+                            server_version=VERSION,
+                            suppress_recovery_turn=True,
+                        ),
                         conversation,
-                        server_version=VERSION,
-                        suppress_recovery_turn=True,
                     ),
                     conversation,
+                    conversations=conversation_store,
                 )
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
             # The runner falls back to fetching the row.

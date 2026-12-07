@@ -131,7 +131,7 @@ from omnigent.process_logging import (
     process_log_dir_reference,
 )
 from omnigent.util.json_types import JsonObject as _JsonObject
-from omnigent.util.server_url import ServerUrl
+from omnigent.util.server_url import ServerUrl, format_host_port
 from omnigent.util.server_url import org_id_from_url as _org_id_from_url
 from omnigent.util.uuid import normalize_uuid
 
@@ -159,6 +159,70 @@ def _load_config(path: str | None) -> dict[str, Any]:  # type: ignore[explicit-a
         return {}
     with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
+
+
+def _resolve_server_configuration(
+    config_path: str | None,
+    database_uri: str | None,
+    conversation_database_uri: str | None,
+    artifact_location: str | None,
+) -> dict[str, Any]:
+    """Resolve file settings and storage locations once for startup."""
+    from omnigent.server.server_config import (
+        SESSION_TITLE_INSTRUCTIONS_KEY,
+        load_server_config,
+    )
+
+    cfg = _load_config(config_path)
+    authority_id = cfg.get("shared_preferences_authority_id")
+    if authority_id is not None:
+        from pydantic import TypeAdapter, ValidationError
+
+        from omnigent.preference_sync import Name
+
+        try:
+            authority_id = TypeAdapter(Name).validate_python(authority_id)
+        except ValidationError:
+            raise click.ClickException(
+                "Invalid shared_preferences_authority_id: expected a nonempty string "
+                "of at most 128 characters without surrounding whitespace."
+            ) from None
+    server_config: dict[str, Any] | None = cfg
+    if config_path is None:
+        # Without -c, create_app gets the resolved server config (OMNIGENT_CONFIG
+        # or <data_dir>/config.yaml); the user config only fills in
+        # session_title_instructions when the server config leaves it unset.
+        resolved_server_config = dict(load_server_config())
+        title_instructions = _load_global_config().get(SESSION_TITLE_INSTRUCTIONS_KEY)
+        if title_instructions is not None:
+            resolved_server_config.setdefault(SESSION_TITLE_INSTRUCTIONS_KEY, title_instructions)
+        # Pass the dict even when empty so create_app doesn't re-read the file.
+        server_config = resolved_server_config
+
+    # Let the server-config reader (branding) see the same ``-c`` file.
+    if config_path:
+        os.environ["OMNIGENT_CONFIG"] = str(Path(config_path).resolve())
+
+    # CLI args take precedence over config file, which takes precedence
+    # over defaults.
+    db_uri = database_uri or cfg.get("database_uri", _default_db_uri())
+    conv_db_uri = conversation_database_uri or cfg.get("conversation_database_uri", None)
+    art_loc = artifact_location or cfg.get("artifact_location", _default_artifact_location())
+
+    # Resolve relative artifact location against config file's directory
+    # (only when the value came from the config file, not CLI).
+    if config_path and artifact_location is None and not Path(art_loc).is_absolute():
+        art_loc = str(Path(config_path).parent / art_loc)
+
+    return {
+        "config_path": config_path,
+        "cfg": cfg,
+        "server_config": server_config,
+        "database_uri": db_uri,
+        "authority_id": authority_id,
+        "conversation_database_uri": conv_db_uri,
+        "artifact_location": art_loc,
+    }
 
 
 def _parse_model_prefixes(
@@ -4715,6 +4779,19 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 
 @cli.group("server", invoke_without_command=True)
 @click.option(
+    "--plane-child",
+    is_flag=True,
+    hidden=True,
+    allow_from_autoenv=False,
+    help="Internal: run a child started by the two-process supervisor.",
+)
+@click.option(
+    "--two-process",
+    is_flag=True,
+    hidden=True,
+    help="Advanced: supervise a session process and a project process.",
+)
+@click.option(
     "--plane",
     type=click.Choice(["all", "session", "project"]),
     default="all",
@@ -4838,6 +4915,8 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 @click.pass_context
 def server(
     ctx: click.Context,
+    plane_child: bool,
+    two_process: bool,
     plane: str,
     host: str,
     port: int,
@@ -4866,6 +4945,7 @@ def server(
     :param host: Interface to bind, e.g. ``"127.0.0.1"``.
     :param ctx: Click invocation context used to tell whether
         ``--port`` came from the command line or from the default.
+    :param two_process: Explicitly supervise one child for each plane.
     :param port: TCP port to listen on, e.g. ``6767``.
     :param database_uri: Optional database URI, e.g.
         ``"sqlite:///omnigent.db"``.
@@ -4893,6 +4973,10 @@ def server(
         var that ``create_app`` reads; ``None`` leaves the env var untouched.
     :returns: None.
     """
+    if two_process and plane != "all":
+        raise click.UsageError("--two-process cannot be combined with a non-all --plane.")
+    if plane_child and (plane == "all" or two_process or background or ctx.invoked_subcommand):
+        raise click.UsageError("--plane-child requires a foreground session or project plane.")
     if plane != "all" and (background or ctx.invoked_subcommand is not None):
         raise click.UsageError("A non-all --plane is supported only for a foreground server.")
 
@@ -4901,14 +4985,27 @@ def server(
         # below is the server path for the bare ``server`` group.
         return
 
-    if plane == "project" and agent_dirs:
-        raise click.UsageError("Agent registration is unavailable with --plane project")
-    schema_kwargs: SchemaOptions = {"schema_policy": "verify"} if plane != "all" else {}
+    from omnigent.planes import supervisor
 
+    child_transport = supervisor.consume_child_transport(supervised=plane_child)
+    if child_transport is not None:
+        supervisor.watch_parent(child_transport.parent_fd)
+        database_uri = child_transport.database_uri or database_uri
+        conversation_database_uri = (
+            child_transport.conversation_database_uri or conversation_database_uri
+        )
+        artifact_location = child_transport.artifact_location or artifact_location
     # Socket binds use bare IPv6 addresses; URLs use brackets.
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
 
+    listener = None
+    if listen_fd is not None and (two_process or not background):
+        from omnigent.server_listener import inherited_server_listener
+
+        listener = ctx.with_resource(inherited_server_listener(listen_fd))
+        if listener.getsockname()[:2] != (host, port):
+            raise click.UsageError("Inherited listener does not match --host and --port")
     # --base-path is sugar for OMNIGENT_WEB_BASE_PATH, which create_app reads.
     # An env var (not a create_app kwarg) so the same toggle reaches every
     # startup path (Docker entrypoint, canonical local server, e2e harness)
@@ -4918,6 +5015,14 @@ def server(
     # server (which spawns inheriting this process's environ) picks it up too.
     if base_path:
         os.environ["OMNIGENT_WEB_BASE_PATH"] = base_path
+
+    pair_lease = None
+    pair_sandbox_config = None
+    resolved_configuration = None
+
+    if plane == "project" and agent_dirs:
+        raise click.UsageError("Agent registration is unavailable with --plane project")
+    schema_kwargs: SchemaOptions = {"schema_policy": "verify"} if plane != "all" else {}
 
     if background:
         if memory_backend is not None:
@@ -4930,19 +5035,24 @@ def server(
         # `omnigent server --background` is the canonical spelling for the
         # detached server; the deprecated ``server start`` alias routes to the
         # same helper so both spellings can never drift.
-        _run_background_server()
+        if two_process:
+            _run_background_server(two_process=True)
+        else:
+            _run_background_server()
         return
 
     port_source = ctx.get_parameter_source("port")
     port_was_explicit = port_source is click.core.ParameterSource.COMMANDLINE
-    listener = None
-    if listen_fd is not None:
-        from omnigent.server_listener import inherited_server_listener
-
-        listener = ctx.with_resource(inherited_server_listener(listen_fd))
-        if listener.getsockname()[:2] != (host, port):
-            raise click.UsageError("Inherited listener does not match --host and --port")
-    elif port_was_explicit:
+    inherited_listener = child_transport.public_fd if child_transport is not None else None
+    supervised_child = plane_child
+    if listener is None and inherited_listener is not None:
+        listener = ctx.with_resource(socket.socket(fileno=int(inherited_listener)))
+    elif (
+        listener is None
+        and port_was_explicit
+        and not two_process
+        and not (supervised_child and plane == "project")
+    ):
         listener = ctx.with_resource(_bind_server_listener(host, port))
         if port == 0:
             port = int(listener.getsockname()[1])
@@ -4994,6 +5104,43 @@ def server(
     # See _apply_bind_auth_defaults for the full decision matrix.
     _apply_bind_auth_defaults(host)
 
+    # A local foreground start follows the normal health-only reuse rule.
+    if two_process and not background:
+        from omnigent.host.local_server import _local_data_dir
+
+        if _is_canonical_local_server:
+            pair_url = supervisor.reusable(_local_data_dir())
+            if pair_url is not None:
+                click.echo(f"A two-process server is already running at {pair_url} — reusing it.")
+                return
+        resolved_configuration = _resolve_server_configuration(
+            config_path, database_uri, conversation_database_uri, artifact_location
+        )
+        from omnigent.server.managed_hosts import parse_sandbox_config
+
+        try:
+            pair_sandbox_config = parse_sandbox_config(
+                resolved_configuration["cfg"].get("sandbox")
+            )
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+        pair_local = (
+            _is_canonical_local_server or os.environ.get("OMNIGENT_PLANE_LOCAL_PAIR") == "1"
+        )
+        from omnigent.server.auth import resolve_auth_source
+
+        if resolve_auth_source() == "accounts":
+            from omnigent.server.accounts_secret import load_or_generate_cookie_secret
+
+            cookie_root = (
+                _local_data_dir() if pair_local else resolved_configuration["artifact_location"]
+            )
+            os.environ.setdefault(
+                "OMNIGENT_ACCOUNTS_COOKIE_SECRET", load_or_generate_cookie_secret(cookie_root)
+            )
+        pair_signature = server_config_signature(two_process=True)
+        pair_lease = ctx.with_resource(supervisor.PairLease(_local_data_dir(), pair_signature))
+
     if _is_canonical_local_server:
         from omnigent.host.local_server import (
             local_server_url_if_healthy,
@@ -5001,6 +5148,11 @@ def server(
         )
 
         _existing = local_server_url_if_healthy()
+        if _existing is not None and pair_lease is not None:
+            raise click.ClickException(
+                "A local server is already running with different settings. Stop it before "
+                "starting the two-process server."
+            )
         if _existing is not None:
             click.echo(
                 f"A local server is already running at {_existing} — reusing it.\n"
@@ -5016,16 +5168,17 @@ def server(
             )
         port = _picked
 
+    if pair_lease is not None and listener is None:
+        listener = ctx.with_resource(_bind_server_listener(host, port))
+        if port == 0:
+            port = int(listener.getsockname()[1])
+
     import uvicorn
     import uvicorn.server
 
     from omnigent.server.app import _ensure_default_agents, create_app
     from omnigent.server.auth import create_auth_provider
-    from omnigent.server.server_config import (
-        SESSION_TITLE_INSTRUCTIONS_KEY,
-        config_str_list,
-        load_server_config,
-    )
+    from omnigent.server.server_config import config_str_list
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
     from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -5037,46 +5190,16 @@ def server(
     from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
     from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
 
-    cfg = _load_config(config_path)
-    authority_id = cfg.get("shared_preferences_authority_id")
-    if authority_id is not None:
-        from pydantic import TypeAdapter, ValidationError
-
-        from omnigent.preference_sync import Name
-
-        try:
-            authority_id = TypeAdapter(Name).validate_python(authority_id)
-        except ValidationError:
-            raise click.ClickException(
-                "Invalid shared_preferences_authority_id: expected a nonempty string "
-                "of at most 128 characters without surrounding whitespace."
-            ) from None
-    server_config: dict[str, Any] | None = cfg
-    if config_path is None:
-        # Without -c, create_app gets the resolved server config (OMNIGENT_CONFIG
-        # or <data_dir>/config.yaml); the user config only fills in
-        # session_title_instructions when the server config leaves it unset.
-        resolved_server_config = dict(load_server_config())
-        title_instructions = _load_global_config().get(SESSION_TITLE_INSTRUCTIONS_KEY)
-        if title_instructions is not None:
-            resolved_server_config.setdefault(SESSION_TITLE_INSTRUCTIONS_KEY, title_instructions)
-        # Pass the dict even when empty so create_app doesn't re-read the file.
-        server_config = resolved_server_config
-
-    # Let the server-config reader (branding) see the same ``-c`` file.
-    if config_path:
-        os.environ["OMNIGENT_CONFIG"] = str(Path(config_path).resolve())
-
-    # CLI args take precedence over config file, which takes precedence
-    # over defaults.
-    db_uri = database_uri or cfg.get("database_uri", _default_db_uri())
-    conv_db_uri = conversation_database_uri or cfg.get("conversation_database_uri", None)
-    art_loc = artifact_location or cfg.get("artifact_location", _default_artifact_location())
-
-    # Resolve relative artifact location against config file's directory
-    # (only when the value came from the config file, not CLI).
-    if config_path and artifact_location is None and not Path(art_loc).is_absolute():
-        art_loc = str(Path(config_path).parent / art_loc)
+    if resolved_configuration is None:
+        resolved_configuration = _resolve_server_configuration(
+            config_path, database_uri, conversation_database_uri, artifact_location
+        )
+    cfg = resolved_configuration["cfg"]
+    authority_id = resolved_configuration["authority_id"]
+    server_config = resolved_configuration["server_config"]
+    db_uri = resolved_configuration["database_uri"]
+    conv_db_uri = resolved_configuration["conversation_database_uri"]
+    art_loc = resolved_configuration["artifact_location"]
 
     # SQLite won't create the DB file's parent dir; do it before any store
     # connects, else a fresh <data_dir> (first run, or a cleared dir) fails
@@ -5118,6 +5241,42 @@ def server(
     space_store = LocalSpaceStore(
         space_location, maintain=resolve_feature_flags().enabled(Feature.SPACES)
     )
+
+    if pair_lease is not None:
+        arguments = [
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--database-uri",
+            db_uri,
+            "--artifact-location",
+            str(art_loc),
+        ]
+        for flag, value in (
+            ("--conversation-database-uri", conv_db_uri),
+            ("--config", resolved_configuration["config_path"]),
+            ("--memory-backend", memory_backend),
+            ("--execution-timeout", execution_timeout),
+        ):
+            if value is not None:
+                arguments.extend([flag, str(value)])
+        for agent_dir in agent_dirs:
+            arguments.extend(["--agent", agent_dir])
+        if not auto_open:
+            arguments.append("--no-open")
+        supervisor.run_pair(
+            pair_lease,
+            arguments=arguments,
+            host=host,
+            port=port,
+            listener=listener,
+            canonical=_is_canonical_local_server,
+            shutdown_drain_s=(
+                pair_sandbox_config.shutdown_drain_s if pair_sandbox_config is not None else 0
+            ),
+        )
+        return
 
     # Initialize the runtime with store references so workflow code
     # can access them via getter functions (get_agent_cache(), etc.).
@@ -5282,8 +5441,6 @@ def server(
             "OMNIGENT_ACCOUNTS_COOKIE_SECRET",
             load_or_generate_cookie_secret(art_loc),
         )
-        from omnigent.util.server_url import format_host_port
-
         os.environ.setdefault(
             "OMNIGENT_ACCOUNTS_BASE_URL", f"http://{format_host_port(host, port)}"
         )
@@ -5413,6 +5570,14 @@ def server(
         timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
     try:
+        if supervised_child:
+            import asyncio
+
+            from omnigent.planes.listeners import serve
+
+            assert child_transport is not None
+            asyncio.run(serve(app, _config, plane, listener, child_transport))
+            return
         server_instance = ShutdownSignalingServer(_config)
         if listener is not None:
             server_instance.run(sockets=[listener])
@@ -5427,6 +5592,19 @@ def server(
             from omnigent.host.local_server import clear_local_server_record
 
             clear_local_server_record()
+
+
+def _stop_untracked_server_or_pair() -> int | None:
+    """Use the pair's grace before falling back to the ordinary orphan sweep."""
+    from omnigent.host.local_server import _local_data_dir
+    from omnigent.planes.supervisor import PairSurvivors, stop_untracked_pair
+
+    try:
+        pid = stop_untracked_pair(_local_data_dir())
+    except PairSurvivors as exc:
+        click.echo(f"Warning: {exc.format_message()}", err=True)
+        return None
+    return pid if pid is not None else stop_untracked_local_server()
 
 
 def _stop_local_server_and_daemon(*, force: bool) -> bool:
@@ -5454,11 +5632,11 @@ def _stop_local_server_and_daemon(*, force: bool) -> bool:
     # Also catch an orphan on the canonical port whose pidfile was lost, so
     # `server stop` isn't blind to it (it reported "No background server is
     # running" while one was still listening on the default port).
-    orphan_pid = stop_untracked_local_server()
+    orphan_pid = _stop_untracked_server_or_pair()
     return was_running or orphan_pid is not None
 
 
-def _run_background_server() -> None:
+def _run_background_server(*, two_process: bool = False) -> None:
     """Ensure (or reuse) the managed detached local server and report it.
 
     The shared body of ``omnigent server --background`` and its deprecated
@@ -5468,7 +5646,11 @@ def _run_background_server() -> None:
 
     :returns: None.
     """
-    startup = ensure_local_omnigent_server()
+    startup = (
+        ensure_local_omnigent_server(two_process=True)
+        if two_process
+        else ensure_local_omnigent_server()
+    )
     verb = (
         "Started background server at"
         if startup.spawned
@@ -5674,7 +5856,7 @@ def stop(force: bool) -> None:
     # of (a torn/cleared record, or a respawn that landed elsewhere). Without
     # this, that server survives the off-switch — the exact "I ran stop and a
     # server is still on the default port" symptom.
-    orphan_pid = stop_untracked_local_server()
+    orphan_pid = _stop_untracked_server_or_pair()
 
     parts: list[str] = []
     if stopped:

@@ -15,6 +15,35 @@ from omnigent.cli import _HostDaemonRecord, _SessionPagesResult, cli
 from omnigent.host.local_server import LocalServerInfo, LocalServerStartup
 
 
+@pytest.mark.parametrize("drain_s", [0.0, 5.0, 20.0])
+def test_pair_shutdown_covers_application_drain(drain_s):
+    # The process deadline must cover lifespan work after uvicorn's separate connection drain.
+    from omnigent.host.local_server import _STOP_GRACE_S
+    from omnigent.planes.supervisor import shutdown_grace
+    from omnigent.server.graceful_shutdown import SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S
+
+    assert shutdown_grace(drain_s) >= (
+        drain_s + SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S + _STOP_GRACE_S
+    )
+
+
+@pytest.mark.parametrize("extra_byte", [False, True])
+def test_plane_socket_path_length_boundary(extra_byte):
+    # Unix sockets count encoded bytes, so a valid data directory can still exceed the limit.
+    import os
+    import sys
+
+    from omnigent.planes.supervisor import validate_socket_paths
+
+    limit = 104 if sys.platform == "darwin" else 108
+    root = Path("/é" + "x" * (limit - len(os.fsencode("/é/plane-project.sock")) - 1))
+    if extra_byte:
+        with pytest.raises(ClickException, match="shorter OMNIGENT_DATA_DIR"):
+            validate_socket_paths(Path(str(root) + "x"))
+    else:
+        validate_socket_paths(root)
+
+
 @pytest.mark.parametrize("plane", ["project", "session"])
 @pytest.mark.parametrize("order", ["plane-first", "background-first", "alias"])
 def test_split_plane_background_refuses_before_dispatch(monkeypatch, plane, order):
@@ -97,6 +126,289 @@ def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, 
         for app in apps:
             if app.state.factory is not None:
                 app.state.factory.close()
+
+
+@pytest.mark.parametrize("plane", ["session", "project"])
+def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: str) -> None:
+    # Resolved settings must survive both child commands without exposing file-only secrets in ps.
+    from omnigent.cli import _load_config
+    from omnigent.planes.supervisor import child_command
+
+    config = tmp_path / "private.yaml"
+    import yaml
+    from sqlalchemy.engine import URL
+
+    settings_from_file = {
+        key: URL.create(
+            "postgresql",
+            username="fixture-user",
+            password="config-only-secret",
+            host="example.invalid",
+            database=database,
+        ).render_as_string(hide_password=False)
+        for key, database in (
+            ("database_uri", "main"),
+            ("conversation_database_uri", "conversations"),
+        )
+    }
+    config.write_text(yaml.safe_dump(settings_from_file))
+    settings = _load_config(str(config))
+    argv, env = child_command(
+        plane,
+        [
+            "--database-uri",
+            settings["database_uri"],
+            "--conversation-database-uri",
+            settings["conversation_database_uri"],
+            "--config",
+            str(config),
+        ],
+        {},
+    )
+    assert "config-only-secret" not in " ".join(argv)
+    assert all(value not in " ".join(argv) for value in settings.values())
+    assert env["OMNIGENT_DATABASE_URI"] == settings["database_uri"]
+    assert env["OMNIGENT_CONVERSATION_DATABASE_URI"] == settings["conversation_database_uri"]
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize(
+    "case",
+    [
+        "loopback",
+        "non-loopback",
+        "dedicated-record",
+        "stopping",
+        "clock-shift",
+        "adopt-bad-record",
+        "runner-token-replaced",
+        "environment-config",
+        "foreground-config-parity",
+        "ipv6-cli-bare",
+        "ipv6-cli-bracketed",
+    ],
+)
+def test_identical_base_path_invocation_reuses_recorded_pair(
+    tmp_path, monkeypatch, caplog, case, db_uri
+):
+    # Health permits canonical foreground reuse; adoption also verifies the runtime signature.
+    import contextlib
+    import fcntl
+    import os
+
+    import httpx
+    import yaml
+
+    from omnigent.cli import _resolve_server_configuration
+    from omnigent.host import local_server
+    from omnigent.planes.supervisor import _identity
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "/proxy")
+    monkeypatch.delenv("OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD", raising=False)
+    for variable in (
+        "OMNIGENT_AUTH_PROVIDER",
+        "OMNIGENT_AUTH_ENABLED",
+        "OMNIGENT_LOCAL_SINGLE_USER",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.delenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", raising=False)
+    if case == "runner-token-replaced":
+        monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "runner-policy-before")
+    host = "0.0.0.0" if case == "non-loopback" else "127.0.0.1"
+    if case.startswith("ipv6-"):
+        host = "[::1]" if case.endswith("bracketed") else "::1"
+        monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "accounts")
+        monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
+        monkeypatch.setenv("OMNIGENT_ACCOUNTS_COOKIE_SECRET", "ab" * 32)
+        monkeypatch.setenv("OMNIGENT_ACCOUNTS_BASE_URL", "http://[::1]:6767")
+    if host == "0.0.0.0":
+        monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
+    config = tmp_path / "server.yaml"
+    settings = {
+        "sandbox": {"provider": "e2b", "server_url": "https://example.test", "shutdown_drain_s": 5}
+    }
+    config.write_text(yaml.safe_dump(settings))
+    arguments = [
+        "--two-process",
+        "--host",
+        host,
+        "--config",
+        str(config),
+        "--base-path",
+        "/proxy",
+        "--no-open",
+    ]
+    if case in {"environment-config", "foreground-config-parity"} or case.startswith("ipv6-cli-"):
+        monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "user"))
+        user = tmp_path / "user" / "config.yaml"
+        user.parent.mkdir()
+        user.write_text("admins: [global-admin]\n")
+        if case == "foreground-config-parity" or case.startswith("ipv6-cli-"):
+            monkeypatch.delenv("OMNIGENT_CONFIG", raising=False)
+            data_config = tmp_path / "config.yaml"
+            data_config.write_text("admins: [server-admin]\n")
+            monkeypatch.setenv(
+                "OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials")
+            )
+            import uvicorn.server
+
+            from omnigent.planes import supervisor
+            from omnigent.server import app as app_module
+
+            # Intercept startup after real CLI resolution; no listener serves or runner starts.
+            configurations = []
+            apps = []
+            original_create_app = app_module.create_app
+
+            def observe_app(**kwargs):
+                app = original_create_app(**kwargs)
+                apps.append(app)
+                configurations.append(
+                    {
+                        name: kwargs[name]
+                        for name in (
+                            "server_config",
+                            "admins",
+                            "allowed_domains",
+                            "policy_modules",
+                            "sandbox_config",
+                        )
+                    }
+                )
+                return app
+
+            def observe_pair(lease, *, arguments, **kwargs):
+                # Resolve the actual child arguments emitted by the supervised CLI branch.
+                duplicate = os.dup(kwargs["listener"].fileno())
+                try:
+                    child = CliRunner().invoke(
+                        cli,
+                        [
+                            "server",
+                            *arguments,
+                            "--plane",
+                            "session",
+                            "--listen-fd",
+                            str(duplicate),
+                        ],
+                    )
+                    assert child.exit_code == 0, child.output
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.close(duplicate)
+
+            monkeypatch.setattr(app_module, "create_app", observe_app)
+            monkeypatch.setattr(supervisor, "run_pair", observe_pair)
+            monkeypatch.setattr(uvicorn.server.Server, "run", lambda *args, **kwargs: None)
+            try:
+                for flags in ([], ["--two-process"]):
+                    monkeypatch.delenv("OMNIGENT_CONFIG", raising=False)
+                    result = CliRunner().invoke(
+                        cli,
+                        [
+                            "server",
+                            "--host",
+                            host,
+                            "--no-open",
+                            "--port",
+                            "0",
+                            "--database-uri",
+                            db_uri,
+                            "--artifact-location",
+                            str(tmp_path / "artifacts"),
+                            *flags,
+                        ],
+                    )
+                    assert result.exit_code == 0, result.output
+                assert len(configurations) == 2
+                assert configurations[0] == configurations[1]
+                assert configurations[1] == {
+                    "server_config": {"admins": ["server-admin"]},
+                    "admins": [],
+                    "allowed_domains": [],
+                    "policy_modules": None,
+                    "sandbox_config": None,
+                }
+            finally:
+                for app in apps:
+                    if app.state.factory is not None:
+                        app.state.factory.close()
+            return
+        monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+        resolved = _resolve_server_configuration(None, None, None, None)
+        assert resolved["server_config"] == settings
+        assert resolved["cfg"] == {} and resolved["config_path"] is None
+        assert os.environ["OMNIGENT_CONFIG"] == str(config)
+        return
+    runtime_signature = local_server.server_config_signature(two_process=True)
+    monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH")
+    if case == "runner-token-replaced":
+        monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "runner-policy-after")
+    health = httpx.MockTransport(lambda request: httpx.Response(200, json={"status": "ok"}))
+    with contextlib.ExitStack() as stack:
+        identity = _identity(os.getpid())
+        (tmp_path / "plane-pair.json").write_text(
+            json.dumps(
+                {
+                    "ready": True,
+                    "stopping": case == "stopping",
+                    "runtime_signature": runtime_signature,
+                    **(
+                        {"local_signature": runtime_signature}
+                        if case != "dedicated-record"
+                        else {}
+                    ),
+                    "url": "http://127.0.0.1:9100",
+                    "parent": identity,
+                    "children": [identity, identity],
+                }
+            )
+        )
+        if case == "clock-shift":
+            import sys
+
+            if not sys.platform.startswith("linux"):
+                pytest.skip("Boot-time reader adjustment is Linux-only")
+            import psutil._pslinux as pslinux
+
+            original_boot_time = pslinux.boot_time
+            monkeypatch.setattr(pslinux, "boot_time", lambda: original_boot_time() - 3600)
+        lock = stack.enter_context((tmp_path / "plane-pair.lock").open("w"))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        client = stack.enter_context(httpx.Client(transport=health))
+
+        def health_request(url, **kwargs):
+            kwargs.pop("trust_env", None)
+            return client.get(url, **kwargs)
+
+        monkeypatch.setattr(httpx, "get", health_request)
+        monkeypatch.setattr(
+            httpx,
+            "HTTPTransport",
+            lambda **kwargs: httpx.MockTransport(lambda request: httpx.Response(401)),
+        )
+        if case == "adopt-bad-record":
+            from omnigent.planes.supervisor import adoptable
+
+            monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "/proxy")
+            (tmp_path / "plane-pair.json").write_text("invalid JSON")
+            assert adoptable(tmp_path) is None
+            assert "not adoptable" in caplog.text
+            return
+        result = CliRunner().invoke(cli, ["server", *arguments])
+        if case in {"stopping", "non-loopback", "dedicated-record"}:
+            assert result.exit_code != 0, result.output
+            assert "reusing" not in result.output
+            assert ("stopping" if case == "stopping" else "already running") in result.output
+        else:
+            assert result.exit_code == 0, result.output
+            assert "reusing" in result.output
+    stored = (tmp_path / "plane-pair.json").read_text()
+    assert "runner-policy-before" not in stored and "runner-policy-after" not in stored
+    assert (
+        "runner-policy-before" not in result.output and "runner-policy-after" not in result.output
+    )
 
 
 def _record(
@@ -258,15 +570,15 @@ def test_server_background_spawns(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "log: ~/.omnigent/logs/server/server-ab12.log" in result.output
 
 
-def test_server_background_rejects_a_memory_backend_it_would_ignore(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The detached server is spawned without the flag; it reads the global config instead."""
-    spawned: list[bool] = []
+@pytest.mark.parametrize("listen_fd", [None, -1])
+def test_server_background_rejects_a_memory_backend_it_would_ignore(monkeypatch, listen_fd):
+    # Background mode ignores listener descriptors, but still refuses unsupported memory flags.
+    arguments = ["server", "--background", "--memory-backend", "hindsight"]
+    spawned = []
     monkeypatch.setattr("omnigent.cli.ensure_local_omnigent_server", lambda: spawned.append(True))
-
-    result = CliRunner().invoke(cli, ["server", "--background", "--memory-backend", "hindsight"])
-
+    if listen_fd is not None:
+        arguments += ["--listen-fd", str(listen_fd)]
+    result = CliRunner().invoke(cli, arguments)
     assert result.exit_code == 2, result.output
     assert "--memory-backend can't be combined with --background" in result.output
     assert "memory.backend" in result.output

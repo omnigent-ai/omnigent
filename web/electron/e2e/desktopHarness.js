@@ -530,6 +530,12 @@ function saveRecording(recordDir, name) {
   return saved;
 }
 
+async function desktopBrowserWindow(window) {
+  const application = applicationsByWindow.get(window);
+  if (!application) throw new Error("Unknown desktop test window");
+  return application.browserWindow(window);
+}
+
 /** Main-process test setup; this capability is never exposed to a renderer. */
 async function execInBrowserView(window, conversationId, js) {
   const electronApp = applicationsByWindow.get(window);
@@ -571,6 +577,7 @@ async function openBrowserFixture(window, conversationId, url) {
 }
 
 module.exports = {
+  desktopBrowserWindow,
   execInBrowserView,
   openBrowserFixture,
   APP_ROOT,
