@@ -417,7 +417,7 @@ class FactoryRuntime:
         return self._may_be_enabled is None or self._may_be_enabled()
 
     def background_enabled(self) -> bool:
-        """Whether deployment-wide Factory callbacks may register. Runs no query."""
+        """Whether deployment-wide Factory usage callbacks may run. Runs no query."""
         return (
             self.may_be_enabled()
             if self._background_enabled is None
@@ -1447,10 +1447,10 @@ class FactoryRuntime:
             self.register_tool_provider(tools.BetaToolProvider(self))
 
     def start_beta_hooks(self) -> None:
-        """Join the beta features' session callbacks once, under their registration gates.
+        """Join the beta features' session callbacks once, even while Factory is off.
 
-        Usage needs Factory on deployment-wide at startup. Other callbacks may join
-        while it is off; every event still passes :meth:`beta_open` before it runs.
+        Usage checks the deployment-wide background gate on each call. Every event
+        still passes :meth:`beta_open` before its callbacks run.
         Starting again before :meth:`close` adds nothing. Call this from the server's
         startup, not concurrently.
         """

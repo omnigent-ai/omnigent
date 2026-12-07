@@ -2,8 +2,8 @@
 
 A feature adds its callback to :data:`TURN_END` or :data:`COST_DELTA`. The runtime
 joins them to the server's session hooks at startup whenever the beta module is
-mounted, if some feature listed one. Usage callbacks register only where Factory
-is on deployment-wide. Each event also passes
+mounted, if some feature listed one. Usage callbacks check the deployment-wide
+background gate on each call. Each event also passes
 the beta tier's scoped gate (:meth:`~omnigent.factory.runtime.FactoryRuntime.beta_open`
 for its project: the owner's ``factory`` flag, which holds the kill switch, beta
 storage's readiness and the project's opt-in) and is skipped while it's closed.
@@ -57,15 +57,11 @@ def _always() -> bool:
 def register(runtime: FactoryRuntime) -> Callable[[], None]:
     """Join the listed callbacks to *runtime*'s session hooks; returns a function that stops them.
 
-    Registers nothing for an event no feature listed a callback for. Usage also
-    needs the deployment-wide background gate; each event passes its scoped gate.
+    Registers nothing for an event no feature listed a callback for. Usage checks
+    its background gate on each call; each event also passes its scoped gate.
     """
     stops: list[Callable[[], None]] = []
-    turn_callbacks = [
-        callback
-        for callback in TURN_END
-        if callback is not record_turn_end or runtime.background_enabled()
-    ]
+    turn_callbacks = list(TURN_END)
     if turn_callbacks:
         stops.append(runtime.on_turn_end(_dispatcher(runtime, turn_callbacks), enabled=_always))
     if COST_DELTA:
