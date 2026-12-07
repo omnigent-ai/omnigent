@@ -97,9 +97,9 @@ OUTBOUND_PROXY_URL_ENV_VAR: str = "DAYTONA_OUTBOUND_PROXY_URL"
 """Server-process environment variable holding the proxy URL that created
 sandboxes route their HTTP(S) traffic through, e.g.
 ``https://user:pass@proxy.example.com:28431``. An env var, not config, because
-the URL usually embeds credentials. Daytona sets ``HTTP_PROXY`` and
-``HTTPS_PROXY`` inside the sandbox from this value, so only processes that
-honor those variables are routed through it. The proxy can only be set at
+the URL can embed credentials. Daytona sets ``HTTP_PROXY`` and ``HTTPS_PROXY``
+to its gateway inside the sandbox. The gateway connects to the configured
+upstream proxy and holds its credentials. The proxy can only be set at
 sandbox creation; a resumed sandbox keeps the proxy it was created with, so
 changing it requires a replacement sandbox."""
 
@@ -182,7 +182,7 @@ def _with_runner_proxy_passthrough(env_vars: dict[str, str]) -> dict[str, str]:
 
     The in-sandbox host drops ``HTTP(S)_PROXY`` from runner environments
     unless ``OMNIGENT_RUNNER_ENV_PASSTHROUGH`` names them, and without them
-    a runner's requests bypass the proxy that substitutes secret values.
+    a runner's requests bypass Daytona's egress gateway.
     Harnesses that filter their own environment also need the Daytona proxy's CA.
     Names already configured there keep their order.
 
@@ -190,7 +190,7 @@ def _with_runner_proxy_passthrough(env_vars: dict[str, str]) -> dict[str, str]:
         ``{"OMNIGENT_RUNNER_ENV_PASSTHROUGH": "MY_API_KEY"}``.
     :returns: A copy whose passthrough also names the proxy variables.
     """
-    # Imported here: the host module is heavy and only needed when secrets are set.
+    # Imported here: the host module is heavy and only needed for proxy passthrough.
     from omnigent.host.connect import RUNNER_ENV_PASSTHROUGH_ENV_VAR
 
     names = [
@@ -470,8 +470,8 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         managed-session machinery terminates it. The first creation
         from a given image is slow (Daytona pulls it and builds an
         internal snapshot); later creations reuse the snapshot. With
-        secrets configured, the sandbox env also names the proxy variables
-        in the runner env passthrough.
+        secrets or an outbound proxy configured, runners inherit the sandbox's
+        proxy and CA variables.
 
         :param name: Human-readable label, e.g. ``"managed-a1b2c3d4"``.
             Recorded as a label; the returned id is the canonical
@@ -483,7 +483,8 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
         resolved_ref = self._image_ref or os.environ.get(HOST_IMAGE_ENV_VAR) or DEFAULT_HOST_IMAGE
         env_vars = self._resolve_sandbox_env()
-        if self._secrets:
+        outbound_proxy_url = os.environ.get(OUTBOUND_PROXY_URL_ENV_VAR) or None
+        if self._secrets or outbound_proxy_url:
             env_vars = _with_runner_proxy_passthrough(env_vars)
         click.echo(f"▸ Creating Daytona sandbox '{name}' from {resolved_ref}")
         try:
@@ -496,7 +497,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                     # would kill the host between turns); a configured
                     # interval stops an idle sandbox until its next message.
                     auto_stop_interval=self._auto_stop_minutes,
-                    outbound_proxy_url=os.environ.get(OUTBOUND_PROXY_URL_ENV_VAR) or None,
+                    outbound_proxy_url=outbound_proxy_url,
                     secrets=self._secrets or None,
                     # None keeps Daytona's default (auto-delete disabled);
                     # a configured value reaps stopped sandboxes server-side.
