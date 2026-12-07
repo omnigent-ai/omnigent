@@ -673,7 +673,23 @@ async def test_cleanup_request_stops_at_its_batch_cap(
     assert (await board.request("POST", ":delete-all"))["remaining"] == 0
 
 
-async def test_list_card_status_preserves_session_privacy(board: Any, db_uri: str) -> None:
+@pytest.mark.parametrize(
+    ("ask_reason", "archived", "expect_raised", "expect_respond"),
+    [
+        ("question", False, True, True),
+        ("product-ok", False, False, False),
+        ("question", True, True, False),
+    ],
+    ids=["question", "signoff", "archived_question"],
+)
+async def test_list_card_status_preserves_session_privacy(
+    board: Any,
+    db_uri: str,
+    ask_reason: str,
+    archived: bool,
+    expect_raised: bool,
+    expect_respond: bool,
+) -> None:
     """Guards four-session truncation, independent access and Respond against the panel rules."""
     from omnigent.db.db_models import SqlProjectTicketSession
     from omnigent.db.utils import now_epoch
@@ -716,16 +732,22 @@ async def test_list_card_status_preserves_session_privacy(board: Any, db_uri: st
         ticket["id"],
         kind="ask",
         actor=EventActor(user_id=ALICE, session_id=linked[3]),
-        payload={"reason": "question", "responders": [ALICE], "question": "Please answer"},
+        payload={"reason": ask_reason, "responders": [ALICE], "question": "Please answer"},
     )
+    if archived:
+        sessions.update_conversation(linked[3], archived=True)
     board.app.state.factory_sharing_mode = lambda: SharingMode.OFF
     listed = (await board.request("GET"))["data"][0]["card_status"]
     assert listed["agents_total"] == 4
     agents = listed["agents"]
     assert [agent["session_id"] for agent in agents] == linked[:0:-1]
-    assert [agent["state"] for agent in agents] == ["running", "unknown", "running"]
-    assert agents[0]["name"] == "Builder" and agents[0]["raised_ask"] is True
-    assert agents[0]["can_respond"] is True and agents[0]["last_update"] is not None
+    assert [agent["state"] for agent in agents] == [
+        "archived" if archived else "running",
+        "unknown",
+        "running",
+    ]
+    assert agents[0]["name"] == "Builder" and agents[0]["raised_ask"] is expect_raised
+    assert agents[0]["can_respond"] is expect_respond and agents[0]["last_update"] is not None
     assert agents[1] == {
         "session_id": linked[2],
         "name": None,
