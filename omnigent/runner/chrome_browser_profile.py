@@ -52,7 +52,8 @@ class ChromeBrowserProfileSetup(BaseModel):
     match ``https://sso.example.com.evil.test/``.
     """
 
-    model_config = ConfigDict(extra="ignore", frozen=True)
+    # Keys a newer version understands are kept, so passing the setting on keeps them.
+    model_config = ConfigDict(extra="allow", frozen=True)
 
     setup_start_url: str = Field(min_length=1)
     """Opened in the visible setup window to start setup."""
@@ -116,17 +117,18 @@ def parse_profile_setup(raw: str | None) -> ChromeBrowserProfileSetup | None:
         return None
     try:
         setting = ChromeBrowserProfileSetup.model_validate(payload)
-    except (ValidationError, re.error):
+    # Compiling a pattern can also overflow (huge repeat counts) or recurse too deeply.
+    except (ValidationError, re.error, OverflowError, RecursionError):
         _logger.warning(
             "Ignoring the Chrome browser profile setup setting: it doesn't have the expected shape"
         )
         return None
-    # Unknown keys are kept for newer servers, but a misspelt key would leave
+    # Unknown keys are kept for newer versions, but a misspelt key would leave
     # detection partly off with no other sign.
-    ignored = sorted(set(payload) - set(ChromeBrowserProfileSetup.model_fields))
-    if ignored:
+    unknown = sorted(setting.model_extra or {})
+    if unknown:
         _logger.info(
-            "Chrome browser profile setup setting has unknown keys: %s", ", ".join(ignored)
+            "Chrome browser profile setup setting has unknown keys: %s", ", ".join(unknown)
         )
     return setting
 
@@ -218,8 +220,10 @@ def profile_status(
 
     A running setup holds Chrome for every session, so it wins over the page. A
     failed setup is reported only while the page still needs setup; otherwise
-    the page itself is usable.
+    the page itself is usable. Without a setting the status is always ``ready``.
     """
+    if setting is None:
+        return ProfileStatus("ready")
     if state.setup.state == SETUP_RUNNING:
         return ProfileStatus(
             "setting_up",

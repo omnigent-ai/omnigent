@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.runner import chrome_browser_profile
 from omnigent.runner.chrome_browser_profile import (
     CHROME_BROWSER_PROFILE_SETUP_ENV,
     ChromeBrowserProfileSetup,
@@ -24,6 +25,7 @@ from omnigent.runner.chrome_browser_state import (
     SETUP_RUNNING,
     ChromeBrowserSetup,
     ChromeBrowserState,
+    read_state,
     write_state,
 )
 
@@ -84,8 +86,25 @@ def test_an_empty_or_missing_setting_turns_the_feature_off(raw: str | None) -> N
         json.dumps({"needs_setup_patterns": ["x"]}),
         json.dumps({"setup_start_url": "https://example.com/", "needs_setup_patterns": ["("]}),
         json.dumps({"setup_start_url": "https://example.com/", "setup_done_pattern": "["}),
+        json.dumps(
+            {"setup_start_url": "https://example.com/", "needs_setup_patterns": ["a{4294967296}"]}
+        ),
+        json.dumps(
+            {
+                "setup_start_url": "https://example.com/",
+                "needs_setup_patterns": ["(" * 1000 + ")" * 1000],
+            }
+        ),
     ],
-    ids=["bad-json", "not-an-object", "no-start-url", "bad-regex", "bad-done-regex"],
+    ids=[
+        "bad-json",
+        "not-an-object",
+        "no-start-url",
+        "bad-regex",
+        "bad-done-regex",
+        "regex-overflow",
+        "regex-too-deep",
+    ],
 )
 def test_an_invalid_setting_turns_the_feature_off_with_one_warning(
     raw: str, caplog: pytest.LogCaptureFixture
@@ -109,6 +128,22 @@ def test_chromes_own_consent_page_needs_setup_only_with_a_setting() -> None:
     assert profile_status("https://example.com/", None, state).status == "ready"
 
 
+@pytest.mark.parametrize(
+    "setup",
+    [
+        ChromeBrowserSetup(state=SETUP_RUNNING, started_by_session="conv_1"),
+        ChromeBrowserSetup(state=SETUP_FAILED, message="Timed out."),
+    ],
+    ids=["running", "failed"],
+)
+def test_no_setting_reads_as_ready_whatever_the_state_file_says(
+    setup: ChromeBrowserSetup,
+) -> None:
+    state = ChromeBrowserState(setup=setup)
+
+    assert profile_status("https://sso.example.com/x", None, state) == ProfileStatus("ready")
+
+
 def test_unknown_setting_keys_are_logged_once_without_values(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -117,12 +152,16 @@ def test_unknown_setting_keys_are_logged_once_without_values(
     )
 
     with caplog.at_level(logging.INFO, logger="omnigent.runner.chrome_browser_profile"):
-        assert parse_profile_setup(raw) is not None
-        assert parse_profile_setup(raw) is not None
+        setting = parse_profile_setup(raw)
+        assert parse_profile_setup(raw) is setting
 
     assert [record.getMessage() for record in caplog.records] == [
         "Chrome browser profile setup setting has unknown keys: needs_setup_pattern"
     ]
+    # Kept when passed on (server frame and runner env), so a newer runner still sees it.
+    assert setting is not None
+    assert setting.model_dump(mode="json")["needs_setup_pattern"] == ["https://x/.*"]
+    assert json.loads(profile_setup_to_json(setting))["needs_setup_pattern"] == ["https://x/.*"]
 
 
 @pytest.mark.parametrize(
@@ -186,9 +225,18 @@ def test_profile_status_message_omits_empty_fields() -> None:
     }
 
 
-def test_state_reader_reports_a_change_only_when_the_file_changes(tmp_path: Path) -> None:
+def test_state_reader_reports_a_change_only_when_the_file_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path = tmp_path / "state.json"
     reader = ProfileStateReader(path)
+    reads: list[Path] = []
+
+    def _counting_read(read_path: Path) -> ChromeBrowserState:
+        reads.append(read_path)
+        return read_state(read_path)
+
+    monkeypatch.setattr(chrome_browser_profile, "read_state", _counting_read)
 
     assert reader.read() == (ChromeBrowserState(), False)
 
@@ -196,12 +244,26 @@ def test_state_reader_reports_a_change_only_when_the_file_changes(tmp_path: Path
     state, changed = reader.read()
     assert (state.setup.state, changed) == (SETUP_RUNNING, True)
     assert reader.read()[1] is False
+    assert len(reads) == 1
 
     write_state(path, ChromeBrowserState(setup_completed_at="2026-01-01T00:00:00Z"))
     # Same size as before is possible; force a distinct modification time.
     os.utime(path, ns=(1, 1))
     state, changed = reader.read()
     assert (state.setup_completed_at, changed) == ("2026-01-01T00:00:00Z", True)
+    assert len(reads) == 2
+
+    # An atomic replace with the same mtime and size is still seen, via the inode.
+    replacement = tmp_path / "replacement.json"
+    write_state(replacement, ChromeBrowserState(setup_completed_at="2026-02-02T00:00:00Z"))
+    os.utime(replacement, ns=(1, 1))
+    assert replacement.stat().st_size == path.stat().st_size
+    keep_inode = tmp_path / "keep-inode"
+    os.link(path, keep_inode)  # stops the old inode number being reused
+    os.replace(replacement, path)
+    state, changed = reader.read()
+    assert (state.setup_completed_at, changed) == ("2026-02-02T00:00:00Z", True)
+    assert len(reads) == 3
 
     path.unlink()
     assert reader.read() == (ChromeBrowserState(), True)

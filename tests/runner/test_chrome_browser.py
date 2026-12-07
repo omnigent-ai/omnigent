@@ -1039,7 +1039,9 @@ async def test_the_profile_status_picks_up_the_host_state_file_while_attached(
 ) -> None:
     monkeypatch.setattr(chrome_browser, "_PROFILE_STATE_POLL_S", 0.01)
     state_file = tmp_path / "state.json"
-    viewer, task = await _start(_FakeChrome(), state_file=state_file)
+    viewer, task = await _start(
+        _FakeChrome(), profile_setup=_SIGN_IN_SETTING, state_file=state_file
+    )
 
     write_state(
         state_file,

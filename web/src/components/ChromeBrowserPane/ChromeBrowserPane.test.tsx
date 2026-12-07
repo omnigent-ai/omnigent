@@ -459,21 +459,42 @@ describe("ChromeBrowserPane", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it("shows the host's message while setup runs", async () => {
+  it.each([
+    [
+      "setting_up",
+      "Finish signing in in the Chrome window on test-laptop.",
+      "Finish signing in in the Chrome window on test-laptop.",
+    ],
+    ["setting_up", undefined, "Browser setup is running on this session's host."],
+    ["setup_failed", "Setup timed out.", "Setup timed out."],
+    ["setup_failed", undefined, "Browser setup didn't finish."],
+  ])("shows %s with the host's message %s", async (status, message, expected) => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
 
     await act(async () => {
-      socket().receiveJson({
-        type: "profile",
-        status: "setting_up",
-        message: "Finish signing in in the Chrome window on test-laptop.",
-      });
+      socket().receiveJson({ type: "profile", status, ...(message ? { message } : {}) });
     });
 
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "Finish signing in in the Chrome window on test-laptop.",
-    );
+    expect(screen.getByRole("status")).toHaveTextContent(expected);
+  });
+
+  it("forgets the profile status when it reconnects", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await act(async () => {
+      socket().receiveJson({ type: "profile", status: "needs_setup" });
+    });
+
+    act(() => socket().drop(4502));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+    // A runner too old to send profile messages leaves the page uncovered.
+    await goLiveOn(1);
+
+    expect(screen.queryByRole("status")).toBeNull();
   });
 
   it("holds no connection while it is off screen", () => {
