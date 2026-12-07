@@ -101,6 +101,8 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
   native_turn_error: "The agent ran into an error during this turn.",
   native_prompt_not_recorded: "Message not delivered. Try sending it again.",
   rate_limit_exceeded: "The model's rate limit was reached. You can retry this turn.",
+  model_endpoint_disabled:
+    "The selected model endpoint is disabled because its configured rate limit is 0.",
   transient_upstream_error:
     "The model service hit a temporary error mid-response; retrying usually continues the turn.",
   budget_exhausted:

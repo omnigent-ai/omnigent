@@ -6,7 +6,7 @@ import { fetchFileContentViaRest, type FileContentResponse } from "@/hooks/useFi
 import {
   browseLocationBase,
   browseLocationSegment,
-  isRunnerUnavailable503,
+  isRunnerNotConnected,
   RunnerOfflineError,
 } from "@/hooks/useWorkspaceChangedFiles";
 import type { RevisionSpec } from "@/lib/customComparison";
@@ -155,7 +155,7 @@ function hostOnly<Value>(
 
 /** A REST failure, keeping the classes the panels already tell apart. */
 async function restFailure(response: Response): Promise<Error> {
-  if (await isRunnerUnavailable503(response)) return new RunnerOfflineError();
+  if (await isRunnerNotConnected(response)) return new RunnerOfflineError();
   return new Error(`${response.status} ${response.statusText}`);
 }
 

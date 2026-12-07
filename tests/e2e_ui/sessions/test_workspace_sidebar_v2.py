@@ -14,6 +14,8 @@ journey runs on its own server and host, with ``workspace_api_server_access`` on
 reads go through the workspace API; there, Files shows a chain of only-child folders as one row
 before any of them is opened. A reopened shell tab says it's connecting until the session
 lists its shell, then shows its terminal.
+
+A tab's Switch app, from its menu or ⌘K, closes it and shows a New tab in its spot.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ import re
 import shutil
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -263,6 +265,55 @@ def test_tabs_sidebar_files_history_and_pull_request(
     bodies = _script_bodies(page, scripts).values()
     for marker in _TABS_CODE_MARKERS:
         assert any(marker in body for body in bodies), marker
+
+
+def test_switch_app_puts_a_new_tab_in_the_tabs_place(
+    page: Page, workspace_session: tuple[str, str], tmp_path: Path
+) -> None:
+    """A tab's menu and ⌘K's Switch app close the tab and show a New tab in its spot; Reopen
+    closed tab's chord brings the closed tab back, and an app picked on the New tab opens there."""
+    base_url, session_id = workspace_session
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+    file_row = sidebar.get_by_role("treeitem", name=re.compile(re.escape(_FILE)))
+    expect(file_row).to_be_visible(timeout=30_000)
+    selected = sidebar.locator('[data-workspace-tab-id][aria-selected="true"]')
+    files_tab = selected.get_attribute("data-workspace-tab-id") or ""
+    files_spot = selected.get_attribute("data-workspace-tab-index") or ""
+    picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
+
+    # From the tab's own menu: a New tab shows in the Files tab's spot.
+    selected.click(button="right")
+    switch_app = page.get_by_role("menuitem", name="Switch app", exact=True)
+    expect(switch_app).to_be_visible(timeout=10_000)
+    page.screenshot(path=str(tmp_path / "switch-app-menu.png"), animations="disabled")
+    switch_app.click()
+    expect(picker).to_be_visible(timeout=10_000)
+    expect(sidebar.locator(f'[data-workspace-tab-id="{files_tab}"]')).to_have_count(0)
+    expect(selected).to_have_attribute("data-workspace-tab-index", files_spot)
+    page.screenshot(path=str(tmp_path / "switch-app.png"), animations="disabled")
+
+    # Reopen closed tab's chord brings the Files tab back.
+    page.keyboard.press("ControlOrMeta+Alt+Shift+KeyT")
+    expect(file_row).to_be_visible(timeout=30_000)
+    expect(picker).to_have_count(0)
+
+    # ⌘K's row does the same, and Files picked on the New tab opens in that tab.
+    page.keyboard.press("ControlOrMeta+k")
+    palette = page.get_by_test_id("command-palette-input")
+    expect(palette).to_be_focused(timeout=10_000)
+    palette.fill("Switch app")
+    page.get_by_role("option", name=re.compile("^Switch app in workspace tab")).click()
+    expect(picker).to_be_visible(timeout=10_000)
+    new_tab = selected.get_attribute("data-workspace-tab-id") or ""
+    # The app's card, not the Recent row for the same page.
+    sidebar.get_by_role("option", name=re.compile(r"^Files Browse")).click()
+    expect(file_row).to_be_visible(timeout=30_000)
+    expect(selected).to_have_attribute("data-workspace-tab-id", new_tab)
 
 
 def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(
@@ -1039,15 +1090,64 @@ def test_back_and_reload_bring_diffs_back_to_a_visits_worktree(
     expect(_changed(sidebar, "only_in_workspace.txt")).to_be_visible(timeout=30_000)
 
 
+@pytest.mark.parametrize("slow_server", [False, True], ids=["prompt-server", "slow-server"])
 def test_diff_file_link_opens_its_diff_in_diffs(
-    page: Page, git_session: tuple[str, str], tmp_path: Path
+    page: Page, git_session: tuple[str, str], tmp_path: Path, slow_server: bool
 ) -> None:
-    """A ``?file=`` link with ``diff=1`` to a changed file opens Diffs on that file's diff."""
+    """A ``?file=`` link with ``diff=1`` to a changed file opens Diffs on that file's diff,
+    also when the server says the tabs sidebar is on only after the page has loaded."""
     base_url, session_id = git_session
     (tmp_path / "repository" / "base.txt").write_text("Add the base\nedited for the link\n")
     _set_flag(page, True)
+    # Until the server answers, the classic sidebar shows the file, and its viewer takes
+    # ``diff`` off the URL while the file's diff loads. A slow server answers only once it has,
+    # and the classic file's diff and changes stay unanswered until the link is handed over,
+    # so ``diff`` can't come back first.
+    held: dict[str, list[Route]] = {"info": [], "changes": []}
+    released: set[str] = set()
+
+    def hold(kind: str) -> Callable[[Route], None]:
+        def handle(route: Route) -> None:
+            if kind in released:
+                route.fallback()
+            else:
+                held[kind].append(route)
+
+        return handle
+
+    def release(kind: str) -> None:
+        released.add(kind)
+        for route in held[kind]:
+            route.fallback()
+
+    if slow_server:
+        page.route("**/v1/info", hold("info"))
+        page.route("**/resources/environments/default/changes", hold("changes"))
+        page.route("**/resources/environments/default/diff/**", hold("changes"))
     page.set_viewport_size(_VIEWPORTS["desktop"])
     page.goto(f"{base_url}/c/{session_id}?file=base.txt&diff=1")
+    if slow_server:
+        page.wait_for_function(
+            """() => {
+              const params = new URLSearchParams(location.search);
+              return params.get("file") === "base.txt" && !params.has("diff");
+            }""",
+            timeout=30_000,
+        )
+        assert held["info"], "the app asked the server nothing before the viewer took diff off"
+        # The router writes the URL at once but renders it in a transition; let that render
+        # land before the answer, so the shell reads the rewritten link.
+        page.evaluate(
+            """async () => {
+              for (let frame = 0; frame < 30; frame += 1) {
+                await new Promise((resolve) => requestAnimationFrame(resolve));
+              }
+            }"""
+        )
+        assert "diff=" not in page.evaluate("location.search")
+        release("info")
+        expect(page).not_to_have_url(re.compile(r"[?&]file="), timeout=60_000)
+        release("changes")
 
     sidebar = page.get_by_role("complementary", name="Workspace")
     strip = sidebar.get_by_role("tablist", name="Workspace tabs")

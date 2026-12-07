@@ -54,7 +54,9 @@ export type StackTolerance =
   | "link"
   | "dependency"
   | "duplicate"
-  | "current-marker";
+  | "current-marker"
+  /** GitHub couldn't be asked whether it stacks the PR, so the description only shows. */
+  | "unconfirmed";
 
 interface StackParseBase {
   format: string;

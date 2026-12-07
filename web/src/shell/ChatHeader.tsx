@@ -142,8 +142,8 @@ interface MobileSessionMenuProps {
   showSideChats: boolean;
   /** Open the mobile side-chats drawer. */
   onOpenSideChats: () => void;
-  /** The gadgets shown beside the session; each opens over it. */
-  gadgets?: readonly { key: string; label: string; onSelect: () => void }[];
+  /** The spaces shown beside the session; each opens over it. */
+  spaces?: readonly { key: string; label: string; onSelect: () => void }[];
   /** Open the main execution-log push panel. */
   onOpenMainExecutionLog: () => void;
 }
@@ -172,8 +172,10 @@ interface ChatHeaderProps {
   subAgentName?: string | null;
   /** Active session id, or undefined on the landing composer. */
   conversationId: string | undefined;
-  /** The URL-owned workspace can lag a warm header switch. */
+  /** The session the main column shows, whose chat pane row holds the Chat/Terminal switch. */
   workspaceConversationId?: string | null;
+  /** Hide the Chat/Terminal switch, as while the column shows a session the route hasn't reached. */
+  viewToggleHidden?: boolean;
   workingDirectory?: string | null;
   /** Effective access to the active session. */
   permissionLevel?: number | null;
@@ -402,6 +404,7 @@ export function ChatHeader({
   onToggleRightPanel,
   rightPanelCollapsesItself = false,
   pending = false,
+  viewToggleHidden = false,
   mobileMenu,
 }: ChatHeaderProps) {
   const isMobile = useIsMobileViewport();
@@ -519,14 +522,14 @@ export function ChatHeader({
             Side chats
           </DropdownMenuItem>
         )}
-        {mobileMenu.gadgets?.map((gadget) => (
+        {mobileMenu.spaces?.map((space) => (
           <DropdownMenuItem
-            key={gadget.key}
-            onSelect={gadget.onSelect}
+            key={space.key}
+            onSelect={space.onSelect}
             className="mobile-touch-target gap-2.5 px-2.5 py-2 text-ui"
           >
             <PanelsTopLeftIcon className="size-4 shrink-0" />
-            <span className="min-w-0 truncate">{gadget.label}</span>
+            <span className="min-w-0 truncate">{space.label}</span>
           </DropdownMenuItem>
         ))}
         {/* Shells — the mobile entry into the session's shells
@@ -633,10 +636,12 @@ export function ChatHeader({
       className={cn(
         // Desktop sessions fade scrolling content behind the header.
         // Mobile keeps only the individual glass button surfaces.
-        "chat-header absolute inset-x-0 top-0 z-30 flex h-[76px] md:h-12 items-center justify-between px-4 py-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
+        "chat-header group/project-header absolute inset-x-0 top-0 z-30 flex h-[76px] md:h-12 items-center justify-between px-4 py-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
         (conversationId || hasPageTitle) && !isMobile && "session-header-glass",
-        // On desktop a page title gets a taller header, with room above it for hover toolbars.
-        hasPageTitle && "md:h-26 md:pt-8 md:pb-0",
+        // Other desktop page titles sit below the sidebar controls.
+        hasPageTitle &&
+          "md:h-26 md:translate-y-[var(--project-board-header-offset,0px)] md:pt-8 md:pb-0",
+        "md:has-[[data-factory-project-header]]:h-16 md:has-[[data-factory-project-header]]:translate-y-0 md:has-[[data-factory-project-header]]:py-3",
         // Pages scroll under the header without a background, so only its controls take clicks.
         !conversationId && "pointer-events-none *:pointer-events-auto",
         settingsMode && !sidebarOpen && "settings-mobile-header",
@@ -654,22 +659,31 @@ export function ChatHeader({
           sidebar row — on a phone the sidebar is collapsed and the
           nesting is invisible, so this affordance is the only way
           out of a child session without opening the sidebar. */}
-      {/* With the sidebar closed this slot reaches the window corner,
-          where the macOS Electron shell's traffic lights float — drop
-          just this slot below them (the right action cluster stays up
-          in the title-bar strip). Inert outside the shell (index.css). */}
+      {/* Collapsed sessions and compact Factory titles clear native controls horizontally.
+          Other page titles sit below that row. */}
       <div
         className={cn(
           "flex min-w-0 items-center gap-1 md:gap-6",
-          !sidebarOpen && !canvas && "traffic-light-clearance",
+          !sidebarOpen && !canvas && !hasPageTitle && "traffic-light-clearance",
+          !sidebarOpen &&
+            hasPageTitle &&
+            "md:group-has-[[data-factory-project-header]]/project-header:pl-[var(--mac-header-actions-clearance,0px)]",
         )}
       >
         {!sidebarOpen && (!canvas || canvas.compact || canvas.focused) && (
-          <SidebarOpenButton
-            onOpenSidebar={onOpenSidebar}
-            settingsMode={settingsMode}
-            componentId="chat.header.open_sidebar"
-          />
+          <div
+            className={cn(
+              "contents",
+              hasPageTitle &&
+                "md:absolute md:top-0 md:left-4 md:flex md:h-12 md:items-center md:group-has-[[data-factory-project-header]]/project-header:static md:group-has-[[data-factory-project-header]]/project-header:h-auto md:group-has-[[data-factory-project-header]]/project-header:contents",
+            )}
+          >
+            <SidebarOpenButton
+              onOpenSidebar={onOpenSidebar}
+              settingsMode={settingsMode}
+              componentId="chat.header.open_sidebar"
+            />
+          </div>
         )}
         {canvas?.compact && (
           <Button
@@ -748,8 +762,7 @@ export function ChatHeader({
             permissionLevel={permissionLevel}
           />
         )}
-        {/* Split the Terminal view into shell panes — self-gates to null
-            unless the feature is on and the agent terminal is shown. */}
+        {/* The classic Terminal view's split controls; null elsewhere, the panes view included. */}
         {!pending && conversationId && (
           <TerminalSplitControls
             conversationId={conversationId}
@@ -759,6 +772,7 @@ export function ChatHeader({
         {/* Chat/Terminal switcher for terminal-first sessions — self-gates to
             null otherwise. Renders on every shell, iOS included. */}
         {!pending &&
+          !viewToggleHidden &&
           conversationId &&
           (viewToggleHost ? (
             createPortal(<ViewModeToggle variant="pane" alwaysVisible />, viewToggleHost)

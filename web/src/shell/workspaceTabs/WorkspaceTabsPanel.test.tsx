@@ -9,6 +9,8 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useMemo } from "react";
+import { GitCompareIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { isPinnedTab } from "./pinnedTabs";
@@ -18,11 +20,34 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { browserViewId } from "@/lib/browserTabs";
+import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequests";
+import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecord";
+import type * as PullRequestPageRouteModule from "@/pullRequestPage/pullRequestPageRoute";
+import type { PullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
 import type * as PanesViewGateModule from "../panesViewGate";
-import { resetPaneSplitsCache, updatePaneSplit } from "../paneSplitStore";
+import {
+  appPaneTabActions,
+  useAppPaneTitles,
+  openTabAsPane,
+  resetAppPanes,
+  setAppPaneHidden,
+  setAppPaneHost,
+  usePendingAppPaneDrop,
+} from "../appPanes";
+import { paneDividerDrag } from "../paneDividerDrag";
+import {
+  PANE_SPLITS_KEY,
+  readPaneSplit,
+  resetPaneSplitsCache,
+  updatePaneSplit,
+} from "../paneSplitStore";
+import type { PaneSizing } from "../paneSizing";
+import { registerSplitSizing } from "../splitTargetActions";
+import { mainSplitTarget } from "../terminalSplitTarget";
+import { type TerminalLayout, terminalLayoutKeys } from "@/lib/terminalSplitLayout";
 import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
@@ -35,6 +60,7 @@ import { resetTerminalGroupsCache, updateTerminalGroups } from "../terminalGroup
 import { requestTerminalOpen, resetTerminalOpenRequestsForTests } from "../terminalOpenRequest";
 import { resetTerminalPlacement, usePublishMainTerminalKeys } from "../terminalPlacement";
 import { MOUNTED_SHELL_TAB_LIMIT } from "./shellTabBudget";
+import { SWITCH_APP_LABEL } from "../workspaceCommands/model";
 import { LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
 import { terminalsQueryKey } from "@/lib/terminals";
 import { readRecentWorkspaceFiles } from "@/lib/recentWorkspaceFiles";
@@ -42,14 +68,18 @@ import { LOCAL_RECONNECT_DESCRIPTION, LOCAL_RECONNECT_TITLE } from "@/shell/Reco
 import {
   isCommandAvailable,
   isCommandListed,
+  type PaletteCommand,
+  usePaletteCommands,
   usePaletteCommandsStore,
 } from "@/store/paletteCommands";
 import { usePullRequestListCounts } from "@/store/pullRequestListCounts";
+import { useOwnsPaneCommands } from "@/store/PaletteCommandScope";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 
 import type { WorkspacePlaceViewProps } from "./placeViews/WorkspacePlaceView";
 import { treeFileChosen } from "./placeViews/placeViewActions";
 import type { RecentPullRequestFacts } from "./recentPullRequestRow";
+import type * as UseTabStripWidth from "./useTabStripWidth";
 import { SHELL_LIST_LIMIT_MS } from "./terminalTabConnection";
 import { OWNER_RECONNECT_HINT, VIEWER_RESUME_HINT } from "./TerminalTabStatus";
 import type * as UseRecentPullRequestFacts from "./useRecentPullRequestFacts";
@@ -62,18 +92,43 @@ import {
   workspaceTabsSession,
 } from "./workspaceTabsSessions";
 import { MAX_WORKSPACE_TABS, saveWorkspaceTabsSession } from "./workspaceTabsPersistence";
+import { placeIdentity } from "./workspacePlace";
 
 // The tabs' content has its own suites; these tests cover which panel owns the keyboard, and
 // what the panel hands each place view.
 const placeViews = vi.hoisted(() => ({
   latest: new Map<string, WorkspacePlaceViewProps>(),
   bySession: new Map<string, WorkspacePlaceViewProps>(),
+  /** The views whose ⌘K command ran, by the key `latest` keeps them under. */
+  ran: [] as string[],
+  /** Whether each view owns its own keys now, such as a pull request's `/` and stack steps. */
+  owns: new Map<string, boolean>(),
 }));
 vi.mock("./placeViews/WorkspacePlaceView", () => ({
   WorkspacePlaceView: (props: WorkspacePlaceViewProps) => {
     const place = props.place;
-    placeViews.latest.set(`${place.kind}:${"path" in place ? (place.path ?? "") : ""}`, props);
+    const key = `${place.kind}:${"path" in place ? (place.path ?? "") : ""}`;
+    placeViews.latest.set(key, props);
     placeViews.bySession.set(props.conversationId, props);
+    placeViews.owns.set(key, useOwnsPaneCommands());
+    // A Diffs view offers ⌘K a command under one source per session while it's on screen.
+    const offers = place.kind === "changes" && props.active;
+    const commands = useMemo(
+      (): PaletteCommand[] =>
+        offers
+          ? [
+              {
+                id: "stub-diffs-command",
+                label: "Stub Diffs Command",
+                icon: GitCompareIcon,
+                keywords: [],
+                run: () => void placeViews.ran.push(key),
+              },
+            ]
+          : [],
+      [offers, key],
+    );
+    usePaletteCommands(`stub-diffs:${props.conversationId}`, "Diffs", commands);
     return <div data-testid="place-view-stub" />;
   },
 }));
@@ -91,6 +146,17 @@ vi.mock("../ContentSearchPanel", () => ({
     return <input aria-label="Search text in workspace" ref={props.inputRef} />;
   },
 }));
+// Off as these tests' server reports it, with no route to the new page; a test turns them on.
+const pullRequestPage = vi.hoisted(() => ({
+  v2: false,
+  route: null as null | "loading" | PullRequestPageRoute,
+}));
+vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestPage.v2 }));
+vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
+  ...(await importOriginal<typeof PullRequestPageRouteModule>()),
+  // As the real hook, a view with no session asks for no route.
+  usePullRequestPageRoute: (sessionId: string) => (sessionId ? pullRequestPage.route : null),
+}));
 // Pull request facts a test knows already, as if the session had read them; null reads the cache.
 const knownPullRequests = vi.hoisted(() => ({
   facts: null as null | RecentPullRequestFacts,
@@ -105,7 +171,9 @@ vi.mock("./useRecentPullRequestFacts", async (importOriginal) => {
   };
 });
 vi.mock("@/components/BrowserPane/BrowserPane", () => ({
-  BrowserPane: () => <div data-testid="browser-pane-stub" />,
+  BrowserPane: ({ active }: { active?: boolean }) => (
+    <div data-testid="browser-pane-stub" data-active={String(active ?? true)} />
+  ),
 }));
 vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
   ...(await importOriginal<typeof UseTerminalsModule>()),
@@ -137,6 +205,19 @@ vi.mock("../useFloatingPanes", () => ({
   useFloatingPanes: () => floatingPanes.on,
   useFloatingPanesShown: () => floatingPanes.on && floatingPanes.wide,
 }));
+
+// How many strip entries the strip shares its width among, as the panel last said.
+const stripWidthCounts = vi.hoisted(() => ({ latest: -1 }));
+vi.mock("./useTabStripWidth", async (importOriginal) => {
+  const actual = await importOriginal<typeof UseTabStripWidth>();
+  return {
+    ...actual,
+    useTabStripWidth: (...args: Parameters<typeof actual.useTabStripWidth>) => {
+      stripWidthCounts.latest = args[0];
+      return actual.useTabStripWidth(...args);
+    },
+  };
+});
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 // A shell that couldn't end is still running, so its toast stays until the person dismisses it.
@@ -221,6 +302,8 @@ beforeEach(() => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   placeViews.latest.clear();
   placeViews.bySession.clear();
+  placeViews.ran.length = 0;
+  placeViews.owns.clear();
   floatingPanes.on = false;
   floatingPanes.wide = true;
 });
@@ -234,11 +317,14 @@ afterEach(() => {
   queryClient.clear();
   resetSessionResumes();
   knownPullRequests.facts = null;
+  pullRequestPage.v2 = false;
+  pullRequestPage.route = null;
   panesGate.shown = false;
   resetPaneSplitsCache();
   resetTerminalPlacement();
   resetTerminalOpenRequestsForTests();
   resetTerminalGroupsCache();
+  resetAppPanes();
   window.localStorage.clear();
 });
 
@@ -800,6 +886,81 @@ describe("pinning a tab from its menu", () => {
   });
 });
 
+describe("Switch app from a tab's menu", () => {
+  const menuOf = (tabId: string) =>
+    fireEvent.contextMenu(
+      document
+        .querySelector(`[data-workspace-tab-id="${tabId}"]`)!
+        .closest("[data-tab-strip-entry]")!,
+    );
+
+  it("closes the tab and shows a New tab in its spot, and Reopen brings the tab back", async () => {
+    renderPanels([{ conversationId: "s-switch-app" }]);
+    const { store } = workspaceTabsSession("s-switch-app");
+    const ids: Record<string, string> = {};
+    await act(async () => {
+      for (const kind of ["changes", "files"] as const) {
+        // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+        const opened = await store.open(
+          { place: { kind } },
+          { opener: "user", disposition: "new" },
+        );
+        if (opened.ok) ids[kind] = opened.tabId;
+      }
+    });
+    const order = () => store.tabs().map((each) => each.id);
+    const changesAt = order().indexOf(ids.changes);
+    expect(store.selectedTabId()).toBe(ids.files);
+
+    menuOf(ids.changes);
+    fireEvent.click(await screen.findByRole("menuitem", { name: SWITCH_APP_LABEL }));
+    await waitFor(() => expect(store.findTab(ids.changes)).toBeUndefined());
+    const newTab = order()[changesAt];
+    expect(store.findTab(newTab)?.place).toEqual({ kind: "new" });
+    expect(store.selectedTabId()).toBe(newTab);
+    expect(order()).toHaveLength(2);
+
+    // A New tab has no Switch app of its own.
+    menuOf(newTab);
+    expect(await screen.findByRole("menuitem", { name: /^Close other tabs/ })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+    let reopened: string | null = null;
+    act(() => {
+      reopened = store.reopenClosed();
+    });
+    expect(store.findTab(reopened!)?.place).toEqual({ kind: "changes" });
+    expect(order()[changesAt]).toBe(reopened);
+  });
+
+  it("offers no Switch app on a pinned tab", async () => {
+    renderPanels([{ conversationId: "s-switch-app-pinned" }]);
+    const { store } = workspaceTabsSession("s-switch-app-pinned");
+    let pinnedTab = "";
+    await act(async () => {
+      const opened = await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      if (opened.ok) pinnedTab = opened.tabId;
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    act(() => store.setPinned([pinnedTab], true));
+    menuOf(pinnedTab);
+    expect(await screen.findByRole("menuitem", { name: /^Unpin tab/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+  });
+
+  it("offers no Switch app on a shell's tab, which can't show another app", async () => {
+    renderPanels([{ conversationId: "s-switch-app-shell", terminalKeys: ["terminal:term_1"] }]);
+    const { store } = workspaceTabsSession("s-switch-app-shell");
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:term_1" } }, { opener: "user" });
+    });
+    menuOf(store.selectedTabId()!);
+    expect(await screen.findByRole("menuitem", { name: /^Close other tabs/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+  });
+});
+
 describe("a browser view's tab", () => {
   it("forgets its view once closing the tab closed it, so a link opens a fresh page", async () => {
     const { openBrowserTab, readBrowserTabsState } = await import("@/hooks/useBrowserTabs");
@@ -858,6 +1019,123 @@ describe("a browser view's tab", () => {
       Reflect.deleteProperty(window, "omnigentDesktop");
       localStorage.clear();
     }
+  });
+});
+
+describe("the desktop app's Close (⌘W)", () => {
+  type CommandListener = (event: { command: string; browserViewId: string | null }) => void;
+  let sendCommand: CommandListener = () => {};
+  const close = (focusedViewId: string | null = null) =>
+    act(() => sendCommand({ command: "close", browserViewId: focusedViewId }));
+
+  beforeEach(() => {
+    Object.assign(window, {
+      omnigentDesktop: {
+        kind: "electron",
+        onDesktopCommand: (callback: CommandListener) => {
+          sendCommand = callback;
+          return () => {};
+        },
+        setDesktopCommandState: () => {},
+        browserClose: vi.fn().mockResolvedValue({ ok: true }),
+      },
+    });
+  });
+
+  afterEach(() => {
+    resetDesktopCommandsForTests();
+    Reflect.deleteProperty(window, "omnigentDesktop");
+  });
+
+  /** Two tabs open, Files then Diffs, which the strip selects; and the session's own Close. */
+  async function twoTabs(conversationId: string, overrides: Partial<PanelOverrides> = {}) {
+    const leaveSession = vi.fn();
+    renderHook(() => useDesktopCommand("close", leaveSession));
+    renderPanels([{ conversationId, ...overrides }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+      await store.open({ place: { kind: "changes" } }, { opener: "user", disposition: "new" });
+    });
+    const kinds = () => store.tabs().map((tab) => ("place" in tab ? tab.place.kind : "unknown"));
+    return { store, kinds, leaveSession };
+  }
+
+  it("closes the selected tab while focus is in the sidebar, and keeps the session", async () => {
+    const { store, kinds, leaveSession } = await twoTabs("s-desktop-close");
+    const diffs = await screen.findByRole("tab", { name: /^Diffs/ });
+    act(() => diffs.focus());
+
+    close();
+    await waitFor(() => expect(kinds()).not.toContain("changes"));
+    expect(kinds()).toContain("files");
+    expect(leaveSession).not.toHaveBeenCalled();
+    // Focus stays in the sidebar, so the next Close closes the tab shown next.
+    await waitFor(() =>
+      expect(screen.getByRole("complementary", { name: "Workspace" })).toContainElement(
+        document.activeElement as HTMLElement,
+      ),
+    );
+    const next = store.snapshot().selectedTabId;
+    expect(next).not.toBeNull();
+
+    close();
+    await waitFor(() => expect(store.tabs().map((tab) => tab.id)).not.toContain(next));
+    expect(leaveSession).not.toHaveBeenCalled();
+  });
+
+  it("leaves Close to the session while focus is elsewhere", async () => {
+    const { kinds, leaveSession } = await twoTabs("s-desktop-close-elsewhere");
+    const outside = document.body.appendChild(document.createElement("button"));
+    onTestFinished(() => outside.remove());
+    act(() => outside.focus());
+
+    close();
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+    expect(kinds()).toEqual(expect.arrayContaining(["files", "changes"]));
+  });
+
+  it("closes a web page's tab while the page has focus, and only the sidebar's own pages", async () => {
+    const conversationId = "s-desktop-close-page";
+    const { store, kinds, leaveSession } = await twoTabs(conversationId);
+    act(() => {
+      store.openBrowserView("v1", { select: true, opener: "user" });
+    });
+    expect(kinds()).toContain("web");
+
+    // Another session's page passes Close on.
+    close(browserViewId("s-other", "v1"));
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+    expect(kinds()).toContain("web");
+
+    close(browserViewId(conversationId, "v1"));
+    await waitFor(() => expect(kinds()).not.toContain("web"));
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves Close from a web page shown as a pane to the session, though the sidebar has focus", async () => {
+    panesGate.shown = true;
+    const conversationId = "s-desktop-close-pane-page";
+    const { store, kinds, leaveSession } = await twoTabs(conversationId, {
+      appPaneAgentKey: PANE_AGENT_KEY,
+    });
+    act(() => {
+      store.openBrowserView("v1", { select: true, opener: "user" });
+    });
+    const pageTab = store.snapshot().selectedTabId!;
+    const host = document.body.appendChild(document.createElement("div"));
+    onTestFinished(() => host.remove());
+    act(() => {
+      openTabAsPane(conversationId, pageTab, { agentKey: PANE_AGENT_KEY });
+      setAppPaneHost(conversationId, pageTab, host);
+    });
+    // The page shows in its pane; the renderer's focus is still on a sidebar tab.
+    const diffs = await screen.findByRole("tab", { name: /^Diffs/ });
+    act(() => diffs.focus());
+
+    close(browserViewId(conversationId, "v1"));
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+    expect(kinds()).toEqual(expect.arrayContaining(["web", "changes"]));
   });
 });
 
@@ -1027,6 +1305,67 @@ describe("a shell's tab", () => {
     );
     await waitFor(() => expect(stubOf("term_0")).not.toBeNull());
     expect(shownTerminals()).toHaveLength(MOUNTED_SHELL_TAB_LIMIT);
+  });
+
+  it.each([
+    {
+      name: "floats its body while a shown split's panes are cards",
+      floating: true,
+      contained: false,
+      cards: true,
+    },
+    {
+      name: "keeps its body's card without floating panes",
+      floating: false,
+      contained: false,
+      cards: false,
+    },
+    {
+      // A grid's sidebar keeps flush panes even with floating panes on.
+      name: "keeps its body's card in a contained grid with floating panes",
+      floating: true,
+      contained: true,
+      cards: false,
+    },
+  ])("$name", async ({ floating, contained, cards }) => {
+    panesGate.shown = true;
+    floatingPanes.on = floating;
+    const { select } = await openShells("s-split-cards", ["term_a", "term_b", "term_c"], {
+      permissionLevel: LEVEL_OWNER,
+      contained,
+    });
+    select("term_c");
+    const host = screen
+      .getAllByTestId("terminal-view-stub")[0]
+      .closest<HTMLElement>("[data-workspace-terminal-host]")!;
+    const body = host.closest<HTMLElement>("[data-workspace-panel-content]")!;
+    // A lone shell stays flush in the body's card.
+    expect(body).not.toHaveAttribute("data-panes-float");
+    expect(host).toHaveClass("bg-card");
+
+    act(() =>
+      updateTerminalGroups("s-split-cards", () => [
+        {
+          id: "g_ab",
+          split: {
+            layout: {
+              axis: "columns",
+              ratio: 0.5,
+              children: ["terminal:term_a", "terminal:term_b"],
+            },
+            focusedKey: "terminal:term_a",
+          },
+        },
+      ]),
+    );
+    select("term_a");
+    await waitFor(() => expect(body.hasAttribute("data-panes-float")).toBe(cards));
+    expect(host.classList.contains("bg-card")).toBe(!cards);
+
+    // Another tab shows: the body is a card again, though the split stays mounted behind it.
+    act(() => void openWorkspaceNewTab("s-split-cards"));
+    await waitFor(() => expect(body).not.toHaveAttribute("data-panes-float"));
+    expect(host).toHaveClass("bg-card");
   });
 
   it("keeps only the selected split's shells attached while the sidebar is closed", async () => {
@@ -1527,6 +1866,27 @@ describe("a shell's tab", () => {
     expect(stubOf("term_b")).toBeNull();
   });
 
+  it("keeps a split shell's tab, saying where it is, where tabs can't show as panes", async () => {
+    // The panes view split this shell beside the agent; this sidebar has no agent pane key.
+    panesGate.shown = true;
+    const conversationId = "s-split-no-pane-key";
+    updatePaneSplit(conversationId, () => ({
+      layout: { axis: "columns", ratio: 0.5, children: ["terminal:agent", "terminal:term_b"] },
+      focusedKey: "terminal:term_b",
+    }));
+    renderHook(() => usePublishMainTerminalKeys(conversationId, ["terminal:term_b"]));
+    const { store, select } = await openShells(conversationId, ["term_a", "term_b"], {
+      permissionLevel: LEVEL_OWNER,
+    });
+    select("term_b");
+    expect(await screen.findByText("This shell is open in the Terminal view.")).toBeVisible();
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      expect.stringMatching(/term_a/),
+      expect.stringMatching(/term_b/),
+    ]);
+    expect(store.selectedTab()?.place).toEqual({ kind: "terminal", key: "terminal:term_b" });
+  });
+
   it("mounts a saved split's shell while no view shows that split", async () => {
     // The panes view is on, but the main view fell back and shows no split.
     panesGate.shown = true;
@@ -1892,6 +2252,59 @@ describe("closing a group of tabs", () => {
   });
 });
 
+describe("a pull request tab's label", () => {
+  const url = "https://github.example.com/acme/repo/pull/12";
+  const title = "Show who wrote each comment";
+  const newPageRoute: PullRequestPageRoute = {
+    route: "server",
+    key: "server:s",
+    served: new Set(),
+  };
+
+  /** The new pull request page's read of `url` in `conversationId`, as its query caches it. */
+  function newPageReads(conversationId: string) {
+    act(() => {
+      queryClient.setQueryData(
+        pullRequestRecordKey("pr-page-github-info", url, sessionRecordOwner(conversationId)),
+        { object: "session.github.info", available: true, pr: { url, number: 12, title } },
+      );
+    });
+  }
+
+  async function openPullRequestTab(conversationId: string) {
+    renderPanels([{ conversationId }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "pull", url, view: "summary" } }, { opener: "user" });
+    });
+  }
+
+  it("is the PR's title once the new page reads it, and its number until then", async () => {
+    pullRequestPage.v2 = true;
+    pullRequestPage.route = newPageRoute;
+    await openPullRequestTab("s-pull-title");
+    expect(await screen.findByRole("tab", { name: /^Pull request #12/ })).toBeInTheDocument();
+
+    // The PR isn't linked to the session: only the new page's own read knows its title.
+    newPageReads("s-pull-title");
+    const tab = await screen.findByRole("tab", { name: new RegExp(`^${title}`) });
+    expect(tab).not.toHaveTextContent("#12");
+  });
+
+  it.each([
+    { case: "with Pull Requests v2 off", v2: false, route: newPageRoute },
+    { case: "on a host the new page can't read through", v2: true, route: null },
+    { case: "while the page's route is still asked", v2: true, route: "loading" as const },
+  ])("keeps its number on the classic pull request page $case", async ({ v2, route }) => {
+    pullRequestPage.v2 = v2;
+    pullRequestPage.route = route;
+    await openPullRequestTab("s-pull-title-classic");
+    newPageReads("s-pull-title-classic");
+    expect(await screen.findByRole("tab", { name: /^Pull request #12/ })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: new RegExp(`^${title}`) })).toBeNull();
+  });
+});
+
 describe("a browser tab's label", () => {
   afterEach(() => {
     delete (window as unknown as { omnigentDesktop?: unknown }).omnigentDesktop;
@@ -1923,5 +2336,1262 @@ describe("a browser tab's label", () => {
       }),
     );
     expect(await screen.findByRole("tab", { name: /Example docs/ })).toBeInTheDocument();
+  });
+});
+
+describe("WorkspaceTabsPanel warm-switch mask", () => {
+  it("parks rail focus on the placeholder while masked and restores it when the mask lifts", () => {
+    const { rerender } = renderPanels([{ conversationId: "conv_a", open: true }]);
+    const rail = document.querySelector<HTMLElement>('aside[aria-label="Workspace"]')!;
+    const inner = rail.querySelector<HTMLElement>("[data-workspace-panel-inner]")!;
+    const parked = rail.querySelector<HTMLElement>("button") ?? rail;
+    act(() => parked.focus());
+    expect(document.activeElement).toBe(parked);
+
+    rerender([{ conversationId: "conv_a", open: true, masked: true }]);
+
+    expect(inner).toHaveClass("[content-visibility:hidden]");
+    const placeholder = screen.getByText("Loading workspace…").parentElement!;
+    expect(document.activeElement).toBe(placeholder);
+
+    rerender([{ conversationId: "conv_a", open: true, masked: false }]);
+
+    expect(inner).not.toHaveClass("[content-visibility:hidden]");
+    expect(screen.queryByText("Loading workspace…")).toBeNull();
+    // Focus went back into the rail rather than falling to the page body.
+    expect(rail.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+  });
+});
+
+const PANE_AGENT_KEY = "terminal:terminal_claude_main";
+
+/** The runner lists shells `ids`, running, with a complete answer. */
+async function listRunningShells(ids: readonly string[]) {
+  const { useTerminals } = await import("@/hooks/useTerminals");
+  vi.mocked(useTerminals).mockReturnValue({
+    terminals: ids.map((id) => ({ id, name: "zsh", session: id, running: true })),
+    isLoading: false,
+    isFetching: false,
+    listCompleteAt: 1,
+    error: null,
+  } as unknown as ReturnType<typeof useTerminals>);
+}
+
+describe("dragging a tab onto the session's panes", () => {
+  const SPLIT: TerminalGroup = {
+    id: "g_drag",
+    split: {
+      layout: { axis: "columns", ratio: 0.5, children: ["terminal:a", "terminal:b"] },
+      focusedKey: "terminal:b",
+    },
+  };
+  const ENTRY_WIDTH = 80;
+  const entries = () => [...document.querySelectorAll<HTMLElement>("[data-tab-strip-entry]")];
+  const centerOf = (entry: HTMLElement) => ({
+    clientX: entries().indexOf(entry) * ENTRY_WIDTH + ENTRY_WIDTH / 2,
+    clientY: 12,
+  });
+  const roots: HTMLElement[] = [];
+
+  beforeEach(() => {
+    panesGate.shown = true;
+    // With floating panes only the main view's panes take a dropped tab, not the sidebar's split.
+    floatingPanes.on = true;
+    // jsdom has no layout: the strip's entries sit in a row for the drag's collisions.
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      const index = entries().indexOf(this as HTMLElement);
+      return index < 0
+        ? new DOMRect(0, 0, 0, 0)
+        : new DOMRect(index * ENTRY_WIDTH, 0, ENTRY_WIDTH, 24);
+    });
+  });
+  afterEach(() => {
+    for (const root of roots.splice(0)) root.remove();
+  });
+
+  /** The session's panes, to the right of the strip. */
+  function panesRoot(conversationId: string, box: DOMRect) {
+    const root = document.body.appendChild(document.createElement("div"));
+    root.dataset.splitPanes = conversationId;
+    root.getBoundingClientRect = () => box;
+    roots.push(root);
+    return root;
+  }
+
+  /** A session with a Diffs tab and a split of shells a and b, shown as one strip entry. */
+  async function openWithSplit(conversationId: string, endShell = vi.fn(async () => true)) {
+    await listRunningShells(["a", "b"]);
+    updateTerminalGroups(conversationId, () => [SPLIT]);
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: PANE_AGENT_KEY,
+        terminalKeys: ["terminal:a", "terminal:b"],
+        endShell,
+        permissionLevel: LEVEL_OWNER,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
+      await store.open({ place: { kind: "terminal", key: "terminal:b" } }, { opener: "user" });
+    });
+    await waitFor(() => expect(entries()).toHaveLength(2));
+    return store;
+  }
+
+  function pickUp(entry: HTMLElement) {
+    const start = centerOf(entry);
+    fireEvent.mouseDown(entry.querySelector('[role="tab"]')!, { button: 0, ...start });
+    fireEvent.mouseMove(document, { clientX: start.clientX + 10, clientY: 12 });
+  }
+  const moveTo = async (point: { clientX: number; clientY: number }) =>
+    act(async () => {
+      fireEvent.pointerMove(window, point);
+      fireEvent.mouseMove(document, point);
+    });
+  const release = async (point: { clientX: number; clientY: number }) =>
+    act(async () => {
+      fireEvent.mouseUp(document, point);
+    });
+  const splitEntry = () => entries().find((entry) => /\+1/.test(entry.textContent ?? ""))!;
+
+  it("drags the split's focused shell onto the panes, leaving the other shell in the sidebar", async () => {
+    const conversationId = "s-drag-split-to-pane";
+    const endShell = vi.fn(async () => true);
+    await openWithSplit(conversationId, endShell);
+    panesRoot(conversationId, new DOMRect(1000, 0, 1000, 500));
+    pickUp(splitEntry());
+    const overPanes = { clientX: 1950, clientY: 250 };
+    await moveTo(overPanes);
+    await release(overPanes);
+
+    expect(readPaneSplit(conversationId)).toEqual({
+      layout: { axis: "columns", ratio: 0.5, children: [PANE_AGENT_KEY, "terminal:b"] },
+      focusedKey: "terminal:b",
+    });
+    expect(endShell).not.toHaveBeenCalled();
+    // The main view shows b now: the split's entry goes, and a stays in the sidebar on its own.
+    renderHook(() => usePublishMainTerminalKeys(conversationId, [PANE_AGENT_KEY, "terminal:b"]));
+    await waitFor(() =>
+      expect(entries().some((entry) => /\+1/.test(entry.textContent ?? ""))).toBe(false),
+    );
+    expect(entries()).toHaveLength(2);
+    const shellTabs = workspaceTabsSession(conversationId)
+      .store.tabs()
+      .flatMap((tab) => ("place" in tab && tab.place.kind === "terminal" ? [tab.place.key] : []));
+    expect(shellTabs).toEqual(["terminal:a", "terminal:b"]);
+  });
+
+  it("drops a shell dragged onto the panes on the side its preview shows, near a diagonal", async () => {
+    const conversationId = "s-drag-shell-keeps-preview-side";
+    await openWithSplit(conversationId);
+    // The agent's pane alone, tall: 1000 wide and 1600 high.
+    panesRoot(conversationId, new DOMRect(1000, 0, 1000, 1600));
+    pickUp(splitEntry());
+    // Half across and two thirds down: Bottom.
+    await moveTo({ clientX: 1500, clientY: 1056 });
+    // Just past the diagonal toward the right: the preview keeps Bottom, and so does the drop.
+    const nearDiagonal = { clientX: 1700, clientY: 1088 };
+    await moveTo(nearDiagonal);
+    await release(nearDiagonal);
+
+    expect(readPaneSplit(conversationId)).toEqual({
+      layout: { axis: "rows", ratio: 0.5, children: [PANE_AGENT_KEY, "terminal:b"] },
+      focusedKey: "terminal:b",
+    });
+  });
+
+  it("stops following the pointer and lets the frames go when the strip unmounts mid-drag", async () => {
+    const conversationId = "s-drag-unmount";
+    await listRunningShells(["a", "b"]);
+    updateTerminalGroups(conversationId, () => [SPLIT]);
+    const view = renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: PANE_AGENT_KEY,
+        terminalKeys: ["terminal:a", "terminal:b"],
+        permissionLevel: LEVEL_OWNER,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    panesRoot(conversationId, new DOMRect(1000, 0, 1000, 500));
+    const preview = renderHook(() => usePendingAppPaneDrop(conversationId));
+    const removed = vi.spyOn(window, "removeEventListener");
+    pickUp(entries()[0]!);
+    const overPanes = { clientX: 1950, clientY: 250 };
+    await moveTo(overPanes);
+    expect(preview.result.current).not.toBeNull();
+    expect(paneDividerDrag.dragging()).toBe(true);
+
+    // The sidebar goes mid-drag, as on a session switch: dnd-kit reports no end.
+    act(() => view.rerender([]));
+    expect(removed).toHaveBeenCalledWith("pointermove", expect.any(Function), true);
+    expect(paneDividerDrag.dragging()).toBe(false);
+    expect(preview.result.current).toBeNull();
+    // A later move reaches nothing that's gone.
+    await moveTo({ clientX: 1900, clientY: 200 });
+    expect(paneDividerDrag.dragging()).toBe(false);
+    expect(preview.result.current).toBeNull();
+  });
+
+  it("lets the frames go and takes the preview down once the panes can't take a tab mid-drag", async () => {
+    const conversationId = "s-drag-key-gone";
+    await listRunningShells(["a", "b"]);
+    updateTerminalGroups(conversationId, () => [SPLIT]);
+    const withPanes = {
+      conversationId,
+      appPaneAgentKey: PANE_AGENT_KEY as string | null,
+      terminalKeys: ["terminal:a", "terminal:b"],
+      permissionLevel: LEVEL_OWNER,
+    };
+    const view = renderPanels([withPanes]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    panesRoot(conversationId, new DOMRect(1000, 0, 1000, 500));
+    const preview = renderHook(() => usePendingAppPaneDrop(conversationId));
+    pickUp(entries()[0]!);
+    await moveTo({ clientX: 1950, clientY: 250 });
+    expect(paneDividerDrag.dragging()).toBe(true);
+
+    // The agent's pane goes, so the strip's drag can't land on the panes any more.
+    act(() => view.rerender([{ ...withPanes, appPaneAgentKey: null }]));
+    expect(paneDividerDrag.dragging()).toBe(false);
+    expect(preview.result.current).toBeNull();
+    await moveTo({ clientX: 1900, clientY: 200 });
+    expect(paneDividerDrag.dragging()).toBe(false);
+    expect(preview.result.current).toBeNull();
+  });
+
+  /** Shows `tabId` as a pane beside the agent's, its body in a host of its own. */
+  function showAsPane(conversationId: string, tabId: string) {
+    const host = document.body.appendChild(document.createElement("div"));
+    roots.push(host);
+    act(() => {
+      openTabAsPane(conversationId, tabId, { agentKey: PANE_AGENT_KEY });
+      setAppPaneHost(conversationId, tabId, host);
+    });
+  }
+
+  it("detaches a browser tab's page while its pane is hidden, as behind a maximized pane", async () => {
+    const conversationId = "s-browser-pane-hidden";
+    renderPanels([{ conversationId, appPaneAgentKey: PANE_AGENT_KEY }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "web", url: "https://example.com" } }, { opener: "user" });
+    });
+    const tabId = store.snapshot().selectedTabId!;
+    showAsPane(conversationId, tabId);
+    const page = await screen.findByTestId("browser-pane-stub");
+    // On screen beside the chat, though the sidebar shows another tab.
+    expect(page).toHaveAttribute("data-active", "true");
+
+    act(() => setAppPaneHidden(conversationId, tabId, true));
+    expect(page).toHaveAttribute("data-active", "false");
+
+    act(() => setAppPaneHidden(conversationId, tabId, false));
+    expect(page).toHaveAttribute("data-active", "true");
+  });
+
+  it("reorders the strip by a drag while another tab shows as a pane", async () => {
+    const conversationId = "s-drag-reorder-with-pane";
+    renderPanels([
+      { conversationId, appPaneAgentKey: PANE_AGENT_KEY, permissionLevel: LEVEL_OWNER },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    const ids: Record<string, string> = {};
+    await act(async () => {
+      for (const kind of ["changes", "pulls", "files"] as const) {
+        // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+        const opened = await store.open(
+          { place: { kind } },
+          { opener: "user", disposition: "new" },
+        );
+        if (opened.ok) ids[kind] = opened.tabId;
+      }
+    });
+    showAsPane(conversationId, ids.pulls);
+    await waitFor(() => expect(entries()).toHaveLength(2));
+    const [diffs, files] = entries();
+    pickUp(files!);
+    const overDiffs = centerOf(diffs!);
+    await moveTo(overDiffs);
+    await release(overDiffs);
+    // Files moves before Diffs; the pane's tab keeps its place in the order.
+    expect(store.tabs().map((tab) => tab.id)).toEqual([ids.files, ids.pulls, ids.changes]);
+  });
+
+  it("moves a tab past a sidebar split from its menu while another tab shows as a pane", async () => {
+    const conversationId = "s-move-split-with-pane";
+    const store = await openWithSplit(conversationId);
+    let pullsTab = "";
+    await act(async () => {
+      const opened = await store.open(
+        { place: { kind: "pulls" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (opened.ok) pullsTab = opened.tabId;
+    });
+    showAsPane(conversationId, pullsTab);
+    const [diffsTab, shellA, shellB] = store.tabs().map((tab) => tab.id);
+    await waitFor(() => expect(entries()).toHaveLength(2));
+    fireEvent.contextMenu(entries()[0]!);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Move right" }));
+    // Diffs moves past the split as one entry; the pane's tab keeps its place.
+    expect(store.tabs().map((tab) => tab.id)).toEqual([shellA, shellB, diffsTab, pullsTab]);
+  });
+
+  it("keeps a tab dragged inside a maximized sidebar out of the panes it covers", async () => {
+    const conversationId = "s-drag-maximized";
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: PANE_AGENT_KEY,
+        permissionLevel: LEVEL_OWNER,
+        maximized: true,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    // The main view's panes lie under the maximized sidebar, across the whole window.
+    panesRoot(conversationId, new DOMRect(0, 0, 2000, 1000));
+    const preview = renderHook(() => usePendingAppPaneDrop(conversationId));
+    const [diffs, files] = entries();
+    pickUp(diffs!);
+    const overSidebarContent = { clientX: 1500, clientY: 600 };
+    await moveTo(overSidebarContent);
+    expect(preview.result.current).toBeNull();
+    expect(paneDividerDrag.dragging()).toBe(false);
+    await release(overSidebarContent);
+    expect(readPaneSplit(conversationId)).toBeUndefined();
+    // The strip still reorders.
+    const before = store.tabs().map((tab) => tab.id);
+    pickUp(files!);
+    const overDiffs = centerOf(diffs!);
+    await moveTo(overDiffs);
+    await release(overDiffs);
+    expect(store.tabs().map((tab) => tab.id)).toEqual([before[1], before[0]]);
+  });
+
+  it("measures and previews a dropped tab in the main view's split only, without floating panes", async () => {
+    const conversationId = "s-drag-one-drop-target";
+    floatingPanes.on = false;
+    const store = await openWithSplit(conversationId);
+    // The sidebar shows its split of shells a and b.
+    act(() => void store.select(store.tabs()[2]!.id));
+    await waitFor(() =>
+      expect(screen.getAllByTestId("terminal-view-stub").length).toBeGreaterThan(0),
+    );
+    const main = panesRoot(conversationId, new DOMRect(1000, 0, 1000, 500));
+    expect(document.querySelectorAll(`[data-split-panes="${conversationId}"]`)).toEqual(
+      expect.objectContaining({ length: 1 }),
+    );
+    expect(document.querySelector(`[data-split-panes="${conversationId}"]`)).toBe(main);
+    const preview = renderHook(() => usePendingAppPaneDrop(conversationId));
+    const [diffs] = entries();
+    pickUp(diffs!);
+    const overPanes = { clientX: 1950, clientY: 250 };
+    await moveTo(overPanes);
+    expect(preview.result.current).toMatchObject({ targetKey: PANE_AGENT_KEY, side: "right" });
+    // Nothing in the sidebar draws it.
+    expect(document.querySelector("aside [data-pane-drop]")).toBeNull();
+    await release(overPanes);
+    expect(readPaneSplit(conversationId)?.layout).toMatchObject({
+      axis: "columns",
+      children: [PANE_AGENT_KEY, expect.stringMatching(/^app:/)],
+    });
+  });
+
+  it("puts a tab back when Escape cancels its drag over the panes", async () => {
+    const conversationId = "s-drag-escape";
+    const store = await openWithSplit(conversationId);
+    const tabsBefore = store.tabs().map((tab) => tab.id);
+    panesRoot(conversationId, new DOMRect(1000, 0, 1000, 500));
+    const preview = renderHook(() => usePendingAppPaneDrop(conversationId));
+    const [diffs] = entries();
+    pickUp(diffs!);
+    const overPanes = { clientX: 1950, clientY: 250 };
+    await moveTo(overPanes);
+    // Mid-drag, the preview shows and frames stop taking the pointer.
+    expect(preview.result.current).toMatchObject({ targetKey: PANE_AGENT_KEY, side: "right" });
+    expect(paneDividerDrag.dragging()).toBe(true);
+
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
+    });
+    expect(preview.result.current).toBeNull();
+    expect(paneDividerDrag.dragging()).toBe(false);
+    // The release that follows drops nothing.
+    await release(overPanes);
+    expect(readPaneSplit(conversationId)).toBeUndefined();
+    expect(store.tabs().map((tab) => tab.id)).toEqual(tabsBefore);
+    expect(screen.getByRole("tab", { name: /^Diffs/ })).toBeVisible();
+  });
+});
+
+describe("a tab shown as a pane", () => {
+  const AGENT_KEY = PANE_AGENT_KEY;
+  const hosts: HTMLElement[] = [];
+  const newHost = () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    hosts.push(host);
+    return host;
+  };
+  beforeEach(() => {
+    panesGate.shown = true;
+  });
+  afterEach(() => {
+    for (const host of hosts.splice(0)) host.remove();
+  });
+
+  it("leaves the strip's width to the tabs it shows, so closing the pane doesn't widen them", async () => {
+    const conversationId = "s-app-pane-width";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await store.open({ place: { kind: "pulls" } }, { opener: "user", disposition: "new" });
+    });
+    const shownCount = () => screen.getAllByRole("tab").length;
+    const before = stripWidthCounts.latest;
+    expect(before).toBe(shownCount());
+    const paneTab = store.snapshot().selectedTabId!;
+    act(() => {
+      openTabAsPane(conversationId, paneTab, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, paneTab, newHost());
+    });
+    expect(screen.queryAllByRole("tab")).toHaveLength(before - 1);
+    expect(stripWidthCounts.latest).toBe(before - 1);
+    // Closing the pane's tab leaves the strip's tabs as they were.
+    await act(async () => {
+      await store.close(paneTab);
+    });
+    expect(stripWidthCounts.latest).toBe(before - 1);
+  });
+
+  it("renders in its pane while shown there, and back in the strip once its pane goes", async () => {
+    const conversationId = "s-app-pane";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const tabId = session.store.snapshot().selectedTabId!;
+    act(() => void openTabAsPane(conversationId, tabId, { agentKey: AGENT_KEY }));
+    const host = newHost();
+    act(() => setAppPaneHost(conversationId, tabId, host));
+    expect(screen.queryByRole("tab", { name: /^Diffs/ })).toBeNull();
+    expect(host.querySelector(`[data-workspace-tab-panel="${tabId}"]`)).toBeTruthy();
+
+    act(() => setAppPaneHost(conversationId, tabId, null));
+    expect(screen.getByRole("tab", { name: /^Diffs/ })).toBeVisible();
+    expect(host.querySelector(`[data-workspace-tab-panel="${tabId}"]`)).toBeNull();
+  });
+
+  it("leaves a New tab behind when the sidebar's last tab becomes a pane, without the keyboard", async () => {
+    const conversationId = "s-app-pane-last-tab";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const tabId = session.store.snapshot().selectedTabId!;
+    const outside = newHost().appendChild(document.createElement("button"));
+    outside.focus();
+    act(() => {
+      openTabAsPane(conversationId, tabId, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, tabId, newHost());
+    });
+    // The sidebar isn't left blank: a New tab opens there, and the Diffs pane stays put.
+    await waitFor(() => expect(screen.getByRole("tab", { name: /^New tab/ })).toBeVisible());
+    expect(screen.queryByRole("tab", { name: /^Diffs/ })).toBeNull();
+    expect(
+      session.store.tabs().map((tab) => ("place" in tab ? tab.place.kind : "unknown")),
+    ).toEqual(["changes", "new"]);
+    expect(document.activeElement).toBe(outside);
+    // Only one: the sidebar shows a tab again, so nothing more opens.
+    await act(async () => {});
+    expect(session.store.tabs()).toHaveLength(2);
+    // It's the sidebar's only tab, so it offers no close or dismiss that would just reopen it.
+    expect(screen.queryByRole("button", { name: /^Close New tab/ })).toBeNull();
+    const field = screen.getByRole("combobox");
+    act(() => {
+      field.focus();
+    });
+    fireEvent.keyDown(field, { key: "Escape", code: "Escape" });
+    expect(session.store.tabs()).toHaveLength(2);
+    act(() => setAppPaneHost(conversationId, tabId, null));
+  });
+
+  it("lets a tab opened from ⌘K or a link take the placeholder's place while a tab is a pane", async () => {
+    const conversationId = "s-app-pane-placeholder-replaced";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const diffs = store.snapshot().selectedTabId!;
+    act(() => {
+      openTabAsPane(conversationId, diffs, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, diffs, newHost());
+    });
+    await waitFor(() => expect(screen.getByRole("tab", { name: /^New tab/ })).toBeVisible());
+
+    // Files opens as ⌘K's Show Files or a chat link opens it: in the placeholder's place.
+    await act(async () => {
+      await store.open({ place: { kind: "files" } }, { opener: "user" });
+    });
+    expect(store.tabs().map((tab) => ("place" in tab ? tab.place.kind : "unknown"))).toEqual([
+      "changes",
+      "files",
+    ]);
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      expect.stringMatching(/^Files/),
+    ]);
+  });
+
+  /** The session's split as another window writes it: this window's pane beside `foreignKey`. */
+  function syncSplitFromAnotherWindow(conversationId: string, ownTab: string, foreignKey: string) {
+    const layout = {
+      axis: "columns",
+      ratio: 0.5,
+      children: [
+        { axis: "columns", ratio: 0.5, children: [AGENT_KEY, `app:${ownTab}`] },
+        foreignKey,
+      ],
+    };
+    const newValue = JSON.stringify({
+      sessions: { [conversationId]: { layout, focusedKey: foreignKey } },
+    });
+    window.localStorage.setItem(PANE_SPLITS_KEY, newValue);
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: PANE_SPLITS_KEY, newValue }));
+    });
+  }
+
+  async function withOwnPane(conversationId: string) {
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    const diffs = store.tabs()[0]!.id;
+    act(() => void openTabAsPane(conversationId, diffs, { agentKey: AGENT_KEY }));
+    return { store, diffs };
+  }
+  const paneKeys = (conversationId: string) =>
+    terminalLayoutKeys(readPaneSplit(conversationId)!.layout);
+
+  it("keeps a pane another window opened for a tab this window doesn't have, and names it", async () => {
+    const conversationId = "s-app-pane-other-window";
+    const { store, diffs } = await withOwnPane(conversationId);
+    const titles = renderHook(() => useAppPaneTitles(conversationId));
+    // Another window of the session shows its own tab as a pane; the split syncs here.
+    syncSplitFromAnotherWindow(conversationId, diffs, "app:tab-from-another-window");
+    await act(async () => {});
+    expect(paneKeys(conversationId)).toContain("app:tab-from-another-window");
+    expect(titles.result.current.get("tab-from-another-window")?.label).toBe(
+      "This tab is in another window",
+    );
+    // Closing this window's own pane tab still takes its pane out, and leaves the other.
+    await act(async () => {
+      await store.close(diffs);
+    });
+    await waitFor(() =>
+      expect(paneKeys(conversationId)).toEqual([AGENT_KEY, "app:tab-from-another-window"]),
+    );
+  });
+
+  it("closes a pane from its pane when this window doesn't have its tab", async () => {
+    const conversationId = "s-app-pane-close-unheld";
+    const { diffs } = await withOwnPane(conversationId);
+    syncSplitFromAnotherWindow(conversationId, diffs, "app:tab-elsewhere");
+    await act(async () => {});
+    expect(paneKeys(conversationId)).toContain("app:tab-elsewhere");
+    act(() => appPaneTabActions(conversationId)!.close("tab-elsewhere"));
+    expect(paneKeys(conversationId)).toEqual([AGENT_KEY, `app:${diffs}`]);
+  });
+
+  it("takes a closed tab's pane out of the split", async () => {
+    const conversationId = "s-app-pane-close";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const tabId = session.store.snapshot().selectedTabId!;
+    act(() => void openTabAsPane(conversationId, tabId, { agentKey: AGENT_KEY }));
+    expect(readPaneSplit(conversationId)).toBeDefined();
+    await act(async () => void session.store.close(tabId));
+    await waitFor(() => expect(readPaneSplit(conversationId)).toBeUndefined());
+  });
+
+  it.each([
+    ["chosen on the New tab", "open"],
+    ["picked from its Recent rows", "open"],
+    ["picked from its Recent rows once closed", "closed"],
+  ] as const)("keeps the pane when a New tab shown there becomes Files, %s", async (how, files) => {
+    const conversationId = `s-app-pane-fill-${how.replaceAll(" ", "-")}`;
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "files" } }, { opener: "user" });
+      await store.open({ place: { kind: "changes" } }, { opener: "user", disposition: "new" });
+    });
+    const filesId = store.tabs()[0]!.id;
+    if (files === "closed") {
+      await act(async () => {
+        await store.close(filesId);
+      });
+    }
+    await act(async () => {
+      await store.open({ place: { kind: "new" } }, { opener: "user", disposition: "new" });
+    });
+    const newId = store.snapshot().selectedTabId!;
+    act(() => void openTabAsPane(conversationId, newId, { agentKey: AGENT_KEY }));
+    let shownId = "";
+    act(() => {
+      if (how === "chosen on the New tab") {
+        shownId = store.fillNewTab(newId, { kind: "files" }) ?? "";
+        return;
+      }
+      const opened = store.openRecent(newId, placeIdentity({ kind: "files" })!);
+      shownId = opened.ok ? opened.tabId : "";
+    });
+    if (files === "open") expect(shownId).toBe(filesId);
+    expect(shownId).not.toBe("");
+    // The pane shows the tab its New tab became.
+    await waitFor(() =>
+      expect(readPaneSplit(conversationId)).toEqual({
+        layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, `app:${shownId}`] },
+        focusedKey: `app:${shownId}`,
+      }),
+    );
+  });
+
+  it("shows a running shell in the pane once a New tab shown there becomes that shell", async () => {
+    const conversationId = "s-app-pane-fill-shell";
+    await listRunningShells(["k"]);
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, terminalKeys: ["terminal:k"] }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "files" } }, { opener: "user" });
+      await session.store.open({ place: { kind: "new" } }, { opener: "user" });
+    });
+    const newId = session.store.snapshot().selectedTabId!;
+    act(() => void openTabAsPane(conversationId, newId, { agentKey: AGENT_KEY }));
+    // Starting a shell on the New tab makes a shell tab: the pane is that shell's own.
+    let shellTab: string | null = null;
+    act(() => {
+      shellTab = session.store.fillNewTab(newId, { kind: "terminal", key: "terminal:k" });
+    });
+    expect(shellTab).not.toBe(newId);
+    await waitFor(() =>
+      expect(readPaneSplit(conversationId)).toEqual({
+        layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, "terminal:k"] },
+        focusedKey: "terminal:k",
+      }),
+    );
+  });
+
+  const openMenuOf = (tabName: RegExp) =>
+    fireEvent.contextMenu(
+      screen.getByRole("tab", { name: tabName }).closest("[data-tab-strip-entry]")!,
+    );
+
+  it("opens beside the chat from its menu, then leaves the strip and renders in its pane", async () => {
+    const conversationId = "s-open-as-pane";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const tabId = session.store.snapshot().selectedTabId!;
+    openMenuOf(/^Diffs/);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Move out of sidebar" }));
+    expect(readPaneSplit(conversationId)).toEqual({
+      layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, `app:${tabId}`] },
+      focusedKey: `app:${tabId}`,
+    });
+
+    // The session's view shows the pane and registers its body: the tab moves there.
+    const host = newHost();
+    act(() => setAppPaneHost(conversationId, tabId, host));
+    expect(screen.queryByRole("tab", { name: /^Diffs/ })).toBeNull();
+    expect(host.querySelector(`[data-workspace-tab-panel="${tabId}"]`)).toBeTruthy();
+  });
+
+  it("keeps a tab shown as a pane through Close Others, and moves step over it", async () => {
+    const conversationId = "s-pane-close-others";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const { store } = workspaceTabsSession(conversationId);
+    const ids: Record<string, string> = {};
+    await act(async () => {
+      for (const kind of ["changes", "pulls", "files"] as const) {
+        // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+        const opened = await store.open(
+          { place: { kind } },
+          { opener: "user", disposition: "new" },
+        );
+        if (opened.ok) ids[kind] = opened.tabId;
+      }
+    });
+    act(() => {
+      openTabAsPane(conversationId, ids.pulls, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, ids.pulls, newHost());
+    });
+    const order = () => store.tabs().map((tab) => tab.id);
+    expect(order()).toEqual([ids.changes, ids.pulls, ids.files]);
+
+    // Move left from Files' menu passes the pane's tab: Files lands before Diffs.
+    openMenuOf(/^Files/);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Move left" }));
+    expect(order()).toEqual([ids.files, ids.changes, ids.pulls]);
+
+    // Close Others from Files' menu closes Diffs and keeps the pane's tab and its pane.
+    openMenuOf(/^Files/);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+    await waitFor(() => expect(order()).toEqual([ids.files, ids.pulls]));
+    expect(readPaneSplit(conversationId)?.layout).toEqual({
+      axis: "columns",
+      ratio: 0.5,
+      children: [AGENT_KEY, `app:${ids.pulls}`],
+    });
+  });
+
+  it("gives the keyboard's commands to one Files view: the focused pane's, else the sidebar's", async () => {
+    const conversationId = "s-pane-keyboard-owner";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const { store } = workspaceTabsSession(conversationId);
+    let fileTab = "";
+    await act(async () => {
+      const opened = await store.open(
+        { place: { kind: "files", path: "src/a.ts" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (opened.ok) fileTab = opened.tabId;
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    const host = newHost();
+    act(() => {
+      openTabAsPane(conversationId, fileTab, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, fileTab, host);
+    });
+    const sidebarFiles = () => placeViews.latest.get("files:")!;
+    const paneFile = () => placeViews.latest.get("files:src/a.ts")!;
+    // Both show, but only the sidebar's selected Files view takes the keyboard's commands.
+    await waitFor(() => expect(paneFile().active).toBe(true));
+    expect(sidebarFiles().active).toBe(true);
+    expect(sidebarFiles().keyboardTarget).toBe(true);
+    expect(paneFile().keyboardTarget).toBe(false);
+
+    // Focus moves into the pane: its view takes them instead.
+    const inPane = host.appendChild(document.createElement("button"));
+    act(() => inPane.focus());
+    expect(paneFile().keyboardTarget).toBe(true);
+    expect(sidebarFiles().keyboardTarget).toBe(false);
+
+    // And back to the sidebar.
+    act(() => screen.getByRole("tab", { name: /^Files/ }).focus());
+    expect(sidebarFiles().keyboardTarget).toBe(true);
+    expect(paneFile().keyboardTarget).toBe(false);
+  });
+
+  it("gives a tab shown as a pane again no keyboard commands until focus moves into it", async () => {
+    const conversationId = "s-pane-keyboard-reopen";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const { store } = workspaceTabsSession(conversationId);
+    let fileTab = "";
+    await act(async () => {
+      const opened = await store.open(
+        { place: { kind: "files", path: "src/a.ts" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (opened.ok) fileTab = opened.tabId;
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    act(() => void openTabAsPane(conversationId, fileTab, { agentKey: AGENT_KEY }));
+    const host = newHost();
+    act(() => setAppPaneHost(conversationId, fileTab, host));
+    const inPane = host.appendChild(document.createElement("button"));
+    act(() => inPane.focus());
+    const sidebarFiles = () => placeViews.latest.get("files:")!;
+    const paneFile = () => placeViews.latest.get("files:src/a.ts")!;
+    expect(paneFile().keyboardTarget).toBe(true);
+
+    // Its pane closes with focus still inside, then the tab shows as a pane again.
+    act(() => setAppPaneHost(conversationId, fileTab, null));
+    act(() => setAppPaneHost(conversationId, fileTab, newHost()));
+    await waitFor(() => expect(paneFile().active).toBe(true));
+    expect(paneFile().keyboardTarget).toBe(false);
+    expect(sidebarFiles().keyboardTarget).toBe(true);
+  });
+
+  it("keeps the focused pane's commands while ⌘K or a menu takes focus", async () => {
+    const conversationId = "s-pane-keyboard-palette";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const { store } = workspaceTabsSession(conversationId);
+    let fileTab = "";
+    await act(async () => {
+      const opened = await store.open(
+        { place: { kind: "files", path: "src/a.ts" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (opened.ok) fileTab = opened.tabId;
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    const host = newHost();
+    act(() => {
+      openTabAsPane(conversationId, fileTab, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, fileTab, host);
+    });
+    const sidebarFiles = () => placeViews.latest.get("files:")!;
+    const paneFile = () => placeViews.latest.get("files:src/a.ts")!;
+    const inPane = host.appendChild(document.createElement("button"));
+    act(() => inPane.focus());
+    expect(paneFile().keyboardTarget).toBe(true);
+
+    // ⌘K opens over everything and takes focus; the pane still owns what it lists.
+    for (const role of ["dialog", "menu"]) {
+      const layer = newHost();
+      layer.setAttribute("role", role);
+      layer.setAttribute("data-state", "open");
+      const input = layer.appendChild(document.createElement("input"));
+      act(() => input.focus());
+      expect(paneFile().keyboardTarget).toBe(true);
+      expect(sidebarFiles().keyboardTarget).toBe(false);
+      // It closes, returning focus to the pane.
+      act(() => {
+        layer.remove();
+        inPane.focus();
+      });
+      expect(paneFile().keyboardTarget).toBe(true);
+    }
+
+    // A Select opened from ⌘K lists its options outside the dialog; the pane keeps them still.
+    const palette = newHost();
+    palette.setAttribute("role", "dialog");
+    palette.setAttribute("data-state", "open");
+    const trigger = palette.appendChild(document.createElement("button"));
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.setAttribute("aria-controls", "palette-select");
+    const list = newHost();
+    list.setAttribute("role", "listbox");
+    list.id = "palette-select";
+    const option = list.appendChild(document.createElement("div"));
+    option.setAttribute("role", "option");
+    option.tabIndex = -1;
+    act(() => trigger.focus());
+    act(() => option.focus());
+    expect(paneFile().keyboardTarget).toBe(true);
+    act(() => trigger.focus());
+    expect(paneFile().keyboardTarget).toBe(true);
+    act(() => {
+      palette.remove();
+      list.remove();
+      inPane.focus();
+    });
+    expect(paneFile().keyboardTarget).toBe(true);
+
+    // Focus moving into the sidebar itself still hands its tab the commands.
+    act(() => screen.getByRole("tab", { name: /^Files/ }).focus());
+    expect(sidebarFiles().keyboardTarget).toBe(true);
+    expect(paneFile().keyboardTarget).toBe(false);
+  });
+
+  it("leaves a sidebar pull request its own keys only while no pane has focus", async () => {
+    const conversationId = "s-pane-pull-keys";
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: AGENT_KEY,
+        permissionLevel: LEVEL_OWNER,
+        showGithubTab: true,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    let fileTab = "";
+    await act(async () => {
+      const opened = await store.open(
+        { place: { kind: "files", path: "src/a.ts" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (opened.ok) fileTab = opened.tabId;
+      await store.open({ place: { kind: "pulls" } }, { opener: "user", disposition: "new" });
+    });
+    const host = newHost();
+    act(() => {
+      openTabAsPane(conversationId, fileTab, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, fileTab, host);
+    });
+    await waitFor(() => expect(placeViews.latest.get("pulls:")?.active).toBe(true));
+    expect(placeViews.owns.get("pulls:")).toBe(true);
+    expect(placeViews.owns.get("files:src/a.ts")).toBe(false);
+
+    // With focus in the Files pane, `/` and the stack-step keys aren't the pull request's.
+    const inPane = host.appendChild(document.createElement("button"));
+    act(() => inPane.focus());
+    expect(placeViews.owns.get("pulls:")).toBe(false);
+    expect(placeViews.owns.get("files:src/a.ts")).toBe(true);
+  });
+
+  it("gives two Diffs views, a pane and the sidebar's, one command each, kept as the other closes", async () => {
+    const conversationId = "s-pane-two-diffs";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const { store } = workspaceTabsSession(conversationId);
+    let paneTab = "";
+    let sidebarTab = "";
+    await act(async () => {
+      const pane = await store.open(
+        { place: { kind: "changes", path: "b.ts", fileTab: true } },
+        { opener: "user", disposition: "new" },
+      );
+      if (pane.ok) paneTab = pane.tabId;
+      const sidebar = await store.open(
+        { place: { kind: "changes" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (sidebar.ok) sidebarTab = sidebar.tabId;
+    });
+    const host = newHost();
+    act(() => {
+      openTabAsPane(conversationId, paneTab, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, paneTab, host);
+    });
+    await waitFor(() => expect(placeViews.latest.get("changes:b.ts")?.active).toBe(true));
+    expect(placeViews.latest.get("changes:")?.active).toBe(true);
+    const diffsCommands = () =>
+      registeredPaletteCommands().filter((command) => command.label === "Stub Diffs Command");
+    // The view this run reached: the command must answer each run, not repeat an earlier one.
+    const runDiffsCommand = () => {
+      const offered = diffsCommands();
+      expect(offered).toHaveLength(1);
+      const before = placeViews.ran.length;
+      act(() => void offered[0].run());
+      expect(placeViews.ran).toHaveLength(before + 1);
+      return placeViews.ran.at(-1);
+    };
+
+    // The sidebar's Diffs view owns the command until focus moves into the pane's.
+    expect(runDiffsCommand()).toBe("changes:");
+    const inPane = host.appendChild(document.createElement("button"));
+    act(() => inPane.focus());
+    expect(runDiffsCommand()).toBe("changes:b.ts");
+
+    // Closing the sidebar's Diffs tab leaves the pane's command in place.
+    await act(async () => void (await store.close(sidebarTab)));
+    await waitFor(() => expect(store.findTab(sidebarTab)).toBeUndefined());
+    expect(runDiffsCommand()).toBe("changes:b.ts");
+  });
+
+  it("opens the selected tab as a pane from ⌘K, through the same command", async () => {
+    const conversationId = "s-open-as-pane-palette";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const tabId = session.store.snapshot().selectedTabId!;
+    const command = registeredPaletteCommands().find(
+      (each) => each.id === `workspace:${conversationId}:tab-action:open-as-pane`,
+    );
+    expect(command?.label).toBe("Move workspace tab out of sidebar");
+    expect(isCommandAvailable(command!.availability)).toBe(true);
+    act(() => command!.run());
+    expect(readPaneSplit(conversationId)?.layout).toEqual({
+      axis: "columns",
+      ratio: 0.5,
+      children: [AGENT_KEY, `app:${tabId}`],
+    });
+  });
+
+  it.each([
+    ["the session's view can't split", { panes: false, agentKey: AGENT_KEY }],
+    ["the panes can split but the session has no agent's pane", { panes: true, agentKey: null }],
+  ] as const)("offers no Move out of sidebar where %s", async (_case, { panes, agentKey }) => {
+    panesGate.shown = panes;
+    const conversationId = `s-no-open-as-pane-${String(panes)}`;
+    renderPanels([{ conversationId, appPaneAgentKey: agentKey, permissionLevel: LEVEL_OWNER }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    openMenuOf(/^Diffs/);
+    expect((await screen.findAllByRole("menuitem", { name: /^Close/ })).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("menuitem", { name: "Move out of sidebar" })).toBeNull();
+    expect(
+      registeredPaletteCommands().some((each) => each.id.endsWith("tab-action:open-as-pane")),
+    ).toBe(false);
+  });
+
+  it("opens a shell tab beside the chat from its menu, as the same running shell", async () => {
+    const conversationId = "s-shell-open-as-pane";
+    await listRunningShells(["a"]);
+    const endShell = vi.fn(async () => true);
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: AGENT_KEY,
+        terminalKeys: ["terminal:a"],
+        permissionLevel: LEVEL_OWNER,
+        endShell,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
+    });
+    openMenuOf(/zsh/);
+    const open = await screen.findByRole("menuitem", { name: "Move out of sidebar" });
+    expect(open).not.toHaveAttribute("data-disabled");
+    fireEvent.click(open);
+    expect(readPaneSplit(conversationId)).toEqual({
+      layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, "terminal:a"] },
+      focusedKey: "terminal:a",
+    });
+    expect(endShell).not.toHaveBeenCalled();
+  });
+
+  it("offers Move out of sidebar, disabled, for a shell tab whose shell has ended", async () => {
+    const conversationId = "s-ended-shell-open-as-pane";
+    await listRunningShells([]);
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: AGENT_KEY,
+        terminalKeys: [],
+        permissionLevel: LEVEL_OWNER,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
+    });
+    fireEvent.contextMenu(screen.getAllByRole("tab")[0]!.closest("[data-tab-strip-entry]")!);
+    const item = await screen.findByRole("menuitem", { name: "Move out of sidebar" });
+    expect(item).toHaveAttribute("data-disabled");
+    // The menu says why, as ⌘K does.
+    expect(item).toHaveAccessibleDescription("This shell has ended.");
+    expect(readPaneSplit(conversationId)).toBeUndefined();
+  });
+
+  it("offers Move out of sidebar, disabled and saying why, where the split has no room left", async () => {
+    const conversationId = "s-no-room-open-as-pane";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    // The split holds two panes, and its size rule has room for no more.
+    const split: TerminalLayout = {
+      axis: "columns",
+      ratio: 0.5,
+      children: [AGENT_KEY, "terminal:x"],
+    };
+    updatePaneSplit(conversationId, () => ({ layout: split, focusedKey: "terminal:x" }));
+    const sizing: PaneSizing = {
+      fits: (layout) => terminalLayoutKeys(layout).length <= 2,
+      keeps: (_before, after) => terminalLayoutKeys(after).length <= 2,
+      toward: (_target, from) => from,
+      refusal: () => "No room for another column.",
+    };
+    const unregister = registerSplitSizing(mainSplitTarget(conversationId).id, () => sizing);
+    onTestFinished(unregister);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    openMenuOf(/^Diffs/);
+    const item = await screen.findByRole("menuitem", { name: "Move out of sidebar" });
+    expect(item).toHaveAttribute("data-disabled");
+    expect(item).toHaveAccessibleDescription("No room for another column.");
+    expect(readPaneSplit(conversationId)?.layout).toEqual(split);
+  });
+
+  it("says why a sidebar split's focused shell can't open as a pane, in the split's menu", async () => {
+    const conversationId = "s-split-open-as-pane-refused";
+    await listRunningShells(["a", "b", "x"]);
+    // The session's split holds two panes, and its size rule has room for no more.
+    const mainLayout: TerminalLayout = {
+      axis: "columns",
+      ratio: 0.5,
+      children: [AGENT_KEY, "terminal:x"],
+    };
+    updatePaneSplit(conversationId, () => ({ layout: mainLayout, focusedKey: "terminal:x" }));
+    const sizing: PaneSizing = {
+      fits: (layout) => terminalLayoutKeys(layout).length <= 2,
+      keeps: (_before, after) => terminalLayoutKeys(after).length <= 2,
+      toward: (_target, from) => from,
+      refusal: () => "No room for another column.",
+    };
+    onTestFinished(registerSplitSizing(mainSplitTarget(conversationId).id, () => sizing));
+    updateTerminalGroups(conversationId, () => [
+      {
+        id: "g_refused",
+        split: {
+          layout: { axis: "columns", ratio: 0.5, children: ["terminal:a", "terminal:b"] },
+          focusedKey: "terminal:b",
+        },
+      },
+    ]);
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: AGENT_KEY,
+        terminalKeys: ["terminal:a", "terminal:b"],
+        permissionLevel: LEVEL_OWNER,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
+      await store.open({ place: { kind: "terminal", key: "terminal:b" } }, { opener: "user" });
+    });
+    const splitEntry = await waitFor(() => {
+      const entry = [...document.querySelectorAll<HTMLElement>("[data-tab-strip-entry]")].find(
+        (candidate) => /\+1/.test(candidate.textContent ?? ""),
+      );
+      expect(entry).toBeDefined();
+      return entry!;
+    });
+    fireEvent.contextMenu(splitEntry);
+    const item = await screen.findByRole("menuitem", { name: "Move out of sidebar" });
+    expect(item).toHaveAttribute("data-disabled");
+    expect(item).toHaveAccessibleDescription("No room for another column.");
+    expect(readPaneSplit(conversationId)?.layout).toEqual(mainLayout);
+  });
+
+  it("opens a sidebar split's focused shell as a pane from the split's menu", async () => {
+    const conversationId = "s-split-open-as-pane";
+    await listRunningShells(["a", "b"]);
+    updateTerminalGroups(conversationId, () => [
+      {
+        id: "g_ab",
+        split: {
+          layout: { axis: "columns", ratio: 0.5, children: ["terminal:a", "terminal:b"] },
+          focusedKey: "terminal:b",
+        },
+      },
+    ]);
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: AGENT_KEY,
+        terminalKeys: ["terminal:a", "terminal:b"],
+        permissionLevel: LEVEL_OWNER,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
+      await store.open({ place: { kind: "terminal", key: "terminal:b" } }, { opener: "user" });
+    });
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
+    openMenuOf(/\+1/);
+    expect(await screen.findByRole("menuitem", { name: "Close split" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Move out of sidebar" }));
+    expect(readPaneSplit(conversationId)?.layout).toEqual({
+      axis: "columns",
+      ratio: 0.5,
+      children: [AGENT_KEY, "terminal:b"],
+    });
+    updateTerminalGroups(conversationId, () => []);
+  });
+
+  /** One shell tab, shown as a pane of a split the main view shows. */
+  async function loneShellAsPane(conversationId: string) {
+    await listRunningShells(["a"]);
+    const endShell = vi.fn(async () => true);
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: AGENT_KEY,
+        terminalKeys: ["terminal:a"],
+        permissionLevel: LEVEL_OWNER,
+        endShell,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
+    });
+    expect(screen.getByRole("tab", { name: /zsh/ })).toBeVisible();
+    act(() =>
+      updatePaneSplit(conversationId, () => ({
+        layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, "terminal:a"] },
+        focusedKey: "terminal:a",
+      })),
+    );
+    renderHook(() => usePublishMainTerminalKeys(conversationId, [AGENT_KEY, "terminal:a"]));
+    // The sidebar keeps a New tab in the shell's place.
+    await waitFor(() =>
+      expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+        expect.stringMatching(/^New tab/),
+      ]),
+    );
+    return { endShell };
+  }
+
+  it("shows no shell, and no tab command, for a lone shell tab while it's a pane", async () => {
+    const conversationId = "s-lone-shell-pane";
+    const { endShell } = await loneShellAsPane(conversationId);
+
+    // The sidebar shows no shell for it, and doesn't say where it is: it's in front of the user.
+    expect(screen.queryByTestId("terminal-view-stub")).toBeNull();
+    expect(screen.queryByText("This shell is open in the Terminal view.")).toBeNull();
+    // Nor do ⌘K's tab commands act on it, or list it: they act on the sidebar's New tab.
+    const closeTab = registeredPaletteCommands().find(
+      (command) => command.id === `workspace:${conversationId}:tab-action:close-tab`,
+    );
+    expect(closeTab).toBeDefined();
+    act(() => closeTab!.run());
+    expect(endShell).not.toHaveBeenCalled();
+    expect(listedPaletteCommands().filter((command) => command.label.includes("zsh"))).toEqual([]);
+  });
+
+  it("leaves a lone shell tab out of All tabs while it's a pane", async () => {
+    await loneShellAsPane("s-lone-shell-search");
+
+    await userEvent.click(screen.getByRole("button", { name: "All tabs" }));
+    // The New tab it left behind is listed; the shell, a pane now, isn't.
+    const options = screen.getAllByRole("option").map((option) => option.textContent ?? "");
+    expect(options.some((text) => text.startsWith("New tab"))).toBe(true);
+    expect(options.filter((text) => text.includes("zsh"))).toEqual([]);
+  });
+
+  it("moves a pane's tab back to the strip, selected, and closes it from the pane", async () => {
+    const conversationId = "s-app-pane-actions";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await session.store.open({ place: { kind: "files" } }, { opener: "user" });
+    });
+    const [diffsId, filesId] = session.store.tabs().map((tab) => tab.id);
+    act(() => void openTabAsPane(conversationId, diffsId!, { agentKey: AGENT_KEY }));
+    act(() => setAppPaneHost(conversationId, diffsId!, newHost()));
+    expect(session.store.snapshot().selectedTabId).toBe(filesId);
+
+    act(() => appPaneTabActions(conversationId)!.moveToSidebar(diffsId!));
+    expect(readPaneSplit(conversationId)).toBeUndefined();
+    expect(session.store.snapshot().selectedTabId).toBe(diffsId);
+    // Its pane goes from the view, and the strip shows the tab again, selected.
+    act(() => setAppPaneHost(conversationId, diffsId!, null));
+    const returned = screen.getByRole("tab", { name: /^Diffs/ });
+    expect(returned).toBeVisible();
+    expect(returned).toHaveAttribute("aria-selected", "true");
+
+    act(() => void openTabAsPane(conversationId, filesId!, { agentKey: AGENT_KEY }));
+    act(() => appPaneTabActions(conversationId)!.close(filesId!));
+    await waitFor(() => expect(session.store.findTab(filesId!)).toBeUndefined());
   });
 });

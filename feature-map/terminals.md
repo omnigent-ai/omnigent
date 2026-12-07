@@ -40,8 +40,16 @@ reattach when the session moves to another host.
   not count as hidden. A runner connected to an older server sends no alert.
   Sending a Claude chat message or changing its settings returns an open
   detailed transcript view to its input box with Ctrl+O before typing.
+- `side-chat-view`: a side chat follows the main session's Chat/Terminal choice.
+  In Terminal view its Workspace tab shows the side chat's own agent terminal
+  when it has one (e.g. Claude native), and its chat otherwise.
 - `split-panes`: behind `splittable_terminal_view_ui`, split the Terminal view
   into shell panes, resize them (each side stays within 25–75%), and close them.
+- `file-input`: behind `terminal_file_upload`, a file pasted or dropped on any
+  terminal is taken by the page instead of being lost or typed as its bare name.
+  For now it says the file wasn't added and points to the chat. Text pastes are
+  unchanged, including a copy that carries text beside an image (spreadsheet
+  cells, rich text). With the flag off every gesture behaves as before.
 
 ## How to get to it (user POV)
 
@@ -58,24 +66,32 @@ with their own terminal retain the switcher.
   off while a rail-opened shell owns the main view.
 - On a phone, use the view mode choice in the header menu.
 - Choose Resume when the terminal shows as stopped.
+- With Terminal selected, open a side chat (**+ → Start a new side chat**); its
+  Workspace tab shows its terminal once the side chat starts. Switch to Chat and
+  the tab shows its chat.
 - On desktop with `grid_sessions_display_ui` on (the default), use each grid cell's header switch.
   The shortcut targets the active cell; shells remain in the shared Workspace.
 - On desktop with `splittable_terminal_view_ui` enabled, use the header's "Split
-  right" / "Split down" buttons in Terminal view and pick a shell type. Drag a
-  divider (or focus it and use the arrow keys along its axis) to resize. "Close
-  pane" kills the focused shell at once when it's idle, and asks first otherwise; the agent pane
-  cannot be closed. Panes are saved per session in this browser and show only
+  right" / "Split down" buttons in the classic Terminal view and pick a shell type.
+  They and their chords don't show in the panes view below, which splits from its
+  panes; they do while the classic view stands in for a panes view that failed to
+  render. Drag a divider (or focus it and use the arrow keys along its axis) to
+  resize. "Close pane" kills the focused shell at once when it's idle, and asks
+  first otherwise; the agent pane cannot be closed. Panes are saved per session in
+  this browser and show only
   for desktop owners outside grid cells. ⌘/Ctrl+Alt+Shift+\ splits right and
   ⌘/Ctrl+Alt+- splits down with the default shell, skipping the picker; the
   chords work only while those buttons show. ⌘/Ctrl+Alt+Shift+] / [ focus the
   next / previous pane. All of them work with focus inside a terminal.
-- On desktop with `workspace_sidebar_v2` on (and the `gadgets` feature off: with it
+- On desktop with `workspace_sidebar_v2` on (and the `spaces` feature off: with it
   on, sessions keep the classic sidebar), a session owner's Terminal view is
   the panes view: the agent's terminal is one pane, ⌘D splits it with a shell,
   ⌘⌥ plus an arrow key moves between panes, ⌘K lists the pane commands, and each
-  pane's title strip has a menu with Close Pane. While a split shows, Chat keeps
+  pane's title strip has a menu with Close pane. While a split shows, Chat keeps
   the panes on screen with the web chat as the agent's pane, and ⌘D from its
-  composer splits again. With the flag off, the classic Terminal view above stays.
+  composer splits again. Before any split, ⌘D and ⇧⌘D in Chat split the lone chat
+  too, from its composer or after a click on its transcript, unless a fullscreen
+  view is open over it. With the flag off, the classic Terminal view above stays.
 - With `floating_panes` on as well (off by default), a split's panes float as cards. Drag a
   pane by the band around its title strip's handle; a double-click elsewhere on the strip
   maximizes it, and a strip too narrow for both zones moves and maximizes from anywhere. A
@@ -109,10 +125,8 @@ with their own terminal retain the switcher.
   choose Close other tabs or Close all tabs. Shells in the batch close together
   after one confirmation ("Close N shells?"). The batch's other tabs close
   right away, so cancelling keeps only the shells open.
-  Closing the last open tab yourself hides the rail; tabs the agent closes
-  leave it open. In a grid, a cell's workspace stays open when its last tab
-  closes, since the workspace is shared across the grid's panes.
-- Tabs sidebar: with `workspace_sidebar_v2` on and the `gadgets` feature off, in a desktop app or desktop browser (not a
+  Closing the last open tab leaves the rail open on its page, such as Files.
+- Tabs sidebar: with `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop browser (not a
   touch client), shells open as tabs in the workspace sidebar. The
   session-actions menu's **Shells** shows the session's selected or last shell tab,
   or a New tab to start one. A shell tab that can't show its terminal yet says why:
@@ -128,12 +142,21 @@ with their own terminal retain the switcher.
   The split shows as one strip entry named for its focused shell, such as "zsh +1", and
   focusing a pane selects its shell's tab. Closing the entry, from its ×, its menu's **Close
   split** or Close tab's chord (⌥⌘W), asks once ("Close 2 shells?") and ends every shell in it;
-  a pane's own **Close Pane** ends just that pane's shell. Move Tab Left and Right move the
+  a pane's own **Close pane** ends just that pane's shell. Move Tab Left and Right move the
   entry whole. Its panes take the panes view's keys and ⌘K commands: ⌘⌥ plus an arrow key
-  moves between them, and ⌘K lists Maximize Pane (Restore Panes while one fills the split),
-  Equalize Panes, Move Pane…, the Swap and Focus commands, and Close Pane. A close that
+  moves between them, and ⌘K lists Maximize pane (Restore panes while one fills the split),
+  Equalize panes, Move pane…, the Swap and Focus commands, and Close pane. A close that
   can't end its shells keeps their tabs and says so once, naming each, such as "Couldn't
   close zsh and bash. They're still running."
+- Tabs as panes: in a terminal-first session's panes view, a session owner can show a
+  workspace sidebar tab as a pane beside the chat and the agent's terminal. Right-click the tab
+  and choose **Move out of sidebar**, or run ⌘K's **Move workspace tab out of sidebar** for the
+  selected tab; an ended shell or a split with no room left says why it can't. Or drag the tab out of the
+  strip onto the panes: a preview marks the spot under the pointer, the release opens it there,
+  and Escape puts it back. A shell opens as the same running shell. While a tab is a pane it
+  leaves the strip, All tabs and ⌘K's tab rows; its pane can close it or move it back to the
+  sidebar. When the sidebar's last tab becomes a pane, a New tab takes its place. Elsewhere, a
+  shell the panes view split keeps its sidebar tab, which says it's open in the Terminal view.
 
 **After the session moves:** open the host badge, choose "Switch host…", pick
 another host or a new sandbox, then look at both the terminal strip and the
@@ -199,6 +222,16 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   It also splits a sidebar shell with ⌘D, keeps both shells connected across a reload,
   and closes the split's strip entry whole; it checks the entry leaves the strip, not
   that the runner deleted both shells.
+  `tests/e2e_ui/shells/test_sidebar_tab_as_pane.py` opens a sidebar shell as a pane from its
+  tab menu, and drags a shell's tab over a split and over a lone chat, where it previews and
+  opens beside them.
+- **`file-input`:** `tests/e2e_ui/shells/test_terminal_file_input.py` pastes a
+  file with its name as text, pastes cells beside an image, and drops a file on a
+  real shell with
+  the flag on and off, and reads what the shell received. Unit tests cover the drop
+  on the agent terminal not reaching the chat composer. A real OS drag isn't
+  automated: with the flag on, drag a file from the file manager onto a shell and
+  expect the drop cue, then the notice, and nothing typed.
 - **`agent-terminal-view`, `user-shell`, `split-panes`, keyboard:** no e2e
   coverage; component tests `web/src/hooks/useViewModeToggleHotkey.test.tsx`,
   `web/src/hooks/useNewShellHotkey.test.tsx`,
@@ -271,6 +304,11 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   For Claude's OSC
   working/blocked status with an attached or closed viewer and the flag-off
   fallback, use the [native working-status recipe](./native-harnesses.md#driving-it-with-the-repro-environment).
+- **`side-chat-view`:** no e2e coverage; component test
+  `web/src/shell/WorkspacePanel.test.tsx` ("side chat view mode"). Manually, in
+  a Claude native session in Terminal view, start a side chat and send a
+  question: expect its Workspace tab to show the side chat's own terminal, not
+  the parent's. Switch to Chat and expect its chat with the draft kept.
 
 For the desktop Close shortcut, open a shell tab in an ordinary session,
 focus its terminal, and press Cmd/Ctrl+W. Confirm any terminal-close prompt;

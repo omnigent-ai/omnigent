@@ -1,6 +1,6 @@
 // What a build adds to the Pull Requests page beyond GitHub: code hosts it knows by name, a
-// review site its PRs link to, stack description formats, a merge readiness source, and
-// reviewer pings. A build that registers nothing shows the page with GitHub alone.
+// review site its PRs link to, stack description formats and sources, a merge readiness
+// source, and reviewer pings. A build that registers nothing shows the page with GitHub alone.
 
 import type { QueryClient } from "@tanstack/react-query";
 import type { ComponentType } from "react";
@@ -10,6 +10,10 @@ import type { MergeReadinessPresentation, MergeReadinessView } from "@/lib/merge
 import type { CodeHostProviderId } from "@/lib/codeHosts";
 import type { GitHubFastTrackAccount } from "@/lib/nativeBridgeCodeHost";
 import type { StackFormat } from "@/lib/pullRequestStacks/stackModel";
+import {
+  mergeStackSources,
+  type PullRequestStackSource,
+} from "@/lib/pullRequestStacks/stackSource";
 import type { CommandAvailability } from "@/store/paletteCommands";
 
 /** A code host recognized by its name alone, without other evidence. */
@@ -145,6 +149,8 @@ export interface PullRequestIntegrations {
   namedCodeHosts: readonly NamedCodeHost[];
   /** Stack description formats, in the order they're tried. */
   stackFormats: readonly StackFormat[];
+  /** Stack sources read after GitHub's own, in order; each names a read-only host method. */
+  stackSources: readonly PullRequestStackSource[];
   reviewSite: PullRequestReviewSite | null;
   mergeReadiness: MergeReadinessSource | null;
   reviewerPings: ReviewerPings | null;
@@ -153,6 +159,7 @@ export interface PullRequestIntegrations {
 const NONE: PullRequestIntegrations = {
   namedCodeHosts: [],
   stackFormats: [],
+  stackSources: [],
   reviewSite: null,
   mergeReadiness: null,
   reviewerPings: null,
@@ -188,6 +195,8 @@ export function registerPullRequestIntegrations(added: Partial<PullRequestIntegr
       (host) => host.provider,
     ),
     stackFormats: mergeByKey(current.stackFormats, added.stackFormats, (format) => format.id),
+    // A source that names a method it may not call, or GitHub's reserved id, is left out.
+    stackSources: mergeStackSources(current.stackSources, added.stackSources),
     reviewSite: added.reviewSite ?? current.reviewSite,
     mergeReadiness: added.mergeReadiness ?? current.mergeReadiness,
     reviewerPings: added.reviewerPings ?? current.reviewerPings,

@@ -296,9 +296,12 @@ def _member(node: Any, reference: PullRequestRef, hidden: set[tuple[str, ...]]) 
         found = None
     if found is None or found.provider != "github":
         return {"pullRequest": None}
+    number = _count(node["number"], least=1, most=_INT_MAX)
+    # Only a member whose number agrees with its URL is named, even as outside the repository.
+    if number != found.number:
+        return {"pullRequest": None}
     if found.host != reference.host or found.repository.lower() != reference.repository.lower():
         return {"pullRequest": None, "outside_repository": True}
-    number = _count(node["number"], least=1, most=_INT_MAX)
     head_ref = _ref_name(node["headRefName"])
     state = _one_of(node["state"], _STATES)
     if number != found.number or head_ref is None or state is None:

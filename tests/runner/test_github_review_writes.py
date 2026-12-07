@@ -437,7 +437,7 @@ def test_submit_pending_without_a_pending_review_is_refused(fake: FakeGitHub) ->
 
 
 @pytest.mark.parametrize("kind", ["issue", "review"])
-@pytest.mark.parametrize("action", ["edit", "delete", "react"])
+@pytest.mark.parametrize("action", ["edit", "delete", "react", "unreact"])
 def test_a_comment_from_another_pull_request_is_refused_before_any_write(
     fake: FakeGitHub, kind: str, action: str
 ) -> None:
@@ -459,7 +459,8 @@ def test_a_comment_from_another_pull_request_is_refused_before_any_write(
                 "/workspace", session_id=SESSION, pr_url=PR_URL, kind=kind, comment_id=5
             )
         else:
-            pr_actions.add_reaction(
+            change = pr_actions.add_reaction if action == "react" else pr_actions.remove_reaction
+            change(
                 "/workspace",
                 session_id=SESSION,
                 pr_url=PR_URL,
@@ -471,6 +472,7 @@ def test_a_comment_from_another_pull_request_is_refused_before_any_write(
     assert fake.json_calls == []
     assert not [call for call in fake.gh_calls if "-X" in call[0]]
     assert fake.mutations("addReaction") == []
+    assert fake.mutations("removeReaction") == []
 
 
 @pytest.mark.parametrize(

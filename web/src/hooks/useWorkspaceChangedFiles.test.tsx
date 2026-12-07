@@ -3,6 +3,7 @@ import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-libr
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect } from "react";
 import type { ReactNode } from "react";
+import { create } from "zustand";
 
 vi.mock(import("@/lib/workspaceApi"), async (original) => ({
   ...(await original()),
@@ -32,6 +33,7 @@ import {
   browseLocationBase,
   browseLocationSegment,
   finderQueryPrefix,
+  isRunnerNotConnected,
   isRunnerUnavailable503,
   listingCutOff,
   looksLikeWorkspaceFilePath,
@@ -99,12 +101,15 @@ function stubChatStore(conversationId: string | null = null, sessionStatus: Stub
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
-  return {
+  const response = {
     ok: status >= 200 && status < 300,
     status,
     statusText: status === 200 ? "OK" : "Error",
     json: async () => body,
-  } as unknown as Response;
+    // The body can be read again, so a clone is the same response.
+    clone: () => response,
+  };
+  return response as unknown as Response;
 }
 
 function environmentResponse(root = "/workspace"): Response {
@@ -118,6 +123,20 @@ function changedFilesResponse(): Response {
 function filesystemListResponse(): Response {
   return jsonResponse({ object: "list", data: [], has_more: false });
 }
+
+/** Another 409 the same routes answer: a session whose agent bundle can't be loaded. */
+const BUNDLE_CONFLICT_ERROR = {
+  code: "conflict",
+  message:
+    "Cannot verify runtime support because this session's agent bundle could not be loaded. Restore or replace the bundle and retry.",
+};
+
+/** The server's 409 for a session whose sandbox is still launching. */
+const UNBOUND_RUNNER_ERROR = {
+  code: "conflict",
+  message:
+    "conversation 'conv_fresh' is not bound to a runner; resume the session to bind a registered runner",
+};
 
 function Wrap({ children }: { children: ReactNode }) {
   // retry: false — otherwise mocked 503s spin past the assertion
@@ -291,6 +310,24 @@ describe("useWorkspaceChangedFiles gating", () => {
     expect(result.current.data?.data[1].repository_root).toBeUndefined();
     // Runners that predate untracked line counts omit the field.
     expect(result.current.data?.data[1].untracked_lines).toBeNull();
+  });
+
+  it("keeps the server's explanation of a 409 that isn't an unbound runner", async () => {
+    onlineMock.mockReturnValue(true);
+    fetchMock.mockResolvedValueOnce(environmentResponse()).mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: BUNDLE_CONFLICT_ERROR }), {
+        status: 409,
+        statusText: "Conflict",
+      }),
+    );
+
+    const { result } = renderHook(() => useWorkspaceChangedFiles("conv_bundle"), {
+      wrapper: Wrap,
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).not.toBeInstanceOf(RunnerOfflineError);
+    expect(result.current.error?.message).toBe(BUNDLE_CONFLICT_ERROR.message);
   });
 
   it("does not fetch when the runner is offline and the host is also down", async () => {
@@ -854,6 +891,17 @@ describe("useWorkspaceEnvironment gating", () => {
     await flushMicrotasks();
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("reports a runner that isn't bound yet as offline, not as a bare 409", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ error: UNBOUND_RUNNER_ERROR }, 409));
+
+    const { result } = renderHook(() => useWorkspaceEnvironment("conv_launching"), {
+      wrapper: Wrap,
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).toBeInstanceOf(RunnerOfflineError);
   });
 });
 
@@ -1789,6 +1837,31 @@ describe("isRunnerUnavailable503", () => {
   });
 });
 
+describe("isRunnerNotConnected", () => {
+  it.each([
+    ["the runner-offline 503", 503, { code: "runner_unavailable" }],
+    ["the 409 for a runner not bound yet", 409, UNBOUND_RUNNER_ERROR],
+  ])("is true for %s", async (_case, status, error) => {
+    expect(await isRunnerNotConnected(jsonResponse({ error }, status))).toBe(true);
+  });
+
+  it.each([
+    ["a different 503 code", 503, { code: "runner_capability_mismatch" }],
+    ["another conflict, such as an agent bundle that can't be loaded", 409, BUNDLE_CONFLICT_ERROR],
+    ["a different 409 code", 409, { ...UNBOUND_RUNNER_ERROR, code: "already_exists" }],
+    ["another failure", 500, { code: "internal_error" }],
+  ])("is false for %s", async (_case, status, error) => {
+    expect(await isRunnerNotConnected(jsonResponse({ error }, status))).toBe(false);
+  });
+
+  it("leaves the body of another 409 for the caller to read", async () => {
+    const res = new Response(JSON.stringify({ error: BUNDLE_CONFLICT_ERROR }), { status: 409 });
+
+    expect(await isRunnerNotConnected(res)).toBe(false);
+    expect(await res.json()).toEqual({ error: BUNDLE_CONFLICT_ERROR });
+  });
+});
+
 describe("looksLikeWorkspaceFilePath", () => {
   it.each([
     // [input, expected, why]
@@ -2492,12 +2565,15 @@ describe("runner-offline retry liveness gate", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("retries while a fresh session is cold-booting", async () => {
+  it.each([
+    ["is offline", 503, { code: "runner_unavailable" }],
+    ["isn't bound yet", 409, UNBOUND_RUNNER_ERROR],
+  ])("retries while a fresh session is cold-booting (runner %s)", async (_case, status, error) => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-06-23T00:00:00Z"));
     onlineMock.mockReturnValue(undefined);
     stubSession({ createdAtSecondsAgo: 1 });
-    fetchMock.mockResolvedValue(jsonResponse({ error: { code: "runner_unavailable" } }, 503));
+    fetchMock.mockResolvedValue(jsonResponse({ error }, status));
 
     renderEnvironment("conv_fresh");
     await vi.advanceTimersByTimeAsync(0);
@@ -2809,6 +2885,65 @@ it.each([false, true])("gates background workspace activity on grid flag %s", (e
   conversationRegistry.clear();
 });
 
+it.each([false, true])("scopes activity renders to its session with grid flag %s", (enabled) => {
+  interface ActivityState {
+    conversationId: string | null;
+    sessionStatus: StubStatus | null;
+  }
+  const store = create<ActivityState>(() => ({
+    conversationId: "other-session",
+    sessionStatus: "idle",
+  }));
+  chatStoreMock.mockImplementation((selector: unknown) =>
+    store(selector as (state: ActivityState) => unknown),
+  );
+  const entry = conversationRegistry.acquire("row-session");
+  const renders = vi.fn();
+  const view = renderHook(
+    ({ id }: { id: string | undefined }) => {
+      const active = useSessionActive(id);
+      renders();
+      return active;
+    },
+    {
+      initialProps: { id: "row-session" as string | undefined },
+      wrapper: ({ children }) => (
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, features: { grid_sessions_display_ui: enabled } }}
+        >
+          {children}
+        </CapabilitiesProvider>
+      ),
+    },
+  );
+  expect(view.result.current).toBe(false);
+  renders.mockClear();
+  act(() => store.setState({ conversationId: "another-session", sessionStatus: "running" }));
+  act(() => store.setState({ sessionStatus: "waiting" }));
+  expect(renders).not.toHaveBeenCalled();
+  expect(view.result.current).toBe(false);
+
+  act(() => store.setState({ conversationId: "row-session", sessionStatus: "running" }));
+  expect(view.result.current).toBe(true);
+  renders.mockClear();
+  act(() => store.setState({ sessionStatus: "waiting" }));
+  expect(view.result.current).toBe(true);
+  expect(renders).not.toHaveBeenCalled();
+  act(() => store.setState({ sessionStatus: null }));
+  expect(view.result.current).toBe(false);
+  act(() => entry.setState({ sessionStatus: "running" }));
+  expect(view.result.current).toBe(false);
+  act(() => store.setState({ conversationId: "another-session" }));
+  expect(view.result.current).toBe(enabled);
+  view.rerender({ id: undefined });
+  expect(view.result.current).toBe(false);
+  renders.mockClear();
+  act(() => store.setState({ conversationId: "other-session", sessionStatus: "running" }));
+  expect(renders).not.toHaveBeenCalled();
+  view.unmount();
+  conversationRegistry.clear();
+});
+
 describe("useTrailingInvalidate", () => {
   it("runs an invalidate function once when the session goes idle, or invalidates a key prefix", () => {
     const queryClient = new QueryClient();
@@ -2831,5 +2966,138 @@ describe("useTrailingInvalidate", () => {
       queryKey: ["workspace-changed-files", "conv-1"],
     });
     expect(invalidate).toHaveBeenCalledTimes(1);
+  });
+});
+
+it("skips re-rendering for a grid session's streamed frames", () => {
+  stubChatStore(null, "idle");
+  const entry = conversationRegistry.acquire("grid-session");
+  let renders = 0;
+  const view = renderHook(
+    () => {
+      renders += 1;
+      return useSessionActive("grid-session");
+    },
+    {
+      wrapper: ({ children }) => (
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, features: { grid_sessions_display_ui: true } }}
+        >
+          {children}
+        </CapabilitiesProvider>
+      ),
+    },
+  );
+  act(() => entry.setState({ sessionStatus: "running" }));
+  expect(view.result.current).toBe(true);
+  const before = renders;
+  act(() => entry.setState({ blocks: [] }));
+  act(() => entry.setState({ blocks: [] }));
+  expect(renders).toBe(before);
+  expect(view.result.current).toBe(true);
+  view.unmount();
+  conversationRegistry.clear();
+});
+
+describe("useSessionActive status sources with grids on", () => {
+  function GridOn({ children }: { children: ReactNode }) {
+    return (
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { grid_sessions_display_ui: true } }}
+      >
+        {children}
+      </CapabilitiesProvider>
+    );
+  }
+
+  // Clear on both sides: a failing test elsewhere in this file can leave entries behind.
+  beforeEach(() => conversationRegistry.clear());
+  afterEach(() => conversationRegistry.clear());
+
+  it("maps each of a grid session's statuses to active as before", () => {
+    stubChatStore("focused-session", "idle");
+    const entry = conversationRegistry.acquire("grid-session");
+    const view = renderHook(() => useSessionActive("grid-session"), { wrapper: GridOn });
+    const seen: boolean[] = [view.result.current];
+    for (const sessionStatus of ["waiting", "running", "failed", "waiting", "idle"] as const) {
+      act(() => entry.setState({ sessionStatus }));
+      seen.push(view.result.current);
+    }
+    expect(seen).toEqual([false, true, true, false, true, false]);
+  });
+
+  it("reads the focused session from the chat store, not its registry entry", () => {
+    stubChatStore("focused-session", "idle");
+    const entry = conversationRegistry.acquire("focused-session");
+    act(() => entry.setState({ sessionStatus: "running" }));
+    const idle = renderHook(() => useSessionActive("focused-session"), { wrapper: GridOn });
+    expect(idle.result.current).toBe(false);
+    idle.unmount();
+
+    stubChatStore("focused-session", "running");
+    act(() => entry.setState({ sessionStatus: "idle" }));
+    const running = renderHook(() => useSessionActive("focused-session"), { wrapper: GridOn });
+    expect(running.result.current).toBe(true);
+  });
+
+  it("follows the status of whichever grid session it's given", () => {
+    stubChatStore("focused-session", "idle");
+    const first = conversationRegistry.acquire("grid-a");
+    const second = conversationRegistry.acquire("grid-b");
+    act(() => first.setState({ sessionStatus: "running" }));
+    const view = renderHook(({ id }: { id: string }) => useSessionActive(id), {
+      wrapper: GridOn,
+      initialProps: { id: "grid-a" },
+    });
+    expect(view.result.current).toBe(true);
+    view.rerender({ id: "grid-b" });
+    expect(view.result.current).toBe(false);
+    act(() => second.setState({ sessionStatus: "waiting" }));
+    expect(view.result.current).toBe(true);
+    // The session it no longer watches can't flip it.
+    act(() => first.setState({ sessionStatus: "idle" }));
+    act(() => second.setState({ sessionStatus: "idle" }));
+    expect(view.result.current).toBe(false);
+    act(() => first.setState({ sessionStatus: "running" }));
+    expect(view.result.current).toBe(false);
+  });
+
+  it("picks up a grid session that goes live after mount on its first change", () => {
+    stubChatStore("focused-session", "idle");
+    const view = renderHook(() => useSessionActive("late-session"), { wrapper: GridOn });
+    expect(view.result.current).toBe(false);
+    const entry = conversationRegistry.acquire("late-session");
+    act(() => entry.setState({ sessionStatus: "running" }));
+    expect(view.result.current).toBe(true);
+  });
+
+  it("refetches an unfocused grid session's changed files when its turn ends", async () => {
+    onlineMock.mockReturnValue(true);
+    stubChatStore("focused-session", "idle");
+    const entry = conversationRegistry.acquire("grid-session");
+    act(() => entry.setState({ sessionStatus: "running" }));
+    fetchMock
+      .mockResolvedValueOnce(environmentResponse())
+      .mockResolvedValue(changedFilesResponse());
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 0 } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <GridOn>
+          <ChangedFilesProbe id="grid-session" />
+        </GridOn>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    // Frames that leave the status alone don't refetch.
+    act(() => entry.setState({ blocks: [] }));
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    act(() => entry.setState({ sessionStatus: "idle" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(fetchMock.mock.calls[2][0]).toBe(
+      "/v1/sessions/grid-session/resources/environments/default/changes",
+    );
   });
 });

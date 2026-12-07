@@ -115,6 +115,11 @@ implements them separately, so a fix for one harness does not reach the others.
   approval waits from the five-minute execution budget. A pending approval
   stays pending past five minutes; rejection or expiry does not run the tool.
   Cancellation or a disconnected caller releases that call's pending approval.
+  Claude runs Omnigent's timer and journal tools, and scheduled-task create and
+  update, without its own prompt or auto-mode check; Omnigent's policies still
+  apply to them. In a session a person started in auto or in a mode that skips
+  approval, the scheduled-task review allows some changes without asking (see
+  `docs/AUTOMATIONS.md`).
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to
@@ -227,11 +232,11 @@ implements them separately, so a fix for one harness does not reach the others.
   Settings drops Harnesses when none is left. The import review modal's See
   more opens Harnesses and dismisses the modal. Import sessions contains only
   session imports.
-- `gadget-tools`: with the server's `gadgets` feature on, native sessions get the
-  `sys_gadget_*` tools and the `gadget` framework skill, like other builtin tool
-  groups. A runner whose server doesn't advertise gadgets drops the group (and the
+- `space-tools`: with the server's `spaces` feature on, native sessions get the
+  `sys_space_*` tools and the `space` framework skill, like other builtin tool
+  groups. A runner whose server doesn't advertise spaces drops the group (and the
   skill with it) from the agent and its sub-agents, and bundles that set
-  `tool_groups.gadgets: false` (the researcher) never offer them. A policy that denies
+  `tool_groups.spaces: false` (the researcher) never offer them. A policy that denies
   the tools (as the proactive agent's does) refuses each call; it does not hide the
   tools or the skill from the agent.
 
@@ -916,6 +921,11 @@ Cross-harness journeys:
   Known budget models override native Pi's existing adaptive default; unlisted
   models keep that default. Run `tests/e2e/test_pi_native_model_scope_e2e.py`
   for real TUI picker and effort/tool-turn regression checks with a mock provider.
+  Native Pi routes `system.ai.gemini-*` through Gemini when the model-service
+  listing advertises its Gemini wire, using per-model overrides under
+  `omnigent-mlflow`. If discovery is unavailable, workspace and profile providers
+  fall back to native Gemini, or MLflow chat without a native surface; inline chat
+  gateways and inference-bound sessions keep their configured route.
   These prove process behavior, not browser controls or live serving compatibility.
 - **`model-and-effort`:**
   `tests/e2e_ui/start_session/test_native_picker_cli_parity.py::test_claude_picker_omits_aliases_the_cli_picker_does_not_offer`,
@@ -1428,6 +1438,15 @@ Cross-harness journeys:
   Both use real loopback WebSockets with a controlled peer.
   `tests/harnesses/codex_native/test_codex_native_app_server_event_stream.py` adds multiple waiting
   consumers and reconnecting the same client to receive fresh events.
+- **`disconnect`, Codex app-server startup (component tests):**
+  `tests/harnesses/codex_native/app_server/test_startup.py::test_start_recovers_a_preinitialization_failure_on_the_same_transport`
+  runs a controlled child through silence, an unanswered initialize request,
+  and a fatal thread-start resource refusal. Its replacement must initialize
+  on the same URL and the original child must be reaped. The same module checks
+  the one-replacement limit, cancellation during backoff, and permanent errors.
+  This launcher is shared by `omnigent codex`, New Chat, and a cold resume on
+  an existing session. Run with plain `uv run pytest`; no vendor CLI or live
+  provider is used, and the test does not exhaust the host's real resources.
 - **`disconnect`, Codex startup consumers (component tests):**
   `tests/harnesses/codex_native/session/test_subscription.py::test_wait_for_thread_started_fails_when_stream_ends`
   checks the CLI error with a fake client;
@@ -1563,7 +1582,9 @@ they do not launch a vendor CLI. The same module checks concurrent calls,
 approval expiry, and uncertain completion after a write. Execution-budget
 accounting is covered by `tests/runtime/test_tool_call_deadline.py`.
 
-For a human check in an isolated instance, use a native session in Chat to ask
+For a human check in an isolated instance, use a native session in Chat, in a mode
+that asks for approval (in a session you started, automatic modes, modes that skip
+approval and Pi create it unreviewed), to ask
 for an automation named "Approval deadline check" with harmless instructions
 and a first run well after the test. Leave its create approval pending for
 more than five minutes:
@@ -1597,16 +1618,17 @@ and `::test_ask_on_scheduled_task_change_denies_a_reminder_without_message` cove
 the denies. For a human check in an isolated instance
 started with `OMNIGENT_FEATURES=one_time_automations` (one-time automations are
 off by default; the database scheduler, `automations_v2`, is on by default; without
-either the tool refuses), ask a native session to remind it in 15 minutes. Reject the approval and
+either the tool refuses), ask a native session in a mode that asks for approval to
+remind it in 15 minutes. Reject the approval and
 confirm `sys_scheduled_task_list` shows no `Reminder: ...` task. Ask again,
 approve, and confirm the list shows one while the Automations page does not, that
 the message arrives as a new turn about 15 minutes later, and that
 `GET /v1/scheduled-tasks/{id}` then reports it `completed`.
 
-**`gadget-tools`:** start the instance with `OMNIGENT_FEATURES=gadgets` and ask a
-native session to build a small gadget; it should call `sys_gadget_create`,
-`sys_gadget_revision_create` and `sys_gadget_publish`, and the gadget appears as a
-tab beside the session. `tests/runner/test_gadget_tool_dispatch.py` covers the tools
+**`space-tools`:** start the instance with `OMNIGENT_FEATURES=spaces` and ask a
+native session to build a small space; it should call `sys_space_create`,
+`sys_space_revision_create` and `sys_space_publish`, and the space appears as a
+tab beside the session. `tests/runner/test_space_tool_dispatch.py` covers the tools
 against the real app, including retries and independent calls that share a call ID.
 
 ## Gotchas
