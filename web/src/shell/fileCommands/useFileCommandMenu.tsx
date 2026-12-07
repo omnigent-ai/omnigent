@@ -2,12 +2,10 @@
 // row's path. Spread `rowProps` on the row and render `menu` inside it.
 
 import { useRef, useState, type MouseEvent } from "react";
-import { createPortal } from "react-dom";
 import {
-  DropdownMenu,
+  DropdownMenuAtPoint,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { FileCommandMenuItem } from "./FileCommandMenuItem";
 import { useFocusedFileSource } from "./focusedFile";
@@ -95,16 +93,12 @@ export function FileCommandMenuAt({
   opens?: FileRowOpens;
 }) {
   const focusReturn = useMenuFocusReturn(onRestoreFocus);
-  return createPortal(
-    <DropdownMenu open modal={false} onOpenChange={(open) => !open && onClose()}>
-      <DropdownMenuTrigger asChild>
-        <span className="fixed" style={{ left: point.x, top: point.y }} />
-      </DropdownMenuTrigger>
+  return (
+    <DropdownMenuAtPoint point={point} onClose={onClose}>
       <DropdownMenuContent align="start" {...focusReturn}>
         <FileRowMenuItems target={target} opens={opens} />
       </DropdownMenuContent>
-    </DropdownMenu>,
-    document.body,
+    </DropdownMenuAtPoint>
   );
 }
 
