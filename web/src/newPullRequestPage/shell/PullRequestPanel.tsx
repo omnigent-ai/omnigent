@@ -4248,6 +4248,7 @@ export function PullRequestPanelDetails({
       reviewers: pr.reviewers,
       headRef: pr.head_ref ?? data.branch,
       baseRef: pr.base_ref ?? baseRef,
+      headRepositoryUrl: pr.head_repository_url,
     },
     hostAccount: viewerLogin(data.auth),
     // Changes go through the session the PR reads through, so its host's account is the one used.

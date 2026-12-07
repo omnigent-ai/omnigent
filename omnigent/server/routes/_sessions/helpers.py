@@ -342,6 +342,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_metadata_logging import harness_attributes
+from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
 from omnigent.spec.types import (
     AgentSpec,
@@ -12441,13 +12442,17 @@ async def _notify_runner_of_bundled_child(
             if conversation is not None:
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
-                body = await with_session_instructions(
-                    build_runner_session_init_payload(
+                body = await with_execution_source(
+                    await with_session_instructions(
+                        build_runner_session_init_payload(
+                            conversation,
+                            server_version=VERSION,
+                            suppress_recovery_turn=True,
+                        ),
                         conversation,
-                        server_version=VERSION,
-                        suppress_recovery_turn=True,
                     ),
                     conversation,
+                    conversations=conversation_store,
                 )
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
             # The runner falls back to fetching the row.
