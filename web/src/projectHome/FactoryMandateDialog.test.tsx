@@ -421,8 +421,18 @@ describe("mandate proposals", () => {
     // The draft follows the accepted mandate, so nothing is left unsaved.
     expect(field).toHaveValue("Keep payments safe.\nShip daily.");
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(within(dialog).getByRole("status")).toHaveTextContent(
+      "Accepted. The mandate is updated.",
+    );
+    // Nothing is left unsaved, so the footer offers Close rather than Cancel.
+    expect(within(field.closest("form")!).getByRole("button", { name: "Close" })).toBeEnabled();
 
+    // The other proposal was written against the old mandate, so accepting it would undo that.
     const remaining = within(section).getByRole("group", { name: "Proposed mandate" });
+    expect(remaining).toHaveTextContent(
+      "Proposed before the change you just accepted. Accepting it would undo that change.",
+    );
+    expect(within(remaining).getByRole("button", { name: "Accept" })).toBeDisabled();
     fireEvent.click(within(remaining).getByRole("button", { name: "Dismiss" }));
     await waitFor(() =>
       expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull(),
@@ -444,7 +454,9 @@ describe("mandate proposals", () => {
     const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
     fireEvent.change(field, { target: { value: "Keep payments safe and small." } });
     expect(within(card).getByRole("button", { name: "Accept" })).toBeDisabled();
-    expect(card).toHaveTextContent("Save or cancel your edits before accepting a replacement.");
+    expect(within(dialog).getByRole("region", { name: "Proposed changes" })).toHaveTextContent(
+      "Save or cancel your edits before accepting a replacement.",
+    );
     expect(within(card).getByRole("button", { name: "Dismiss" })).toBeEnabled();
   });
 
@@ -462,7 +474,7 @@ describe("mandate proposals", () => {
     const dialog = await screen.findByRole("dialog", { name: "Mandate" });
     const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
     expect(within(dialog).getByRole("region", { name: "Proposed changes" })).toHaveTextContent(
-      "They apply only once a Manager or the project owner accepts them.",
+      "only once a Manager or the project owner accepts it.",
     );
     expect(within(card).queryByRole("button")).toBeNull();
     expect(writes(server.recorded)).toHaveLength(1);
@@ -476,5 +488,29 @@ describe("mandate proposals", () => {
     expect(server.recorded.filter((request) => request.path.includes("mandate-proposals"))).toEqual(
       [],
     );
+  });
+
+  it("shows hidden characters in a proposal and warns about them", async () => {
+    serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
+    // Unicode tags spelling "hi" plus a zero-width space: invisible text that models read.
+    await propose("Ship weekly.\nBe careful.\u{E0068}\u{E0069}\u200B");
+    renderHeader();
+    const { dialog } = await openMandateEditor();
+    const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
+    expect(card).toHaveTextContent("Contains 3 hidden characters");
+    const added = within(card)
+      .getByTestId("factory-mandate-proposal-diff")
+      .querySelector('[data-kind="added"]');
+    expect(added).toHaveTextContent("Be careful.⟨U+E0068⟩⟨U+E0069⟩⟨U+200B⟩");
+  });
+
+  it("says when a proposal matches the current mandate", async () => {
+    serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
+    await propose("Ship weekly.\n");
+    renderHeader();
+    const { dialog } = await openMandateEditor();
+    const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
+    expect(card).toHaveTextContent("Same as the current mandate.");
+    expect(within(card).queryByTestId("factory-mandate-proposal-diff")).toBeNull();
   });
 });

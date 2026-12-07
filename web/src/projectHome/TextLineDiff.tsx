@@ -1,7 +1,11 @@
+import { revealHiddenCharacters } from "@/lib/hiddenCharacters";
 import { textLineDiff } from "@/lib/toolEditDiff";
 import { cn } from "@/lib/utils";
 
-/** Removed and added lines between two texts, for reviewing a proposed replacement. */
+/**
+ * Removed and added lines between two texts, for reviewing a proposed replacement. Hidden
+ * characters show as their code points, so nothing a model would read stays invisible.
+ */
 export function TextLineDiff({
   before,
   after,
@@ -38,7 +42,7 @@ export function TextLineDiff({
         >
           {line.kind === "gap"
             ? "⋯"
-            : `${line.kind === "added" ? "+" : line.kind === "removed" ? "−" : " "} ${line.text}`}
+            : `${line.kind === "added" ? "+" : line.kind === "removed" ? "−" : " "} ${revealHiddenCharacters(line.text)}`}
         </div>
       ))}
     </pre>

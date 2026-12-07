@@ -27,6 +27,8 @@ import {
   type MandateProposal,
 } from "@/lib/factoryApi";
 import { teamAccess } from "./FactoryTeamDialog";
+import { countHiddenCharacters } from "@/lib/hiddenCharacters";
+import { relativeTime } from "@/lib/relativeTime";
 import { TextLineDiff } from "./TextLineDiff";
 import { readFactorySettings } from "./useFactoryProject";
 
@@ -186,6 +188,17 @@ export function FactoryMandateDialog({
   );
 }
 
+function withoutTrailingNewlines(text: string): string {
+  return text.replace(/\n+$/, "");
+}
+
+/** When an agent proposed it, e.g. "Proposed 5m ago". */
+function proposedWhen(proposal: MandateProposal): string {
+  const when = relativeTime(proposal.updated_at * 1000);
+  if (!when) return "Proposed";
+  return when === "now" ? "Proposed just now" : `Proposed ${when} ago`;
+}
+
 function MandateForm({
   initial,
   canEdit,
@@ -216,6 +229,9 @@ function MandateForm({
   // The mandate as the server has it; an accepted proposal becomes the new one.
   const [baseline, setBaseline] = useState(initial);
   const [draft, setDraft] = useState(initial);
+  // Proposals listed when another was accepted: each was written against the older mandate.
+  const [outdated, setOutdated] = useState<ReadonlySet<string>>(new Set());
+  const [accepted, setAccepted] = useState(false);
   // Editors open on Write, as the app's other Markdown editors do; others read it rendered.
   const [mode, setMode] = useState<"write" | "preview">(canEdit ? "write" : "preview");
   const bytes = encoder.encode(draft).length;
@@ -230,63 +246,102 @@ function MandateForm({
   const unsavedEdits = draft !== baseline;
   return (
     <form onSubmit={submit} className="flex flex-col gap-2">
+      {accepted && !unsavedEdits && (
+        <p role="status" className="text-sm text-muted-foreground">
+          Accepted. The mandate is updated.
+        </p>
+      )}
       {proposals.length > 0 && (
         <section aria-label="Proposed changes" className="flex flex-col gap-2">
           <h3 className="text-sm font-medium">Proposed changes</h3>
           <p className="text-sm text-muted-foreground">
             {canEdit
-              ? "Agents suggested these. They apply only once you accept them."
-              : "Agents suggested these. They apply only once a Manager or the project owner accepts them."}
+              ? "Agents suggested these. Each replaces the whole mandate, and only once you accept it."
+              : "Agents suggested these. Each replaces the whole mandate, and only once a Manager or the project owner accepts it."}
           </p>
-          {proposals.map((proposal) => (
-            <div
-              key={proposal.id}
-              role="group"
-              aria-label="Proposed mandate"
-              className="flex flex-col gap-2 rounded-lg border border-border p-2.5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-sm font-medium">Replace the whole mandate</p>
-                {canEdit && (
-                  <div className="flex shrink-0 gap-1">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      disabled={pending || resolving}
-                      onClick={() => onResolve({ proposal, accept: false }, () => undefined)}
-                    >
-                      Dismiss
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={pending || resolving || unsavedEdits}
-                      onClick={() =>
-                        onResolve({ proposal, accept: true }, () => {
-                          setBaseline(proposal.text);
-                          setDraft(proposal.text);
-                        })
-                      }
-                    >
-                      Accept
-                    </Button>
-                  </div>
+          {canEdit && unsavedEdits && (
+            <p className="text-sm text-muted-foreground">
+              Save or cancel your edits before accepting a replacement.
+            </p>
+          )}
+          {proposals.map((proposal) => {
+            const hidden = countHiddenCharacters(proposal.text);
+            const stale = outdated.has(proposal.id);
+            const unchanged =
+              withoutTrailingNewlines(proposal.text) === withoutTrailingNewlines(baseline);
+            return (
+              <div
+                key={proposal.id}
+                role="group"
+                aria-label="Proposed mandate"
+                data-stale={stale || undefined}
+                className="flex flex-col gap-2 rounded-lg border border-border p-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm font-medium">{proposedWhen(proposal)}</p>
+                  {canEdit && (
+                    <div className="flex shrink-0 gap-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={pending || resolving}
+                        onClick={() => onResolve({ proposal, accept: false }, () => undefined)}
+                      >
+                        Dismiss
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={pending || resolving || unsavedEdits || stale}
+                        onClick={() =>
+                          onResolve({ proposal, accept: true }, () => {
+                            setBaseline(proposal.text);
+                            setDraft(proposal.text);
+                            setAccepted(true);
+                            setOutdated(
+                              (current) =>
+                                new Set([
+                                  ...current,
+                                  ...proposals
+                                    .filter((other) => other.id !== proposal.id)
+                                    .map((other) => other.id),
+                                ]),
+                            );
+                          })
+                        }
+                      >
+                        Accept
+                      </Button>
+                    </div>
+                  )}
+                </div>
+                {stale && (
+                  <p className="text-sm text-amber-700 dark:text-amber-400">
+                    Proposed before the change you just accepted. Accepting it would undo that
+                    change.
+                  </p>
+                )}
+                {hidden > 0 && (
+                  <p className="text-sm text-amber-700 dark:text-amber-400">
+                    Contains {hidden.toLocaleString()} hidden{" "}
+                    {hidden === 1 ? "character" : "characters"}, shown below as ⟨U+…⟩. Agents read
+                    them even though they don’t display.
+                  </p>
+                )}
+                {unchanged ? (
+                  <p className="text-sm text-muted-foreground">Same as the current mandate.</p>
+                ) : (
+                  <TextLineDiff
+                    before={baseline}
+                    after={proposal.text}
+                    testId="factory-mandate-proposal-diff"
+                  />
                 )}
               </div>
-              {canEdit && unsavedEdits && (
-                <p className="text-sm text-muted-foreground">
-                  Save or cancel your edits before accepting a replacement.
-                </p>
-              )}
-              <TextLineDiff
-                before={baseline}
-                after={proposal.text}
-                testId="factory-mandate-proposal-diff"
-              />
-            </div>
-          ))}
+            );
+          })}
           {resolveError !== null && (
             <p role="alert" className="text-sm text-destructive">
               {writeErrorMessage(resolveError)}
@@ -363,7 +418,7 @@ function MandateForm({
       )}
       <DialogFooter>
         <Button type="button" variant="ghost" disabled={pending || resolving} onClick={onClose}>
-          {canEdit ? "Cancel" : "Close"}
+          {canEdit && unsavedEdits ? "Cancel" : "Close"}
         </Button>
         {canEdit && (
           <Button
