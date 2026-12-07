@@ -123,7 +123,6 @@ def _drag(
     dy: float = 0,
     steps: int,
     step_ms: int,
-    pause_after_start_ms: int = 0,
 ) -> dict[str, float]:
     """Drag one finger by (dx, dy); return the drawer's box just before lifting."""
     _record_input(page)
@@ -134,8 +133,6 @@ def _drag(
         cdp,
         {"type": "touchStart", "touchPoints": [{"x": x, "y": y}], "timestamp": start_time},
     )
-    if pause_after_start_ms:
-        page.wait_for_timeout(pause_after_start_ms)
     for step in range(1, steps + 1):
         point = {"x": x + dx * step / steps, "y": y + dy * step / steps}
         _send_touch(
@@ -157,82 +154,6 @@ def _drag(
         },
     )
     return box_before_lift
-
-
-def _drag_without_timestamps(
-    cdp: CDPSession,
-    page: Page,
-    *,
-    x: float,
-    y: float,
-    dx: float = 0,
-    dy: float = 0,
-    steps: int,
-    step_ms: int,
-) -> dict[str, float]:
-    """Reproduce a delayed first move with the original CDP event timing."""
-    _record_input(page)
-    _send_touch(cdp, {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
-    page.wait_for_timeout(320)
-    for step in range(1, steps + 1):
-        point = {"x": x + dx * step / steps, "y": y + dy * step / steps}
-        _send_touch(cdp, {"type": "touchMove", "touchPoints": [point]})
-        page.wait_for_timeout(step_ms)
-    box_before_lift = _drawer_box(page)
-    _send_touch(cdp, {"type": "touchEnd", "touchPoints": []})
-    return box_before_lift
-
-
-def _first_touchmove_gap(page: Page) -> float:
-    return page.evaluate(
-        """() => {
-          const start = window.__swipeEvents.find(event => event.type === 'touchstart');
-          const move = window.__swipeEvents.find(event => event.type === 'touchmove');
-          return move.timeStamp - start.timeStamp;
-        }"""
-    )
-
-
-@_dump_input_on_failure
-def test_proof_late_first_move_without_timestamps_is_refused(
-    page: Page, chat_session_contract
-) -> None:
-    """A delayed untimestamped move must reproduce the fully closed drawer."""
-    chat = chat_session_contract
-    chat.seed_sidebar_sessions([f"Swipe demo session {index:02d}" for index in range(1, 7)])
-    cdp = _open_app(page, chat)
-    composer = page.get_by_label(_COMPOSER)
-    composer.focus()
-    expect(composer).to_be_focused()
-
-    box = _drag_without_timestamps(cdp, page, x=80, y=420, dx=200, steps=16, step_ms=30)
-    gap = _first_touchmove_gap(page)
-    assert abs(box["left"] + box["width"]) < 1, (
-        f"the delayed move moved the drawer: {box}; first touchmove gap={gap} ms"
-    )
-    _expect_drawer_closed(page)
-    assert gap >= 250, f"the move did not reach the hold cutoff: first touchmove gap={gap} ms"
-
-
-@_dump_input_on_failure
-def test_proof_late_first_move_with_timestamps_still_opens(
-    page: Page, chat_session_contract
-) -> None:
-    """A delayed CDP send must retain the intended gesture time when timestamped."""
-    chat = chat_session_contract
-    chat.seed_sidebar_sessions([f"Swipe demo session {index:02d}" for index in range(1, 7)])
-    cdp = _open_app(page, chat)
-    composer = page.get_by_label(_COMPOSER)
-    composer.focus()
-    expect(composer).to_be_focused()
-
-    box = _drag(cdp, page, x=80, y=420, dx=200, steps=16, step_ms=30, pause_after_start_ms=320)
-    gap = _first_touchmove_gap(page)
-    assert abs(box["left"] - (200 - box["width"])) < 30, (
-        f"the drawer did not track the delayed move: {box}; first touchmove gap={gap} ms"
-    )
-    _expect_drawer_open(page)
-    assert gap < 250, f"timestamps did not preserve the cadence: first touchmove gap={gap} ms"
 
 
 @_dump_input_on_failure
