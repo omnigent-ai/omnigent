@@ -1743,7 +1743,6 @@ class SqlComment(OmnigentBase):
 
     reply_count: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
     last_reply_author_kind: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
-    last_reply_created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     last_reply_created_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
@@ -1759,21 +1758,9 @@ class SqlComment(OmnigentBase):
             "typeof(reply_count) = 'integer'", name="ck_comments_reply_count_integer"
         ).ddl_if(callable_=_on_sqlite_family),
         CheckConstraint(
-            "last_reply_created_by IS NULL OR length(CAST(last_reply_created_by AS BLOB)) <= 512",
-            name="ck_comments_last_reply_created_by_bytes",
-        ).ddl_if(callable_=_on_sqlite_family),
-        CheckConstraint(
             "last_reply_created_at IS NULL OR typeof(last_reply_created_at) = 'integer'",
             name="ck_comments_last_reply_created_at_integer",
         ).ddl_if(callable_=_on_sqlite_family),
-        # Identity remapping walks one author's summaries in bounded keyset batches.
-        Index(
-            "ix_comments_last_reply_author",
-            "workspace_id",
-            "last_reply_created_by",
-            "conversation_id",
-            "id",
-        ),
     )
 
 
@@ -1836,15 +1823,6 @@ class SqlCommentReply(OmnigentBase):
             "conversation_id",
             "comment_id",
             "created_at",
-            "id",
-        ),
-        # Identity remapping walks one author's replies in bounded keyset batches.
-        Index(
-            "ix_comment_replies_author",
-            "workspace_id",
-            "created_by",
-            "conversation_id",
-            "comment_id",
             "id",
         ),
     )

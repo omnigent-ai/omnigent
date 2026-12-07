@@ -11,12 +11,11 @@ drops all replies; export any needed data first.
 
 The body is an encryption-capable envelope, including framing and metadata,
 bounded to 16,383 stored bytes. The new table has no defaults or foreign keys.
-Parent comments carry reply_count and latest-author metadata, maintained under
+Parent comments carry reply_count and latest-reply kind and time, maintained under
 the parent lock so listings and cap checks never scan a whole thread. The count
 on this existing table defaults to zero for legacy writers and rows.
 The primary-key prefix supports thread/conversation cleanup; the thread index
-supports (created_at, id) pagination. Author indexes on replies and on comment
-summaries bound identity remapping. SQLite/D1 CHECKs enforce types and bounds.
+supports (created_at, id) pagination. SQLite/D1 CHECKs enforce types and bounds.
 Each direction inspects every object, so committed but unstamped DDL can be retried.
 """
 
@@ -43,16 +42,6 @@ _INDEXES = (
         "ix_comment_replies_thread",
         ["workspace_id", "conversation_id", "comment_id", "created_at", "id"],
     ),
-    (
-        "comment_replies",
-        "ix_comment_replies_author",
-        ["workspace_id", "created_by", "conversation_id", "comment_id", "id"],
-    ),
-    (
-        "comments",
-        "ix_comments_last_reply_author",
-        ["workspace_id", "last_reply_created_by", "conversation_id", "id"],
-    ),
 )
 # Summary column -> (CHECK name, SQLite/D1 only) pairs, in creation order.
 _SUMMARY_CHECKS = {
@@ -61,7 +50,6 @@ _SUMMARY_CHECKS = {
         ("ck_comments_reply_count_integer", True),
     ),
     "last_reply_author_kind": (("ck_comments_last_reply_author_kind", False),),
-    "last_reply_created_by": (("ck_comments_last_reply_created_by_bytes", True),),
     "last_reply_created_at": (("ck_comments_last_reply_created_at_integer", True),),
 }
 
@@ -78,19 +66,11 @@ def upgrade() -> None:
             "reply_count >= 0 AND reply_count <= 32767", name="ck_comments_reply_count"
         )
     ]
-    identity_checks = []
     timestamp_checks = []
     if sqlite_family:
         count_checks.append(
             sa.CheckConstraint(
                 "typeof(reply_count) = 'integer'", name="ck_comments_reply_count_integer"
-            )
-        )
-        identity_checks.append(
-            sa.CheckConstraint(
-                "last_reply_created_by IS NULL OR "
-                "length(CAST(last_reply_created_by AS BLOB)) <= 512",
-                name="ck_comments_last_reply_created_by_bytes",
             )
         )
         timestamp_checks.append(
@@ -112,7 +92,6 @@ def upgrade() -> None:
             ),
             nullable=True,
         ),
-        sa.Column("last_reply_created_by", sa.String(128), *identity_checks, nullable=True),
         sa.Column("last_reply_created_at", sa.BigInteger(), *timestamp_checks, nullable=True),
     ]
     present = _comment_columns()

@@ -73,19 +73,6 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
                 "created_at",
                 "id",
             ],
-            "ix_comment_replies_author": [
-                "workspace_id",
-                "created_by",
-                "conversation_id",
-                "comment_id",
-                "id",
-            ],
-            "ix_comments_last_reply_author": [
-                "workspace_id",
-                "last_reply_created_by",
-                "conversation_id",
-                "id",
-            ],
         }
         comments = sa.Table("comments", sa.MetaData(), autoload_with=engine)
         with engine.begin() as connection:
@@ -97,16 +84,14 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
                 sa.select(
                     comments.c.reply_count,
                     comments.c.last_reply_author_kind,
-                    comments.c.last_reply_created_by,
                     comments.c.last_reply_created_at,
                 )
             ).one()
-            assert tuple(summary) == (0, None, None, None)
+            assert tuple(summary) == (0, None, None)
         for fields in (
             {"reply_count": -1},
             {"reply_count": 1.5},
             {"last_reply_author_kind": 3},
-            {"last_reply_created_by": "é" * 257},
             {"last_reply_created_at": "yesterday"},
         ):
             with pytest.raises(IntegrityError), engine.begin() as connection:
@@ -155,7 +140,6 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
             assert not {
                 "reply_count",
                 "last_reply_author_kind",
-                "last_reply_created_by",
                 "last_reply_created_at",
             }.intersection(column["name"] for column in sa.inspect(engine).get_columns("comments"))
             downgraded = sa.Table("comments", sa.MetaData(), autoload_with=engine)
@@ -167,11 +151,7 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
 
 
 _REVISION = "4d8e2b7f1a63"
-_REPLY_OBJECTS = (
-    ("comment_replies", "ix_comment_replies_thread"),
-    ("comment_replies", "ix_comment_replies_author"),
-    ("comments", "ix_comments_last_reply_author"),
-)
+_REPLY_OBJECTS = (("comment_replies", "ix_comment_replies_thread"),)
 
 
 def _reply_schema_present(engine: sa.Engine) -> bool:
@@ -181,7 +161,6 @@ def _reply_schema_present(engine: sa.Engine) -> bool:
     summary = {
         "reply_count",
         "last_reply_author_kind",
-        "last_reply_created_by",
         "last_reply_created_at",
     }
     found = [summary <= columns, inspector.has_table("comment_replies")] + [
