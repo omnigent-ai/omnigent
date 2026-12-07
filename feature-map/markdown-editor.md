@@ -328,9 +328,13 @@ review conversation UI instead.
 
 Focus **Reply…** to expand the composer. **Reply** (or Command/Ctrl+Enter) saves
 without starting an agent turn. **Ask agent** saves first, then sends that comment's
-thread to the registered agent and moves the comment to Sent. Cancel and Escape
-collapse the composer while keeping the draft. Editors can delete their own user
-replies; agent replies cannot be deleted here. Read-only viewers can read threads.
+thread to the registered agent. On servers advertising `comment_send_cards`, the
+comment stays Open and shows **Agent is replying…** until a newer agent reply
+arrives or the chat turn ends or errors. Older servers keep the existing behavior
+of moving the comment to Sent. **Address All** still moves comments to Sent on all
+servers. Cancel and Escape collapse the composer while keeping the draft. Editors
+can delete their own user replies; agent replies cannot be deleted here. Read-only
+viewers can read threads.
 
 Coverage: `web/src/hooks/useCommentReplies.test.tsx`,
 `web/src/shell/CommentThread.test.tsx`, and
