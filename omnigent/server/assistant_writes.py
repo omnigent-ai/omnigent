@@ -20,7 +20,7 @@ from omnigent.entities.project_routing import LEAD_IDENTITY_ID
 from omnigent.entities.project_ticket import CreateTicket, TicketActor, TicketLabel, UpdateTicket
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import tickets as factory_tickets
-from omnigent.factory.access import FactoryCaller
+from omnigent.factory.access import FactoryCaller, project_access
 from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.server.assistant_messages import REQUESTED_BY_MAX_CHARS
 from omnigent.server.assistant_source import owner_of_project
@@ -34,7 +34,7 @@ from omnigent.server.assistant_write_limits import (
     TICKET_LABELS_MAX,
     TICKET_TITLE_MAX_CHARS,
 )
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, AuthProvider
 from omnigent.server.needs_you import factory_running_ids
 from omnigent.server.permissions import check_session_access
 from omnigent.server.product_approval import KIND_LABEL
@@ -55,6 +55,7 @@ from omnigent.server.session_orchestration import (
 from omnigent.server.ticket_review import is_approval_label
 from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.conversation_store import pinned_label_key
+from omnigent.stores.project_store.access import refuse_viewer
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 from omnigent.util.uuid import normalize_uuid
 
@@ -192,6 +193,34 @@ def owned_project(
     return project
 
 
+def writable_project(
+    project_store: ProjectStore,
+    reference: str,
+    *,
+    user_id: str | None,
+    owner: str,
+    auth_provider: AuthProvider | None,
+    factory: Any,
+) -> tuple[Project, int]:
+    """The project *reference* names, with the level the person changes its tickets at.
+
+    Otto changes tickets wherever the person could: their own projects, and shared ones above
+    read-only, at the level the share gives them.
+
+    :raises OmnigentError: ``NOT_FOUND`` when the person can't see the project, and ``FORBIDDEN``
+        when they read it only.
+    """
+    project = project_store.get(normalize_uuid(reference.strip()), user_id=user_id)
+    if project is None:
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+    if owner_of_project(project, auth_provider) == owner:
+        return project, LEVEL_MANAGE
+    if factory is not None and runs_factory(project, factory):
+        return project, project_access(factory, project.id, user_id, min_level=LEVEL_EDIT).level
+    refuse_viewer(project_store.role_of(project.id, user_id=user_id), "change its tickets")
+    return project, LEVEL_EDIT
+
+
 def refuse_protected_labels(keys: list[str]) -> None:
     """Refuse a label Otto may not set: a sign-off, an approval, the kind, the risk mark or
     the needs-human ask.
@@ -230,31 +259,32 @@ async def create_owned_ticket(
     ticket_store: ProjectTicketStore,
     auth_provider: AuthProvider | None,
 ) -> dict[str, Any]:
-    """File *body* as a ticket in the owner's project, on the board that project uses.
+    """File *body* as a ticket in a project the person can write, on the board it uses.
 
     A Factory project files through Factory's ticket logic as the owner's Otto session. Any other
     project files on the feature board. Mention delivery, wake-ups and usage metrics that a
     person's create runs are skipped, so filing a ticket messages no one.
 
-    :raises OmnigentError: ``NOT_FOUND``, ``FORBIDDEN`` for a shared project or a protected label,
-        or the board's own refusal.
+    :raises OmnigentError: ``NOT_FOUND``, ``FORBIDDEN`` for a read-only share or a protected
+        label, or the board's own refusal.
     """
-    project = await asyncio.to_thread(
-        owned_project,
+    factory = getattr(request.app.state, "factory", None)
+    project, level = await asyncio.to_thread(
+        writable_project,
         project_store,
         body.project,
         user_id=user_id,
         owner=owner,
         auth_provider=auth_provider,
+        factory=factory,
     )
     refuse_protected_labels([label.key for label in body.labels])
     labels = [label.model_dump(exclude_none=True) for label in body.labels]
-    factory = getattr(request.app.state, "factory", None)
     if factory is not None and runs_factory(project, factory):
         caller = FactoryCaller(
             user_id=user_id,
             project=project,
-            level=LEVEL_MANAGE,
+            level=level,
             source_session_id=source_session_id,
         )
         ticket = await asyncio.to_thread(
@@ -355,33 +385,34 @@ async def update_owned_ticket(
     ticket_store: ProjectTicketStore,
     auth_provider: AuthProvider | None,
 ) -> dict[str, Any]:
-    """Change one ticket in the owner's project, on the board that project uses.
+    """Change one ticket in a project the person can write, on the board it uses.
 
     Sign-off labels and needs-human are refused before any write. Only the fields *body* names
     change. Review-stage activity, wake-ups and mention delivery that a person's edit runs are
     skipped, so the edit messages no one.
 
-    :raises OmnigentError: ``NOT_FOUND``, ``FORBIDDEN`` for a shared project or a protected label,
-        or the board's own refusal.
+    :raises OmnigentError: ``NOT_FOUND``, ``FORBIDDEN`` for a read-only share or a protected
+        label, or the board's own refusal.
     """
-    project = await asyncio.to_thread(
-        owned_project,
+    factory = getattr(request.app.state, "factory", None)
+    project, level = await asyncio.to_thread(
+        writable_project,
         project_store,
         body.project,
         user_id=user_id,
         owner=owner,
         auth_provider=auth_provider,
+        factory=factory,
     )
     refuse_protected_labels(
         [label.key for label in body.add_labels or []] + list(body.remove_labels or [])
     )
     add_labels = [label.model_dump(exclude_none=True) for label in body.add_labels or []]
-    factory = getattr(request.app.state, "factory", None)
     if factory is not None and runs_factory(project, factory):
         caller = FactoryCaller(
             user_id=user_id,
             project=project,
-            level=LEVEL_MANAGE,
+            level=level,
             source_session_id=source_session_id,
         )
         ticket = await asyncio.to_thread(

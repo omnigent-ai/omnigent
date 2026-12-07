@@ -15527,8 +15527,6 @@ async def _handle_mcp_tools_call(
                 message=call_result.reason or "Approval required to run this tool",
                 request_state=request_state,
                 session_id=session_id,
-                # The assistant's cards: a cancel is an answer it acknowledges.
-                decline_is_answer=card_extras is not None,
             )
         # ALLOW — apply labels now that we know the action is not ASK.
         if call_result.set_labels:

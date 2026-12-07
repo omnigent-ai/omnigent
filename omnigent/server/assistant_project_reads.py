@@ -2,8 +2,8 @@
 
 A person reads a project they own or that is shared with them, under the same rules their own
 reads use. A project where Factory runs is read through Factory's services with the person's
-Factory caller. Every other project is read through the feature board's stores. This module
-has no writes, so shared projects are read-only by construction. Everything read back is
+Factory caller. Every other project is read through the feature board's stores. Each project
+says whether the person may change it, as their own access gives them. Everything read back is
 size-capped and fenced as untrusted data.
 """
 
@@ -21,6 +21,7 @@ from omnigent.factory import tickets as factory_tickets
 from omnigent.factory.access import FactoryCaller, project_access
 from omnigent.factory.instructions import fenced_data
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.needs_you import BOARD_FACTORY, BOARD_FEATURE, factory_running_ids
 from omnigent.server.routes.project_files import (
     FOLDER_KIND,
@@ -31,6 +32,7 @@ from omnigent.server.routes.project_files import (
 from omnigent.server.routes.project_ticket_attachments import PROJECT_METADATA_KEY
 from omnigent.stores import ConversationStore, ProjectStore
 from omnigent.stores.file_store import FileStore
+from omnigent.stores.project_store.access import can_write
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -62,24 +64,39 @@ class ReadProject:
     project: Project
     user_id: str | None
     factory_caller: FactoryCaller | None
+    read_only: bool
 
     @property
     def board(self) -> str:
         return BOARD_FACTORY if self.factory_caller is not None else BOARD_FEATURE
 
     @property
-    def read_only(self) -> bool:
-        """Whether the person reads the project as someone it is shared with."""
-        return self.project.user_id != self.user_id
+    def owned(self) -> bool:
+        """Whether the person owns the project, rather than having it shared with them."""
+        return self.project.user_id == self.user_id
 
     def summary(self) -> dict[str, Any]:
         return {
             "id": self.project.id,
             "name": self.project.name,
             "board": self.board,
-            "access": "shared" if self.read_only else "owner",
+            "access": "owner" if self.owned else "shared",
             "read_only": self.read_only,
         }
+
+
+def reads_only(
+    project: Project,
+    user_id: str | None,
+    factory_caller: FactoryCaller | None,
+    project_store: ProjectStore,
+) -> bool:
+    """Whether the person may only read *project*, as a read-only share gives them."""
+    if project.user_id == user_id:
+        return False
+    if factory_caller is not None:
+        return factory_caller.level < LEVEL_EDIT
+    return not can_write(project_store.role_of(project.id, user_id=user_id))
 
 
 def _factory_caller(
@@ -127,7 +144,10 @@ def resolve_project(
         raise OmnigentError(
             "No project you can read has that ID or name", code=ErrorCode.NOT_FOUND
         )
-    return ReadProject(project, user_id, _factory_caller(project, factory, user_id))
+    caller = _factory_caller(project, factory, user_id)
+    return ReadProject(
+        project, user_id, caller, reads_only(project, user_id, caller, project_store)
+    )
 
 
 def ticket_exists(
@@ -183,6 +203,7 @@ def _overview_row(
     project: Project,
     *,
     user_id: str | None,
+    project_store: ProjectStore,
     ticket_store: ProjectTicketStore,
     conversation_store: ConversationStore,
     factory: FactoryRuntime | None,
@@ -190,6 +211,7 @@ def _overview_row(
 ) -> dict[str, Any]:
     board = BOARD_FACTORY if project.id in running_ids else BOARD_FEATURE
     open_tickets: int | None = None
+    caller: FactoryCaller | None = None
     if board == BOARD_FACTORY and factory is not None:
         try:
             caller = project_access(factory, project.id, user_id)
@@ -208,13 +230,14 @@ def _overview_row(
         limit=OVERVIEW_SESSION_SCAN,
     ).data
     running = [session for session in sessions if session.live_status in RUNNING_STATUSES]
-    read_only = project.user_id != user_id
     return {
         "id": project.id,
         "name": project.name,
         "board": board,
-        "access": "shared" if read_only else "owner",
-        "read_only": read_only,
+        "access": "owner" if project.user_id == user_id else "shared",
+        # On a Factory board without a Factory level, Factory gives the person nothing to change.
+        "read_only": (board == BOARD_FACTORY and caller is None)
+        or reads_only(project, user_id, caller, project_store),
         "lead_session_id": project.main_session_id,
         "open_tickets": open_tickets,
         "running_sessions": {
@@ -243,6 +266,7 @@ def overview(
         _overview_row(
             project,
             user_id=user_id,
+            project_store=project_store,
             ticket_store=ticket_store,
             conversation_store=conversation_store,
             factory=factory,

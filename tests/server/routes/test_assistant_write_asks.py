@@ -15,7 +15,6 @@ import httpx
 import pytest
 
 from omnigent.policies.types import EvaluationContext, PolicyResult
-from omnigent.runner.mcp_execution_registry import MCP_DECLINE_IS_ANSWER_PARAM
 from omnigent.server.routes import sessions as sessions_mod
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import (
@@ -176,9 +175,6 @@ async def test_each_write_tool_asks_with_a_card_of_its_exact_arguments(
         card = params["assistant_card"]
 
         assert "requestState" in response["result"], response
-        # A cancel is the card's answer for Otto, not a stop for its turn.
-        mrtr_params = response["result"]["inputRequests"][request["elicitation_id"]]["params"]
-        assert mrtr_params[MCP_DECLINE_IS_ANSWER_PARAM] is True
         assert dispatched == []
         assert card["tool"] == tool
         assert card["arguments"] == arguments
@@ -292,14 +288,10 @@ async def test_a_tool_the_policy_does_not_name_gets_no_card(
     _policy_says(monkeypatch, _ask())
 
     try:
-        response = await _call(
-            session_store, {"name": "assistant_flag", "arguments": {"reason": "Look"}}
-        )
+        await _call(session_store, {"name": "assistant_flag", "arguments": {"reason": "Look"}})
 
         [request] = _elicitations(events)
         assert "assistant_card" not in request["params"]
-        mrtr_params = response["result"]["inputRequests"][request["elicitation_id"]]["params"]
-        assert MCP_DECLINE_IS_ANSWER_PARAM not in mrtr_params
     finally:
         _pending_policy_ask_writes.clear()
 

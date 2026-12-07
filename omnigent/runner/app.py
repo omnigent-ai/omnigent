@@ -9177,12 +9177,9 @@ def create_runner_app(
             # more than consent (an MCP ``requestedSchema``). Dropping it here
             # is what used to make the awaiting caller invent one.
             _elicit_content = _data.get("content")
-            # Neither dismissing a workflow question whose tool call already returned, nor
-            # declining a prompt whose decline is the agent's answer (the assistant's
-            # cards), may interrupt what the agent is doing.
-            decline_answers_agent = answer_arrives_as_message(
-                str(_data.get("elicitation_id", ""))
-            ) or pending_approvals.decline_is_answer(str(_data.get("elicitation_id", "")))
+            # A workflow question whose tool call already returned: dismissing it
+            # mustn't interrupt whatever the agent is doing by then.
+            answer_by_message = answer_arrives_as_message(str(_data.get("elicitation_id", "")))
             runner_owned_approval = pending_approvals.resolve(
                 _data.get("elicitation_id", ""),
                 _elicit_action == "accept",
@@ -9192,7 +9189,7 @@ def create_runner_app(
             pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
             if (
                 _elicit_action == "decline"
-                and not decline_answers_agent
+                and not answer_by_message
                 and (runner_owned_approval or not pi_dialog)
             ):
                 try:

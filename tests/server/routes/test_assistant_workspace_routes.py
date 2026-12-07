@@ -24,6 +24,7 @@ from omnigent.entities.assistant_mail import REMINDER_MIN_SECONDS
 from omnigent.entities.project_ticket import CreateTicket, TicketActor
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -40,12 +41,13 @@ from omnigent.server.assistant_metrics import (
     item_key,
 )
 from omnigent.server.assistant_settings import MAX_FLAGS, MAX_SNOOZES
-from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes import _assistant_authority
 from omnigent.server.routes._assistant_authority import assistant_feature_gate
 from omnigent.stores.assistant_mail_store import AssistantMailStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 from tests.server.assistant_support import bind_runner, build_app, fake_session_create
 
@@ -129,6 +131,12 @@ async def _share(client: httpx.AsyncClient, owner: str, project_id: str, user: s
         f"/v1/projects/{project_id}/shares", json={"user_id": user}, headers=_as(owner)
     )
     assert shared.status_code == 200, shared.text
+
+
+def _share_read_only(db_uri: str, owner: str, project_id: str, user: str) -> None:
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=owner)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, user, LEVEL_READ, actor=owner)
 
 
 async def _factory_project(client: httpx.AsyncClient, db_uri: str, name: str) -> str:
@@ -364,7 +372,7 @@ async def test_an_overview_row_carries_board_access_counts_and_running_sessions(
     client, db_uri = workspace.client, workspace.db_uri
     feature = await _project(client, ALICE, "Counted board")
     shared = await _project(client, BOB, "Shared counts")
-    await _share(client, BOB, shared, ALICE)
+    _share_read_only(db_uri, BOB, shared, ALICE)
     store = ProjectTicketStore(db_uri)
     for title in ("One", "Two"):
         store.create(feature, CreateTicket(title=title), TicketActor(ALICE))
@@ -519,10 +527,16 @@ async def test_a_project_the_person_cannot_read_is_not_found(workspace: Workspac
     assert response.status_code == 404
 
 
-async def test_a_shared_project_is_read_as_read_only(workspace: Workspace) -> None:
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_a_shared_project_is_read_only_only_when_its_share_is(
+    workspace: Workspace, read_only: bool
+) -> None:
     client, db_uri = workspace.client, workspace.db_uri
     shared = await _project(client, BOB, "Shared to Alice")
-    await _share(client, BOB, shared, ALICE)
+    if read_only:
+        _share_read_only(db_uri, BOB, shared, ALICE)
+    else:
+        await _share(client, BOB, shared, ALICE)
     ProjectTicketStore(db_uri).create(shared, CreateTicket(title="Bob's work"), TicketActor(BOB))
 
     response = await client.get(
@@ -537,7 +551,7 @@ async def test_a_shared_project_is_read_as_read_only(workspace: Workspace) -> No
         "name": "Shared to Alice",
         "board": "board",
         "access": "shared",
-        "read_only": True,
+        "read_only": read_only,
     }
     assert "Bob's work" in response.json()["content"]
 

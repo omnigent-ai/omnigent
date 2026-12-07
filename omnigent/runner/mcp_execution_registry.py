@@ -25,9 +25,6 @@ _MAX_COMPLETED = 1024
 # Private runner/server protocol fields. The detached error is only actionable
 # when the caller can prove it still owns the matching operation locally.
 MCP_OPERATION_ID_PARAM = "_omnigent_operation_id"
-# Set in an approval request's params when a decline answers the agent rather
-# than ending its turn.
-MCP_DECLINE_IS_ANSWER_PARAM = "_omnigent_decline_is_answer"
 RUNNER_MCP_EXECUTION_DETACHED_CODE = -32098
 RUNNER_MCP_EXECUTION_DETACHED_MESSAGE = "Runner MCP execution detached."
 

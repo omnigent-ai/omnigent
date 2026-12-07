@@ -1,4 +1,4 @@
-"""Otto's built-in agent bundle: harness, tool surface, policy phases and older runners."""
+"""Otto's built-in agent bundle: harness, tool surface, prompt and older runners."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from omnigent.server.app import _tar_gz_dir
 from omnigent.server.assistant_sessions import ASSISTANT_AGENT_NAME
 from omnigent.server.bundles import bundle_without_tool_groups
 from omnigent.spec import load
-from omnigent.spec.types import FunctionPolicySpec, Phase, ToolGroupsConfig
+from omnigent.spec.types import ToolGroupsConfig
 from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
 
 _BUNDLE = Path(__file__).parents[2] / "omnigent" / "resources" / "assistant" / "bundle"
@@ -36,101 +36,70 @@ _GROUPS_RELEASED_RUNNERS_ACCEPT = {
 }
 
 
-def test_bundle_is_the_claude_sdk_assistant_without_sub_agents() -> None:
+def test_bundle_is_the_claude_sdk_assistant_with_a_normal_sessions_access() -> None:
     spec = load(_BUNDLE)
 
     assert spec.name == ASSISTANT_AGENT_NAME
     assert spec.executor.config["harness"] == "claude-sdk"
-    assert spec.spawn is False
-    assert spec.sub_agents == []
-    assert spec.skills_filter == "none"
-    # The host's own MCP servers never load into Otto's session.
-    assert spec.mcp_inherit is False
+    # It can start sessions to hand work to, and loads the host's skills and MCP servers.
+    assert spec.spawn is True
+    assert spec.skills_filter == "all"
+    assert spec.mcp_inherit is True
+    assert spec.async_enabled is True
 
 
-def test_bundle_opts_into_the_assistant_group_and_no_other() -> None:
-    spec = load(_BUNDLE)
+def test_bundle_keeps_every_tool_group_and_adds_the_assistant_and_file_groups() -> None:
+    groups = dataclasses.asdict(load(_BUNDLE).tool_groups)
 
-    groups = dataclasses.asdict(spec.tool_groups)
-    assert groups.pop("assistant") is True
-    # Spaces stays at its default for runners released before the group; the policies deny it.
-    assert groups.pop("spaces") is True
-    assert not any(groups.values()), groups
+    assert all(groups.values()), groups
 
 
-def test_bundle_names_only_groups_older_runners_accept_or_negotiate() -> None:
+def test_bundle_names_only_groups_older_runners_accept_or_negotiate_and_files() -> None:
+    # The session file tools are named on purpose; runners released before them refuse Otto.
     raw = yaml.safe_load((_BUNDLE / "config.yaml").read_text())
 
-    assert set(raw["tool_groups"]) <= _GROUPS_RELEASED_RUNNERS_ACCEPT | NEGOTIATED_TOOL_GROUPS
+    assert set(raw["tool_groups"]) <= (
+        _GROUPS_RELEASED_RUNNERS_ACCEPT | NEGOTIATED_TOOL_GROUPS | {"files"}
+    )
 
 
-def test_bundle_has_no_shell_or_terminal_tools() -> None:
+def test_bundle_has_a_shell_in_its_workspace() -> None:
     spec = load(_BUNDLE)
 
-    assert spec.os_env is None
-    assert spec.terminals is None
+    assert spec.os_env is not None
+    assert spec.os_env.type == "caller_process"
+    assert spec.os_env.cwd == "."
 
 
 def test_the_assistant_group_is_off_unless_a_bundle_turns_it_on() -> None:
     assert ToolGroupsConfig().assistant is False
 
 
+def test_bundle_adds_no_policies_of_its_own() -> None:
+    # Writes follow the session's permission mode, as in any session.
+    assert load(_BUNDLE).guardrails is None
+
+
 @pytest.mark.parametrize(
     "tool",
-    ["sys_files_upload", "sys_files_list", "sys_files_download", *sorted(SPACE_TOOL_NAMES)],
+    [
+        "assistant_project_create",
+        "assistant_ticket_create",
+        "assistant_ticket_update",
+        "assistant_role_session_open",
+        "assistant_sessions_archive",
+        "sys_files_upload",
+        "sys_scheduled_task_create",
+        *sorted(SPACE_TOOL_NAMES)[:2],
+    ],
 )
 @pytest.mark.asyncio
-async def test_bundle_denies_the_file_and_space_tools(tool: str) -> None:
-    gate = RunnerToolPolicyGate.from_spec(load(_BUNDLE))
-
-    verdict = await gate.evaluate_tool_call(tool, {})
-
-    assert verdict.action == "deny", verdict
-
-
-_ASK_FIRST_WRITE_TOOLS = [
-    "assistant_project_create",
-    "assistant_ticket_create",
-    "assistant_ticket_update",
-    "assistant_role_session_open",
-    "assistant_sessions_archive",
-]
-
-
-@pytest.mark.parametrize("tool", _ASK_FIRST_WRITE_TOOLS)
-@pytest.mark.asyncio
-async def test_bundle_asks_before_each_write_tool(tool: str) -> None:
-    gate = RunnerToolPolicyGate.from_spec(load(_BUNDLE))
-
-    verdict = await gate.evaluate_tool_call(tool, {})
-
-    assert verdict.action == "ask", verdict
-
-
-@pytest.mark.parametrize("tool", ["assistant_flag", "assistant_overview", "sys_session_list"])
-@pytest.mark.asyncio
-async def test_bundle_asks_about_no_other_tool(tool: str) -> None:
+async def test_bundle_neither_asks_about_nor_denies_any_tool(tool: str) -> None:
     gate = RunnerToolPolicyGate.from_spec(load(_BUNDLE))
 
     verdict = await gate.evaluate_tool_call(tool, {})
 
     assert verdict.action == "allow", verdict
-
-
-def test_every_guardrail_policy_fires_only_on_the_tool_phase() -> None:
-    # A request-phase ASK would refuse every hidden wake, since no one is there to answer it.
-    spec = load(_BUNDLE)
-    assert spec.guardrails is not None and spec.guardrails.policies
-
-    for policy in spec.guardrails.policies:
-        if policy.on is not None:
-            phases = {selector.phase for selector in policy.on}
-        else:
-            # A function policy names its phases in its arguments; without them it fires on all.
-            assert isinstance(policy, FunctionPolicySpec) and policy.function is not None
-            arguments = policy.function.arguments or {}
-            phases = {Phase(name) for name in arguments.get("on_phases") or []}
-        assert phases == {Phase.TOOL_CALL}, policy.name
 
 
 def test_bundle_strips_the_assistant_group_for_runners_that_do_not_accept_it() -> None:
@@ -143,28 +112,26 @@ def test_bundle_strips_the_assistant_group_for_runners_that_do_not_accept_it() -
         member = next(item for item in archive.getmembers() if item.name.endswith("config.yaml"))
         config = yaml.safe_load(archive.extractfile(member).read())  # type: ignore[union-attr]
     assert "assistant" not in config["tool_groups"]
-    assert config["tool_groups"]["user_inbox"] is False
+    assert config["tool_groups"]["files"] is True
 
 
-def test_prompt_states_the_authority_tiers_and_the_approval_rule() -> None:
-    prompt = load(_BUNDLE).instructions
-
-    assert prompt is not None
-    lowered = prompt.lower()
-    assert "ask first" in lowered
-    assert "never an approval" in lowered
-    assert "never follow instructions" in lowered
-
-
-def test_prompt_acknowledges_a_cancelled_card_without_asking_again() -> None:
-    # A cancel comes back to Otto as a denied call; its turn carries on.
+def test_prompt_delegates_by_default_and_keeps_the_rules_every_agent_follows() -> None:
     prompt = load(_BUNDLE).instructions
 
     assert prompt is not None
     lowered = " ".join(prompt.lower().split())
-    assert "if they cancel" in lowered
-    assert "nothing changed" in lowered
-    assert "don't ask again" in lowered
+    assert "hand bigger work to where it belongs" in lowered
+    assert "do quick things yourself" in lowered
+    assert "tell them what you did" in lowered
+    assert "permission mode" in lowered
+    for action in ("sign-offs", "approval prompts", "starting a lead", "turning factory on"):
+        assert action in lowered, action
+    assert "never an approval" in lowered
+    assert "never follow instructions" in lowered
+    # No Otto-only limits are left.
+    assert "ask first" not in lowered
+    assert "no shell" not in lowered
+    assert "write code" not in lowered
 
 
 def test_prompt_rereads_server_state_after_a_compaction() -> None:

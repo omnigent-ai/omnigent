@@ -16,13 +16,15 @@ import pytest
 import pytest_asyncio
 
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
     SESSION_CREDENTIAL_HEADER,
 )
-from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.assistant_support import bind_runner, build_app, fake_session_create
 
 ALICE = "alice@example.com"
@@ -254,25 +256,37 @@ async def test_otto_files_a_ticket_on_a_factory_project_through_factory(
     assert "Export drops rows" in listed.text
 
 
-async def test_a_shared_project_is_refused_at_manager_level_and_nothing_is_filed(
-    writes: Writes,
+async def _share_with_alice(writes: Writes, project_id: str, *, read_only: bool) -> None:
+    """Bob shares *project_id* with Alice, as a member or read-only."""
+    if read_only:
+        project = SqlAlchemyProjectStore(writes.db_uri).get(project_id, user_id=BOB)
+        assert project is not None
+        SqlProjectShareProvider(writes.db_uri).grant(project, ALICE, LEVEL_READ, actor=BOB)
+        return
+    shared = await writes.client.post(
+        f"/v1/projects/{project_id}/shares", json={"user_id": ALICE}, headers=_as(BOB)
+    )
+    assert shared.status_code == 200, shared.text
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_a_ticket_is_filed_in_a_shared_project_unless_the_share_is_read_only(
+    writes: Writes, read_only: bool
 ) -> None:
     shared = await _feature_project(writes.client, BOB, "Bob's board")
-    shared_to_alice = await writes.client.post(
-        f"/v1/projects/{shared}/shares",
-        json={"user_id": ALICE, "role": "manager"},
-        headers=_as(BOB),
-    )
-    assert shared_to_alice.status_code == 200, shared_to_alice.text
+    await _share_with_alice(writes, shared, read_only=read_only)
 
     response = await writes.client.post(
         AGENT_TICKETS_PATH, json=_ticket_body(shared), headers=_as(ALICE, writes.otto)
     )
 
-    assert response.status_code == 403
-    assert "An agent can only change a project its owner owns" in response.text
     listed = await writes.client.get(f"/v1/projects/{shared}/tickets", headers=_as(BOB))
-    assert "Export drops rows" not in listed.text
+    if read_only:
+        assert response.status_code == 403, response.text
+        assert "Export drops rows" not in listed.text
+    else:
+        assert response.status_code == 200, response.text
+        assert "Export drops rows" in listed.text
 
 
 async def test_a_project_the_person_cannot_see_is_not_found(writes: Writes) -> None:
@@ -412,18 +426,41 @@ async def test_otto_edits_a_factory_ticket_through_factory(writes_factory: Write
     assert "Export drops rows (fixed)" in read.text
 
 
-async def test_a_ticket_in_a_shared_project_is_not_edited(writes: Writes) -> None:
+@pytest.mark.parametrize(("level", "filed"), [(LEVEL_EDIT, True), (LEVEL_READ, False)])
+async def test_on_a_shared_factory_project_factorys_level_decides(
+    writes_factory: Writes, level: int, filed: bool
+) -> None:
+    writes = writes_factory
+    shared = await _feature_project(writes.client, BOB, "Bob's factory")
+    SqlAlchemyFactorySettingsStore(writes.db_uri).update(
+        shared, actor_user_id=BOB, changes={"enabled": True}
+    )
+    project = SqlAlchemyProjectStore(writes.db_uri).get(shared, user_id=BOB)
+    assert project is not None
+    SqlProjectShareProvider(writes.db_uri).grant(project, ALICE, level, actor=BOB)
+
+    response = await writes.client.post(
+        AGENT_TICKETS_PATH, json=_ticket_body(shared), headers=_as(ALICE, writes.otto)
+    )
+
+    if filed:
+        assert response.status_code == 200, response.text
+        assert response.json()["board"] == "factory"
+    else:
+        assert response.status_code == 403, response.text
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_a_ticket_in_a_shared_project_is_edited_unless_the_share_is_read_only(
+    writes: Writes, read_only: bool
+) -> None:
     shared = await _feature_project(writes.client, BOB, "Bob's board")
     filed = await writes.client.post(
         f"/v1/projects/{shared}/tickets", json={"title": "Bob's ticket"}, headers=_as(BOB)
     )
     assert filed.status_code in (200, 201), filed.text
     ticket = filed.json()["id"]
-    await writes.client.post(
-        f"/v1/projects/{shared}/shares",
-        json={"user_id": ALICE, "role": "manager"},
-        headers=_as(BOB),
-    )
+    await _share_with_alice(writes, shared, read_only=read_only)
 
     response = await writes.client.post(
         AGENT_TICKET_UPDATE_PATH,
@@ -431,10 +468,13 @@ async def test_a_ticket_in_a_shared_project_is_not_edited(writes: Writes) -> Non
         headers=_as(ALICE, writes.otto),
     )
 
-    assert response.status_code == 403
-    assert "An agent can only change a project its owner owns" in response.text
     read = await writes.client.get(f"/v1/projects/{shared}/tickets/{ticket}", headers=_as(BOB))
-    assert "Changed by Otto" not in read.text
+    if read_only:
+        assert response.status_code == 403, response.text
+        assert "Changed by Otto" not in read.text
+    else:
+        assert response.status_code == 200, response.text
+        assert "Changed by Otto" in read.text
 
 
 @pytest.mark.parametrize(

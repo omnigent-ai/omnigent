@@ -58,7 +58,7 @@ def resolve_card_action(
 def _check_factory_on(read: ReadProject, factory: FactoryRuntime | None) -> None:
     if factory is None or not factory.enabled_for(read.project.user_id):
         raise OmnigentError("Factory isn't available for this project", code=ErrorCode.CONFLICT)
-    if read.read_only:
+    if not read.owned:
         raise OmnigentError(
             "Only the project's owner can turn Factory on", code=ErrorCode.FORBIDDEN
         )
