@@ -804,6 +804,25 @@ export function ApprovalCard({
       </div>
     ) : null;
 
+  if (status === "pending" && readOnly) {
+    return (
+      <Alert
+        data-testid="approval-card"
+        data-state="pending"
+        className={cn("flex flex-col gap-2 py-3 px-4", className)}
+      >
+        <AlertTitle className="flex items-center gap-2 text-ui">
+          <MessageCircleQuestionMark className="size-4 text-muted-foreground" />
+          {isAskUserQuestion ? askUserQuestionTitle : "Approval required"}
+        </AlertTitle>
+        <AlertDescription className="flex flex-col gap-2">
+          {requesterLine}
+          <span>Waiting for an editor.</span>
+        </AlertDescription>
+      </Alert>
+    );
+  }
+
   if (status === "pending" && nativeDelivery && nativeDelivery.state !== "ready") {
     const unconfirmed = nativeDelivery.state === "unconfirmed";
     return (
@@ -831,7 +850,8 @@ export function ApprovalCard({
           {fileEditDiff && fileEdit && (
             <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
           )}
-          {unconfirmed && nativeDelivery.action && (
+          {sendFailureNotice}
+          {unconfirmed && nativeDelivery.action && !sendFailure && (
             <div className="flex flex-wrap gap-2">
               <Button
                 size="sm"
@@ -842,25 +862,6 @@ export function ApprovalCard({
               </Button>
             </div>
           )}
-        </AlertDescription>
-      </Alert>
-    );
-  }
-
-  if (status === "pending" && readOnly) {
-    return (
-      <Alert
-        data-testid="approval-card"
-        data-state="pending"
-        className={cn("flex flex-col gap-2 py-3 px-4", className)}
-      >
-        <AlertTitle className="flex items-center gap-2 text-ui">
-          <MessageCircleQuestionMark className="size-4 text-muted-foreground" />
-          {isAskUserQuestion ? askUserQuestionTitle : "Approval required"}
-        </AlertTitle>
-        <AlertDescription className="flex flex-col gap-2">
-          {requesterLine}
-          <span>Waiting for an editor.</span>
         </AlertDescription>
       </Alert>
     );

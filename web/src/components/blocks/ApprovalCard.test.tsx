@@ -2973,3 +2973,57 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
     );
   });
 });
+
+describe("ApprovalCard — unconfirmed native delivery and answers that didn't reach the server", () => {
+  const unconfirmed = {
+    state: "unconfirmed" as const,
+    attempt: "retry-1",
+    action: "accept" as const,
+  };
+  const nativeCard = (props: Partial<ComponentProps<typeof ApprovalCard>> = {}) => (
+    <ApprovalCard
+      elicitationId="elic_native"
+      message="Approve running rm -rf /tmp/cache?"
+      phase="tool_call"
+      policyName="approve_shell_commands"
+      contentPreview="rm -rf /tmp/cache"
+      requestedSchema={{}}
+      status="pending"
+      response={null}
+      nativeDelivery={unconfirmed}
+      {...props}
+    />
+  );
+
+  it("gives a read-only viewer no retry for an unconfirmed native delivery", () => {
+    render(nativeCard({ answerable: false }));
+
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /retry sending/i })).toBeNull();
+  });
+
+  it("treats a forbidden retry of an unconfirmed native delivery as read-only", () => {
+    render(
+      nativeCard({ onSubmit: vi.fn(), sendFailure: { reason: "forbidden", action: "accept" } }),
+    );
+
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
+  });
+
+  it("shows the offline notice on an unconfirmed native delivery, with one Retry that resends the verdict", () => {
+    const onSubmit = vi.fn();
+    render(nativeCard({ onSubmit, sendFailure: { reason: "offline", action: "accept" } }));
+
+    expect(screen.getByTestId("approval-send-failure")).toHaveTextContent(
+      "Not sent. You're offline.",
+    );
+    // The notice's Retry replaces the native retry, so there is one retry control.
+    expect(screen.getAllByRole("button", { name: /retry/i })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    // The native retry carries the delivery attempt, as every native verdict does.
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith("elic_native", "accept", undefined, {
+      native_delivery_attempt: "retry-1",
+    });
+  });
+});
