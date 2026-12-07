@@ -225,6 +225,8 @@ function FactoryProjectHome({
     settings.data?.beta_available === true && searchParams.get("tab") === "rules" && !composerOpen;
   const selectedView = summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
   const teamButton = useRef<HTMLButtonElement>(null);
+  const shareButton = useRef<HTMLButtonElement>(null);
+  const [teamSelection, setTeamSelection] = useState("orchestrator");
   const [rulesDialog, setRulesDialog] = useState<"stages" | "settings" | null>(null);
   if (
     rulesDialog !== null &&
@@ -451,7 +453,17 @@ function FactoryProjectHome({
                 <FactoryProjectRules
                   projectId={projectId}
                   active={rulesOpen && mainAreaVisible}
-                  onTeam={() => teamButton.current?.click()}
+                  settings={settings.data}
+                  owner={owner}
+                  onTeam={() => {
+                    setTeamSelection("orchestrator");
+                    teamButton.current?.click();
+                  }}
+                  onMandate={() => {
+                    setTeamSelection("mandate");
+                    teamButton.current?.click();
+                  }}
+                  onShare={() => shareButton.current?.click()}
                   onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
                   onSettings={owner ? () => setRulesDialog("settings") : undefined}
                 />
@@ -471,6 +483,8 @@ function FactoryProjectHome({
             teamButton={
               <FactoryTeamButton
                 buttonRef={teamButton}
+                initialSelection={teamSelection}
+                onClosed={() => setTeamSelection("orchestrator")}
                 projectId={projectId}
                 projectName={projectName}
                 settings={settings.data}
@@ -502,6 +516,7 @@ function FactoryProjectHome({
             }
             shareButton={
               <FactoryShareButton
+                buttonRef={shareButton}
                 projectId={projectId}
                 projectName={projectName}
                 owner={owner}

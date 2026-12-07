@@ -82,12 +82,16 @@ export function FactoryTeamButton({
   settings,
   access,
   buttonRef,
+  initialSelection,
+  onClosed,
 }: {
   projectId: string;
   projectName: string;
   settings: FactorySettings;
   access: TeamAccess;
   buttonRef?: Ref<HTMLButtonElement>;
+  initialSelection?: string;
+  onClosed?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   return (
@@ -101,7 +105,11 @@ export function FactoryTeamButton({
           projectName={projectName}
           settings={settings}
           access={access}
-          onClose={() => setOpen(false)}
+          initialSelection={initialSelection}
+          onClose={() => {
+            setOpen(false);
+            onClosed?.();
+          }}
         />
       )}
     </>
@@ -114,19 +122,21 @@ export function FactoryTeamDialog({
   settings,
   access,
   onClose,
+  initialSelection,
 }: {
   projectId: string;
   projectName: string;
   settings: FactorySettings;
   access: TeamAccess;
   onClose: () => void;
+  initialSelection?: string;
 }) {
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
   });
   // The mandate, the new-role form, or an identity's id.
-  const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
+  const [selected, setSelected] = useState<string>(initialSelection ?? LEAD_IDENTITY_ID);
   const all = identities.data?.data ?? [];
   const lead = all.find((identity) => identity.is_lead);
   const agentSelectionSupported =

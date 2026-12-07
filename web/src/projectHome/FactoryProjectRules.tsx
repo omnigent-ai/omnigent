@@ -1,3 +1,5 @@
+import { FactoryRulesOverview } from "./FactoryRulesOverview";
+import type { FactorySettings } from "@/lib/factoryApi";
 import { useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Link, useSearchParams } from "@/lib/routing";
@@ -10,7 +12,15 @@ export function FactoryProjectRules({
   onTeam,
   onStages,
   onSettings,
+  settings,
+  owner,
+  onMandate,
+  onShare,
 }: {
+  settings: FactorySettings;
+  owner: boolean;
+  onMandate: () => void;
+  onShare: () => void;
   projectId: string;
   active: boolean;
   onTeam: () => void;
@@ -57,10 +67,17 @@ export function FactoryProjectRules({
         className="min-h-0 flex-1 overflow-y-auto pb-4"
       >
         <section aria-label="Rules overview" hidden={selected !== "overview"}>
-          <p className="max-w-xl text-sm text-muted-foreground">
-            Project rules and instructions are managed through the existing project tools. Open
-            Project tools to view or edit the settings available to you.
-          </p>
+          <FactoryRulesOverview
+            projectId={projectId}
+            settings={settings}
+            owner={owner}
+            active={active}
+            onMandate={onMandate}
+            onTeam={onTeam}
+            onStages={onStages}
+            onShare={onShare}
+            onSettings={onSettings}
+          />
         </section>
         <section
           aria-label="Rules project tools"
