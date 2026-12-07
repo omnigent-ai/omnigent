@@ -136,10 +136,10 @@ def reusable(root: Path) -> str | None:
     record = _read(root / "plane-pair.json")
     if not record.get("local_signature"):
         return None
-    return _healthy_pair_url(record)
+    return _healthy_pair_url(record, root)
 
 
-def _healthy_pair_url(record: dict[str, Any]) -> str | None:
+def _healthy_pair_url(record: dict[str, Any], root: Path) -> str | None:
     if record.get("stopping") and _process(record.get("parent", {})):
         raise click.ClickException(
             "The two-process server is stopping; wait for shutdown to finish."
@@ -151,7 +151,18 @@ def _healthy_pair_url(record: dict[str, Any]) -> str | None:
         return None
     try:
         response = httpx.get(record["url"] + "/health", timeout=2, trust_env=False)
-        return record["url"] if response.status_code == 200 else None
+        if response.status_code != 200:
+            return None
+        # Require the project's exact empty 401 within 2 s to prove responsiveness without
+        # sharing its child-only token; every other response or transport failure is unhealthy.
+        with httpx.Client(
+            transport=httpx.HTTPTransport(uds=str(root / "plane-project.sock")),
+            base_url="http://project-plane",
+            timeout=2,
+            trust_env=False,
+        ) as client:
+            response = client.get("/health")
+        return record["url"] if response.status_code == 401 and response.content == b"" else None
     except (KeyError, httpx.HTTPError):
         return None
 
@@ -179,7 +190,7 @@ def adoptable(root: Path) -> str | None:
         if record.get("local_signature") != runtime or record.get("runtime_signature") != runtime:
             _logger.warning("Pair record is not adoptable: missing or incompatible local settings")
             return None
-        result = _healthy_pair_url(record)
+        result = _healthy_pair_url(record, root)
         if result is None:
             _logger.warning("Pair record is not adoptable: stale identities or unavailable health")
         return result

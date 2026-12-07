@@ -239,6 +239,11 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_p
             return client.get(url, **kwargs)
 
         monkeypatch.setattr(httpx, "get", health)
+        monkeypatch.setattr(
+            httpx,
+            "HTTPTransport",
+            lambda **kwargs: httpx.MockTransport(lambda request: httpx.Response(401)),
+        )
         if context == "pair-daemon":
             daemon_env = _build_host_daemon_env(server_url=None)
             daemon_env[DAEMON_CONFIG_SIG_ENV_VAR] = local_server.server_config_signature(

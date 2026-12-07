@@ -280,7 +280,11 @@ if "--plane" in sys.argv:
         os._exit(7)
     class Health(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200)
+            self.send_response(
+                401
+                if plane == "project" and not self.headers.get("X-Omnigent-Plane-Token")
+                else 200
+            )
             self.end_headers()
         def log_message(self, *_):
             pass
@@ -818,6 +822,29 @@ if "--plane" in sys.argv:
                 try:
                     assert client.get(path).status_code == 503
                     assert client.get("/v1/projects").status_code == 200
+                    # A live PID is insufficient: a hung project plane must prevent reuse.
+                    refused = subprocess.run(
+                        command, env=env, cwd=_REPO, capture_output=True, text=True, timeout=30
+                    )
+                    assert refused.returncode != 0 and "reusing" not in refused.stdout, (
+                        refused.stdout + refused.stderr
+                    )
+                    adoption = subprocess.run(
+                        [
+                            sys.executable,
+                            "-c",
+                            "import sys; from pathlib import Path; "
+                            "from omnigent.planes.supervisor import adoptable; "
+                            "assert adoptable(Path(sys.argv[1])) is None",
+                            str(root),
+                        ],
+                        env=env,
+                        cwd=_REPO,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    assert adoption.returncode == 0, adoption.stdout + adoption.stderr
                 finally:
                     os.kill(project_pid, signal.SIGCONT)
             os.kill(project_pid, signal.SIGTERM)

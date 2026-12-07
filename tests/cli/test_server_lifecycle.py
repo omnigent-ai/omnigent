@@ -383,6 +383,11 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
             return client.get(url, **kwargs)
 
         monkeypatch.setattr(httpx, "get", health_request)
+        monkeypatch.setattr(
+            httpx,
+            "HTTPTransport",
+            lambda **kwargs: httpx.MockTransport(lambda request: httpx.Response(401)),
+        )
         if case == "adopt-bad-record":
             from omnigent.planes.supervisor import adoptable
 
