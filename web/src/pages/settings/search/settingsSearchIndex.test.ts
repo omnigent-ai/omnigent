@@ -64,6 +64,7 @@ const SHOWN: SettingsAvailability = {
   sessionTitleInstructions: true,
   floatingPanes: true,
   proactiveAgent: true,
+  pullRequestsV2: true,
 };
 const HIDDEN: SettingsAvailability = {
   globalShortcut: false,
@@ -80,6 +81,7 @@ const HIDDEN: SettingsAvailability = {
   sessionTitleInstructions: false,
   floatingPanes: false,
   proactiveAgent: false,
+  pullRequestsV2: false,
 };
 
 const targets = settingsSearchTargets(
@@ -270,6 +272,7 @@ describe("availability", () => {
     ["proactive-agent", "proactiveAgent"],
     ["widen-window-for-right-sidebar", "widenWindowForRightSidebar"],
     ["pane-corners", "floatingPanes"],
+    ["pull-request-open-destination", "pullRequestsV2"],
   ] as const)("offers the catalog's %s only where %s is on", (id, gate) => {
     const offered = (availability: SettingsAvailability) =>
       settingsSearchTargets(SETTINGS_ENTRIES, SECTIONS, availability).map((target) => target.key);

@@ -15,6 +15,7 @@ from omnigent.db.beta_factory_models import (
     SqlBetaFactoryDoc,
 )
 from omnigent.db.utils import get_or_create_engine
+from omnigent.factory.beta import slack_reply
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.store import (
     POOL_SIZE,
@@ -176,6 +177,13 @@ def test_a_closed_gate_drops_every_call_without_a_query(
     closed.update({project, user})
     with recorded_statements(engines=[store._engine, get_or_create_engine(db_uri)]) as statements:
         assert store.put_doc(project, "note", "k2", {"v": 1}) is False
+        assert slack_reply.reserve_reply(store, project, "top-level", "a" * 64, "C0123ABC") is None
+        assert (
+            slack_reply.reserve_reply(
+                store, project, "thread", "a" * 64, "C0123ABC", "1700000000.000100"
+            )
+            is None
+        )
         with pytest.raises(BetaStoreError, match="Factory is off"):
             store.put_doc(
                 project,
