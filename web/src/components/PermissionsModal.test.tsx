@@ -1,12 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { ServerInfo, SharingMode } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
-import { PermissionsModal, type SharedAutomation } from "./PermissionsModal";
+import { AddUserField, PermissionsModal, type SharedAutomation } from "./PermissionsModal";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 
 vi.mock("@/hooks/useSharing", () => ({
@@ -753,24 +755,39 @@ describe("PermissionsModal", () => {
       expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
     });
 
-    it("renders the field as a combobox and shows suggestions while typing", async () => {
-      listMock.mockResolvedValue(grantList([]));
-      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
-        wrapper: createWrapper(),
-      });
-      await waitFor(() => expect(listMock).toHaveBeenCalled());
-
-      const input = screen.getByPlaceholderText("alice@example.com");
-      // The upgraded field carries role="combobox".
-      expect(input).toHaveAttribute("role", "combobox");
-      fireEvent.focus(input);
-      fireEvent.change(input, { target: { value: "al" } });
-
-      // The host searcher resolves to two matches, rendered as listbox options.
-      await waitFor(() => expect(screen.getByRole("listbox")).toBeInTheDocument());
-      expect(screen.getByRole("option", { name: /Alice/ })).toBeInTheDocument();
-      expect(screen.getByRole("option", { name: /Amir/ })).toBeInTheDocument();
-    });
+    it.each(["al", "alice@example.com"])(
+      "shows suggestions and preserves free-form Enter for %s",
+      async (value) => {
+        // Guards the core field's native form submission when a host also suggests the typed ID.
+        function ShareForm() {
+          const [typed, setTyped] = useState("");
+          const [submitted, setSubmitted] = useState("");
+          return (
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                setSubmitted(typed);
+              }}
+            >
+              <AddUserField value={typed} onChange={setTyped} />
+              <button type="submit">Grant</button>
+              <output aria-label="Submitted user">{submitted}</output>
+            </form>
+          );
+        }
+        render(<ShareForm />, { wrapper: createWrapper() });
+        const input = screen.getByRole("combobox");
+        await userEvent.click(input);
+        fireEvent.change(input, { target: { value } });
+        await userEvent.keyboard("{Enter}");
+        expect(screen.getByRole("status", { name: "Submitted user" })).toHaveTextContent(value);
+        await screen.findByRole("listbox");
+        expect(screen.getByRole("option", { name: /Alice/ })).toBeVisible();
+        expect(screen.getByRole("option", { name: /Amir/ })).toBeVisible();
+        await userEvent.keyboard("{Enter}");
+        expect(screen.getByRole("status", { name: "Submitted user" })).toHaveTextContent(value);
+      },
+    );
 
     it("commits a clicked suggestion into the input value", async () => {
       listMock.mockResolvedValue(grantList([]));
