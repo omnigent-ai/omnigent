@@ -4698,7 +4698,7 @@ describe("Factory board controls", () => {
     expect(screen.getByRole("region", { name: "Open" })).toHaveAttribute("data-collapsed");
   });
 
-  it("cancels a pending drag when search replaces the board", async () => {
+  it("cancels a pending drag and leaves search results non-draggable", async () => {
     const recorded = serve({
       owned: true,
       level: LEVEL_EDIT,
@@ -4731,12 +4731,31 @@ describe("Factory board controls", () => {
       fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
     });
     await dragSettled();
-    fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
+    const result = screen.getByRole("link", { name: /Fix the login redirect/ });
+    fireEvent.click(result);
     expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
     expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
     await act(async () => {
       fireEvent.mouseUp(document, { clientX: 30, clientY: 70 });
     });
+
+    // The same gesture that drags a board card must not turn a result into a drag source.
+    await act(async () => {
+      fireEvent.mouseDown(result, { button: 0, clientX: 20, clientY: 70 });
+    });
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+    });
+    expect(result).not.toHaveClass("opacity-40");
+    expect(screen.getAllByRole("link", { name: /Fix the login redirect/ })).toEqual([result]);
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
+    });
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 340, clientY: 80 });
+    });
+    await dragSettled();
+    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
   });
 
   it("shows one stage at a time on phones, from tabs that remember the last one", async () => {
