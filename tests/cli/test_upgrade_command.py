@@ -920,7 +920,6 @@ def test_upgrade_nightly_failure_surfaces_recovery_when_install_is_gone(
     assert "install.sh" in result.output
 
 
-
 def test_drain_waits_for_running_row_before_a_malformed_later_page(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -967,3 +966,44 @@ def test_drain_keeps_no_wait_policy_when_the_initial_session_query_fails(
     assert requests == [None]
     assert "Waiting for" not in capsys.readouterr().out
     assert "Session list was incomplete" in caplog.text
+
+
+def test_host_status_and_drain_retain_only_owned_rows_after_a_bad_page(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Host status reports incomplete data while its drain count retains known work."""
+
+    def respond(request_number: int, after: str | None):
+        if after is None:
+            return 200, {
+                "data": [
+                    {"id": "known", "host_id": "host-a", "status": "running"},
+                    {"id": "other", "host_id": "host-b", "status": "running"},
+                ],
+                "has_more": True,
+                "last_id": "next-page",
+            }
+        return 200, {"data": "malformed", "has_more": False}
+
+    monkeypatch.setattr(cli_module, "_HOST_PID_PATH", tmp_path / "host.pid")
+    monkeypatch.setattr("omnigent.chat._remote_headers", lambda **_kwargs: {})
+    with _session_http_server(respond) as (base_url, requests):
+        record = cli_module._HostDaemonRecord(
+            pid=99_999_999,
+            target=base_url,
+            mode="server",
+            server_url=base_url,
+            log_path=None,
+            started_at=0,
+            host_id="host-a",
+        )
+        cli_module._write_daemon_record(record)
+        result = CliRunner().invoke(
+            cli, ["host", "status", "--server", base_url, "--sessions", "--json"]
+        )
+        assert result.exit_code == 0, result.output
+        daemon = json.loads(result.stdout)["daemons"][0]
+        assert [row["id"] for row in daemon["sessions"]] == ["known"]
+        assert "malformed data field" in daemon["error"]
+        assert cli_module._count_running_daemon_sessions(record) == 1
+        assert requests == [None, "next-page", None, "next-page"]

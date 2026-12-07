@@ -2993,9 +2993,7 @@ def test_fetch_session_pages_refuses_stalled_cursor(
 
     monkeypatch.setattr(cli, "_host_http_json", _fake_host_http_json)
 
-    result = cli._fetch_session_pages(
-        base_url="https://server.example.com", connected_only=False
-    )
+    result = cli._fetch_session_pages(base_url="https://server.example.com", connected_only=False)
 
     assert calls == ([None] if first_cursor is None else [None, first_cursor])
     assert result.error == "session list pagination did not advance"
