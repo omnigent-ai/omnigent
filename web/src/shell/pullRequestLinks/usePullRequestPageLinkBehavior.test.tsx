@@ -69,7 +69,13 @@ let queryClient: QueryClient;
 let showPullRequests: Mock<(target: PullRequestsTarget, options: ShowPullRequestsOptions) => void>;
 
 /** A PR's view, as its panel draws its description, in a sidebar that shows PR tabs or not. */
-function PullRequestView({ conversationId }: { conversationId: string }): ReactNode {
+function PullRequestView({
+  conversationId,
+  body,
+}: {
+  conversationId: string;
+  body: string;
+}): ReactNode {
   const behavior = usePullRequestPageLinkBehavior(conversationId);
   return (
     <PullRequestReferenceScope
@@ -81,7 +87,7 @@ function PullRequestView({ conversationId }: { conversationId: string }): ReactN
         rehypePluginsAfterSanitizing={GITHUB_MARKDOWN_REHYPE_PLUGINS}
         components={PULL_REQUEST_MARKDOWN_COMPONENTS}
       >
-        {BODY}
+        {body}
       </MessageResponse>
     </PullRequestReferenceScope>
   );
@@ -100,12 +106,12 @@ function viewerFor(tabs: boolean) {
   };
 }
 
-function renderView({ tabs = true }: { tabs?: boolean } = {}) {
+function renderView({ tabs = true, body = BODY }: { tabs?: boolean; body?: string } = {}) {
   const viewer = viewerFor(tabs);
   return render(
     <QueryClientProvider client={queryClient}>
       <FileViewerContext.Provider value={viewer}>
-        <PullRequestView conversationId="conv_1" />
+        <PullRequestView conversationId="conv_1" body={body} />
       </FileViewerContext.Provider>
     </QueryClientProvider>,
   );
@@ -165,9 +171,26 @@ describe("a PR link in a pull request's view", () => {
     expect(window.open).not.toHaveBeenCalled();
   });
 
+  it("opens the section a link names, such as the linked PR's files", () => {
+    renderView({ body: `See [its files](${OTHER}/files).` });
+    click(screen.getByRole("link", { name: /its files/ }));
+    expect(showPullRequests).toHaveBeenCalledWith(
+      { kind: "pull", url: `${OTHER}/files` },
+      { classic: "stay" },
+    );
+  });
+
+  it.each([
+    ["a description link", descriptionLink],
+    ["a #N", shorthandLink],
+  ])("names %s's URL beside the hint in its title", (_name, link) => {
+    renderView();
+    expect(link()).toHaveAttribute("title", `${SIDEBAR_HINT} · ${OTHER}`);
+  });
+
   it("says so in its title and description, before and after its status arrives", async () => {
     renderView();
-    expect(descriptionLink()).toHaveAttribute("title", SIDEBAR_HINT);
+    expect(descriptionLink()).toHaveAttribute("title", `${SIDEBAR_HINT} · ${OTHER}`);
     expect(descriptionLink()).toHaveAccessibleDescription(SIDEBAR_HINT);
     await answerLookup(FOUND);
     const withStatus = await screen.findByRole("link", { name: /the parser fix, Open/ });
@@ -192,6 +215,25 @@ describe("a PR link in a pull request's view", () => {
       { kind: "pull", url: OTHER },
       { classic: "stay" },
     );
+  });
+
+  it("closes its card once the card's Open in sidebar hides the link, focus in the card", async () => {
+    window.localStorage.setItem(PULL_REQUEST_OPEN_DESTINATION_STORAGE_KEY, "github");
+    const user = userEvent.setup();
+    renderView();
+    await answerLookup(FOUND);
+    const link = await screen.findByRole("link", { name: /the parser fix, Open/ });
+    // The new tab hides the one the link is in.
+    let shown = true;
+    Object.defineProperty(link, "checkVisibility", { value: () => shown, configurable: true });
+    showPullRequests.mockImplementation(() => {
+      shown = false;
+    });
+    await user.hover(link);
+    const card = await screen.findByTestId("pull-request-reference-card");
+    await user.click(within(card).getByTestId("pull-request-reference-open-in-sidebar"));
+    expect(showPullRequests).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByTestId("pull-request-reference-card")).toBeNull());
   });
 
   it("opens no card once a click shows the PR in a tab that hides the link", async () => {

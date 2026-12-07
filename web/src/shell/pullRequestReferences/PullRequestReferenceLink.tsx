@@ -378,6 +378,13 @@ function ReferenceHoverCard({
     });
     return () => observer.disconnect();
   }, [open, anchor]);
+  // A click on the link or the card's action may show the PR in another tab, which hides the
+  // link; its card closes with it, even with focus inside.
+  const closeOnceHidden = () => {
+    requestAnimationFrame(() => {
+      if (!isShown(anchor.current)) setOpen(false);
+    });
+  };
   const backToLink = () => {
     dismissed.current = true;
     anchor.current?.focus();
@@ -398,12 +405,7 @@ function ReferenceHoverCard({
             event.preventDefault();
             target.focus();
           }}
-          onClick={() => {
-            // A click may show the PR in another tab, which hides the link and so its card.
-            requestAnimationFrame(() => {
-              if (!isShown(anchor.current)) setOpen(false);
-            });
-          }}
+          onClick={closeOnceHidden}
           onPointerEnter={() => {
             dismissed.current = false;
           }}
@@ -433,7 +435,9 @@ function ReferenceHoverCard({
           if (next !== anchor.current && !content.current?.contains(next)) setOpen(false);
         }}
       >
-        <div ref={content}>{children}</div>
+        <div ref={content} onClickCapture={closeOnceHidden}>
+          {children}
+        </div>
       </HoverCardContent>
     </HoverCard>
   );
@@ -463,7 +467,9 @@ function ReferenceWithBehavior({
 }) {
   // The PR as the scope recognized it, with the hosts it knows, never parsed again.
   const pullRequest = reference.target;
-  const click = usePullRequestClickDescription(behavior, pullRequest, linkProps?.title);
+  // The hint goes beside the link's own title, else its URL, as a chat link's does.
+  const hinted = usePullRequestClickDescription(behavior, pullRequest, linkProps?.title ?? href);
+  const click = hinted.describedBy ? hinted : { ...hinted, title: linkProps?.title };
   return (
     <>
       <PullRequestReferenceLink
