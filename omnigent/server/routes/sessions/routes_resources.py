@@ -131,7 +131,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     ensure_runner_connected,
 )
-from omnigent.server.request_work import request_scoped_thread
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.schemas import (
     CopiedFile,
     CopyFilesRequest,
@@ -2742,7 +2742,7 @@ def register_resources_routes(
             copied: list[StoredFile] = []
             try:
                 for stored in sources:
-                    content = await request_scoped_thread(
+                    content = await to_thread_joined(
                         artifact_store.get, stored.blob_key or stored.id
                     )
 
@@ -2758,8 +2758,8 @@ def register_resources_routes(
                         created.append(new)
                         return new
 
-                    new = await request_scoped_thread(create_copy)
-                    await request_scoped_thread(artifact_store.put, new.id, content)
+                    new = await to_thread_joined(create_copy)
+                    await to_thread_joined(artifact_store.put, new.id, content)
                     # Carry the preserved filename + content_type back so the
                     # caller can attach the copy without a follow-up metadata GET.
                     mapping[stored.id] = CopiedFile(
@@ -2793,7 +2793,7 @@ def register_resources_routes(
                                 exc_info=True,
                             )
 
-                await request_scoped_thread(rollback)
+                await to_thread_joined(rollback)
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 raise OmnigentError(

@@ -2683,6 +2683,7 @@ def test_ancestor_session_ids_stops_on_parent_cycle(
 
 @pytest.mark.asyncio
 async def test_copy_files_from_direct_parent(
+    file_app: FastAPI,
     file_client: httpx.AsyncClient,
     file_store: Any,
     artifact_store: _InMemoryArtifactStore,
@@ -2692,21 +2693,50 @@ async def test_copy_files_from_direct_parent(
     parent_file = await _upload_file(
         file_client, "b460374fc8e697b296708f52dc9d8179", "doc.txt", b"parent bytes"
     )
+
+    @file_app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
     event_loop_thread = threading.get_ident()
     storage_threads: list[int] = []
+    started = threading.Event()
+    release = threading.Event()
     for operation in ("exists", "get", "put"):
         original = getattr(artifact_store, operation)
 
-        def record_thread(*args: Any, _original: Any = original) -> Any:
+        def record_thread(
+            *args: Any, _original: Any = original, _operation: str = operation
+        ) -> Any:
             storage_threads.append(threading.get_ident())
+            if _operation == "get":
+                started.set()
+                if not release.wait(3):
+                    raise TimeoutError("test did not release the copied file read")
             return _original(*args)
 
         monkeypatch.setattr(artifact_store, operation, record_thread)
 
-    resp = await file_client.post(
-        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
-        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [parent_file]},
+    request = asyncio.create_task(
+        file_client.post(
+            "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+            json={
+                "source_session_id": "b460374fc8e697b296708f52dc9d8179",
+                "file_ids": [parent_file],
+            },
+        )
     )
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        before = asyncio.get_running_loop().time()
+        health_response = await file_client.get("/health")
+        health_elapsed = asyncio.get_running_loop().time() - before
+        assert health_response.status_code == 200
+        assert health_elapsed < 0.25
+        release.set()
+        resp = await asyncio.wait_for(request, 3)
+    finally:
+        release.set()
     assert resp.status_code == 200, resp.text
     assert len(storage_threads) == 3
     assert all(thread_id != event_loop_thread for thread_id in storage_threads)
@@ -3148,6 +3178,7 @@ async def test_copy_files_midbatch_write_failure_persists_no_resource_events(
     f2 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "b.txt", b"bb")
     file_conv_store.appended_items.clear()
     before = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+    blobs_before = set(artifact_store._blobs)
 
     real_put = artifact_store.put
     calls = {"n": 0}
@@ -3171,6 +3202,7 @@ async def test_copy_files_midbatch_write_failure_persists_no_resource_events(
     # First file's row + blob rolled back: destination unchanged.
     after = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
     assert len(after) == len(before)
+    assert set(artifact_store._blobs) == blobs_before
     # No phantom resource event persisted for the rolled-back first file.
     events = [i for i in file_conv_store.appended_items if i.type == "resource_event"]
     assert events == [], f"rolled-back copy must persist no resource events, got {events}"
@@ -3189,6 +3221,7 @@ async def test_copy_files_cancellation_waits_for_write_and_rolls_back(
     second = await _upload_file(file_client, source, "b.txt", b"bb")
     file_conv_store.appended_items.clear()
     before = file_store.list(session_id=destination).data
+    blobs_before = set(artifact_store._blobs)
     started = threading.Event()
     release = threading.Event()
     real_put = artifact_store.put
@@ -3218,6 +3251,7 @@ async def test_copy_files_cancellation_waits_for_write_and_rolls_back(
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(request_task, 5)
         assert file_store.list(session_id=destination).data == before
+        assert set(artifact_store._blobs) == blobs_before
         events = [i for i in file_conv_store.appended_items if i.type == "resource_event"]
         assert events == []
     finally:
