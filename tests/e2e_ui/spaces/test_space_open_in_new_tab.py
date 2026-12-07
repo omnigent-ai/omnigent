@@ -15,7 +15,7 @@ from tests.e2e_ui.spaces.space_setup import STORY, published_space, space_with_s
 _UI_MS = 20_000
 _OPENING = '[data-testid="space-opening-screen"]'
 # Records the page on every animation frame: whether the opening screen shows, whether a space
-# frame is in the DOM, whether the centre of the page is the opening screen, and whether the
+# frame is in the DOM, whether the centre and the sidebar are the opening screen, and whether the
 # session's composer is what the viewer would see at its own centre.
 _RECORDER = r"""
 (() => {
@@ -25,6 +25,7 @@ _RECORDER = r"""
     const composer = document.querySelector('textarea');
     const at = (x, y) => document.elementFromPoint(x, y);
     const centre = at(window.innerWidth / 2, window.innerHeight / 2);
+    const sidebar = at(40, window.innerHeight / 2);
     let composerExposed = false;
     if (composer) {
       const r = composer.getBoundingClientRect();
@@ -35,6 +36,7 @@ _RECORDER = r"""
       opening: document.querySelector(OPENING) !== null,
       frame: document.querySelector('iframe[title^="Space:"]') !== null,
       centreInOpening: centre !== null && centre.closest(OPENING) !== null,
+      sidebarInOpening: sidebar !== null && sidebar.closest(OPENING) !== null,
       composerExposed,
     });
     requestAnimationFrame(sample);
@@ -73,7 +75,11 @@ def test_space_link_in_new_tab_shows_opening_screen_until_space_is_shown(
     assert not exposed, (
         f"session composer showed at samples {exposed[:3]}: {json.dumps(frames[exposed[0]])}"
     )
-    # While the opening screen shows, it is on top of the page.
-    uncovered = [i for i, f in enumerate(frames) if f["opening"] and not f["centreInOpening"]]
+    # While the opening screen shows, it is on top of the page, sidebar included.
+    uncovered = [
+        i
+        for i, f in enumerate(frames)
+        if f["opening"] and not (f["centreInOpening"] and f["sidebarInOpening"])
+    ]
     assert not uncovered, f"page showed beneath the opening screen at samples {uncovered[:3]}"
     assert first_opening <= first_frame, "the space's frame came before the opening screen"
