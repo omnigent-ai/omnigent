@@ -957,7 +957,7 @@ describe("infinite session queries stop on multi-cursor cycles", () => {
       );
 
       await waitFor(() => expect(result.current.isSuccess).toBe(true));
-      let loadedPages: ConversationsInfiniteData | undefined;
+      let loadedPages: typeof result.current.data;
       await act(async () => {
         loadedPages = (await result.current.fetchNextPage()).data;
       });
@@ -968,9 +968,11 @@ describe("infinite session queries stop on multi-cursor cycles", () => {
       expect(loadedPages?.pages).toHaveLength(3);
 
       expect(fetchMock).toHaveBeenCalledTimes(3);
-      expect(loadedPages?.pages.flatMap((page) => page.data.map((row) => row.title))).toEqual(
-        [`${scope} row 0`, `${scope} row 1`, `${scope} row 2`],
-      );
+      expect(loadedPages?.pages.flatMap((page) => page.data.map((row) => row.title))).toEqual([
+        `${scope} row 0`,
+        `${scope} row 1`,
+        `${scope} row 2`,
+      ]);
       expect(loadedPages?.pageParams).toEqual([undefined, "cursor-a", "cursor-b"]);
       await act(async () => {
         await result.current.fetchNextPage();
