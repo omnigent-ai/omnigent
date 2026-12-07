@@ -285,6 +285,34 @@ describe("AskUserQuestionForm — Enter", () => {
     expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ framework: "Vue", color: "Red" });
   });
 
+  it("submits a prefilled answer the user picks with the digit key, unchanged", () => {
+    const note: ClaudeQuestion = {
+      id: "note",
+      question: "Any note?",
+      multiSelect: false,
+      options: [],
+      textInput: { default: "Draft" },
+    };
+    const { onSubmit } = renderForm([note]);
+    pressInForm({ key: "1" });
+    pressInForm({ key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ note: "Draft" });
+  });
+
+  it("submits a prefilled answer the user clicks, unchanged", () => {
+    const note: ClaudeQuestion = {
+      id: "note",
+      question: "Any note?",
+      multiSelect: false,
+      options: [],
+      textInput: { default: "Draft" },
+    };
+    const { onSubmit } = renderForm([note]);
+    fireEvent.click(screen.getByTestId("ask-user-question-custom-toggle"));
+    pressInForm({ key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ note: "Draft" });
+  });
+
   it("submits an answer the user cleared from a prefilled default", () => {
     const note: ClaudeQuestion = {
       id: "note",

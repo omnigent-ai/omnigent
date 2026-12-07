@@ -434,6 +434,7 @@ export function AskUserQuestionForm({
           return;
         }
         // The digit after the last option picks the custom row and focuses its input.
+        markPicked(activeKey);
         if (!(customSelected[activeKey] ?? false)) {
           if (activeQuestion.multiSelect) {
             setCustomSelected((prev) => ({ ...prev, [activeKey]: true }));
@@ -598,6 +599,8 @@ export function AskUserQuestionForm({
                       customInputRef.current?.focus();
                     }
                   }}
+                  // Choosing the already-selected custom row fires no change, but it is still a choice.
+                  onClick={() => markPicked(currentKey)}
                   aria-label="Select custom answer"
                   className="mt-1 mobile-app:mt-0"
                   data-testid="ask-user-question-custom-toggle"
