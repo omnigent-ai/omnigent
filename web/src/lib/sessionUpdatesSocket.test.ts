@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as capabilities from "./capabilities";
 import {
   HIDDEN_RECONNECT_JITTER_MS,
   HIDDEN_RECONNECT_MS,
@@ -68,8 +69,13 @@ function latestWs(): FakeWebSocket {
 }
 
 describe("sessionUpdatesSocket heartbeat watchdog", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      async () => new Response(JSON.stringify({ ticket_activity_push: true })),
+    );
+    await capabilities.resolveServerInfo();
     FakeWebSocket.instances = [];
     vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
   });
@@ -78,14 +84,44 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
     // Tear down the shared singleton's connection + timers so cases don't leak
     // into each other, then restore real timers/globals.
     sessionUpdatesSocket.stop();
+    vi.restoreAllMocks();
     vi.clearAllTimers();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     vi.useRealTimers();
   });
 
+  // The transport boundary catches flag leaks and accidental reuse of the session endpoint.
+  it.each([false, true])("opens the Factory socket only when available: %s", async (enabled) => {
+    vi.resetModules();
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(
+          JSON.stringify({
+            features: { factory: enabled },
+            ticket_activity_push: enabled,
+          }),
+        ),
+    );
+    const { resolveServerInfo } = await import("./capabilities");
+    const { SessionUpdatesSocket: Transport } = await import("./sessionUpdatesSocket");
+    await resolveServerInfo();
+    const socket = new Transport("/v1/factory/updates");
+    socket.start();
+    expect(FakeWebSocket.instances).toHaveLength(enabled ? 1 : 0);
+    if (enabled) expect(new URL(latestWs().url).pathname).toBe("/v1/factory/updates");
+    socket.stop();
+    const sessions = new Transport();
+    sessions.setWatchedTickets([{ project_id: "project", ticket_id: "ticket" }]);
+    sessions.start();
+    latestWs().open();
+    expect(latestWs().sent.at(-1)).toEqual({ type: "watch", session_ids: [] });
+    sessions.stop();
+  });
+
   it("sends atomic session and ticket changes once and re-acknowledges ticket-only force", () => {
-    const socket = new SessionUpdatesSocket();
+    const socket = new SessionUpdatesSocket("/v1/factory/updates");
     socket.start();
     const ws = latestWs();
     ws.open();
@@ -102,7 +138,7 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
   });
 
   it("retains ticket watches on sidebar changes and reconnect, and explicitly clears the last one", () => {
-    const socket = new SessionUpdatesSocket();
+    const socket = new SessionUpdatesSocket("/v1/factory/updates");
     socket.start();
     const first = latestWs();
     first.open();
