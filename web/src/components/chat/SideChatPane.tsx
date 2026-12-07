@@ -157,6 +157,7 @@ import {
 } from "@/lib/sessionDrafts";
 import { interrupt } from "@/lib/sessionsApi";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { isStopResponseKey } from "@/components/chat/stopResponse";
 
 /** The block field that marks it as copied into a side chat. */
 interface CopiedBlock {
@@ -1530,8 +1531,8 @@ function SideChatComposer({
       setCommandNotice(null);
       return;
     }
-    // A grid pane is a whole session, so only side chats let Escape stop the turn.
-    if (event.key === "Escape" && queues && !fullSession && busy) {
+    // A grid pane is a whole session, so only side chats let Escape or Ctrl+C stop the turn.
+    if (isStopResponseKey(event) && queues && !fullSession && busy) {
       event.preventDefault();
       interruptSideChat();
       return;

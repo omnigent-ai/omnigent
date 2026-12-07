@@ -382,7 +382,11 @@ import {
 } from "@/components/composer/useSessionHarnessPickerProps";
 import { nextTranscriptBottomPin, type TranscriptBottomPin } from "./transcriptBottomPin";
 import { Transcript } from "@/components/chat/Transcript";
-import { canStopResponse, useStopResponsePaletteCommand } from "@/components/chat/stopResponse";
+import {
+  canStopResponse,
+  isStopResponseKey,
+  useStopResponsePaletteCommand,
+} from "@/components/chat/stopResponse";
 
 /**
  * Whether the deployment has smart routing at all. `"loading"` (the `/v1/info`
@@ -4802,10 +4806,10 @@ function ComposerImpl(
       onEscape();
       return;
     }
-    // Esc cancels an in-flight turn. When idle it's a no-op — clearing on
+    // Esc or Ctrl+C cancels an in-flight turn. When idle it's a no-op — clearing on
     // Esc destroys typed prompts with no undo (common muscle memory after
     // dismissing autocomplete suggestions).
-    if (e.key === "Escape" && canStopResponse({ working: isWorking, readOnly: isReadOnly })) {
+    if (isStopResponseKey(e) && canStopResponse({ working: isWorking, readOnly: isReadOnly })) {
       e.preventDefault();
       onStop();
       return;

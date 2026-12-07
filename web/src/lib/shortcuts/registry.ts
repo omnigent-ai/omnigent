@@ -484,10 +484,12 @@ const APP_BINDINGS = {
     chords: () => [{ mod: true, alt: true, code: "KeyV" }],
   },
   "response.stop": {
-    handler: elsewhere("The composer's Escape, which stops the turn."),
+    handler: elsewhere("The composer's Escape or Ctrl+C, which stops the turn."),
     group: "chats",
     label: "Stop response",
     chords: () => [{ key: "Escape" }],
+    // As in a terminal; the composer skips it while text is selected, so copy still copies.
+    secondaryChords: () => [{ ctrl: true, key: "c" }],
   },
   "message.previous": {
     handler: app("hooks/useMessageNavHotkeys.ts"),
