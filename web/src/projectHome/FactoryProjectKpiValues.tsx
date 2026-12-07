@@ -164,7 +164,15 @@ function ValuesBody({ data }: { data: FactoryKpiValues }) {
 }
 
 /** Mounted only after explicit Factory/beta availability; project Viewer reads only. */
-export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
+export function FactoryProjectKpiValues({
+  projectId,
+  embedded = false,
+  active = true,
+}: {
+  projectId: string;
+  embedded?: boolean;
+  active?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [days, setDays] = useState(7);
   const client = useQueryClient();
@@ -206,7 +214,7 @@ export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
         throw error;
       }
     },
-    enabled: open,
+    enabled: (embedded ? active : open) && refusal.data !== "denied",
     retry: false,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
@@ -216,7 +224,10 @@ export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
   useEffect(() => {
     if (denied) setOpen(false);
   }, [denied]);
-  if (denied) return null;
+  if (denied)
+    return embedded ? (
+      <p role="status">KPIs are unavailable. Reload the page to check access again.</p>
+    ) : null;
   const historyTooLarge = refusal.data === "history";
   const data = values.data;
   function renderBody() {
@@ -224,6 +235,47 @@ export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
     if (!data || historyTooLarge) return null;
     return <ValuesBody data={data} />;
   }
+  const content = (
+    <>
+      <div className="flex items-center gap-2">
+        <label htmlFor={`kpi-days-${projectId}`} className="text-sm">
+          Window
+        </label>
+        <select
+          id={`kpi-days-${projectId}`}
+          value={days}
+          onChange={(event) => setDays(Number(event.target.value))}
+          className="rounded-md border bg-background p-1 text-sm"
+        >
+          <option value={7}>Last 7 completed days</option>
+          <option value={30}>Last 30 completed days</option>
+        </select>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={values.isFetching}
+          onClick={() => void values.refetch()}
+        >
+          Refresh values
+        </Button>
+      </div>
+      {historyTooLarge ? (
+        <p role="alert">
+          This project's history is too large to calculate KPI values yet. The limit includes
+          earlier days, so a shorter window will not resolve it.
+        </p>
+      ) : (
+        values.isError && (
+          <p role="alert">
+            Could not update KPI values.
+            {data ? " Previously loaded values remain below." : " Try Refresh values again."}
+          </p>
+        )
+      )}
+      {renderBody()}
+    </>
+  );
+  if (embedded) return <div className="space-y-4">{content}</div>;
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -238,42 +290,7 @@ export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
             Recorded values for project KPIs, through yesterday in UTC.
           </DialogDescription>
         </DialogHeader>
-        <div className="flex items-center gap-2">
-          <label htmlFor={`kpi-days-${projectId}`} className="text-sm">
-            Window
-          </label>
-          <select
-            id={`kpi-days-${projectId}`}
-            value={days}
-            onChange={(event) => setDays(Number(event.target.value))}
-            className="rounded-md border bg-background p-1 text-sm"
-          >
-            <option value={7}>Last 7 completed days</option>
-            <option value={30}>Last 30 completed days</option>
-          </select>
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={values.isFetching}
-            onClick={() => void values.refetch()}
-          >
-            Refresh values
-          </Button>
-        </div>
-        {historyTooLarge ? (
-          <p role="alert">
-            This project's history is too large to calculate KPI values yet. The limit includes
-            earlier days, so a shorter window will not resolve it.
-          </p>
-        ) : (
-          values.isError && (
-            <p role="alert">
-              Could not update KPI values.
-              {data ? " Previously loaded values remain below." : " Try Refresh values again."}
-            </p>
-          )
-        )}
-        {renderBody()}
+        {content}
       </DialogContent>
     </Dialog>
   );

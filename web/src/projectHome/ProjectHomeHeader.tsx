@@ -28,7 +28,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useProjectConfig, useProjects } from "@/hooks/useConversations";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { useNavigate } from "@/lib/routing";
+import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { cn } from "@/lib/utils";
 import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
@@ -119,6 +119,8 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   const isMobile = useIsMobileViewport();
   const { projectId, pending, error, canEdit, canCreateSession } = useFactoryProject(projectName);
   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
+  const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
@@ -137,7 +139,17 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   }
   return (
     <div className="contents" data-factory-project-header={projectId !== null ? "" : undefined}>
-      <ProjectBoardSearch label={searchLabel} factory={projectId !== null} />
+      <ProjectBoardSearch
+        label={searchLabel}
+        factory={projectId !== null}
+        onQueryChange={(query) => {
+          if (projectId !== null && query.trim() !== "" && searchParams.get("tab") === "summary") {
+            const next = new URLSearchParams(searchParams);
+            next.delete("tab");
+            replaceSearchParams(next);
+          }
+        }}
+      />
       {createAction}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
     </div>
@@ -352,10 +364,12 @@ function ProjectHomeActionsMenu({
 export function ProjectBoardSearch({
   label = "Filter sessions",
   factory = false,
+  onQueryChange,
 }: {
   label?: string;
   /** Factory's primary board search gets the room available beside its create action. */
   factory?: boolean;
+  onQueryChange?: (query: string) => void;
 }) {
   const isMobile = useIsMobileViewport();
   const query = useProjectBoardSearchStore((state) => state.query);
@@ -372,7 +386,11 @@ export function ProjectBoardSearch({
         ref={inputRef}
         type="search"
         value={query}
-        onChange={(event) => setQuery(event.target.value)}
+        onChange={(event) => {
+          const nextQuery = event.target.value;
+          setQuery(nextQuery);
+          onQueryChange?.(nextQuery);
+        }}
         placeholder={`${label}…`}
         aria-label={label}
         data-testid="project-board-search"

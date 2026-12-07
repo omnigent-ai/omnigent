@@ -53,9 +53,13 @@ function recordedDate(seconds: number | null | undefined): string {
 export function FactoryProjectPrMetrics({
   projectId,
   permissionLevel,
+  embedded = false,
+  active = true,
 }: {
   projectId: string;
   permissionLevel: number;
+  embedded?: boolean;
+  active?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [build, setBuild] = useState<FactoryPrBuild | null>(null);
@@ -99,7 +103,7 @@ export function FactoryProjectPrMetrics({
       readMetrics(mergedKey, signal, () => listFactoryMergedPrs(projectId, pageParam, signal)),
     initialPageParam: null as string | null,
     getNextPageParam: (last, pages) => (sameSnapshot(pages) ? last.next_cursor : undefined),
-    enabled: open && !refusal.data,
+    enabled: (embedded ? active : open) && !refusal.data,
     retry: false,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
@@ -111,7 +115,7 @@ export function FactoryProjectPrMetrics({
       readMetrics(statsKey, signal, () => listFactoryLineStats(projectId, pageParam, signal)),
     initialPageParam: null as string | null,
     getNextPageParam: (last) => last.next_cursor,
-    enabled: open && !refusal.data,
+    enabled: (embedded ? active : open) && !refusal.data,
     retry: false,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
@@ -134,7 +138,10 @@ export function FactoryProjectPrMetrics({
   useEffect(() => {
     if (refused) setOpen(false);
   }, [refused]);
-  if (refused) return null;
+  if (refused)
+    return embedded ? (
+      <p role="status">Pull requests are unavailable. Reload the page to check access again.</p>
+    ) : null;
   const pages = merged.data?.pages ?? [];
   const cursorRefused =
     pages.length > 0 &&
@@ -244,6 +251,129 @@ export function FactoryProjectPrMetrics({
       </>
     );
   }
+  const content = (
+    <>
+      <section aria-label="Recorded merged pull requests" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-medium">Merged pull requests</h3>
+          {canEditBoard(permissionLevel) && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={rebuild.isPending || merged.isFetching}
+              onClick={() => rebuild.mutate()}
+            >
+              {rebuildLabel()}
+            </Button>
+          )}
+        </div>
+        {rebuild.isError && (
+          <p role="alert">Could not rebuild the PR list. You can retry the rebuild.</p>
+        )}
+        {building && (
+          <p role="status" className="text-sm">
+            Rebuild unfinished. Continue rebuild to publish the updated PR list. Any entries below
+            are from the previous snapshot.
+          </p>
+        )}
+        {merged.isError && !cursorRefused && (
+          <div role="alert" className="text-sm">
+            Could not update the PR list.
+            {!readConflict && consistent
+              ? " Any entries below are from the previous successful read."
+              : ""}
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={rebuild.isPending || merged.isFetching}
+              onClick={() =>
+                void (merged.isFetchNextPageError ? merged.fetchNextPage() : merged.refetch())
+              }
+            >
+              Retry PR list
+            </Button>
+          </div>
+        )}
+        {renderPrList()}
+      </section>
+      <section aria-label="Recorded commit reports" className="space-y-3 border-t pt-4">
+        <h3 className="text-sm font-medium">Commit line counts</h3>
+        <p className="text-xs text-muted-foreground">
+          Caller-reported counts, independent of individual PRs. Normal counts exclude generated
+          lines; raw counts include them.
+        </p>
+        {stats.isError && (
+          <div role="alert" className="text-sm">
+            Could not update commit reports. Previously loaded reports remain below.
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={stats.isFetching}
+              onClick={() =>
+                void (stats.isFetchNextPageError ? stats.fetchNextPage() : stats.refetch())
+              }
+            >
+              Retry commit reports
+            </Button>
+          </div>
+        )}
+        {stats.isPending ? (
+          <p role="status">Loading commit reports…</p>
+        ) : commits.length === 0 ? (
+          <p className="text-sm">No commit reports loaded.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table
+              aria-label="Commit line counts"
+              className="w-full text-left text-xs tabular-nums"
+            >
+              <thead>
+                <tr>
+                  {["Commit", "Added", "Removed", "Raw added", "Raw removed", "Files"].map(
+                    (label) => (
+                      <th key={label} scope="col" className="p-2">
+                        {label}
+                      </th>
+                    ),
+                  )}
+                </tr>
+              </thead>
+              <tbody>
+                {commits.map((row) => (
+                  <tr key={row.sha} className="border-t">
+                    <th scope="row" title={row.sha} className="p-2 font-mono font-normal">
+                      {row.sha.slice(0, 12)}
+                    </th>
+                    {LINE_FIELDS.map((field) => (
+                      <td key={field} className="p-2">
+                        {row[field].toLocaleString()}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {stats.data?.pages.some((page) => page.unreadable > 0) && (
+          <p className="text-xs text-muted-foreground">
+            Some commit reports could not be read and are excluded.
+          </p>
+        )}
+        {stats.hasNextPage && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={stats.isFetching}
+            onClick={() => void stats.fetchNextPage()}
+          >
+            {stats.isFetchingNextPage ? "Loading…" : "Load more commit reports"}
+          </Button>
+        )}
+      </section>
+    </>
+  );
+  if (embedded) return <div className="space-y-4">{content}</div>;
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -259,124 +389,7 @@ export function FactoryProjectPrMetrics({
             reports.
           </DialogDescription>
         </DialogHeader>
-        <section aria-label="Recorded merged pull requests" className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-medium">Merged pull requests</h3>
-            {canEditBoard(permissionLevel) && (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={rebuild.isPending || merged.isFetching}
-                onClick={() => rebuild.mutate()}
-              >
-                {rebuildLabel()}
-              </Button>
-            )}
-          </div>
-          {rebuild.isError && (
-            <p role="alert">Could not rebuild the PR list. You can retry the rebuild.</p>
-          )}
-          {building && (
-            <p role="status" className="text-sm">
-              Rebuild unfinished. Continue rebuild to publish the updated PR list. Any entries below
-              are from the previous snapshot.
-            </p>
-          )}
-          {merged.isError && !cursorRefused && (
-            <div role="alert" className="text-sm">
-              Could not update the PR list.
-              {!readConflict && consistent
-                ? " Any entries below are from the previous successful read."
-                : ""}
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={rebuild.isPending || merged.isFetching}
-                onClick={() =>
-                  void (merged.isFetchNextPageError ? merged.fetchNextPage() : merged.refetch())
-                }
-              >
-                Retry PR list
-              </Button>
-            </div>
-          )}
-          {renderPrList()}
-        </section>
-        <section aria-label="Recorded commit reports" className="space-y-3 border-t pt-4">
-          <h3 className="text-sm font-medium">Commit line counts</h3>
-          <p className="text-xs text-muted-foreground">
-            Caller-reported counts, independent of individual PRs. Normal counts exclude generated
-            lines; raw counts include them.
-          </p>
-          {stats.isError && (
-            <div role="alert" className="text-sm">
-              Could not update commit reports. Previously loaded reports remain below.
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={stats.isFetching}
-                onClick={() =>
-                  void (stats.isFetchNextPageError ? stats.fetchNextPage() : stats.refetch())
-                }
-              >
-                Retry commit reports
-              </Button>
-            </div>
-          )}
-          {stats.isPending ? (
-            <p role="status">Loading commit reports…</p>
-          ) : commits.length === 0 ? (
-            <p className="text-sm">No commit reports loaded.</p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table
-                aria-label="Commit line counts"
-                className="w-full text-left text-xs tabular-nums"
-              >
-                <thead>
-                  <tr>
-                    {["Commit", "Added", "Removed", "Raw added", "Raw removed", "Files"].map(
-                      (label) => (
-                        <th key={label} scope="col" className="p-2">
-                          {label}
-                        </th>
-                      ),
-                    )}
-                  </tr>
-                </thead>
-                <tbody>
-                  {commits.map((row) => (
-                    <tr key={row.sha} className="border-t">
-                      <th scope="row" title={row.sha} className="p-2 font-mono font-normal">
-                        {row.sha.slice(0, 12)}
-                      </th>
-                      {LINE_FIELDS.map((field) => (
-                        <td key={field} className="p-2">
-                          {row[field].toLocaleString()}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {stats.data?.pages.some((page) => page.unreadable > 0) && (
-            <p className="text-xs text-muted-foreground">
-              Some commit reports could not be read and are excluded.
-            </p>
-          )}
-          {stats.hasNextPage && (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={stats.isFetching}
-              onClick={() => void stats.fetchNextPage()}
-            >
-              {stats.isFetchingNextPage ? "Loading…" : "Load more commit reports"}
-            </Button>
-          )}
-        </section>
+        {content}
       </DialogContent>
     </Dialog>
   );

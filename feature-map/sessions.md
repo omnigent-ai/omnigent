@@ -186,13 +186,13 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/NewProjectButton.test.tsx`).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
-  place of session Kanban. With beta availability, **KPI values · Beta** lets
+  place of session Kanban. With beta availability, **Summary → KPIs** lets
   Viewers read project values, server target results and daily values for the
   last 7 or 30 completed UTC days. Unavailable or unmeasured values stay distinct
   from zero; collection limits are shown and permission refusals hide cached
   values. A lifetime-history limit has its own visible refusal and hides cached
   metrics (`web/src/projectHome/FactoryProjectKpiValues.test.tsx`).
-  With beta availability, **PR metrics · Beta** lets
+  With beta availability, **Summary → Pull requests** lets
   Viewers read recorded merged PRs and separate commit line counts; Editors can
   rebuild the PR list. A changed or unproven snapshot requires an explicit reload,
   and permission refusals hide cached content
@@ -231,10 +231,12 @@ the header menu), and each place is a separate entry point.
   read it. Disabled beta and older servers without beta availability show no
   spend control.
   The board’s **Team** button opens the mandate, roles and role-session controls.
-  A beta-enabled project also offers **Insights · Beta**: a read-only view of
+  A beta-enabled project also offers **Summary → Insights**: a read-only view of
   recorded ticket, session, message, role and board activity over seven UTC days.
   It identifies incomplete collections and read limits. Opening it loads the
-  counts; closing it stops automatic refreshes. Shared Viewers can read it.
+  counts; switching sections or returning to Board stops automatic refreshes.
+  Files covering Summary on phones also pauses reads. Shared Viewers can read it.
+  See [Factory Summary](factory-summary.md) for section navigation and retained state.
   With the `factory` feature on, New project offers a **Factory** switch, on by
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
@@ -643,18 +645,18 @@ the header menu), and each place is a separate entry point.
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
   UTC breakdown and collection notices; Escape or clicking outside closes it.
-  Choose **Insights · Beta** when available to view recorded activity and its UTC
-  date range. Escape or **Close** returns to the board. Service errors offer
-  **Retry insights**; revoked access hides the view and its entry point.
-  Choose **KPI values · Beta** when available, then use **Window** to select the
+  Choose **Summary → Insights** when available to view recorded activity and its UTC
+  date range. Choose **Board** to return to tickets. Service errors offer
+  **Retry insights**; denied reads hide cached data and explain how to reload.
+  Choose **Summary → KPIs** when available, then use **Window** to select the
   last 7 or 30 completed UTC days. Expand **Daily values** for the daily series.
   A history-too-large notice means the project's lifetime history exceeds the
   calculation limit; selecting a shorter window cannot resolve it.
-  Choose **PR metrics · Beta** when available to read recorded merged PRs and
+  Choose **Summary → Pull requests** when available to read recorded merged PRs and
   separate commit reports. Use **Load more PRs** or **Load more commit reports**
   for later pages; retry the affected list after a service error. Editors can
   choose **Rebuild PR list**. If the snapshot changes, choose **Reload PR list**
-  to restart; revoked access hides the view and its entry point.
+  to restart; denied reads hide cached data and explain how to reload.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked

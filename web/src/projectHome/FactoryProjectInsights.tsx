@@ -13,6 +13,7 @@ import { factoryKeys, formatUtcDay, getFactoryTelemetry } from "@/lib/factoryApi
 import { ApiError } from "@/lib/sessionsApi";
 
 const DAYS = 7;
+export const INSIGHTS_DESCRIPTION = `Recorded project activity over the last ${DAYS} days, including today (UTC).`;
 const REFRESH_MS = 60_000;
 const GROUPS = [
   {
@@ -41,12 +42,21 @@ const GROUPS = [
 ] as const;
 
 /** Read-only usage insights, offered only after the project's beta gate passes. */
-export function FactoryProjectInsights({ projectId }: { projectId: string }) {
+export function FactoryProjectInsights({
+  projectId,
+  embedded = false,
+  active = true,
+}: {
+  projectId: string;
+  embedded?: boolean;
+  active?: boolean;
+}) {
   const [open, setOpen] = useState(false);
+  const [refused, setRefused] = useState(false);
   const telemetry = useQuery({
     queryKey: factoryKeys.telemetry(projectId, DAYS),
     queryFn: () => getFactoryTelemetry(projectId, DAYS),
-    enabled: open,
+    enabled: (embedded ? active : open) && !refused,
     retry: false,
     staleTime: REFRESH_MS,
     refetchInterval: (query) => (query.state.error ? false : REFRESH_MS),
@@ -57,7 +67,11 @@ export function FactoryProjectInsights({ projectId }: { projectId: string }) {
     telemetry.error instanceof ApiError && [401, 403, 404].includes(telemetry.error.status);
   // Keep a restored permission or cache refresh from reopening a refused dialog.
   if (open && denied) setOpen(false);
-  if (denied) return null;
+  if (embedded && denied && !refused) setRefused(true);
+  if (denied || (embedded && refused))
+    return embedded ? (
+      <p role="status">Insights are unavailable. Reload the page to check access again.</p>
+    ) : null;
   const data = telemetry.data;
   const empty =
     data &&
@@ -115,6 +129,7 @@ export function FactoryProjectInsights({ projectId }: { projectId: string }) {
       </>
     );
   }
+  if (embedded) return renderBody();
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -125,9 +140,7 @@ export function FactoryProjectInsights({ projectId }: { projectId: string }) {
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>Project insights · last {DAYS} days · Beta</DialogTitle>
-          <DialogDescription>
-            Recorded activity in this project, including today (UTC).
-          </DialogDescription>
+          <DialogDescription>{INSIGHTS_DESCRIPTION}</DialogDescription>
         </DialogHeader>
         {renderBody()}
       </DialogContent>
