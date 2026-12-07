@@ -1619,13 +1619,19 @@ class FactoryRuntime:
                 break
         return users
 
-    def start_beta_retention(self, *, enabled: Callable[[], bool]) -> asyncio.Task[None] | None:
-        """Start beta retention when *enabled*, the server's background gate, is open,
-        else return ``None``. It takes no arguments and needs no user or workspace scope.
+    def start_beta_retention(
+        self,
+        *,
+        enabled: Callable[[], bool],
+        interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
+    ) -> asyncio.Task[None]:
+        """Start the idle retention loop even if the background gate is closed.
+
+        Each tick checks the gate before doing work; no user or workspace scope is needed.
         """
-        if not enabled():
-            return None
-        return asyncio.create_task(self.run_beta_retention(enabled=enabled))
+        return asyncio.create_task(
+            self.run_beta_retention(enabled=enabled, interval_seconds=interval_seconds)
+        )
 
     async def run_beta_retention(
         self,
@@ -1635,8 +1641,8 @@ class FactoryRuntime:
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
 
-        Start it only while *enabled*, the server's background gate, is open; it's asked
-        again before each run, so closing the gate stops the work at the next run.
+        The loop always runs, but each tick does nothing while *enabled*, the server's
+        background gate, is closed. The default interval is ten minutes.
         Every process may run it: the workers' leases let one run at a time. When
         cancelled mid-run, it lets that bounded run finish and release its lease.
         """
