@@ -11,6 +11,7 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.db.db_models import (
+    SqlPreference,
     SqlProject,
     SqlProjectIdentity,
     SqlProjectShare,
@@ -22,6 +23,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import share_provider
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.seen import seen_key
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import (
@@ -37,6 +39,7 @@ OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
 EDITOR = "editor@example.com"
 VIEWER = "viewer@example.com"
+MEMBER = "Mémber@example.test"
 # What an older server stored for a commenter; no longer a project level.
 LEGACY_COMMENT_LEVEL = 5
 
@@ -182,6 +185,34 @@ def test_listings_page_by_key_and_skip_grants_that_dont_apply(
     assert [grant.user_id for grant in remainder.items] == [VIEWER]
     assert remainder.next_cursor is None
 
+    variant, exact = sorted((make_project(), make_project()), key=lambda item: item.id)
+    provider.grant(variant, MEMBER.lower(), LEVEL_READ, actor=OWNER)
+    provider.grant(exact, MEMBER, LEVEL_EDIT, actor=OWNER)
+    first = provider.shared_with_me(MEMBER, after=None, limit=1)
+    found = list(first.items)
+    if first.next_cursor is not None:
+        assert first.items == [] and first.next_cursor == variant.id
+        rest = provider.shared_with_me(MEMBER, after=first.next_cursor, limit=1)
+        found.extend(rest.items)
+        assert rest.next_cursor is None
+    assert found == [exact.id]
+    assert provider.shared_with_me(MEMBER, after=None, limit=2).items == [exact.id]
+    with provider._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlPreference),
+            [
+                {"user_id": MEMBER, "key": seen_key(target.id), "value": "seen"}
+                for target in (variant, exact)
+            ],
+        )
+    for target in (variant, exact):
+        provider.on_project_deleted(target)
+        with provider._session("verify_share_cleanup_preference") as session:
+            preference = session.get(
+                SqlPreference, (current_workspace_id(), MEMBER, seen_key(target.id))
+            )
+            assert (preference is not None) is (target is variant)
+
 
 def test_session_levels_follow_the_session_project(
     db_uri: str, provider: SqlProjectShareProvider, make_project: Any
@@ -206,6 +237,47 @@ def test_session_levels_follow_the_session_project(
     assert provider.session_levels(EDITOR, sessions) == {in_project: LEVEL_EDIT}
     assert provider.session_levels(VIEWER, sessions) == {in_project: LEVEL_READ}
     assert provider.session_levels("stranger@example.com", sessions) == {}
+
+
+@pytest.mark.parametrize("user", [MEMBER, "mémber@example.test", "Member@example.test", VIEWER])
+def test_share_identity_is_exact_for_project_and_session_access(
+    db_uri: str, provider: SqlProjectShareProvider, make_project: Any, user: str, subtests: Any
+) -> None:
+    """A real-dialect security grid catches collation-based access and cross-user mutation."""
+    project = make_project()
+    provider.grant(project, MEMBER, LEVEL_MANAGE, actor=OWNER)
+    conversation = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project.id)
+    expected = LEVEL_MANAGE if user == MEMBER else None
+    shared = {project.id: expected} if expected is not None else {}
+    sessions = {conversation.id: LEVEL_EDIT} if expected is not None else {}
+    for scope, actual, wanted in [
+        ("level", provider.level(project, user), expected),
+        ("cleanup", provider.cleanup_level(project, user), expected),
+        ("levels", provider.levels([project.id], user), shared),
+        ("shared", provider.shared_with_me(user, after=None, limit=1).items, list(shared)),
+        ("sessions", provider.session_levels(user, [conversation.id]), sessions),
+    ]:
+        with subtests.test(scope=scope):
+            assert actual == wanted
+    if expected is None:
+        with subtests.test(scope="manager-authorization"):
+            _refused(ErrorCode.FORBIDDEN, provider.grant, project, EDITOR, LEVEL_READ, actor=user)
+        provider.revoke(project, EDITOR, actor=OWNER)
+        if provider._engine.dialect.name == "mysql" and user != VIEWER:
+            with subtests.test(scope="colliding-grant-target"):
+                _refused(
+                    ErrorCode.CONFLICT, provider.grant, project, user, LEVEL_READ, actor=OWNER
+                )
+    key = seen_key(project.id)
+    with provider._engine.begin() as connection:
+        connection.execute(sa.insert(SqlPreference).values(user_id=MEMBER, key=key, value="seen"))
+    provider.revoke(project, user, actor=user)
+    with subtests.test(scope="revoke-share-target"):
+        assert provider.level(project, MEMBER) == (None if user == MEMBER else LEVEL_MANAGE)
+    with provider._session("verify_seen_preference") as session:
+        preference = session.get(SqlPreference, (current_workspace_id(), MEMBER, key))
+        with subtests.test(scope="revoke-preference-target"):
+            assert (preference is None) is (user == MEMBER)
 
 
 def test_the_owners_manage_is_not_a_grant(
