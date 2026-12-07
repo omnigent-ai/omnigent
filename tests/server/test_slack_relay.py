@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from types import SimpleNamespace
 
@@ -274,6 +275,41 @@ def test_reply_formatting() -> None:
     assert len(delivery_id("b", "1.2")) == 32 and delivery_id("b", "1.2") != delivery_id(
         "b", "1.3"
     )
+
+
+# A live ping as Slack resolves it: a special-mention token, or a bare broadcast word.
+_LIVE_PING = re.compile(r"<!|(?<![\w@])@(?:channel|here|everyone)\b", re.IGNORECASE)
+
+
+@pytest.mark.parametrize(
+    "ping",
+    [
+        "<!channel>",
+        "<!here>",
+        "<!everyone>",
+        "<!here|here>",
+        "<!subteam^S0ZZ1|@eng-team>",
+        "@channel",
+        "@Here",
+        "@everyone",
+    ],
+)
+def test_the_bot_never_pings_a_whole_channel_or_group(ping: str) -> None:
+    """Replies and Lead posts share this renderer, so neither can notify a channel as the bot."""
+    project = SimpleNamespace(id="0f3c", name="Payments Web")
+    text = render_reply(
+        f"Heads up {ping}: <@U0ZZ1> see [the build](https://factory.example.com/b/42), "
+        "or mail ops@here.example.com.",
+        project=project,
+        base_url="https://factory.example.com/",
+        reply_id="abc",
+        mention_user=None,
+    )
+    body = text.splitlines()[0]
+    assert not _LIVE_PING.search(body), body
+    assert "@\u2060" in body  # the name still reads as written
+    assert "<@U0ZZ1>" in body and "<https://factory.example.com/b/42|the build>" in body
+    assert "ops@here.example.com" in body
 
 
 def test_channel_links_parse_with_or_without_a_workspace_id() -> None:

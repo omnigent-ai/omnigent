@@ -630,6 +630,39 @@ async def test_only_the_lead_posts_in_its_linked_channel_and_replies_reach_a_res
     assert inbox.targets[-1] == responders.started[1] and "LEAD_POST" not in inbox.turns[-1][1]
 
 
+async def test_neither_a_reply_nor_a_lead_post_pings_the_channel(
+    multi_user_app, multi_user_client, db_uri
+):
+    """What the watcher leases to post as the bot carries no live broadcast mention."""
+    client = multi_user_client
+    project = await _project(client, ALICE, "zz-slack-no-broadcast (throwaway)")
+    base = f"/v1/projects/{project['id']}/slack"
+    assert (await client.put(base, json=LINK, headers=_as_user(ALICE))).status_code == 200
+    binding = multi_user_app.state.project_slack_store.set_state(
+        project["id"], "active", actor_user_id=ALICE
+    )
+    SlackRelayStore(db_uri).commit(
+        binding.id,
+        delivered=[SlackEvent(THREAD, THREAD, "UZZANN", "Ann", "hi", "", True)],
+        skipped=[],
+        cursor=None,
+    )
+    lead = _lead_headers(db_uri, project, ALICE)
+    message = "<!channel> <!here> @everyone <!subteam^S0ZZ1|@eng>: build 42 is green."
+    reply = {"thread": THREAD, "message": message}
+    assert (await client.post(f"{base}/replies", json=reply, headers=lead)).status_code == 201
+    post = {"channel": "C0ZZTEST1", "message": message}
+    assert (await client.post(f"{base}/posts", json=post, headers=lead)).status_code == 201
+
+    relay = f"/v1/slack-relay/{binding.id}"
+    watcher = _as_user(ALICE)
+    [leased_reply] = (await client.get(f"{relay}/replies", headers=watcher)).json()["replies"]
+    [leased_post] = (await client.get(f"{relay}/posts", headers=watcher)).json()["posts"]
+    for text in (leased_reply["text"], leased_post["text"]):
+        assert "<!" not in text and "@everyone" not in text, text
+        assert text.startswith("@\u2060channel @\u2060here @\u2060everyone @\u2060eng: build 42")
+
+
 async def test_clients_cannot_make_a_session_a_slack_responder(
     multi_user_app, multi_user_client, db_uri
 ):

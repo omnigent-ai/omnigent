@@ -65,6 +65,12 @@ SLACK_REPLY_MAX_CHARS = 2400
 _TEXT_MAX_CHARS = 4000
 _MARKDOWN_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
 _BOLD = re.compile(r"\*\*([^*\n]+)\*\*")
+# A special mention such as <!here>, <!channel>, <!everyone> or <!subteam^S01|@eng>.
+_SPECIAL_MENTION = re.compile(r"<!([^<>\n]*)>")
+# The same pings as bare words, which Slack also resolves when it parses names.
+_BROADCAST_WORD = re.compile(r"(?<![\w@])@(channel|here|everyone)\b", re.IGNORECASE)
+# Put after the "@", the name reads the same but pings no one.
+_WORD_JOINER = "\u2060"
 _TS = r"^\d{6,12}(?:\.\d{1,8})?$"
 _USER_MENTION = re.compile(r"<@([UW][A-Z0-9]{2,30})(?:\|[^<>\r\n]+)?>")
 # The managed bot refuses posts that name tools.
@@ -167,9 +173,24 @@ def mentions_bot(text: str, bot_user_id: str) -> bool:
     return any(match[1] == bot_user_id for match in _USER_MENTION.finditer(text))
 
 
+def _unpinged(match: re.Match[str]) -> str:
+    """A special mention's readable name, without its ping; a date token's fallback text."""
+    name, _, label = match.group(1).partition("|")
+    keyword = name.split("^", 1)[0]
+    if keyword == "date":
+        return label
+    return f"@{_WORD_JOINER}{(label or keyword).lstrip('@')}"
+
+
 def slack_text(markdown: str) -> str:
-    """Markdown links and bold as Slack mrkdwn, so links stay clickable."""
-    text = _MARKDOWN_LINK.sub(lambda match: f"<{match.group(2)}|{match.group(1)}>", markdown)
+    """Markdown links and bold as Slack mrkdwn, so links stay clickable.
+
+    The bot never pings a whole channel or group: @channel, @here, @everyone and group
+    mentions keep their names but lose their ping. Mentions of one person are unchanged.
+    """
+    text = _SPECIAL_MENTION.sub(_unpinged, markdown)
+    text = _BROADCAST_WORD.sub(lambda match: f"@{_WORD_JOINER}{match.group(1)}", text)
+    text = _MARKDOWN_LINK.sub(lambda match: f"<{match.group(2)}|{match.group(1)}>", text)
     return _BOLD.sub(r"*\1*", text)
 
 
