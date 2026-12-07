@@ -1,4 +1,5 @@
-import type { InfiniteData } from "@tanstack/react-query";
+import type { InfiniteData, QueryClient } from "@tanstack/react-query";
+import { factoryKeys } from "@/lib/factoryApi";
 import type { Page, TicketEvent } from "@/lib/factoryApi";
 
 export type ActivityPage = Page<TicketEvent> & {
@@ -7,6 +8,33 @@ export type ActivityPage = Page<TicketEvent> & {
 };
 export type ActivityData = InfiniteData<ActivityPage, string | null>;
 const CATCH_UP_READS = 4;
+
+/** A new import lifetime replaces every history page and cancels stale in-flight reads. */
+export function resetTicketActivityCache(client: QueryClient, projectId: string, ticketId: string) {
+  const key = factoryKeys.ticket(projectId, ticketId);
+  const reset = client.resetQueries({
+    queryKey: key,
+    predicate: (query) =>
+      query.queryKey.length > key.length && query.queryKey[key.length] !== "incarnation",
+  });
+  // Keep the panel mounted while refreshing its details, so its watch remains subscribed.
+  void client.invalidateQueries({ queryKey: key, exact: true });
+  return reset;
+}
+
+/** Keep lifetime evidence with the query cache so remounting the same ticket reuses its pages. */
+export function observeTicketIncarnation(
+  client: QueryClient,
+  projectId: string,
+  ticketId: string,
+  incarnation: string,
+): boolean {
+  const key = [...factoryKeys.ticket(projectId, ticketId), "incarnation"];
+  if (client.getQueryData<string>(key) === incarnation) return false;
+  client.setQueryData(key, incarnation);
+  void resetTicketActivityCache(client, projectId, ticketId);
+  return true;
+}
 
 /** Reuse immutable history pages, and append only a bounded batch of newer events. */
 export async function readActivityPage({

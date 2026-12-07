@@ -1,7 +1,7 @@
 """Authorized ticket watermarks on the Factory browser updates socket.
 
 Local writes wake a socket promptly. Its normal rescan also sees writes from other
-replicas, using bounded primary-key reads without loading activity or ticket text.
+replicas, using bounded primary-key reads. Creation metadata distinguishes imported lifetimes.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ class SocketTickets:
         self._workspace = current_workspace_id()
         self._loop = asyncio.get_running_loop()
         self._wake = asyncio.Event()
-        self._watched: dict[tuple[str, str], int | None] = {}
+        self._watched: dict[tuple[str, str], tuple[int, str | None] | None] = {}
         self._closed = False
         self._unsubscribe = runtime.on_ticket_events(self._written)
 
@@ -58,7 +58,7 @@ class SocketTickets:
         if "tickets" not in message:
             return False
         tickets = message.get("tickets", [])
-        watched: dict[tuple[str, str], int | None] = {}
+        watched: dict[tuple[str, str], tuple[int, str | None] | None] = {}
         if isinstance(tickets, list):
             for ticket in tickets:
                 if not isinstance(ticket, dict):
@@ -81,23 +81,37 @@ class SocketTickets:
             projects[project_id].append(ticket_id)
         for project_id, ticket_ids in projects.items():
             try:
-                positions = await asyncio.to_thread(self._read_positions, project_id, ticket_ids)
+                positions = await asyncio.to_thread(self._read_watermarks, project_id, ticket_ids)
             except Exception:
                 _logger.warning("Ticket activity read failed; retrying next scan", exc_info=True)
                 continue
             for ticket_id in ticket_ids:
                 key = (project_id, ticket_id)
                 previous = self._watched[key]
-                position = positions.get(ticket_id)
+                watermark = positions.get(ticket_id)
                 frame: dict[str, Any] = {"project_id": project_id, "ticket_id": ticket_id}
-                if position is None:
+                if watermark is None:
                     yield {"type": "ticket_removed", **frame}
                     del self._watched[key]
-                elif snapshot or previous is None or position > previous:
-                    yield {"type": "ticket_activity", **frame, "position": position}
-                    self._watched[key] = position
+                else:
+                    position, incarnation = watermark
+                    if (
+                        snapshot
+                        or previous is None
+                        or incarnation != previous[1]
+                        or position > previous[0]
+                    ):
+                        yield {
+                            "type": "ticket_activity",
+                            **frame,
+                            "position": position,
+                            **({"incarnation": incarnation} if incarnation is not None else {}),
+                        }
+                        self._watched[key] = watermark
 
-    def _read_positions(self, project_id: str, ticket_ids: list[str]) -> dict[str, int]:
+    def _read_watermarks(
+        self, project_id: str, ticket_ids: list[str]
+    ) -> dict[str, tuple[int, str | None]]:
         # Recheck even on idle ticks, so revocation does not wait for a write.
         try:
             project_access(self._runtime, project_id, self._user_id)
@@ -105,7 +119,7 @@ class SocketTickets:
             if error.code != ErrorCode.NOT_FOUND:
                 raise
             return {}
-        return self._runtime.tickets.newest_positions(project_id, ticket_ids)
+        return self._runtime.tickets.activity_watermarks(project_id, ticket_ids)
 
     async def wait(self) -> None:
         await self._wake.wait()

@@ -50,6 +50,7 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
+    EnvelopeCipherUnavailableError,
     EnvelopeDecodeError,
     EnvelopedJSON,
     EnvelopedText,
@@ -978,6 +979,68 @@ class SqlAlchemyProjectTicketStore:
                 )
             )
             return {ticket_id: position - 1 for ticket_id, position in rows}
+
+    def activity_watermarks(
+        self, project_id: str, ticket_ids: Sequence[str]
+    ) -> dict[str, tuple[int, str | None]]:
+        """Read counters and import lifetimes together through bounded primary-key joins."""
+        if len(ticket_ids) > EVENT_PAGE_MAX:
+            raise ValueError("Too many watched tickets")
+        project = parse_id(project_id)
+        ids = [parsed for value in ticket_ids if (parsed := parse_id(value)) is not None]
+        if project is None or not ids:
+            return {}
+        ticket, event = SqlProjectTicket, SqlProjectTicketEvent
+        query = (
+            select(ticket.id, ticket.next_event_position, type_coerce(event.payload, LargeBinary))
+            .outerjoin(
+                event,
+                (event.workspace_id == ticket.workspace_id)
+                & (event.project_id == ticket.project_id)
+                & (event.ticket_id == ticket.id)
+                & (event.id == ticket.id),
+            )
+            .prefix_with(
+                f"/*+ MAX_EXECUTION_TIME({ACTIVITY_COUNTER_MAX_EXECUTION_MS}) */", dialect="mysql"
+            )
+            .prefix_with(
+                "/* queryName=omnigent.factory.ticket_store.watch_ticket_activity */",
+                dialect="mysql",
+            )
+            .with_hint(ticket, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+            .where(
+                ticket.workspace_id == current_workspace_id(),
+                ticket.project_id == project,
+                ticket.id.in_(ids),
+            )
+            .limit(len(ids))
+        )
+        with self._session("watch_ticket_activity") as session:
+            rows = list(session.execute(query))
+            stored_payloads = [stored for _, _, stored in rows if stored is not None]
+            try:
+                decoded = open_json_envelope_page(
+                    current_workspace_id(),
+                    stored_payloads,
+                    max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+                    domain=FACTORY_ENVELOPE_DOMAIN,
+                )
+            except EnvelopeCipherUnavailableError:
+                decoded = [None] * len(stored_payloads)
+            payloads = iter(decoded)
+            result = {}
+            for ticket_id, position, stored in rows:
+                incarnation = None
+                if stored is not None:
+                    payload = next(payloads)
+                    if isinstance(payload, dict):
+                        incarnation = creation_incarnation(payload)
+                    elif payload is not None:
+                        record_unreadable_row(
+                            event, (current_workspace_id(), project, ticket_id, ticket_id)
+                        )
+                result[ticket_id] = (position - 1, incarnation)
+            return result
 
     def get_ticket_with_context(
         self,

@@ -149,7 +149,7 @@ def test_ticket_queries_pin_their_range_and_batch_indexes(db_uri: str) -> None:
         )
     query(partial(store.list_tickets_with_roles, project), created | identities)
     query(partial(store.get_ticket_with_context, project, ticket.id), identities | event_kind)
-    query(partial(store.newest_positions, project, [item.id for item in tickets]), primary)
+    query(partial(store.activity_watermarks, project, [item.id for item in tickets]), primary)
     assert query(partial(store.stage_counts, project, ["open"], cap=5), stage_index) == {"open": 2}
     for reverse in (False, True):
         first = query(

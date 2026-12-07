@@ -2,11 +2,13 @@ import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { factoryKeys } from "@/lib/factoryApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { observeTicketIncarnation } from "./ticketActivityPages";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 
 interface PushState {
   key: string;
   position: number | null;
+  incarnation: string | null;
   live: boolean;
   removed: boolean;
 }
@@ -18,11 +20,19 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
   const [state, setState] = useState<PushState>({
     key,
     position: null,
+    incarnation: null,
     live: false,
     removed: false,
   });
   useEffect(() => {
-    setState({ key: `${projectId}:${ticketId}`, position: null, live: false, removed: false });
+    setState({
+      key: `${projectId}:${ticketId}`,
+      position: null,
+      incarnation: null,
+      live: false,
+      removed: false,
+    });
+    let incarnation: string | null = null;
     if (!enabled) return;
     const stopStatus = factoryUpdatesSocket.subscribeStatus(() => {
       if (!factoryUpdatesSocket.isConnected()) setState((current) => ({ ...current, live: false }));
@@ -40,11 +50,28 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
           if (frame.type === "ticket_removed") {
             // Activity can be mounted without the ticket panel.
             client.removeQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
-            setState((current) => ({ ...current, live: false, removed: true }));
-          } else if (Number.isSafeInteger(frame.position) && frame.position >= 0) {
+            incarnation = null;
             setState((current) => ({
               ...current,
-              position: Math.max(current.position ?? -1, frame.position),
+              position: null,
+              incarnation: null,
+              live: false,
+              removed: true,
+            }));
+          } else if (Number.isSafeInteger(frame.position) && frame.position >= 0) {
+            const nextIncarnation =
+              typeof frame.incarnation === "string" ? frame.incarnation : incarnation;
+            const replaced = nextIncarnation !== incarnation;
+            if (replaced && typeof frame.incarnation === "string") {
+              observeTicketIncarnation(client, projectId, ticketId, frame.incarnation);
+            }
+            incarnation = nextIncarnation;
+            setState((current) => ({
+              ...current,
+              position: replaced
+                ? frame.position
+                : Math.max(current.position ?? -1, frame.position),
+              incarnation: nextIncarnation,
               live: true,
               removed: false,
             }));
@@ -57,5 +84,7 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
       stopStatus();
     };
   }, [projectId, ticketId, enabled, client]);
-  return state.key === key ? state : { key, position: null, live: false, removed: false };
+  return state.key === key
+    ? state
+    : { key, position: null, incarnation: null, live: false, removed: false };
 }

@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
+import { QueryClient } from "@tanstack/react-query";
+import { factoryKeys } from "@/lib/factoryApi";
 import type { TicketEvent } from "@/lib/factoryApi";
-import { readActivityPage, type ActivityData } from "./ticketActivityPages";
+import {
+  readActivityPage,
+  observeTicketIncarnation,
+  type ActivityData,
+} from "./ticketActivityPages";
 
 function event(position: number): TicketEvent {
   return {
@@ -186,4 +192,47 @@ describe("incremental ticket activity", () => {
     expect(readPage).toHaveBeenLastCalledWith(null);
     expect(complete.data.map((item) => item.position)).toEqual([10, 9, 8, 7, 6, 5, 4]);
   });
+});
+
+// A lifetime change must discard every old page, even when a forward read has no newer rows.
+it.each([0, 5])("replaces cached history after a replacement at position %s", async (position) => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const key = [...factoryKeys.ticket("project", "ticket"), "events", true];
+  client.setQueryData(factoryKeys.ticket("project", "ticket"), { title: "Original" });
+  observeTicketIncarnation(client, "project", "ticket", "original");
+  client.setQueryData<ActivityData>(key, cache());
+  expect(observeTicketIncarnation(client, "project", "ticket", "original")).toBe(false);
+  expect(client.getQueryData<ActivityData>(key)).toEqual(cache());
+  let resolveOld!: (data: ActivityData) => void;
+  const oldResponse = new Promise<ActivityData>((resolve) => {
+    resolveOld = resolve;
+  });
+  const inFlight = client
+    .fetchQuery<ActivityData>({ queryKey: key, queryFn: () => oldResponse })
+    .catch(() => undefined);
+  expect(observeTicketIncarnation(client, "project", "ticket", "replacement")).toBe(true);
+  expect(client.getQueryData(factoryKeys.ticket("project", "ticket"))).toEqual({
+    title: "Original",
+  });
+  const replacement = [event(position), ...(position === 0 ? [] : [event(0)])].map((item) => ({
+    ...item,
+    id: `replacement-${item.position}`,
+    payload: { text: "Only replacement history" },
+  }));
+  const fresh = await readActivityPage({
+    cached: client.getQueryData<ActivityData>(key),
+    pageParam: null,
+    loadsOlder: true,
+    readPage: async () => ({ data: replacement, next_cursor: null }),
+    readAfter: async () => ({ data: [], next_cursor: null }),
+  });
+  client.setQueryData<ActivityData>(key, { pages: [fresh], pageParams: [null] });
+  resolveOld(cache());
+  await inFlight;
+  expect(observeTicketIncarnation(client, "project", "ticket", "replacement")).toBe(false);
+  expect(client.getQueryData<ActivityData>(key)).toEqual({
+    pages: [{ data: replacement, next_cursor: null }],
+    pageParams: [null],
+  });
+  client.clear();
 });

@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from pydantic import ValidationError
 
 from omnigent.db.db_models import (
     SqlPreference,
@@ -1531,5 +1532,141 @@ async def test_unsent_watch_frames_are_retried(service: Any, removed: bool) -> N
         retry = [frame async for frame in watcher.frames()]
         assert retry == [expected]
         assert [frame async for frame in watcher.frames()] == []
+    finally:
+        watcher.close()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("provider", ""),
+        ("provider", 12),
+        ("provider", "a" * 33),
+        ("provider", "kelvinK"),
+        ("provider", "git.lab"),
+        ("host", "https://gitlab.example.com"),
+        ("host", "user@example.com"),
+        ("host", "example.com/path"),
+        ("host", "127.0.0.1"),
+        ("host", "example.com:0"),
+        ("host", "example.com:65536"),
+        ("host", "a" * 64 + ".example.com"),
+        ("host", "example..com"),
+        ("host", "K.example.com"),
+        ("project", "a/../b"),
+        ("project", "a//b"),
+        ("project", "group/repository/"),
+        ("project", " group"),
+        ("project", "é" * 129),
+        ("project", "a\x00b"),
+        ("item", "a/b"),
+        ("item", "é" * 65),
+        ("item", None),
+        ("unexpected", "value"),
+    ],
+)
+def test_external_reference_validation_model(field: str, value: Any) -> None:
+    """Identity syntax and byte limits belong at the pure model boundary."""
+    with pytest.raises(ValidationError):
+        ExternalRef.model_validate({**REFERENCE, field: value})
+
+
+@pytest.mark.parametrize(
+    "changes,status",
+    [
+        ({"provider": "a" * 32}, 200),
+        ({"host": ".".join(["a" * 63] * 3 + ["b" * 61]) + ":65535"}, 200),
+        (
+            {
+                "project": "\\" * 256,
+                "item": "\\" * 128,
+                "host": ".".join(["a" * 63] * 3 + ["b" * 61]),
+            },
+            422,
+        ),
+    ],
+)
+def test_external_reference_model_byte_boundaries(changes: dict[str, str], status: int) -> None:
+    """Canonical escaping and ASCII maxima need no HTTP or database setup."""
+    reference = {**REFERENCE, **changes}
+    if status == 422:
+        with pytest.raises(ValidationError):
+            ExternalRef.model_validate(reference)
+    else:
+        assert ExternalRef.model_validate(reference).model_dump() == reference
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replacement_position,damaged_neighbor",
+    [(0, False), (2, False), (0, True)],
+    ids=["lower", "equal", "damaged-neighbor"],
+)
+async def test_external_reference_watch_resets_a_replacement(
+    service: Any,
+    replacement_position: int,
+    damaged_neighbor: bool,
+) -> None:
+    """A real watch must see a replacement even when its missed deletion resets the counter."""
+    from omnigent.factory.ticket_updates import SocketTickets
+
+    factory, caller = service
+    first = tickets.create_ticket(factory, caller, title="Original import", external_ref=REFERENCE)
+    for number in range(2):
+        tickets.comment_on_ticket(factory, caller, first["id"], text=f"Old history {number}")
+    watcher = SocketTickets(factory, ALICE)
+    try:
+        watcher.watch({"tickets": [{"project_id": caller.project.id, "ticket_id": first["id"]}]})
+        original = [frame async for frame in watcher.frames(snapshot=True)]
+        assert original[0]["position"] == 2
+        while factory.tickets.delete_project_ticket_batch(caller.project.id)["remaining"]:
+            pass
+        replacement = tickets.create_ticket(
+            factory, caller, title="Replacement import", external_ref=REFERENCE
+        )
+        for number in range(replacement_position):
+            tickets.comment_on_ticket(
+                factory, caller, replacement["id"], text=f"New history {number}"
+            )
+        assert replacement["id"] == first["id"]
+        frames = [frame async for frame in watcher.frames()]
+        assert len(frames) == 1
+        assert frames[0]["type"] == "ticket_activity"
+        assert frames[0]["position"] == replacement_position
+        assert frames[0]["incarnation"] != original[0].get("incarnation")
+        assert [frame async for frame in watcher.frames()] == []
+        # Reconnecting emits the same lifetime so the client need not guess from counters.
+        watcher.watch({"tickets": [{"project_id": caller.project.id, "ticket_id": first["id"]}]})
+        assert [frame async for frame in watcher.frames(snapshot=True)] == frames
+        if damaged_neighbor:
+            neighbor = tickets.create_ticket(factory, caller, title="Ordinary neighbor")
+            watcher.watch(
+                {
+                    "tickets": [
+                        {"project_id": caller.project.id, "ticket_id": value}
+                        for value in (first["id"], neighbor["id"])
+                    ]
+                }
+            )
+            _ = [frame async for frame in watcher.frames(snapshot=True)]
+            with factory.tickets._session_immediate("damage_watched_creation") as session:
+                session.execute(
+                    sa.update(SqlProjectTicketEvent)
+                    .where(
+                        SqlProjectTicketEvent.workspace_id == current_workspace_id(),
+                        SqlProjectTicketEvent.project_id == caller.project.id,
+                        SqlProjectTicketEvent.ticket_id == first["id"],
+                        SqlProjectTicketEvent.id == first["id"],
+                    )
+                    .values(
+                        payload=sa.type_coerce(sa.literal(b"damaged envelope"), sa.LargeBinary)
+                    )
+                )
+            tickets.comment_on_ticket(factory, caller, neighbor["id"], text="Still delivered")
+            updates = [frame async for frame in watcher.frames()]
+            assert any(
+                frame["ticket_id"] == neighbor["id"] and frame["position"] == 1
+                for frame in updates
+            )
     finally:
         watcher.close()

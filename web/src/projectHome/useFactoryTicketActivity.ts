@@ -60,7 +60,7 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
       return;
     }
     if (isFetching) return;
-    const attempt = JSON.stringify([projectId, ticketId, push.position, latest]);
+    const attempt = JSON.stringify([projectId, ticketId, push.incarnation, push.position, latest]);
     if (catchUpAttempt.current === attempt) return;
     const timer = setTimeout(() => {
       catchUpAttempt.current = attempt;
@@ -73,6 +73,7 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
     ticketId,
     push.live,
     push.position,
+    push.incarnation,
     push.removed,
     latest,
     isFetching,
@@ -99,11 +100,23 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
         ),
       -1,
     ) ?? -1;
-  const seenNewest = useRef<{ ticketId: string; position: number } | null>(null);
+  const seenNewest = useRef<{
+    ticketId: string;
+    incarnation: string | null;
+    position: number;
+  } | null>(null);
   useEffect(() => {
     if (latest < 0 || push.removed) return;
-    const previous = seenNewest.current?.ticketId === ticketId ? seenNewest.current : null;
-    seenNewest.current = { ticketId, position: Math.max(latest, previous?.position ?? -1) };
+    const previous =
+      seenNewest.current?.ticketId === ticketId &&
+      seenNewest.current.incarnation === push.incarnation
+        ? seenNewest.current
+        : null;
+    seenNewest.current = {
+      ticketId,
+      incarnation: push.incarnation,
+      position: Math.max(latest, previous?.position ?? -1),
+    };
     if (previous !== null && latestOutput > previous.position) {
       for (const listingKey of [
         factoryKeys.ticketPullRequests(projectId, ticketId),
@@ -113,7 +126,7 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
         void client.invalidateQueries({ queryKey: listingKey, exact: true });
       }
     }
-  }, [latest, latestOutput, client, projectId, ticketId, push.removed]);
+  }, [latest, latestOutput, client, projectId, ticketId, push.removed, push.incarnation]);
   const pages = query.data?.pages;
   const events = useMemo(() => {
     if (push.removed) return [];
