@@ -468,13 +468,12 @@ function useMarkSeen(
   currentIncarnation.current = incarnation;
   useEffect(() => {
     if (lastPosition === undefined) return;
-    let active = true;
     const laneKey = [...factoryKeys.board(projectId), "lane"];
     markTicketSeen(projectId, ticketId, lastPosition, incarnation)
       .then(async ({ seen_position }) => {
         if (seen_position === null || currentIncarnation.current !== incarnation) return;
-        if (incarnation !== undefined && !active) {
-          // Read back authoritative state instead of applying a previous import's reply.
+        if (incarnation !== undefined) {
+          // Lane rows lack incarnation evidence, so read back authoritative state.
           await queryClient.invalidateQueries({ queryKey: laneKey });
           return;
         }
@@ -532,8 +531,5 @@ function useMarkSeen(
       })
       // A read marker that doesn't stick leaves the dot; the ticket still reads fine.
       .catch(() => undefined);
-    return () => {
-      active = false;
-    };
   }, [projectId, ticketId, lastPosition, incarnation, queryClient]);
 }

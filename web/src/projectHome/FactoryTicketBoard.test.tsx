@@ -3259,6 +3259,40 @@ describe("Factory ticket board levels", () => {
       }),
     );
     await waitFor(() => expect(ackPosition).toBe(1));
+    // A was read before deletion, but its accepted response arrives after B's unread lane.
+    serverSeen = 1;
+    const finishOldAck = finishAck;
+    serverIncarnation = "replacement-import";
+    serverSeen = null;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: [...factoryKeys.board(PROJECT_ID), "lane"] });
+    });
+    expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
+      "Unread",
+    );
+    await act(async () => finishOldAck([200, { ticket_id: TICKET_ID, seen_position: 1 }]));
+    expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
+      "Unread",
+    );
+    // Only now does B's watch arrive; reading B still works when its reply follows close.
+    ackPosition = undefined;
+    act(() =>
+      emitFrame({
+        type: "ticket_activity",
+        project_id: PROJECT_ID,
+        ticket_id: TICKET_ID,
+        position: 1,
+        incarnation: "replacement-import",
+      }),
+    );
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "POST",
+        path: `${ticketPath}/seen?incarnation=replacement-import`,
+        body: { position: 1 },
+      }),
+    );
+    await waitFor(() => expect(ackPosition).toBe(1));
     // An accepted import read still clears the dot if its reply arrives after panel close.
     fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
     serverSeen = 1;
@@ -3268,8 +3302,8 @@ describe("Factory ticket board levels", () => {
         within(lane).getByRole("link", { name: /Fix the login redirect/ }),
       ).not.toHaveTextContent("Unread"),
     );
-    // Reopen cached A before B's watch response: retained history must still acknowledge A.
-    serverIncarnation = "replacement-import";
+    // Reopen cached B before C's watch response: retained history must still acknowledge B.
+    serverIncarnation = "next-import";
     serverSeen = null;
     replacementPosition = 0;
     const beforeReopen = recorded.length;
@@ -3286,7 +3320,7 @@ describe("Factory ticket board levels", () => {
     await waitFor(() =>
       expect(recorded.slice(beforeReopen)).toContainEqual({
         method: "POST",
-        path: `${ticketPath}/seen?incarnation=shown-import`,
+        path: `${ticketPath}/seen?incarnation=replacement-import`,
         body: { position: 1 },
       }),
     );
