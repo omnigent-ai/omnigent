@@ -78,6 +78,7 @@ NATIVE_PANE_TERMINAL_NAMES: frozenset[str] = frozenset(
         "goose",
         "hermes",
         "kiro",
+        "prime",
         "qwen",
         "pi",
         "antigravity",

@@ -9329,6 +9329,7 @@ def create_runner_app(
         _ensure_session_registered=_ensure_session_registered,
         _goose_terminal_ensure_locks=_goose_terminal_ensure_locks,
         _hermes_terminal_ensure_locks=_hermes_terminal_ensure_locks,
+        _prime_terminal_ensure_locks=_prime_terminal_ensure_locks,
         _kimi_terminal_ensure_locks=_kimi_terminal_ensure_locks,
         _kiro_terminal_ensure_locks=_kiro_terminal_ensure_locks,
         _native_pane_names=_native_pane_names,
