@@ -24,6 +24,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
@@ -185,6 +186,20 @@ function FactoryProjectHome({
   // Each newly selected ticket starts restored, including browser-history navigation.
   if (expansion.ticketId !== ticketId) setExpansion({ ticketId, expanded: false });
   const expanded = expansion.ticketId === ticketId && expansion.expanded;
+  const splitRef = useRef<HTMLDivElement>(null);
+  const resize = useResizablePanel(
+    ticketId !== null && !expanded && !phone,
+    40,
+    360,
+    "factoryTicketPanelWidthPx",
+    {
+      containerRef: splitRef,
+      minSiblingWidthPx: 320,
+      maxWidthPx: 960,
+      defaultWidthPx: 448,
+      label: "Resize ticket panel",
+    },
+  );
   const composerOpen = Boolean(composer);
   const filesOpen = searchParams.get("view") === "files" && ticketId === null && !composerOpen;
   const summaryOpen =
@@ -340,7 +355,7 @@ function FactoryProjectHome({
   const level = settings.data.permission_level;
   // Ticket and composer navigation temporarily covers Files, preserving its folder URL.
   return (
-    <div className="flex min-h-0 min-w-0 flex-1">
+    <div ref={splitRef} className="flex min-h-0 min-w-0 flex-1">
       <div
         ref={boardRef}
         hidden={!mainAreaVisible}
@@ -453,11 +468,18 @@ function FactoryProjectHome({
           aria-label="Ticket"
           data-escape-owner=""
           className={cn(
-            "flex min-h-0 min-w-0 flex-col",
+            "relative flex min-h-0 min-w-0 flex-col",
             phone ? "w-full flex-1" : "pt-1 pr-4 pb-4 pl-4",
-            !phone && (expanded ? "flex-1" : "w-[28rem] max-w-[45vw] shrink-0 pl-0"),
+            !phone && (expanded ? "flex-1" : "shrink-0 pl-0"),
           )}
+          style={!phone && !expanded ? { width: resize.panelWidth } : undefined}
         >
+          {!phone && !expanded && (
+            <div
+              {...resize.handleProps}
+              className="absolute inset-y-0 -left-1 z-20 w-2 touch-none cursor-col-resize rounded hover:bg-primary/15 focus-visible:bg-primary/15 focus-visible:outline-2 focus-visible:outline-ring"
+            />
+          )}
           {chatSessionId !== null && (
             <ProjectSessionPanel
               key={chatSessionId}
