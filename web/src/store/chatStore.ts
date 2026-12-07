@@ -1195,6 +1195,8 @@ export interface SideChatComposerDraft {
   /** Focus the input once it accepts text; set by a `+` that opened the tab,
    *  consumed by the composer. */
   autoFocus?: boolean;
+  /** The session whose page `autoFocus` is for; other pages don't wait on it. */
+  autoFocusFor?: string;
   quotes?: ReplyQuote[];
   text: string;
   files: File[];
@@ -1311,8 +1313,8 @@ export interface ChatActions {
     childSessionId: string,
     mutate: (current: SideChatComposerDraft) => SideChatComposerDraft,
   ) => void;
-  /** Ask a side chat's composer to take focus once it accepts text. */
-  requestSideChatFocus: (childSessionId: string) => void;
+  /** Ask a side chat's composer to take focus once it accepts text, on `parentId`'s page. */
+  requestSideChatFocus: (childSessionId: string, parentId?: string) => void;
   /** Drop a side chat's unsent composer state (sent, or the tab was closed). */
   clearSideChatComposer: (childSessionId: string) => void;
   /**
@@ -2743,10 +2745,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       },
     }));
   },
-  requestSideChatFocus: (childSessionId) => {
-    useChatStore
-      .getState()
-      .updateSideChatComposer(childSessionId, (current) => ({ ...current, autoFocus: true }));
+  requestSideChatFocus: (childSessionId, parentId) => {
+    useChatStore.getState().updateSideChatComposer(childSessionId, (current) => ({
+      ...current,
+      autoFocus: true,
+      autoFocusFor: parentId,
+    }));
   },
   clearSideChatComposer: (childSessionId) => {
     useChatStore.setState((s) => {

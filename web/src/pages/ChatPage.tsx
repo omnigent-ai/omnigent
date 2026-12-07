@@ -446,11 +446,13 @@ function truncateTitle(raw: string, max = 60): string {
   return slice.slice(0, cut).join("").trimEnd() + "…";
 }
 
-/** Whether a side chat has the focus or is opening to take it, as one opened with this page. */
-function sideChatTakesFocus(): boolean {
+/** Whether a side chat has the focus or is opening to take it on *conversationId*'s page. */
+function sideChatTakesFocus(conversationId: string | null | undefined): boolean {
   if (document.activeElement?.closest("[data-side-chat-pane]")) return true;
   return Object.values(useChatStore.getState().sideChatComposers).some(
-    (composer) => composer.autoFocus,
+    (composer) =>
+      composer.autoFocus &&
+      (composer.autoFocusFor === undefined || composer.autoFocusFor === conversationId),
   );
 }
 
@@ -2921,7 +2923,7 @@ function ComposerImpl(
     setSettledConversationId(conversationId ?? null);
     draftConversationIdRef.current = conversationId ?? null;
     // The store binds a clicked session a moment later; keep focus in a rename started meanwhile.
-    if (!isMobileRef.current && !isInlineRenameFocused() && !sideChatTakesFocus())
+    if (!isMobileRef.current && !isInlineRenameFocused() && !sideChatTakesFocus(conversationId))
       textareaRef.current?.focus();
 
     return () => {
@@ -2962,6 +2964,7 @@ function ComposerImpl(
     inputDisabledRef.current = inputDisabled;
     if (!wasDisabled || inputDisabled || isMobileRef.current) return;
     if (document.activeElement !== null && document.activeElement !== document.body) return;
+    if (sideChatTakesFocus(draftConversationIdRef.current)) return;
     textareaRef.current?.focus();
   }, [inputDisabled]);
 
@@ -4812,7 +4815,7 @@ function ComposerImpl(
                         const store = useChatStore.getState();
                         const pendingId = newPendingSideChatId();
                         // Show the draft now; its first send creates the fork.
-                        store.requestSideChatFocus(pendingId);
+                        store.requestSideChatFocus(pendingId, sourceId);
                         store.openSideChatWithDraft(pendingId, "", sourceId);
                       }
                     : undefined

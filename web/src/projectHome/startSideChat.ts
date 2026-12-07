@@ -28,7 +28,7 @@ export function startSideChat(
     // The rail opens this empty tab on the session's page; its first send creates the fork.
     const pendingId = newPendingSideChatId();
     const store = useChatStore.getState();
-    store.requestSideChatFocus(pendingId);
+    store.requestSideChatFocus(pendingId, sessionId);
     store.openSideChatWithDraft(pendingId, quote, sessionId);
   }
   navigate(`/c/${encodeURIComponent(sessionId)}`);

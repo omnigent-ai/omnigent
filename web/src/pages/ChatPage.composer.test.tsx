@@ -526,10 +526,20 @@ describe("Composer session drafts", () => {
 
   it("leaves the focus to a side chat opened with the page", () => {
     // Asked for before the page opens: its pane takes the focus once it's ready.
-    act(() => useChatStore.getState().requestSideChatFocus("pending:ask"));
-    render(<Composer {...composerProps()} />);
+    act(() => useChatStore.getState().requestSideChatFocus("pending:ask", "conv_draft"));
+    const { rerender, unmount } = render(<Composer {...composerProps({ disabled: true })} />);
+    // Nor once the session finishes starting and the box enables.
+    rerender(<Composer {...composerProps()} />);
     expect(textarea()).not.toHaveFocus();
+    unmount();
     act(() => useChatStore.getState().clearSideChatComposer("pending:ask"));
+
+    // One for another session's page, never opened, doesn't hold this page's focus.
+    act(() => useChatStore.getState().requestSideChatFocus("pending:elsewhere", "conv_elsewhere"));
+    const { rerender: rerenderHere } = render(<Composer {...composerProps({ disabled: true })} />);
+    rerenderHere(<Composer {...composerProps()} />);
+    expect(textarea()).toHaveFocus();
+    act(() => useChatStore.getState().clearSideChatComposer("pending:elsewhere"));
 
     // Its pane already has the focus.
     const pane = document.createElement("div");
