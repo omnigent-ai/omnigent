@@ -1616,7 +1616,7 @@ describe("where was I timeline", () => {
     );
   });
 
-  it("opens a change's first session on a click, and disables a change with none", async () => {
+  it("opens a change's first session on a click, and keeps a sessionless chip inert while allowing Alt+click", async () => {
     const { emit, openedSessions, ready } = startRadar({ html: WHERE_WAS_I_HTML });
     await waitFor(() => expect(ready()).toBe(true));
     emit("radar", [{ id: "current", version: "v1", value: TIMELINE }]);
@@ -1624,9 +1624,28 @@ describe("where was I timeline", () => {
     await waitFor(() => expect(chipOf("Ramp flag")).toBeDefined());
     chipOf("Ramp flag")?.click();
     expect(openedSessions).toEqual(["s-ramp-1"]);
-    expect(chipOf("Open PR")?.disabled).toBe(true);
-    chipOf("Open PR")?.click();
+
+    const sessionless = chipOf("Open PR")!;
+    expect(sessionless.disabled).toBe(false);
+    expect(sessionless.getAttribute("aria-disabled")).toBe("true");
+    sessionless.click();
     expect(openedSessions).toEqual(["s-ramp-1"]);
+
+    // Because the chip is not natively disabled, a document-level Alt+click capture listener
+    // (used by the SDK's element-selection reply) still receives clicks on the chip itself.
+    const captured: string[] = [];
+    const onCapture = (event: MouseEvent) => {
+      if (!event.altKey) return;
+      const target = (event.target as Element | null)?.closest("[data-omnigent-ref]");
+      if (target) captured.push(target.getAttribute("data-omnigent-ref") ?? "");
+    };
+    document.addEventListener("click", onCapture, true);
+    try {
+      sessionless.dispatchEvent(new MouseEvent("click", { bubbles: true, altKey: true }));
+    } finally {
+      document.removeEventListener("click", onCapture, true);
+    }
+    expect(captured).toEqual(["radar/current#tasks/loose"]);
   });
 
   it("offers Answer under a change's chip for a session waiting on the viewer", async () => {
