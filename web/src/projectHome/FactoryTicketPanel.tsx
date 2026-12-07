@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent,
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
@@ -40,6 +41,13 @@ import { useViewerId } from "@/hooks/useViewerId";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { canReturnFocusTo } from "@/lib/focusReturn";
 import {
+  isComposerAltNewlineKey,
+  isComposerSendKey,
+  readSubmitWithModEnter,
+} from "@/lib/composerSendShortcutPreferences";
+import { insertComposerText } from "@/lib/composerText";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
+import {
   commentOnTicket,
   factoryKeys,
   getTicket,
@@ -53,11 +61,12 @@ import {
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { useSearchParams } from "@/lib/routing";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
 import { RoleMentionTextarea } from "./FactoryRoleMentions";
 import { StageIcon } from "./FactoryStageAppearance";
-import { FactoryTicketActivity } from "./FactoryTicketActivity";
+import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
@@ -74,7 +83,6 @@ import {
 } from "./FactoryTicketInlineEditor";
 import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
-import { submitOnCommandEnter } from "./factoryFormKeys";
 import {
   clearSentFactoryDrafts,
   dropDraftsOnRefusal,
@@ -84,6 +92,8 @@ import {
   useFactoryDraftValue,
   type FactoryDraftSender,
 } from "./factoryTicketDrafts";
+
+import { FactoryTicketSpend } from "./FactoryTicketSpend";
 
 const NO_RELATED: string[] = [];
 const NO_ROLES: ProjectIdentity[] = [];
@@ -123,6 +133,7 @@ export function FactoryTicketPanel({
   permissionLevel?: number;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
+  const [search] = useSearchParams();
   // A role chat can change data while ticket activity is paused.
   // Refresh the ticket, attachments, linked pull requests and statuses on return.
   const wasPaused = useRef(activityPaused);
@@ -333,6 +344,7 @@ export function FactoryTicketPanel({
             <dd className="min-w-0 break-words">{ticket.requested_by}</dd>
           </>
         )}
+        <FactoryTicketSpend projectId={projectId} ticketId={ticketId} />
         <dt className="text-muted-foreground">Updated</dt>
         <dd>
           <SessionUpdatedLabel updatedAt={ticket.updated_at} />
@@ -429,12 +441,15 @@ export function FactoryTicketPanel({
         />
       }
       properties={properties}
+      scrollKey={
+        activityPaused ? undefined : JSON.stringify(["factory-ticket", projectId, ticketId])
+      }
+      restoreScroll={parseEventPosition(search.get("event")) === null}
       actions={<CopyTicketLinkButton ticketId={ticketId} />}
       {...layout}
     >
-      {(twoColumns) => (
+      {() => (
         <>
-          {!twoColumns && properties}
           <FactoryTicketDescription
             description={ticket.description}
             value={description}
@@ -629,6 +644,8 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
             clearSentFactoryDrafts(projectId, ticketId, { [field]: value }, sender);
         }
         const cache = queryClient.getMutationCache();
+        // This save is still pending here, so it becomes the one bounded success kept until
+        // this owner lands another edit. Other pending attempts remain in flight.
         for (const mutation of cache.findAll({ mutationKey, exact: true })) {
           const earlier = mutation.state.variables as TicketEditSubmission | undefined;
           if (mutation.state.status !== "pending" && earlier?.sender.owner === sender.owner)
@@ -746,6 +763,7 @@ function TicketActivity({
   commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
   const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
+  const isMobile = useIsMobileViewport();
   const queryClient = useQueryClient();
   // One per ticket, so a post still pending when the panel reopens, or sign-in settles, isn't
   // made twice.
@@ -765,9 +783,21 @@ function TicketActivity({
   );
   function post(event: FormEvent) {
     event.preventDefault();
-    // Ctrl/Cmd+Enter submits even while the button is disabled, so a pending post is checked here.
+    // Keyboard submits can arrive while the button is disabled.
     if (text.trim() && queryClient.isMutating({ mutationKey }) === 0) {
       comment.mutate({ sent: text, sender: factoryDraftSender() });
+    }
+  }
+  function commentKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.defaultPrevented || isImeCompositionKeyEvent(event)) return;
+    if (isComposerAltNewlineKey(event)) {
+      event.preventDefault();
+      const input = event.currentTarget;
+      const retainedLength = input.value.length - (input.selectionEnd - input.selectionStart);
+      if (input.maxLength < 0 || retainedLength < input.maxLength) insertComposerText(input, "\n");
+    } else if (isComposerSendKey(event, readSubmitWithModEnter(), isMobile)) {
+      event.preventDefault();
+      if (!event.repeat) event.currentTarget.form?.requestSubmit();
     }
   }
   return (
@@ -793,7 +823,7 @@ function TicketActivity({
             rows={3}
             roles={roles}
             onValueChange={setText}
-            onKeyDown={submitOnCommandEnter}
+            onKeyDown={commentKeyDown}
           />
           {comment.isError && <WriteError error={comment.error} />}
           <Button type="submit" size="sm" className="self-end" disabled={!text.trim() || posting}>

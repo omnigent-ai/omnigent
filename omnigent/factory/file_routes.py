@@ -50,6 +50,20 @@ class FileMove(BaseModel):
     folder: str = Field(max_length=file_folders.FOLDER_PATH_MAX_CHARS)
 
 
+class LinkEdit(BaseModel):
+    """Replace the title, destination and description; an omitted description is cleared."""
+
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=files.TITLE_MAX_CHARS)
+    link_url: str = Field(min_length=1, max_length=files.LINK_URL_MAX_CHARS)
+    description: str | None = Field(default=None, max_length=files.DESCRIPTION_MAX_CHARS)
+
+
+class LinkCreate(LinkEdit):
+    ticket_id: str | None = Field(default=None, max_length=64)
+    folder: str | None = Field(default=None, max_length=file_folders.FOLDER_PATH_MAX_CHARS)
+
+
 class FolderCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(min_length=1, max_length=file_folders.FOLDER_PATH_MAX_CHARS)
@@ -176,6 +190,11 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         )
         return {"object": "list", **page}
 
+    @router.post(files_path + "/links", status_code=201)
+    async def save_link(request: Request, body: LinkCreate, caller: editor) -> dict[str, Any]:
+        """Save a link without fetching its destination or uploading bytes (Editor)."""
+        return await run(request, caller, files.save_link, **body.model_dump())
+
     # Declared before the file routes, which would otherwise read "folders" as a file id.
     @router.get(folders_path)
     async def list_folders(
@@ -215,6 +234,10 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
     async def file_content(request: Request, file_id: FileId, caller: reader) -> Response:
         """A project file's bytes, as a download."""
         stored = await run(request, caller, files.stored_file, file_id)
+        if files.is_link(stored):
+            raise OmnigentError(
+                "A saved link has no downloadable content", code=ErrorCode.INVALID_INPUT
+            )
         etag = _file_content_etag(stored.blob_key or stored.id)
         cached = {"ETag": etag, "Cache-Control": FILE_CONTENT_CACHE_CONTROL}
         if _if_none_match_matches(request.headers.get("if-none-match"), etag):
@@ -244,6 +267,13 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         """Delete a project file (Editor); an agent deletes only files agents saved."""
         await run(request, caller, files.delete_file, file_id)
         return {"id": file_id, "object": "factory.file.deleted", "deleted": True}
+
+    @router.patch(file_path + "/link")
+    async def update_link(
+        request: Request, file_id: FileId, body: LinkEdit, caller: editor
+    ) -> dict[str, Any]:
+        """Edit a saved link; agents edit only agent-authored artifacts."""
+        return await run(request, caller, files.update_link, file_id, **body.model_dump())
 
     @router.get(comments_path)
     async def list_comments(

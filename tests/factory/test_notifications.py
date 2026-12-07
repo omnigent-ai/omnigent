@@ -59,6 +59,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.tools import FactoryTools
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, Feature, resolve_feature_flags
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -113,6 +114,7 @@ class _Board:
         self.owners: dict[str, str] = {}
         self.flag_off: set[str] = set()
         self.flag_reads: list[tuple[str | None, int, str | None]] = []
+        self.flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory,factory_digest_writes"})
         self.factory = FactoryRuntime(
             db_uri,
             enabled_for=self._enabled,
@@ -123,7 +125,9 @@ class _Board:
         )
         self.sent = _Sessions()
         self.worker = FactoryNotifications(
-            self.factory, self.sent, batch_writes_enabled=lambda: True
+            self.factory,
+            self.sent,
+            batch_writes_enabled=lambda: self.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
         )
 
     def _enabled(self, owner: str | None) -> bool:
@@ -1216,12 +1220,12 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("digest_writes, interval", [(False, 30.0), (True, 5.0)])
+@pytest.mark.parametrize("features, interval", [("", 30.0), ("factory_digest_writes", 5.0)])
 async def test_background_recovery_reads_nothing_while_disabled(
     board: _Board,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    digest_writes: bool,
+    features: str,
     interval: float,
 ) -> None:
     """A disabled background worker performs no SQL regardless of digest polling cadence."""
@@ -1237,9 +1241,9 @@ async def test_background_recovery_reads_nothing_while_disabled(
         return await wait_for(awaitable, timeout)
 
     monkeypatch.setattr(notifications.asyncio, "wait_for", record_wait)
-    monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: digest_writes)
+    board.flags = resolve_feature_flags({FEATURES_ENV_VAR: features})
     with recorded_statements(db_uri) as statements:
-        board.worker.start(turn_end_enabled=lambda: False)
+        board.worker.start(turn_end_enabled=lambda: board.flags.enabled(Feature.FACTORY))
         try:
             await wait_for(checked.wait(), 2)
         finally:
@@ -1497,15 +1501,16 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "first_comment, refused, comment_delay",
+    "first_comment, refused, comment_delay, configured",
     [
-        (None, False, 0),
-        (OWNER, False, 0),
-        (EDITOR, False, 0),
-        (OWNER, True, 0),
-        (OWNER, True, notifications.NO_ROUTER_MAX_AGE_SECONDS - 20),
-        ("multi", False, 0),
-        ("inserted", False, 0),
+        (None, False, 0, False),
+        (None, False, 0, True),
+        (OWNER, False, 0, True),
+        (EDITOR, False, 0, True),
+        (OWNER, True, 0, True),
+        (OWNER, True, notifications.NO_ROUTER_MAX_AGE_SECONDS - 20, True),
+        ("multi", False, 0, True),
+        ("inserted", False, 0, True),
     ],
 )
 @pytest.mark.parametrize("first_lane", [0, 1])
@@ -1516,16 +1521,20 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
     first_lane: int,
     refused: bool,
     comment_delay: int,
+    configured: bool,
 ) -> None:
-    """Lane-order and replica races cannot duplicate creation and first-mention deliveries."""
+    """Real flags, replica races and expiry keep router deliveries recoverable and unique."""
     from omnigent.factory.identity_store import ROUTER_SETTING
 
     project = board.project()
     board.lead(project)
-    router = board.role(project, "Coordinator")
-    board.factory.settings.update(
-        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
-    )
+    router = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+    assert router is not None
+    if configured:
+        router = board.role(project, "Coordinator")
+        board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+        )
     clock = [1_800_000_001]
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
     monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
@@ -1548,7 +1557,7 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
             text="@Coordinator please triage this new ticket" + (" @Worker" if other_role else ""),
         )
     board.worker._next_lane = first_lane
-    monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: False)
+    board.flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory,-factory_digest_writes"})
     if first_comment is None:
         await board.worker.run_pass()
         assert board.sent.turns == []
@@ -1561,9 +1570,12 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
         old_attachment_payload = dict(event.payload)
         assert "notification_batch" not in old_activity_payload
         assert "notification_batch" not in old_attachment_payload
-    monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: True)
+    board.flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
     replica = FactoryNotifications(
-        board.factory, board.sent, clock=lambda: clock[0], batch_writes_enabled=lambda: True
+        board.factory,
+        board.sent,
+        clock=lambda: clock[0],
+        batch_writes_enabled=lambda: board.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
     )
     if first_comment == "inserted":
         reserve = board.factory.tickets.reserve_notification_batch
