@@ -36,9 +36,13 @@ export class SessionReadLimiter {
         });
       }
       if (signal.aborted) throw new DOMException("Host operation cancelled", "AbortError");
-      const result = await operation();
-      this.lastReadAt = Date.now();
-      return result;
+      try {
+        return await operation();
+      } finally {
+        // Failed reads still reached the server. Keep a failing list endpoint
+        // from turning an extension's retry loop into unbounded requests.
+        this.lastReadAt = Date.now();
+      }
     };
     const result = this.tail.then(execute, execute);
     this.tail = result.then(
