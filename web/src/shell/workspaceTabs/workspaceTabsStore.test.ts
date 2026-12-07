@@ -828,8 +828,8 @@ describe("the new-tab page", () => {
   it("says which tab took its place, so a pane showing it can follow", () => {
     const onTabReplaced = vi.fn();
     const { store } = makeStore({ initial: initial([files, pulls, blank], "N"), onTabReplaced });
-    store.fillNewTab("N", { kind: "files" });
-    expect(onTabReplaced).toHaveBeenLastCalledWith("N", "F");
+    store.fillNewTab("N", { kind: "pulls" });
+    expect(onTabReplaced).toHaveBeenLastCalledWith("N", "P");
 
     const second = makeStore({ initial: initial([pulls, blank], "N"), onTabReplaced });
     const shellTab = second.store.fillNewTab("N", { kind: "terminal", key: "k" });
@@ -896,8 +896,21 @@ describe("the new-tab page", () => {
 
   it("selects a single-instance app that is already open and drops the empty tab", () => {
     const { store } = makeStore({ initial: initial([files, pulls, blank], "N") });
-    expect(store.fillNewTab("N", { kind: "files" })).toBe("F");
+    expect(store.fillNewTab("N", { kind: "pulls" })).toBe("P");
     expect(store.tabs().map((tab) => tab.id)).toEqual(["F", "P"]);
+    expectInvariant(store);
+  });
+
+  it("makes Files picked on a New tab a fresh Files tab, beside one showing a file", () => {
+    const showingFile: WorkspaceTab = { ...files, place: file("README.md") };
+    const { store } = makeStore({ initial: initial([showingFile, pulls, blank], "N") });
+    expect(store.fillNewTab("N", { kind: "files" })).toBe("N");
+    expect(store.selectedTabId()).toBe("N");
+    expect(store.tabs()).toEqual([
+      expect.objectContaining({ id: "F", place: file("README.md"), role: "files" }),
+      expect.objectContaining({ id: "P" }),
+      expect.objectContaining({ id: "N", place: { kind: "files" }, role: "files" }),
+    ]);
     expectInvariant(store);
   });
 
@@ -1797,6 +1810,24 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     const reopened = store.reopenClosed();
     expect(store.tabs()).toEqual([expect.objectContaining({ id: reopened, role: "files" })]);
     expect(store.findTab(reopened!)?.place).toEqual({ kind: "files" });
+    expectInvariant(store);
+  });
+
+  it("reopens a closed Files tab as a Files tab beside another one", async () => {
+    const second: WorkspaceTab = { ...files, id: "F2" };
+    const { store } = makeStore({ initial: initial([files, second, pulls], "F2") });
+    await store.close("F2");
+    const reopened = store.reopenClosed()!;
+    expect(store.findTab(reopened)?.role).toBe("files");
+    expect(store.findTab("F")?.role).toBe("files");
+
+    // Its own tree's clicks stay in it.
+    await store.open(
+      { place: file("src/tree.ts"), tab: reopened },
+      { opener: "user", origin: "files-tree" },
+    );
+    expect(store.findTab(reopened)?.place).toEqual(file("src/tree.ts"));
+    expect(store.findTab("F")?.place).toEqual({ kind: "files" });
     expectInvariant(store);
   });
 

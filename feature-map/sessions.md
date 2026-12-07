@@ -206,12 +206,19 @@ the header menu), and each place is a separate entry point.
   **Cancel** to discard inline edits and keep the comment draft. Inline edits
   resume after closing/reopening the ticket,
   and a pending save stays disabled through a remount. Expansion preserves input
-  and focus. Activity names each entry's role or person, says what changed, tags
+  and focus. On desktop, drag **Resize ticket panel** or use its Left/Right keys
+  (20px steps), Home (minimum), or End (maximum) to adjust the board/ticket split.
+  The width is remembered independently of session panels, clamped to leave
+  board space, and restored after Expand/Restore or a temporary viewport squeeze.
+  Resizing retains mounted drafts and scroll; phones keep the full-width ticket.
+  Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
   long ones, and folds runs of agent notes until opened or linked to. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
-  role), Ctrl+Enter or Cmd+Enter posts it (and, in the New ticket description,
-  files the ticket), and the question's **Reply in your own words** goes to it. Unsent
+  role) and follows the normal composer send-key setting: Enter posts by default,
+  Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
+  Mobile Enter adds a line. Ctrl/Cmd+Enter in the New ticket description still
+  files the ticket, and the question's **Reply in your own words** goes to the comment box. Unsent
   comments and new tickets stay as drafts in this browser window for the
   signed-in person, and a ticket's or project's go once
   the viewer is refused it. Viewers can read; Editors and Managers can create,
@@ -272,7 +279,7 @@ the header menu), and each place is a separate entry point.
   and revoking Editor access. The server refuses levels its sharing mode
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Files**, immediately after **Team** (`?view=files`), opens a closable panel
-  beside the board, with a loaded-file count, Upload, New folder and folder
+  beside the board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and folder
   navigation. Narrow screens cover the board while keeping it mounted; closing
   Files restores the same board context. Ticket detail
   lists its attachment history, including unavailable deleted files. Viewers
@@ -286,6 +293,24 @@ the header menu), and each place is a separate entry point.
   Older ticket servers without file routes keep usable tickets and show a
   Files-unavailable state; Factory-off links show no files or attachments
   and make no Factory requests (`web/src/projectHome/ProjectFilesView.test.tsx`).
+  Editors choose **New → Link…** in Files or **Add link** in Ticket →
+  Attachments. The compact **Add a link** dialog focuses URL first, followed by
+  Name (optional); Add link stays disabled until the HTTP(S) destination is valid.
+  Omitting the name uses the host locally, without fetching the destination.
+  Files uses the current folder; Attachments associates the link with that ticket.
+  Link rows show a chain icon, name, type/time and an external-open indicator.
+  The name opens compact details (URL-first editing for Editors); existing
+  descriptions remain visible. The adjacent external-open icon opens the site
+  explicitly in another tab. Editors use the row’s
+  ellipsis menu for **Rename…**, **Move to…** and **Delete…**.
+  Links have no downloaded content or in-app discussion preview; the generic
+  file-comment API remains compatible. A refused edit refetches the record and
+  hides stale details if read access is also refused. Other failed saves retain
+  the draft, and an earlier save cannot close a newer reopened dialog. On an
+  older server, link-create 405/501 disables only Link… and Add link across the
+  two surfaces; Folder… and uploads remain available. The same component suite
+  covers these states; destination safety is covered by
+  `web/src/lib/projectLinkUrl.test.ts`.
 - `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
   and edits added as outputs. Editors can choose **Attach PR** in this section's
   header, even when it is empty, enter a URL, then **Attach** or **Cancel**.
@@ -732,6 +757,14 @@ the header menu), and each place is a separate entry point.
   the new-session composer opened from Files return to that folder on close;
   choosing **Files** dismisses the composer. Ticket attachments use the same
   preview and retain an unavailable history row after their file is deleted.
+  In Files choose **New → Link…**, or choose **Add link** in Ticket →
+  Attachments. Enter an absolute HTTP(S) URL and optionally a name, then
+  **Add link**. Choose the name for compact details or editing, and the adjacent
+  external-open icon to open the site. The ellipsis menu offers
+  Editors Rename, Move and Delete. Viewers see opening only. Links do not preview
+  destination contents or discussions in the app. If an older server refuses
+  link creation, the draft stays and link creation is disabled in both places;
+  New → Folder…, Upload and Upload file remain available.
   On desktop personal project boards, dismiss the
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the

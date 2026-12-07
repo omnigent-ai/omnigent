@@ -51,6 +51,7 @@ import {
   markRecentlyCreated,
   clearRecentlyCreated,
   PINNED_CONVERSATIONS_KEY,
+  LIST_FETCH_TIMEOUT_MS,
   PROJECTS_REFETCH_INTERVAL_MS,
   type Conversation,
   type PinnedConversationsResult,
@@ -392,18 +393,100 @@ describe("useConversations search timeout", () => {
     expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 
-  it("does not bound an ordinary (non-search) list fetch", async () => {
+  it("bounds an ordinary (non-search) list fetch with a deadline, layered on the cancel signal", async () => {
     const timeout = vi.spyOn(AbortSignal, "timeout");
     try {
       renderSearch("");
       await waitFor(() => expect(fetchMock).toHaveBeenCalled());
 
-      // Plain pagination is indexed/fast; adding a deadline could abort a
-      // legitimately larger page. It carries only the query's cancel signal.
+      // Plain pagination is indexed/fast, but a stalled backend must not hold
+      // the sidebar's spinner open for minutes, so the page carries a deadline
+      // armed via AbortSignal.timeout — layered on the query's cancel signal,
+      // not replacing it.
       const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
       expect(url).not.toContain("search_query=");
-      expect(timeout).not.toHaveBeenCalled();
+      expect(timeout).toHaveBeenCalledWith(LIST_FETCH_TIMEOUT_MS);
+      expect(init.signal).toBeInstanceOf(AbortSignal);
       expect(init.signal?.aborted).toBe(false);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it("settles a hung ordinary list fetch as a retryable gateway-timeout error", async () => {
+    // The deadline arms AbortSignal.timeout(LIST_FETCH_TIMEOUT_MS); swap in a
+    // signal that fires almost immediately so the test stays fast.
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException("timed out", "TimeoutError")), 10);
+      return controller.signal;
+    });
+    fetchMock.mockImplementation(
+      (_url: string, init?: { signal?: AbortSignal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        }),
+    );
+    // Zero retry delay: the hook only overrides `retry`, so the default
+    // exponential backoff would otherwise make this test wait through ~7s of
+    // sleeps to observe the same 4 attempts.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retryDelay: 0 } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    try {
+      renderHook(() => useConversations("", true), { wrapper });
+
+      // The timeout surfaces as a gateway-timeout ApiError, which the retry
+      // policy treats as transient: every deadline-bounded attempt re-arms and
+      // retries (up to the policy's 3 retries) before the query settles into
+      // its error state — a bounded total, not an endless spinner.
+      await waitFor(() => {
+        const state = queryClient.getQueryState(["conversations", "", true]);
+        expect(state?.status).toBe("error");
+      });
+      const error = queryClient.getQueryState(["conversations", "", true])?.error;
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error).toMatchObject({ status: 504 });
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    } finally {
+      timeout.mockRestore();
+      queryClient.clear();
+    }
+  });
+
+  it("converts a deadline that fires while a body is still streaming into the retryable error", async () => {
+    // The headers arrive in time; the deadline fires before the body resolves.
+    // The body read happens under the same deadline, so this must surface as
+    // the retryable gateway-timeout ApiError — not a terminal TimeoutError.
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException("timed out", "TimeoutError")), 5);
+      return controller.signal;
+    });
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          const fake = {
+            ok: true,
+            status: 200,
+            json: () =>
+              new Promise((_res, reject) => {
+                setTimeout(() => reject(new DOMException("timed out", "TimeoutError")), 20);
+              }),
+          } as unknown as Response;
+          setTimeout(() => resolve(fake), 1);
+        }),
+    );
+    const queryClient = new QueryClient();
+    try {
+      const promise = fetchConversationsPage({
+        searchQuery: "",
+        includeArchived: false,
+        queryClient,
+      });
+      await expect(promise).rejects.toMatchObject({ status: 504 });
     } finally {
       timeout.mockRestore();
     }
@@ -428,6 +511,15 @@ describe("useConversations search timeout", () => {
     // A genuine server/network error still retries (up to the default cap).
     expect(retry(0, new Error("500 Internal Server Error"))).toBe(true);
     expect(retry(3, new Error("500 Internal Server Error"))).toBe(false);
+    // A list page that blows its deadline surfaces as a gateway-timeout
+    // ApiError (not a TimeoutError), so it retries like any other transient
+    // failure.
+    expect(retry(0, new ApiError("Session list request timed out after 10s", 504, null))).toBe(
+      true,
+    );
+    expect(retry(3, new ApiError("Session list request timed out after 10s", 504, null))).toBe(
+      false,
+    );
     // Throttling retries; a client error the same request repeats does not.
     expect(retry(0, new ApiError("slow down", 429, null))).toBe(true);
     expect(retry(0, new ApiError("unavailable", 503, null))).toBe(true);
@@ -2523,6 +2615,123 @@ describe("fetchPinnedConversations filter-honored detection", () => {
 
     expect(result.filterHonored).toBe(false);
     expect(result.conversations.map((c) => c.id)).toEqual(["conv_a"]);
+  });
+});
+
+describe("fetchPinnedConversations partial results", () => {
+  // One slow or failed scope must not hide the other scope's pins: the
+  // Mine and Shared requests settle independently, a failed scope is never
+  // reported as an empty pin list, and the result says it is partial so the
+  // destructive localStorage migration stays inert.
+  function pinnedRow(id: string): unknown {
+    return {
+      id,
+      object: "conversation",
+      title: id,
+      created_at: 0,
+      updated_at: 1,
+      labels: { [PINNED_LABEL_KEY]: "1721760000000" },
+    };
+  }
+
+  function plainRow(id: string): unknown {
+    return { id, object: "conversation", title: id, created_at: 0, updated_at: 1, labels: {} };
+  }
+
+  it("keeps the shared pins when the mine scope fails", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 }))
+      .mockResolvedValueOnce(mockResponse({ data: [pinnedRow("conv_s")] }));
+
+    const result = await fetchPinnedConversations();
+
+    expect(result.conversations.map((c) => c.id)).toEqual(["conv_s"]);
+    expect(result.partial).toBe(true);
+    // `filterHonored` is a capability question answered by the scopes that
+    // responded; completeness travels in `partial` instead. A failed scope is
+    // never reported as an old server.
+    expect(result.filterHonored).toBe(true);
+    expect(result.filterHonoredByScope).toEqual({ mine: true, shared: true });
+  });
+
+  it("keeps the mine pins when the shared scope fails", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ data: [pinnedRow("conv_a")] }))
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 503 }));
+
+    const result = await fetchPinnedConversations();
+
+    expect(result.conversations.map((c) => c.id)).toEqual(["conv_a"]);
+    expect(result.partial).toBe(true);
+    expect(result.filterHonored).toBe(true);
+    expect(result.filterHonoredByScope).toEqual({ mine: true, shared: true });
+  });
+
+  it("reports NOT honored when a scope that answered is an old server", async () => {
+    // The mine scope answered with an unfiltered page — an old server — while
+    // the shared scope failed. The capability signal from the scope that DID
+    // answer must still gate the migration.
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ data: [plainRow("conv_a")] }))
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 }));
+
+    const result = await fetchPinnedConversations();
+
+    expect(result.partial).toBe(true);
+    expect(result.filterHonored).toBe(false);
+    expect(result.filterHonoredByScope).toEqual({ mine: false, shared: true });
+  });
+
+  it("does not mark a fully successful result partial", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ data: [pinnedRow("conv_a")] }))
+      .mockResolvedValueOnce(mockResponse({ data: [pinnedRow("conv_s")] }));
+
+    const result = await fetchPinnedConversations();
+
+    expect(result.conversations.map((c) => c.id).sort()).toEqual(["conv_a", "conv_s"]);
+    expect(result.partial).toBeUndefined();
+    expect(result.filterHonored).toBe(true);
+    expect(result.filterHonoredByScope).toEqual({ mine: true, shared: true });
+  });
+
+  it("rejects when every requested scope fails", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 }))
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 }));
+
+    const failure = await fetchPinnedConversations().catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(ApiError);
+  });
+
+  it("keeps refetching while the result is partial, and stops when complete", async () => {
+    // The partial result is a success, so the retry policy never runs for the
+    // failed scope; the query's refetch interval is what brings the missing
+    // scope's pins in.
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ data: [pinnedRow("conv_a")] }))
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 503 }))
+      // The hook's own load below re-fetches both scopes successfully.
+      .mockResolvedValue(mockResponse({ data: [pinnedRow("conv_a")] }));
+
+    const result = await fetchPinnedConversations();
+
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result: hook } = renderHook(() => usePinnedConversations(), { wrapper });
+    try {
+      await waitFor(() => expect(hook.current.isSuccess).toBe(true));
+      const query = queryClient.getQueryCache().find({ queryKey: PINNED_CONVERSATIONS_KEY });
+      const refetchInterval = (query?.options as { refetchInterval?: unknown } | undefined)
+        ?.refetchInterval as ((q: { state: { data?: unknown } }) => number | false) | undefined;
+      expect(typeof refetchInterval).toBe("function");
+      expect(refetchInterval?.({ state: { data: result } })).toBe(5_000);
+      expect(refetchInterval?.({ state: { data: { ...result, partial: undefined } } })).toBe(false);
+    } finally {
+      queryClient.clear();
+    }
   });
 });
 

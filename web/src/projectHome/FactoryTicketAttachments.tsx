@@ -2,7 +2,14 @@ import { useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { factoryFilesUnsupported, factoryKeys, listTicketAttachments } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
-import { FilePages, ProjectFileRow, ProjectFileUpload, fileReadDenied } from "./ProjectFiles";
+import {
+  FilePages,
+  ProjectFileRow,
+  ProjectFileUpload,
+  fileReadDenied,
+  type ProjectFileAction,
+} from "./ProjectFiles";
+import { ProjectLinkCreate } from "./ProjectLinks";
 import { ProjectFileViewer } from "./ProjectFileViewer";
 
 export function FactoryTicketAttachments({
@@ -16,7 +23,11 @@ export function FactoryTicketAttachments({
   canEdit: boolean;
   level?: number;
 }) {
-  const [fileId, setFileId] = useState<string | null>(null);
+  const [fileDialog, setFileDialog] = useState<{ id: string; action: ProjectFileAction } | null>(
+    null,
+  );
+  const openFile = (id: string, action: ProjectFileAction = "view") =>
+    setFileDialog({ id, action });
   const attachments = useInfiniteQuery({
     queryKey: factoryKeys.ticketAttachments(projectId, ticketId),
     queryFn: ({ pageParam }) => listTicketAttachments(projectId, ticketId, pageParam),
@@ -41,7 +52,8 @@ export function FactoryTicketAttachments({
               <ProjectFileRow
                 key={entry.event_id}
                 file={entry.file}
-                onOpen={setFileId}
+                onOpen={openFile}
+                canEdit={canEdit}
                 showTicketLink={false}
               />
             ) : (
@@ -57,16 +69,22 @@ export function FactoryTicketAttachments({
         <p className="text-sm text-muted-foreground">No attachments loaded.</p>
       )}
       <FilePages query={attachments} label="attachments" />
-      {canEdit && !accessLost && <ProjectFileUpload projectId={projectId} ticketId={ticketId} />}
-      {fileId && !accessLost && (
+      {canEdit && !accessLost && (
+        <div className="flex flex-wrap gap-2">
+          <ProjectFileUpload projectId={projectId} ticketId={ticketId} />
+          <ProjectLinkCreate projectId={projectId} ticketId={ticketId} />
+        </div>
+      )}
+      {fileDialog && !accessLost && (
         <ProjectFileViewer
-          key={fileId}
+          key={fileDialog.id}
           projectId={projectId}
-          fileId={fileId}
+          fileId={fileDialog.id}
+          initialAction={fileDialog.action}
           level={level}
-          onClose={() => setFileId(null)}
+          onClose={() => setFileDialog((current) => (current === fileDialog ? null : current))}
           onDeleted={(deletedId) =>
-            setFileId((current) => (current === deletedId ? null : current))
+            setFileDialog((current) => (current?.id === deletedId ? null : current))
           }
         />
       )}
