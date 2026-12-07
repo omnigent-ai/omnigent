@@ -144,7 +144,11 @@ export function FactoryTicketFinalResult({
       {pending ? (
         <Spinner className="size-4" aria-label="Loading final update" />
       ) : present ? (
-        <FinalResultMarkdown result={present} fallbackSessionId={fallbackSessionId} />
+        <FinalResultMarkdown
+          projectId={projectId}
+          result={present}
+          fallbackSessionId={fallbackSessionId}
+        />
       ) : !query.isError && matches && data.state === "absent" ? (
         <p className="text-sm text-muted-foreground">
           No final update has been posted for this completion.
@@ -162,6 +166,11 @@ export function FactoryTicketFinalResult({
             aria-label="Try final update again"
             disabled={Date.now() < retryAt}
             onClick={() => {
+              if (data && fingerprint !== null && data.stage_settings_fingerprint !== fingerprint)
+                void client.invalidateQueries({
+                  queryKey: factoryKeys.settings(projectId),
+                  exact: true,
+                });
               if (ahead)
                 void client.invalidateQueries({
                   queryKey: factoryKeys.ticket(projectId, ticket.id),
@@ -183,15 +192,20 @@ export function FactoryTicketFinalResult({
 }
 
 function FinalResultMarkdown({
+  projectId,
   result,
   fallbackSessionId,
 }: {
+  projectId: string;
   result: Extract<TicketFinalResult, { state: "present" }>["result"];
   fallbackSessionId: string | null;
 }) {
   const readable = useSessionReadable(result.session_id);
   return (
-    <TicketMarkdown sessionId={readable ? result.session_id : fallbackSessionId}>
+    <TicketMarkdown
+      projectId={projectId}
+      sessionId={readable ? result.session_id : fallbackSessionId}
+    >
       {result.text}
     </TicketMarkdown>
   );

@@ -6045,6 +6045,13 @@ describe("Pinned final result", () => {
     "keeps the ask and draft while final-result reads refresh, fail, reopen and lose access (%s)",
     async (change) => {
       const path = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+      const fileId = "11111111222222223333333344444444";
+      const contentUrl = `/v1/projects/${PROJECT_ID}/files/${fileId}/content`;
+      const withMedia = change === "stage-reclassification";
+      if (withMedia) {
+        vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:pinned-media");
+        vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+      }
       const key = factoryKeys.ticket(PROJECT_ID, TICKET_ID);
       const resultKey = [...key, "final-result"];
       let current = ticket({
@@ -6083,7 +6090,9 @@ describe("Pinned final result", () => {
         result: {
           event_id: "final-1",
           position: 1,
-          text: "The **login fix** is ready to use. [Implementation](/workspace/login.py)",
+          text:
+            "The **login fix** is ready to use. [Implementation](/workspace/login.py)" +
+            (withMedia ? `\n\n![Pinned clip](${contentUrl})` : ""),
           user_id: "owner@example.com",
           session_id: "author-session",
           created_at: 1_700_000_100,
@@ -6094,6 +6103,19 @@ describe("Pinned final result", () => {
         level: LEVEL_EDIT,
         extraSettings: () => ({ stages: { stages: stages() } }),
         override: (method, url, body) => {
+          if (url === `/v1/projects/${PROJECT_ID}/files/${fileId}`)
+            return [
+              200,
+              {
+                id: fileId,
+                filename: "clip.mp4",
+                url: contentUrl,
+                content_type: "video/mp4",
+                bytes: 4,
+              },
+            ];
+          if (url === contentUrl)
+            return [200, new Response("clip", { headers: { "Content-Type": "video/mp4" } })];
           if (url === path) {
             if (metadataFailed && method === "GET")
               return [503, { error: { code: "storage_unavailable", message: "Try later" } }];
@@ -6148,6 +6170,11 @@ describe("Pinned final result", () => {
       const pin = await within(panel).findByRole("region", { name: "Final update" });
       await within(pin).findByText("is ready to use.", { exact: false });
       expect(pin).toHaveTextContent("The login fix is ready to use.");
+      if (withMedia) {
+        const video = await within(pin).findByLabelText("Pinned clip", { selector: "video" });
+        expect(video).toHaveAttribute("src", "blob:pinned-media");
+        expect(video).toHaveAttribute("controls");
+      }
       expect(
         recorded.filter((request) => request.path.startsWith("/v1/sessions/author-session/")),
       ).toEqual([]);
@@ -6164,6 +6191,17 @@ describe("Pinned final result", () => {
         await act(async () => {
           await client.invalidateQueries({ queryKey: resultKey });
         });
+      }
+      if (change === "ticket-reopen") {
+        // Another client changed settings while our shared settings query was still fresh.
+        reviewComplete = true;
+        await refresh();
+        await within(panel).findByText("Final update unavailable. Check ticket activity.");
+        fireEvent.click(within(panel).getByRole("button", { name: "Try final update again" }));
+        await within(panel).findByText("is ready to use.", { exact: false });
+        expect(title).toHaveValue("Unsaved title");
+        expect(description).toHaveValue("Unsaved description");
+        expect(comment).toHaveValue("Keep my unsent reply");
       }
       current = { ...current, last_position: 2 };
       activity = [
