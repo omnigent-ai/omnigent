@@ -1267,23 +1267,26 @@ _SERVER_PROFILE_SETUP = {"setup_start_url": "https://server.example.com/start"}
 
 
 @pytest.mark.parametrize(
-    ("host_value", "server_value", "expected"),
+    ("host_value", "server_value", "reconnect", "expected"),
     [
-        (_HOST_PROFILE_SETUP, None, _HOST_PROFILE_SETUP),
-        (None, _SERVER_PROFILE_SETUP, json.dumps(_SERVER_PROFILE_SETUP)),
-        (_HOST_PROFILE_SETUP, _SERVER_PROFILE_SETUP, json.dumps(_SERVER_PROFILE_SETUP)),
-        (None, None, None),
+        (_HOST_PROFILE_SETUP, None, False, _HOST_PROFILE_SETUP),
+        (None, _SERVER_PROFILE_SETUP, False, json.dumps(_SERVER_PROFILE_SETUP)),
+        (_HOST_PROFILE_SETUP, _SERVER_PROFILE_SETUP, False, json.dumps(_SERVER_PROFILE_SETUP)),
+        (None, None, False, None),
+        # A server reached on the next connection that sends nothing doesn't inherit it.
+        (_HOST_PROFILE_SETUP, _SERVER_PROFILE_SETUP, True, _HOST_PROFILE_SETUP),
     ],
-    ids=["host-only", "server-only", "server-wins", "neither"],
+    ids=["host-only", "server-only", "server-wins", "neither", "reconnect-clears-server"],
 )
 async def test_launch_passes_the_chrome_profile_setup_with_the_server_value_winning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     host_value: str | None,
     server_value: dict[str, object] | None,
+    reconnect: bool,
     expected: str | None,
 ) -> None:
-    """Runners get the server's setting when it sent one, else the host's own."""
+    """Runners get this connection's server setting when it sent one, else the host's own."""
     if host_value is None:
         monkeypatch.delenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", raising=False)
     else:
@@ -1297,6 +1300,9 @@ async def test_launch_passes_the_chrome_profile_setup_with_the_server_value_winn
         await host._dispatch_host_frame(  # type: ignore[arg-type]
             None, HostChromeProfileSetupSettingsFrame(profile_setup=server_value)
         )
+    if reconnect:
+        with pytest.raises(ConnectionError, match="test disconnect"):
+            await host._serve_frames(_FakeTunnel())  # type: ignore[arg-type]
     spawned_env: dict[str, str] = {}
     original_popen = subprocess.Popen
 

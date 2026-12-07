@@ -35,7 +35,8 @@ _logger = logging.getLogger(__name__)
 
 CHROME_BROWSER_PROFILE_SETUP_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_PROFILE_SETUP"
 
-# Chrome's own managed-profile consent page; it belongs to Chrome, not to a deployment.
+# Chrome's own managed-profile consent page. Matched only while a setting is
+# present, so an empty setting turns detection fully off.
 _CHROME_MANAGED_PROFILE_NOTICE: Final[re.Pattern[str]] = re.compile(
     r"chrome://managed-user-profile-notice(/.*)?"
 )
@@ -114,12 +115,20 @@ def parse_profile_setup(raw: str | None) -> ChromeBrowserProfileSetup | None:
     if payload is None or payload == {}:
         return None
     try:
-        return ChromeBrowserProfileSetup.model_validate(payload)
+        setting = ChromeBrowserProfileSetup.model_validate(payload)
     except (ValidationError, re.error):
         _logger.warning(
             "Ignoring the Chrome browser profile setup setting: it doesn't have the expected shape"
         )
         return None
+    # Unknown keys are kept for newer servers, but a misspelt key would leave
+    # detection partly off with no other sign.
+    ignored = sorted(set(payload) - set(ChromeBrowserProfileSetup.model_fields))
+    if ignored:
+        _logger.info(
+            "Chrome browser profile setup setting has unknown keys: %s", ", ".join(ignored)
+        )
+    return setting
 
 
 def configured_profile_setup(
@@ -145,7 +154,7 @@ class ProfileStateReader:
 
     def __init__(self, path: Path | None) -> None:
         self._path = path
-        self._signature: tuple[int, int] | None = None
+        self._signature: tuple[int, int, int] | None = None
         self._state = ChromeBrowserState()
 
     def read(self) -> tuple[ChromeBrowserState, bool]:
@@ -157,11 +166,18 @@ class ProfileStateReader:
         except OSError:
             signature = None
         else:
-            signature = (stat.st_mtime_ns, stat.st_size)
+            # Every write is an os.replace, so the inode changes even when
+            # mtime and size don't on a coarse filesystem.
+            signature = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         if signature == self._signature:
             return self._state, False
         self._signature = signature
-        state = read_state(self._path) if signature is not None else ChromeBrowserState()
+        try:
+            state = read_state(self._path) if signature is not None else ChromeBrowserState()
+        except ValueError:
+            # E.g. a file that isn't UTF-8; it must not end the viewer's session.
+            _logger.debug("Ignoring an unreadable Chrome browser state file", exc_info=True)
+            state = ChromeBrowserState()
         changed = state != self._state
         self._state = state
         return state, changed
@@ -187,10 +203,12 @@ class ProfileStatus:
 def page_needs_setup(
     url: str, setting: ChromeBrowserProfileSetup | None, *, setup_completed: bool
 ) -> bool:
-    """Whether a page at *url* means the profile needs setup."""
+    """Whether a page at *url* means the profile needs setup; never without a setting."""
+    if setting is None:
+        return False
     if _CHROME_MANAGED_PROFILE_NOTICE.fullmatch(url):
         return True
-    return setting is not None and setting.needs_setup(url, setup_completed=setup_completed)
+    return setting.needs_setup(url, setup_completed=setup_completed)
 
 
 def profile_status(
@@ -200,17 +218,17 @@ def profile_status(
 
     A running setup holds Chrome for every session, so it wins over the page. A
     failed setup is reported only while the page still needs setup; otherwise
-    the page itself is usable. The host's ``launch_error`` is the message when
-    setup has none.
+    the page itself is usable.
     """
-    message = state.setup.message or state.launch_error
     if state.setup.state == SETUP_RUNNING:
         return ProfileStatus(
-            "setting_up", message=message, started_by_session=state.setup.started_by_session
+            "setting_up",
+            message=state.setup.message,
+            started_by_session=state.setup.started_by_session,
         )
     setup_completed = state.setup_completed_at is not None
     if not page_needs_setup(url, setting, setup_completed=setup_completed):
-        return ProfileStatus("ready", message=state.launch_error)
+        return ProfileStatus("ready")
     if state.setup.state == SETUP_FAILED:
-        return ProfileStatus("setup_failed", message=message)
-    return ProfileStatus("needs_setup", message=state.launch_error)
+        return ProfileStatus("setup_failed", message=state.setup.message)
+    return ProfileStatus("needs_setup")

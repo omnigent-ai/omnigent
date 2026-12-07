@@ -99,13 +99,30 @@ def test_an_invalid_setting_turns_the_feature_off_with_one_warning(
     assert raw not in caplog.text
 
 
-def test_chromes_own_consent_page_needs_setup_without_a_setting() -> None:
+def test_chromes_own_consent_page_needs_setup_only_with_a_setting() -> None:
     state = ChromeBrowserState()
+    notice = "chrome://managed-user-profile-notice/"
 
-    assert profile_status("chrome://managed-user-profile-notice/", None, state).status == (
-        "needs_setup"
-    )
+    assert profile_status(notice, _SETTING, state).status == "needs_setup"
+    # No setting turns detection fully off, so the user can still click through it.
+    assert profile_status(notice, None, state).status == "ready"
     assert profile_status("https://example.com/", None, state).status == "ready"
+
+
+def test_unknown_setting_keys_are_logged_once_without_values(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raw = json.dumps(
+        {"setup_start_url": "https://example.com/", "needs_setup_pattern": ["https://x/.*"]}
+    )
+
+    with caplog.at_level(logging.INFO, logger="omnigent.runner.chrome_browser_profile"):
+        assert parse_profile_setup(raw) is not None
+        assert parse_profile_setup(raw) is not None
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Chrome browser profile setup setting has unknown keys: needs_setup_pattern"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -142,11 +159,6 @@ def test_chromes_own_consent_page_needs_setup_without_a_setting() -> None:
             ChromeBrowserState(setup=ChromeBrowserSetup(state=SETUP_FAILED, message="Timed out.")),
             ProfileStatus("ready"),
         ),
-        (
-            "https://sso.example.com/x",
-            ChromeBrowserState(launch_error="Port 9222 is in use."),
-            ProfileStatus("needs_setup", message="Port 9222 is in use."),
-        ),
     ],
     ids=[
         "plain-page",
@@ -156,7 +168,6 @@ def test_chromes_own_consent_page_needs_setup_without_a_setting() -> None:
         "setup-running-wins",
         "setup-failed-on-a-setup-page",
         "setup-failed-on-a-usable-page",
-        "launch-error-message",
     ],
 )
 def test_profile_status_combines_the_page_and_the_state_file(
@@ -194,6 +205,13 @@ def test_state_reader_reports_a_change_only_when_the_file_changes(tmp_path: Path
 
     path.unlink()
     assert reader.read() == (ChromeBrowserState(), True)
+
+
+def test_state_reader_reads_a_file_that_isnt_utf8_as_empty(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_bytes(b"\xff\xfe not utf-8")
+
+    assert ProfileStateReader(path).read() == (ChromeBrowserState(), False)
 
 
 def test_state_reader_without_a_file_reads_as_empty() -> None:
