@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
-import pytest
+from typing import Any
 
-from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+import pytest
+from sqlalchemy import event
+
+from omnigent.db.utils import run_write_transaction
+from omnigent.entities import StoredFile
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore, merge_file_metadata
 
 # Files are always listed per session, so pagination/ordering tests
 # scope their fixtures to a single session id.
@@ -88,17 +93,44 @@ def test_delete(file_store: SqlAlchemyFileStore) -> None:
     assert file_store.delete(f.id) is False
 
 
-def test_list_pagination(file_store: SqlAlchemyFileStore) -> None:
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_pagination(
+    file_store: SqlAlchemyFileStore, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    monkeypatch.setattr("omnigent.stores.file_store.sqlalchemy_store.now_epoch", lambda: 1_000)
     for i in range(4):
         file_store.create(filename=f"f{i}.txt", bytes=i, session_id=_SID)
 
-    page1 = file_store.list(session_id=_SID, limit=2)
+    page1 = file_store.list(session_id=_SID, limit=2, order=order)
     assert len(page1.data) == 2
     assert page1.has_more is True
 
-    page2 = file_store.list(session_id=_SID, limit=2, after=page1.last_id)
+    statements: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, params: Any, *_args: Any) -> None:
+        if statement.startswith("SELECT files.") and "LIMIT" in statement:
+            statements.append((statement, params))
+
+    event.listen(file_store._engine, "before_cursor_execute", capture)
+    try:
+        page2 = file_store.list(session_id=_SID, limit=2, after=page1.last_id, order=order)
+        previous = file_store.list(session_id=_SID, limit=2, before=page2.first_id, order=order)
+    finally:
+        event.remove(file_store._engine, "before_cursor_execute", capture)
     assert len(page2.data) == 2
     assert page2.has_more is False
+    assert [item.id for item in previous.data] == [item.id for item in page1.data]
+    assert len({item.id for item in page1.data + page2.data}) == 4
+    for boundary in ("before", "after"):
+        assert file_store.list(session_id=_SID, **{boundary: "0" * 32}).data == []
+    if file_store._engine.dialect.name == "sqlite":
+        assert len(statements) == 2
+        with file_store._engine.connect() as connection:
+            for statement, params in statements:
+                plan = str(
+                    connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params).all()
+                )
+                assert "ix_files_session_id_created_at" in plan and "(created_at,id)" in plan, plan
 
 
 def test_list_order_asc(file_store: SqlAlchemyFileStore) -> None:
@@ -358,3 +390,58 @@ def test_delete_session_files_batch_bounds_each_transaction(
     assert all(file_store.is_blob_key_orphaned(f.id) for f in solo)
     with pytest.raises(ValueError):
         file_store.delete_session_files_batch(src_session, limit=0)
+
+
+def _merge(file_store: SqlAlchemyFileStore, *args: Any, **kwargs: Any) -> StoredFile | None:
+    """Run the transaction-level merge helper in its own write transaction."""
+    return run_write_transaction(
+        file_store._session_immediate,
+        "merge_file_metadata",
+        lambda session: merge_file_metadata(session, *args, **kwargs),
+    )
+
+
+def test_merge_file_metadata_changes_one_nested_dict_of_a_session_file(
+    file_store: SqlAlchemyFileStore,
+) -> None:
+    """Merging keeps other keys and the session, drops ``None`` values, and checks size."""
+    session_id = "6a14d7c2e3a0f8b5c1d9e7f6a5b4c3d2"
+    other_session = "7b25e8d3f4b1a9c6d2e0f8a7b6c5d4e3"
+    saved = file_store.create(
+        "notes.md",
+        5,
+        session_id=session_id,
+        source_metadata={"factory": {"kind": "upload", "folder": "old"}, "width": 3},
+    )
+
+    moved = _merge(
+        file_store, saved.id, session_id, "factory", {"folder": "design/research"}, max_bytes=1_000
+    )
+    assert moved is not None and moved.session_id == session_id
+    assert moved.source_metadata == {
+        "factory": {"kind": "upload", "folder": "design/research"},
+        "width": 3,
+    }
+    top = _merge(file_store, saved.id, session_id, "factory", {"folder": None}, max_bytes=1_000)
+    assert top is not None and top.source_metadata == {"factory": {"kind": "upload"}, "width": 3}
+    assert file_store.get(saved.id) == top
+
+    # Another session's file, or a missing one, is left alone.
+    assert (
+        _merge(file_store, saved.id, other_session, "factory", {"folder": "x"}, max_bytes=1_000)
+        is None
+    )
+    assert (
+        _merge(
+            file_store,
+            "0017bdafc0b60ad65aff5ea44c8e294d",
+            session_id,
+            "factory",
+            {},
+            max_bytes=1_000,
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="too large"):
+        _merge(file_store, saved.id, session_id, "factory", {"folder": "x" * 100}, max_bytes=50)
+    assert file_store.get(saved.id) == top

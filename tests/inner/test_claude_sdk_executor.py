@@ -33,11 +33,18 @@ from tests._helpers.managed_mcp import expand_entry_value
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
 
 
+@pytest.fixture
+def scripted_sdk_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scripted clients do not discover or prepare an installed native CLI."""
+    monkeypatch.setattr("omnigent.inner.claude_sdk_executor._find_system_claude", lambda: None)
+
+
 class _SDKClient:
     """Quiet SDK lifecycle; scenarios override the interactions they exercise."""
 
-    def __init__(self, options):
+    def __init__(self, options, transport=None):
         self.options = options
+        self.transport = transport
 
     async def connect(self):
         return None
@@ -61,6 +68,9 @@ def _sdk_types():
 
         class ClaudeAgentOptions:
             def __init__(self, **kwargs):
+                from claude_agent_sdk import ClaudeAgentOptions
+
+                self.__dict__.update(ClaudeAgentOptions().__dict__)
                 self.__dict__.update(kwargs)
 
     return SDKTypes
@@ -934,7 +944,7 @@ class TestConstructor(unittest.TestCase):
                 ),
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -991,7 +1001,7 @@ class TestConstructor(unittest.TestCase):
                 ),
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1037,7 +1047,7 @@ class TestConstructor(unittest.TestCase):
                 ),
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1134,7 +1144,7 @@ class TestConstructor(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -1195,7 +1205,7 @@ class TestConstructor(unittest.TestCase):
                 patch("omnigent.models.model_catalog.listing_for_provider", return_value=listing),
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1261,7 +1271,7 @@ class TestConstructor(unittest.TestCase):
                 patch("omnigent.models.model_catalog.listing_for_provider", return_value=listing),
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1327,7 +1337,7 @@ class TestConstructor(unittest.TestCase):
                 patch("omnigent.models.model_catalog.listing_for_provider", return_value=listing),
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1379,7 +1389,7 @@ class TestConstructor(unittest.TestCase):
                 ) as http_client,
                 patch.object(
                     executor,
-                    "_get_or_create_client",
+                    "_get_or_create_client_state",
                     side_effect=fake_get_or_create_client,
                 ),
             ):
@@ -1407,7 +1417,7 @@ class TestConstructor(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -1441,7 +1451,7 @@ class TestConstructor(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -1484,7 +1494,7 @@ class TestConstructor(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -1521,7 +1531,7 @@ class TestConstructor(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -1546,7 +1556,7 @@ class TestConstructor(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -2319,7 +2329,7 @@ class TestSystemMessages(unittest.TestCase):
             ResultMessage = _ResultMessage
 
             class ClaudeSDKClient(_SDKClient):
-                def __init__(self, options):
+                def __init__(self, options, transport=None):
                     super().__init__(options)
                     captured_options.append(options)
 
@@ -2676,7 +2686,7 @@ async def _turn_options(executor, config=None):
         captured["options"] = options
         raise RuntimeError("stop after options built")
 
-    with patch.object(executor, "_get_or_create_client", side_effect=capture_options):
+    with patch.object(executor, "_get_or_create_client_state", side_effect=capture_options):
         with pytest.raises(RuntimeError, match="stop after options built"):
             async for _ in executor.run_turn([{"role": "user", "content": "hi"}], [], "", config):
                 pass
@@ -2900,7 +2910,7 @@ class TestBundlePluginGating(unittest.TestCase):
         async def _t():
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -2966,7 +2976,7 @@ class TestHermeticLaunchConnectorOptOut(unittest.TestCase):
             messages = []
 
             class ClaudeSDKClient(_SDKClient):
-                def __init__(self, options):
+                def __init__(self, options, transport=None):
                     super().__init__(options)
                     captured["options"] = options
 
@@ -3095,7 +3105,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             # which the spec's ``skills:`` field is the proper knob for.
             self.assertEqual(
                 query_calls[0]["extra_args"],
-                {"no-session-persistence": None},
+                {"no-session-persistence": None, "replay-user-messages": None},
             )
             # Skill remains available for configured skills; ToolSearch
             # keeps large MCP definitions deferred until they are needed.
@@ -3128,7 +3138,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             messages = []
 
             class ClaudeSDKClient(_SDKClient):
-                def __init__(self, options):
+                def __init__(self, options, transport=None):
                     captured_options["tools"] = getattr(options, "tools", None)
                     captured_options["allowed_tools"] = getattr(options, "allowed_tools", None)
                     captured_options["system_prompt"] = options.system_prompt
@@ -3205,7 +3215,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             messages = []
 
             class ClaudeSDKClient(_SDKClient):
-                def __init__(self, options):
+                def __init__(self, options, transport=None):
                     captured_options["tools"] = getattr(options, "tools", None)
                     captured_options["allowed_tools"] = getattr(options, "allowed_tools", None)
 
@@ -3260,7 +3270,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             messages = []
 
             class ClaudeSDKClient(_SDKClient):
-                def __init__(self, options):
+                def __init__(self, options, transport=None):
                     captured_options["allowed_tools"] = getattr(options, "allowed_tools", None)
                     captured_options["system_prompt"] = getattr(options, "system_prompt", None)
 
@@ -3319,7 +3329,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             messages = []
 
             class ClaudeSDKClient(_SDKClient):
-                def __init__(self, options):
+                def __init__(self, options, transport=None):
                     captured_options["allowed_tools"] = getattr(options, "allowed_tools", None)
                     captured_options["system_prompt"] = getattr(options, "system_prompt", None)
 
@@ -3364,6 +3374,7 @@ class TestStreamEventStreaming(unittest.TestCase):
 
         _run(_t())
 
+    @pytest.mark.usefixtures("scripted_sdk_cli")
     def test_crashed_session_refuses_future_turns(self):
         from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
@@ -3392,6 +3403,7 @@ class TestStreamEventStreaming(unittest.TestCase):
 
         _run(_t())
 
+    @pytest.mark.usefixtures("scripted_sdk_cli")
     def test_cancelled_turn_evicts_wedged_client(self):
         """A cancelled turn evicts the cached client so resume can recover (#2109).
 
@@ -3413,7 +3425,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             ResultMessage = _ResultMessage
 
             class ClaudeSDKClient(_SDKClient):
-                def __init__(self, options):
+                def __init__(self, options, transport=None):
                     self.options = options
                     self.index = len(created)
                     created.append(self)
@@ -3467,7 +3479,9 @@ class TestStreamEventStreaming(unittest.TestCase):
 
         _run(_t())
 
-    def _interrupt_query_then_follow_up(self, *, compacts: bool):
+    def _interrupt_query_then_follow_up(
+        self, *, compacts: bool, replace_before_unwind: bool = False
+    ):
         """Interrupt a running query, optionally after a CLI compaction, then send a follow-up."""
         from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
@@ -3476,6 +3490,8 @@ class TestStreamEventStreaming(unittest.TestCase):
         disconnect = AsyncMock()
         interrupt_calls: list[object] = []
         query_started = asyncio.Event()
+        unwind_released = asyncio.Event()
+        retired = []
 
         class _ResultMessage:
             def __init__(self, session_id, result, usage=None):
@@ -3484,9 +3500,8 @@ class TestStreamEventStreaming(unittest.TestCase):
                 self.usage = usage
 
         class _SystemMessage:
-            subtype = "hook_started"
-            data = {"hook_event": "PreCompact"}
-            hook_event_name = "PreCompact"
+            subtype = "status"
+            data = {"status": "compacting"}
 
         class _FakeSDK(_sdk_types()):
             ResultMessage = _ResultMessage
@@ -3496,6 +3511,7 @@ class TestStreamEventStreaming(unittest.TestCase):
                 async def connect(self):
                     connect_calls.append(self)
                     self.result_ready = asyncio.Event()
+                    self.disconnected = False
 
                 async def query(self, prompt, session_id="default"):
                     queries.append(prompt)
@@ -3507,6 +3523,8 @@ class TestStreamEventStreaming(unittest.TestCase):
                     if compacts and len(queries) == 1:
                         yield _SystemMessage()
                     await self.result_ready.wait()
+                    if replace_before_unwind and len(queries) == 1:
+                        await unwind_released.wait()
                     # The interrupted query reports the usage of its model calls; the
                     # first follow-up ends without assistant text.
                     yield _ResultMessage(
@@ -3522,6 +3540,7 @@ class TestStreamEventStreaming(unittest.TestCase):
                     self.result_ready.set()
 
                 async def disconnect(self):
+                    self.disconnected = True
                     await disconnect()
 
         async def _t():
@@ -3529,28 +3548,64 @@ class TestStreamEventStreaming(unittest.TestCase):
             history = [
                 {"role": "user", "content": "Write a long essay.", "session_id": "session-a"}
             ]
-            with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
+            first_turn = None
+            try:
+                with patch(
+                    "omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK
+                ):
 
-                async def _collect(messages):
-                    return [e async for e in executor.run_turn(messages, [], "")]
+                    async def _collect(messages):
+                        return [e async for e in executor.run_turn(messages, [], "")]
 
-                first_turn = asyncio.create_task(_collect(history))
-                await query_started.wait()
-                self.assertTrue(await executor.interrupt_session("session-a"))
-                self.assertTrue(await executor.interrupt_session("session-a"))
-                first_events = await first_turn
+                    early_follow_up = []
+                    first_turn = asyncio.create_task(_collect(history))
+                    await query_started.wait()
+                    self.assertTrue(await executor.interrupt_session("session-a"))
+                    self.assertTrue(await executor.interrupt_session("session-a"))
+                    if replace_before_unwind:
+                        original = executor._clients.pop("session-a")
+                        retired.append(original)
+                        history.extend(
+                            [
+                                {"role": "user", "content": INTERRUPTION_MARKER_TEXT},
+                                {
+                                    "role": "user",
+                                    "content": "Summarize instead.",
+                                    "session_id": "session-a",
+                                },
+                            ]
+                        )
+                        early_follow_up.append(await _collect(list(history)))
+                        unwind_released.set()
+                    first_events = await first_turn
 
-                history.append({"role": "user", "content": INTERRUPTION_MARKER_TEXT})
-                follow_up_events = []
-                for text in ("Summarize instead.", "Thanks."):
-                    history.append({"role": "user", "content": text, "session_id": "session-a"})
-                    follow_up_events.append(await _collect(list(history)))
-            await asyncio.gather(*executor._cancel_close_tasks)
-            return first_events, follow_up_events
+                    if not replace_before_unwind:
+                        history.append({"role": "user", "content": INTERRUPTION_MARKER_TEXT})
+                    follow_up_events = early_follow_up
+                    remaining = (
+                        ("Thanks.",)
+                        if replace_before_unwind
+                        else ("Summarize instead.", "Thanks.")
+                    )
+                    for text in remaining:
+                        history.append(
+                            {"role": "user", "content": text, "session_id": "session-a"}
+                        )
+                        follow_up_events.append(await _collect(list(history)))
+                await asyncio.gather(*executor._cancel_close_tasks)
+                return first_events, follow_up_events
+            finally:
+                unwind_released.set()
+                if first_turn is not None and not first_turn.done():
+                    first_turn.cancel()
+                    await asyncio.gather(first_turn, return_exceptions=True)
+                for state in retired:
+                    await state.client.disconnect()
 
         first_events, follow_up_events = _run(_t())
         return first_events, follow_up_events, queries, connect_calls, interrupt_calls, disconnect
 
+    @pytest.mark.usefixtures("scripted_sdk_cli")
     def test_interrupted_query_keeps_session_for_next_turn(self):
         """An interrupted query ends as cancelled and the next query resumes the same client.
 
@@ -3564,6 +3619,9 @@ class TestStreamEventStreaming(unittest.TestCase):
         self.assertIsInstance(first_events[-1], TurnCancelled)
         self.assertEqual(first_events[-1].usage["input_tokens"], 2641)
         self.assertEqual(first_events[-1].usage["output_tokens"], 512)
+        self.assertIsNotNone(first_events[-1].runtime_connection)
+        for events in follow_up_events:
+            self.assertIs(events[-1].runtime_connection, first_events[-1].runtime_connection)
         self.assertEqual(len(interrupt_calls), 1)
         self.assertEqual(len(connect_calls), 1)
         disconnect.assert_not_awaited()
@@ -3573,19 +3631,36 @@ class TestStreamEventStreaming(unittest.TestCase):
         self.assertFalse(follow_up_events[0][-1].response)
         self.assertEqual(follow_up_events[1][-1].response, "THANKS")
 
+    @pytest.mark.usefixtures("scripted_sdk_cli")
     def test_interrupted_query_that_compacted_replays_history_in_new_client(self):
         """A compaction the server never received is not resumed; the next turn replays history."""
-        first_events, follow_up_events, queries, connect_calls, _, _ = (
-            self._interrupt_query_then_follow_up(compacts=True)
-        )
+        for replace_before_unwind in (False, True):
+            with self.subTest(replace_before_unwind=replace_before_unwind):
+                first_events, follow_up_events, queries, connect_calls, _, _ = (
+                    self._interrupt_query_then_follow_up(
+                        compacts=True, replace_before_unwind=replace_before_unwind
+                    )
+                )
 
-        self.assertIsInstance(first_events[-1], TurnCancelled)
-        self.assertEqual(len(connect_calls), 2)
-        self.assertIn("Conversation so far:", queries[1])
-        self.assertIn("Write a long essay.", queries[1])
-        self.assertNotIn(INTERRUPTION_MARKER_TEXT, queries[2])
-        self.assertIsInstance(follow_up_events[-1][-1], TurnComplete)
+                self.assertIsInstance(first_events[-1], TurnCancelled)
+                self.assertEqual(len(connect_calls), 2)
+                self.assertFalse(connect_calls[1].disconnected)
+                self.assertIsNotNone(first_events[-1].runtime_connection)
+                self.assertIsNotNone(follow_up_events[0][-1].runtime_connection)
+                self.assertNotEqual(
+                    first_events[-1].runtime_connection.id,
+                    follow_up_events[0][-1].runtime_connection.id,
+                )
+                self.assertIs(
+                    follow_up_events[0][-1].runtime_connection,
+                    follow_up_events[1][-1].runtime_connection,
+                )
+                self.assertIn("Conversation so far:", queries[1])
+                self.assertIn("Write a long essay.", queries[1])
+                self.assertNotIn(INTERRUPTION_MARKER_TEXT, queries[2])
+                self.assertIsInstance(follow_up_events[-1][-1], TurnComplete)
 
+    @pytest.mark.usefixtures("scripted_sdk_cli")
     def test_interrupt_session_closes_when_interrupt_fails(self):
         """A failed interrupt drops the session so a still-running query cannot be resumed."""
         from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _ClaudeClientState
@@ -3602,7 +3677,7 @@ class TestStreamEventStreaming(unittest.TestCase):
                 interrupted = await executor.interrupt_session("session-a")
 
             self.assertTrue(interrupted)
-            close_session.assert_awaited_once_with("session-a")
+            close_session.assert_awaited_once_with("session-a", expected_client=client)
 
         _run(_t())
 
@@ -3986,11 +4061,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             ToolResultBlock = _ToolResultBlock
             TextBlock = type("TextBlock", (), {})
             ThinkingBlock = type("ThinkingBlock", (), {})
-            ClaudeAgentOptions = type(
-                "ClaudeAgentOptions",
-                (),
-                {"__init__": lambda self, **kwargs: self.__dict__.update(kwargs)},
-            )
+            ClaudeAgentOptions = _sdk_types().ClaudeAgentOptions
             messages = [
                 _AssistantMessage([_ToolUseBlock("tool_1", "fail", {})]),
                 _UserMessage(
@@ -4065,11 +4136,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             ToolResultBlock = _ToolResultBlock
             TextBlock = type("TextBlock", (), {})
             ThinkingBlock = type("ThinkingBlock", (), {})
-            ClaudeAgentOptions = type(
-                "ClaudeAgentOptions",
-                (),
-                {"__init__": lambda self, **kwargs: self.__dict__.update(kwargs)},
-            )
+            ClaudeAgentOptions = _sdk_types().ClaudeAgentOptions
             messages = [
                 _AssistantMessage([_ToolUseBlock("tool_1", "blocked_tool", {})]),
                 _UserMessage(
@@ -4207,7 +4274,7 @@ async def test_anthropic_api_key_stripped_during_connect(
     class _StubClient:
         """Minimal client whose connect() captures os.environ."""
 
-        def __init__(self, options):
+        def __init__(self, options, transport=None):
             """Store options for protocol compliance.
 
             :param options: SDK options object (unused by stub).
@@ -4243,7 +4310,9 @@ async def test_anthropic_api_key_stripped_during_connect(
         monkeypatch.setenv(name, value)
 
     executor = ex.ClaudeSDKExecutor()
-    options = SimpleNamespace(env={})
+    from claude_agent_sdk import ClaudeAgentOptions
+
+    options = ClaudeAgentOptions()
     try:
         await executor._get_or_create_client(
             _StubSDK,  # type: ignore[arg-type]
@@ -4275,6 +4344,247 @@ async def test_anthropic_api_key_stripped_during_connect(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    "handover,outcome",
+    [
+        pytest.param("current", "error", id="current-error"),
+        pytest.param("current", "cancel", id="current-cancel"),
+        pytest.param("ready", "error", id="replaced-error"),
+        pytest.param("ready", "cancel", id="replaced-cancel"),
+        pytest.param("ready", "terminal", id="replaced-terminal-error"),
+        pytest.param("ready", "auth", id="replaced-auth-error"),
+        pytest.param("closing", "error", id="replaced-during-close"),
+    ],
+)
+async def test_retired_turn_cannot_close_or_crash_its_replacement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, handover: str, outcome: str
+) -> None:
+    from claude_agent_sdk.types import ResultMessage, StreamEvent
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    reached, finish = asyncio.Event(), asyncio.Event()
+    closing, release_close = asyncio.Event(), asyncio.Event()
+
+    class SDK(_sdk_types()):
+        class ClaudeSDKClient(_SDKClient):
+            async def receive_response(self):
+                yield StreamEvent(
+                    uuid="call",
+                    session_id="cli-session",
+                    event={"type": "message_start", "message": {"usage": {"input_tokens": 7}}},
+                )
+                reached.set()
+                await finish.wait()
+                if outcome == "error":
+                    raise RuntimeError("origin runtime failed")
+                yield ResultMessage(
+                    subtype="error",
+                    session_id="cli-session",
+                    result="Not logged in. Please run /login"
+                    if outcome == "auth"
+                    else "Tool failed",
+                    total_cost_usd=0,
+                    duration_ms=1,
+                    duration_api_ms=1,
+                    is_error=True,
+                    num_turns=1,
+                    usage={"input_tokens": 7},
+                )
+
+    SDK.StreamEvent = StreamEvent
+    SDK.ResultMessage = ResultMessage
+    executor = ClaudeSDKExecutor()
+    forced = []
+    force_close = executor._force_close_client
+    original = None
+    successor = None
+    turn = None
+
+    async def observe_close(client):
+        forced.append(client)
+        if handover == "closing" and original is not None and client is original.client:
+            closing.set()
+            await release_close.wait()
+        await force_close(client)
+
+    def resources(state, name):
+        relay = Mock()
+        path = tmp_path / f"{name}.json"
+        path.write_text("{}")
+        state.mcp_relay, state.settings_file = relay, path
+        return relay, path
+
+    async def replace_client():
+        nonlocal successor
+        await executor._get_or_create_client(
+            SDK, session_key="session", options=original.client.options, model=None
+        )
+        successor = executor._clients["session"]
+        return resources(successor, "replacement")
+
+    async def consume():
+        return [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "hello", "session_id": "session"}], [], ""
+            )
+        ]
+
+    monkeypatch.setattr(executor, "_force_close_client", observe_close)
+    try:
+        async with asyncio.timeout(5):
+            with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=SDK):
+                turn = asyncio.create_task(consume())
+                await reached.wait()
+                original = executor._clients["session"]
+                original_relay, original_path = resources(original, "original")
+                if handover == "ready":
+                    await executor.close_session("session")
+                    successor_relay, successor_path = await replace_client()
+                if outcome == "cancel":
+                    turn.cancel()
+                else:
+                    finish.set()
+                if handover == "closing":
+                    await closing.wait()
+                    successor_relay, successor_path = await replace_client()
+                    release_close.set()
+                if outcome == "cancel":
+                    with pytest.raises(asyncio.CancelledError):
+                        await turn
+                else:
+                    events = await turn
+                    error = next(event for event in events if isinstance(event, ExecutorError))
+                    assert error.usage["input_tokens"] == 7
+                    assert error.runtime_connection is original.runtime_connection
+                    assert error.preserve_session == (handover != "current")
+                await asyncio.gather(*executor._cancel_close_tasks)
+                original_relay.close.assert_called_once_with()
+                assert not original_path.exists() and forced.count(original.client) == 1
+                if handover == "current":
+                    assert not executor._clients
+                    assert ("session" in executor._crashed_sessions) == (outcome == "error")
+                else:
+                    assert executor._clients.get("session") is successor
+                    assert "session" not in executor._crashed_sessions
+                    assert successor.runtime_connection.id != original.runtime_connection.id
+                    successor_relay.close.assert_not_called()
+                    assert successor_path.exists() and successor.client not in forced
+    finally:
+        release_close.set()
+        if turn is not None and not turn.done():
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+        await asyncio.gather(*executor._cancel_close_tasks)
+        await executor.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_late_interrupt_failure_preserves_a_connected_replacement() -> None:
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SDK(_sdk_types()):
+        class ClaudeSDKClient(_SDKClient):
+            async def interrupt(self):
+                entered.set()
+                await release.wait()
+                raise RuntimeError("old interrupt failed")
+
+    executor = ClaudeSDKExecutor()
+    interrupt = None
+    try:
+        async with asyncio.timeout(5):
+            await executor._get_or_create_client(
+                SDK, session_key="session", options=SDK.ClaudeAgentOptions(), model=None
+            )
+            original = executor._clients["session"].runtime_connection
+            interrupt = asyncio.create_task(executor.interrupt_session("session"))
+            await entered.wait()
+            await executor.close_session("session")
+            await executor._get_or_create_client(
+                SDK, session_key="session", options=SDK.ClaudeAgentOptions(), model=None
+            )
+            successor = executor._clients["session"]
+            release.set()
+            assert await interrupt is True
+            assert executor._clients.get("session") is successor
+            assert successor.runtime_connection is not original
+    finally:
+        release.set()
+        if interrupt is not None:
+            await asyncio.gather(interrupt, return_exceptions=True)
+        await executor.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_runtime_connections_follow_connected_clients_and_survive_model_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner import claude_sdk_executor as ex
+
+    connections = Mock(wraps=ex.ExecutorRuntimeConnection)
+    monkeypatch.setattr(ex, "ExecutorRuntimeConnection", connections)
+    connected: list[_SDKClient] = []
+
+    class Client(_SDKClient):
+        def __init__(self, options, transport=None):
+            super().__init__(options, transport)
+            self.set_model = AsyncMock()
+
+        async def connect(self):
+            assert connections.call_count == len(connected)
+            connected.append(self)
+
+    sdk = _sdk_types()
+    sdk.ClaudeSDKClient = Client
+    executor = ex.ClaudeSDKExecutor()
+    replacement = ex.ClaudeSDKExecutor()
+    options = sdk.ClaudeAgentOptions()
+    assert not executor._clients and connections.call_count == 0
+    try:
+        first = await executor._get_or_create_client(
+            sdk, session_key="first", options=options, model=None
+        )
+        original = executor._clients["first"].runtime_connection
+        assert original is not None and original.harness == "claude-sdk"
+        assert original.session_key == "first"
+        assert (
+            await executor._get_or_create_client(
+                sdk, session_key="first", options=options, model="example-model"
+            )
+            is first
+        )
+        assert executor._clients["first"].runtime_connection is original
+        first.set_model.assert_awaited_once_with("example-model")
+
+        await executor._get_or_create_client(
+            sdk, session_key="second", options=options, model=None
+        )
+        sibling = executor._clients["second"].runtime_connection
+        assert sibling is not None and sibling.session_key == "second"
+        await executor.close_session("first")
+        await executor._get_or_create_client(sdk, session_key="first", options=options, model=None)
+        relaunched = executor._clients["first"].runtime_connection
+        await replacement._get_or_create_client(
+            sdk, session_key="first", options=options, model=None
+        )
+        replaced = replacement._clients["first"].runtime_connection
+        assert relaunched is not None and replaced is not None
+        assert len({item.id for item in [original, sibling, relaunched, replaced]}) == 4
+        assert connections.call_count == len(connected) == 4
+    finally:
+        await executor.close()
+        await replacement.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
 async def test_get_or_create_client_surfaces_cli_stderr_on_connect_timeout(monkeypatch):
     """A connect timeout must include the CLI's stderr tail in the
     raised ``TimeoutError`` so CI logs surface what the subprocess was
@@ -4284,9 +4594,11 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_timeout(monke
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
     monkeypatch.setattr(cse, "_CONNECT_TIMEOUT_SECONDS", 0.2)
+    connections = Mock(wraps=cse.ExecutorRuntimeConnection)
+    monkeypatch.setattr(cse, "ExecutorRuntimeConnection", connections)
 
     class _StubClient:
-        def __init__(self, options) -> None:
+        def __init__(self, options, transport=None) -> None:
             self.options = options
             # ``_force_close_client`` reads these on the failure path.
             self._query = None
@@ -4307,7 +4619,9 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_timeout(monke
         ClaudeSDKClient = _StubClient
 
     executor = ClaudeSDKExecutor()
-    options = SimpleNamespace(stderr=None)
+    from claude_agent_sdk import ClaudeAgentOptions
+
+    options = ClaudeAgentOptions()
 
     with pytest.raises(TimeoutError) as excinfo:
         await executor._get_or_create_client(
@@ -4325,6 +4639,8 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_timeout(monke
     # ``_tee_stderr`` must be unwired in the finally so the buffer can be
     # GC'd and post-connect stderr flows directly to the original callback.
     assert options.stderr is None
+    assert not executor._clients
+    connections.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -5564,7 +5880,7 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
         HookMatcher = SdkHookMatcher
 
         class ClaudeSDKClient(_SDKClient):
-            def __init__(self, options):
+            def __init__(self, options, transport=None):
                 captured_options["tools"] = options.tools
                 captured_options["allowed_tools"] = options.allowed_tools
                 captured_options["hooks"] = options.hooks
@@ -5748,7 +6064,7 @@ async def test_failed_brokered_cli_client_removes_settings_file(
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, PreparedClaudeCli
 
     class StubClient:
-        def __init__(self, options: object) -> None:
+        def __init__(self, options: object, transport=None) -> None:
             if fail_at == "constructor":
                 raise RuntimeError("client construction failed")
 
@@ -5770,7 +6086,9 @@ async def test_failed_brokered_cli_client_removes_settings_file(
             stop=Mock(),
         ),
     )
-    options = SimpleNamespace(env={}, settings=None, stderr=None)
+    from claude_agent_sdk import ClaudeAgentOptions
+
+    options = ClaudeAgentOptions()
     try:
         with (
             pytest.raises((RuntimeError, TimeoutError)),
@@ -5789,12 +6107,14 @@ async def test_failed_brokered_cli_client_removes_settings_file(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
 async def test_get_or_create_client_surfaces_cli_stderr_on_connect_error() -> None:
     """A non-timeout connect failure includes captured CLI stderr."""
+    from omnigent.inner import claude_sdk_executor as ex
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
     class _StubClient:
-        def __init__(self, options: object) -> None:
+        def __init__(self, options: object, transport=None) -> None:
             self._stderr_cb = getattr(options, "stderr", None)
             self._query = None
             self._transport = None
@@ -5811,9 +6131,16 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_error() -> No
         ClaudeSDKClient = _StubClient
 
     executor = ClaudeSDKExecutor()
-    options = type("Opts", (), {"stderr": None})()
+    from claude_agent_sdk import ClaudeAgentOptions
 
-    with pytest.raises(RuntimeError) as excinfo:
+    options = ClaudeAgentOptions()
+
+    with (
+        patch.object(
+            ex, "ExecutorRuntimeConnection", wraps=ex.ExecutorRuntimeConnection
+        ) as connections,
+        pytest.raises(RuntimeError) as excinfo,
+    ):
         await executor._get_or_create_client(
             _StubSDK,  # type: ignore[arg-type]
             session_key="test-session",
@@ -5826,6 +6153,8 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_error() -> No
         f"Stderr not included in connect error.\nExpected 'unknown option' in: {msg!r}"
     )
     assert "Command failed" in msg, msg
+    assert not executor._clients
+    connections.assert_not_called()
 
 
 if __name__ == "__main__":
@@ -5838,7 +6167,13 @@ if __name__ == "__main__":
 
 
 @pytest.mark.asyncio
-async def test_result_message_usage_populates_turn_complete_usage() -> None:
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    "replacement", ["none", "policy", "stream", "model", "request-denied", "response-denied"]
+)
+async def test_result_message_usage_populates_turn_complete_usage(
+    replacement: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """``ResultMessage.usage`` flows through to ``TurnComplete.usage``.
 
     The claude-sdk executor must extract the provider-reported token counts
@@ -5859,8 +6194,12 @@ async def test_result_message_usage_populates_turn_complete_usage() -> None:
     )
     from claude_agent_sdk.types import ResultMessage as SDKResultMessage
     from claude_agent_sdk.types import StreamEvent as SDKStreamEvent
+    from claude_agent_sdk.types import SystemMessage as SDKSystemMessage
 
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import ExecutorError
+
+    model_entered, model_released = asyncio.Event(), asyncio.Event()
 
     class _Sentinel:
         pass
@@ -5885,29 +6224,121 @@ async def test_result_message_usage_populates_turn_complete_usage() -> None:
     class _FakeSDK(_sdk_types()):
         AssistantMessage = _Sentinel
         UserMessage = _Sentinel
-        SystemMessage = _Sentinel
+        SystemMessage = SDKSystemMessage
         StreamEvent = SDKStreamEvent
         ResultMessage = SDKResultMessage
         ClaudeAgentOptions = SDKClaudeAgentOptions
         messages = [sdk_result]
 
         class ClaudeSDKClient(_SDKClient):
+            async def set_model(self, _model):
+                model_entered.set()
+                await model_released.wait()
+
             async def receive_response(self):
+                if replacement == "stream":
+                    await replace_client()
+                if replacement == "policy":
+                    yield SDKSystemMessage(subtype="compact_boundary", data={})
                 for message in _FakeSDK.messages:
                     yield message
 
     executor = ClaudeSDKExecutor()
-    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
-        events = [
-            e
-            async for e in executor.run_turn(
-                [{"role": "user", "content": "hi"}],
-                [],
-                "",
-            )
-        ]
+    retired = []
+    checkpoint_reads: list[Mock] = []
+    turn_task = None
 
-    turn = next(e for e in events if isinstance(e, TurnComplete))
+    async def replace_client():
+        session_key = next(iter(executor._clients))
+        original = executor._clients.pop(session_key)
+        retired.append(original)
+        await executor._get_or_create_client(
+            _FakeSDK, session_key=session_key, options=original.client.options, model=None
+        )
+        if replacement == "policy":
+            successor = executor._clients[session_key]
+            for state, generation in [(original, 3), (successor, 11)]:
+                state.transcript.generation = generation
+                state.transcript.token_count = generation * 100
+                state.interrupted = True
+                checkpoint = Mock(wraps=state.transcript.checkpoint_since)
+                monkeypatch.setattr(state.transcript, "checkpoint_since", checkpoint)
+                checkpoint_reads.append(checkpoint)
+
+    async def evaluate_policy(phase, _data):
+        denied_phase = {
+            "request-denied": "PHASE_LLM_REQUEST",
+            "response-denied": "PHASE_LLM_RESPONSE",
+        }.get(replacement)
+        if phase == denied_phase:
+            await replace_client()
+            return SimpleNamespace(action="POLICY_ACTION_DENY", reason="scripted refusal")
+        if phase == "PHASE_LLM_REQUEST" and replacement == "policy":
+            await replace_client()
+        return SimpleNamespace(action="POLICY_ACTION_ALLOW")
+
+    if replacement in {"policy", "request-denied", "response-denied"}:
+        executor._policy_evaluator = evaluate_policy
+    try:
+        with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
+            if replacement == "model":
+                await executor._get_or_create_client(
+                    _FakeSDK,
+                    session_key="default",
+                    options=SDKClaudeAgentOptions(),
+                    model="before",
+                )
+
+            async def consume_turn():
+                return [
+                    event
+                    async for event in executor.run_turn(
+                        [{"role": "user", "content": "hi"}], [], ""
+                    )
+                ]
+
+            async with asyncio.timeout(5):
+                turn_task = asyncio.create_task(consume_turn())
+                if replacement == "model":
+                    await model_entered.wait()
+                    await replace_client()
+                    model_released.set()
+                events = await turn_task
+        current_state = next(iter(executor._clients.values()))
+        current = current_state.runtime_connection
+        assert current is not None
+        if replacement == "policy":
+            checkpoint_reads[0].assert_called_once_with(3)
+            checkpoint_reads[1].assert_not_called()
+            assert not retired[0].interrupted
+            assert current_state.interrupted
+            assert current_state.transcript.generation == 11
+            assert current_state.transcript.token_count == 1100
+    finally:
+        model_released.set()
+        if turn_task is not None and not turn_task.done():
+            turn_task.cancel()
+            await asyncio.gather(turn_task, return_exceptions=True)
+        for state in retired:
+            await state.client.disconnect()
+        await executor.close()
+
+    denied = replacement in {"request-denied", "response-denied"}
+    turn = next(e for e in events if isinstance(e, ExecutorError if denied else TurnComplete))
+    assert turn.runtime_connection is not None
+    if replacement == "none":
+        assert turn.runtime_connection is current
+    else:
+        assert len(retired) == 1
+        assert turn.runtime_connection is retired[0].runtime_connection
+        assert turn.runtime_connection.id != current.id
+    if denied:
+        assert isinstance(turn, ExecutorError) and turn.preserve_session
+        assert "scripted refusal" in turn.message
+        assert not any(isinstance(event, TurnComplete) for event in events)
+        if replacement == "request-denied":
+            assert turn.usage is None
+            return
 
     # Provider-reported counts must appear verbatim — if this is None the
     # REPL context ring will never update after the first turn for claude-sdk.
@@ -5940,17 +6371,15 @@ async def test_result_message_usage_populates_turn_complete_usage() -> None:
         "extra usage keys from ResultMessage.usage should be forwarded verbatim."
     )
 
-    # context_tokens is the real prompt size = input + cache_creation +
-    # cache_read (500 + 0 + 50). The runner reads this to track context-window
-    # fill; without it the runner falls back to total_tokens (input + output,
-    # non-cached only), which under-counts because the bulk of a long
-    # conversation's prompt lives in cache_read_input_tokens. Note it differs
-    # from total_tokens here (550 != 700) precisely because total ignores the
-    # cached prompt while context includes it.
-    assert turn.usage["context_tokens"] == 550, (
-        f"context_tokens {turn.usage.get('context_tokens')} != 550 (500+0+50) — "
-        "context_tokens must sum input + cache_creation + cache_read so the "
-        "runner reports accurate, accumulating context-window fill."
+    # A one-call turn (num_turns=1): its total is that call's usage, so
+    # context_tokens = input + cache_creation + cache_read + reply
+    # (500 + 0 + 50 + 200). It differs from total_tokens (750 != 700) because
+    # total ignores the cached prompt while context includes it. After a
+    # compaction the total also holds the summarizing call, so it measures nothing.
+    expected_context = None if replacement == "policy" else 750
+    assert turn.usage.get("context_tokens") == expected_context, (
+        f"context_tokens {turn.usage.get('context_tokens')} != {expected_context} — "
+        "context_tokens must sum the call's input, cache buckets and reply."
     )
 
     # The resolved model is forwarded in usage so the server cost path can
@@ -5963,6 +6392,7 @@ async def test_result_message_usage_populates_turn_complete_usage() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
 async def test_result_message_is_error_yields_executor_error() -> None:
     """``ResultMessage`` with ``is_error=True`` must surface as ``ExecutorError``.
 
@@ -6000,6 +6430,8 @@ async def test_result_message_is_error_yields_executor_error() -> None:
     assert "Not logged in" in errors[0].message, (
         f"ExecutorError.message {errors[0].message!r} does not contain the failure text."
     )
+    assert errors[0].runtime_connection is not None
+    assert errors[0].runtime_connection.harness == "claude-sdk"
 
     # Must not also appear as assistant content
     turns = [e for e in events if isinstance(e, TurnComplete)]
@@ -6473,6 +6905,231 @@ async def test_context_tokens_uses_last_call_not_cumulative_on_multi_iteration_t
     )
 
 
+def _scripted_usage_sdk(turn_scripts: list[list[object]]):
+    """Real SDK message types whose client replays one script per turn."""
+    from claude_agent_sdk import types as sdk_types
+
+    class _FakeSDK(_sdk_types()):
+        AssistantMessage = sdk_types.AssistantMessage
+        UserMessage = sdk_types.UserMessage
+        SystemMessage = sdk_types.SystemMessage
+        StreamEvent = sdk_types.StreamEvent
+        ResultMessage = sdk_types.ResultMessage
+        ClaudeAgentOptions = sdk_types.ClaudeAgentOptions
+        TextBlock = sdk_types.TextBlock
+        ThinkingBlock = sdk_types.ThinkingBlock
+        ToolUseBlock = sdk_types.ToolUseBlock
+        ToolResultBlock = sdk_types.ToolResultBlock
+
+        class ClaudeSDKClient(_SDKClient):
+            async def receive_response(self):
+                for message in turn_scripts.pop(0):
+                    yield message
+
+    return _FakeSDK
+
+
+def _sdk_result(usage: dict[str, int], num_turns: int):
+    from claude_agent_sdk.types import ResultMessage
+
+    return ResultMessage(
+        subtype="result",
+        session_id="s1",
+        result="done",
+        total_cost_usd=0.0,
+        duration_ms=100,
+        duration_api_ms=80,
+        is_error=False,
+        num_turns=num_turns,
+        usage=usage,
+    )
+
+
+async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
+    """Drive the real executor through each scripted turn; return each turn's usage."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    executor = ClaudeSDKExecutor()
+    usages = []
+    with patch(
+        "omnigent.inner.claude_sdk_executor._ensure_sdk",
+        return_value=_scripted_usage_sdk(turn_scripts),
+    ):
+        while turn_scripts:
+            events = [
+                event
+                async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")
+            ]
+            turn = next(event for event in events if isinstance(event, TurnComplete))
+            assert turn.usage is not None
+            usages.append(turn.usage)
+    await executor.close()
+    return usages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["non_streaming", "streaming"])
+async def test_context_tokens_measure_last_main_call_with_subagent_traffic(
+    streaming: bool,
+) -> None:
+    """Context is the last main-session call's prompt plus reply; billing sums every call.
+
+    The turn reads a file, delegates to a subagent, and replies. Subagent calls
+    (``parent_tool_use_id`` set) arrive mid-turn and again after the final main
+    call, as a background agent's would; neither may move the parent's meter.
+    """
+    from claude_agent_sdk.types import (
+        AssistantMessage,
+        StreamEvent,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    first_call = {
+        "input_tokens": 300,
+        "cache_creation_input_tokens": 200,
+        "cache_read_input_tokens": 10000,
+        "output_tokens": 40,
+    }
+    final_call = {
+        "input_tokens": 500,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 10540,
+        "output_tokens": 60,
+    }
+    subagent_call = {"input_tokens": 90000, "output_tokens": 900}
+    turn_total = {
+        "input_tokens": 800,
+        "cache_creation_input_tokens": 200,
+        "cache_read_input_tokens": 20540,
+        "output_tokens": 100,
+    }
+
+    def call(blocks, usage, parent=None):
+        messages: list[object] = []
+        if streaming:
+            # The prompt arrives first; the reply's size only in message_delta.
+            prompt = {**usage, "output_tokens": 1}
+            messages += [
+                StreamEvent(
+                    uuid="u",
+                    session_id="s1",
+                    event={"type": "message_start", "message": {"usage": prompt}},
+                    parent_tool_use_id=parent,
+                ),
+                StreamEvent(
+                    uuid="u",
+                    session_id="s1",
+                    event={
+                        "type": "message_delta",
+                        "usage": {"output_tokens": usage["output_tokens"]},
+                    },
+                    parent_tool_use_id=parent,
+                ),
+            ]
+            # A streamed AssistantMessage carries the stale message_start usage.
+            usage = prompt
+        messages.append(
+            AssistantMessage(
+                content=blocks, model="claude-sonnet-4", parent_tool_use_id=parent, usage=usage
+            )
+        )
+        return messages
+
+    script = [
+        *call([ToolUseBlock(id="toolu_read", name="Read", input={})], first_call),
+        UserMessage(content=[ToolResultBlock(tool_use_id="toolu_read", content="x")]),
+        *call([TextBlock(text="sub")], subagent_call, parent="toolu_task"),
+        *call([TextBlock(text="done")], final_call),
+        *call([TextBlock(text="late")], subagent_call, parent="toolu_task"),
+        _sdk_result(turn_total, num_turns=2),
+    ]
+
+    [usage] = await _run_usage_turns([script])
+
+    # 500 + 0 + 10540 + 60: the final main call's prompt and reply, not the
+    # turn total (21540 + 100) and not a subagent's call.
+    assert usage["context_tokens"] == 11100
+    assert usage["input_tokens"] == 800
+    assert usage["output_tokens"] == 100
+    assert usage["total_tokens"] == 900
+    assert usage["cache_read_input_tokens"] == 20540
+    assert usage["cache_creation_input_tokens"] == 200
+
+
+@pytest.mark.asyncio
+async def test_context_tokens_not_measured_from_multi_call_turn_total() -> None:
+    """A provider that reports only a multi-call turn total measures no context.
+
+    A one-call turn's total is that call, so it measures the window. A later
+    multi-call turn without per-call usage keeps that reading until compaction
+    makes it stale; after that it reports no ``context_tokens`` until a call
+    made after compaction measures the window again.
+    """
+    from claude_agent_sdk.types import AssistantMessage, StreamEvent, SystemMessage, TextBlock
+
+    def reply():
+        return AssistantMessage(content=[TextBlock(text="ok")], model="claude-sonnet-4")
+
+    single_call_total = {"input_tokens": 500, "cache_read_input_tokens": 50, "output_tokens": 200}
+    multi_call_total = {
+        "input_tokens": 3000,
+        "cache_read_input_tokens": 30000,
+        "output_tokens": 400,
+    }
+    pre_compaction_call = StreamEvent(
+        uuid="u",
+        session_id="s1",
+        event={"type": "message_start", "message": {"usage": {"input_tokens": 150000}}},
+    )
+
+    post_compaction_call = [
+        StreamEvent(
+            uuid="u",
+            session_id="s1",
+            event={"type": "message_start", "message": {"usage": {"input_tokens": 9000}}},
+        ),
+        StreamEvent(
+            uuid="u",
+            session_id="s1",
+            event={"type": "message_delta", "usage": {"output_tokens": 30}},
+        ),
+    ]
+
+    measured, carried, compacted, after_compaction, remeasured = await _run_usage_turns(
+        [
+            [reply(), _sdk_result(single_call_total, num_turns=1)],
+            [reply(), reply(), _sdk_result(multi_call_total, num_turns=3)],
+            [
+                pre_compaction_call,
+                SystemMessage(subtype="compact_boundary", data={}),
+                reply(),
+                _sdk_result(multi_call_total, num_turns=2),
+            ],
+            [reply(), reply(), _sdk_result(multi_call_total, num_turns=3)],
+            [
+                pre_compaction_call,
+                SystemMessage(subtype="compact_boundary", data={}),
+                *post_compaction_call,
+                reply(),
+                _sdk_result(multi_call_total, num_turns=2),
+            ],
+        ]
+    )
+    assert measured["context_tokens"] == 750
+    assert carried["context_tokens"] == 750
+    assert carried["input_tokens"] == 3000
+    assert carried["output_tokens"] == 400
+    assert carried["total_tokens"] == 3400
+    assert "context_tokens" not in compacted
+    assert "context_tokens" not in after_compaction
+    assert after_compaction["total_tokens"] == 3400
+    # A call made after compaction measures the window again.
+    assert remeasured["context_tokens"] == 9030
+
+
 @pytest.mark.asyncio
 async def test_context_tokens_emitted_when_turn_ends_without_result_message() -> None:
     """A turn that never reaches ``ResultMessage`` still reports ``context_tokens``.
@@ -6657,6 +7314,7 @@ async def test_assistant_message_model_flows_to_turn_usage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
 async def test_result_message_usage_none_yields_turn_complete_without_usage() -> None:
     """When ``ResultMessage.usage`` is ``None``, ``TurnComplete.usage`` is ``None``.
 
@@ -7260,7 +7918,7 @@ class TestToolCallPolicyGate(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -7288,7 +7946,7 @@ class TestToolCallPolicyGate(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -7301,624 +7959,180 @@ class TestToolCallPolicyGate(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Tests: Compaction detection via PreCompact hook
+# Tests: compaction checkpoints from the CLI stream
 # ---------------------------------------------------------------------------
 
 
-def test_precompact_hook_emits_compaction_complete_with_session_messages(monkeypatch) -> None:
-    """When PreCompact fires and a ResultMessage carries a session_id,
-    CompactionComplete is emitted with compacted_messages read from
-    the CLI's session transcript."""
-    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
-    from omnigent.inner.executor import CompactionComplete
-
-    monkeypatch.setattr("omnigent.inner.claude_sdk_executor._find_system_claude", lambda: None)
-
-    class _ResultMessage:
-        def __init__(self, session_id, result):
-            self.session_id = session_id
-            self.result = result
-            self.content = []
-            self.model = "claude-test"
-            self.usage = type(
-                "U",
-                (),
-                {
-                    "input_tokens": 500,
-                    "output_tokens": 100,
-                },
-            )()
-
-    class _SystemMessage:
-        def __init__(self, subtype, data, hook_event_name=None):
-            self.subtype = subtype
-            self.data = data
-            self.hook_event_name = hook_event_name
-
-    class _HookEventMessage(_SystemMessage):
-        pass
-
-    class _FakeSessionMessage:
-        def __init__(self, type, message):
-            self.type = type
-            self.message = message
-
-    class _FakeSDK(_sdk_types()):
-        SystemMessage = _SystemMessage
-        ResultMessage = _ResultMessage
-        messages: list = []
-
-        class ClaudeSDKClient(_SDKClient):
-            async def query(self, prompt, session_id="default"):
-                _FakeSDK.messages = [
-                    _HookEventMessage(
-                        subtype="hook_started",
-                        data={"hook_event": "PreCompact"},
-                        hook_event_name="PreCompact",
-                    ),
-                    _ResultMessage("claude-uuid-123", "compacted result"),
-                ]
-
-            async def receive_response(self):
-                for message in _FakeSDK.messages:
-                    yield message
-
-    fake_session_msgs = [
-        _FakeSessionMessage("user", {"content": [{"type": "text", "text": "hi"}]}),
-        _FakeSessionMessage("assistant", {"content": [{"type": "text", "text": "compacted"}]}),
-    ]
-
-    async def _t():
-        executor = ClaudeSDKExecutor()
-        with (
-            patch(
-                "omnigent.inner.claude_sdk_executor._ensure_sdk",
-                return_value=_FakeSDK,
-            ),
-            patch(
-                "claude_agent_sdk.get_session_messages",
-                return_value=fake_session_msgs,
-            ) as mock_get_msgs,
-        ):
-            events = [
-                e
-                async for e in executor.run_turn(
-                    [{"role": "user", "content": "hi", "session_id": "s1"}],
-                    [],
-                    "",
-                )
-            ]
-
-        compaction_events = [e for e in events if isinstance(e, CompactionComplete)]
-        assert len(compaction_events) == 1
-        ce = compaction_events[0]
-        assert ce.compacted_messages is not None
-        assert len(ce.compacted_messages) == 2
-        assert ce.compacted_messages[0]["role"] == "user"
-        assert ce.compacted_messages[1]["role"] == "assistant"
-        mock_get_msgs.assert_called_once_with("claude-uuid-123", directory=None)
-        # CompactionStarted before CompactionComplete before TurnComplete
-        from omnigent.inner.executor import CompactionStarted
-
-        started_events = [e for e in events if isinstance(e, CompactionStarted)]
-        assert len(started_events) == 1
-        turn_completes = [e for e in events if isinstance(e, TurnComplete)]
-        assert len(turn_completes) == 1
-        assert events.index(started_events[0]) < events.index(compaction_events[0])
-        assert events.index(compaction_events[0]) < events.index(turn_completes[0])
-
-    _run(_t())
-
-
-def test_precompact_exception_persists_compaction_before_executor_error(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """A stream failure after PreCompact still emits the durable boundary."""
-    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
-    from omnigent.inner.executor import CompactionComplete, CompactionStarted
-
-    monkeypatch.setattr("omnigent.inner.claude_sdk_executor._find_system_claude", lambda: None)
-
-    class _SystemMessage:
-        def __init__(self, subtype, data, hook_event_name=None, session_id=None):
-            self.subtype = subtype
-            self.data = data
-            self.hook_event_name = hook_event_name
-            self.session_id = session_id
-
-    class _FakeSessionMessage:
-        def __init__(self, type, message):
-            self.type = type
-            self.message = message
-
-    class _FakeSDK(_sdk_types()):
-        SystemMessage = _SystemMessage
-
-        class ClaudeSDKClient(_SDKClient):
-            async def receive_response(self):
-                yield _SystemMessage(
-                    subtype="hook_started",
-                    data={
-                        "hook_event": "PreCompact",
-                        "session_id": "claude-uuid-error",
-                        "transcript_path": str(transcript_path),
-                    },
-                    hook_event_name="PreCompact",
-                    session_id="claude-uuid-error",
-                )
-                with transcript_path.open("a", encoding="utf-8") as transcript:
-                    transcript.write(
-                        json.dumps(
-                            {
-                                "type": "user",
-                                "uuid": "compact-summary-1",
-                                "isCompactSummary": True,
-                                "message": {
-                                    "role": "user",
-                                    "content": "compacted summary",
-                                },
-                            }
-                        )
-                        + "\n"
-                    )
-                raise RuntimeError("Autocompact is thrashing: the context refilled to the limit")
-
-    fake_session_msgs = [
-        _FakeSessionMessage(
-            "assistant",
-            {"content": [{"type": "text", "text": "compacted summary"}]},
-        )
-    ]
-    transcript_path = tmp_path / "session.jsonl"
-    transcript_path.write_text(
-        json.dumps(
-            {
-                "type": "user",
-                "uuid": "precompact-1",
-                "message": {"role": "user", "content": "continue"},
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    async def _t():
-        executor = ClaudeSDKExecutor()
-        with (
-            patch(
-                "omnigent.inner.claude_sdk_executor._ensure_sdk",
-                return_value=_FakeSDK,
-            ),
-            patch(
-                "claude_agent_sdk.get_session_messages",
-                return_value=fake_session_msgs,
-            ) as mock_get_msgs,
-        ):
-            events = [
-                event
-                async for event in executor.run_turn(
-                    [{"role": "user", "content": "continue", "session_id": "s1"}],
-                    [],
-                    "",
-                )
-            ]
-
-        started = [event for event in events if isinstance(event, CompactionStarted)]
-        completed = [event for event in events if isinstance(event, CompactionComplete)]
-        errors = [event for event in events if isinstance(event, ExecutorError)]
-
-        assert len(started) == 1
-        assert len(completed) == 1
-        assert len(errors) == 1
-        assert not [event for event in events if isinstance(event, TurnComplete)]
-        assert events.index(started[0]) < events.index(completed[0])
-        assert events.index(completed[0]) < events.index(errors[0])
-        assert completed[0].compacted_messages == [
-            {
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "text", "text": "compacted summary"}],
-            }
-        ]
-        mock_get_msgs.assert_called_once_with("claude-uuid-error", directory=None)
-
-    _run(_t())
-
-
-@pytest.mark.parametrize(
-    ("transcript_location", "expect_checkpoint"),
-    [("top_level", True), ("nested", False)],
-)
-def test_precompact_exception_sdk_wire_payload_contract(
-    tmp_path: Path,
-    transcript_location: str,
-    expect_checkpoint: bool,
-    monkeypatch,
-) -> None:
-    """The SDK-decoded hook payload exposes a safe transcript boundary."""
+@pytest.fixture
+def compaction_stream(monkeypatch: pytest.MonkeyPatch):
+    """Script raw CLI responses while retaining the real transport tap and SDK parser."""
     import claude_agent_sdk as real_sdk
     from claude_agent_sdk._internal.message_parser import parse_message
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
-    from omnigent.inner.executor import CompactionComplete
 
-    monkeypatch.setattr("omnigent.inner.claude_sdk_executor._find_system_claude", lambda: None)
+    def configure(turns):
+        responses = iter(turns)
+        prompts = []
 
-    class _FakeSessionMessage:
-        def __init__(self, type, message):
-            self.type = type
-            self.message = message
-
-    transcript_path = tmp_path / "session.jsonl"
-    transcript_path.write_text(
-        json.dumps(
-            {
-                "type": "user",
-                "uuid": "precompact-wire-1",
-                "message": {"role": "user", "content": "continue"},
+        async def raw_messages(self):
+            for frame in next(responses):
+                if isinstance(frame, Exception):
+                    raise frame
+                yield {"parent_tool_use_id": None, **frame}
+            yield {
+                "type": "result",
+                "subtype": "success",
+                "session_id": "c9a2d66b-163e-488d-b311-14f29fb157eb",
+                "duration_ms": 1,
+                "duration_api_ms": 1,
+                "is_error": False,
+                "num_turns": 0,
+                "total_cost_usd": 0.0,
+                "usage": {},
             }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    raw_hook_payload = {
-        "type": "system",
-        "subtype": "hook_started",
-        "hook_id": "hook-precompact-wire-1",
-        "hook_name": "PreCompact:auto",
-        "hook_event": "PreCompact",
-        "uuid": "hook-event-precompact-wire-1",
-        "session_id": "claude-uuid-wire",
-        "cwd": str(tmp_path),
-        "trigger": "auto",
-        "custom_instructions": None,
-    }
-    if transcript_location == "top_level":
-        raw_hook_payload["transcript_path"] = str(transcript_path)
-    else:
-        raw_hook_payload["input"] = {"transcript_path": str(transcript_path)}
 
-    hook_message = parse_message(raw_hook_payload)
-    assert isinstance(hook_message, real_sdk.HookEventMessage)
+        class _FakeSDK(_sdk_types()):
+            AssistantMessage = real_sdk.AssistantMessage
+            UserMessage = real_sdk.UserMessage
+            SystemMessage = real_sdk.SystemMessage
+            ResultMessage = real_sdk.ResultMessage
+            TextBlock = real_sdk.TextBlock
+            ThinkingBlock = real_sdk.ThinkingBlock
+            ToolUseBlock = real_sdk.ToolUseBlock
+            ToolResultBlock = real_sdk.ToolResultBlock
 
-    class _FakeSDK(_sdk_types()):
-        AssistantMessage = real_sdk.AssistantMessage
-        UserMessage = real_sdk.UserMessage
-        SystemMessage = real_sdk.SystemMessage
-        ResultMessage = real_sdk.ResultMessage
-        StreamEvent = real_sdk.StreamEvent
-
-        class ClaudeSDKClient(_SDKClient):
-            async def receive_response(self):
-                yield hook_message
-                with transcript_path.open("a", encoding="utf-8") as transcript:
-                    transcript.write(
-                        json.dumps(
-                            {
-                                "type": "user",
-                                "uuid": "compact-summary-wire-1",
-                                "isCompactSummary": True,
-                                "message": {
-                                    "role": "user",
-                                    "content": "compacted summary",
-                                },
-                            }
-                        )
-                        + "\n"
+            class ClaudeSDKClient(_SDKClient):
+                async def query(self, prompt, session_id="default"):
+                    prompts.append(
+                        prompt if isinstance(prompt, str) else [item async for item in prompt]
                     )
-                raise RuntimeError("Autocompact refilled the context")
 
-    fake_session_msgs = [
-        _FakeSessionMessage(
-            "assistant",
-            {"content": [{"type": "text", "text": "compacted summary"}]},
-        )
-    ]
+                async def receive_response(self):
+                    async for frame in self.transport.read_messages():
+                        yield parse_message(frame)
 
-    async def _t():
-        executor = ClaudeSDKExecutor()
-        with (
-            patch(
-                "omnigent.inner.claude_sdk_executor._ensure_sdk",
-                return_value=_FakeSDK,
-            ),
-            patch(
-                "claude_agent_sdk.get_session_messages",
-                return_value=fake_session_msgs,
-            ) as mock_get_messages,
-        ):
-            events = [
-                event
-                async for event in executor.run_turn(
-                    [{"role": "user", "content": "continue", "session_id": "s1"}],
-                    [],
-                    "",
-                )
-            ]
+        monkeypatch.setattr(SubprocessCLITransport, "read_messages", raw_messages)
+        monkeypatch.setattr("omnigent.inner.claude_sdk_executor._ensure_sdk", lambda: _FakeSDK)
+        return ClaudeSDKExecutor(), prompts
 
-        checkpoints = [event for event in events if isinstance(event, CompactionComplete)]
-        assert len(checkpoints) == int(expect_checkpoint)
-        if expect_checkpoint:
-            mock_get_messages.assert_called_once_with("claude-uuid-wire", directory=None)
-        else:
-            mock_get_messages.assert_not_called()
-
-    _run(_t())
+    return configure
 
 
-@pytest.mark.parametrize("session_read", [[], RuntimeError("transcript not flushed")])
-def test_precompact_exception_preserves_history_without_exportable_checkpoint(
-    tmp_path: Path,
-    session_read: list[object] | Exception,
+@pytest.mark.parametrize("trigger", ["manual", "auto"])
+@pytest.mark.parametrize("stream_failure", [False, True])
+def test_compaction_stream_exports_checkpoint_without_disk(
+    trigger: str, stream_failure: bool, compaction_stream
 ) -> None:
-    """An empty or failed export never replaces full history with a placeholder."""
-    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
-    from omnigent.inner.executor import CompactionComplete
-
-    transcript_path = tmp_path / "session.jsonl"
-    transcript_path.write_text("", encoding="utf-8")
-
-    class _SystemMessage:
-        def __init__(self, subtype, data, hook_event_name=None, session_id=None):
-            self.subtype = subtype
-            self.data = data
-            self.hook_event_name = hook_event_name
-            self.session_id = session_id
-
-    class _FakeSDK(_sdk_types()):
-        SystemMessage = _SystemMessage
-
-        class ClaudeSDKClient(_SDKClient):
-            async def receive_response(self):
-                yield _SystemMessage(
-                    subtype="hook_started",
-                    data={
-                        "hook_event": "PreCompact",
-                        "session_id": "claude-uuid-error",
-                        "transcript_path": str(transcript_path),
-                    },
-                    hook_event_name="PreCompact",
-                    session_id="claude-uuid-error",
-                )
-                with transcript_path.open("a", encoding="utf-8") as transcript:
-                    transcript.write(
-                        json.dumps(
-                            {
-                                "type": "user",
-                                "uuid": "compact-summary-1",
-                                "isCompactSummary": True,
-                                "message": {
-                                    "role": "user",
-                                    "content": "compacted summary",
-                                },
-                            }
-                        )
-                        + "\n"
-                    )
-                raise RuntimeError("Autocompact is thrashing: the context refilled to the limit")
-
-    async def _t():
-        executor = ClaudeSDKExecutor()
-        get_messages = (
-            patch("claude_agent_sdk.get_session_messages", side_effect=session_read)
-            if isinstance(session_read, Exception)
-            else patch("claude_agent_sdk.get_session_messages", return_value=session_read)
-        )
-        with (
-            patch(
-                "omnigent.inner.claude_sdk_executor._ensure_sdk",
-                return_value=_FakeSDK,
-            ),
-            get_messages,
-        ):
-            events = [
-                event
-                async for event in executor.run_turn(
-                    [{"role": "user", "content": "continue", "session_id": "s1"}],
-                    [],
-                    "",
-                )
-            ]
-
-        assert not [event for event in events if isinstance(event, CompactionComplete)]
-        assert len([event for event in events if isinstance(event, ExecutorError)]) == 1
-
-    _run(_t())
-
-
-def test_precompact_exception_without_new_summary_preserves_history(tmp_path: Path) -> None:
-    """PreCompact alone is not evidence that Claude finished compaction."""
-    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
-    from omnigent.inner.executor import CompactionComplete
-
-    transcript_path = tmp_path / "session.jsonl"
-    transcript_path.write_text("", encoding="utf-8")
-
-    class _SystemMessage:
-        def __init__(self, subtype, data, hook_event_name=None, session_id=None):
-            self.subtype = subtype
-            self.data = data
-            self.hook_event_name = hook_event_name
-            self.session_id = session_id
-
-    class _FakeSDK(_sdk_types()):
-        SystemMessage = _SystemMessage
-
-        class ClaudeSDKClient(_SDKClient):
-            async def receive_response(self):
-                yield _SystemMessage(
-                    subtype="hook_started",
-                    data={
-                        "hook_event": "PreCompact",
-                        "session_id": "claude-uuid-error",
-                        "transcript_path": str(transcript_path),
-                    },
-                    hook_event_name="PreCompact",
-                    session_id="claude-uuid-error",
-                )
-                raise RuntimeError("stream failed before compaction completed")
-
-    async def _t():
-        executor = ClaudeSDKExecutor()
-        with (
-            patch(
-                "omnigent.inner.claude_sdk_executor._ensure_sdk",
-                return_value=_FakeSDK,
-            ),
-            patch("claude_agent_sdk.get_session_messages") as mock_get_messages,
-        ):
-            events = [
-                event
-                async for event in executor.run_turn(
-                    [{"role": "user", "content": "continue", "session_id": "s1"}],
-                    [],
-                    "",
-                )
-            ]
-
-        assert not [event for event in events if isinstance(event, CompactionComplete)]
-        assert len([event for event in events if isinstance(event, ExecutorError)]) == 1
-        mock_get_messages.assert_not_called()
-
-    _run(_t())
-
-
-def test_precompact_hook_emits_compaction_started_before_complete() -> None:
-    """CompactionStarted is yielded when PreCompact fires, before CompactionComplete.
-
-    This ensures clients see the in-progress signal while compaction is
-    still happening, rather than both events arriving back-to-back after
-    the turn ends.
-    """
-    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    """A completed compaction survives a client rebuild and subsequent stream errors."""
     from omnigent.inner.executor import CompactionComplete, CompactionStarted
 
-    class _ResultMessage:
-        def __init__(self, session_id, result):
-            self.session_id = session_id
-            self.result = result
-            self.content = []
-            self.model = "claude-test"
-            self.usage = type(
-                "U",
-                (),
-                {"input_tokens": 500, "output_tokens": 100},
-            )()
-
-    class _SystemMessage:
-        def __init__(self, subtype, data, hook_event_name=None):
-            self.subtype = subtype
-            self.data = data
-            self.hook_event_name = hook_event_name
-
-    class _FakeSessionMessage:
-        def __init__(self, type, message):
-            self.type = type
-            self.message = message
-
-    class _FakeSDK(_sdk_types()):
-        SystemMessage = _SystemMessage
-        ResultMessage = _ResultMessage
-        messages: list = []
-
-        class ClaudeSDKClient(_SDKClient):
-            async def query(self, prompt, session_id="default"):
-                _FakeSDK.messages = [
-                    _SystemMessage(
-                        subtype="hook_started",
-                        data={"hook_event": "PreCompact"},
-                        hook_event_name="PreCompact",
-                    ),
-                    _ResultMessage("claude-uuid-456", "compacted result"),
-                ]
-
-            async def receive_response(self):
-                for message in _FakeSDK.messages:
-                    yield message
+    tool_use = {"type": "tool_use", "id": "call-1", "name": "Read", "input": {"path": "x"}}
+    tool_result = {"type": "tool_result", "tool_use_id": "call-1", "content": "file content"}
+    summary = "The user is investigating a file."
+    compacted_turn = [
+        {"type": "system", "subtype": "status", "status": "compacting"},
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": "boundary",
+            "compact_metadata": {
+                "trigger": trigger,
+                "post_tokens": 123,
+                "preserved_messages": {"anchor_uuid": "summary", "uuids": ["call", "result"]},
+            },
+        },
+        {"type": "user", "uuid": "summary", "isSynthetic": True, "message": {"content": summary}},
+    ]
+    if trigger == "auto":
+        compacted_turn = compacted_turn[1:]
+    if stream_failure:
+        compacted_turn.append(RuntimeError("context refilled after compaction"))
+    executor, prompts = compaction_stream(
+        [
+            [
+                {"type": "user", "uuid": "old", "message": {"content": "old verbose history"}},
+                {
+                    "type": "assistant",
+                    "uuid": "call",
+                    "message": {"content": [tool_use], "model": "test"},
+                },
+                {"type": "user", "uuid": "result", "message": {"content": [tool_result]}},
+            ],
+            compacted_turn,
+            [],
+            [],
+        ]
+    )
 
     async def _t():
-        executor = ClaudeSDKExecutor()
-        with (
-            patch(
-                "omnigent.inner.claude_sdk_executor._ensure_sdk",
-                return_value=_FakeSDK,
-            ),
-            patch(
-                "claude_agent_sdk.get_session_messages",
-                return_value=[
-                    _FakeSessionMessage(
-                        "user",
-                        {"content": [{"type": "text", "text": "compacted summary"}]},
-                    )
-                ],
-            ),
+        with patch(
+            "claude_agent_sdk.get_session_messages", side_effect=AssertionError("disk read")
         ):
-            events = [
-                e
-                async for e in executor.run_turn(
-                    [{"role": "user", "content": "hi", "session_id": "s1"}],
-                    [],
-                    "",
+            inputs = [{"role": "user", "content": "continue", "session_id": "s1"}]
+            first = [event async for event in executor.run_turn(inputs, [], "")]
+            assert not any(isinstance(event, CompactionComplete) for event in first)
+            original_client = executor._clients["s1"]
+            events = [event async for event in executor.run_turn(inputs, [], "")]
+            started = [event for event in events if isinstance(event, CompactionStarted)]
+            completed = [event for event in events if isinstance(event, CompactionComplete)]
+            assert len(started) == len(completed) == 1
+            assert events.index(started[0]) < events.index(completed[0]) < len(events) - 1
+            assert isinstance(events[-1], ExecutorError if stream_failure else TurnComplete)
+            assert completed[0].token_count == 123
+            assert completed[0].compacted_messages == [
+                {"type": "message", "role": "user", "content": summary},
+                {"type": "message", "role": "assistant", "content": [tool_use]},
+                {"type": "message", "role": "user", "content": [tool_result]},
+            ]
+            if not stream_failure:
+                subsequent = [event async for event in executor.run_turn(inputs, [], "")]
+                assert not any(isinstance(event, CompactionComplete) for event in subsequent)
+            await executor.close_session("s1")
+            rebuilt = [
+                event
+                async for event in executor.run_turn(
+                    completed[0].compacted_messages + inputs, [], ""
                 )
             ]
-
-        started = [e for e in events if isinstance(e, CompactionStarted)]
-        completed = [e for e in events if isinstance(e, CompactionComplete)]
-        assert len(started) == 1, "expected exactly one CompactionStarted"
-        assert len(completed) == 1, "expected exactly one CompactionComplete"
-        assert events.index(started[0]) < events.index(completed[0]), (
-            "CompactionStarted must precede CompactionComplete"
-        )
+            assert isinstance(rebuilt[-1], TurnComplete)
+            assert not any(isinstance(event, CompactionComplete) for event in rebuilt)
+            assert executor._clients["s1"] is not original_client
+            replay = json.dumps(prompts[-1])
+            assert summary in replay
+            assert "file content" in replay
+            assert "old verbose history" not in replay
+            await executor.close()
 
     _run(_t())
 
 
-def test_no_precompact_no_compaction_event() -> None:
-    """When no PreCompact hook fires, no CompactionComplete is yielded."""
-    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
-    from omnigent.inner.executor import CompactionComplete
+@pytest.mark.parametrize("stream_failure", [False, True])
+def test_incomplete_compaction_stream_preserves_server_history(
+    stream_failure: bool, compaction_stream
+) -> None:
+    from omnigent.inner.executor import CompactionComplete, CompactionStarted
 
-    class _ResultMessage:
-        def __init__(self, session_id, result):
-            self.session_id = session_id
-            self.result = result
-            self.content = []
-            self.model = "claude-test"
-            self.usage = type(
-                "U",
-                (),
-                {
-                    "input_tokens": 500,
-                    "output_tokens": 100,
-                },
-            )()
-
-    class _FakeSDK(_sdk_types()):
-        ResultMessage = _ResultMessage
-        messages: list = []
-
-        class ClaudeSDKClient(_SDKClient):
-            async def query(self, prompt, session_id="default"):
-                _FakeSDK.messages = [_ResultMessage(session_id, "normal result")]
-
-            async def receive_response(self):
-                for message in _FakeSDK.messages:
-                    yield message
+    frames = [
+        {"type": "system", "subtype": "status", "status": "compacting"},
+        {"type": "system", "subtype": "compact_boundary", "uuid": "incomplete"},
+    ]
+    if stream_failure:
+        frames.append(RuntimeError("stream ended before summary"))
+    executor, _ = compaction_stream([frames])
 
     async def _t():
-        executor = ClaudeSDKExecutor()
-        with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
-            events = [
-                e
-                async for e in executor.run_turn(
-                    [{"role": "user", "content": "hi", "session_id": "s1"}],
-                    [],
-                    "",
-                )
-            ]
-
-        compaction_events = [e for e in events if isinstance(e, CompactionComplete)]
-        assert len(compaction_events) == 0
+        events = [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "continue", "session_id": "s1"}], [], ""
+            )
+        ]
+        assert sum(isinstance(event, CompactionStarted) for event in events) == 1
+        assert not any(isinstance(event, CompactionComplete) for event in events)
+        assert isinstance(events[-1], ExecutorError if stream_failure else TurnComplete)
+        await executor.close()
 
     _run(_t())
 
@@ -7984,6 +8198,7 @@ async def test_enqueue_session_message_returns_false_without_queuing() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
 async def test_terminal_error_carries_observed_usage() -> None:
     """A terminal-error turn still reports the usage it observed mid-turn.
 
@@ -8067,6 +8282,8 @@ async def test_terminal_error_carries_observed_usage() -> None:
 
     errors = [e for e in events if isinstance(e, ExecutorError)]
     assert errors, "Expected an ExecutorError for the terminal failure"
+    assert errors[0].runtime_connection is not None
+    assert errors[0].runtime_connection.harness == "claude-sdk"
     usage = errors[0].usage
     assert usage is not None, (
         "ExecutorError.usage is None — the observed message_start usage was "
@@ -8134,7 +8351,7 @@ def _make_recovery_fake_sdk():
         created_clients = []
 
         class ClaudeSDKClient:
-            def __init__(self, options):
+            def __init__(self, options, transport=None):
                 self.options = options
                 self.prompts = []
                 self._query = None

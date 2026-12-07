@@ -75,6 +75,7 @@ from omnigent.harness_plugins import (
     model_env_keys,
     spawn_env_builders,
 )
+from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.llms.errors import detect_request_size_overflow
 from omnigent.native.failure_telemetry import failure_log_attributes, normalize_failure_context
@@ -178,6 +179,10 @@ from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
     parse_runner_session_init_envelope,
 )
+from omnigent.runner.session_instructions import (
+    forget_session_instructions,
+    remember_session_instructions,
+)
 from omnigent.runner.sign_in_watch import build_sign_in_watch
 from omnigent.runner.subagent_recovery import build_subagent_recovery
 from omnigent.runner.subagent_routing import (
@@ -211,13 +216,13 @@ from omnigent.runner.subagent_work import (
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
     get_subagent_work,
-    is_codex_native_subagent_wrapper,
     latest_wake_eligible_subagent_work,
     list_subagent_work,
     mark_subagent_work_started,
     mark_subagent_work_terminal,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
+    subagent_needs_inbox_wake,
     unregister_child_session,
     unregister_subagent_work_for_session,
     wrapper_label_from_labels,
@@ -225,6 +230,7 @@ from omnigent.runner.subagent_work import (
 from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.runtime.prompt import (
+    GATED_COMPOSED_INSTRUCTION_HARNESSES,
     build_instructions,
     build_instructions_nullable,
     raw_author_instructions,
@@ -303,8 +309,9 @@ _SPEC_FETCH_HTTP_STATUS = re.compile(r"failed with HTTP (\d{3})$")
 def _spec_resolve_error_detail(exc: BaseException) -> str:
     """Name a failed agent-spec load's structured cause in the client detail.
 
-    Only the exception type, its direct cause's type, and the server's HTTP
-    status appear; the free-form text stays in the runner log.
+    Only the exception type, its direct cause's type, the server's HTTP status
+    and a credential failure's user-facing remedy appear; other free-form text
+    stays in the runner log.
 
     :param exc: The spec resolver failure, e.g. ``httpx.ConnectError(...)`` or
         ``RuntimeError("spec_resolver: GET /v1/... failed with HTTP 503")``.
@@ -316,7 +323,22 @@ def _spec_resolve_error_detail(exc: BaseException) -> str:
     if status is not None:
         cause = f"{cause} HTTP {status.group(1)}"
     detail = _client_safe_error_detail(exc, context="spec resolve")
+    auth_error = next(
+        (error for error in (exc, exc.__cause__) if isinstance(error, DatabricksAuthError)), None
+    )
+    if auth_error is not None:
+        detail = _with_credential_remedy(auth_error, detail)
     return f"Could not load the agent spec ({cause}). {detail}"
+
+
+def _with_credential_remedy(error: DatabricksAuthError, detail: str) -> str:
+    """Prefix a client detail with a credential failure's message, written for the user.
+
+    :param error: e.g. ``DatabricksAuthError("... Run: databricks auth login -p dev")``.
+    :param detail: Client-safe detail from :func:`_client_safe_error_detail`.
+    :returns: e.g. ``"... Run: databricks auth login -p dev. Request failed on the runner; ..."``.
+    """
+    return f"{str(error).rstrip('.')}. {detail}"
 
 
 def _warn_unresolved_sub_agent(session_id: str | None, sub_agent_name: str) -> None:
@@ -918,15 +940,6 @@ class InstructionComposition:
 
     authored_present: bool
     composed: str | None
-
-
-# Harnesses whose executor reads the wire ``instructions`` field itself and
-# needs the gated ``InstructionComposition.composed`` value there instead of
-# the default fallback-including composed-per-turn string — opencode-native
-# via its NativePrompt.system_prompt; hermes via HermesExecutor.run_turn's
-# system_prompt param. See the harness-conditional swap in
-# _stream_message_to_harness.
-_GATED_COMPOSED_INSTRUCTION_HARNESSES = frozenset({"opencode-native", "hermes"})
 
 
 def _history_message_from_body(body: _JsonObject) -> _JsonObject:
@@ -2896,6 +2909,9 @@ def create_runner_app(
         if snapshot.reasoning_effort:
             _session_reasoning_effort[session_id] = snapshot.reasoning_effort
         _session_init_envelopes[session_id] = (time.monotonic(), envelope)
+        # Save the session's instructions so that every launch after this one adds them.
+        # An empty string clears the saved text; a message without the field keeps it.
+        remember_session_instructions(session_id, envelope.session_instructions)
         return _SessionInitContext(envelope=envelope)
 
     def _fresh_session_init_envelope(session_id: str) -> RunnerSessionInitEnvelope | None:
@@ -3265,6 +3281,10 @@ def create_runner_app(
         surface_labels = init_context.labels or {}
         resource_registry.set_client_surface(
             session_id, surface_labels.get(CLIENT_SURFACE_LABEL_KEY)
+        )
+        resource_registry.set_execution_source(
+            session_id,
+            init_context.envelope.execution_source if init_context.envelope is not None else None,
         )
         if init_context.envelope is not None and _note_session_harness_override(
             session_id, init_context.envelope.snapshot.harness_override
@@ -4049,7 +4069,8 @@ def create_runner_app(
         agent_id = body.get("agent_id")
         if not isinstance(session_id, str) or not isinstance(agent_id, str):
             return await _initialize_session(body)
-        sub_agent_name = body.get("sub_agent_name")
+        raw_sub_agent_name = body.get("sub_agent_name")
+        sub_agent_name = raw_sub_agent_name if isinstance(raw_sub_agent_name, str) else None
         try:
             envelope = parse_runner_session_init_envelope(body)
         except ValueError:
@@ -4057,10 +4078,11 @@ def create_runner_app(
         key = (
             session_id,
             agent_id,
-            sub_agent_name if isinstance(sub_agent_name, str) else None,
+            sub_agent_name,
             envelope.recovery_id if envelope is not None else None,
         )
         task = _session_init_tasks.get(key)
+        joined_in_flight_init = task is not None
         if task is None:
             task = asyncio.create_task(
                 _initialize_session(body),
@@ -4074,6 +4096,18 @@ def create_runner_app(
 
             task.add_done_callback(_drop_completed_init)
         response = await asyncio.shield(task)
+        if (
+            joined_in_flight_init
+            and response.status_code == 201
+            and envelope is not None
+            and envelope.session_id == session_id
+            and envelope.agent_id == agent_id
+            and envelope.sub_agent_name == sub_agent_name
+        ):
+            # The shared init saved only the first request's instructions. Save this
+            # request's value as well, so that its newer text or clear is not lost, but
+            # only when its envelope names the same session, as init itself requires.
+            remember_session_instructions(session_id, envelope.session_instructions)
         return JSONResponse(
             status_code=response.status_code,
             content=json.loads(bytes(response.body)),
@@ -4332,6 +4366,7 @@ def create_runner_app(
         from omnigent.runner.tool_dispatch import forget_spawn_family
 
         forget_spawn_family(session_id)
+        forget_session_instructions(session_id)
 
         # Increment before clearing caches so in-flight fills see a changed
         # generation and discard rather than repopulating entries for a dead
@@ -5693,9 +5728,7 @@ def create_runner_app(
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
         if entry.parent_session_id == entry.child_session_id:
             return
-        # Codex owns its internal threads and /side chats. Independent Omnigent
-        # workers still owe an inbox wake, even when their parent runs Codex.
-        if is_codex_native_subagent_wrapper(entry.wrapper_label):
+        if not subagent_needs_inbox_wake(entry):
             return
         _schedule_inbox_wake(
             entry.parent_session_id,
@@ -6026,6 +6059,7 @@ def create_runner_app(
             build_native_relay_tool_schemas,
             filter_workflow_tool_schemas,
         )
+        from omnigent.spec.types import MEMORY_TOOL_NAMES
 
         relay_spec = _unwrap_spec_entry(spec_entry)
         relay_routing = routing_stamp()
@@ -6041,9 +6075,12 @@ def create_runner_app(
             server_client=server_client,
             session_labels=session_labels,
         )
+        # Only the runner's built-ins can receive native memory permissions.
+        managed_memory_tools = MEMORY_TOOL_NAMES.intersection(s["name"] for s in relay_schemas)
         if relay_spec is not None and relay_spec.mcp_servers:
             # Native terminals consume the persistent relay, not per-turn schemas.
             mcp = await ProxyMcpManager(session_id, server_client).schemas_for(relay_spec)
+            managed_memory_tools = managed_memory_tools.difference(mcp.tool_names)
             relay_schemas.extend(mcp.schemas)
             for service, error in mcp.failures.items():
                 _logger.warning(
@@ -6177,12 +6214,15 @@ def create_runner_app(
             if current is not None and current.bridge_dir == bridge_dir:
                 # Native policy hooks can cache the relay URL/token at startup.
                 relay = current.relay
-                relay.update_tools(relay_schemas, _relay_tool_executor)
+                relay.update_tools(
+                    relay_schemas, _relay_tool_executor, managed_memory_tools=managed_memory_tools
+                )
             else:
                 with scheduled_run_scope(None, session_id=session_id):
                     relay = start_tool_relay(
                         bridge_dir=bridge_dir,
                         tools=relay_schemas,
+                        managed_memory_tools=managed_memory_tools,
                         tool_executor=_relay_tool_executor,
                         loop=asyncio.get_running_loop(),
                         policy_client=server_client,
@@ -6491,7 +6531,7 @@ def create_runner_app(
             )
             # Gated harnesses use nullable to avoid the fallback literal.
             _authored_bg = raw_author_instructions(cached_spec) is not None
-            if harness_name in _GATED_COMPOSED_INSTRUCTION_HARNESSES:
+            if harness_name in GATED_COMPOSED_INSTRUCTION_HARNESSES:
                 instructions = build_instructions_nullable(
                     cached_spec, _raw_per_request_instructions, []
                 )
@@ -7294,7 +7334,7 @@ def create_runner_app(
                             ),
                         )
                         # Gated harnesses get nullable — skip the fallback literal.
-                        if harness_name in _GATED_COMPOSED_INSTRUCTION_HARNESSES:
+                        if harness_name in GATED_COMPOSED_INSTRUCTION_HARNESSES:
                             _instr_val = _ic_ds.composed
                             if _instr_val is not None:
                                 _instr_body = {**body, "instructions": _instr_val}
@@ -8373,6 +8413,7 @@ def create_runner_app(
             async with _cond:
                 while _ingest_now_serving.get(conversation_id, 0) != _seq:
                     await _cond.wait()
+            turn_started = False
             try:
                 if _message_already_taken(conversation_id, message_body):
                     _logger.info(
@@ -8497,6 +8538,9 @@ def create_runner_app(
                 new_item = _history_message_from_body(message_body)
                 if conversation_id in _session_histories:
                     _session_histories[conversation_id].append(new_item)
+                elif _is_native_harness(conversation_id):
+                    # Native harnesses mirror their own transcript and take only the latest input.
+                    _session_histories[conversation_id] = [new_item]
                 else:
                     persisted_item_id = message_body.get("persisted_item_id")
                     loaded = await _load_history_as_input(
@@ -8507,6 +8551,7 @@ def create_runner_app(
                     _session_histories[conversation_id] = loaded
 
                 _begin_turn_slot(conversation_id, message_body)
+                turn_started = True
                 _logger.info(
                     "post_session_events: starting background turn conv=%s",
                     conversation_id,
@@ -8541,6 +8586,21 @@ def create_runner_app(
                         "detail": "Turn started.",
                     },
                 )
+            except DatabricksAuthError as exc:
+                # Without server credentials no history, attachment or spec request can succeed.
+                detail = _client_safe_error_detail(exc, context="message intake")
+                refusal = JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "runner_credentials_unavailable",
+                        "detail": _with_credential_remedy(exc, detail),
+                    },
+                )
+                if turn_started:
+                    _on_proxy_stream_end(
+                        conversation_id, error=_harness_error_response_error(refusal)
+                    )
+                return refusal
             finally:
                 async with _cond:
                     _ingest_now_serving[conversation_id] = _seq + 1
@@ -8596,6 +8656,25 @@ def create_runner_app(
                 # them here too; the idle watchdog reads them for native turns.
                 _record_native_pane_status(conversation_id, status)
                 resource_registry.note_external_session_status(conversation_id, status)
+                if (
+                    status == "idle"
+                    and isinstance(data, dict)
+                    and data.get("turn_completed") is True
+                ):
+                    # Stop already reached the server through the forwarder. Drop older
+                    # unsent statuses so reconnect cannot reopen that completed turn.
+                    queue = _session_event_queues.get(conversation_id)
+                    if queue is not None:
+                        retained = []
+                        while not queue.empty():
+                            queued = queue.get_nowait()
+                            if (
+                                not isinstance(queued, dict)
+                                or queued.get("type") != "session.status"
+                            ):
+                                retained.append(queued)
+                        for queued in retained:
+                            queue.put_nowait(queued)
                 if status in ("running", "waiting"):
                     note_subagent_child_start_reported(
                         conversation_id,

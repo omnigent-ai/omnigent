@@ -1,0 +1,163 @@
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { factoryKeys, type TicketAsk, type TicketCardStatus } from "@/lib/factoryApi";
+import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { askAudience, waitingOnText } from "./factoryTicketDecision";
+
+const REFRESH_MS = 30_000;
+const EXPIRE_MS = 60_000;
+const STALL_MS = 30 * 60_000;
+const CardStatusContext = createContext({
+  enabled: false,
+  now: 0,
+  viewerId: null as string | null,
+});
+export const useCardStatus = () => useContext(CardStatusContext);
+
+/** One board clock drives relative ages and refreshes the existing active board queries. */
+export function CardStatusProvider({
+  projectId,
+  enabled,
+  visible,
+  children,
+}: {
+  projectId: string;
+  enabled: boolean;
+  visible: boolean;
+  children: ReactNode;
+}) {
+  const client = useQueryClient();
+  const [now, setNow] = useState(Date.now);
+  // The shell resolves identity; subscribing here adds no identity request when beta is off.
+  const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId, () => null);
+  const refreshedAt = useRef(Date.now());
+  useEffect(() => {
+    if (!enabled) return;
+    const tick = () => {
+      if (!visible || document.visibilityState === "hidden") return;
+      const current = Date.now();
+      setNow(current);
+      if (current - refreshedAt.current >= REFRESH_MS) {
+        refreshedAt.current = current;
+        void client.refetchQueries(
+          { queryKey: factoryKeys.board(projectId), type: "active" },
+          { cancelRefetch: false },
+        );
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [client, projectId, enabled, visible]);
+  const value = useMemo(() => ({ enabled, now, viewerId }), [enabled, now, viewerId]);
+  return <CardStatusContext.Provider value={value}>{children}</CardStatusContext.Provider>;
+}
+
+function elapsedSinceReceipt(status: TicketCardStatus, now: number): number {
+  return Math.max(0, now - (status.receivedAt ?? now));
+}
+
+function waitText(
+  wait: NonNullable<TicketCardStatus["wait"]>,
+  serverNow: number,
+  viewerId: string | null,
+  ask: TicketAsk | null | undefined,
+): string {
+  if (wait.kind === "person") {
+    const audience = askAudience(
+      ask ?? { reason: "question", question: null, responders: wait.responders },
+      viewerId,
+    );
+    return audience.kind === "none" ? "Waiting on a response" : waitingOnText(audience);
+  }
+  if (wait.kind === "sign_off") {
+    if (wait.reason === "product-ok") return "Waiting on product approval";
+    if (wait.reason === "risk-ok") return "Waiting on risk sign-off";
+    if (wait.reason === "owner-ok") return "Waiting on owner sign-off";
+  }
+  if (wait.kind === "until" && wait.until !== null && Number.isFinite(wait.until)) {
+    return wait.until * 1000 <= serverNow
+      ? "Wait time reached"
+      : `Waiting until ${new Date(wait.until * 1000).toLocaleString()}`;
+  }
+  return "Waiting";
+}
+
+/** Recorded list facts only; this hint grants no response or session access. */
+export function TicketCardStatusLine({
+  status,
+  ask,
+}: {
+  status: TicketCardStatus | null | undefined;
+  ask?: TicketAsk | null;
+}) {
+  const { enabled, now, viewerId } = useCardStatus();
+  if (!enabled || !status) return null;
+  const agents = status.agents;
+  const known = agents?.filter((agent) => agent.state !== "unknown") ?? [];
+  const updates = known.flatMap((agent) => (agent.last_update !== null ? [agent.last_update] : []));
+  const lastUpdate = updates.length ? Math.max(...updates) : null;
+  const stale = now - (status.receivedAt ?? status.observed_at * 1000) >= EXPIRE_MS;
+  const elapsed = elapsedSinceReceipt(status, now);
+  const updateAge =
+    lastUpdate === null ? null : Math.max(0, (status.observed_at - lastUpdate) * 1000) + elapsed;
+  const running = known.some((agent) => agent.state === "running");
+  let text: string | null = null;
+  if (status.wait) text = waitText(status.wait, status.observed_at * 1000 + elapsed, viewerId, ask);
+  else if (running) {
+    if (stale) text = "Session activity unknown";
+    else if (updateAge !== null && updateAge >= STALL_MS) {
+      const minutes = Math.floor(updateAge / 60_000);
+      text = `Possibly stalled · no recorded session update for ${minutes} min`;
+    } else text = "Linked session running";
+  } else if (
+    agents === null ||
+    agents.some((agent) => !["idle", "archived"].includes(agent.state))
+  ) {
+    text = "Session activity unknown";
+  }
+  const total = status.agents_total;
+  const count =
+    total !== null && total > 0
+      ? `${total}${status.agents_total_capped ? "+" : ""} ${total === 1 ? "agent" : "agents"}`
+      : null;
+  if (!text && !count) return null;
+  return (
+    <span
+      data-testid="factory-card-status"
+      className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground"
+    >
+      {text && (
+        <span
+          data-testid="factory-card-status-text"
+          className="min-w-0 flex-1 truncate"
+          title={text}
+        >
+          {text}
+        </span>
+      )}
+      {count && <span className="shrink-0 tabular-nums">{count}</span>}
+      <span className="sr-only">
+        {agents?.map((agent) => {
+          if (agent.state === "unknown") return "Session activity unknown. ";
+          const state =
+            stale && agent.state === "running" ? "Session activity unknown" : agent.state;
+          return `${agent.name ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`;
+        })}
+      </span>
+    </span>
+  );
+}

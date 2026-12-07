@@ -486,28 +486,46 @@ describe("createSession", () => {
         created_at: 1704067200,
         items: [],
         pending_inputs: [
-          { pending_id: "pending_1", content: [{ type: "input_text", text: "queued" }] },
+          {
+            pending_id: "pending_1",
+            content: [{ type: "input_text", text: "queued" }],
+            origin: "loop",
+          },
         ],
         failed_inputs: [
           {
             pending_id: "pending_2",
             content: [{ type: "input_text", text: "lost" }],
             created_by: "alice@example.com",
+            preceding_item_ids: ["msg_reply", "msg_first"],
+            following_item_ids: ["msg_notice"],
           },
+          // The first input in a session names no earlier items, an older server neither list.
+          {
+            pending_id: "pending_3",
+            content: [],
+            preceding_item_ids: [],
+            following_item_ids: [],
+          },
+          { pending_id: "pending_4", content: [] },
         ],
       }),
     );
 
     const session = await createSession("agent_xyz");
     expect(session.pendingInputs).toEqual([
-      { pendingId: "pending_1", content: [{ type: "input_text", text: "queued" }] },
+      { pendingId: "pending_1", content: [{ type: "input_text", text: "queued" }], origin: "loop" },
     ]);
     expect(session.failedInputs).toEqual([
       {
         pendingId: "pending_2",
         content: [{ type: "input_text", text: "lost" }],
         createdBy: "alice@example.com",
+        precedingItemIds: ["msg_reply", "msg_first"],
+        followingItemIds: ["msg_notice"],
       },
+      { pendingId: "pending_3", content: [], precedingItemIds: [], followingItemIds: [] },
+      { pendingId: "pending_4", content: [] },
     ]);
   });
 

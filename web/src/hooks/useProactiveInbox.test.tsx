@@ -8,6 +8,7 @@ import { showToast } from "@/components/ui/toast";
 import { setOmnigentHostConfig } from "@/lib/host";
 import {
   listSuggestions,
+  markAllSuggestionsRead,
   updateSuggestion,
   type Suggestion,
   type SuggestionPage,
@@ -15,11 +16,12 @@ import {
 } from "@/lib/proactiveInbox";
 import type * as ProactiveInboxModule from "@/lib/proactiveInbox";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
-import { useProactiveInbox } from "./useProactiveInbox";
+import { MARK_ALL_READ_BATCHES, useProactiveInbox } from "./useProactiveInbox";
 
 vi.mock("@/lib/proactiveInbox", async (importActual) => ({
   ...(await importActual<typeof ProactiveInboxModule>()),
   listSuggestions: vi.fn(),
+  markAllSuggestionsRead: vi.fn(),
   updateSuggestion: vi.fn(),
 }));
 vi.mock("./useViewerId", () => ({ useViewerId: () => "alice" }));
@@ -27,9 +29,17 @@ vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
 
 let client: QueryClient;
 let enabled = true;
+// `undefined` leaves the field out, as an older server does.
+let markAllAvailable: boolean | undefined = false;
 const wrapper = ({ children }: { children: ReactNode }) => (
   <QueryClientProvider client={client}>
-    <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, inbox_items_available: enabled }}>
+    <CapabilitiesProvider
+      info={{
+        ...FALLBACK_SERVER_INFO,
+        inbox_items_available: enabled,
+        ...(markAllAvailable === undefined ? {} : { inbox_mark_all_read: markAllAvailable }),
+      }}
+    >
       <RoutingProvider value={basenamedRouting("/")}>{children}</RoutingProvider>
     </CapabilitiesProvider>
   </QueryClientProvider>
@@ -72,11 +82,13 @@ function deferred<T>() {
 beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } });
   enabled = true;
+  markAllAvailable = false;
   setOmnigentHostConfig({ serverIdentity: "server-a" });
   vi.mocked(listSuggestions)
     .mockReset()
     .mockResolvedValue(page([item], 1));
   vi.mocked(updateSuggestion).mockReset();
+  vi.mocked(markAllSuggestionsRead).mockReset();
   vi.mocked(showToast).mockReset();
 });
 
@@ -215,6 +227,200 @@ it("hands a failed update to the caller's onError instead of the toast", async (
   await expect(accepted).resolves.toBe(false);
   expect(onError).toHaveBeenCalledOnce();
   expect(showToast).not.toHaveBeenCalled();
+});
+
+/** A mark-read batch reply. */
+function batch(markedIds: string[], nextCursor: string | null, unreadCount: number) {
+  return { markedIds, nextCursor, unreadCount, unreadCountCapped: false };
+}
+
+it("marks every unread suggestion read batch by batch when the server offers it", async () => {
+  markAllAvailable = true;
+  const other: Suggestion = { ...item, id: "other", createdAt: 0 };
+  vi.mocked(listSuggestions).mockResolvedValue(page([item, other], 2));
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.unreadCount).toBe(2));
+  expect(result.current.canMarkAllRead).toBe(true);
+  vi.mocked(markAllSuggestionsRead)
+    .mockResolvedValueOnce(batch(["sug"], "1:sug", 1))
+    .mockResolvedValueOnce(batch(["other"], null, 0));
+  // Hold the recovery fetch, so what shows is the batches' own write.
+  vi.mocked(listSuggestions).mockImplementation(() => new Promise(() => {}));
+
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead(null);
+  });
+
+  await expect(outcome).resolves.toBe("done");
+  expect(vi.mocked(markAllSuggestionsRead).mock.calls).toEqual([
+    [null, null],
+    [null, "1:sug"],
+  ]);
+  await waitFor(() => expect(result.current.unreadCount).toBe(0));
+  expect(result.current.items.map((entry) => entry.status)).toEqual(["read", "read"]);
+  expect(showToast).not.toHaveBeenCalled();
+});
+
+it("stops after the batch cap and reports it as partial", async () => {
+  markAllAvailable = true;
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.unreadCount).toBe(1));
+  vi.mocked(markAllSuggestionsRead).mockResolvedValue(batch([], "1:sug", 1));
+
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead("agent");
+  });
+
+  await expect(outcome).resolves.toBe("partial");
+  expect(markAllSuggestionsRead).toHaveBeenCalledTimes(MARK_ALL_READ_BATCHES);
+});
+
+/** Start a mark-all inside act, and hand back its outcome. */
+function startMarkAll(
+  result: { current: ReturnType<typeof useProactiveInbox> },
+  agentId: string | null,
+): Promise<string> {
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead(agentId);
+  });
+  return outcome;
+}
+
+it("resumes a capped agent run where it stopped, then starts over before it reports done", async () => {
+  // WHY: an agent's run leaves other agents' unread items unread, so restarting from
+  // the newest would read the same batches on every click and never get past them;
+  // but items above where it stopped may have turned unread since.
+  markAllAvailable = true;
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.unreadCount).toBe(1));
+  // Hold the recovery fetches, so what shows is the batches' own write.
+  vi.mocked(listSuggestions).mockImplementation(() => new Promise(() => {}));
+  const mark = vi.mocked(markAllSuggestionsRead);
+  let served = 0;
+  mark.mockImplementation(async () => batch([], `c${(served += 1)}`, 1));
+
+  await expect(startMarkAll(result, "agent")).resolves.toBe("partial");
+  expect(mark).toHaveBeenCalledTimes(MARK_ALL_READ_BATCHES);
+  expect(mark.mock.calls[0]).toEqual(["agent", null]);
+
+  // "sug" is newer than where that run stopped and was posted, or marked unread
+  // again, before the next click.
+  mark.mockClear();
+  mark.mockResolvedValueOnce(batch([], null, 1)).mockResolvedValueOnce(batch(["sug"], null, 0));
+  await expect(startMarkAll(result, "agent")).resolves.toBe("done");
+  expect(mark.mock.calls).toEqual([
+    ["agent", `c${MARK_ALL_READ_BATCHES}`],
+    ["agent", null],
+  ]);
+  await waitFor(() => expect(result.current.items.map((entry) => entry.status)).toEqual(["read"]));
+
+  // That pass reached the oldest, so the next run starts from the newest.
+  mark.mockClear();
+  mark.mockResolvedValueOnce(batch([], null, 0));
+  await expect(startMarkAll(result, "agent")).resolves.toBe("done");
+  expect(mark.mock.calls).toEqual([["agent", null]]);
+});
+
+it("starts a run for every agent from the newest each time, even after a capped one", async () => {
+  // WHY: each of its batches marks all it reads, so nothing above where it stopped is left.
+  markAllAvailable = true;
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.unreadCount).toBe(1));
+  const mark = vi.mocked(markAllSuggestionsRead);
+  let served = 0;
+  mark.mockImplementation(async () => batch([`s${served}`], `c${(served += 1)}`, 1));
+
+  await expect(startMarkAll(result, null)).resolves.toBe("partial");
+  mark.mockClear();
+  mark.mockResolvedValueOnce(batch([], null, 0));
+  await expect(startMarkAll(result, null)).resolves.toBe("done");
+  expect(mark.mock.calls).toEqual([[null, null]]);
+});
+
+it("leaves a failed mark-all to the caller and reloads the list", async () => {
+  markAllAvailable = true;
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.unreadCount).toBe(1));
+  vi.mocked(markAllSuggestionsRead).mockRejectedValueOnce(new Error("offline"));
+
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead("agent");
+  });
+
+  await expect(outcome).resolves.toBe("failed");
+  expect(showToast).not.toHaveBeenCalled();
+  await waitFor(() => expect(listSuggestions).toHaveBeenCalledTimes(2));
+  expect(result.current.items).toEqual([item]);
+});
+
+it.each([undefined, false])("offers mark-all only on servers that advertise it (%s)", (flag) => {
+  markAllAvailable = flag;
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  expect(result.current.canMarkAllRead).toBe(false);
+});
+
+it("keeps a dismissal queued behind mark-all from subtracting again on a list that never loaded it", async () => {
+  // Agent "agent" posted the item; another agent's unread item stays unread.
+  // The Done list holds neither, but carries the same unread total.
+  markAllAvailable = true;
+  const theirs: Suggestion = { ...item, id: "theirs", agentId: "another", createdAt: 0 };
+  vi.mocked(listSuggestions).mockImplementation(async (_cursor, statuses) =>
+    statuses?.includes("done") ? page([], 2) : page([item, theirs], 2),
+  );
+  const { result } = renderHook(
+    () => ({ all: useProactiveInbox(true), done: useProactiveInbox(true, ["done"]) }),
+    { wrapper },
+  );
+  await waitFor(() => expect(result.current.all.items).toEqual([item, theirs]));
+  await waitFor(() => expect(result.current.done.unreadCount).toBe(2));
+  const bulk = deferred<ReturnType<typeof batch>>();
+  const patch = deferred<SuggestionUpdateResult>();
+  vi.mocked(markAllSuggestionsRead).mockReturnValueOnce(bulk.promise);
+  vi.mocked(updateSuggestion).mockReturnValueOnce(patch.promise);
+
+  act(() => void result.current.all.markAllRead("agent"));
+  act(() => void result.current.all.update("sug", { resolution: "not_now" }));
+  expect(result.current.all.unreadCount).toBe(1);
+  expect(result.current.done.unreadCount).toBe(1);
+
+  vi.mocked(listSuggestions).mockImplementation(() => new Promise(() => {}));
+  // The server marked the item read; only the other agent's item is unread.
+  await act(async () => bulk.resolve(batch(["sug"], null, 1)));
+  expect(result.current.all.unreadCount).toBe(1);
+  expect(result.current.done.unreadCount).toBe(1);
+
+  await act(async () =>
+    patch.resolve(saved({ ...item, status: "dismissed", resolution: "not_now" }, 1)),
+  );
+  expect(result.current.all.unreadCount).toBe(1);
+  expect(result.current.done.unreadCount).toBe(1);
+});
+
+it("runs mark-all only after a read mark already in flight settles", async () => {
+  markAllAvailable = true;
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.unreadCount).toBe(1));
+  const patch = deferred<SuggestionUpdateResult>();
+  vi.mocked(updateSuggestion).mockReturnValueOnce(patch.promise);
+  vi.mocked(markAllSuggestionsRead).mockResolvedValueOnce(batch([], null, 0));
+  vi.mocked(listSuggestions).mockImplementation(() => new Promise(() => {}));
+
+  act(() => void result.current.update("sug", { status: "read" }));
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead(null);
+  });
+  expect(result.current.unreadCount).toBe(0);
+  expect(markAllSuggestionsRead).not.toHaveBeenCalled();
+
+  await act(async () => patch.resolve(saved({ ...item, status: "read" }, 0)));
+  await expect(outcome).resolves.toBe("done");
+  expect(markAllSuggestionsRead).toHaveBeenCalledOnce();
+  expect(result.current.unreadCount).toBe(0);
 });
 
 it("keeps the item when the update and the recovery fetch both fail", async () => {

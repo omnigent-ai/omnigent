@@ -247,6 +247,8 @@ export interface ElicitationRequest {
    * structured command details that let the UI render the approval
    * without dumping the full Codex JSON-RPC payload.
    */
+  /** Working directory the gated tool runs in, when the producer sent one (Claude prompts). */
+  cwd?: string | null;
   codexCommand?: {
     command: string;
     cwd: string | null;
@@ -387,6 +389,12 @@ export interface SlashCommand {
   /** Human author email when the server attributed one; carried onto
    * the synthesized user-echo bubble for shared-session labels. */
   createdBy?: string;
+  /**
+   * The pending entry this command settles: its id, or `null` when correlation
+   * is absent or expired. Absent when the receipt names no owner
+   * (a skill invoked from the composer, an older server).
+   */
+  clearedPendingId?: string | null;
   itemId: string;
   responseId: string;
 }

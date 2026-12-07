@@ -333,6 +333,7 @@ const PAGE_CONTEXT: ShortcutPageContext = {
   contentSearch: true,
   grids: true,
   splitTerminal: true,
+  panesView: false,
   siblingSessions: true,
   desktopCommands: true,
 };
@@ -352,6 +353,7 @@ const SHOWN: SettingsAvailability = {
   sessionTitleInstructions: true,
   floatingPanes: true,
   proactiveAgent: true,
+  pullRequestsV2: true,
 };
 
 describe("chord results in Settings search", () => {

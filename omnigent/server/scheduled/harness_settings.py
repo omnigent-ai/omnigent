@@ -15,13 +15,19 @@ from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    PERMISSION_MODE_CONCEPTS,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
 )
-from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -32,6 +38,9 @@ _REPORTED_PERMISSION_MODE_LABEL_KEYS: dict[str, str] = {
     "claude-native": _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     "codex-native": _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
 }
+
+# Native harnesses with no tool approval of their own: they never ask a person.
+_HARNESSES_WITHOUT_APPROVAL: frozenset[str] = frozenset({"pi-native"})
 
 INHERITED_APPROVAL_SKIPPING_MESSAGE = (
     "The agent's spec sets permission mode {mode!r}, which skips approval, and an automation "
@@ -112,6 +121,64 @@ def permission_mode_launch_options(
     if harness == "codex-native" and permission_mode == "bypass":
         labels[CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY] = "1"
     return list(args) or None, labels
+
+
+async def role_source_launch_options(
+    source: Conversation,
+    agent: Any,
+    permission_mode: str | None,
+    agent_cache: Any,
+    *,
+    harness_override: str | None = None,
+    preserve_source_permissions: bool = False,
+) -> tuple[list[str] | None, dict[str, str]] | None:
+    """Validate role-derived scheduled copies before persistence or dispatch.
+
+    Source snapshots retain validated stored arguments; runs use the task mode.
+    """
+    from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
+    from omnigent.factory.role_launch import (
+        require_role_labels,
+        role_permission_args,
+        role_relaunch_args,
+        role_requires_approval,
+    )
+    from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+    if not role_requires_approval(source.labels):
+        return None
+    require_role_labels(source.labels)
+    if agent is None:
+        raise OmnigentError("The role's automation agent is missing", code=ErrorCode.INVALID_INPUT)
+    await asyncio.to_thread(
+        require_cached_agent_keeps_approval,
+        agent_cache,
+        agent,
+        "This role's automation",
+        harness_override=harness_override,
+    )
+    harness = (
+        canonicalize_harness(harness_override) or harness_override
+        if harness_override
+        else await scheduled_agent_harness(agent, agent_cache)
+    )
+    if harness is None:
+        raise OmnigentError(
+            "Cannot resolve the role's automation harness", code=ErrorCode.INVALID_INPUT
+        )
+    args = (
+        role_relaunch_args(harness, source.labels, source.terminal_launch_args)
+        if preserve_source_permissions
+        else role_permission_args(harness, permission_mode)
+    )
+    labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
+    label = _REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness)
+    if label is not None:
+        for mode, canonical in PERMISSION_LAUNCH_ARGS.get(harness, {}).items():
+            if canonical == args:
+                labels[label] = mode
+                break
+    return args, labels
 
 
 def launch_args_contain(args: Sequence[str], needle: Sequence[str]) -> bool:
@@ -220,6 +287,45 @@ def session_permission_mode(session: Conversation, harness: str) -> str | None:
     ):
         return reported
     return _launch_permission_mode(session, harness)
+
+
+def session_skips_scheduled_task_review(session: Conversation, harness: str | None) -> bool:
+    """Whether *session* may change scheduled tasks without Omnigent's review.
+
+    A session a person started may when its harness doesn't ask a person either: in a
+    mode that skips approval, in an automatic mode, where the harness's own reviewer
+    decides (Claude Code ``auto``, Codex ``approve-for-me``, Cursor ``auto-review``), or
+    in a harness with no tool approval of its own, such as Pi. A session that another
+    session or an automation started keeps the review, since the agent that started it
+    picked its mode. The mode comes from the launch settings, which only the owner or
+    runner set, and where a confirmed switch is pinned. A reported mode, which editors
+    can write too, can only keep the review: one that keeps approval wins over stale
+    launch flags, as :func:`session_permission_mode` reads it.
+
+    :param session: The calling session, freshly read.
+    :param harness: The harness it runs, e.g. ``"claude-native"``.
+    :returns: Whether the scheduled-task review gives way to its check.
+    """
+    started_by_an_agent = session.parent_conversation_id is not None or any(
+        key in session.labels
+        for key in (
+            CREATED_BY_SESSION_LABEL_KEY,
+            SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+            SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        )
+    )
+    harness = canonicalize_harness(harness)
+    if started_by_an_agent or harness is None:
+        return False
+    if harness in _HARNESSES_WITHOUT_APPROVAL:
+        return True
+    mode = _launch_permission_mode(session, harness)
+    if mode is None or session_permission_mode(session, harness) != mode:
+        return False
+    return (
+        mode in APPROVAL_SKIPPING_PERMISSION_MODES
+        or PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
+    )
 
 
 def creator_session_launch_options(

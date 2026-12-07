@@ -6,7 +6,7 @@ import type { RightRailTab } from "./railTabs";
 
 /** The page beneath any open shell or file. */
 export type WorkspaceScopeView =
-  | "gadget"
+  | "space"
   | "sidechat"
   | "browser"
   | "github"
@@ -22,8 +22,8 @@ export interface WorkspaceSelection {
   selectedTerminalKey: string | null;
   selectedBrowserId: string | null;
   selectedSideChatId: string | null;
-  /** The selected gadget tab, while it is still shown beside the session. */
-  selectedGadgetKey?: string | null;
+  /** The selected space tab, while it is still shown beside the session. */
+  selectedSpaceKey?: string | null;
 }
 
 export interface WorkspaceViewAvailability {
@@ -49,7 +49,7 @@ export interface WorkspaceActiveView {
   flat: boolean;
   sideChatSelected: boolean;
   browserSelected: boolean;
-  gadgetSelected: boolean;
+  spaceSelected: boolean;
 }
 
 export function resolveWorkspaceActiveView(
@@ -67,10 +67,10 @@ export function resolveWorkspaceActiveView(
     rightRailTab === "sidechat" && nothingInFront && selection.selectedSideChatId !== null;
   const browserSelected =
     rightRailTab === "browser" && nothingInFront && selection.selectedBrowserId !== null;
-  const gadgetSelected =
-    rightRailTab === "gadget" && nothingInFront && selection.selectedGadgetKey != null;
-  const scope: WorkspaceScopeView = gadgetSelected
-    ? "gadget"
+  const spaceSelected =
+    rightRailTab === "space" && nothingInFront && selection.selectedSpaceKey != null;
+  const scope: WorkspaceScopeView = spaceSelected
+    ? "space"
     : sideChatSelected && !availability.mobile
       ? "sidechat"
       : browserSelected && availability.showBrowserTab
@@ -93,6 +93,6 @@ export function resolveWorkspaceActiveView(
     flat: rightRailTab === "changes",
     sideChatSelected,
     browserSelected,
-    gadgetSelected,
+    spaceSelected,
   };
 }

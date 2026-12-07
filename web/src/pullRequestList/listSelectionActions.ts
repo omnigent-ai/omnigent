@@ -5,14 +5,14 @@ import type { LucideIcon } from "lucide-react";
 
 export interface ListSelectionAction {
   id: string;
-  /** The selection bar's button, e.g. "Approve…" or "Remove Me as Reviewer (2 of 3)". */
+  /** The selection bar's button, e.g. "Approve…" or "Remove me as reviewer (2 of 3)". */
   label: string;
   /**
-   * The bar's label when it's short of room, without the count, e.g. "Remove Me"; `fits` then
+   * The bar's label when it's short of room, without the count, e.g. "Remove me"; `fits` then
    * shows as a badge. Without it the bar keeps `label`.
    */
   shortLabel?: string;
-  /** ⌘K's row for the current selection, e.g. "Approve 3 Pull Requests…". */
+  /** ⌘K's row for the current selection, e.g. "Approve 3 pull requests…". */
   paletteLabel: string;
   icon: LucideIcon;
   keywords?: readonly string[];

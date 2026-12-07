@@ -1,4 +1,12 @@
 import { useSyncExternalStore } from "react";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import {
+  FIXED_TERMINAL_SURFACE_PALETTE,
+  readTerminalSurfacePalette,
+  subscribeTerminalSurfaceColors,
+  type TerminalSurfaceColors,
+} from "@/lib/terminalPalette";
 import {
   readTerminalThemeMode,
   resolveTerminalIsDark,
@@ -44,4 +52,25 @@ export function useTerminalThemeMode(): TerminalThemeMode {
 export function useTerminalIsDark(): boolean {
   const appIsDark = useResolvedThemeMode() === "dark";
   return resolveTerminalIsDark(useTerminalThemeMode(), appIsDark);
+}
+
+const unsubscribed = () => {};
+const subscribeNowhere = () => unsubscribed;
+const readFixedPalette = () => FIXED_TERMINAL_SURFACE_PALETTE;
+
+/**
+ * The terminal's appearance and colors. With `terminal_theme_colors` on they're the theme on
+ * screen's, re-rendering when the terminal theme setting, the app's appearance, the palette or a
+ * custom theme's colors change; off, they're the fixed terminal colors and the theme isn't watched.
+ */
+export function useTerminalSurfaceColors(): { isDark: boolean; colors: TerminalSurfaceColors } {
+  const isDark = useTerminalIsDark();
+  const followTheme = isFeatureEnabled(useServerInfo(), "terminal_theme_colors");
+  const read = followTheme ? readTerminalSurfacePalette : readFixedPalette;
+  const palette = useSyncExternalStore(
+    followTheme ? subscribeTerminalSurfaceColors : subscribeNowhere,
+    read,
+    read,
+  );
+  return { isDark, colors: isDark ? palette.dark : palette.light };
 }

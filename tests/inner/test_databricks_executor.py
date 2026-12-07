@@ -1531,6 +1531,48 @@ def test_bearer_auth_raises_on_expired_refresh_token():
         next(gen)
 
 
+@pytest.mark.parametrize("credentials_available", [True, False])
+async def test_bearer_auth_keeps_async_requests_responsive(credentials_available):
+    """A credential lookup can wait while the HTTP client's loop keeps running."""
+    import httpx
+
+    from omnigent.inner.databricks_executor import DatabricksAuthError, _DatabricksBearerAuth
+    from tests.budgets import budget
+
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    released = []
+
+    class WaitingConfig:
+        def authenticate(self):
+            loop.call_soon_threadsafe(started.set)
+            released.append(release.wait(timeout=budget(3)))
+            if not credentials_available:
+                raise ValueError("credentials unavailable")
+            return {"Authorization": "Bearer refreshed"}
+
+    async with httpx.AsyncClient(
+        auth=_DatabricksBearerAuth(WaitingConfig(), profile_name="dev"),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, text=request.headers["Authorization"])
+        ),
+    ) as client:
+        request = asyncio.create_task(client.get("https://example.invalid"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=budget(2))
+            assert not request.done()
+        finally:
+            release.set()
+            if credentials_available:
+                response = await request
+                assert response.text == "Bearer refreshed"
+            else:
+                with pytest.raises(DatabricksAuthError, match="databricks auth login -p dev"):
+                    await request
+    assert released == [True]
+
+
 def test_claude_sdk_executor_reuses_api_key_helper_between_turns(
     monkeypatch,
 ):

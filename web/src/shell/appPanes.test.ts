@@ -230,27 +230,25 @@ describe("dropping a sidebar tab on the panes", () => {
     setPendingAppPaneDrop(conversationId, null);
   });
 
-  it("previews where a tab dropped beside a split's pane lands, as the split keeps proportions", () => {
+  it("previews the half of the pane a tab's drop splits, and lands the tab on that side", () => {
     const conversationId = nextConversation();
     placePanes(conversationId);
     updatePaneSplit(conversationId, () => ({
       layout: { axis: "columns", ratio: 0.5, children: [AGENT, SHELL] },
       focusedKey: AGENT,
     }));
-    // Right of the right pane: the row grows to thirds, so the tab takes the last third.
+    // Right of the right pane: the preview covers that pane's right half, though the row grows
+    // to thirds once the tab lands in the last one.
     const drop = appPaneDropAt(conversationId, { x: 980, y: 250 }, AGENT);
     expect(drop?.targetKey).toBe(SHELL);
     expect(drop?.side).toBe("right");
-    expect(drop?.area.left).toBeCloseTo(200 / 3);
-    expect(drop?.area.width).toBeCloseTo(100 / 3);
+    expect(drop?.area).toEqual({ left: 75, top: 0, width: 25, height: 100 });
     expect(dropTabAsPane(conversationId, "files", drop!, AGENT)).toBe(true);
     const landed = terminalLayoutGeometry(readPaneSplit(conversationId)!.layout).panes.find(
       (pane) => pane.key === "app:files",
     );
-    expect(landed?.left).toBeCloseTo(drop!.area.left);
-    expect(landed?.width).toBeCloseTo(drop!.area.width);
-    expect(landed?.top).toBe(drop!.area.top);
-    expect(landed?.height).toBe(drop!.area.height);
+    expect(landed?.left).toBeCloseTo(200 / 3);
+    expect(landed?.width).toBeCloseTo(100 / 3);
   });
 
   it("offers no spot while a pane is maximized", () => {
