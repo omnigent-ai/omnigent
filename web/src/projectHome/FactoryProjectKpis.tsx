@@ -58,6 +58,7 @@ export function FactoryProjectKpis({
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<EditableKpis | null>(null);
   const [rows, setRows] = useState<Draft[]>([]);
+  const [saveError, setSaveError] = useState<Error | null>(null);
   const busy = useIsMutating({ mutationKey: [...factoryKeys.kpis(projectId), "edit"] }) > 0;
   const kpis = useQuery({
     queryKey: factoryKeys.kpis(projectId),
@@ -73,6 +74,7 @@ export function FactoryProjectKpis({
     if (denied) {
       setOpen(false);
       setEditing(null);
+      setSaveError(null);
     }
   }, [denied]);
   if (denied) return null;
@@ -107,7 +109,12 @@ export function FactoryProjectKpis({
             current={editing}
             rows={rows}
             setRows={setRows}
-            onClose={() => setEditing(null)}
+            saveError={saveError}
+            setSaveError={setSaveError}
+            onClose={() => {
+              setEditing(null);
+              setSaveError(null);
+            }}
           />
         ) : kpis.isPending ? (
           <p role="status">Loading KPIs…</p>
@@ -172,12 +179,16 @@ function KpiEditor({
   current,
   rows,
   setRows,
+  saveError,
+  setSaveError,
   onClose,
 }: {
   projectId: string;
   current: EditableKpis;
   rows: Draft[];
   setRows: Dispatch<SetStateAction<Draft[]>>;
+  saveError: Error | null;
+  setSaveError: (error: Error | null) => void;
   onClose: () => void;
 }) {
   const client = useQueryClient();
@@ -190,6 +201,8 @@ function KpiEditor({
     mutationKey: [...factoryKeys.kpis(projectId), "edit"],
     mutationFn: (definitions: FactoryKpi[]) =>
       setFactoryKpis(projectId, definitions, current.revision),
+    onMutate: () => setSaveError(null),
+    onError: setSaveError,
     onSuccess: acceptDefinitions,
   });
   const reload = useMutation({
@@ -197,11 +210,11 @@ function KpiEditor({
     mutationFn: () => getFactoryKpis(projectId),
     onSuccess: acceptDefinitions,
   });
-  const refused = save.error instanceof ApiError && save.error.status === 409;
+  const refused = saveError instanceof ApiError && saveError.status === 409;
   const unreadable =
-    save.error instanceof ApiError &&
-    save.error.status === 409 &&
-    save.error.code === "kpi_definitions_unreadable";
+    saveError instanceof ApiError &&
+    saveError.status === 409 &&
+    saveError.code === "kpi_definitions_unreadable";
   const busy = save.isPending || reload.isPending;
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -249,9 +262,9 @@ function KpiEditor({
         Saving keeps earlier definitions in the revision history. Closing this dialog keeps your
         draft. Cancel discards it.
       </p>
-      {save.error && (
+      {saveError && (
         <p role="alert" className="text-sm text-destructive">
-          {writeErrorMessage(save.error)}
+          {writeErrorMessage(saveError)}
           {unreadable
             ? " Saved definitions are preserved. Discard this draft and reload."
             : refused &&

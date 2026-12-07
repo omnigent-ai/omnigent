@@ -1162,8 +1162,14 @@ describe("Factory project KPI definitions", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 why it matters" }), {
       target: { value: unmeasured.why },
     });
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    expect(screen.getByRole("spinbutton", { name: "KPI 1 target" })).toBeInvalid();
+    expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(0);
     fireEvent.keyDown(screen.getByRole("combobox", { name: "KPI 1 metric" }), { key: "ArrowDown" });
     fireEvent.click(await screen.findByRole("option", { name: "Not measured yet" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    expect(screen.getByRole("textbox", { name: "KPI 1 reason it is not measured" })).toBeInvalid();
+    expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(0);
     fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 reason it is not measured" }), {
       target: { value: unmeasured.not_measured_reason },
     });
@@ -1285,6 +1291,17 @@ describe("Factory project KPI definitions", () => {
       expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("Keep this draft");
       expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(1);
       if (status === 409 && code === "kpi_definitions_unreadable") {
+        if (recovery === "cancel") {
+          fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+          await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+          fireEvent.click(screen.getByRole("button", { name: "KPIs · Beta" }));
+          expect(await screen.findByRole("textbox", { name: "KPI 1 name" })).toHaveValue(
+            "Keep this draft",
+          );
+          expect(
+            recorded.filter(({ method, path }) => method === "GET" && path === kpisPath),
+          ).toHaveLength(1);
+        }
         fireEvent.click(
           screen.getByRole("button", {
             name: recovery === "cancel" ? "Cancel" : "Discard draft and reload",
@@ -1297,6 +1314,9 @@ describe("Factory project KPI definitions", () => {
         expect(screen.queryByRole("button", { name: "Edit KPIs" })).toBeNull();
         expect(screen.queryByRole("textbox", { name: "KPI 1 name" })).toBeNull();
         expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(1);
+        expect(
+          recorded.filter(({ method, path }) => method === "GET" && path === kpisPath),
+        ).toHaveLength(2);
         return;
       }
       expect(screen.getByRole("alert")).not.toHaveTextContent("Saved definitions are preserved.");
