@@ -24,7 +24,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from omnigent.db.db_models import MAX_STORED_VALUE_BYTES
 from omnigent.entities import StoredFile
@@ -294,6 +294,22 @@ def validated_link_url(value: str) -> str:
     return urlunsplit(parts._replace(netloc=parts.netloc.lower()))
 
 
+def _saved_link_url(caller: FactoryCaller, value: str) -> str:
+    """Refuse recognized agent credentials while allowing opaque document identifiers.
+
+    This uses the shared scanner's heuristics, not a guarantee against every signed URL.
+    """
+    destination = validated_link_url(value)
+    if caller.source_session_id is not None:
+        decoded = unquote(destination)
+        found: list[dict[str, Any]] = []
+        scanned = redaction.scan_text(decoded, "file.link_url", found)
+        rules = {rule for hit in found for rule in hit["rules"]}
+        if (rules and rules != {"long_mixed_string"}) or (scanned != decoded and not rules):
+            raise _invalid("A link must not contain recognizable credentials")
+    return destination
+
+
 def save_link(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -319,7 +335,7 @@ def save_link(
         description=description,
         ticket_id=ticket_id,
         folder=folder,
-        destination=validated_link_url(link_url),
+        destination=_saved_link_url(caller, link_url),
     )
 
 
@@ -615,7 +631,7 @@ def update_link(
         raise _invalid("A saved link needs a title")
     changes: dict[str, Any] = {
         "title": checked_title,
-        "link_url": validated_link_url(link_url),
+        "link_url": _saved_link_url(caller, link_url),
         "description": _optional_text(description, "description", DESCRIPTION_MAX_CHARS),
     }
     found: list[dict[str, Any]] = []

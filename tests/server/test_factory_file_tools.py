@@ -42,6 +42,7 @@ def _fenced(output: str) -> str:
 async def test_file_tools_have_native_names_and_take_their_levels(
     client_for: Any,  # noqa: F811
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Critical permissions grid: native file tools enforce each caller's access level."""
     client = client_for("factory")
@@ -68,20 +69,54 @@ async def test_file_tools_have_native_names_and_take_their_levels(
     link = json.loads(_fenced(link))
     assert link["type"] == "link" and link["kind"] == "artifact", link
     assert link["link_url"] == document_url
+    query_url = "https://example.com/open?id=" + document_url.rsplit("/", 1)[1]
     failed, changed = await _call(
         client,
         agent,
         "link_update",
         file_id=link["id"],
         title="Final design",
-        link_url="https://example.com/final",
+        link_url=query_url,
         parse_json=False,
     )
     assert not failed, changed
     changed = json.loads(_fenced(changed))
-    assert changed["title"] == "Final design", changed
+    assert changed["title"] == "Final design" and changed["link_url"] == query_url, changed
+    for destination in (
+        "https://example.com/doc?token=example",
+        "https://example.com/doc?%74oken%3Dexample",
+        "https://example.com/doc#token=example",
+        "https://example.com/" + "gh" + "p_" + "Example0123456789abcdef",
+    ):
+        for tool, extra in (("link_save", {}), ("link_update", {"file_id": link["id"]})):
+            failed, refused = await _call(
+                client,
+                agent,
+                tool,
+                title="Document",
+                link_url=destination,
+                parse_json=False,
+                **extra,
+            )
+            assert failed and "credentials" in refused and destination not in refused, refused
+
+    def unavailable(_text: str) -> Any:
+        raise RuntimeError("Scanner unavailable")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(files.redaction, "redact_log_text_with_hits", unavailable)
+        failed, refused = await _call(
+            client,
+            agent,
+            "link_update",
+            file_id=link["id"],
+            title="Document",
+            link_url="https://example.com/doc",
+            parse_json=False,
+        )
+        assert failed and "credentials" in refused, refused
     failed, viewed = await _call(client, agent, "file_view", file_id=link["id"], parse_json=False)
-    assert not failed and "https://example.com/final" in _fenced(viewed), viewed
+    assert not failed and query_url in _fenced(viewed), viewed
 
     _as(db_uri, agent, BOB)
     reads = {"artifact_list": {}, "file_view": {"file_id": saved["id"]}}
