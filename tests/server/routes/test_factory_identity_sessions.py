@@ -4542,20 +4542,20 @@ async def test_lead_rollover_crash_and_delivery_contract(
             labels_read = []
 
             def record_labels(
-                _conn: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any
+                _conn: Any,
+                _cursor: Any,
+                sql: str,
+                _parameters: Any,
+                context: Any,
+                _executemany: bool,
             ) -> None:
                 normalized = sql.replace('"', "").replace("`", "")
-                values = parameters.values() if isinstance(parameters, dict) else parameters
+                # Compiled parameters precede driver wrappers such as psycopg.Binary.
+                bound = context.compiled_parameters
                 if (
                     normalized.startswith("SELECT")
                     and "FROM conversation_labels" in normalized
-                    and old.id
-                    in {
-                        bytes(value).hex()
-                        if isinstance(value, (bytes, bytearray, memoryview))
-                        else str(value).replace("-", "")
-                        for value in values
-                    }
+                    and any(old.id in row.values() for row in bound)
                 ):
                     labels_read.append(normalized)
 
