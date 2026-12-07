@@ -291,8 +291,7 @@ function deliveryError(target: string, error: unknown): DeliveryFailed {
   const status = (error as { status?: unknown })?.status;
   const notSent = typeof status === "number" && status >= 400 && status < 500;
   // The session has no runner bound: it refused before taking the message.
-  const refused =
-    status === 503 && (error as { code?: unknown })?.code === "runner_unavailable";
+  const refused = status === 503 && (error as { code?: unknown })?.code === "runner_unavailable";
   const detail = error instanceof Error ? error.message : String(error);
   return new DeliveryFailed(
     "UNAVAILABLE",

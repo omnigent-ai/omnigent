@@ -751,7 +751,9 @@ describe("bug burndown page", () => {
       reason: "no_runner",
       params: {},
     });
-    await waitFor(() => expect(document.body.textContent).toContain("Find queues: Not sent (no host)"));
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Find queues: Not sent (no host)"),
+    );
     expect(document.body.textContent).not.toContain("No runner bound");
     expect(document.body.textContent).not.toContain("no_runner");
   });
