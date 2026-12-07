@@ -1688,6 +1688,8 @@ def _claude_launch_without_cli(
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    # A successful install prepends the CLI's directory to this process's PATH.
+    monkeypatch.setenv("PATH", os.environ["PATH"])
     original_which = shutil.which
 
     def _which_without_claude(name: str, *args: object, **kwargs: object) -> str | None:
@@ -1735,7 +1737,7 @@ async def test_handle_launch_reinstalls_a_missing_cli_only_in_a_managed_sandbox(
     monkeypatch: pytest.MonkeyPatch,
     managed_sandbox: bool,
 ) -> None:
-    """A restarted managed sandbox reinstalls the CLI its reset HOME lost, then launches."""
+    """A restarted managed sandbox reinstalls the CLI its reset HOME lost, so a retry launches."""
     installs: list[list[str]] = []
 
     def _install_claude(cmd: list[str]) -> tuple[int, str]:
@@ -1753,6 +1755,10 @@ async def test_handle_launch_reinstalls_a_missing_cli_only_in_a_managed_sandbox(
     result = await host._handle_launch(frame)
 
     if managed_sandbox:
+        assert result.status == "failed"
+        assert "still installing in the background" in (result.error or "")
+        await asyncio.gather(*host._harness_reinstalls.values())
+        result = await host._handle_launch(frame)
         assert result.status == "launched", result.error
         assert installs == [harness_install.harness_install_command("anthropic")]
     else:
@@ -1777,6 +1783,8 @@ async def test_handle_launch_failed_managed_reinstall_points_at_setup(
     monkeypatch.setenv("IS_SANDBOX", "1")
     monkeypatch.setenv("OMNIGENT_WRAPPER_COMMAND", "acme omni")
     host, frame = _claude_launch_without_cli(tmp_path, monkeypatch, _unreachable_installer)
+    await host._handle_launch(frame)
+    await asyncio.gather(*host._harness_reinstalls.values())
 
     result = await host._handle_launch(frame)
 
@@ -1794,41 +1802,31 @@ async def test_handle_launch_failed_managed_reinstall_points_at_setup(
     assert host._runners == {}
 
 
-async def test_handle_launch_managed_reinstall_finishes_in_the_background(
+async def test_handle_launch_answers_while_a_managed_reinstall_runs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A slow reinstall answers its launch in time, and a later launch uses the same install."""
+    """Launches answer without waiting for a running reinstall, and share it."""
     installs: list[list[str]] = []
     release = threading.Event()
 
-    def _slow_install(cmd: list[str]) -> tuple[int, str]:
+    def _blocked_install(cmd: list[str]) -> tuple[int, str]:
         installs.append(cmd)
         release.wait(timeout=30)
-        local_bin = Path(os.environ["HOME"]) / ".local" / "bin"
-        local_bin.mkdir(parents=True)
-        (local_bin / "claude").write_text(_FAKE_CLAUDE_CLI)
-        (local_bin / "claude").chmod(0o755)
-        return 0, ""
+        return 1, ""
 
     monkeypatch.setenv("IS_SANDBOX", "1")
-    monkeypatch.setattr("omnigent.host.connect._MANAGED_REINSTALL_WAIT_S", 0.05)
-    host, frame = _claude_launch_without_cli(tmp_path, monkeypatch, _slow_install)
+    host, frame = _claude_launch_without_cli(tmp_path, monkeypatch, _blocked_install)
     try:
         for _ in range(2):
-            result = await host._handle_launch(frame)
+            result = await asyncio.wait_for(host._handle_launch(frame), timeout=5)
             assert result.status == "failed"
             assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
             assert "still installing in the background" in (result.error or "")
         assert len(installs) == 1
     finally:
         release.set()
-    await asyncio.gather(*host._harness_reinstalls.values())
-
-    result = await host._handle_launch(frame)
-
-    assert result.status == "launched", result.error
-    assert len(installs) == 1
+        await asyncio.gather(*host._harness_reinstalls.values())
 
 
 async def test_handle_launch_failed_managed_pi_upgrade_points_at_setup(
@@ -1862,9 +1860,12 @@ async def test_handle_launch_failed_managed_pi_upgrade_points_at_setup(
         workspace=str(tmp_path),
         harness="pi-native",
     )
+    upgrading = await host._handle_launch(frame)
+    await asyncio.gather(*host._harness_reinstalls.values())
 
     result = await host._handle_launch(frame)
 
+    assert "Upgrade with:" not in (upgrading.error or "")
     assert result.status == "failed"
     assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
     message = result.error or ""
