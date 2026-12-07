@@ -412,7 +412,18 @@ export function WorkflowSessionForm({
     rememberedProfileId,
   );
 
-  const { data: agents } = useAvailableAgents();
+  const [lastAgentId] = useState(readLastAgentId);
+  // Remembered agents that only a session shows are looked up by id, so they don't
+  // wait for the session list and a different agent doesn't run in their place.
+  const {
+    data: agents,
+    isPlaceholderData: agentsArePartial,
+    pinnedAgentsResolved,
+  } = useAvailableAgents({
+    pinnedAgentIds: [choices.agentId, lastAgentId].filter(
+      (id): id is string => id != null && id !== "",
+    ),
+  });
   const curation = pickerCuration(info);
   const agentList = useMemo(
     () => selectableSessionAgents(agents ?? [], curation.restrictToAgentNames),
@@ -423,14 +434,19 @@ export function WorkflowSessionForm({
     [agentList],
   );
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(null);
-  const [lastAgentId] = useState(readLastAgentId);
   // The user's pick, else this scope's last agent, else the new-session page's, else the default.
+  const rememberedAgentPending =
+    agentsArePartial &&
+    !pinnedAgentsResolved &&
+    [choices.agentId, lastAgentId].some((id) => id != null && !agentList.some((a) => a.id === id));
   const agent =
     agentList.find((a) => a.id === pickedAgentId) ??
-    agentList.find((a) => a.id === choices.agentId) ??
-    agentList.find((a) => a.id === lastAgentId) ??
-    agentList.find((a) => a.name === curation.defaultAgentName) ??
-    agentList[0];
+    (rememberedAgentPending
+      ? undefined
+      : (agentList.find((a) => a.id === choices.agentId) ??
+        agentList.find((a) => a.id === lastAgentId) ??
+        agentList.find((a) => a.name === curation.defaultAgentName) ??
+        agentList[0]));
   const [runConfig, setRunConfig] = useState<ForkRunConfigValue>({});
   // The agent's model, effort and permission settings from this scope's last session.
   const rememberedSettings = useMemo(

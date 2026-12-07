@@ -2361,7 +2361,7 @@ describe("NewChatLandingScreen initial picker loading", () => {
     });
     editDraft("Waiting for the pinned agent");
     expect(expectLoading()).toBe(loading);
-    expect(useAvailableAgentsMock).toHaveBeenCalledWith({ pinnedAgentIds: ["a1"] });
+    expect(useAvailableAgentsMock).toHaveBeenCalledWith({ pinnedAgentIds: ["a1", "a2"] });
 
     pinnedAgentsReady = true;
     editDraft("Waiting for the configured host's models");
@@ -2379,6 +2379,41 @@ describe("NewChatLandingScreen initial picker loading", () => {
     expect(expectReadyPicker()).toHaveTextContent("Max");
     expect(screen.getByTestId("new-chat-landing-host-chip")).toHaveAccessibleName(/machine-2/);
   });
+
+  it.each([
+    { pinnedAgentsResolved: true, ready: true },
+    { pinnedAgentsResolved: false, ready: false },
+  ])(
+    "shows a project's picker while the session list is pending only once stored agents are looked up ($pinnedAgentsResolved)",
+    ({ pinnedAgentsResolved, ready }) => {
+      localStorage.setItem(LAST_AGENT_KEY, "a1");
+      mockHosts([host("online")]);
+      useProjectsMock.mockReturnValue({
+        ...SUCCESS_QUERY_STATE,
+        data: [{ id: "proj_alpha", name: "Alpha" }],
+      });
+      useProjectConfigMock.mockImplementation((id: string | null) =>
+        id === null
+          ? DISABLED_QUERY_RESULT
+          : ({
+              ...SUCCESS_QUERY_STATE,
+              data: { host_id: "host_1" },
+            } as unknown as ReturnType<typeof useProjectConfigMock>),
+      );
+      // The session list never answers, so the agents stay the placeholder rows.
+      useAvailableAgentsMock.mockReturnValue({
+        ...SUCCESS_QUERY_STATE,
+        data: DEFAULT_LANDING_AGENTS,
+        isPlaceholderData: true,
+        pinnedAgentsResolved,
+      } as unknown as ReturnType<typeof useAvailableAgents>);
+      mockModelQueries(() => preferredModels);
+      renderLanding({}, "/?project=Alpha");
+
+      if (ready) expectReadyPicker();
+      else expectLoading();
+    },
+  );
 });
 
 describe("NewChatLandingScreen cached picker preview", () => {

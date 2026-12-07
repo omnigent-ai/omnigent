@@ -375,12 +375,49 @@ export async function prefetchAvailableAgentDetails(
   }
 }
 
+const agentByIdQueryKey = (id: string) => ["available-agent-by-id", id] as const;
+
+/** One agent by id, `GET /v1/agents/{id}`; `null` when the caller cannot read it. */
+async function fetchAgentById(id: string): Promise<AvailableAgent | null> {
+  const res = await authenticatedFetch(`/v1/agents/${encodeURIComponent(id)}`);
+  if (res.status === 404 || res.status === 403) return null;
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  return agentFromWire((await res.json()) as BuiltinAgentWire);
+}
+
+/**
+ * Resolve stored agent ids directly, so a remembered agent that only a session
+ * list would show doesn't wait on that list. Unreadable or hidden ids are omitted.
+ */
+async function lookupAgentsById(
+  ids: string[],
+  queryClient: QueryClient,
+  suppressedNames: ReadonlySet<string>,
+): Promise<AvailableAgent[]> {
+  const found = await Promise.all(
+    ids.map((id) =>
+      queryClient
+        .fetchQuery({
+          queryKey: agentByIdQueryKey(id),
+          queryFn: () => fetchAgentById(id),
+          staleTime: AVAILABLE_AGENTS_STALE_MS,
+        })
+        .catch(() => null),
+    ),
+  );
+  return found.filter(
+    (agent): agent is AvailableAgent =>
+      agent !== null && !suppressedNames.has(agentRootName(agent.name)),
+  );
+}
+
 /** Keep configured agent ids through name deduplication within the available sources. */
 async function fetchAvailableAgents(
   pinnedAgentIds: string[],
   queryClient: QueryClient,
   sessionAgents: AvailableAgent[],
   includeUserAgents = false,
+  lookupPinnedAgents = false,
 ): Promise<AvailableAgent[]> {
   // In parallel, so the caller's agents add no latency to the picker.
   const [catalog, userAgents] = await Promise.all([
@@ -412,6 +449,7 @@ async function fetchAvailableAgents(
     userAgents,
     catalog.suppressedNames,
   );
+  /* oxlint-disable no-await-in-loop */
   for (const id of pinnedAgentIds) {
     if (merged.some((agent) => agent.id === id)) continue;
     // A pin (e.g. a project default) must not resurface a trimmed built-in
@@ -423,9 +461,13 @@ async function fetchAvailableAgents(
         ? sessionAgent
         : undefined) ??
       catalog.agents.find((a) => a.id === id) ??
-      userAgents.find((a) => a.id === id);
+      userAgents.find((a) => a.id === id) ??
+      (lookupPinnedAgents
+        ? (await lookupAgentsById([id], queryClient, catalog.suppressedNames))[0]
+        : undefined);
     if (agent) merged.push(agent);
   }
+  /* oxlint-enable no-await-in-loop */
   return merged;
 }
 
@@ -728,21 +770,71 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
     staleTime: AVAILABLE_AGENTS_STALE_MS,
   });
   const { data: catalog } = catalogQuery;
-  // Catalog merged with an empty discovery — the same rows a failing discovery degrades
-  // to — shown while the merged fetch is in flight and upgraded in place when
-  // the discovery lands. Consumers that must not resolve stored ids against a
-  // partial list read isPlaceholderData to tell this state apart.
-  //
-  const placeholderData = useMemo(
-    () =>
-      catalog === undefined
-        ? undefined
-        : mergeAvailableAgents(catalog.agents, [], [], catalog.suppressedNames),
-    [catalog],
-  );
+  // The caller's own agents also load without the session list, so a slow or
+  // failing list hides neither them nor a stored agent they include.
+  const userAgentsQuery = useQuery({
+    queryKey: USER_AGENTS_QUERY_KEY,
+    queryFn: fetchUserAgents,
+    enabled: enabled && includeUserAgents,
+    staleTime: AVAILABLE_AGENTS_STALE_MS,
+  });
+  const userAgents = userAgentsQuery.data?.agents;
+  const userAgentsSettled =
+    serverInfo !== "loading" &&
+    (!includeUserAgents || userAgentsQuery.isSuccess || userAgentsQuery.isError);
+  const lookupPinnedAgents = serverInfo !== "loading" && serverInfo.agent_detail === true;
+  // Stored ids the catalog and the caller's agents don't list: a one-off upload
+  // that only a session shows. Look them up by id instead of waiting for the list.
+  const unlistedPinnedIds = useMemo(() => {
+    if (catalog === undefined || !userAgentsSettled || pinnedKey === "") return [];
+    return pinnedKey
+      .split(",")
+      .filter(
+        (id) =>
+          !catalog.agents.some((a) => a.id === id) && !(userAgents ?? []).some((a) => a.id === id),
+      );
+  }, [catalog, userAgents, userAgentsSettled, pinnedKey]);
+  const pinnedLookupQuery = useQuery({
+    queryKey: ["available-agents-pinned", unlistedPinnedIds],
+    queryFn: () =>
+      lookupAgentsById(unlistedPinnedIds, queryClient, catalog?.suppressedNames ?? new Set()),
+    enabled: enabled && lookupPinnedAgents && unlistedPinnedIds.length > 0,
+    staleTime: AVAILABLE_AGENTS_STALE_MS,
+  });
+  const pinnedAgentsResolved =
+    catalog !== undefined &&
+    userAgentsSettled &&
+    (unlistedPinnedIds.length === 0 ||
+      (lookupPinnedAgents && (pinnedLookupQuery.isSuccess || pinnedLookupQuery.isError)));
+  const pinnedLookupAgents = pinnedLookupQuery.data;
+  // Catalog, the caller's agents and looked-up stored agents, merged with an empty
+  // session discovery — the same rows a failing discovery degrades to — shown while
+  // the merged fetch waits on the session list and upgraded in place when it lands.
+  // Consumers that must not resolve stored ids against a partial list read
+  // isPlaceholderData to tell this state apart, and pinnedAgentsResolved to know
+  // whether their stored ids were checked anyway.
+  const placeholderData = useMemo(() => {
+    if (catalog === undefined) return undefined;
+    const rows = mergeAvailableAgents(
+      catalog.agents,
+      [],
+      userAgents ?? [],
+      catalog.suppressedNames,
+    );
+    for (const agent of pinnedLookupAgents ?? []) {
+      if (!rows.some((row) => row.id === agent.id)) rows.push(agent);
+    }
+    return rows;
+  }, [catalog, userAgents, pinnedLookupAgents]);
   const query = useQuery({
     // Recompute when the first 30 Mine sessions change; hover patches match the prefix.
-    queryKey: ["available-agents", pinnedKey, sessionAgents.data ?? null, includeUserAgents],
+    queryKey: [
+      "available-agents",
+      pinnedKey,
+      sessionAgents.data ?? null,
+      includeUserAgents,
+      lookupPinnedAgents,
+    ],
     // fetchQuery dedupes with the catalog query's in-flight fetch, so the
     // merged fetch reuses (not repeats) the catalog request.
     queryFn: () =>
@@ -751,6 +843,7 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
         queryClient,
         sessionAgents.data ?? [],
         includeUserAgents,
+        lookupPinnedAgents,
       ),
     enabled: enabled && (sessionAgents.data !== undefined || sessionAgents.isError),
     staleTime: AVAILABLE_AGENTS_STALE_MS,
@@ -760,5 +853,7 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
   return {
     ...query,
     isLoading: query.isLoading || (enabled && query.isPending && catalogQuery.isPending),
+    /** Whether stored ids missing from a placeholder list were looked up, so they can be judged. */
+    pinnedAgentsResolved,
   };
 }

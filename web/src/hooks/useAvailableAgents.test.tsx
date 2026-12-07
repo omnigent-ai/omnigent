@@ -2130,3 +2130,112 @@ describe("useCuratedOutHarnesses", () => {
     await waitFor(() => expect([...result.current]).toEqual([]));
   });
 });
+
+describe("useAvailableAgents without waiting for the session list", () => {
+  const USER_AGENTS_URL = "/v1/agents?scope=user&limit=50";
+  const AGENT_URL = "/v1/agents/ag_upload";
+  const catalog = () =>
+    mockResponse({
+      data: [{ id: "ag_polly", name: "polly", harness: "claude-sdk", builtin: true }],
+      has_more: false,
+    });
+
+  function wrapperWithInfo(info: { agent_install?: boolean; agent_detail?: boolean }) {
+    return function InfoWrapper({ children }: { children: ReactNode }) {
+      return wrapper({
+        children: (
+          <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, ...info }}>
+            {children}
+          </CapabilitiesProvider>
+        ),
+      });
+    };
+  }
+
+  /** Route everything but the session list, which the test controls. */
+  function routeWithSessionList(
+    sessionList: () => Promise<Response>,
+    extra: Record<string, Response> = {},
+  ) {
+    fetchMock.mockImplementation((url: string) => {
+      if (url === MINE_URL) return sessionList();
+      const route =
+        {
+          [BUILTINS_URL]: catalog(),
+          [USER_AGENTS_URL]: mockResponse({
+            data: [{ id: "ag_mine", name: "my-agent", harness: "claude-sdk", builtin: false }],
+            has_more: false,
+          }),
+          ...extra,
+        }[url] ?? (url.includes("pinned=true") ? EMPTY_MINE : undefined);
+      return route ? Promise.resolve(route) : Promise.reject(new Error(`unrouted fetch: ${url}`));
+    });
+  }
+
+  it("lists the caller's own agents while the session list hangs", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}));
+    const { result } = renderHook(() => ({ ...useAvailableAgents() }), {
+      wrapper: wrapperWithInfo({ agent_install: true }),
+    });
+
+    await waitFor(() =>
+      expect(result.current.data?.map((a) => a.id)).toEqual(["ag_polly", "ag_mine"]),
+    );
+    expect(result.current.isPlaceholderData).toBe(true);
+  });
+
+  it("looks a stored session-only agent up by id while the session list hangs", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}), {
+      [AGENT_URL]: mockResponse({ id: "ag_upload", name: "one-off", harness: "claude-sdk" }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => expect(result.current.pinnedAgentsResolved).toBe(true));
+    expect(result.current.data?.map((a) => a.id)).toContain("ag_upload");
+  });
+
+  it("keeps the looked-up agent when a failing session list settles", async () => {
+    routeWithSessionList(() => Promise.resolve(mockResponse({}, { ok: false, status: 500 })), {
+      [AGENT_URL]: mockResponse({ id: "ag_upload", name: "one-off", harness: "claude-sdk" }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.isPlaceholderData).toBe(false);
+    });
+    expect(result.current.data?.map((a) => a.id)).toContain("ag_upload");
+    expect(result.current.pinnedAgentsResolved).toBe(true);
+  });
+
+  it("does not call a stored agent resolved when the server cannot look it up", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}));
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true }) },
+    );
+
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.pinnedAgentsResolved).toBe(false);
+  });
+
+  it("resolves a stored agent the server reports as unreadable, without the session list", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}), {
+      [AGENT_URL]: mockResponse({}, { ok: false, status: 404 }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => expect(result.current.pinnedAgentsResolved).toBe(true));
+    expect(result.current.data?.map((a) => a.id)).not.toContain("ag_upload");
+  });
+});
