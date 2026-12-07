@@ -336,6 +336,7 @@ class TerminalRegistry:
         stage = "terminal_spawn"
         try:
             created.instance.program_status_app = program_status_app
+            created.instance.docker_session_id = conversation_id
             created.instance.lifecycle_trace.transfer_session(conversation_id)
             await created.instance.launch(cwd=created.cwd)
             stage = "terminal_liveness"

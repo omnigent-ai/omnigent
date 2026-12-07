@@ -2636,6 +2636,11 @@ class CodexNativeAppServer:
         proc_env = codex_app_server_diagnostic_env(
             {**self.env, "CODEX_HOME": str(self.codex_home)}
         )
+        if self.session_id is not None:
+            # Codex runs its shell commands in this process, not the TUI's pane.
+            from omnigent.inner.session_containers import prepare_session_docker_env
+
+            prepare_session_docker_env(proc_env, self.bridge_dir, self.session_id)
         self.process_owner_lock = acquire_codex_native_process_owner_lock()
         try:
             self.proc = await asyncio.create_subprocess_exec(

@@ -134,6 +134,22 @@ async def test_delete_session_removes_native_bridge_dir(
     assert not cached.exists()
 
 
+async def test_delete_session_prunes_its_stopped_containers(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pruned: list[str] = []
+    monkeypatch.setattr(
+        "omnigent.inner.session_containers.remove_stopped_session_containers",
+        lambda session_id: pruned.append(session_id) or 0,
+    )
+    session_id = f"conv_{uuid.uuid4().hex}"
+
+    resp = await client.delete(f"/v1/sessions/{session_id}")
+
+    assert resp.status_code == 200
+    assert pruned == [session_id]
+
+
 @pytest.mark.parametrize("family", sorted(BRIDGE_DIR_RESOLVERS))
 @pytest.mark.parametrize("bridge_present", [True, False])
 async def test_cleanup_resources_removes_native_bridge_dir(

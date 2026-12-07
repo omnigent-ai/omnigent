@@ -1243,6 +1243,8 @@ class TerminalInstance:
     _tcp_egress_tmpdir: Path | None = field(default=None, repr=False)
     _resource_cleanup_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _clipboard_bridge: TerminalClipboardBridge | None = field(default=None, init=False, repr=False)
+    # The session whose ``docker run``/``docker create`` this pane labels, if any.
+    docker_session_id: str | None = field(default=None, init=False, repr=False)
     _idle_task: asyncio.Task[None] | None = field(default=None, repr=False)
     # Threaded idle-watcher state. Mirrors :attr:`_idle_task` but for
     # callers that don't have a long-lived event loop (the Omnigent path:
@@ -1802,6 +1804,10 @@ class TerminalInstance:
         )
         if self._clipboard_bridge is not None:
             self._clipboard_bridge.prepare_environment(env)
+        if self.docker_session_id is not None:
+            from omnigent.inner.session_containers import prepare_session_docker_env
+
+            prepare_session_docker_env(env, self.private_dir, self.docker_session_id)
 
         # Build the command to run inside tmux. If a sandbox policy
         # is configured, wrap the command in the sandbox launcher so

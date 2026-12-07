@@ -2225,11 +2225,18 @@ async def test_an_archived_session_notice_removes_its_codex_state(
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.bridge.remove_archived_session_bridge", remove
     )
+    pruned: list[str] = []
+    monkeypatch.setattr(
+        "omnigent.inner.session_containers.remove_stopped_session_containers",
+        lambda session_id: pruned.append(session_id) or 0,
+    )
     host = _make_host_process()
     ws = _RecordingWS()
     frame = HostSessionArchivedFrame(session_id="conv_a", codex_bridge_id="bridge_b")
     await host._dispatch_host_frame(ws, frame)  # type: ignore[arg-type]
     assert calls == [("conv_a", "bridge_b")]
+    # The session's stopped containers go too.
+    assert pruned == ["conv_a"]
     assert ws.sent == []  # no reply
     assert CAP_ARCHIVED_SESSION_CLEANUP in HOST_CAPABILITIES
     _cleanup_host(host)

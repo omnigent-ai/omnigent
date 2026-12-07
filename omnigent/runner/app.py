@@ -4216,6 +4216,10 @@ def create_runner_app(
             server_client=server_client,
             session_id=session_id,
         )
+        # The host removes an archived session's containers; a deleted one's go here.
+        from omnigent.inner.session_containers import remove_stopped_session_containers
+
+        await asyncio.to_thread(remove_stopped_session_containers, session_id)
 
         # The SDK harnesses' router is started here (not by a terminal launch
         # path), so this is its only teardown: without it the session leaks an

@@ -6344,6 +6344,9 @@ class HostProcess:
                     frame.session_id,
                     removed,
                 )
+            from omnigent.inner.session_containers import remove_stopped_session_containers
+
+            await asyncio.to_thread(remove_stopped_session_containers, frame.session_id)
         elif isinstance(frame, HostAutomationRequestFrame):
             # Signing may shell out to the Databricks CLI; keep the event loop free.
             from omnigent.host.automation_requests import run_automation_request
