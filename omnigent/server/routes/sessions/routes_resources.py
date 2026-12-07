@@ -131,7 +131,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     ensure_runner_connected,
 )
-from omnigent.server.request_work import request_scoped_thread
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.schemas import (
     CopiedFile,
     CopyFilesRequest,
@@ -2407,8 +2407,8 @@ def register_resources_routes(
                 return new
 
             try:
-                stored = await request_scoped_thread(create_file)
-                await request_scoped_thread(artifact_store.put, stored.id, content)
+                stored = await to_thread_joined(create_file)
+                await to_thread_joined(artifact_store.put, stored.id, content)
             except (Exception, asyncio.CancelledError) as exc:
                 # Release quota before another upload can acquire the session lock.
                 def rollback() -> None:
@@ -2434,7 +2434,7 @@ def register_resources_routes(
                                 exc_info=True,
                             )
 
-                await request_scoped_thread(rollback)
+                await to_thread_joined(rollback)
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 raise OmnigentError(

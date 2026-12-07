@@ -2506,6 +2506,7 @@ async def test_upload_cancellation_waits_for_blob_write_and_rolls_back(
     file_client: httpx.AsyncClient,
     file_store: Any,
     artifact_store: _InMemoryArtifactStore,
+    file_conv_store: _ConversationStore,
 ) -> None:
     session_id = "79b22ebd2309e48fdeb450c65611d51b"
     before = file_store.list(session_id=session_id).data
@@ -2535,8 +2536,130 @@ async def test_upload_cancellation_waits_for_blob_write_and_rolls_back(
             await asyncio.wait_for(request_task, 5)
         assert file_store.list(session_id=session_id).data == before
         assert artifact_store._blobs == {}
+        assert [item for item in file_conv_store.appended_items if item.type == "resource_event"] == []
     finally:
         release.set()
+
+
+@pytest.mark.asyncio
+async def test_failed_upload_rolls_back_row_blob_and_event(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    file_conv_store: _ConversationStore,
+) -> None:
+    """A blob-store failure after creating the row leaves no file or resource event."""
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    before = file_store.list(session_id=session_id).data
+    original_put = artifact_store.put
+
+    def write_then_fail(key: str, data: bytes) -> None:
+        original_put(key, data)
+        raise RuntimeError("injected artifact write failure")
+
+    artifact_store.put = write_then_fail  # type: ignore[assignment]
+    response = await file_client.post(
+        f"/v1/sessions/{session_id}/resources/files",
+        files={"file": ("failed.txt", b"payload", "text/plain")},
+    )
+
+    assert response.status_code == 500, response.text
+    assert file_store.list(session_id=session_id).data == before
+    assert artifact_store._blobs == {}
+    assert [item for item in file_conv_store.appended_items if item.type == "resource_event"] == []
+
+
+@pytest.mark.asyncio
+async def test_http_disconnect_does_not_cancel_blocked_upload_task(
+    file_app: FastAPI,
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+) -> None:
+    """An ASGI disconnect signal alone does not cancel a running route task."""
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    @file_app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    started = threading.Event()
+    release = threading.Event()
+    disconnected = asyncio.Event()
+    body_delivered = asyncio.Event()
+    original_put = artifact_store.put
+
+    def blocked_put(key: str, data: bytes) -> None:
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError("test did not release the upload")
+        original_put(key, data)
+
+    artifact_store.put = blocked_put  # type: ignore[assignment]
+    boundary = b"disconnect-boundary"
+    body = (
+        b"--" + boundary + b"\r\n"
+        + b'Content-Disposition: form-data; name="file"; filename="disconnect.txt"\r\n'
+        + b"Content-Type: text/plain\r\n\r\n"
+        + b"payload\r\n--" + boundary + b"--\r\n"
+    )
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": f"/v1/sessions/{session_id}/resources/files",
+        "raw_path": f"/v1/sessions/{session_id}/resources/files".encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"server"),
+            (b"content-type", b"multipart/form-data; boundary=disconnect-boundary"),
+            (b"content-length", str(len(body)).encode()),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("server", 80),
+        "state": {},
+    }
+    request_sent = False
+    messages: list[Message] = []
+
+    async def receive() -> Message:
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            body_delivered.set()
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        messages.append(message)
+
+    task = asyncio.create_task(file_app(scope, receive, send))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        assert body_delivered.is_set()
+        disconnected.set()
+        before = asyncio.get_running_loop().time()
+        health_response = await file_client.get("/health")
+        health_elapsed = asyncio.get_running_loop().time() - before
+        assert health_response.status_code == 200
+        assert health_elapsed < 0.25
+        assert not task.done()
+        release.set()
+        await asyncio.wait_for(task, 5)
+    finally:
+        release.set()
+
+    response_start = next(message for message in messages if message["type"] == "http.response.start")
+    response_body = next(message for message in messages if message["type"] == "http.response.body")
+    assert response_start["status"] == 201
+    payload = json.loads(response_body.get("body", b"{}"))
+    assert payload["name"] == "disconnect.txt"
+    stored = file_store.list(session_id=session_id).data
+    assert len(stored) == 1
+    assert artifact_store.get(stored[0].id) == b"payload"
 
 
 @pytest.mark.asyncio
