@@ -379,7 +379,6 @@ describe("ComposerMicButton", () => {
           ]}
           onSubmit={onSubmit}
           onReject={onReject}
-          keyboardActive
         />,
       );
       render(<ComposerMicButton onTranscript={vi.fn()} onVoiceDiscard={vi.fn()} />);
