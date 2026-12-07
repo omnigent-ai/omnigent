@@ -1569,7 +1569,8 @@ function TicketCommentCount({ ticket }: { ticket: ProjectTicket }) {
       title={fresh > 0 ? `${fresh} new since you last opened this ticket` : undefined}
       aria-label={label}
       className={cn(
-        "flex shrink-0 items-center gap-1.5 tabular-nums",
+        // One step below the caption size, following the Appearance setting (`text-xs` is an alias).
+        "flex shrink-0 items-center gap-0.5 text-[length:calc(var(--text-sm)-1px)] tabular-nums",
         fresh > 0 && "font-semibold text-brand-accent",
       )}
     >
