@@ -1794,6 +1794,88 @@ async def test_handle_launch_failed_managed_reinstall_points_at_setup(
     assert host._runners == {}
 
 
+async def test_handle_launch_managed_reinstall_finishes_in_the_background(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow reinstall answers its launch in time, and a later launch uses the same install."""
+    installs: list[list[str]] = []
+    release = threading.Event()
+
+    def _slow_install(cmd: list[str]) -> tuple[int, str]:
+        installs.append(cmd)
+        release.wait(timeout=30)
+        local_bin = Path(os.environ["HOME"]) / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        (local_bin / "claude").write_text(_FAKE_CLAUDE_CLI)
+        (local_bin / "claude").chmod(0o755)
+        return 0, ""
+
+    monkeypatch.setenv("IS_SANDBOX", "1")
+    monkeypatch.setattr("omnigent.host.connect._MANAGED_REINSTALL_WAIT_S", 0.05)
+    host, frame = _claude_launch_without_cli(tmp_path, monkeypatch, _slow_install)
+    try:
+        for _ in range(2):
+            result = await host._handle_launch(frame)
+            assert result.status == "failed"
+            assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+            assert "still installing in the background" in (result.error or "")
+        assert len(installs) == 1
+    finally:
+        release.set()
+    await asyncio.gather(*host._harness_reinstalls.values())
+
+    result = await host._handle_launch(frame)
+
+    assert result.status == "launched", result.error
+    assert len(installs) == 1
+
+
+async def test_handle_launch_failed_managed_pi_upgrade_points_at_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An outdated Pi left behind by a failed managed upgrade reports that failure."""
+    monkeypatch.setenv("IS_SANDBOX", "1")
+    monkeypatch.setattr("omnigent.host.connect.harness_is_configured", lambda _harness: False)
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.missing_harness_cli",
+        lambda harness, _timeout=None: harness_install.harness_install_spec("pi"),
+    )
+    installs: list[str] = []
+
+    def _failed_upgrade(key: str) -> harness_install.HarnessInstallResult:
+        installs.append(key)
+        return harness_install.HarnessInstallResult(False, "installer exited with code 1")
+
+    monkeypatch.setattr("omnigent.host.connect.try_install_harness_cli", _failed_upgrade)
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.resolve_pi_executable", lambda: "/selected/pi"
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version", lambda _executable: (0, 84, 1)
+    )
+    host = _make_host_process()
+    frame = HostLaunchRunnerFrame(
+        request_id="req_outdated_pi",
+        binding_token="token_pi",
+        workspace=str(tmp_path),
+        harness="pi-native",
+    )
+
+    result = await host._handle_launch(frame)
+
+    assert result.status == "failed"
+    assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+    message = result.error or ""
+    assert "installer exited with code 1" in message
+    assert "try again" in message
+    assert "omni setup" in message
+    assert "Upgrade with:" not in message
+    assert installs == ["pi"]
+    assert host._runners == {}
+
+
 async def test_handle_launch_native_cursor_message_points_at_cursor_installer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
