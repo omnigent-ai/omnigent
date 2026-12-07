@@ -221,14 +221,7 @@ async def test_cancelled_request_task_books_as_client_closed(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A request whose own task is cancelled mid-read books 499, not ok/none.
-
-    A gateway sever or graceful-shutdown deadline cancels the request task
-    while ``_record_server_metrics`` awaits ``call_next``, so a bare
-    ``CancelledError`` reaches the middleware instead of Starlette's
-    ``RuntimeError("No response returned.")``. The audit end row must record
-    the client-closed status while the cancellation still propagates.
-    """
+    """A request whose own task is cancelled mid-read books 499, not ok/none."""
     monkeypatch.setattr(dl.DebugLogHandler, "_FLUSH_WAIT", 0.01)
     monkeypatch.setattr(dl, "_active_sink", None)
     end_rows: list[dl.DebugLogRow] = []
