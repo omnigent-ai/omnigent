@@ -972,6 +972,9 @@ def test_work_rules_settings_validation_grid(
             settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": changed})
         assert refused.value.code == ErrorCode.INVALID_INPUT, (path, value)
         assert "work_rules" in str(refused.value)
+        if path == ("kinds", 0, "land", "non_owner") and value is None:
+            # Generic rejection does not protect the field-specific repair instructions.
+            assert "kind feature" in str(refused.value) and "land.non_owner" in str(refused.value)
     with pytest.raises(OmnigentError, match="shorten") as too_large:
         settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": oversized})
     assert too_large.value.code == ErrorCode.INVALID_INPUT
@@ -1042,6 +1045,8 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     assert project_kinds({}) == frozenset(expected)
     assert project_kinds({"factory": {"kinds": ["incident"]}}) == {"incident"}
     rules = project_work_rules({})
+    # Display names are a public default independent of the kind-ID policy grid.
+    assert rules.kind("ux").name == "UX"
     assert rules.kind(" FEATURE ").id == "feature"
     stage = default_stages().initial
     sha = "a" * 40
