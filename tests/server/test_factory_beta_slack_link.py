@@ -291,15 +291,15 @@ async def test_link_changes_are_audited_oldest_first(make: Any) -> None:
     assert [(event["action"], event["binding_id"]) for event in events] == [
         ("linked", binding),
         ("manager_created", binding),
-        ("unlinked", binding),
         ("manager_removed", binding),
+        ("unlinked", binding),
     ]
     assert {event["actor"] for event in events} == {ALICE}
     assert [(event["action"], event["channel_id"]) for event in events] == [
         ("linked", CHANNEL),
         ("manager_created", None),
-        ("unlinked", CHANNEL),
         ("manager_removed", None),
+        ("unlinked", CHANNEL),
     ]
     assert pages[1]["next_cursor"] is None
 
@@ -501,6 +501,8 @@ async def test_link_provisions_one_private_continuing_manager(
         "new-mode",
         "missing-session",
         "moved-continuation",
+        "wrong-target-label",
+        "retargeted-associated",
         "context-full",
         "archived-worktree",
         "offline-host",
@@ -542,7 +544,34 @@ async def test_manager_drift_is_visible_and_repairable(
         assert tasks.get(task_id).state == "active"
         assert len(tasks.list_runs(task_id)[0]) == 1
         return
-    if drift == "deleted-stale-grants":
+    if drift == "retargeted-associated":
+        # Repair must not reclaim a task accepted by another link, including its continuation.
+        from omnigent.factory.beta.slack_manager import manager_configuration
+
+        _mount_automations(app)
+        other = (await _link(client, project, "C0OTHER")).json()
+        updated = await client.patch(
+            f"/v1/scheduled-tasks/{task_id}",
+            json={"prompt": manager_configuration(project, other["id"], "C0OTHER")["prompt"]},
+        )
+        assert updated.status_code == 200, updated.text
+        associated = await client.put(
+            f"{_links(project)}/{other['id']}/manager", json={"task_id": task_id}
+        )
+        assert associated.status_code == 200, associated.text
+        accepted_task = tasks.get(task_id)
+        accepted_session = app.state.factory.conversation_store.get_conversation(
+            accepted_task.session_id
+        )
+    elif drift == "wrong-target-label":
+        # A conflicting trusted label refuses forwarding even if the task otherwise matches.
+        from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+
+        labelled = tasks.get(task_id)
+        app.state.factory.conversation_store.set_labels(
+            labelled.session_id, {MANAGER_TARGET_LABEL: f"{project}:{uuid.uuid4().hex}"}
+        )
+    elif drift == "deleted-stale-grants":
         from omnigent.server.auth import LEVEL_READ
 
         _mount_automations(app)
@@ -670,7 +699,11 @@ async def test_manager_drift_is_visible_and_repairable(
         app.state.picker_curation = replace(
             app.state.picker_curation, default_agent_name="changed-default"
         )
-    visible = (await client.get(_links(project))).json()["data"][0]
+    visible = next(
+        row
+        for row in (await client.get(_links(project))).json()["data"]
+        if row["id"] == binding["id"]
+    )
     assert visible["manager_state"] == (
         "paused" if drift in ("paused", "worktree") else "needs_repair"
     )
@@ -696,6 +729,22 @@ async def test_manager_drift_is_visible_and_repairable(
         "paused" if drift in ("paused", "worktree") else "active"
     )
     task = tasks.get(repaired.json()["manager_task_id"])
+    if drift == "retargeted-associated":
+        from omnigent.factory.beta.slack_forwarding import forwarding_destination
+
+        assert task.id != accepted_task.id
+        assert tasks.get(accepted_task.id) == accepted_task
+        assert (
+            app.state.factory.conversation_store.get_conversation(accepted_session.id)
+            == accepted_session
+        )
+        for manager, channel in ((task, CHANNEL), (accepted_task, "C0OTHER")):
+            source = app.state.factory.conversation_store.get_conversation(manager.session_id)
+            destination = forwarding_destination(app.state.factory, tasks, source)
+            assert destination is not None and destination.session_id
+            assert channel in destination.context
+    if drift == "wrong-target-label":
+        assert task.session_id != labelled.session_id
     if drift == "deleted-stale-grants":
         for suffix in ("", "/runs"):
             denied = await client.get(
@@ -830,31 +879,28 @@ async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
         elif failure == "grants":
             fault.setattr(permissions, "delete_for_scheduled_task", refuse)
         response = await client.delete(path)
-    if failure in ("hold", "binding"):
+    if failure in ("hold", "binding", "delete"):
         assert response.status_code == 409, response.text
-        assert tasks.get(task_id).state == "active"
-        assert len(tasks.list_runs(task_id)[0]) == 1
-        assert (await client.get(_links(project))).json()["data"][0]["id"] == binding["id"]
+        if failure == "binding":
+            # Retirement committed first; the kept reference still makes unlink retryable.
+            assert tasks.get(task_id) is None
+        else:
+            assert tasks.get(task_id).state == "active"
+            assert len(tasks.list_runs(task_id)[0]) == 1
+        kept = (await client.get(_links(project))).json()["data"][0]
+        assert kept["id"] == binding["id"] and kept["manager_task_id"] == task_id
+        if failure == "delete":
+            failed_audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
+            assert failed_audit[-1]["action"] == "manager_removal_failed"
         assert (await client.delete(path)).status_code == 200
     else:
         assert response.status_code == 200, response.text
-        if failure == "delete":
-            assert tasks.get(task_id).state == "paused"
-            assert len(tasks.list_runs(task_id)[0]) == 1
-            assert "retire" in caplog.text
-        else:
-            assert tasks.get(task_id) is None
-            assert bool(permissions.list_for_scheduled_task(task_id)[0]) == (failure == "grants")
-            if failure == "grants":
-                assert "grant cleanup" in caplog.text
+        assert tasks.get(task_id) is None
+        assert bool(permissions.list_for_scheduled_task(task_id)[0]) == (failure == "grants")
+        if failure == "grants":
+            assert "grant cleanup" in caplog.text
     audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
-    expected = (
-        "manager_removal_failed"
-        if failure == "delete"
-        else "manager_removed_grant_cleanup_failed"
-        if failure == "grants"
-        else "manager_removed"
-    )
+    expected = "manager_removed_grant_cleanup_failed" if failure == "grants" else "manager_removed"
     assert [row["action"] for row in audit if row.get("manager_task_id") == task_id][
         -1
     ] == expected
@@ -1126,12 +1172,17 @@ async def test_manager_reservation_cannot_overwrite_a_changed_association(make: 
     [
         "rollback-pause",
         "retargeted",
+        "retargeted-associate",
+        "retirement-takeover",
         "edit-before-retire",
+        "preflight",
         "bookkeeping-auto",
         "bookkeeping-manual",
     ],
 )
-async def test_unlink_preserves_accepted_manager_changes(make: Any, change: str) -> None:
+async def test_unlink_preserves_accepted_manager_changes(
+    make: Any, change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Unlink must not reactivate, delete or retire configuration accepted from the owner."""
     import asyncio
     import threading
@@ -1152,7 +1203,7 @@ async def test_unlink_preserves_accepted_manager_changes(make: Any, change: str)
             {"created_manager_task_id": None},
             claim_kind=slack_link.CLAIM_KIND,
         )
-    if change == "retargeted":
+    if change in ("retargeted", "retargeted-associate"):
         other = (await client.post(_links(project), json={"channel_id": "C0OTHER"})).json()
         updated = await client.patch(
             f"/v1/scheduled-tasks/{task_id}",
@@ -1164,9 +1215,99 @@ async def test_unlink_preserves_accepted_manager_changes(make: Any, change: str)
         )
         assert associated.status_code == 200, associated.text
         winner = tasks.get(task_id)
-        assert (await client.delete(path)).status_code == 200
-        assert tasks.get(task_id) == winner
-        assert (await client.get(_links(project))).json()["data"][0]["manager_task_id"] == task_id
+        if change == "retargeted-associate":
+            candidate = (await _link(client, project, "C0THIRD")).json()
+            replacement_id = candidate["manager_task_id"]
+            edited = await client.patch(
+                f"/v1/scheduled-tasks/{replacement_id}",
+                json={"prompt": manager_configuration(project, binding["id"], CHANNEL)["prompt"]},
+            )
+            assert edited.status_code == 200, edited.text
+        # Real legacy scheduling must survive cleanup of a stale reference to another link.
+        from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
+
+        async def poll(_workspace: int, _task_id: str) -> bool:
+            return True
+
+        scheduler = ScheduledTaskScheduler(tasks, poll)
+        app.state.scheduled_task_scheduler = scheduler
+        app.state.scheduled_task_dispatch_enabled = False
+        scheduler.update(winner)
+        try:
+            result = await (
+                client.delete(path)
+                if change == "retargeted"
+                else client.put(f"{path}/manager", json={"task_id": replacement_id})
+            )
+            assert result.status_code == 200, result.text
+            assert tasks.get(task_id) == winner
+            assert await scheduler.fire(task_id)
+            assert scheduler.next_run_at(task_id) is not None
+        finally:
+            scheduler.stop()
+        return
+
+    if change in ("preflight", "retirement-takeover"):
+        # Interleave after a committed delete, before Unlink can continue releasing the link.
+        from omnigent.factory.beta.slack_manager import pause_unbound_manager
+
+        released, proceed = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        store = app.state.factory.beta
+        started = int(store.now())
+        engine = store._engine if change == "preflight" else tasks._engine
+        deletion = "BETA_FACTORY_DOCS" if change == "preflight" else "SCHEDULED_TASKS"
+        deleted = False
+        blocked = False
+
+        def after_delete(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+            nonlocal deleted
+            if sql.lstrip().upper().startswith(f"DELETE FROM {deletion}"):
+                deleted = True
+
+        def after_commit(_connection: Any, _record: Any) -> None:
+            nonlocal deleted, blocked
+            if deleted and not blocked:
+                deleted = False
+                blocked = True
+                loop.call_soon_threadsafe(released.set)
+                assert proceed.wait(30)
+
+        sa.event.listen(engine, "after_cursor_execute", after_delete)
+        sa.event.listen(engine, "checkin", after_commit)
+        removing = asyncio.create_task(client.delete(path))
+        try:
+            await asyncio.wait_for(released.wait(), 30)
+            if change == "retirement-takeover":
+                # A slow retirement must not unlink a replacement accepted after lease takeover.
+                monkeypatch.setattr(store, "_clock", lambda: started + 10 * 60 + 1)
+                repaired = await client.post(f"{path}/repair")
+                assert repaired.status_code == 200, repaired.text
+                replacement = tasks.get(repaired.json()["manager_task_id"])
+                assert replacement.id != task_id
+            else:
+                current = tasks.get(task_id)
+                if current is not None:
+                    pause_unbound_manager(
+                        app.state.factory, tasks, current, (project, binding["id"])
+                    )
+        finally:
+            proceed.set()
+            removed = await removing
+            sa.event.remove(engine, "checkin", after_commit)
+            sa.event.remove(engine, "after_cursor_execute", after_delete)
+        if change == "retirement-takeover":
+            assert removed.status_code == 409, removed.text
+            assert (
+                store.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload[
+                    "manager_task_id"
+                ]
+                == replacement.id
+            )
+            assert tasks.get(replacement.id) == replacement
+        else:
+            assert removed.status_code == 200, removed.text
+            assert tasks.get(task_id) is None
         return
 
     reached, release = asyncio.Event(), threading.Event()
@@ -1185,17 +1326,17 @@ async def test_unlink_preserves_accepted_manager_changes(make: Any, change: str)
         begins_removal = (
             sql.strip().upper() == "BEGIN IMMEDIATE" and marked
             if engine.dialect.name == "sqlite"
-            else sql.lstrip().upper().startswith("DELETE FROM BETA_FACTORY_DOCS")
+            else "FROM SCHEDULED_TASKS" in sql.upper() and "FOR UPDATE" in sql.upper()
         )
         if not blocked and begins_removal:
             blocked = True
             loop.call_soon_threadsafe(reached.set)
             assert release.wait(30)
             if change == "rollback-pause":
-                raise sa.exc.SQLAlchemyError("The binding removal failed")
+                raise sa.exc.SQLAlchemyError("The manager retirement failed")
 
     sa.event.listen(engine, "after_cursor_execute", after_marker)
-    sa.event.listen(engine, "before_cursor_execute", before_unlink)
+    sa.event.listen(tasks._engine, "before_cursor_execute", before_unlink)
     removing = asyncio.create_task(client.delete(path))
     try:
         await asyncio.wait_for(reached.wait(), 30)
@@ -1217,15 +1358,18 @@ async def test_unlink_preserves_accepted_manager_changes(make: Any, change: str)
         winner = tasks.get(task_id)
     finally:
         release.set()
-        try:
-            removed = await removing
-        except sa.exc.SQLAlchemyError:
-            assert change == "rollback-pause"
-            removed = None
-        sa.event.remove(engine, "before_cursor_execute", before_unlink)
+        removed = await removing
+        sa.event.remove(tasks._engine, "before_cursor_execute", before_unlink)
         sa.event.remove(engine, "after_cursor_execute", after_marker)
-    if change != "rollback-pause":
-        assert removed is not None and removed.status_code == 200, removed.text if removed else ""
+    assert removed is not None
+    assert removed.status_code == (
+        409 if change in ("rollback-pause", "edit-before-retire") else 200
+    ), removed.text
+    if removed.status_code == 409:
+        assert any(
+            row["id"] == binding["id"]
+            for row in (await client.get(_links(project))).json()["data"]
+        )
     if change == "bookkeeping-auto":
         assert tasks.get(task_id) is None
     elif change == "bookkeeping-manual":

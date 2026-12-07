@@ -315,7 +315,8 @@ def _pause_unbound_task(
 
 
 def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
-    """Keep only an owner's unshared continuation session with the expected agent and origin."""
+    """Keep a private continuation with the expected agent, origin and target label."""
+    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
     from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
     from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
@@ -332,6 +333,10 @@ def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str
         or source.parent_conversation_id is not None
         or source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) != task.id
         or source.agent_id != task.agent_id
+        or (
+            source.labels.get(MANAGER_TARGET_LABEL) is not None
+            and source.labels[MANAGER_TARGET_LABEL] != ":".join(factory_target(task.prompt) or ())
+        )
     ):
         return None
     problem = factory.slack_manager_session_problem
@@ -924,9 +929,14 @@ def _ensure_manager(
     task = tasks.get(task_id) if task_id else None
     if placement.guard is not None:
         placement.guard(task)
+    session_id = None
+    retargeted = False
     if task is not None:
         _require_owner(task, project.user_id)
-    session_id = _usable_manager_session(factory, task) if task is not None else None
+        retargeted = factory_target(task.prompt) != (project.id, binding_id)
+        # A historical creation reference cannot reclaim an owner's newly accepted target.
+        if not retargeted:
+            session_id = _usable_manager_session(factory, task)
     placement_changed = task is not None and (
         task.host_id != placement.host_id or task.execution_target != placement.execution_target
     )
@@ -947,7 +957,8 @@ def _ensure_manager(
         task is not None
         and task.state != "deleted"
         and (
-            has_scheduled_task_grants(factory.slack_manager_permissions, task.id)
+            retargeted
+            or has_scheduled_task_grants(factory.slack_manager_permissions, task.id)
             or payload.get("created_manager_task_id") != task.id
         )
     )

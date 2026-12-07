@@ -610,7 +610,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, binding_id: str, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         """Remove a link, so any project can link its channel."""
-        from omnigent.factory.beta.slack_manager import _require_owner
+        from omnigent.factory.beta.slack_manager import _require_owner, retire_manager
 
         key = parse_id(binding_id)
         store = beta(request)
@@ -633,25 +633,25 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 previous = tasks.get(task_id) if task_id else None
                 if previous is not None:
                     _require_owner(previous, caller.user_id)
-                try:
+
+                def require_current_binding() -> None:
                     current = store.get_doc(caller.project.id, BINDING_KIND, key)
                     if (
                         current is None
                         or current.payload.get("manager_task_id") != task_id
                         or current.payload.get("manager_operation")
                         != payload.get("manager_operation")
+                        or manager_operation_expired(payload.get("manager_operation"), store.now())
                     ):
                         raise OmnigentError(
                             "The Slack link changed; retry", code=ErrorCode.CONFLICT
                         )
-                    if not unlink(store, caller.project.id, key, actor=caller.user_id):
-                        raise OmnigentError(
-                            "This project has no such Slack link", code=ErrorCode.NOT_FOUND
-                        )
-                except Exception:
-                    raise
+
+                require_current_binding()
+                retired = "manager_removed"
                 if task_id:
-                    retired = retire_committed(
+                    # Keep the claim and polling hold until retirement succeeds, so failures retry.
+                    retired = retire_manager(
                         tasks,
                         caller.project.id,
                         payload,
@@ -668,7 +668,18 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         binding_id=key,
                         manager_task_id=task_id,
                     )
-                return task_id
+                    if retired == "manager_removal_failed":
+                        raise OmnigentError(
+                            "Could not remove the Slack manager; retry Unlink",
+                            code=ErrorCode.CONFLICT,
+                        )
+                # Slow retirement can outlive the hold; never release a newer association.
+                require_current_binding()
+                if not unlink(store, caller.project.id, key, actor=caller.user_id):
+                    raise OmnigentError(
+                        "This project has no such Slack link", code=ErrorCode.NOT_FOUND
+                    )
+                return None if retired == "manager_reference_cleared" else task_id
 
         removed_task = await asyncio.to_thread(remove)
         if removed_task:
@@ -850,7 +861,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         snapshot=old_task,
                         target=(caller.project.id, key),
                     )
-                    stopped_tasks.append(displaced)
+                    if retired != "manager_reference_cleared":
+                        stopped_tasks.append(displaced)
                     record(
                         store,
                         caller.project.id,
