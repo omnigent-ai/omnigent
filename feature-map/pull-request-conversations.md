@@ -80,7 +80,7 @@ together in Comments.
   color and icon once it's read, and hovering or focusing it opens a card with
   the PR's repository, number, title and state. The card's one action is the
   PR's other place: **Open on GitHub** when a click opens the sidebar, **Open in
-  Sidebar** when a click opens GitHub and the sidebar shows PRs in their own tabs,
+  sidebar** when a click opens GitHub and the sidebar shows PRs in their own tabs,
   else none. Tab moves into it from the focused link. A host that can't look PRs
   up keeps the link plain, with no card.
 - `chat-link-click`: With `pull_requests_v2`, a plain click on a PR link in chat,

@@ -21,9 +21,10 @@ import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
-from sqlalchemy import LargeBinary, delete, select, type_coerce
+from sqlalchemy import LargeBinary, delete, select, type_coerce, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session
 
@@ -717,6 +718,23 @@ class SqlAlchemyProjectIdentityStore:
             name.casefold() for row, name in zip(rows, names, strict=True) if row[0] != exclude_id
         }
 
+    def identity_exists(self, project_id: str, identity_id: str) -> bool:
+        """Check the identity's primary key without opening its private role fields."""
+        key = self._key(project_id, identity_id)
+        if key is None:
+            return False
+        with self._session("check_project_identity_exists") as session:
+            return (
+                session.scalar(
+                    select(SqlProjectIdentity.id).where(
+                        SqlProjectIdentity.workspace_id == key[0],
+                        SqlProjectIdentity.project_id == key[1],
+                        SqlProjectIdentity.id == key[2],
+                    )
+                )
+                is not None
+            )
+
     def get_identity(self, project_id: str, identity_id: str) -> ProjectIdentity | None:
         key = self._key(project_id, identity_id)
         if key is None:
@@ -724,6 +742,41 @@ class SqlAlchemyProjectIdentityStore:
         with self._session("select_project_identity") as session:
             row = get_envelope_row(session, SqlProjectIdentity, key)
             return _identity(row, self._session_ids) if row is not None else None
+
+    def active_session_names(self, project_id: str, session_ids: Sequence[str]) -> dict[str, str]:
+        """Read only names and active sessions from the project's bounded role range."""
+        parsed = parse_id(project_id)
+        if parsed is None or not session_ids:
+            return {}
+        identity = SqlProjectIdentity
+        statement = (
+            select(type_coerce(identity.name, LargeBinary), identity.active_session_id)
+            .with_hint(
+                identity, "FORCE INDEX (ix_project_identities_created)", dialect_name="mysql"
+            )
+            .where(
+                identity.workspace_id == current_workspace_id(),
+                identity.project_id == parsed,
+            )
+            .order_by(identity.created_at, identity.id)
+            .limit(IDENTITY_MAX_COUNT + 1)
+        )
+        requested = set(session_ids)
+        with self._session("read_active_session_role_names") as session:
+            rows = [
+                (name, self._session_ids.to_public(active))
+                for name, active in session.execute(statement)
+                if active is not None and self._session_ids.to_public(active) in requested
+            ]
+        column_type = identity.__table__.c.name.type
+        assert isinstance(column_type, EnvelopedText)
+        names = open_text_envelopes(
+            current_workspace_id(),
+            [name for name, _ in rows],
+            max_stored_bytes=column_type.max_stored_bytes,
+            domain=column_type.domain,
+        )
+        return {active: name for (_, active), name in zip(rows, names, strict=True)}
 
     def list_identities(
         self, project_id: str, *, after: str | None = None, limit: int = 50
@@ -875,6 +928,48 @@ class SqlAlchemyProjectIdentityStore:
             log_stored_redactions(key[1], found)
         return identity
 
+    def prepare_session_start[T](
+        self, project_id: str, identity_id: str, prepare: Callable[[ProjectIdentity], T]
+    ) -> T:
+        """Check a start and snapshot its binding under the role's row lock."""
+        key = self._key(project_id, identity_id)
+        if key is None:
+            raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+
+        def read(session: Session) -> T:
+            row = get_envelope_row(session, SqlProjectIdentity, key, with_for_update=True)
+            if row is None:
+                raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+            return prepare(_identity(row, self._session_ids))
+
+        return run_write_transaction(
+            self._session_immediate, "prepare_project_identity_session", read
+        )
+
+    def release_active_session(self, project_id: str, identity_id: str, session_id: str) -> bool:
+        """Clear a deleted session's binding only while it still owns it."""
+        key = self._key(project_id, identity_id)
+        active = self._session_ids.to_stored(session_id)
+        if key is None or active is None:
+            return False
+
+        def write(session: Session) -> bool:
+            changed = session.execute(
+                update(SqlProjectIdentity)
+                .where(
+                    SqlProjectIdentity.workspace_id == key[0],
+                    SqlProjectIdentity.project_id == key[1],
+                    SqlProjectIdentity.id == key[2],
+                    SqlProjectIdentity.active_session_id == active,
+                )
+                .values(active_session_id=None)
+            )
+            return cast(CursorResult[Any], changed).rowcount == 1
+
+        return run_write_transaction(
+            self._session_immediate, "release_project_identity_session", write
+        )
+
     def set_active_session(
         self,
         project_id: str,
@@ -904,6 +999,7 @@ class SqlAlchemyProjectIdentityStore:
                 return False
 
         def write(session: Session) -> bool:
+            require_active_account(session, None)
             row = get_envelope_row(session, SqlProjectIdentity, key, with_for_update=True)
             if row is None:
                 return False

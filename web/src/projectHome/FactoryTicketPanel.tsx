@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent,
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
@@ -35,11 +36,22 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { canReturnFocusTo } from "@/lib/focusReturn";
 import {
+  isComposerAltNewlineKey,
+  isComposerSendKey,
+  readSubmitWithModEnter,
+} from "@/lib/composerSendShortcutPreferences";
+import { insertComposerText } from "@/lib/composerText";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
+import {
   commentOnTicket,
+  reassignTicketOwner,
+  canManageShares,
+  type TicketOwnerChange,
   factoryKeys,
   getTicket,
   updateTicket,
@@ -51,15 +63,17 @@ import {
 } from "@/lib/factoryApi";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { ApiError } from "@/lib/sessionsApi";
-import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { useSearchParams } from "@/lib/routing";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
 import { RoleMentionTextarea } from "./FactoryRoleMentions";
 import { StageIcon } from "./FactoryStageAppearance";
-import { FactoryTicketActivity } from "./FactoryTicketActivity";
+import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import {
   TicketAssigneePicker,
   TicketLabelChips,
@@ -73,7 +87,6 @@ import {
 } from "./FactoryTicketInlineEditor";
 import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
-import { submitOnCommandEnter } from "./factoryFormKeys";
 import {
   clearSentFactoryDrafts,
   dropDraftsOnRefusal,
@@ -83,6 +96,12 @@ import {
   useFactoryDraftValue,
   type FactoryDraftSender,
 } from "./factoryTicketDrafts";
+
+import { FactoryTicketOwner } from "./FactoryTicketOwner";
+import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
+
+import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
+import { FactoryTicketSpend } from "./FactoryTicketSpend";
 
 const NO_RELATED: string[] = [];
 const NO_ROLES: ProjectIdentity[] = [];
@@ -104,6 +123,7 @@ export function FactoryTicketPanel({
   ticketId,
   stages,
   canEdit,
+  ownerHandoffsAvailable = false,
   activityPaused = false,
   returnFocusSessionId = null,
   onFocusReturned,
@@ -114,6 +134,7 @@ export function FactoryTicketPanel({
   ticketId: string;
   stages: FactoryStage[];
   canEdit: boolean;
+  ownerHandoffsAvailable?: boolean;
   /** While a chat covers the ticket, its activity unmounts, so nothing marks it read. */
   activityPaused?: boolean;
   /** The role chat just closed, whose card takes focus back. */
@@ -122,6 +143,7 @@ export function FactoryTicketPanel({
   permissionLevel?: number;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
+  const [search] = useSearchParams();
   // A role chat can change data while ticket activity is paused.
   // Refresh the ticket, attachments, linked pull requests and statuses on return.
   const wasPaused = useRef(activityPaused);
@@ -141,8 +163,19 @@ export function FactoryTicketPanel({
   }, [activityPaused, client, projectId, ticketId]);
   const editor = useTicketEditor(projectId, ticketId, canEdit && !activityPaused);
   const viewerId = useViewerId();
+  const phone = useIsMobileViewport();
   const identities = useFactoryIdentities(projectId);
   const assigneeLabelId = useId();
+  const ownerReloadKey = factoryKeys.ticketOwnerReload(projectId, ticketId);
+  const ownerWrite = useTicketWrite(projectId, ticketId, async (change: TicketOwnerChange) => {
+    try {
+      return await reassignTicketOwner(projectId, ticketId, change);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409)
+        client.setQueryData(ownerReloadKey, error);
+      throw error;
+    }
+  });
   const labelWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
     updateTicket(projectId, ticketId, changes),
   );
@@ -188,7 +221,7 @@ export function FactoryTicketPanel({
   const [removedKey, setRemovedKey] = useState<string | null>(null);
   const unavailable = removedKey === ticketKey;
   useEffect(() => {
-    return sessionUpdatesSocket.subscribe((frame) => {
+    return factoryUpdatesSocket.subscribe((frame) => {
       if (
         frame.type === "ticket_removed" &&
         frame.project_id === projectId &&
@@ -211,8 +244,13 @@ export function FactoryTicketPanel({
     queryFn: async () => {
       // Whoever reads the ticket is whose unsent comment a refusal drops, even after a switch.
       const reader = factoryDraftSender();
+      const ownerConflict = client.getQueryData(ownerReloadKey);
       try {
-        return await getTicket(projectId, ticketId);
+        const ticket = await getTicket(projectId, ticketId);
+        // An older in-flight read cannot clear a later conflict.
+        if (ownerConflict && client.getQueryData(ownerReloadKey) === ownerConflict)
+          client.setQueryData(ownerReloadKey, null);
+        return ticket;
       } catch (error) {
         dropDraftsOnRefusal(error, reader, projectId, ticketId);
         throw error;
@@ -220,6 +258,14 @@ export function FactoryTicketPanel({
     },
     enabled: !unavailable,
   });
+  const updateDescriptionMedia = (update: (current: string) => string) =>
+    ticketQuery.data && editor.change(ticketQuery.data, "description", update);
+  const descriptionMedia = useFactoryTicketMedia(
+    projectId,
+    ticketId,
+    "description",
+    updateDescriptionMedia,
+  );
   const accessLost =
     ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
   useEffect(() => {
@@ -261,7 +307,8 @@ export function FactoryTicketPanel({
   const { title, description } = editor.fields(ticket);
   function save(event: FormEvent) {
     event.preventDefault();
-    if (canEdit && ticket) editor.save(ticket);
+    if (canEdit && ticket && !descriptionMedia.isBlocked() && description.length <= 3000)
+      editor.save(ticket);
   }
   const properties = (
     <div className="space-y-5">
@@ -325,12 +372,19 @@ export function FactoryTicketPanel({
             </Button>
           )}
         </dd>
+        <FactoryTicketOwner
+          projectId={projectId}
+          ticket={ticket}
+          canManage={canManageShares(permissionLevel ?? 0) && ownerHandoffsAvailable}
+          write={ownerWrite}
+        />
         {ticket.requested_by && (
           <>
             <dt className="text-muted-foreground">Requested by</dt>
             <dd className="min-w-0 break-words">{ticket.requested_by}</dd>
           </>
         )}
+        <FactoryTicketSpend projectId={projectId} ticketId={ticketId} />
         <dt className="text-muted-foreground">Updated</dt>
         <dd>
           <SessionUpdatedLabel updatedAt={ticket.updated_at} />
@@ -404,44 +458,99 @@ export function FactoryTicketPanel({
       titleContent={
         <FactoryTicketTitle
           title={ticket.title}
+          barPrefix={
+            phone
+              ? undefined
+              : [
+                  ticket.number != null ? `T-${ticket.number}` : null,
+                  stage?.name ?? ticket.stage_id,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+          }
           value={title}
           formId={formId}
           inputRef={editor.titleInputRef}
           triggerRef={editor.titleTriggerRef}
           canEdit={canEdit}
           editing={editing}
-          busy={writePending}
+          busy={writePending || descriptionMedia.pending}
           onChange={(value) => editor.change(ticket, "title", value)}
           onStart={(field) => editor.start(ticket, field)}
-          onCancel={editor.cancel}
+          onCancel={() => {
+            if (!descriptionMedia.pending) {
+              descriptionMedia.discard();
+              editor.cancel();
+            }
+          }}
         />
       }
       properties={properties}
+      scrollKey={
+        activityPaused ? undefined : JSON.stringify(["factory-ticket", projectId, ticketId])
+      }
+      restoreScroll={parseEventPosition(search.get("event")) === null}
       actions={<CopyTicketLinkButton ticketId={ticketId} />}
       {...layout}
     >
-      {(twoColumns) => (
+      {() => (
         <>
-          {!twoColumns && properties}
           <FactoryTicketDescription
             description={ticket.description}
-            value={description}
+            value={ticketMediaEditorText(description, projectId)}
             title={title}
             formId={formId}
             inputRef={editor.descriptionInputRef}
             triggerRef={editor.descriptionTriggerRef}
             sessionId={leadSessionId}
+            projectId={projectId}
+            renderMediaEditor={(input) => (
+              <FactoryTicketMediaEditor
+                projectId={projectId}
+                text={description}
+                updateText={updateDescriptionMedia}
+                media={descriptionMedia}
+                disabled={writePending}
+              >
+                {input}
+              </FactoryTicketMediaEditor>
+            )}
             canEdit={canEdit}
             editing={editing}
-            busy={writePending}
+            busy={writePending || descriptionMedia.pending}
             saving={editor.saving}
-            canSave={editor.isDirty(ticket)}
-            error={editor.error ? writeErrorMessage(editor.error) : undefined}
-            onChange={(value) => editor.change(ticket, "description", value)}
+            canSave={
+              editor.isDirty(ticket) && !descriptionMedia.blocked && description.length <= 3000
+            }
+            error={
+              description.length > 3000
+                ? "Shorten the description to 3000 characters before saving."
+                : editor.error
+                  ? writeErrorMessage(editor.error)
+                  : undefined
+            }
+            onChange={(value) =>
+              updateDescriptionMedia((current) => replaceTicketMediaText(current, value, projectId))
+            }
             onStart={(field) => editor.start(ticket, field)}
             onSave={save}
-            onCancel={editor.cancel}
+            onCancel={() => {
+              if (!descriptionMedia.pending) {
+                descriptionMedia.discard();
+                editor.cancel();
+              }
+            }}
           />
+          {isEndStage(stages, stage) && (
+            <FactoryTicketFinalResult
+              projectId={projectId}
+              ticket={ticket}
+              stages={stages}
+              active={!activityPaused}
+              updating={ticketQuery.isFetching}
+              fallbackSessionId={leadSessionId}
+            />
+          )}
           {changeStage.isError && <WriteError error={changeStage.error} />}
           <FactoryTicketAttachments
             projectId={projectId}
@@ -617,6 +726,8 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
             clearSentFactoryDrafts(projectId, ticketId, { [field]: value }, sender);
         }
         const cache = queryClient.getMutationCache();
+        // This save is still pending here, so it becomes the one bounded success kept until
+        // this owner lands another edit. Other pending attempts remain in flight.
         for (const mutation of cache.findAll({ mutationKey, exact: true })) {
           const earlier = mutation.state.variables as TicketEditSubmission | undefined;
           if (mutation.state.status !== "pending" && earlier?.sender.owner === sender.owner)
@@ -680,17 +791,25 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
       focusRequest.current = field;
     },
     isDirty,
-    change: (ticket: Ticket, field: TicketEditField, value: string) => {
+    change: (
+      ticket: Ticket,
+      field: TicketEditField,
+      update: string | ((current: string) => string),
+    ) => {
       const baseline = local?.baseline ?? { title: ticket.title, description: ticket.description };
-      const next = { ...fields(ticket), [field]: value };
-      const changed = differs(field, value, baseline);
-      const draftBacked = {
-        title: (local?.draftBacked.title ?? false) || draftTitle !== null,
-        description: (local?.draftBacked.description ?? false) || draftDescription !== null,
-      };
-      draftBacked[field] = changed;
-      setLocalEdit({ scope, ...next, baseline, draftBacked });
-      (field === "title" ? setTitle : setDescription)(changed ? value : null);
+      (field === "title" ? setTitle : setDescription)((current) => {
+        const value =
+          typeof update === "function" ? update(current ?? fields(ticket)[field]) : update;
+        const next = { ...fields(ticket), [field]: value };
+        const changed = differs(field, value, baseline);
+        const draftBacked = {
+          title: (local?.draftBacked.title ?? false) || draftTitle !== null,
+          description: (local?.draftBacked.description ?? false) || draftDescription !== null,
+        };
+        draftBacked[field] = changed;
+        setLocalEdit({ scope, ...next, baseline, draftBacked });
+        return changed ? value : null;
+      });
     },
     cancel: () => {
       if (writePending) return;
@@ -734,6 +853,8 @@ function TicketActivity({
   commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
   const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
+  const isMobile = useIsMobileViewport();
+  const media = useFactoryTicketMedia(projectId, ticketId, "comment", setText);
   const queryClient = useQueryClient();
   // One per ticket, so a post still pending when the panel reopens, or sign-in settles, isn't
   // made twice.
@@ -753,9 +874,27 @@ function TicketActivity({
   );
   function post(event: FormEvent) {
     event.preventDefault();
-    // Ctrl/Cmd+Enter submits even while the button is disabled, so a pending post is checked here.
-    if (text.trim() && queryClient.isMutating({ mutationKey }) === 0) {
+    // Keyboard submits can arrive while the button is disabled.
+    if (
+      canEdit &&
+      text.trim() &&
+      text.length <= 2000 &&
+      !media.isBlocked() &&
+      queryClient.isMutating({ mutationKey }) === 0
+    ) {
       comment.mutate({ sent: text, sender: factoryDraftSender() });
+    }
+  }
+  function commentKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.defaultPrevented || isImeCompositionKeyEvent(event)) return;
+    if (isComposerAltNewlineKey(event)) {
+      event.preventDefault();
+      const input = event.currentTarget;
+      const retainedLength = input.value.length - (input.selectionEnd - input.selectionStart);
+      if (input.maxLength < 0 || retainedLength < input.maxLength) insertComposerText(input, "\n");
+    } else if (isComposerSendKey(event, readSubmitWithModEnter(), isMobile)) {
+      event.preventDefault();
+      if (!event.repeat) event.currentTarget.form?.requestSubmit();
     }
   }
   return (
@@ -772,19 +911,39 @@ function TicketActivity({
       )}
       {canEdit && (
         <form onSubmit={post} className="flex flex-col gap-2">
-          <RoleMentionTextarea
-            ref={commentBox}
-            aria-label="Comment"
-            placeholder="Add a comment; @ mentions a role"
-            value={text}
-            maxLength={2000}
-            rows={3}
-            roles={roles}
-            onValueChange={setText}
-            onKeyDown={submitOnCommandEnter}
-          />
+          <FactoryTicketMediaEditor
+            projectId={projectId}
+            text={text}
+            updateText={setText}
+            media={media}
+            disabled={posting}
+          >
+            <RoleMentionTextarea
+              ref={commentBox}
+              aria-label="Comment"
+              placeholder="Add a comment; @ mentions a role"
+              value={ticketMediaEditorText(text, projectId)}
+              maxLength={2000}
+              rows={3}
+              roles={roles}
+              onValueChange={(value) =>
+                setText((current) => replaceTicketMediaText(current, value, projectId))
+              }
+              onKeyDown={commentKeyDown}
+            />
+          </FactoryTicketMediaEditor>
+          {text.length > 2000 && (
+            <p role="alert" className="text-sm text-destructive">
+              Shorten the comment to 2000 characters before posting.
+            </p>
+          )}
           {comment.isError && <WriteError error={comment.error} />}
-          <Button type="submit" size="sm" className="self-end" disabled={!text.trim() || posting}>
+          <Button
+            type="submit"
+            size="sm"
+            className="self-end"
+            disabled={!text.trim() || posting || media.blocked || text.length > 2000}
+          >
             {posting ? "Posting…" : "Comment"}
           </Button>
         </form>

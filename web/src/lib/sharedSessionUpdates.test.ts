@@ -128,6 +128,7 @@ class FakeTransport implements UpdatesTransport {
   setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {
     this.setWatched(this.watched, { tickets, forceTickets: options?.force });
   }
+  refreshRouting(): void {}
   serverLags = false;
   /** Every watch-set sent to the server, in order. */
   readonly watches: string[][] = [];

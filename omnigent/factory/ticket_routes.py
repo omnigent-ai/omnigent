@@ -17,9 +17,10 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from omnigent.factory import inbox, tickets
+from omnigent.factory import gitlab_status, inbox, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
+from omnigent.factory.ticket_card_status import enrich_ticket_page
 from omnigent.factory.ticket_outputs import OUTPUT_URL_MAX_CHARS, OUTPUTS_MAX
 from omnigent.factory.ticket_store import (
     DELETE_BATCH,
@@ -30,7 +31,7 @@ from omnigent.factory.ticket_store import (
     TICKET_PAGE_MAX,
 )
 from omnigent.server import github_pr_status
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 
 #: Default page of the ticket and activity listings.
 TICKET_PAGE = 50
@@ -116,6 +117,14 @@ class TicketEdit(BaseModel):
     )
 
 
+class TicketOwnerChange(BaseModel):
+    """A compare-and-set handoff, separate from ordinary Editor fields."""
+
+    model_config = ConfigDict(extra="forbid")
+    owner_id: str = Field(min_length=1, max_length=OWNER_ID_MAX_CHARS)
+    expected_owner_id: str | None = Field(max_length=OWNER_ID_MAX_CHARS)
+
+
 class CommentCreate(BaseModel):
     """A comment on a ticket."""
 
@@ -154,7 +163,7 @@ OwnerFilter = Annotated[
     str | None,
     Query(
         max_length=OWNER_ID_MAX_CHARS,
-        description="The exact user id of whoever filed the ticket" + _EMPTY_HINT,
+        description="The exact user id responsible for the ticket" + _EMPTY_HINT,
     ),
 ]
 Group = Literal["owner"]
@@ -172,6 +181,9 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
     reader = Annotated[FactoryCaller, Depends(gate(access))]
     person = Annotated[FactoryCaller, Depends(gate(access, human_only=True))]
+    manager = Annotated[
+        FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE, human_only=True))
+    ]
     editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
     tickets_path = "/projects/{project_id}/tickets"
     ticket_path = tickets_path + "/{ticket_id}"
@@ -262,6 +274,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             limit=limit,
             completed_since=completed_since,
         )
+        factory = factory_for(request, caller.project.user_id)
+        page = await asyncio.to_thread(enrich_ticket_page, factory, caller, access, page)
         return _listing(page)
 
     @router.post(tickets_path)
@@ -331,10 +345,35 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         are refused (409) where the database doesn't compare owner ids exactly."""
         return await run(request, caller, tickets.ticket_counts, group, values)
 
+    @router.get(tickets_path + "/owner-candidates")
+    async def list_owner_candidates(
+        request: Request,
+        caller: manager,
+        after: str | None = Query(None, max_length=1024),
+        limit: int = Query(50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        return await run(request, caller, tickets.owner_candidates, after=after, limit=limit)
+
+    @router.post(ticket_path + "/owner")
+    async def reassign_ticket_owner(
+        request: Request,
+        ticket_id: TicketId,
+        body: TicketOwnerChange,
+        caller: manager,
+    ) -> dict[str, Any]:
+        return await run(request, caller, tickets.reassign_owner, ticket_id, **body.model_dump())
+
     @router.get(ticket_path)
     async def get_ticket(request: Request, ticket_id: TicketId, caller: reader) -> dict[str, Any]:
         """One ticket, with its open ask."""
         return await run(request, caller, tickets.get_ticket, ticket_id)
+
+    @router.get(ticket_path + "/final-result")
+    async def final_result(
+        request: Request, ticket_id: TicketId, caller: reader
+    ) -> dict[str, Any]:
+        """The current completion's final update, or an explicit bounded-read status."""
+        return await run(request, caller, tickets.final_result, ticket_id)
 
     @router.patch(ticket_path)
     async def update_ticket(
@@ -394,19 +433,35 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     async def pull_request_statuses(
         request: Request, ticket_id: TicketId, caller: person, after: Cursor = None
     ) -> dict[str, Any]:
-        """Live GitHub state and CI of the ticket's linked pull requests, read-only, for a
-        person: agents don't read GitHub through it with their user's account.
+        """Live state and CI for a person, on the linked listing page at the same cursor.
 
-        Read as the caller's connected GitHub account, else without credentials, and
-        cached per account, for the listing page at the same ``after``. A PR GitHub won't
-        show is left out; its link stays.
+        GitHub uses the caller's connection or public reads; GitLab reads only public
+        MRs on configured instances. Neither provider receives the other's credentials.
         """
         linked = await run(request, caller, tickets.pull_requests, ticket_id, after=after)
         urls = [pr["url"] for pr in linked["data"]]
-        if not any(github_pr_status.is_github_pull_request(url) for url in urls):
-            return {"object": "list", "data": []}
-        scope, token = await github_pr_status.viewer_credential(request.app.state, caller.user_id)
-        statuses = await github_pr_status.pull_request_statuses(urls, scope=scope, token=token)
+        github_urls = [url for url in urls if github_pr_status.is_github_pull_request(url)]
+
+        async def github() -> list[dict[str, Any]]:
+            if not github_urls:
+                return []
+            scope, token = await github_pr_status.viewer_credential(
+                request.app.state, caller.user_id
+            )
+            return await github_pr_status.pull_request_statuses(
+                github_urls, scope=scope, token=token
+            )
+
+        batches = await asyncio.gather(
+            github(), gitlab_status.pull_request_statuses(urls), return_exceptions=True
+        )
+        by_url = {
+            status["url"]: status
+            for batch in batches
+            if isinstance(batch, list)
+            for status in batch
+        }
+        statuses = [by_url[url] for url in urls if url in by_url]
         return {"object": "list", "data": statuses}
 
     @router.get(ticket_path + "/sessions")

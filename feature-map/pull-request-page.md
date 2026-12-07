@@ -24,12 +24,12 @@ answer, how a pending review is finished or discarded, and the commit history.
   which keeps the text.
 - `finish-review`: With a pending review, the **Review** button reads **Finish
   review · N**, where N is the number of pending comments. It opens the menu
-  that submits the review. ⌘K lists **Finish Review…**. While a change to the
+  that submits the review. ⌘K lists **Finish review…**. While a change to the
   review isn't confirmed, the button reads **Review unconfirmed**, and the
   review can't be submitted.
-- `discard-review`: The Review menu offers **Discard Review…**, and ⌘K offers
-  **Discard Pending Review…**. Both ask **Discard your pending review?**, with
-  the number of comments to delete, before **Discard Review** deletes them. The
+- `discard-review`: The Review menu offers **Discard review…**, and ⌘K offers
+  **Discard pending review…**. Both ask **Discard your pending review?**, with
+  the number of comments to delete, before **Discard review** deletes them. The
   Review button reads **Discarding review…** until GitHub answers. Where the
   number of comments is unknown, both are off. Only ⌘K gives the reason
   **Discard it on GitHub.**
@@ -60,6 +60,13 @@ answer, how a pending review is finished or discarded, and the commit history.
   while filters or a search list fewer. It reads to assistive tech as **3 of 6 files
   viewed**. The tabs sidebar's Diffs review (`workspace_sidebar_v2`) shows the same; a
   review without viewed marks, such as a stack's, keeps **6 files**.
+- `changes-narrow-toolbar`: With `pull_requests_v2` on, a Changes or Diffs review under
+  440 px wide keeps only its counts, **Diff options**, find, the conversation arrows
+  and the tree toggle in its toolbar. **Diff options** lists the filters (languages,
+  test files, generated and owned files, **Clear filters**), then the whitespace and
+  collapse toggles, sorting and **Wrap long lines**, and lights up while any of them
+  is on. ⌘K's **Filter changed files** opens it. With the flag off, the narrow toolbar
+  keeps its filter button and **More view options** menu.
 
 - `chat-link-menu`: A pull request link in chat opens a menu that links it to
   the session, opens it in a tab of the workspace sidebar or on GitHub, or copies
@@ -111,7 +118,7 @@ manual steps after them check the labels.
   (“lets the owner delete a draft and discard the review”) and
   `web/src/pullRequestReviews/usePendingFinish.hosts.test.tsx`. Manually, start
   a review with one comment, open the **Review** menu and choose **Discard
-  Review…**. Confirm the dialog names one comment. Choose **Discard Review** and
+  review…**. Confirm the dialog names one comment. Choose **Discard review** and
   confirm that GitHub shows no pending review.
 - `commit-history`:
   `web/src/pullRequestCommitHistory/PullRequestCommitHistory.test.tsx`.

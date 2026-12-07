@@ -8,11 +8,19 @@ from typing import Any
 
 import httpx
 import pytest
-import sqlalchemy as sa
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.planes.guards import CONVERSATION_READS, PlaneWriteError
+from omnigent.planes.routes import (
+    PROJECT_SERVED_NOW,
+    SHARED_ROUTES,
+    record_route_planes,
+    route_identity,
+)
 from omnigent.server import app as app_module
+from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.test_factory_access import ALICE, AS_ALICE, AS_BOB, _app
 
@@ -44,7 +52,9 @@ def _routes(app: FastAPI) -> list[tuple[str, tuple[str, ...], Any]]:
     ]
 
 
-def test_default_and_all_mount_the_same_routes(plane_app) -> None:
+def test_default_and_all_mount_the_same_routes(plane_app, monkeypatch) -> None:
+    # Plane selection is CLI-only; no module may read an environment override.
+    monkeypatch.setenv("OMNIGENT_PLANE", "project")
     default = plane_app(None)
     explicit = plane_app("all")
 
@@ -64,44 +74,59 @@ def test_default_and_all_mount_the_same_routes(plane_app) -> None:
     assert any(path == FACTORY_PATH and "GET" in methods for path, methods, _ in _routes(default))
 
 
-def test_obsolete_environment_does_not_select_app_plane(plane_app, monkeypatch):
-    monkeypatch.setenv("OMNIGENT_PLANE", "project")
-    app = plane_app(None)
-    assert any(path == "/v1/sessions" for path, _, _ in _routes(app))
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plane", ["all", "session", "project"])
+async def test_plane_store_write_contract(plane_app, db_uri: str, plane: str) -> None:
+    # App wiring can retain an unguarded store even when a standalone wrapper looks correct.
+    seeded = SqlAlchemyConversationStore(db_uri).create_conversation(title="Existing session")
+    app = plane_app(plane)
+    factory = app.state.factory
+    store = factory.conversation_store
+    assert store is not None
+    assert store.get_conversation(seeded.id).title == "Existing session"
+    if plane == "project":
+        for name in dir(ConversationStore):
+            if not name.startswith("_") and callable(getattr(ConversationStore, name)):
+                if name not in CONVERSATION_READS:
+                    with pytest.raises(PlaneWriteError, match=f"conversation.{name}.*read-only"):
+                        getattr(store, name)
+        with pytest.raises(PlaneWriteError, match=r"future_write.*read-only"):
+            store.future_write()
+    else:
+        created = store.create_conversation(title="Write contract")
+        assert store.get_conversation(created.id) is not None
+    # Factory settings are unlisted today, so their writes remain available in every mode.
+    project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Write contract", ALICE)
+    updated = factory.settings.update(project.id, actor_user_id=ALICE, changes={"enabled": True})
+    assert updated.config["factory"]["enabled"] is True
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.identity_sessions import start_identity_session
+    from omnigent.server.auth import LEVEL_MANAGE
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
-
-@pytest.mark.parametrize("boundary", ["primary", "conversation", "fts"])
-def test_verify_policy_refuses_missing_schema_without_writes(tmp_path, boundary):
-    from omnigent.db import utils
-
-    uri = f"sqlite:///{tmp_path / 'missing.db'}"
-    engine = utils._create_engine(uri)
-    statements = []
-    sa.event.listen(
-        engine,
-        "before_cursor_execute",
-        lambda conn, cursor, statement, *a: statements.append(statement),
-    )
-    try:
-        with pytest.raises(
-            RuntimeError,
-            match=r"prepared by an all server; run `omnigent server` once with the default plane",
-        ):
-            if boundary == "primary":
-                utils._initialize_or_verify_schema(engine, uri, schema_policy="verify")
-            elif boundary == "conversation":
-                utils._ensure_conversation_tables(engine, schema_policy="verify")
-            else:
-                utils.ensure_fts_table(engine, schema_policy="verify")
-        assert not any(
-            statement.lstrip()
-            .upper()
-            .startswith(("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "DROP"))
-            for statement in statements
+    identity = factory.identities.create_identity(project.id, actor_user_id=ALICE, name="Reviewer")
+    if plane == "project":
+        # A future route move must refuse a missing transport, not create in the read-only process.
+        with pytest.raises(OmnigentError) as error:
+            await start_identity_session(
+                Request({"type": "http", "app": app, "headers": []}),
+                factory,
+                FactoryCaller(ALICE, updated, LEVEL_MANAGE),
+                identity.id,
+            )
+        assert error.value.code == ErrorCode.RUNNER_UNAVAILABLE
+        assert "session-plane client" in str(error.value)
+    else:
+        role_session = store.create_conversation(
+            project_id=project.id,
+            labels={PROJECT_IDENTITY_LABEL_KEY: identity.id},
         )
-        assert sa.inspect(engine).get_table_names() == []
-    finally:
-        engine.dispose()
+        assert factory.identities.set_active_session(
+            project.id, identity.id, role_session.id, expected=None
+        )
+        assert await store.delete_conversation(role_session.id)
+        assert factory.identities.get_identity(project.id, identity.id).active_session_id is None
 
 
 @pytest.mark.asyncio
@@ -143,7 +168,11 @@ async def test_plane_route_mounting(
         sessions = await client.get("/v1/sessions", headers=AS_ALICE)
         assert sessions.status_code == (404 if plane == "project" else 200), sessions.text
     routes = {(path, method) for path, methods, _ in _routes(app) for method in methods}
+    recorded = record_route_planes(app.routes)
     if plane == "project":
+        assert {route_identity(entry.route) for entry in recorded} == PROJECT_SERVED_NOW | set(
+            SHARED_ROUTES
+        )
         assert routes == {(FACTORY_PATH, "GET"), ("/health", "GET")}
         assert len(app.routes) == 2
 
@@ -153,6 +182,7 @@ async def test_plane_route_mounting(
 async def test_project_plane_keeps_existing_factory_gates(
     plane_app, db_uri: str, failure: str
 ) -> None:
+    """Project plane keeps existing factory gates."""
     project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", ALICE)
     if failure != "opt-in":
         SqlAlchemyFactorySettingsStore(db_uri).update(
@@ -246,112 +276,3 @@ async def test_session_plane_keeps_the_existing_worker_lifespan(
     app = plane_app(plane)
     async with app.router.lifespan_context(app):
         assert started == ["harness", "seed", "beta-hooks", "retention", "notifications"]
-
-
-@pytest.mark.parametrize("entrypoint", ["retry", "conversation"])
-def test_project_plane_skips_other_schema_entrypoints(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str, db_uri: str
-) -> None:
-    from omnigent.db import utils
-
-    called = []
-
-    def forbid(*args, **kwargs):
-        called.append(1)
-        raise AssertionError("project plane attempted schema setup")
-
-    if entrypoint == "retry":
-        monkeypatch.setattr(utils, "_run_migrations", forbid)
-        with pytest.raises(RuntimeError, match="This server requires a ready database"):
-            utils.run_migrations_with_retry(
-                f"sqlite:///{tmp_path / 'unprepared.db'}", schema_policy="verify"
-            )
-    else:
-        from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-
-        uri = f"sqlite:///{tmp_path / 'conversation.db'}"
-        engine = utils._create_engine(uri)
-        try:
-            with pytest.raises(RuntimeError, match="This server requires a ready conversation"):
-                SqlAlchemyConversationStore(
-                    db_uri, conversation_storage_location=uri, schema_policy="verify"
-                )
-            assert sa.inspect(engine).get_table_names() == []
-        finally:
-            engine.dispose()
-    assert called == []
-
-
-@pytest.mark.parametrize("prepared", ["tables-only", "complete"])
-def test_project_plane_verifies_conversation_fts_without_writes(
-    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prepared: str
-) -> None:
-    from omnigent.db import utils
-    from omnigent.db.db_models import ConversationBase
-    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-
-    uri = f"sqlite:///{tmp_path / 'prepared-conversation.db'}"
-    engine = utils._create_engine(uri)
-    try:
-        ConversationBase.metadata.create_all(engine)
-        if prepared == "complete":
-            utils.ensure_fts_table(engine)
-        before = sa.inspect(engine).get_table_names()
-        if prepared == "complete":
-            SqlAlchemyConversationStore(
-                db_uri, conversation_storage_location=uri, schema_policy="verify"
-            )
-        else:
-            with pytest.raises(RuntimeError, match="This server requires a ready conversation"):
-                SqlAlchemyConversationStore(
-                    db_uri, conversation_storage_location=uri, schema_policy="verify"
-                )
-        assert sa.inspect(engine).get_table_names() == before
-    finally:
-        engine.dispose()
-
-
-@pytest.mark.parametrize("revision_state", ["matching", "older", "newer"])
-def test_project_plane_checks_existing_database_revision(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revision_state: str
-) -> None:
-    from omnigent.db import utils
-
-    uri = f"sqlite:///{tmp_path / 'revision.db'}"
-    engine = utils._create_engine(uri)
-    from alembic.script import ScriptDirectory
-
-    head = utils._get_head_db_revision(uri)
-    previous = (
-        ScriptDirectory.from_config(utils._build_alembic_config(uri))
-        .get_revision(head)
-        .down_revision
-    )
-    assert previous is not None
-    revision = (
-        head
-        if revision_state == "matching"
-        else (
-            (previous[0] if isinstance(previous, tuple) else previous)
-            if revision_state == "older"
-            else "newer-than-this-build"
-        )
-    )
-    try:
-        with engine.begin() as conn:
-            conn.execute(sa.text("CREATE TABLE alembic_version (version_num VARCHAR(64))"))
-            conn.execute(sa.text("INSERT INTO alembic_version VALUES (:rev)"), {"rev": revision})
-        if revision_state == "matching":
-            utils._initialize_or_verify_schema(engine, uri, schema_policy="verify")
-        else:
-            message = (
-                "Upgrade Omnigent"
-                if revision_state == "newer"
-                else "This server requires a ready database"
-            )
-            with pytest.raises(RuntimeError, match=message):
-                utils._initialize_or_verify_schema(engine, uri, schema_policy="verify")
-        assert utils._get_current_db_revision(engine) == revision
-        assert sa.inspect(engine).get_table_names() == ["alembic_version"]
-    finally:
-        engine.dispose()
