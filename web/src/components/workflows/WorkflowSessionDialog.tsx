@@ -435,18 +435,22 @@ export function WorkflowSessionForm({
   );
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(null);
   // The user's pick, else this scope's last agent, else the new-session page's, else the default.
-  const rememberedAgentPending =
-    agentsArePartial &&
-    !pinnedAgentsResolved &&
-    [choices.agentId, lastAgentId].some((id) => id != null && !agentList.some((a) => a.id === id));
+  // A remembered agent still being looked up holds the choice rather than letting a lower one win.
+  const remembered = (() => {
+    for (const id of [choices.agentId, lastAgentId]) {
+      if (id == null) continue;
+      const found = agentList.find((a) => a.id === id);
+      if (found) return { agent: found, pending: false };
+      if (agentsArePartial && !pinnedAgentsResolved) return { agent: undefined, pending: true };
+    }
+    return { agent: undefined, pending: false };
+  })();
   const agent =
     agentList.find((a) => a.id === pickedAgentId) ??
-    (rememberedAgentPending
+    remembered.agent ??
+    (remembered.pending
       ? undefined
-      : (agentList.find((a) => a.id === choices.agentId) ??
-        agentList.find((a) => a.id === lastAgentId) ??
-        agentList.find((a) => a.name === curation.defaultAgentName) ??
-        agentList[0]));
+      : (agentList.find((a) => a.name === curation.defaultAgentName) ?? agentList[0]));
   const [runConfig, setRunConfig] = useState<ForkRunConfigValue>({});
   // The agent's model, effort and permission settings from this scope's last session.
   const rememberedSettings = useMemo(

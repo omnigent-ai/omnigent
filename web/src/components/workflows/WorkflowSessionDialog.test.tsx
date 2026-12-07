@@ -402,6 +402,57 @@ describe("WorkflowSessionDialog", () => {
     });
   });
 
+  describe("while remembered agents are still being looked up", () => {
+    function partialAgents() {
+      vi.mocked(useAvailableAgents).mockReturnValue({
+        data: [CLAUDE_CODE, CODEX],
+        isPlaceholderData: true,
+        pinnedAgentsResolved: false,
+      } as unknown as ReturnType<typeof useAvailableAgents>);
+    }
+
+    function rememberAgents(workflowAgentId: string | null, lastAgentId: string) {
+      setHosts([{ host_id: "host_1", name: "desk" }]);
+      localStorage.setItem("omnigent:last-host-choice", "host_1");
+      localStorage.setItem("omnigent:recent-workspaces", JSON.stringify({ host_1: ["/srv/app"] }));
+      localStorage.setItem("omnigent:last-agent-id", lastAgentId);
+      if (workflowAgentId !== null) {
+        localStorage.setItem(
+          CHOICES,
+          JSON.stringify({
+            [`run:${WORKFLOW.id}`]: {
+              projectId: null,
+              target: "host_1",
+              workspaces: { host_1: "/srv/app" },
+              repos: null,
+              agentId: workflowAgentId,
+              settings: {},
+            },
+          }),
+        );
+      }
+    }
+
+    it("keeps the workflow's own agent when only the global preference is unresolved", () => {
+      rememberAgents(CODEX.id, "ag_only_in_a_session");
+      partialAgents();
+      renderDialog();
+
+      expect(screen.getByTestId("workflow-session-agent")).toHaveTextContent("Codex");
+      expect(submit()).toBeEnabled();
+    });
+
+    it("runs no other agent in place of an unresolved remembered one", () => {
+      rememberAgents(null, "ag_only_in_a_session");
+      partialAgents();
+      renderDialog();
+
+      expect(screen.getByTestId("workflow-session-agent")).not.toHaveTextContent("Claude Code");
+      expect(screen.getByTestId("workflow-session-agent")).not.toHaveTextContent("Codex");
+      expect(submit()).toBeDisabled();
+    });
+  });
+
   it("remembers a picked project per workflow, including clearing it", async () => {
     setHosts([{ host_id: "host_1" }]);
     localStorage.setItem("omnigent:recent-workspaces", JSON.stringify({ host_1: ["/srv/app"] }));

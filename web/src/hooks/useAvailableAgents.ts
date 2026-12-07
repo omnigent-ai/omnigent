@@ -387,7 +387,8 @@ async function fetchAgentById(id: string): Promise<AvailableAgent | null> {
 
 /**
  * Resolve stored agent ids directly, so a remembered agent that only a session
- * list would show doesn't wait on that list. Unreadable or hidden ids are omitted.
+ * list shows doesn't wait on that list. Unreadable or hidden ids are omitted;
+ * a failed request rejects, since it says nothing about whether the agent exists.
  */
 async function lookupAgentsById(
   ids: string[],
@@ -396,19 +397,48 @@ async function lookupAgentsById(
 ): Promise<AvailableAgent[]> {
   const found = await Promise.all(
     ids.map((id) =>
-      queryClient
-        .fetchQuery({
-          queryKey: agentByIdQueryKey(id),
-          queryFn: () => fetchAgentById(id),
-          staleTime: AVAILABLE_AGENTS_STALE_MS,
-        })
-        .catch(() => null),
+      queryClient.fetchQuery({
+        queryKey: agentByIdQueryKey(id),
+        queryFn: () => fetchAgentById(id),
+        staleTime: AVAILABLE_AGENTS_STALE_MS,
+      }),
     ),
   );
   return found.filter(
     (agent): agent is AvailableAgent =>
       agent !== null && !suppressedNames.has(agentRootName(agent.name)),
   );
+}
+
+/**
+ * Append the pinned agents that name deduplication dropped, so a configured agent
+ * stays selectable. A pin must not resurface a trimmed built-in from session
+ * history; the caller's own same-named agent still resolves through `userAgents`.
+ */
+function restorePinnedAgents(
+  merged: AvailableAgent[],
+  pinnedAgentIds: string[],
+  sources: {
+    catalog: AgentCatalog;
+    userAgents: AvailableAgent[];
+    sessionAgents: AvailableAgent[];
+    lookedUp: AvailableAgent[];
+  },
+): AvailableAgent[] {
+  const { catalog, userAgents, sessionAgents, lookedUp } = sources;
+  for (const id of pinnedAgentIds) {
+    if (merged.some((agent) => agent.id === id)) continue;
+    const sessionAgent = sessionAgents.find((a) => a.id === id);
+    const agent =
+      (sessionAgent && !catalog.suppressedNames.has(agentRootName(sessionAgent.name))
+        ? sessionAgent
+        : undefined) ??
+      catalog.agents.find((a) => a.id === id) ??
+      userAgents.find((a) => a.id === id) ??
+      lookedUp.find((a) => a.id === id);
+    if (agent) merged.push(agent);
+  }
+  return merged;
 }
 
 /** Keep configured agent ids through name deduplication within the available sources. */
@@ -449,26 +479,30 @@ async function fetchAvailableAgents(
     userAgents,
     catalog.suppressedNames,
   );
-  /* oxlint-disable no-await-in-loop */
-  for (const id of pinnedAgentIds) {
-    if (merged.some((agent) => agent.id === id)) continue;
-    // A pin (e.g. a project default) must not resurface a trimmed built-in
-    // from session history; the caller's own same-named agent still resolves
-    // through `userAgents` below.
-    const sessionAgent = sessionAgents.find((a) => a.id === id);
-    const agent =
-      (sessionAgent && !catalog.suppressedNames.has(agentRootName(sessionAgent.name))
-        ? sessionAgent
-        : undefined) ??
-      catalog.agents.find((a) => a.id === id) ??
-      userAgents.find((a) => a.id === id) ??
-      (lookupPinnedAgents
-        ? (await lookupAgentsById([id], queryClient, catalog.suppressedNames))[0]
-        : undefined);
-    if (agent) merged.push(agent);
-  }
-  /* oxlint-enable no-await-in-loop */
-  return merged;
+  // Pins no other source lists are looked up by id; a failed lookup only leaves
+  // that pin out, as before.
+  const unlistedIds = lookupPinnedAgents
+    ? pinnedAgentIds.filter(
+        (id) =>
+          !merged.some((a) => a.id === id) &&
+          !catalog.agents.some((a) => a.id === id) &&
+          !userAgents.some((a) => a.id === id) &&
+          !sessionAgents.some((a) => a.id === id),
+      )
+    : [];
+  const lookedUp = (
+    await Promise.all(
+      unlistedIds.map((id) =>
+        lookupAgentsById([id], queryClient, catalog.suppressedNames).catch(() => []),
+      ),
+    )
+  ).flat();
+  return restorePinnedAgents(merged, pinnedAgentIds, {
+    catalog,
+    userAgents,
+    sessionAgents,
+    lookedUp,
+  });
 }
 
 function mergeAvailableAgents(
@@ -804,8 +838,7 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
   const pinnedAgentsResolved =
     catalog !== undefined &&
     userAgentsSettled &&
-    (unlistedPinnedIds.length === 0 ||
-      (lookupPinnedAgents && (pinnedLookupQuery.isSuccess || pinnedLookupQuery.isError)));
+    (unlistedPinnedIds.length === 0 || (lookupPinnedAgents && pinnedLookupQuery.isSuccess));
   const pinnedLookupAgents = pinnedLookupQuery.data;
   // Catalog, the caller's agents and looked-up stored agents, merged with an empty
   // session discovery — the same rows a failing discovery degrades to — shown while
@@ -821,11 +854,13 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
       userAgents ?? [],
       catalog.suppressedNames,
     );
-    for (const agent of pinnedLookupAgents ?? []) {
-      if (!rows.some((row) => row.id === agent.id)) rows.push(agent);
-    }
-    return rows;
-  }, [catalog, userAgents, pinnedLookupAgents]);
+    return restorePinnedAgents(rows, pinnedKey === "" ? [] : pinnedKey.split(","), {
+      catalog,
+      userAgents: userAgents ?? [],
+      sessionAgents: [],
+      lookedUp: pinnedLookupAgents ?? [],
+    });
+  }, [catalog, userAgents, pinnedLookupAgents, pinnedKey]);
   const query = useQuery({
     // Recompute when the first 30 Mine sessions change; hover patches match the prefix.
     queryKey: [

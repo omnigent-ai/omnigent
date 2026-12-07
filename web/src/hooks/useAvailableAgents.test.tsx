@@ -2238,4 +2238,66 @@ describe("useAvailableAgents without waiting for the session list", () => {
     await waitFor(() => expect(result.current.pinnedAgentsResolved).toBe(true));
     expect(result.current.data?.map((a) => a.id)).not.toContain("ag_upload");
   });
+
+  it("keeps a configured template that a newer same-named own agent supersedes", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}), {
+      [BUILTINS_URL]: mockResponse({
+        data: [
+          {
+            id: "ag_template",
+            name: "shared-name",
+            harness: "claude-sdk",
+            builtin: false,
+            created_at: 100,
+          },
+        ],
+        has_more: false,
+      }),
+      [USER_AGENTS_URL]: mockResponse({
+        data: [
+          {
+            id: "ag_newer",
+            name: "shared-name",
+            harness: "claude-sdk",
+            builtin: false,
+            created_at: 200,
+          },
+        ],
+        has_more: false,
+      }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_template"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => expect(result.current.pinnedAgentsResolved).toBe(true));
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.data?.map((a) => a.id)).toContain("ag_template");
+  });
+
+  it.each([
+    ["an HTTP 500", () => Promise.resolve(mockResponse({}, { ok: false, status: 500 }))],
+    ["a rejected request", () => Promise.reject(new Error("network down"))],
+  ])("does not call a stored agent resolved after %s", async (_name, lookup) => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url === MINE_URL) return new Promise<Response>(() => {});
+      if (url === AGENT_URL) return lookup();
+      if (url === BUILTINS_URL) return Promise.resolve(catalog());
+      if (url === USER_AGENTS_URL)
+        return Promise.resolve(mockResponse({ data: [], has_more: false }));
+      return Promise.reject(new Error(`unrouted fetch: ${url}`));
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some((call) => call[0] === AGENT_URL)).toBe(true),
+    );
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.pinnedAgentsResolved).toBe(false);
+  });
 });
