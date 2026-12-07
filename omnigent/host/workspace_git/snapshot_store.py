@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -393,8 +394,21 @@ class SnapshotStores:
     def __init__(self, instance: SnapshotInstance) -> None:
         self._instance = instance
         self._stores: OrderedDict[Path, SnapshotStore] = OrderedDict()
+        # Checkouts with a capture running, whose stores are never evicted.
+        self._in_use: set[Path] = set()
         # Captures of different checkouts check and drop stores from their own threads.
         self._lock = threading.Lock()
+
+    @contextlib.contextmanager
+    def in_use(self, top_level: Path) -> Iterator[None]:
+        """Keep ``top_level``'s store from eviction while its capture runs."""
+        with self._lock:
+            self._in_use.add(top_level)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._in_use.discard(top_level)
 
     def path_for(self, top_level: Path) -> Path:
         """A checkout's store, keyed by its discovered top level."""
@@ -414,6 +428,8 @@ class SnapshotStores:
         store = await asyncio.to_thread(self._usable, checkout.top_level, path, workspace)
         if store is not None:
             return store
+        if not self._room_for(checkout.top_level):
+            raise StoreUnavailable("Every snapshot store has a capture running")
         store = await self._create(path, checkout, deadline)
         await asyncio.to_thread(self._keep, checkout.top_level, store)
         return store
@@ -438,12 +454,28 @@ class SnapshotStores:
         self._drop(top_level)
         return None
 
+    def _room_for(self, top_level: Path) -> bool:
+        """Whether a store for ``top_level`` fits: under the limit, or an idle one can go."""
+        with self._lock:
+            others = [kept for kept in self._stores if kept != top_level]
+            return len(others) < MAX_STORES or any(kept not in self._in_use for kept in others)
+
     def _keep(self, top_level: Path, store: SnapshotStore) -> None:
         with self._lock:
             self._stores[top_level] = store
-            oldest = list(self._stores)[: max(0, len(self._stores) - MAX_STORES)]
-        for dropped in oldest:
-            self._drop(dropped)
+            excess = max(0, len(self._stores) - MAX_STORES)
+            # The least recently used first, never one with a capture running.
+            idle = [
+                kept for kept in self._stores if kept not in self._in_use and kept != top_level
+            ]
+            dropped = idle[:excess]
+            full = len(dropped) < excess
+        for evicted in dropped:
+            self._drop(evicted)
+        if full:
+            # Another checkout took the last place meanwhile: the limit holds.
+            self._drop(top_level)
+            raise StoreUnavailable("Every snapshot store has a capture running")
 
     async def forget(self, top_level: Path) -> None:
         """Delete a checkout's store, e.g. after it was found changed."""
