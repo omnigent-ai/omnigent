@@ -17,7 +17,8 @@ if TYPE_CHECKING:
 
 def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
     """Wire lazy session-side capabilities; registration opens no store and runs no query."""
-    # Scheduling for per-project Factory automations moves to the project service in a later change; today it runs on the session plane.
+    # Scheduling for per-project Factory automations moves to the project service
+    # in a later change; today it runs on the session plane.
     runtime.slack_manager_tasks = lambda: getattr(state, "scheduled_task_store", None)
     runtime.slack_manager_permissions = state.permission_store
 
