@@ -2539,6 +2539,8 @@ export function useSyncMutedProjects(): void {
  *
  * @param signal - Aborts the walk, e.g. when a newer reconcile supersedes it.
  */
+class IncompleteArchivedProjectScanError extends Error {}
+
 export async function fetchAllArchivedProjectNames(signal?: AbortSignal): Promise<string[]> {
   const names = new Set<string>();
   // First-class memberships to resolve to names once the scan is done.
@@ -2572,7 +2574,9 @@ export async function fetchAllArchivedProjectNames(signal?: AbortSignal): Promis
     }
     if (!page.has_more) break;
     if (!page.last_id || page.last_id === after) {
-      throw new Error("Archived project scan returned an incomplete page");
+      throw new IncompleteArchivedProjectScanError(
+        "Archived project scan returned an incomplete page",
+      );
     }
     after = page.last_id;
   }
@@ -2603,6 +2607,8 @@ export function useArchivedProjectNames() {
     queryKey: ARCHIVED_PROJECT_NAMES_KEY,
     queryFn: ({ signal }) => fetchAllArchivedProjectNames(signal),
     staleTime: 60_000,
+    retry: (failureCount, error) =>
+      !(error instanceof IncompleteArchivedProjectScanError) && retryListFetch(failureCount, error),
   });
 }
 

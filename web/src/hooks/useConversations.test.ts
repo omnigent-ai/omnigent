@@ -621,6 +621,19 @@ describe("superseded list fetches", () => {
 });
 
 describe("fetchAllArchivedProjectNames", () => {
+  it("does not retry an incomplete scan from page one", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ data: [], last_id: "a", has_more: true }))
+      .mockResolvedValueOnce(mockResponse({ data: [], last_id: "a", has_more: true }));
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useArchivedProjectNames(), { wrapper });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     ["missing", null],
     ["repeated", "a"],
