@@ -1074,7 +1074,10 @@ async def test_an_author_who_lost_access_has_the_event_skipped(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery", ["startup", "idle", "lost-session-batch", "router-inflight"])
+@pytest.mark.parametrize(
+    "recovery",
+    ["startup", "idle", "lost-session-batch", "router-inflight", "router-legacy-inflight"],
+)
 async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, recovery: str
 ) -> None:
@@ -1088,15 +1091,25 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     monkeypatch.setattr(notifications, "DIGEST_POLL_SECONDS", 0.01)
     project = board.project()
     lead = board.lead(project)
-    router_inflight = recovery == "router-inflight"
+    legacy_inflight = recovery == "router-legacy-inflight"
+    router_inflight = recovery in ("router-inflight", "router-legacy-inflight")
+    if legacy_inflight:
+        monkeypatch.setattr(ticket_store, "now_epoch", lambda: 1_800_000_000)
+        board.worker._clock = lambda: 1_800_000_000
     responder = lead if router_inflight else board.session(project)
-    ticket = board.ticket(project, *([] if router_inflight else [responder]))
+    ticket = (
+        tickets.create_ticket(
+            board.factory, board.person(project), title="Mixed-version creation"
+        )["id"]
+        if legacy_inflight
+        else board.ticket(project, *([] if router_inflight else [responder]))
+    )
     other = _Board(db_uri)
     delivered = asyncio.Event()
     scanned = asyncio.Event()
     allow_recovery = asyncio.Event()
     claimed = asyncio.Event()
-    writer_task: asyncio.Task[bool] | None = None
+    writer_task: asyncio.Task[bool | None] | None = None
     inputs = ManagedStartupInputs(board.conversations, HostRegistry())
     attempts: list[str] = []
     duplicate_inputs: list[bool] = []
@@ -1135,8 +1148,12 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         delivered.set()
         return accepted
 
-    writer = FactoryNotifications(board.factory, remote, batch_writes_enabled=lambda: True)
-    receiver = FactoryNotifications(other.factory, local, batch_writes_enabled=lambda: True)
+    writer = FactoryNotifications(
+        board.factory, remote, clock=board.worker._clock, batch_writes_enabled=lambda: True
+    )
+    receiver = FactoryNotifications(
+        other.factory, local, clock=board.worker._clock, batch_writes_enabled=lambda: True
+    )
     original_pass = receiver.run_pass
 
     async def scan() -> bool:
@@ -1148,7 +1165,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
     monkeypatch.setattr(receiver, "run_pass", scan)
     try:
-        if recovery != "startup":
+        if recovery not in ("startup", "router-legacy-inflight"):
             receiver.start(turn_end_enabled=lambda: True)
             await asyncio.wait_for(scanned.wait(), 2)
         board.comment(
@@ -1156,11 +1173,33 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         )
         if router_inflight:
             # An unanswered adapter must not strand a payload-free claim or duplicate its input.
-            writer_task = asyncio.create_task(writer.run_pass())
+            if legacy_inflight:
+                # Legacy router delivery reaches the adapter without claiming the comment.
+                pending = board.factory.tickets.first_event(project.id, ticket, "comment")
+                assert pending is not None
+                event = board.factory.tickets.notification_event(pending)
+                assert event is not None
+                plan = writer._plan(project, event)
+                assert not isinstance(plan, int)
+                [delivery] = next(iter(plan.tiers))
+                assert not delivery.worker
+                writer_task = asyncio.create_task(
+                    writer._deliver(
+                        delivery.session,
+                        delivery.text,
+                        actor=TurnActor(OWNER),
+                        stable_id=notifications.delivery_id(event, responder),
+                        automatic=plan.automatic,
+                    )
+                )
+            else:
+                writer_task = asyncio.create_task(writer.run_pass())
             await asyncio.wait_for(claimed.wait(), 2)
         else:
             assert await writer.run_pass()
-        assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
+        assert board.states(project, ticket) == [
+            NOTIFICATION_PENDING if legacy_inflight else NOTIFICATION_HANDOFF_PENDING
+        ]
         assert board.sent.turns == []
         if recovery == "lost-session-batch":
             # A failed HTTP hint must leave durable work for the receiver's slow poll.
@@ -1193,23 +1232,28 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
                 assert sender.lost == 1
         scanned.clear()
         allow_recovery.set()
-        if recovery == "startup":
+        if recovery in ("startup", "router-legacy-inflight"):
             receiver.start(turn_end_enabled=lambda: True)
         await asyncio.wait_for(delivered.wait(), 2)
         await asyncio.wait_for(scanned.wait(), 2)
         assert other.sent.to() == [responder]
         if router_inflight:
             assert writer_task is not None and not writer_task.done()
-            assert len(attempts) == 2 and attempts[0] == attempts[1]
-            assert duplicate_inputs == [False, True]
-            [message] = other.conversations.list_pending_inputs(responder)
-            assert message.type == "message" and message.id == attempts[0]
+            assert len(attempts) == 2
+            # Unfenced mixed versions save both IDs; claiming replicas save one message.
+            expected_messages = 2 if legacy_inflight else 1
+            assert (attempts[0] == attempts[1]) is (not legacy_inflight)
+            assert duplicate_inputs == [False, not legacy_inflight]
+            messages = other.conversations.list_pending_inputs(responder)
+            assert len(messages) == expected_messages
+            assert {message.id for message in messages} == set(attempts)
+            assert all(message.type == "message" for message in messages)
             assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
             await original_pass()
             assert other.sent.to() == [responder]
             writer_task.cancel()
             await asyncio.gather(writer_task, return_exceptions=True)
-            assert len(other.conversations.list_pending_inputs(responder)) == 1
+            assert len(other.conversations.list_pending_inputs(responder)) == expected_messages
     finally:
         if writer_task is not None:
             writer_task.cancel()
@@ -2242,7 +2286,13 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
     monkeypatch.setattr(notifications, "PAGES_PER_PASS", normal_pages)
     # Precommit failures must not lose a staggered comment, and either replica may win.
     for first_lane in (0, 1):
-        for failure in ("overflow", "router-change", "transient", "competing-pair"):
+        for failure in (
+            "overflow",
+            "router-change",
+            "transient",
+            "pending-transient",
+            "competing-pair",
+        ):
             current = board.project()
             old_router = board.lead(current)
             replacement = (
@@ -2258,7 +2308,9 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
             board.comment(current, pair["id"], "@Lead comment fallback")
             created = board.factory.tickets.first_event(current.id, pair["id"], "created")
             assert created is not None
-            board.factory.tickets.set_notification_state(created, NOTIFICATION_DIGEST_PENDING)
+            # Pending creations expose re-pairing before the comment lane can claim them.
+            if failure != "pending-transient":
+                board.factory.tickets.set_notification_state(created, NOTIFICATION_DIGEST_PENDING)
             board.sent.turns.clear()
             pair_attempts = 0
             failed, release = Event(), Event()
@@ -2289,7 +2341,7 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
                         if failure == "competing-pair":
                             failed.set()
                             assert release.wait(10)
-                        if failure == "transient":
+                        if failure in ("transient", "pending-transient"):
                             raise SQLAlchemyError("pair reservation temporarily unavailable")
                         raise ticket_store.TicketValueTooLargeError("pair metadata does not fit")
                 return reserve_batch(events, **options)

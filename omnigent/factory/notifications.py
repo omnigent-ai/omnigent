@@ -852,7 +852,14 @@ class FactoryNotifications:
         ):
             # Combining failed; deliver each event on its own lane now.
             _logger.warning("Could not reserve creation handoff for event %s", created.id)
-            return False, first_comment
+            standalone = await asyncio.to_thread(
+                self._runtime.tickets.set_notification_state,
+                comment_event,
+                NOTIFICATION_HANDOFF_PENDING,
+                expected=(NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING),
+            )
+            # A committed pair keeps ownership if it beat the standalone claim.
+            return not standalone, first_comment
         if batch is not None:
             await self._deliver_batch(project, batch)
         # A competing reservation may have won; reload before choosing either lane.
