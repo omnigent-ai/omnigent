@@ -33,7 +33,9 @@ export type TerminalFilesOutcome =
   /** The server or runner refused one file; nothing is typed. */
   | { kind: "refused"; code: string; message: string; staged: number }
   /** Stopped by the signal; `staged` files had reached the host, or had been sent in full. */
-  | { kind: "cancelled"; staged: number };
+  | { kind: "cancelled"; staged: number }
+  /** The terminal the gesture was bound to went away before a file was sent. */
+  | { kind: "abandoned"; staged: number };
 
 /** Send `files` one at a time and answer what to type, or why nothing is typed. */
 export async function stageTerminalFiles(
@@ -41,10 +43,13 @@ export async function stageTerminalFiles(
   {
     send,
     signal,
+    isCurrent = () => true,
     onProgress,
   }: {
     send: TerminalFileSender;
     signal: AbortSignal;
+    /** Whether the terminal is still the one the gesture was bound to; asked before each file. */
+    isCurrent?: () => boolean;
     onProgress?: (progress: TerminalFilesProgress) => void;
   },
 ): Promise<TerminalFilesOutcome> {
@@ -54,6 +59,7 @@ export async function stageTerminalFiles(
   let before = 0;
   for (const [index, file] of files.entries()) {
     if (signal.aborted) return { kind: "cancelled", staged: paths.length };
+    if (!isCurrent()) return { kind: "abandoned", staged: paths.length };
     onProgress?.({ index, count: files.length, sent: before, total });
     // Once every byte is out, the host may stage the file even if its answer never comes back.
     let sentInFull = false;

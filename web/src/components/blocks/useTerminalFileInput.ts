@@ -191,6 +191,8 @@ export function useTerminalFileInput({
         const outcome = await stageTerminalFiles(files, {
           send,
           signal,
+          // A gesture bound to a terminal that went away sends nothing more.
+          isCurrent: () => bound.isCurrent(),
           onProgress: (progress) => {
             if (signal.aborted) return;
             const notice = terminalFilesSendingNotice(files, progress);
@@ -213,6 +215,8 @@ export function useTerminalFileInput({
             if (outcome.staged > 0) return say(terminalFilesNotice(files, "cancelled-after-send"));
             toast.dismiss(toastId);
             return;
+          case "abandoned":
+            return say(withFilesLeftNote(terminalFilesNotice(files, "abandoned"), outcome.staged));
           case "too-many":
             return say(terminalFilesNotice(files, "too-many"));
           case "unsafe-name":

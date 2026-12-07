@@ -171,4 +171,20 @@ describe("stageTerminalFiles across a resend and a failing sender", () => {
     expect(refused).toMatchObject({ kind: "refused", staged: 0 });
   });
 
+  it("sends nothing more once the terminal it was bound to went away", async () => {
+    const current = { value: true };
+    const send = vi.fn<TerminalFileSender>(async (sent) => {
+      current.value = false;
+      return { ok: true, path: `/staged/${sent.name}` };
+    });
+
+    const outcome = await stageTerminalFiles([file("a.png"), file("b.png")], {
+      send,
+      signal: new AbortController().signal,
+      isCurrent: () => current.value,
+    });
+
+    expect(outcome).toEqual({ kind: "abandoned", staged: 1 });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
 });

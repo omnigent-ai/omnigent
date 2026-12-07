@@ -704,31 +704,43 @@ describe("useTerminalFileInput sending files to another computer", () => {
     );
   });
 
+  // A terminal that went away gets no more files; lost focus only skips the typing.
   it.each([
     [
       "the terminal changed",
       (terminal: ReturnType<typeof remoteTerminal>) => {
         terminal.current.value = false;
       },
+      ["shot.png"],
     ],
     [
       "the user moved to another field",
       () => {
         screen.getByLabelText("composer").focus();
       },
+      ["shot.png", "b.png"],
     ],
-  ])("types nothing when %s during the send", async (_case, change) => {
+  ])("types nothing when %s during the send", async (_case, change, sent) => {
     const terminal = remoteTerminal();
     renderRemote(terminal);
     screen.getByTestId("engine-input").focus();
 
-    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    fireEvent.drop(screen.getByTestId("pane"), {
+      dataTransfer: fileDrag([screenshot(), new File(["b"], "b.png")]),
+    });
     await act(async () => {});
     change(terminal);
     await terminal.release(0, staged("shot.png"));
+    if (terminal.sends.length > 1) await terminal.release(1, staged("b.png"));
 
+    expect(terminal.sends.map((send) => send.file.name)).toEqual(sent);
     expect(terminal.typed).toEqual([]);
-    expect(toast.info).toHaveBeenCalledWith("The drop stopped", expect.anything());
+    expect(toast.info).toHaveBeenCalledWith(
+      "The drop stopped",
+      expect.objectContaining({
+        description: expect.stringContaining("Files already sent stay on the terminal's computer"),
+      }),
+    );
   });
 
   it("types a paste sent first before a later drop that answered sooner", async () => {
