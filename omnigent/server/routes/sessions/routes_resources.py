@@ -5061,8 +5061,9 @@ def register_resources_routes(
         length = declared_length(request, cap)
         runner_path = f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/files"
         try:
+            # Control routing, as the other terminal routes: an old runner then gets the probe.
             runner_client = await _get_runner_client_for_resource_access(
-                session_id, conversation=conv
+                session_id, conversation=conv, for_control=True
             )
         except WrongReplicaError:
             # Its host id tells the client where to resend the file.

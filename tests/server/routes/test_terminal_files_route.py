@@ -644,6 +644,36 @@ async def test_keeps_the_wrong_replica_signal_for_the_client_to_resend(
     assert resp.json() == {"host_id": wrong_replica.host_id}
 
 
+class _ControlOnlyRouter(_Router):
+    """Resource routing fails, as saved-agent admission can for an older runner; control works."""
+
+    def client_for_session_resources(self, session_id: str, **_: object) -> _RoutedRunner:
+        from omnigent.errors import OmnigentError
+
+        raise OmnigentError("the session's agent bundle couldn't be loaded")
+
+    def client_for_session_control(self, session_id: str, **_: object) -> _RoutedRunner:
+        return _RoutedRunner(self.client)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_reaches_the_terminals_runner_by_control_routing(
+    runner: list[httpx.Request], data_dir: Path
+) -> None:
+    from omnigent.runtime import get_runner_router
+
+    del data_dir
+    routed = get_runner_router()
+    assert isinstance(routed, _Router)
+    set_runner_router(_ControlOnlyRouter(routed.client))  # type: ignore[arg-type]
+
+    resp = await _post(_app())
+
+    # Like the other terminal routes, so the runner itself answers, not agent admission.
+    assert resp.status_code == 200, resp.text
+    assert [request.method for request in runner] == ["GET", "POST"]
+
+
 @pytest.mark.asyncio
 async def test_says_a_quota_refusal_the_runner_answers_after_its_probe(
     runner: list[httpx.Request], data_dir: Path, monkeypatch: pytest.MonkeyPatch
