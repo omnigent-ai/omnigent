@@ -2514,12 +2514,12 @@ def create_scheduled_tasks_router(
             )
         )
         if manager_target is not None and fields.get("state") == "active" and not resets_manager:
-            from omnigent.factory.beta.slack_manager import manager_binding_problem
-
-            assert factory is not None
-            problem = await asyncio.to_thread(
-                manager_binding_problem, factory, existing, manager_target
-            )
+            resume_problem = getattr(factory, "slack_manager_resume_problem", None)
+            if resume_problem is None:
+                raise OmnigentError(
+                    "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
+                )
+            problem = await asyncio.to_thread(resume_problem, existing, manager_target)
             if problem is not None:
                 raise OmnigentError(problem, code=ErrorCode.CONFLICT)
         if manager_target is not None and "host_id" in body.model_fields_set:

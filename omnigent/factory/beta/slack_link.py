@@ -382,8 +382,17 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         )
 
         def unchanged(current: Any) -> None:
-            if current != task:
+            from omnigent.factory.beta.slack_manager import _require_snapshot
+
+            if current is None or task is None:
+                if current is not task:
+                    raise OmnigentError(
+                        "The Slack manager changed; retry", code=ErrorCode.CONFLICT
+                    )
+                return
+            if current.id != task.id:
                 raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+            _require_snapshot(current, task, task.state)
 
         return replace(placement, guard=unchanged) if placement is not None else None
 
@@ -594,7 +603,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     record(
                         store,
                         caller.project.id,
-                        "manager_removed" if retired else "manager_removal_failed",
+                        retired,
                         actor=caller.user_id,
                         binding_id=key,
                         manager_task_id=task_id,
@@ -763,7 +772,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                             or current.state != "paused"
                         ):
                             raise OmnigentError(
-                                "The Slack manager changed; retry", code=ErrorCode.CONFLICT
+                                "The channel is linked; check its automation in Automations.",
+                                code=ErrorCode.CONFLICT,
                             )
 
                     tasks.update(task.id, state="active", guard=unchanged)
@@ -790,7 +800,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     record(
                         store,
                         caller.project.id,
-                        "manager_removed" if retired else "manager_removal_failed",
+                        retired,
                         actor=caller.user_id,
                         binding_id=key,
                         manager_task_id=displaced,

@@ -808,6 +808,17 @@ async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
             assert bool(permissions.list_for_scheduled_task(task_id)[0]) == (failure == "grants")
             if failure == "grants":
                 assert "grant cleanup" in caplog.text
+    audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
+    expected = (
+        "manager_removal_failed"
+        if failure == "delete"
+        else "manager_removed_grant_cleanup_failed"
+        if failure == "grants"
+        else "manager_removed"
+    )
+    assert [row["action"] for row in audit if row.get("manager_task_id") == task_id][
+        -1
+    ] == expected
     assert (await client.get(_links(project))).json()["data"] == []
 
 
@@ -1259,6 +1270,7 @@ def _mount_automations(app: FastAPI) -> None:
         "shared-pause-intent-failure",
         "manual-pause",
         "move-before-lease",
+        "fire-before-lease",
     ],
 )
 async def test_owner_pause_wins_during_repair(
@@ -1317,7 +1329,8 @@ async def test_owner_pause_wins_during_repair(
             loop.call_soon_threadsafe(reached.set)
             assert release_database.wait(30)
 
-    if owner_action == "move-before-lease":
+    before_lease = owner_action in ("move-before-lease", "fire-before-lease")
+    if before_lease:
         # The pool boundary holds Repair after placement, without holding a database lock.
         sa.event.listen(beta_engine, "checkout", hold_lease_checkout)
     else:
@@ -1349,35 +1362,48 @@ async def test_owner_pause_wins_during_repair(
         if owner_action == "shared-pause-intent-failure":
             sa.event.listen(engine, "before_cursor_execute", refuse_intent)
         try:
-            changed = await client.patch(
-                f"/v1/scheduled-tasks/{selected}",
-                json=(
-                    move
-                    if move is not None
-                    else {"state": "paused"}
-                    if owner_action == "pause" or "pause" in owner_action
-                    else {"session_id": None}
-                    if owner_action == "reset"
-                    else {"prompt": original.prompt + "\nThe owner changed these instructions."}
-                ),
-            )
+            changed = None
+            if owner_action == "fire-before-lease":
+                tasks.update(selected, last_run_at=now_epoch())
+            else:
+                changed = await client.patch(
+                    f"/v1/scheduled-tasks/{selected}",
+                    json=(
+                        move
+                        if move is not None
+                        else {"state": "paused"}
+                        if owner_action == "pause" or "pause" in owner_action
+                        else {"session_id": None}
+                        if owner_action == "reset"
+                        else {
+                            "prompt": original.prompt + "\nThe owner changed these instructions."
+                        }
+                    ),
+                )
         finally:
             if owner_action == "shared-pause-intent-failure":
                 sa.event.remove(engine, "before_cursor_execute", refuse_intent)
         if owner_action == "shared-pause-intent-failure":
+            assert changed is not None
             assert changed.status_code == 409, changed.text
             assert "Could not confirm" in changed.text and "try again" in changed.text
-        else:
+        elif owner_action != "fire-before-lease":
+            assert changed is not None
             assert changed.status_code == 200, changed.text
         winner = tasks.get(original.id)
     finally:
         release.set()
         release_database.set()
         result = await repairing
-        if owner_action == "move-before-lease":
+        if before_lease:
             sa.event.remove(beta_engine, "checkout", hold_lease_checkout)
     saved = tasks.get(original.id)
-    if owner_action == "move-before-lease":
+    if owner_action == "fire-before-lease":
+        assert result.status_code == 200, result.text
+        assert saved.last_run_at == winner.last_run_at
+        assert saved.session_id not in (None, original.session_id)
+        assert saved.host_id == winner.host_id and saved.state == "active"
+    elif owner_action == "move-before-lease":
         assert result.status_code == 409, result.text
         assert saved == winner
         assert saved.host_id == host_b and saved.workspace == "/owner-moved"
@@ -1442,6 +1468,15 @@ async def test_privacy_repair_keeps_paused_until_owner_resumes(make: Any) -> Non
     assert saved.state == "paused"
     assert saved.session_id != task.session_id
     assert _usable_manager_session(app.state.factory, saved) == saved.session_id
+    # Missing preparation must refuse Resume, even after the private session is repaired.
+    resume_problem = app.state.factory.slack_manager_resume_problem
+    app.state.factory.slack_manager_resume_problem = None
+    try:
+        refused = await client.patch(f"/v1/scheduled-tasks/{saved.id}", json={"state": "active"})
+        assert refused.status_code == 409 and "unavailable" in refused.text, refused.text
+        assert tasks.get(saved.id) == saved
+    finally:
+        app.state.factory.slack_manager_resume_problem = resume_problem
     resumed = await client.patch(f"/v1/scheduled-tasks/{saved.id}", json={"state": "active"})
     assert resumed.status_code == 200, resumed.text
     assert tasks.get(saved.id).state == "active"

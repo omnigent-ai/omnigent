@@ -451,6 +451,7 @@ async def test_server_created_manager_associates_on_first_forward(
         "active_manual",
         "paused_manual",
         "paused_shared_automatic",
+        "post-retire-read",
         "retire-fails",
         "created-before-error",
         "lost_binding",
@@ -470,7 +471,7 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
 
     env = manager
     task_id = env.task_id
-    if replacement in ("paused_shared_automatic", "retire-fails"):
+    if replacement in ("paused_shared_automatic", "post-retire-read", "retire-fails"):
         from omnigent.server.auth import LEVEL_READ
 
         automatic = await asyncio.to_thread(
@@ -546,22 +547,80 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
             raise OmnigentError("Retirement failed", code=ErrorCode.CONFLICT)
 
         monkeypatch.setattr(env.tasks, "delete", refuse_retirement)
-    result = await asyncio.to_thread(
-        ensure_manager,
-        env.app.state.factory,
-        env.app.state.factory.project(env.project),
-        env.binding,
-        original.agent_id,
-        placement=env.placement,
-    )
+    retired = failed_read = False
+
+    def parameters(values: Any) -> list[Any]:
+        return [
+            getattr(value, "obj", value)
+            for value in (values.values() if isinstance(values, dict) else values)
+        ]
+
+    def after_retirement(_conn: Any, _cursor: Any, sql: str, values: Any, *_args: Any) -> None:
+        nonlocal retired
+        if sql.lstrip().lower().startswith("delete from scheduled_tasks ") and bytes.fromhex(
+            original.id
+        ) in parameters(values):
+            retired = True
+
+    def refuse_late_read(_conn: Any, _cursor: Any, sql: str, values: Any, *_args: Any) -> None:
+        nonlocal failed_read
+        if (
+            retired
+            and not failed_read
+            and sql.lstrip().upper().startswith("SELECT")
+            and "beta_factory_docs" in sql
+            and env.binding.encode() in parameters(values)
+        ):
+            from sqlalchemy.exc import SQLAlchemyError
+
+            failed_read = True
+            raise SQLAlchemyError("The binding read failed after retirement")
+
+    core_engine, beta_engine = get_or_create_engine(env.db_uri), env.app.state.factory.beta._engine
+    if replacement == "post-retire-read":
+        # A late database failure must not roll back to an original that no longer exists.
+        sa.event.listen(core_engine, "after_cursor_execute", after_retirement)
+        sa.event.listen(beta_engine, "before_cursor_execute", refuse_late_read)
+    try:
+        try:
+            result = await asyncio.to_thread(
+                ensure_manager,
+                env.app.state.factory,
+                env.app.state.factory.project(env.project),
+                env.binding,
+                original.agent_id,
+                placement=env.placement,
+            )
+        except sa.exc.SQLAlchemyError:
+            if replacement != "post-retire-read":
+                raise
+            result = None
+    finally:
+        if replacement == "post-retire-read":
+            sa.event.remove(core_engine, "after_cursor_execute", after_retirement)
+            sa.event.remove(beta_engine, "before_cursor_execute", refuse_late_read)
+    if replacement == "post-retire-read":
+        assert retired and failed_read
+        current = env.app.state.factory.beta.get_doc(
+            env.project, slack_link.BINDING_KIND, env.binding
+        )
+        assert current.payload["manager_task_id"] != original.id
+        assert env.tasks.get(current.payload["manager_task_id"]) is not None
+    assert result is not None
     assert result["manager_task_id"] != original.id
-    if replacement == "paused_shared_automatic":
+    if replacement in ("paused_shared_automatic", "post-retire-read"):
         assert env.tasks.get(original.id) is None
         assert env.app.state.permission_store.list_for_scheduled_task(original.id)[0] == []
     else:
         assert env.tasks.get(original.id).state == "paused"
         if replacement == "retire-fails":
             assert "retire" in caplog.text
+            audit = (await env.client.get(f"/v1/projects/{env.project}/slack/audit")).json()[
+                "data"
+            ]
+            assert [row["action"] for row in audit if row.get("manager_task_id") == original.id][
+                -1
+            ] == "manager_removal_failed"
     created = env.tasks.get(result["manager_task_id"])
     assert created.session_id is not None and created.session_mode == "continue"
     assert created.state == ("active" if replacement == "active_manual" else "paused")
@@ -586,7 +645,7 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
                 (env.project, env.binding),
             )
         assert env.tasks.get(created.id) == created
-    if replacement not in ("paused_shared_automatic", "retire-fails"):
+    if replacement not in ("paused_shared_automatic", "post-retire-read", "retire-fails"):
         retained = env.conversations.get_conversation(original.session_id)
         assert retained.labels[SCHEDULED_TASK_ORIGIN_LABEL_KEY] == original.id
 
@@ -720,7 +779,11 @@ async def test_manual_association_stops_displaced_automatic_manager(
         assert _context(env) is not None
         audit = (await env.client.get(f"/v1/projects/{env.project}/slack/audit")).json()["data"]
         expected = (
-            "manager_removal_failed" if failure in ("delete", "grants") else "manager_removed"
+            "manager_removal_failed"
+            if failure == "delete"
+            else "manager_removed_grant_cleanup_failed"
+            if failure == "grants"
+            else "manager_removed"
         )
         assert any(
             row["action"] == expected and row.get("manager_task_id") == automatic_id
