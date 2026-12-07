@@ -77,6 +77,7 @@ class Feature(StrEnum):
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_LEAD_ROLLOVER_WRITES = "factory_lead_rollover_writes"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
 
@@ -474,6 +475,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Show pull requests on the new page and list in the tabs sidebar",
         owner="web",
         review_by_release="0.29.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_LEAD_ROLLOVER_WRITES,
+        description=(
+            "Start new Factory Lead rollovers only after every writer sharing the database "
+            "enforces the archived-Lead admission fence. Keep this off while any older "
+            "writer can run, including during rollback"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_DIGEST_WRITES,

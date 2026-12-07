@@ -2,7 +2,36 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+class SessionArchiveDeferred(RuntimeError):
+    """A local lifecycle guard expired before the archive transaction could write."""
+
+
+_archive_guard: ContextVar[tuple[str, Callable[[], bool]] | None] = ContextVar(
+    "session_archive_guard", default=None
+)
+
+
+@contextmanager
+def session_archive_guard(session_id: str, allowed: Callable[[], bool]) -> Iterator[None]:
+    """Carry a local archive deadline through async calls and their joined threads."""
+    token = _archive_guard.set((session_id, allowed))
+    try:
+        yield
+    finally:
+        _archive_guard.reset(token)
+
+
+def require_archive_allowed(session_id: str) -> None:
+    """Recheck the local guard inside the transaction before changing archive state."""
+    guard = _archive_guard.get()
+    if guard is not None and guard[0] == session_id and not guard[1]():
+        raise SessionArchiveDeferred("The session archive was deferred")
+
 
 CLOSED_LABEL_KEY = "omnigent.closed"
 CLOSED_LABEL_VALUE = "true"

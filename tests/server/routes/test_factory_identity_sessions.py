@@ -396,7 +396,10 @@ async def test_clients_cant_set_the_identity_label(
         json={"project_id": project_id, "labels": {label: identity_id}},
         headers=HEADERS,
     )
-    assert seeded.status_code == 400
+    copied_rollover = label.lower().startswith(PROJECT_IDENTITY_ROLLOVER_PREFIX)
+    assert seeded.status_code == (201 if copied_rollover else 400), seeded.text
+    if copied_rollover:
+        assert label not in seeded.json()["labels"]
     created = await client.post("/v1/sessions", json={"project_id": project_id}, headers=HEADERS)
     assert created.status_code == 201, created.text
     patched = await client.patch(
@@ -3172,6 +3175,13 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
         set_active = identities.set_active_session
         old_id = session.id
         # The unchanged installed clients copy all labels from a real snapshot.
+        conversations.set_labels(
+            old_id,
+            {
+                PROJECT_IDENTITY_ROLLOVER_PREFIX + "predecessor": uuid.uuid4().hex,
+                PROJECT_IDENTITY_ROLLOVER_PREFIX + "finished": "1",
+            },
+        )
         for turn in range(2):
             snapshot = (await client.get(role, headers=HEADERS)).json()
             labels = dict(snapshot["labels"])
@@ -3181,6 +3191,20 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
             )
             assert labels[ROLE_CONTINUATION_SOURCE_LABEL_KEY] == snapshot["id"]
             before = {row.id for row in conversations.list_conversations(limit=100).data}
+            if not turn:
+                # Copied 'finished' metadata cannot hide an unfinished source handoff.
+                conversations.delete_label(
+                    snapshot["id"], PROJECT_IDENTITY_ROLLOVER_PREFIX + "finished"
+                )
+                unfinished = await client.post("/v1/sessions", json=replacement, headers=HEADERS)
+                assert unfinished.status_code == 409, unfinished.text
+                assert (
+                    identities.get_identity(project_id, identity_id).active_session_id
+                    == snapshot["id"]
+                )
+                conversations.set_labels(
+                    snapshot["id"], {PROJECT_IDENTITY_ROLLOVER_PREFIX + "finished": "1"}
+                )
             for headers, changes, status in (
                 (AS_BOB, {}, 403),
                 (_token_only(ALICE), {}, 403),
@@ -3239,6 +3263,9 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
             assert active.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
             assert active.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
             assert ROLE_CONTINUATION_SOURCE_LABEL_KEY not in active.labels
+            assert not any(
+                key.startswith(PROJECT_IDENTITY_ROLLOVER_PREFIX) for key in active.labels
+            )
             assert identities.get_identity(project_id, identity_id).active_session_id == active.id
             for edit in APPROVAL_SKIPPING_EDITS:
                 refused = await client.patch(role, json=edit, headers=HEADERS)
@@ -3694,7 +3721,7 @@ async def test_role_handoff_is_only_executable_after_binding(
     )
     from omnigent.factory.ticket_store import EventActor
 
-    client = client_for("factory")
+    client = client_for("factory,factory_lead_rollover_writes")
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     app = client._transport.app
     factory = app.state.factory
@@ -3772,7 +3799,9 @@ async def test_role_handoff_is_only_executable_after_binding(
     runner_id = f"runner-{uuid.uuid4().hex}"
     store.set_runner_id(first.session_id, runner_id)
     store.touch_runner_liveness([runner_id], now_epoch())
-    assert await LeadRollover(app, app.state.session_inputs).check(old.id, ALICE)
+    assert await LeadRollover(
+        app, app.state.session_inputs, writes_enabled=app.state.factory_rollover.writes_enabled
+    ).check(old.id, ALICE)
     [takeover] = store.list_pending_inputs(first.session_id)
     text = takeover.data.content[0]["text"]
     assert "Review freeze checkpoint" in text and "LEAD_HANDOFF" in text
@@ -3802,6 +3831,16 @@ async def test_role_handoff_is_only_executable_after_binding(
         "http",
         "off",
         "background-off",
+        "placement-missing",
+        "placement-host",
+        "placement-parent",
+        "placement-joined",
+        "writers-off",
+        "finish-writers-off",
+        "resume-writers-on",
+        "writers-paused",
+        "archive-deadline",
+        "archive-flag",
     ],
 )
 async def test_lead_rollover_crash_and_delivery_contract(
@@ -3819,12 +3858,44 @@ async def test_lead_rollover_crash_and_delivery_contract(
         LeadRollover,
     )
 
-    client = client_for("factory" if phase != "off" else "")
+    features = "factory,factory_lead_rollover_writes" if phase != "writers-off" else "factory"
+    client = client_for(features if phase != "off" else "")
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     app = client._transport.app
     factory = app.state.factory
     store = factory.conversation_store
+    placement_host = None
+    if phase not in {
+        "off",
+        "background-off",
+        "disabled",
+        "http",
+        "placement-missing",
+    }:
+        from omnigent.host.frames import HostLaunchRunnerFrame, decode_host_frame
+        from tests.server.integration.test_session_orchestration import (
+            _answer_workspace_and_launch,
+        )
+
+        placement_host = _online_host(app, monkeypatch)
+
+        def launch_then_detach(connection: Any, payload: str) -> None:
+            _answer_workspace_and_launch(connection, payload)
+            if isinstance(decode_host_frame(payload), HostLaunchRunnerFrame):
+                # The host connection moves to another replica after accepting the launch.
+                app.state.host_registry.deregister(placement_host, conn=connection)
+
+        monkeypatch.setattr(app.state.host_registry, "send_text", launch_then_detach)
+    parent = (
+        store.create_conversation(host_id=placement_host, workspace="/work/p")
+        if phase == "placement-parent"
+        else None
+    )
     old = store.create_conversation(
+        host_id=placement_host if parent is None else None,
+        workspace="/work/p",
+        kind="sub_agent" if parent else "default",
+        parent_conversation_id=parent.id if parent else None,
         project_id=project_id,
         agent_id=PROJECT_AGENT_ID,
         labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
@@ -3860,7 +3931,109 @@ async def test_lead_rollover_crash_and_delivery_contract(
         _use_role_form(client, "http")
     if phase == "background-off":
         app.state.factory_background_gate = lambda: False
-    rollover = LeadRollover(app, app.state.session_inputs)
+    rollover = LeadRollover(
+        app, app.state.session_inputs, writes_enabled=app.state.factory_rollover.writes_enabled
+    )
+    if phase in {"writers-off", "writers-paused"}:
+        # A mainline writer pauses after its live-row read and resumes only after the check.
+        from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+        read, resume = threading.Event(), threading.Event()
+        legacy = SqlAlchemyConversationStore(db_uri)
+        if phase == "writers-paused":
+            legacy.pending_input_closed = factory.pending_input_closed
+
+        def paused_enqueue() -> Any:
+            assert not legacy.get_conversation(old.id).archived
+            read.set()
+            assert resume.wait(10)
+            try:
+                return legacy.append(
+                    old.id,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id=PENDING_INPUT_RESPONSE_ID,
+                            status="in_progress",
+                            data=MessageData(
+                                role="user",
+                                content=[{"type": "input_text", "text": "Paused input"}],
+                            ),
+                        )
+                    ],
+                )[0]
+            except OmnigentError as error:
+                return error
+
+        pending_task = asyncio.create_task(asyncio.to_thread(paused_enqueue))
+        try:
+            assert await asyncio.to_thread(read.wait, 5)
+            if phase == "writers-off":
+                with recorded_statements(db_uri) as statements:
+                    await rollover.check(old, ALICE)
+                assert (
+                    factory.identities.get_identity(
+                        project_id, LEAD_IDENTITY_UUID
+                    ).active_session_id
+                    == old.id
+                )
+                assert statements == []
+            else:
+                assert not await rollover.check(old.id, ALICE)
+                active = factory.identities.get_identity(
+                    project_id, LEAD_IDENTITY_UUID
+                ).active_session_id
+                app.state.host_sharded = True
+                runner_id = f"runner-{uuid.uuid4().hex}"
+                store.set_runner_id(active, runner_id)
+                store.touch_runner_liveness([runner_id], now_epoch())
+                assert await rollover.check(old.id, ALICE)
+                assert store.get_conversation(old.id).archived
+        finally:
+            resume.set()
+            saved = await pending_task
+        if phase == "writers-paused":
+            assert isinstance(saved, OmnigentError) and saved.code == ErrorCode.CONFLICT
+            assert legacy.list_pending_inputs(old.id) == []
+        else:
+            assert legacy.list_pending_inputs(old.id) == [saved]
+            assert not legacy.get_conversation(old.id).archived
+        return
+
+    if phase == "placement-joined":
+        # A prior ready start must not win after its chosen placement becomes stale.
+        from omnigent.planes.api import RoleSessionAuthority
+
+        # Distinct host names avoid the host store's same-machine ID migration.
+        app.state.host_store.upsert_on_connect(placement_host, "source-host", ALICE)
+        other_host = _online_host(app, monkeypatch)
+        await app.state.role_sessions.create(
+            RoleSessionRequest(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                identity_id=LEAD_IDENTITY_UUID,
+                start_key=f"rollover:{LEAD_IDENTITY_UUID}:{old.id}",
+                user_id=ALICE,
+                authority=RoleSessionAuthority.capture(),
+                title="Lead",
+                fields={
+                    "agent_id": PROJECT_AGENT_ID,
+                    "host_id": other_host,
+                    "workspace": "/work/p",
+                },
+            )
+        )
+    if phase.startswith("placement-"):
+        # Preserve placement or keep the old binding; never repair the candidate in the test.
+        await rollover.check(old.id, ALICE)
+        active = factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID).active_session_id
+        if phase in {"placement-missing", "placement-joined"}:
+            assert active == old.id
+            assert not store.get_conversation(old.id).archived
+        else:
+            assert active != old.id
+            assert store.get_conversation(active).host_id == placement_host
+        return
     if phase in {"off", "background-off", "http", "disabled"}:
         with recorded_statements(db_uri) as statements:
             assert await factory.before_role_delivery(old)
@@ -3909,6 +4082,8 @@ async def test_lead_rollover_crash_and_delivery_contract(
         "unconfirmed-timeout",
         "attachment",
         "confirmed",
+        "finish-writers-off",
+        "resume-writers-on",
     }:
         from starlette.datastructures import Headers
 
@@ -3973,6 +4148,10 @@ async def test_lead_rollover_crash_and_delivery_contract(
         "swapped",
         "next-touch",
         "next-touch-http",
+        "finish-writers-off",
+        "resume-writers-on",
+        "archive-deadline",
+        "archive-flag",
         "deleted-predecessor",
         "retried-before-transfer",
     }:
@@ -3994,11 +4173,19 @@ async def test_lead_rollover_crash_and_delivery_contract(
     if phase == "two-replicas":
         await asyncio.gather(
             rollover.check(old.id, ALICE),
-            LeadRollover(app, app.state.session_inputs).check(old.id, ALICE),
+            LeadRollover(
+                app,
+                app.state.session_inputs,
+                writes_enabled=app.state.factory_rollover.writes_enabled,
+            ).check(old.id, ALICE),
         )
     elif phase not in {
         "next-touch",
         "next-touch-http",
+        "finish-writers-off",
+        "resume-writers-on",
+        "archive-deadline",
+        "archive-flag",
         "deleted-predecessor",
         "retried-before-transfer",
     }:
@@ -4006,12 +4193,8 @@ async def test_lead_rollover_crash_and_delivery_contract(
     active = factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID).active_session_id
     assert active != old.id
     assert not store.get_conversation(old.id).archived
-    assert store.get_conversation(old.id).labels.get(SUCCESSOR) == (
-        None
-        if phase
-        in {"next-touch", "next-touch-http", "deleted-predecessor", "retried-before-transfer"}
-        else active
-    )
+    # The predecessor link is deferred until the takeover has been durably accepted.
+    assert store.get_conversation(old.id).labels.get(SUCCESSOR) is None
     assert store.get_conversation(active).labels[PREDECESSOR] == old.id
     assert store.list_items(active).data == []
     assert store.list_pending_inputs(active) == []
@@ -4020,7 +4203,21 @@ async def test_lead_rollover_crash_and_delivery_contract(
     runner_id = f"runner-{uuid.uuid4().hex}"
     store.set_runner_id(active, runner_id)
     store.touch_runner_liveness([runner_id], now_epoch())
-    recovered = LeadRollover(app, app.state.session_inputs)
+    recovered = LeadRollover(
+        app, app.state.session_inputs, writes_enabled=app.state.factory_rollover.writes_enabled
+    )
+    clock = [0.0]
+    if phase in {"archive-deadline", "archive-flag"}:
+        recovered = LeadRollover(
+            app,
+            app.state.session_inputs,
+            writes_enabled=app.state.factory_rollover.writes_enabled,
+            monotonic=lambda: clock[0],
+        )
+        recovered.register_delivery()
+    if phase in {"finish-writers-off", "resume-writers-on"}:
+        # Closing activation after the CAS must still deliver the successor's handoff.
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
     if phase == "next-touch-http":
         from omnigent.planes.http_client import HttpTurnDelivery
 
@@ -4086,7 +4283,130 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     )
                 ],
             )
-    if phase in {"next-touch", "next-touch-http", "deleted-predecessor"}:
+    if phase in {"archive-deadline", "archive-flag"}:
+        # Expire after the archive row read; no late thread may execute its archive UPDATE.
+        from omnigent.db.query_context import current_query_name
+        from omnigent.factory.lead_rollover import ROLLOVER_FINISH_DEADLINE_SECONDS
+        from omnigent.factory.notifications import TurnActor
+
+        expired = []
+
+        def expire_archive(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+            if (
+                not expired
+                and (current_query_name() or "").endswith(".update_conversation")
+                and sql.startswith("SELECT")
+                and "FROM conversations" in sql
+            ):
+                expired.append(True)
+                if phase == "archive-deadline":
+                    clock[0] = ROLLOVER_FINISH_DEADLINE_SECONDS + 1
+                else:
+                    app.state.feature_flags = resolve_feature_flags(
+                        {"OMNIGENT_FEATURES": "factory"}
+                    )
+
+        notification_id = uuid.uuid4().hex
+        sa.event.listen(store._conv_engine, "after_cursor_execute", expire_archive)
+        try:
+            with recorded_statements(db_uri) as statements:
+                assert await app.state.deliver_factory_turn(
+                    store.get_conversation(active),
+                    "A ticket needs attention",
+                    actor=TurnActor(ALICE),
+                    stable_id=notification_id,
+                    automatic="ticket_update",
+                )
+        finally:
+            sa.event.remove(store._conv_engine, "after_cursor_execute", expire_archive)
+        assert expired
+        assert not store.get_conversation(old.id).archived
+        assert FINISHED not in store.get_conversation(active).labels
+        assert not any(
+            sql.startswith("UPDATE conversations") and "archived" in sql for sql in statements
+        )
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+        assert await app.state.deliver_factory_turn(
+            store.get_conversation(active),
+            "A ticket needs attention",
+            actor=TurnActor(ALICE),
+            stable_id=notification_id,
+            automatic="ticket_update",
+        )
+        assert store.get_conversation(old.id).archived
+        assert store.get_conversation(active).labels[FINISHED] == "1"
+        assert (
+            sum("active Lead" in str(item.data) for item in store.list_pending_inputs(active)) == 1
+        )
+        return
+    if phase in {"finish-writers-off", "resume-writers-on"}:
+        from starlette.datastructures import Headers
+
+        from omnigent.factory.notifications import TurnActor
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.startup_inputs import session_inputs
+        from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+        before_labels = store.get_conversation(old.id).labels
+        notification_id = uuid.uuid4().hex
+        target = store.get_conversation(active)
+        assert await app.state.deliver_factory_turn(
+            target,
+            "A ticket needs attention",
+            actor=TurnActor(ALICE),
+            stable_id=notification_id,
+            automatic="ticket_update",
+        )
+        assert not store.get_conversation(old.id).archived
+        assert store.get_conversation(old.id).labels == before_labels
+        assert store.get_item(old.id, pending.id).response_id == PENDING_INPUT_RESPONSE_ID
+        legacy = SqlAlchemyConversationStore(db_uri)
+        [later] = legacy.append(
+            old.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    status="in_progress",
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "Rollback input"}]
+                    ),
+                )
+            ],
+        )
+        assert {item.id for item in legacy.list_pending_inputs(old.id)} == {pending.id, later.id}
+        assert not store.get_conversation(old.id).archived
+        assert (
+            len(
+                [
+                    item
+                    for item in store.list_pending_inputs(active)
+                    if "active Lead" in str(item.data)
+                ]
+            )
+            == 1
+        )
+        assert FINISHED not in store.get_conversation(active).labels
+        if phase == "resume-writers-on":
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+            assert await app.state.deliver_factory_turn(
+                store.get_conversation(active),
+                "A ticket needs attention",
+                actor=TurnActor(ALICE),
+                stable_id=notification_id,
+                automatic="ticket_update",
+            )
+            assert store.get_conversation(old.id).archived
+            assert store.list_pending_inputs(old.id) == []
+            queued = store.list_pending_inputs(active)
+            assert sum(item.id == pending.id for item in queued) == 1
+            assert sum(item.id == later.id for item in queued) == 1
+            assert sum("active Lead" in str(item.data) for item in queued) == 1
+            assert await factory.before_role_delivery(store.get_conversation(active))
+            assert store.list_pending_inputs(active) == queued
+        await session_inputs(app).shutdown()
+        return
+    if phase in {"next-touch", "next-touch-http", "finish-writers-off", "deleted-predecessor"}:
         # A real notification delivery is the first touch after the CAS and service recreation.
         from omnigent.factory.notifications import TurnActor
 
@@ -4166,7 +4486,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
     elif phase == "deleted-predecessor":
         assert len(queued) == 2
         assert "A ticket needs attention" in str(queued[-1].data)
-    elif phase in {"next-touch", "next-touch-http"}:
+    elif phase in {"next-touch", "next-touch-http", "finish-writers-off"}:
         assert len(queued) == 3
         assert "A ticket needs attention" in str(queued[-1].data)
     else:

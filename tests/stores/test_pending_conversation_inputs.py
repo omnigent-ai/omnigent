@@ -325,10 +325,28 @@ def test_pending_payload_and_options_use_item_encoding_hooks(db_uri):
     opaque = _input("encoded attachment")
     opaque.data.content.append({"type": "input_file", "file_id": source_file})
     [pending] = restarted.append(session.id, [opaque])
-    assert restarted.transfer_pending_inputs(session.id, target.id, close_only=True)
-    assert restarted.transfer_pending_inputs(
-        session.id, target.id, file_id_map={source_file: copied_file}
-    )
+    from tests._helpers.statements import recorded_statements
+
+    with recorded_statements(engines=[restarted._conv_engine]) as statements:
+        assert restarted.transfer_pending_inputs(session.id, target.id, close_only=True)
+        assert restarted.transfer_pending_inputs(
+            session.id, target.id, file_id_map={source_file: copied_file}
+        )
+    label_reads = [
+        sql.replace('"', "").replace("`", "")
+        for sql in statements
+        if sql.startswith("SELECT") and "conversation_labels" in sql
+    ]
+    projections = [
+        sql
+        for sql in label_reads
+        if sql.startswith("SELECT conversation_labels.key, conversation_labels.value")
+    ]
+    assert len(projections) == 4
+    assert all(".key IN (" in sql for sql in projections)
+    # MySQL's label upsert also makes at most three single-key primary-key reads.
+    assert len(label_reads) <= 7
+    assert all(sql in projections or ".key =" in sql for sql in label_reads)
     [moved] = EncodedStore(db_uri).list_pending_inputs(target.id)
     assert moved.id == pending.id
     assert moved.data.content == [

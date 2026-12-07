@@ -468,6 +468,7 @@ from omnigent.stores.conversation_store import (
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    PROJECT_IDENTITY_ROLLOVER_PREFIX,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
@@ -13455,6 +13456,13 @@ async def _create_session_from_existing_agent(
             elif identity.active_session_id != continuation.id:
                 raise OmnigentError(
                     "Role continuation source is no longer active", code=ErrorCode.CONFLICT
+                )
+            elif continuation.labels.get(
+                PROJECT_IDENTITY_ROLLOVER_PREFIX + "predecessor"
+            ) and not continuation.labels.get(PROJECT_IDENTITY_ROLLOVER_PREFIX + "finished"):
+                raise OmnigentError(
+                    "The role handoff is still pending; retry /clear after it finishes",
+                    code=ErrorCode.CONFLICT,
                 )
     # Set when another start of the same identity bound its session first.
     taken_by: str | None = None

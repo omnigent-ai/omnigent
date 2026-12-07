@@ -11919,8 +11919,8 @@ def _reject_server_reserved_label_seed(
 
     :param labels: The client-supplied label mapping, or ``None``.
     :param at_creation: Whether a session is being created, when a continuation
-        may carry its predecessor's browser-tool label and copied loop labels
-        are discarded.
+        may carry its predecessor's browser-tool label. Copied loop and rollover
+        labels are discarded.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
@@ -11977,7 +11977,15 @@ def _reject_server_reserved_label_seed(
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     )
 
-    if any(key.lower().startswith(PROJECT_IDENTITY_ROLLOVER_PREFIX) for key in labels) or any(
+    for key in list(labels):
+        if key.lower().startswith(PROJECT_IDENTITY_ROLLOVER_PREFIX):
+            if not at_creation:
+                raise OmnigentError(
+                    "Rollover labels are server-owned", code=ErrorCode.INVALID_INPUT
+                )
+            # Native continuations copy the predecessor's lifecycle metadata.
+            del labels[key]
+    if any(
         key in labels
         for key in (
             PROJECT_IDENTITY_LABEL_KEY,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
@@ -119,6 +120,7 @@ PREDECESSOR = ROLLOVER_PREFIX + "predecessor"
 SUCCESSOR = ROLLOVER_PREFIX + "successor"
 FINISHED = ROLLOVER_PREFIX + "finished"
 RESERVATION_SECONDS = 120
+ROLLOVER_FINISH_DEADLINE_SECONDS = 60
 # Leave space in the durable input queue for the take-over, overflow notice and new work.
 LATE_ITEMS = 30
 
@@ -134,9 +136,18 @@ class RolloverInputs(Protocol):
 class LeadRollover:
     """Replace an idle Lead only on the process that owns session lifecycle writes."""
 
-    def __init__(self, app: Any, inputs: RolloverInputs | None) -> None:
+    def __init__(
+        self,
+        app: Any,
+        inputs: RolloverInputs | None,
+        *,
+        writes_enabled: Callable[[], bool] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.app = app
         self.inputs = inputs
+        self.writes_enabled = writes_enabled or (lambda: False)
+        self._monotonic = monotonic
         self.factory: FactoryRuntime = app.state.factory
         self._tasks: dict[tuple[int, str], asyncio.Task[None]] = {}
         self._stop: Callable[[], None] | None = None
@@ -194,6 +205,10 @@ class LeadRollover:
         def ended(event: SessionTurnEnd) -> None:
             if not self.factory.enabled_for(event.owner_id):
                 return
+            if not self.writes_enabled() and not any(
+                key.startswith(ROLLOVER_PREFIX) for key in event.conversation.labels
+            ):
+                return
             key = (current_workspace_id(), event.conversation.id)
 
             def schedule() -> None:
@@ -223,13 +238,13 @@ class LeadRollover:
         # Retry transient delivery failures without holding a turn-end worker thread.
         for _ in range(120):
             try:
-                if await self.check(event.conversation.id, event.owner_id):
+                if await self.check(event.conversation, event.owner_id):
                     return
             except Exception:
                 logging.getLogger(__name__).exception("Factory Lead rollover will retry")
             await asyncio.sleep(30)
 
-    async def check(self, session_id: str, owner_id: str | None) -> bool:
+    async def check(self, session_id: str | Conversation, owner_id: str | None) -> bool:
         """Check one turn end; false asks the local worker to retry later.
 
         Every write is idempotent or fenced by the old session's reservation. A
@@ -260,8 +275,19 @@ class LeadRollover:
         store = factory.conversation_store
         if store is None:
             return True
+        if isinstance(session_id, Conversation):
+            snapshot = session_id
+            session_id = snapshot.id
+            if not self.writes_enabled() and not any(
+                key.startswith(ROLLOVER_PREFIX) for key in snapshot.labels
+            ):
+                return True
         old = await asyncio.to_thread(store.get_conversation, session_id)
         if old is None or old.project_id is None:
+            return True
+        if not self.writes_enabled() and not any(
+            key.startswith(ROLLOVER_PREFIX) for key in old.labels
+        ):
             return True
         project = await asyncio.to_thread(factory.project, old.project_id)
         if project is None or project.user_id != owner_id:
@@ -296,6 +322,9 @@ class LeadRollover:
                 )
                 if active is not None and active.labels.get(PREDECESSOR) == old.id:
                     return await self._finish(project, old, active.id)
+            return True
+        # The deployment gate stops new swaps, never completion after the active claim moved.
+        if not self.writes_enabled():
             return True
         if old.archived:
             return True
@@ -343,6 +372,32 @@ class LeadRollover:
             for field in ("agent_id", "workspace", "git"):
                 if field not in fields and field in project.config:
                     fields[field] = project.config[field]
+            inherited_placement = "host_id" not in fields
+            if inherited_placement:
+                from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
+
+                placement = await asyncio.to_thread(
+                    routing_host_session,
+                    old,
+                    store,
+                    max_ancestor_reads=16,
+                    label_keys=ROUTING_LABEL_KEYS,
+                )
+                host_id = placement.host_id if placement else None
+                if host_id is None and old.runner_id:
+                    try:
+                        hosts = await asyncio.to_thread(store.get_runner_host_ids, old.runner_id)
+                    except ValueError:
+                        hosts = []
+                    host_id = hosts[0] if len(hosts) == 1 else None
+                fields["host_id"] = host_id
+                if "workspace" not in fields:
+                    fields["workspace"] = old.workspace or (
+                        placement.workspace if placement else None
+                    )
+            if not fields.get("host_id"):
+                _record_skip("placement")
+                return True
             request = RoleSessionRequest(
                 workspace_id=current_workspace_id(),
                 project_id=project.id,
@@ -368,8 +423,31 @@ class LeadRollover:
                 if not ready.joined:
                     await self.app.state.role_sessions.discard(ready.session_id)
                 return True
+            candidate = await asyncio.to_thread(
+                store.get_conversation, ready.session_id, label_keys=()
+            )
+            if (
+                not self.writes_enabled()
+                or candidate is None
+                or candidate.host_id != fields["host_id"]
+                or (
+                    fields.get("workspace") is not None
+                    and candidate.workspace != fields["workspace"]
+                )
+            ):
+                if not ready.joined:
+                    await self.app.state.role_sessions.discard(ready.session_id)
+                return True
             current_old = await asyncio.to_thread(store.get_conversation, old.id)
             if current_old is None or current_old.archived:
+                return True
+            if inherited_placement and (
+                current_old.host_id != old.host_id
+                or current_old.runner_id != old.runner_id
+                or current_old.workspace != old.workspace
+            ):
+                if not ready.joined:
+                    await self.app.state.role_sessions.discard(ready.session_id)
                 return True
             if not _idle(current_old):
                 return False
@@ -436,8 +514,6 @@ class LeadRollover:
                 state = _claim_state(old.labels.get(RESERVATION)) if old is not None else None
                 if old is not None and state is None:
                     return False
-            if old is not None:
-                await asyncio.to_thread(store.set_labels, old_id, {SUCCESSOR: successor_id})
         context = Request({"type": "http", "app": self.app, "headers": []})
 
         async def deliver(key: str, text: str, actor: str | None = None) -> bool:
@@ -464,22 +540,43 @@ class LeadRollover:
             # An owner may delete the predecessor; the board still supplies a safe handoff.
             await asyncio.to_thread(store.set_labels, successor_id, {FINISHED: "1"})
             return True
-        if not await asyncio.to_thread(
-            store.transfer_pending_inputs, old_id, successor_id, close_only=True
-        ):
-            return False
-        inputs = self.inputs
-        file_ids = await self._copy_pending_files(old_id, successor_id)
-        if not await asyncio.to_thread(
-            store.transfer_pending_inputs, old_id, successor_id, file_id_map=file_ids
-        ):
-            if inputs is not None:
-                await inputs.resume_receipt_watches(old_id)
-            return False
-        if not old.archived:
-            await self.app.state.session_archive(context, project.user_id, old_id)
-        if inputs is not None:
-            await inputs.deliver_pending(self.app, successor_id)
+        from omnigent.util.session_lifecycle import SessionArchiveDeferred, session_archive_guard
+
+        deadline = self._monotonic() + ROLLOVER_FINISH_DEADLINE_SECONDS
+
+        def archive_allowed() -> bool:
+            return self.writes_enabled() and self._monotonic() < deadline
+
+        try:
+            async with asyncio.timeout(ROLLOVER_FINISH_DEADLINE_SECONDS):
+                # During rollback only the successor's handoff is safe with unfenced writers.
+                # Keep the predecessor live until the deployment gate permits its final transfer.
+                if not archive_allowed():
+                    return True
+                await asyncio.to_thread(store.set_labels, old_id, {SUCCESSOR: successor_id})
+                if not archive_allowed():
+                    return True
+                if not await asyncio.to_thread(
+                    store.transfer_pending_inputs, old_id, successor_id, close_only=True
+                ):
+                    return False
+                inputs = self.inputs
+                file_ids = await self._copy_pending_files(old_id, successor_id)
+                if not await asyncio.to_thread(
+                    store.transfer_pending_inputs, old_id, successor_id, file_id_map=file_ids
+                ):
+                    if inputs is not None:
+                        await inputs.resume_receipt_watches(old_id)
+                    return False
+                if not archive_allowed():
+                    return True
+                if not old.archived:
+                    with session_archive_guard(old_id, archive_allowed):
+                        await self.app.state.session_archive(context, project.user_id, old_id)
+                if inputs is not None:
+                    await inputs.deliver_pending(self.app, successor_id)
+        except (TimeoutError, SessionArchiveDeferred):
+            return True
         page = await asyncio.to_thread(
             store.list_items, old.id, limit=LATE_ITEMS, order="desc", type="message"
         )
@@ -501,7 +598,10 @@ class LeadRollover:
                 or item.data.role != "user"
             ):
                 continue
-            text = fenced_data(
+            text = (
+                "This request may already have been handled. Check existing results "
+                "before repeating side effects.\n"
+            ) + fenced_data(
                 "LATE_INPUT",
                 f"old Lead {old.id}, input {item.id}",
                 json.dumps(item.data.content, ensure_ascii=False),

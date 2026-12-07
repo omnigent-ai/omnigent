@@ -3217,7 +3217,14 @@ def create_app(
     if app.state.factory is not None and plane != "project":
         conversation_store.pending_input_closed = app.state.factory.pending_input_closed
     app.state.factory_rollover = (
-        LeadRollover(app, factory_inputs)
+        LeadRollover(
+            app,
+            factory_inputs,
+            writes_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_LEAD_ROLLOVER_WRITES),
+                "factory_lead_rollover_writes",
+            ),
+        )
         if app.state.factory is not None and plane != "project"
         else None
     )

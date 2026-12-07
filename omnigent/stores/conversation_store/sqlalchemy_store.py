@@ -3344,8 +3344,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             if source is None or target is None or target.archived:
                 return False
             prefix = PROJECT_IDENTITY_ROLLOVER_PREFIX
-            source_labels = _fetch_labels(session, conversation_id)
-            target_labels = _fetch_labels(session, successor_id)
+            source_labels = _fetch_labels(
+                session,
+                conversation_id,
+                keys=(PROJECT_IDENTITY_LABEL_KEY, prefix + "successor"),
+            )
+            target_labels = _fetch_labels(
+                session,
+                successor_id,
+                keys=(PROJECT_IDENTITY_LABEL_KEY, prefix + "predecessor", STARTUP_LABEL),
+            )
             if (
                 source_labels.get(prefix + "successor") != successor_id
                 or target_labels.get(prefix + "predecessor") != conversation_id
@@ -5466,6 +5474,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                         _write_session_recovery(
                             ap_sess, conversation_id, replace(recovery, phase="stopped")
                         )
+                if archived:
+                    from omnigent.util.session_lifecycle import require_archive_allowed
+
+                    require_archive_allowed(conversation_id)
                 row.archived = archived
                 ap_changed = True
             if label_updates:
