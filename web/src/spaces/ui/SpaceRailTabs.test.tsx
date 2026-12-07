@@ -1344,6 +1344,8 @@ describe("the space beside New session", () => {
       queryClient,
     });
     expect(await screen.findByText("shows Board")).toBeInTheDocument();
+    // The opening screen is up while the space's frame is still on its way.
+    beginSpaceOpening("1", "Board");
 
     vi.mocked(getSpace).mockRejectedValue(new ApiError("Service unavailable", 503, null));
     await act(async () => {
@@ -1355,12 +1357,15 @@ describe("the space beside New session", () => {
     });
     expect(queryClient.getQueryState(spaceKey("1"))?.status).toBe("error");
     expect(screen.getByText("shows Board")).toBeInTheDocument();
+    // A transient failure keeps the opening screen where it is.
+    expect(useSpaceRailRequest.getState().opening).not.toBeNull();
 
     vi.mocked(getSpace).mockRejectedValue(new ApiError("Not found", 404, null));
     await act(async () => {
       await queryClient.refetchQueries();
     });
     await waitFor(() => expect(screen.queryByText("shows Board")).toBeNull());
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
   });
 
   it("gives way to an opening screen when the session never shows the space", async () => {
@@ -1369,26 +1374,6 @@ describe("the space beside New session", () => {
     beginSpaceOpening(BOARD.id, "Board");
     renderWithSpaces(<Rail conversationId="conv_1" onShow={() => false} />, {
       path: `/c/conv_1?space=${BOARD.id}`,
-    });
-    await waitFor(() => expect(useSpaceRailRequest.getState().opening).toBeNull());
-  });
-
-  it("gives way to a space's notice when its poll finds it gone, while it opens", async () => {
-    vi.mocked(getSpace).mockResolvedValue(BOARD);
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false, retryDelay: 0 } },
-    });
-    renderWithSpaces(<SpaceNewSessionPanel active />, {
-      path: "/?space_start=1&space=1",
-      queryClient,
-    });
-    expect(await screen.findByText("shows Board")).toBeInTheDocument();
-    // The screen is up while the space's frame is still on its way.
-    beginSpaceOpening("1", "Board");
-
-    vi.mocked(getSpace).mockRejectedValue(new ApiError("Not found", 404, null));
-    await act(async () => {
-      await queryClient.refetchQueries();
     });
     await waitFor(() => expect(useSpaceRailRequest.getState().opening).toBeNull());
   });
