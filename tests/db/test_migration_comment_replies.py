@@ -5,11 +5,17 @@ from pathlib import Path
 import pytest
 import sqlalchemy as sa
 from alembic import command
+from alembic.runtime.migration import HeadMaintainer
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.db.db_models import SqlComment, SqlCommentReply
 from omnigent.db.envelope import EnvelopedText, seal_text
-from omnigent.db.utils import _build_alembic_config
+from omnigent.db.utils import (
+    _build_alembic_config,
+    _get_current_db_revision,
+    get_or_create_engine,
+)
+from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _PREVIOUS = "2f989bb985f7"
 
@@ -158,3 +164,85 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
                 assert connection.execute(restored).one()._asdict() == legacy
     finally:
         engine.dispose()
+
+
+_REVISION = "4d8e2b7f1a63"
+_REPLY_OBJECTS = (
+    ("comment_replies", "ix_comment_replies_thread"),
+    ("comment_replies", "ix_comment_replies_author"),
+    ("comments", "ix_comments_last_reply_author"),
+)
+
+
+def _reply_schema_present(engine: sa.Engine) -> bool:
+    """Whether every object this revision owns exists; asserts none is left half-done."""
+    inspector = sa.inspect(engine)
+    columns = {column["name"] for column in inspector.get_columns("comments")}
+    summary = {
+        "reply_count",
+        "last_reply_author_kind",
+        "last_reply_created_by",
+        "last_reply_created_at",
+    }
+    found = [summary <= columns, inspector.has_table("comment_replies")] + [
+        inspector.has_table(table) and inspector.has_index(table, name)
+        for table, name in _REPLY_OBJECTS
+    ]
+    assert len(set(found)) == 1, found
+    assert summary <= columns or not summary & columns
+    return found[0]
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_retry_after_failed_version_stamp(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, direction: str
+) -> None:
+    engine = get_or_create_engine(db_uri)
+    upgrading = direction == "upgrade"
+    start, target = (_PREVIOUS, _REVISION) if upgrading else (_REVISION, _PREVIOUS)
+    try:
+        _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
+        comments = sa.Table("comments", sa.MetaData(), autoload_with=engine)
+        legacy = {
+            "workspace_id": 0,
+            "conversation_id": b"c" * 16,
+            "id": b"p" * 16,
+            "path": "file.py",
+            "start_index": 0,
+            "end_index": 1,
+            "body": b"Keep this question",
+            "status": 1,
+            "created_at": 1,
+            "updated_at": 1_000_000,
+        }
+        with engine.begin() as connection:
+            connection.execute(comments.insert().values(**legacy))
+        _migrate_on_one_connection(engine, start)
+
+        def fail_stamp(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("version stamp interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(HeadMaintainer, "update_to_step", fail_stamp)
+            with pytest.raises(RuntimeError, match="version stamp interrupted"):
+                _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+        assert _get_current_db_revision(engine) == start
+        _reply_schema_present(engine)
+        _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+        assert _get_current_db_revision(engine) == target
+        assert _reply_schema_present(engine) is upgrading
+
+        # Model committed schema changes whose version stamp was not saved.
+        with engine.begin() as connection:
+            connection.execute(
+                sa.text("UPDATE alembic_version SET version_num = :start"), {"start": start}
+            )
+        _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+        assert _get_current_db_revision(engine) == target
+        assert _reply_schema_present(engine) is upgrading
+        restored = sa.Table("comments", sa.MetaData(), autoload_with=engine)
+        with engine.connect() as connection:
+            row = connection.execute(sa.select(*(restored.c[name] for name in legacy))).one()
+        assert row._asdict() == legacy
+    finally:
+        _migrate_on_one_connection(engine, "head")

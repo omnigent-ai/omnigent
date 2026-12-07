@@ -17,6 +17,7 @@ on this existing table defaults to zero for legacy writers and rows.
 The primary-key prefix supports thread/conversation cleanup; the thread index
 supports (created_at, id) pagination. Author indexes on replies and on comment
 summaries bound identity remapping. SQLite/D1 CHECKs enforce types and bounds.
+Each direction inspects every object, so committed but unstamped DDL can be retried.
 """
 
 import sqlalchemy as sa
@@ -34,6 +35,39 @@ depends_on: tuple[str, ...] | None = None
 def _binary(length: int) -> sa.types.TypeEngine[bytes]:
     """Stored type of the model's ``EnvelopedText``, frozen for this revision."""
     return sa.LargeBinary().with_variant(VARBINARY(length), "mysql")
+
+
+_INDEXES = (
+    (
+        "comment_replies",
+        "ix_comment_replies_thread",
+        ["workspace_id", "conversation_id", "comment_id", "created_at", "id"],
+    ),
+    (
+        "comment_replies",
+        "ix_comment_replies_author",
+        ["workspace_id", "created_by", "conversation_id", "comment_id", "id"],
+    ),
+    (
+        "comments",
+        "ix_comments_last_reply_author",
+        ["workspace_id", "last_reply_created_by", "conversation_id", "id"],
+    ),
+)
+# Summary column -> (CHECK name, SQLite/D1 only) pairs, in creation order.
+_SUMMARY_CHECKS = {
+    "reply_count": (
+        ("ck_comments_reply_count", False),
+        ("ck_comments_reply_count_integer", True),
+    ),
+    "last_reply_author_kind": (("ck_comments_last_reply_author_kind", False),),
+    "last_reply_created_by": (("ck_comments_last_reply_created_by_bytes", True),),
+    "last_reply_created_at": (("ck_comments_last_reply_created_at_integer", True),),
+}
+
+
+def _comment_columns() -> set[str]:
+    return {column["name"] for column in sa.inspect(op.get_bind()).get_columns("comments")}
 
 
 def upgrade() -> None:
@@ -65,14 +99,10 @@ def upgrade() -> None:
                 name="ck_comments_last_reply_created_at_integer",
             )
         )
-    op.add_column(
-        "comments",
+    summary_columns = [
         sa.Column(
             "reply_count", sa.SmallInteger(), *count_checks, nullable=False, server_default="0"
         ),
-    )
-    op.add_column(
-        "comments",
         sa.Column(
             "last_reply_author_kind",
             sa.SmallInteger(),
@@ -82,15 +112,13 @@ def upgrade() -> None:
             ),
             nullable=True,
         ),
-    )
-    op.add_column(
-        "comments",
         sa.Column("last_reply_created_by", sa.String(128), *identity_checks, nullable=True),
-    )
-    op.add_column(
-        "comments",
         sa.Column("last_reply_created_at", sa.BigInteger(), *timestamp_checks, nullable=True),
-    )
+    ]
+    present = _comment_columns()
+    for column in summary_columns:
+        if column.name not in present:
+            op.add_column("comments", column)
     constraints = [
         sa.CheckConstraint("author_kind IN (1, 2)", name="ck_comment_replies_author_kind")
     ]
@@ -126,6 +154,14 @@ def upgrade() -> None:
                 ),
             ]
         )
+    if not sa.inspect(op.get_bind()).has_table("comment_replies"):
+        _create_replies_table(constraints)
+    for table, name, columns in _INDEXES:
+        if not sa.inspect(op.get_bind()).has_index(table, name):
+            op.create_index(name, table, columns)
+
+
+def _create_replies_table(constraints: list[sa.CheckConstraint]) -> None:
     op.create_table(
         "comment_replies",
         sa.Column("workspace_id", sa.BigInteger(), nullable=False),
@@ -139,48 +175,31 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("workspace_id", "conversation_id", "comment_id", "id"),
         *constraints,
     )
-    op.create_index(
-        "ix_comment_replies_thread",
-        "comment_replies",
-        ["workspace_id", "conversation_id", "comment_id", "created_at", "id"],
-    )
-    op.create_index(
-        "ix_comment_replies_author",
-        "comment_replies",
-        ["workspace_id", "created_by", "conversation_id", "comment_id", "id"],
-    )
-    op.create_index(
-        "ix_comments_last_reply_author",
-        "comments",
-        ["workspace_id", "last_reply_created_by", "conversation_id", "id"],
-    )
 
 
 def downgrade() -> None:
-    """Drop replies after all reply writers have stopped."""
-    op.drop_index("ix_comments_last_reply_author", table_name="comments")
-    op.drop_index("ix_comment_replies_author", table_name="comment_replies")
-    op.drop_index("ix_comment_replies_thread", table_name="comment_replies")
-    op.drop_table("comment_replies")
+    """Drop replies after all reply writers have stopped; each step skips absent objects."""
+    bind = op.get_bind()
+    sqlite_family = bind.dialect.name in ("sqlite", "cloudflare_d1")
+    if bind.dialect.name == "sqlite" and not getattr(
+        bind.connection.driver_connection, "in_transaction", False
+    ):
+        # Keep every drop, the batch table rebuild and the version stamp in one transaction.
+        bind.exec_driver_sql("BEGIN")
+    for table, name, _columns in reversed(_INDEXES):
+        inspector = sa.inspect(bind)
+        if inspector.has_table(table) and inspector.has_index(table, name):
+            op.drop_index(name, table_name=table)
+    if sa.inspect(bind).has_table("comment_replies"):
+        op.drop_table("comment_replies")
+    present = _comment_columns()
+    dropped = [name for name in _SUMMARY_CHECKS if name in present]
+    if not dropped:
+        return
     with op.batch_alter_table("comments") as batch:
-        for name in (
-            "ck_comments_reply_count",
-            "ck_comments_last_reply_author_kind",
-            *(
-                [
-                    "ck_comments_reply_count_integer",
-                    "ck_comments_last_reply_created_by_bytes",
-                    "ck_comments_last_reply_created_at_integer",
-                ]
-                if op.get_bind().dialect.name in ("sqlite", "cloudflare_d1")
-                else []
-            ),
-        ):
-            batch.drop_constraint(name, type_="check")
-        for name in (
-            "last_reply_created_at",
-            "last_reply_created_by",
-            "last_reply_author_kind",
-            "reply_count",
-        ):
-            batch.drop_column(name)
+        for column in dropped:
+            for check, sqlite_only in _SUMMARY_CHECKS[column]:
+                if sqlite_family or not sqlite_only:
+                    batch.drop_constraint(check, type_="check")
+        for column in reversed(dropped):
+            batch.drop_column(column)
