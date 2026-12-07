@@ -11,7 +11,8 @@ descriptions and comments, with recoverable drafts and authenticated previews.
 - `media-editors`: Creation, description edits and comments accept picked, pasted
   or dropped images and supported videos. Uploads use the existing Factory file
   routes and size caps. Uploaded references live in the existing text drafts;
-  pending and failed selections remain retryable across panel navigation.
+  pending selections can be cancelled and failed selections retried or removed
+  across panel navigation. Cancelled late responses never insert a draft link.
 - `authenticated-previews`: Ticket Markdown and draft previews resolve only this
   project's Factory files. Metadata and content reads retain project permissions;
   image decoding uses the existing safe image loader and video uses controls.
@@ -23,9 +24,11 @@ descriptions and comments, with recoverable drafts and authenticated previews.
 
 ## How to get to it (user POV)
 
-Open a Factory project as an Editor and choose New ticket. Add a title, description
+Open a Factory project as an Editor and choose New ticket from the header or an
+empty stage lane. Add a title, description
 and media, then Create ticket. On an existing ticket choose Edit description or
 use the comment composer. Viewers can read existing media but cannot upload.
+Videos also open from the project's Files view using its existing file viewer.
 
 ## Driving it with the repro environment
 

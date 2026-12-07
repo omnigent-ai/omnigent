@@ -20,6 +20,10 @@ import { FactoryTicketMedia } from "./FactoryTicketMedia";
 import { refreshProjectFileLists } from "./ProjectFiles";
 
 type UpdateText = (update: (current: string) => string) => void;
+interface MediaSelection {
+  file: File;
+  controller: AbortController;
+}
 
 /** Pending/failed selections survive panel navigation in the same query client and identity. */
 export function useFactoryTicketMedia(
@@ -37,11 +41,21 @@ export function useFactoryTicketMedia(
     scope: { id: JSON.stringify(mutationKey) },
     gcTime: Infinity,
     retry: false,
-    mutationFn: (file: File) => uploadProjectFile(projectId, file, "", ticketId ?? undefined),
-    onSuccess: (file) => {
-      updateText((current) =>
-        appendTicketMedia(current, ticketMediaMarkdown(file.filename, file.url)),
+    mutationFn: (selection: MediaSelection) => {
+      selection.controller.signal.throwIfAborted();
+      return uploadProjectFile(
+        projectId,
+        selection.file,
+        "",
+        ticketId ?? undefined,
+        selection.controller.signal,
       );
+    },
+    onSuccess: (file, selection) => {
+      if (!selection.controller.signal.aborted)
+        updateText((current) =>
+          appendTicketMedia(current, ticketMediaMarkdown(file.filename, file.url)),
+        );
       void refreshProjectFileLists(client, projectId);
       if (ticketId)
         void client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
@@ -55,10 +69,11 @@ export function useFactoryTicketMedia(
       }),
   });
   const entries = useMutationState({
-    filters: { mutationKey, exact: true },
+    filters: { mutationKey, exact: true, predicate: (mutation) => !!mutation.state.variables },
     select: (mutation) => ({
       mutation,
-      file: mutation.state.variables as File,
+      selection: mutation.state.variables as MediaSelection,
+      file: (mutation.state.variables as MediaSelection).file,
       status: mutation.state.status,
       error: mutation.state.error,
     }),
@@ -67,8 +82,12 @@ export function useFactoryTicketMedia(
     (entry) => entry.status === "pending" || entry.status === "error",
   );
   const [error, setError] = useState<string | null>(null);
-  const remove = (entry: (typeof entries)[number]) =>
+  const remove = (entry: (typeof entries)[number]) => {
+    entry.selection.controller.abort();
     client.getMutationCache().remove(entry.mutation);
+    void client.getMutationCache().runNext(entry.mutation);
+  };
+  const attach = (file: File) => upload.mutate({ file, controller: new AbortController() });
   return {
     entries: outstanding,
     error,
@@ -86,14 +105,14 @@ export function useFactoryTicketMedia(
         .some((entry) => ["pending", "error"].includes(entry.state.status)),
     retry: (entry: (typeof entries)[number]) => {
       remove(entry);
-      upload.mutate(entry.file);
+      attach(entry.file);
     },
     attach: (files: File[]) => {
       setError(null);
       for (const file of files) {
         const problem = ticketMediaError(file);
         if (problem) setError(problem);
-        else upload.mutate(file);
+        else attach(file);
       }
     },
   };
@@ -179,27 +198,19 @@ export function FactoryTicketMediaEditor({
             {entry.status === "pending" ? "Uploading…" : writeErrorMessage(entry.error)}
           </span>
           {entry.status === "error" && (
-            <>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={disabled}
-                onClick={() => media.retry(entry)}
-              >
-                Retry upload
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={disabled}
-                onClick={() => media.remove(entry)}
-              >
-                Remove
-              </Button>
-            </>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={disabled}
+              onClick={() => media.retry(entry)}
+            >
+              Retry upload
+            </Button>
           )}
+          <Button type="button" variant="ghost" size="sm" onClick={() => media.remove(entry)}>
+            Remove
+          </Button>
         </div>
       ))}
       {references.length > 0 && (

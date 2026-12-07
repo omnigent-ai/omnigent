@@ -241,6 +241,7 @@ function serve({
             : undefined;
       recorded.push({ method, path: `${url.pathname}${url.search}`, body });
       const [status, reply] = await answer(method, url, body);
+      if (reply instanceof Response) return reply;
       return new Response(JSON.stringify(reply), {
         status,
         headers: { "Content-Type": "application/json" },
@@ -5882,6 +5883,8 @@ describe("Factory ticket inline media", () => {
   it.each(["create", "description", "comment"] as const)(
     "retains %s media through upload/save failures and panel navigation",
     async (surface) => {
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ticket-media");
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
       const fileId = "11111111222222223333333344444444";
       const contentUrl = `/v1/projects/${PROJECT_ID}/files/${fileId}/content`;
       const markdown = `![clip.mp4](${contentUrl})`;
@@ -5901,7 +5904,18 @@ describe("Factory ticket inline media", () => {
             });
           }
           if (method === "GET" && path.endsWith(`/files/${fileId}`))
-            return [404, { error: { code: "not_found", message: "Preview unavailable" } }];
+            return [
+              200,
+              {
+                id: fileId,
+                filename: "clip.mp4",
+                url: contentUrl,
+                content_type: "video/mp4",
+                bytes: 4,
+              },
+            ];
+          if (method === "GET" && path === contentUrl)
+            return [200, new Response("clip", { headers: { "Content-Type": "video/mp4" } })];
           if (
             refuseSave &&
             ((surface === "create" && method === "POST" && path.endsWith("/tickets")) ||
@@ -5971,7 +5985,9 @@ describe("Factory ticket inline media", () => {
             r.method === "POST" && (r.path.endsWith("/files") || r.path.endsWith("/attachments")),
         ),
       ).toHaveLength(2);
-      await within(panel).findByText("Attachment unavailable: clip.mp4");
+      const video = await within(panel).findByLabelText("clip.mp4", { selector: "video" });
+      expect(video).toHaveAttribute("src", "blob:ticket-media");
+      expect(video).toHaveAttribute("controls");
       const metadataReads = () => recorded.filter((r) => r.path.endsWith(`/files/${fileId}`));
       const beforeTyping = metadataReads().length;
       fireEvent.change(textbox, { target: { value: "Keep this context " } });
@@ -5980,6 +5996,48 @@ describe("Factory ticket inline media", () => {
       expect(textbox).toHaveValue("Keep this context \n\n\n");
       await act(async () => {});
       expect(metadataReads()).toHaveLength(beforeTyping);
+      const form = textbox.closest("form")!;
+      const attachInput = within(form).getByLabelText("Attach images or videos");
+      fireEvent.change(attachInput, {
+        target: {
+          files: [
+            new File(["slow"], "slow.mp4", { type: "video/mp4" }),
+            new File(["skip"], "skip.mp4", { type: "video/mp4" }),
+            new File(["next"], "next.mp4", { type: "video/mp4" }),
+          ],
+        },
+      });
+      await waitFor(() => expect(attempts).toBe(3));
+      const slowCompletion = finishUpload;
+      const slowRequest = vi
+        .mocked(fetch)
+        .mock.calls.find(
+          ([, init]) =>
+            init?.body instanceof FormData && (init.body.get("file") as File)?.name === "slow.mp4",
+        );
+      const removeSelection = (name: string) =>
+        fireEvent.click(
+          within(within(form).getByText(new RegExp(`^${name} ·`)).parentElement!).getByRole(
+            "button",
+            { name: "Remove" },
+          ),
+        );
+      removeSelection("skip.mp4");
+      removeSelection("slow.mp4");
+      expect(slowRequest?.[1]?.signal?.aborted).toBe(true);
+      await waitFor(() => expect(attempts).toBe(4));
+      const nextCompletion = finishUpload;
+      expect(
+        vi
+          .mocked(fetch)
+          .mock.calls.some(
+            ([, init]) =>
+              init?.body instanceof FormData &&
+              (init.body.get("file") as File)?.name === "skip.mp4",
+          ),
+      ).toBe(false);
+      removeSelection("next.mp4");
+      await waitFor(() => expect(within(form).getByRole("button", { name: submit })).toBeEnabled());
       fireEvent.click(within(textbox.closest("form")!).getByRole("button", { name: submit }));
       await within(panel).findByText(/Save interrupted/);
       expect(textbox).toHaveValue("Keep this context \n\n\n");
@@ -5994,7 +6052,7 @@ describe("Factory ticket inline media", () => {
             (r) =>
               r.method === "POST" && (r.path.endsWith("/files") || r.path.endsWith("/attachments")),
           ),
-        ).toHaveLength(2),
+        ).toHaveLength(4),
       );
       const sent = () =>
         recorded.filter(
@@ -6004,10 +6062,32 @@ describe("Factory ticket inline media", () => {
         );
       await waitFor(() => expect(sent()).toHaveLength(2));
       expect(JSON.stringify(sent().at(-1)?.body)).toContain(markdown);
+      await act(async () => {
+        const late = [
+          201,
+          {
+            id: "55555555666666667777777788888888",
+            filename: "removed.mp4",
+            url: contentUrl.replace(fileId, "55555555666666667777777788888888"),
+            content_type: "video/mp4",
+          },
+        ] satisfies Reply;
+        slowCompletion(late);
+        nextCompletion(late);
+      });
+      expect(within(panel).queryByRole("button", { name: "Remove removed.mp4" })).toBeNull();
+      expect(JSON.stringify(sent().at(-1)?.body)).not.toContain("removed.mp4");
+      if (surface !== "description") {
+        if (surface === "create")
+          fireEvent.click(screen.getByRole("button", { name: "New ticket" }));
+        expect(await screen.findByRole("textbox", { name: label })).toHaveValue("");
+      }
     },
   );
 
   it("keeps inline media in its Markdown list, quote and reference-link document", async () => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ticket-image");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
     const fileId = "11111111222222223333333344444444";
     const media = `![inline](/v1/projects/${PROJECT_ID}/files/${fileId}/content)`;
     const description = `- Before ${media} after [guide][reference]\n\n> Quoted ${media} ending\n\n[reference]: https://example.test/guide`;
@@ -6018,7 +6098,18 @@ describe("Factory ticket inline media", () => {
         if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`)
           return [200, ticket({ description })];
         if (path.endsWith(`/files/${fileId}`))
-          return [404, { error: { code: "not_found", message: "Preview unavailable" } }];
+          return [
+            200,
+            {
+              id: fileId,
+              filename: "inline.png",
+              url: `/v1/projects/${PROJECT_ID}/files/${fileId}/content`,
+              content_type: "image/png",
+              bytes: 4,
+            },
+          ];
+        if (path.endsWith(`/files/${fileId}/content`))
+          return [200, new Response("image", { headers: { "Content-Type": "image/png" } })];
         return undefined;
       },
     });
@@ -6028,10 +6119,9 @@ describe("Factory ticket inline media", () => {
     expect(guide).toHaveAttribute("href", "https://example.test/guide");
     expect(guide.closest("li")).toHaveTextContent("Before");
     expect(guide.closest("li")).toHaveTextContent("after");
-    await within(panel).findAllByText("Attachment unavailable: inline");
-    expect(panel.querySelector("blockquote")).toHaveTextContent(
-      "Quoted Attachment unavailable: inline ending",
-    );
-    expect(guide.closest("li")).toHaveTextContent("Attachment unavailable: inline");
+    const previews = await within(panel).findAllByRole("img", { name: "inline" });
+    for (const preview of previews) expect(preview).toHaveAttribute("src", "blob:ticket-image");
+    expect(previews[0].closest("li")).toBe(guide.closest("li"));
+    expect(previews[1].closest("blockquote")).toHaveTextContent("Quoted ending");
   });
 });
