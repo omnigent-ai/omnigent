@@ -205,11 +205,28 @@ def test_quick_pick_on_an_open_session(
     expect(switcher).to_have_count(0)
     expect(composer).to_be_focused()
 
-    # The open session's actions run from ⌘K: Rename opens its dialog, focused on the name.
+    # The open session's actions run from ⌘K: Rename opens its dialog, focused on the name,
+    # and Enter saves what was typed.
     run_palette_command(page, "rename session", "Rename session")
     rename = page.get_by_role("dialog", name="Rename session")
     expect(rename).to_be_visible(timeout=10_000)
-    expect(rename.get_by_role("textbox", name="Session name")).to_be_focused()
+    name_field = rename.get_by_role("textbox", name="Session name")
+    expect(name_field).to_be_focused()
+    page.keyboard.type("Parser work")
+    page.keyboard.press("Enter")
+    expect(rename).to_have_count(0)
+    # Once it has a name, Rename opens with it selected, after the palette has closed, so
+    # typing replaces it and → moves to its end to append; Escape closes it unchanged.
+    selected = "(field) => [field.selectionStart, field.selectionEnd, field.value]"
+    run_palette_command(page, "rename session", "Rename session")
+    expect(name_field).to_be_focused(timeout=10_000)
+    expect(name_field).to_have_value("Parser work", timeout=10_000)
+    poll_until(lambda: name_field.evaluate(selected) == [0, 11, "Parser work"], timeout_s=5.0)
+    page.keyboard.press("ArrowRight")
+    page.keyboard.type(" 2")
+    expect(name_field).to_have_value("Parser work 2")
+    page.keyboard.press("Escape")
+    expect(rename).to_have_count(0)
 
 
 def test_quick_pick_sets_the_open_sessions_reasoning_effort(
