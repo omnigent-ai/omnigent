@@ -276,8 +276,18 @@ _USER_CONFIG_KEYS = frozenset(
         "custom_providers",
         "fallback_providers",
         "credential_pool_strategies",
+        # Provider plugins (e.g. subscription DirectSDK) are enabled here; without it
+        # the per-session home reports "Unknown provider".
+        "plugins",
+        # Carries the user's shared-metrics answer so Hermes does not block the TUI on
+        # its first-run consent prompt in the throw-away home.
+        "telemetry",
     }
 )
+
+# ``.env`` keys never copied into a per-session home. A messaging-platform token
+# would make the session's own gateway fight the user's default gateway for it.
+_SESSION_ENV_EXCLUDED_PREFIXES = ("TELEGRAM_",)
 
 _HERMES_HOME_SUBDIR = "hermes_home"
 
@@ -408,7 +418,21 @@ def write_policy_hook_config(
     # Copy user's .env (API keys).
     user_env = Path.home() / ".hermes" / ".env"
     if user_env.is_file():
-        shutil.copy2(user_env, hermes_home / ".env")
+        kept = [
+            line
+            for line in user_env.read_text().splitlines(keepends=True)
+            if not line.lstrip().startswith(_SESSION_ENV_EXCLUDED_PREFIXES)
+        ]
+        session_env = hermes_home / ".env"
+        session_env.write_text("".join(kept))
+        session_env.chmod(0o600)
+
+    # Share installed plugins (provider plugins live under ~/.hermes/plugins).
+    user_plugins = Path.home() / ".hermes" / "plugins"
+    session_plugins = hermes_home / "plugins"
+    if user_plugins.is_dir() and not session_plugins.exists():
+        with contextlib.suppress(OSError):
+            session_plugins.symlink_to(user_plugins, target_is_directory=True)
 
     # Copy user's auth.json (provider credentials).
     user_auth = Path.home() / ".hermes" / "auth.json"
