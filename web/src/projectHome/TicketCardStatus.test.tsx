@@ -196,9 +196,12 @@ describe("stalled cards", () => {
     fireEvent.click(bubble);
     expect(wake).toHaveFocus();
     expect(screen.getByTestId("ticket-status-popover")).toBeInTheDocument();
-    // One Escape closes it, back on the mark. (jsdom doesn't reproduce the reopen itself.)
+    // One Escape closes it, back on the mark; waiting lets the returned focus try to reopen it.
     fireEvent.keyDown(wake, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByTestId("ticket-status-popover")).toBeNull());
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    expect(screen.queryByTestId("ticket-status-popover")).toBeNull();
     expect(bubble).toHaveFocus();
     // Tabbing away and back still opens it.
     fireEvent.blur(bubble);
@@ -212,6 +215,28 @@ describe("stalled cards", () => {
         kind: "comment",
       }),
     );
+  });
+
+  it("leave focus where it was when the pointer only passes over a mark", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <button type="button">Comment box</button>
+        <TicketCardMark ticket={ticket} nowMs={NOW_MS} />
+      </QueryClientProvider>,
+    );
+    const elsewhere = screen.getByRole("button", { name: "Comment box" });
+    elsewhere.focus();
+    const mark = screen.getByTestId("ticket-stalled");
+    fireEvent.mouseEnter(mark);
+    expect(await screen.findByTestId("ticket-status-popover")).toBeInTheDocument();
+    fireEvent.mouseLeave(mark);
+    // Past the hover close delay and the panel's own focus hand-back.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 300);
+    });
+    expect(screen.queryByTestId("ticket-status-popover")).toBeNull();
+    expect(elsewhere).toHaveFocus();
   });
 
   it("flag a wait that ran too long, count it as stuck and offer Wake", async () => {

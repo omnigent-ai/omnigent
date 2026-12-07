@@ -241,13 +241,22 @@ function MarkPopover({ ticket, mark }: { ticket: ProjectTicket; mark: CardMark }
   const trigger = useRef<HTMLButtonElement>(null);
   // Closing returns focus to the mark; that focus mustn't open the panel again.
   const skipFocusOpen = useRef(false);
+  // Only a panel that had focus hands it back to the mark; hovering past leaves focus alone.
+  const returnFocus = useRef(false);
   useEffect(() => () => clearTimeout(closeTimer.current ?? undefined), []);
+  const focusIsHere = () => {
+    const active = document.activeElement;
+    return active === trigger.current || (active !== null && !!content.current?.contains(active));
+  };
   const show = () => {
     clearTimeout(closeTimer.current ?? undefined);
     setOpen(true);
   };
   const hideSoon = () => {
-    closeTimer.current = setTimeout(() => setOpen(false), HOVER_CLOSE_MS);
+    closeTimer.current = setTimeout(() => {
+      returnFocus.current = focusIsHere();
+      setOpen(false);
+    }, HOVER_CLOSE_MS);
   };
   const Icon =
     mark.icon === "hand"
@@ -261,7 +270,10 @@ function MarkPopover({ ticket, mark }: { ticket: ProjectTicket; mark: CardMark }
     <Popover
       open={open}
       onOpenChange={(next) => {
-        if (!next) pressed.current = false;
+        if (!next) {
+          returnFocus.current = focusIsHere();
+          pressed.current = false;
+        }
         setOpen(next);
       }}
     >
@@ -276,7 +288,9 @@ function MarkPopover({ ticket, mark }: { ticket: ProjectTicket; mark: CardMark }
             else show();
           }}
           onBlur={(event) => {
-            if (!content.current?.contains(event.relatedTarget as Node | null)) setOpen(false);
+            if (content.current?.contains(event.relatedTarget as Node | null)) return;
+            returnFocus.current = false;
+            setOpen(false);
           }}
           onClick={(event) => {
             // Already shown by hover or focus: keep it open and move into it.
@@ -315,7 +329,11 @@ function MarkPopover({ ticket, mark }: { ticket: ProjectTicket; mark: CardMark }
         onOpenAutoFocus={(event) => {
           if (!pressed.current) event.preventDefault();
         }}
-        onCloseAutoFocus={() => {
+        onCloseAutoFocus={(event) => {
+          if (!returnFocus.current) {
+            event.preventDefault();
+            return;
+          }
           // Focus on the mark already fires no focus event, so there's nothing to skip.
           if (document.activeElement !== trigger.current) skipFocusOpen.current = true;
         }}
