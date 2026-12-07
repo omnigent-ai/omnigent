@@ -316,7 +316,10 @@ export function useTerminalPaneHotkeys({
           ? chat.key
           : null;
       // A reconnect can remove the focused input before this key arrives.
-      const paneKey = focus.focusedPane() ?? (focusOnNothing() ? keyboardOwner() : null) ?? lent;
+      const paneKey =
+        focus.focusedPane() ??
+        (focusOnNothing() && !isKeyOwningOverlayOpen() ? keyboardOwner() : null) ??
+        lent;
       if (paneKey === null) return;
       // A lone pane leaves ⇧⌘↩ to its terminal.
       if (id === "terminal.toggleZoom" && !splitNow) return;

@@ -135,13 +135,14 @@ describe("useTerminalPaneHotkeys", () => {
   });
 
   it.each([
-    { removed: false, pointer: "none", destination: "main" },
-    { removed: true, pointer: "none", destination: "sidebar" },
-    { removed: true, pointer: "chat", destination: "main" },
-    { removed: true, pointer: "sidebar", destination: "sidebar" },
+    { removed: false, pointer: "none", overlay: false, destination: "main" },
+    { removed: true, pointer: "none", overlay: false, destination: "sidebar" },
+    { removed: true, pointer: "chat", overlay: false, destination: "main" },
+    { removed: true, pointer: "sidebar", overlay: false, destination: "sidebar" },
+    { removed: true, pointer: "none", overlay: true, destination: "neither" },
   ] as const)(
-    "routes body-focus split keys (input removed: $removed, pointer: $pointer)",
-    async ({ removed, pointer, destination }) => {
+    "routes body-focus split keys (input removed: $removed, pointer: $pointer, overlay: $overlay)",
+    async ({ removed, pointer, overlay, destination }) => {
       let main: ReturnType<typeof setup>;
       let sidebar: ReturnType<typeof setup>;
       const actionsFor = (view: () => ReturnType<typeof setup>, newKey: string): PaneCommands => ({
@@ -192,6 +193,13 @@ describe("useTerminalPaneHotkeys", () => {
           const target = pointer === "chat" ? text : sidebar.panes;
           target.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
         });
+        expect(document.activeElement).toBe(document.body);
+      }
+      if (overlay) {
+        // The model-cycle preview is key-owning but leaves the keyboard on body.
+        const preview = document.createElement("div");
+        preview.setAttribute("data-cycle-preview", "");
+        document.body.appendChild(preview);
         expect(document.activeElement).toBe(document.body);
       }
       act(() => {

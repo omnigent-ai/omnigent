@@ -27,7 +27,11 @@ export function usePaneKeyboardOwner(hostRef: RefObject<HTMLElement | null>): ()
     };
     // An outside click also releases a pane whose removed input left focus on body.
     const onPointerDown = (event: PointerEvent) => {
-      if (!(event.target instanceof Node) || !hostRef.current?.contains(event.target)) {
+      const host = hostRef.current;
+      if (
+        (!(event.target instanceof Node) || !host?.contains(event.target)) &&
+        !host?.contains(document.activeElement)
+      ) {
         owner.current = null;
       }
     };
