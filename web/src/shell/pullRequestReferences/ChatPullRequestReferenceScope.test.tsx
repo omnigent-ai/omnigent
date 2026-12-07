@@ -382,6 +382,28 @@ describe("a plain click on a chat PR link", () => {
     expect(window.open).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["with its status", true],
+    ["while its status is unknown", false],
+  ])("says where a click opens it %s, in its title and description", async (_case, scoped) => {
+    renderChat({ scoped, chatText: true, chatViewer: tabsViewer() });
+    if (scoped) await answer(FOUND);
+    const link = await screen.findByRole("link", {
+      name: scoped ? /the fix, Open/ : "the fix",
+    });
+    expect(link).toHaveAttribute("title", `Opens in the workspace sidebar · ${PR_URL}`);
+    expect(link).toHaveAccessibleDescription("Opens in the workspace sidebar");
+  });
+
+  it("describes nothing extra when a click opens the link itself", async () => {
+    window.localStorage.setItem(PULL_REQUEST_OPEN_DESTINATION_STORAGE_KEY, "github");
+    renderChat({ chatText: true, chatViewer: tabsViewer() });
+    await answer(FOUND);
+    const link = await screen.findByRole("link", { name: /the fix, Open/ });
+    expect(link).toHaveAttribute("title", PR_URL);
+    expect(link).not.toHaveAttribute("aria-describedby");
+  });
+
   it("offers GitHub in the card when a click opens the sidebar, and the sidebar when it doesn't", async () => {
     const user = userEvent.setup();
     renderChat({ chatText: true, chatViewer: tabsViewer() });

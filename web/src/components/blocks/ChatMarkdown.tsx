@@ -13,7 +13,7 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { cloneElement, createContext, useContext, useMemo, useState } from "react";
+import { cloneElement, createContext, useContext, useId, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   BotIcon,
@@ -744,15 +744,27 @@ function openedFirst(
   };
 }
 
-/** The link's title, saying where a plain click opens it when that isn't the link itself. */
-function clickTitle(
+/**
+ * Where a plain click opens a chat PR link, when that isn't the link itself: in its title beside
+ * the URL, and as its accessible description, given by the hidden `description` element.
+ */
+function useClickDescription(
   behavior: ChatPullRequestLinkBehavior,
   pullRequest: CodeHostPullRequest,
   title: string | undefined,
-): string | undefined {
+): { title: string | undefined; describedBy: string | undefined; description: React.ReactNode } {
+  const id = useId();
   const where = behavior.clickTitle(pullRequest);
-  if (!where) return title;
-  return title ? `${where} · ${title}` : where;
+  if (!where) return { title, describedBy: undefined, description: null };
+  return {
+    title: title ? `${where} · ${title}` : where,
+    describedBy: id,
+    description: (
+      <span id={id} hidden>
+        {where}
+      </span>
+    ),
+  };
 }
 
 /** A chat PR link with no status to show: the chat's menu around it, and its click. */
@@ -766,12 +778,19 @@ function ChatPullRequestPlainLink({
   children: React.ReactElement<React.ComponentProps<"a">>;
 }) {
   const behavior = useChatPullRequestLinkBehavior(sessionId);
-  return behavior.wrapTrigger(
-    pullRequest,
-    cloneElement(children, {
-      onClick: openedFirst(behavior, pullRequest, children.props.onClick),
-      title: clickTitle(behavior, pullRequest, children.props.title),
-    }),
+  const click = useClickDescription(behavior, pullRequest, children.props.title);
+  return (
+    <>
+      {behavior.wrapTrigger(
+        pullRequest,
+        cloneElement(children, {
+          onClick: openedFirst(behavior, pullRequest, children.props.onClick),
+          title: click.title,
+          "aria-describedby": click.describedBy,
+        }),
+      )}
+      {click.description}
+    </>
   );
 }
 
@@ -795,23 +814,27 @@ function ChatPullRequestReferenceLink({
 }) {
   const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
   const behavior = useChatPullRequestLinkBehavior(sessionId);
+  const click = useClickDescription(behavior, pullRequest, reference.plain.title);
   return (
-    <PullRequestReferenceLink
-      reference={{ target: pullRequest, label: shortPullRequestLabel(pullRequest) }}
-      href={href}
-      linkProps={{
-        ...reference.linkProps,
-        onClick: openedFirst(behavior, pullRequest, reference.linkProps.onClick),
-      }}
-      plain={{
-        ...reference.plain,
-        title: clickTitle(behavior, pullRequest, reference.plain.title),
-      }}
-      wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
-      cardAction={looksUp ? behavior.cardAction(pullRequest) : undefined}
-    >
-      {reference.written}
-    </PullRequestReferenceLink>
+    <>
+      <PullRequestReferenceLink
+        reference={{ target: pullRequest, label: shortPullRequestLabel(pullRequest) }}
+        href={href}
+        linkProps={{
+          ...reference.linkProps,
+          onClick: openedFirst(behavior, pullRequest, reference.linkProps.onClick),
+          // Both looks carry it, so the status arriving keeps the destination hint.
+          title: click.title,
+          "aria-describedby": click.describedBy,
+        }}
+        plain={{ ...reference.plain, title: click.title }}
+        wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
+        cardAction={looksUp ? behavior.cardAction(pullRequest) : undefined}
+      >
+        {reference.written}
+      </PullRequestReferenceLink>
+      {click.description}
+    </>
   );
 }
 
