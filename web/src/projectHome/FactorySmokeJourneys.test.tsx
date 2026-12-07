@@ -580,6 +580,8 @@ it("shares a project and links then unlinks its Slack channel", async () => {
   expect(await within(slack).findByText("C0123ABCD")).toBeVisible();
   expect(server.links[0]).toMatchObject({ channel_id: "C0123ABCD", team_id: "T0123ABCD" });
   await waitFor(() => expect(channel).toHaveValue(""));
+  fireEvent.click(within(slack).getByRole("button", { name: "Unlink C0123ABCD" }));
+  await within(slack).findByText("No Slack channels linked.");
   fireEvent.change(channel, {
     target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
   });
@@ -589,6 +591,10 @@ it("shares a project and links then unlinks its Slack channel", async () => {
   });
   expect(channel).toHaveValue("C0789IJKL");
   expect(workspace).toHaveValue("T0789IJKL");
+  fireEvent.change(channel, { target: { value: "G0987MNOP" } });
+  fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
+  expect(await within(slack).findByText("G0987MNOP")).toBeVisible();
+  expect(server.links[0]).toMatchObject({ channel_id: "G0987MNOP", team_id: "T0789IJKL" });
 });
 
 it.each([
