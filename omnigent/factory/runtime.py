@@ -1656,6 +1656,7 @@ class FactoryRuntime:
                     self.seen.delete_project(
                         project.id,
                         self.project_cleanup_users(project) if user_ids is None else user_ids,
+                        include_overflow=factory_settings(project.config).get("enabled") is True,
                     )
         finally:
             self._remember(project.id, None)

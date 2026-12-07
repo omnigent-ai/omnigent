@@ -424,11 +424,11 @@ class SqlAlchemyProjectStore(ProjectStore):
                 return False
             if FACTORY_CONFIG_KEY in decode_config(row.config) and self.factory_tables_ready():
                 from omnigent.factory.identity_store import delete_project_identities_batch
-                from omnigent.factory.seen import seen_keys
+                from omnigent.factory.seen import seen_key
                 from omnigent.factory.share_provider import (
                     DELETE_BATCH as SHARE_DELETE_BATCH,
                 )
-                from omnigent.factory.share_provider import delete_project_shares_batch
+                from omnigent.factory.share_provider import delete_project_shares_for_project
                 from omnigent.factory.ticket_store import DELETE_BATCH, count_project_tickets
 
                 remaining = count_project_tickets(session, project_id, limit=1)
@@ -446,7 +446,8 @@ class SqlAlchemyProjectStore(ProjectStore):
                 # Grants may remain from before the registered provider changed.
                 if (
                     self.sql_grants_ready()
-                    and delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH
+                    and delete_project_shares_for_project(session, project_entity(row))
+                    == SHARE_DELETE_BATCH
                 ):
                     return None
                 cleanup = getattr(self._access_provider, "cleanup_project_grants", None)
@@ -457,7 +458,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                     delete(SqlPreference).where(
                         SqlPreference.workspace_id == current_workspace_id(),
                         SqlPreference.user_id == (user_id or RESERVED_USER_LOCAL),
-                        SqlPreference.key.in_(seen_keys(project_id)),
+                        SqlPreference.key == seen_key(project_id),
                     )
                 )
             session.delete(row)

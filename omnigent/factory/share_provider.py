@@ -42,7 +42,7 @@ from omnigent.factory.project_settings import (
     factory_settings,
     factory_turned_on,
 )
-from omnigent.factory.seen import seen_keys
+from omnigent.factory.seen import IMPORT_OVERFLOW_PREFIX, seen_key, seen_keys
 from omnigent.factory.ticket_store import DELETE_BATCH
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
@@ -78,7 +78,9 @@ def _granted(level: int | None, owner_id: str | None, user_id: str, turned_on: b
     return level if turned_on else None
 
 
-def delete_project_shares_batch(session: Session, project_id: str) -> int:
+def delete_project_shares_batch(
+    session: Session, project_id: str, *, include_overflow: bool = False
+) -> int:
     """Delete one indexed batch inside the caller's transaction."""
     users = list(
         session.scalars(
@@ -95,9 +97,17 @@ def delete_project_shares_batch(session: Session, project_id: str) -> int:
             delete(SqlPreference).where(
                 SqlPreference.workspace_id == current_workspace_id(),
                 SqlPreference.user_id.in_(users),
-                SqlPreference.key.in_(seen_keys(project_id)),
+                SqlPreference.key == seen_key(project_id),
             )
         )
+        if include_overflow:
+            session.execute(
+                delete(SqlPreference).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id.in_(users),
+                    SqlPreference.key == IMPORT_OVERFLOW_PREFIX + project_id,
+                )
+            )
         session.execute(
             delete(SqlProjectShare).where(
                 SqlProjectShare.workspace_id == current_workspace_id(),
@@ -106,6 +116,15 @@ def delete_project_shares_batch(session: Session, project_id: str) -> int:
             )
         )
     return len(users)
+
+
+def delete_project_shares_for_project(session: Session, project: Project) -> int:
+    """Choose overflow cleanup from the project's already-loaded Factory config."""
+    return delete_project_shares_batch(
+        session,
+        project.id,
+        include_overflow=factory_settings(project.config).get("enabled") is True,
+    )
 
 
 class SqlProjectShareProvider:
@@ -369,7 +388,7 @@ class SqlProjectShareProvider:
         deleted = run_write_transaction(
             self._session_immediate,
             "delete_project_shares",
-            lambda session: delete_project_shares_batch(session, project.id),
+            lambda session: delete_project_shares_for_project(session, project),
         )
         if deleted == DELETE_BATCH:
             raise OmnigentError(

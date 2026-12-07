@@ -279,12 +279,13 @@ def test_manager_uses_the_write_connection(
     )
 
 
-@pytest.mark.parametrize("cleanup", ["revoke", "share-batch", "project"])
+@pytest.mark.parametrize("cleanup", ["revoke", "share-batch", "project", "project-batches"])
 def test_read_marker_cleanup_includes_import_overflow(
     db_uri: str,
     provider: SqlProjectShareProvider,
     make_project: Any,
     cleanup: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Grant cleanup removes both documents so a later grant cannot revive old read state."""
     from omnigent.factory.seen import (
@@ -302,19 +303,37 @@ def test_read_marker_cleanup_includes_import_overflow(
         for index in range(SEEN_MARKERS_MAX + 1):
             state.mark(f"{index:032x}:{uuid.uuid4().hex}", 1, now + index)
 
-    seen.update(user, project.id, fill)
+    users = [user]
+    if cleanup == "project-batches":
+        monkeypatch.setattr(share_provider, "DELETE_BATCH", 2)
+        users += ["first@example.com", "second@example.com"]
+        for member in users[1:]:
+            provider.grant(project, member, LEVEL_READ, actor=OWNER)
+    for member in users:
+        seen.update(member, project.id, fill)
     if cleanup == "revoke":
         provider.revoke(project, user, actor=OWNER)
     elif cleanup == "share-batch":
-        with provider._session_immediate("cleanup_test_grants") as session:
-            assert share_provider.delete_project_shares_batch(session, project.id) == 1
+        provider.on_project_deleted(project)
     else:
-        assert SqlAlchemyProjectStore(db_uri).delete(project.id, user_id=OWNER)
+        from omnigent.factory.runtime import FactoryRuntime
+
+        projects = SqlAlchemyProjectStore(db_uri)
+        factory = FactoryRuntime(db_uri, enabled_for=lambda _: True, access_provider=provider)
+        if cleanup == "project-batches":
+            with pytest.raises(OmnigentError) as retry:
+                projects.delete(project.id, user_id=OWNER)
+            assert retry.value.code == ErrorCode.CONFLICT
+        cleanup_users = factory.project_cleanup_users(project)
+        assert projects.delete(project.id, user_id=OWNER)
+        assert factory.delete_project_data(project, user_ids=cleanup_users)
     with seen._session("inspect_revoked_read_markers") as session:
-        assert (
+        assert all(
             session.get(
-                SqlPreference, (current_workspace_id(), user, IMPORT_OVERFLOW_PREFIX + project.id)
+                SqlPreference,
+                (current_workspace_id(), member, IMPORT_OVERFLOW_PREFIX + project.id),
             )
             is None
+            for member in users
         )
-    assert seen.get(user, project.id).seen == {}
+    assert all(seen.get(member, project.id).seen == {} for member in users)

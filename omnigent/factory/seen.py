@@ -410,7 +410,9 @@ class SqlAlchemyFactorySeenStore:
             )
         return page, cursor
 
-    def delete_project(self, project_id: str, user_ids: Sequence[str]) -> int:
+    def delete_project(
+        self, project_id: str, user_ids: Sequence[str], *, include_overflow: bool = False
+    ) -> int:
         """Delete the board's rows for *user_ids*, in batches of :data:`DELETE_BATCH`."""
         deleted = 0
         users = list(dict.fromkeys(user_ids))
@@ -421,7 +423,9 @@ class SqlAlchemyFactorySeenStore:
                 result = session.execute(
                     delete(SqlPreference).where(
                         SqlPreference.workspace_id == current_workspace_id(),
-                        SqlPreference.key.in_(seen_keys(project_id)),
+                        SqlPreference.key.in_(seen_keys(project_id))
+                        if include_overflow
+                        else SqlPreference.key == seen_key(project_id),
                         SqlPreference.user_id.in_(batch),
                     )
                 )
