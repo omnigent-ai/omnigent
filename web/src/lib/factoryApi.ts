@@ -380,6 +380,7 @@ export const factoryKeys = {
   prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
   lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
   kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
+  kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>

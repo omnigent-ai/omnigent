@@ -1,5 +1,11 @@
 import { useEffect, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  skipToken,
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -61,20 +67,35 @@ export function FactoryProjectKpis({
   const [editing, setEditing] = useState<EditableKpis | null>(null);
   const [rows, setRows] = useState<Draft[]>([]);
   const [saveError, setSaveError] = useState<Error | null>(null);
-  const [reloadError, setReloadError] = useState<Error | null>(null);
+  const client = useQueryClient();
+  const refusal = useQuery({
+    queryKey: factoryKeys.kpisRefusal(projectId),
+    queryFn: skipToken,
+    initialData: false,
+    gcTime: Infinity,
+  });
+  function refuseDefinitions(error: unknown) {
+    if (error instanceof ApiError && [401, 403, 404].includes(error.status))
+      client.setQueryData(factoryKeys.kpisRefusal(projectId), true);
+  }
   const busy = useIsMutating({ mutationKey: [...factoryKeys.kpis(projectId), "edit"] }) > 0;
   const kpis = useQuery({
     queryKey: factoryKeys.kpis(projectId),
-    queryFn: () => getFactoryKpis(projectId),
-    enabled: open && active,
+    queryFn: async () => {
+      try {
+        return await getFactoryKpis(projectId);
+      } catch (error) {
+        refuseDefinitions(error);
+        throw error;
+      }
+    },
+    enabled: open && active && !refusal.data,
     retry: false,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  const denied = [kpis.error, reloadError].some(
-    (error) => error instanceof ApiError && [401, 403, 404].includes(error.status),
-  );
+  const denied = refusal.data;
   useEffect(() => {
     if (!active) setOpen(false);
   }, [active]);
@@ -99,7 +120,7 @@ export function FactoryProjectKpis({
           setRows={setRows}
           saveError={saveError}
           setSaveError={setSaveError}
-          onReloadError={setReloadError}
+          onReloadError={refuseDefinitions}
           onClose={() => {
             setEditing(null);
             setSaveError(null);
@@ -218,7 +239,9 @@ function KpiEditor({
 }) {
   const client = useQueryClient();
   async function acceptDefinitions(next: FactoryKpis) {
+    if (client.getQueryData(factoryKeys.kpisRefusal(projectId)) === true) return;
     await client.cancelQueries({ queryKey: factoryKeys.kpis(projectId), exact: true });
+    if (client.getQueryData(factoryKeys.kpisRefusal(projectId)) === true) return;
     client.setQueryData(factoryKeys.kpis(projectId), next);
     await client.cancelQueries({ queryKey: factoryKeys.kpiValuesAll(projectId) });
     void client.invalidateQueries({ queryKey: factoryKeys.kpiValuesAll(projectId) });

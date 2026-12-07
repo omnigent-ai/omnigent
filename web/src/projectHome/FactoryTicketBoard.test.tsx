@@ -1525,20 +1525,28 @@ describe("Factory project KPI definitions", () => {
     { status: 404, cached: true, reload: false },
     { status: 404, cached: true, reload: true },
     { status: 404, cached: false, reload: false },
+    { status: 401, cached: true, reload: true, overlap: true },
+    { status: 403, cached: true, reload: true, overlap: true },
+    { status: 404, cached: true, reload: true, overlap: true },
   ])(
-    "hides the dialog and trigger when the server refuses the read ($status, cached: $cached, reload: $reload)",
-    async ({ status, cached, reload }) => {
+    "hides the dialog and trigger when the server refuses the read ($status, cached: $cached, reload: $reload, overlap: $overlap)",
+    async ({ status, cached, reload, overlap }) => {
       let denied = !cached;
-      serve({
+      let finishBackground: ((reply: Reply) => void) | undefined;
+      let finishReload: ((reply: Reply) => void) | undefined;
+      const recorded = serve({
         owned: true,
         level: LEVEL_MANAGE,
         betaAvailable: true,
-        override: (_method, path) =>
-          path === kpisPath
-            ? denied
-              ? [status, {}]
-              : [200, { revision: 1, kpis: [measured] }]
-            : undefined,
+        override: (_method, path) => {
+          if (path !== kpisPath) return undefined;
+          if (denied && overlap)
+            return new Promise<Reply>((resolve) => {
+              if (!finishBackground) finishBackground = resolve;
+              else finishReload = resolve;
+            });
+          return denied ? [status, {}] : [200, { revision: 1, kpis: [measured] }];
+        },
       });
       const client = renderHome(true, "/projects/Payments?tab=summary");
       fireEvent.click(await screen.findByRole("button", { name: "KPI definitions" }));
@@ -1546,17 +1554,38 @@ describe("Factory project KPI definitions", () => {
         fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
         expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue(measured.name);
         denied = true;
+        if (overlap) {
+          act(() => {
+            void client.invalidateQueries({ queryKey: factoryKeys.kpis(PROJECT_ID) });
+          });
+          await waitFor(() => expect(finishBackground).toBeDefined());
+        }
         if (reload)
           fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
         else
           await act(async () => {
             await client.invalidateQueries({ queryKey: factoryKeys.kpis(PROJECT_ID) });
           });
+        if (overlap) {
+          await waitFor(() => expect(finishReload).toBeDefined());
+          await act(async () => finishBackground!([status, {}]));
+        }
       }
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       expect(screen.queryByRole("button", { name: "KPI definitions" })).toBeNull();
       expect(screen.queryByText(measured.name)).toBeNull();
       expect(screen.queryByRole("textbox", { name: "KPI 1 name" })).toBeNull();
+      if (overlap) {
+        await act(async () => finishReload!([200, { revision: 2, kpis: [measured] }]));
+        await waitFor(() => expect(client.isMutating()).toBe(0));
+      }
+      const reads = recorded.filter(({ path }) => path === kpisPath).length;
+      fireEvent.click(screen.getByRole("link", { name: "Board" }));
+      fireEvent.click(await screen.findByRole("link", { name: "Summary" }));
+      await screen.findByRole("region", { name: "KPIs" });
+      expect(screen.queryByRole("button", { name: "KPI definitions" })).toBeNull();
+      expect(screen.queryByText(measured.name)).toBeNull();
+      expect(recorded.filter(({ path }) => path === kpisPath)).toHaveLength(reads);
     },
   );
 });
