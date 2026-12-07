@@ -80,7 +80,14 @@ from omnigent.factory.signoffs import (
     given_sign_offs,
     pending_sign_offs,
 )
-from omnigent.factory.stages import CANCELLED, DONE, Stage, Stages, project_stages
+from omnigent.factory.stages import (
+    CANCELLED,
+    DONE,
+    Stage,
+    Stages,
+    project_stages,
+    stage_settings_fingerprint,
+)
 from omnigent.factory.ticket_outputs import (
     OUTPUT_EVENT,
     OUTPUT_URL_MAX_CHARS,
@@ -1258,13 +1265,10 @@ def final_result(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str)
     require_level(caller, LEVEL_READ)
     ticket = _found(factory, caller, ticket_id)
     stages = _stages(caller.project)
-    stage_settings = sorted((stage.id, stage.is_complete) for stage in stages.stages)
     response: dict[str, Any] = {
         "stage_id": ticket.stage_id,
         "last_position": ticket.next_event_position - 1,
-        "stage_settings_fingerprint": hashlib.sha256(
-            json.dumps(stage_settings, separators=(",", ":")).encode()
-        ).hexdigest(),
+        "stage_settings_fingerprint": stage_settings_fingerprint(stages),
         "state": "not_completed",
         "result": None,
     }
