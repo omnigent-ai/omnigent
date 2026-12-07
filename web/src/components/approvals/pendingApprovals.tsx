@@ -6,6 +6,7 @@ import { type QueryClient, useQueries, useQueryClient, type Query } from "@tanst
 
 import { ApprovalCard, type SubmitApprovalFn } from "@/components/blocks/ApprovalCard";
 import type { Conversation } from "@/hooks/useConversations";
+import { type ApprovalSendFailure, approvalSendFailureReason } from "@/lib/approvalSendFailure";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import { collectInboxItems, type InboxItem, type InboxSource } from "@/lib/inbox";
 import {
@@ -14,6 +15,7 @@ import {
   beginLocalElicitationResolution,
   cancelLocalElicitationResolution,
 } from "@/lib/localElicitationResolutions";
+import { isEditorLevel } from "@/lib/permissionsApi";
 import { approve, getSession } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 
@@ -87,6 +89,8 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
 export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: string) {
   const queryClient = useQueryClient();
   const [responded, setResponded] = useState<RespondedMap>({});
+  // Verdicts the server didn't take, kept so their card can say so and offer Retry.
+  const [failures, setFailures] = useState<Record<string, ApprovalSendFailure>>({});
   const pendingSubmissions = useRef(new Map<string, ApprovalVerdict>());
 
   // A newer delivery attempt supersedes optimistic sending, even if the
@@ -125,6 +129,10 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
       : undefined;
   };
 
+  /** The verdict the server didn't take for this prompt, if its last send failed. */
+  const failureFor = (item: InboxItem): ApprovalSendFailure | null =>
+    failures[item.elicitation.elicitationId] ?? null;
+
   const makeSubmit = (item: InboxItem): SubmitApprovalFn => {
     return (elicitationId, action, content, meta) => {
       const attempt = item.elicitation.nativeDelivery?.attempt;
@@ -138,6 +146,7 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
       };
       pendingSubmissions.current.set(elicitationId, verdict);
       setResponded((prev) => ({ ...prev, [elicitationId]: verdict }));
+      setFailures((prev) => omitKey(prev, elicitationId));
       const holdToken = beginLocalElicitationResolution(
         elicitationId,
         affectedSessionIds(
@@ -162,34 +171,50 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
           // re-ask that the list row has not caught up with yet.
           refetchPendingSnapshot(queryClient, item.row.id);
         },
-        () => {
+        (error: unknown) => {
           if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
           pendingSubmissions.current.delete(elicitationId);
           cancelLocalElicitationResolution(elicitationId, holdToken);
-          // Roll back to pending so the buttons reappear and the user
-          // can retry — same recovery the chat store uses.
+          // Back to pending with the verdict kept, so the card says it wasn't sent and offers Retry.
           setResponded((prev) => {
             if (prev[elicitationId] !== verdict) return prev;
-            const { [elicitationId]: _respondedVerdict, ...pendingVerdicts } = prev;
-            return pendingVerdicts;
+            return omitKey(prev, elicitationId);
           });
+          setFailures((prev) => ({
+            ...prev,
+            [elicitationId]: {
+              reason: approvalSendFailureReason(error),
+              action,
+              ...(content === undefined ? {} : { content }),
+              ...(meta === undefined ? {} : { meta }),
+            },
+          }));
         },
       );
     };
   };
 
-  return { verdictFor, makeSubmit };
+  return { verdictFor, failureFor, makeSubmit };
+}
+
+function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const { [key]: _omitted, ...rest } = record;
+  return rest;
 }
 
 /** The session's own approval card for one pending prompt, answered through `onSubmit`. */
 export function PendingApprovalCard({
   item,
   verdict,
+  sendFailure = null,
   onSubmit,
   className,
 }: {
   item: InboxItem;
   verdict: ApprovalVerdict | undefined;
+  /** The verdict the server didn't take, if the last send failed. */
+  sendFailure?: ApprovalSendFailure | null;
   onSubmit: SubmitApprovalFn;
   className?: string;
 }) {
@@ -213,6 +238,8 @@ export function PendingApprovalCard({
       }
       status={verdict && !item.elicitation.nativeDelivery ? "responded" : "pending"}
       response={verdict ?? null}
+      sendFailure={verdict ? null : sendFailure}
+      answerable={isEditorLevel(item.row.permission_level)}
       askUserQuestion={item.elicitation.askUserQuestion}
       exitPlanMode={item.elicitation.exitPlanMode}
       fileEdit={item.elicitation.fileEdit}

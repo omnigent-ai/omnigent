@@ -32,8 +32,9 @@
 //      on `POST /v1/sessions/{id}/elicitations/{eid}/resolve`,
 //   3. rolls back to "pending" on network error.
 
+import type { ApprovalSendFailure } from "@/lib/approvalSendFailure";
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
-import { type ComponentProps, type ReactNode, useContext, useMemo } from "react";
+import { type ComponentProps, createContext, type ReactNode, useContext, useMemo } from "react";
 import {
   CheckIcon,
   ChevronRightIcon,
@@ -279,9 +280,19 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
   );
 }
 
+/**
+ * Whether the viewer may answer the prompts in the chat below. A read-only viewer sees
+ * "Waiting for an editor." instead of the answer controls.
+ */
+export const ApprovalAnswerableContext = createContext(true);
+
 interface ApprovalCardProps {
   /** Shown in the open chat, where Esc declines it; not its copy in Inbox. */
   inChat?: boolean;
+  /** Whether the viewer may answer; defaults to ApprovalAnswerableContext. */
+  answerable?: boolean;
+  /** The verdict the server didn't take, kept so the card can offer Retry. */
+  sendFailure?: ApprovalSendFailure | null;
   nativeDelivery?: NativePermissionDelivery;
   elicitationId: string;
   message: string;
@@ -387,6 +398,8 @@ const EMPTY_CODEX_PERSIST_MODES: CodexPersistMode[] = [];
 
 export function ApprovalCard({
   inChat = false,
+  answerable: answerableProp,
+  sendFailure = null,
   nativeDelivery,
   elicitationId,
   message,
@@ -421,6 +434,10 @@ export function ApprovalCard({
   // the child's elicitation rather than the main conversation's. null (the main
   // transcript) leaves submitApproval on its active-conversation default.
   const scopedConversationId = useContext(ConversationScopeContext);
+  const answerableFromContext = useContext(ApprovalAnswerableContext);
+  const answerable = answerableProp ?? answerableFromContext;
+  // A send the server refused as forbidden means the viewer can't answer either.
+  const readOnly = !answerable || sendFailure?.reason === "forbidden";
   const submitVerdict: SubmitApprovalFn =
     onSubmit ??
     ((id, action, content, meta) => {
@@ -767,6 +784,25 @@ export function ApprovalCard({
   );
 
   const requesterLine = requester ? <SubagentRequesterLine {...requester} /> : null;
+  const retrySend = sendFailure
+    ? () => submit(elicitationId, sendFailure.action, sendFailure.content, sendFailure.meta)
+    : undefined;
+  const sendFailureNotice =
+    sendFailure && !readOnly ? (
+      <div
+        data-testid="approval-send-failure"
+        className="flex flex-wrap items-center gap-2 text-sm text-destructive"
+      >
+        <span>
+          {sendFailure.reason === "offline"
+            ? "Not sent. You're offline."
+            : "Not sent. Couldn't send."}
+        </span>
+        <Button size="sm" variant="outline" onClick={retrySend} componentId="approval.retry_send">
+          Retry
+        </Button>
+      </div>
+    ) : null;
 
   if (status === "pending" && nativeDelivery && nativeDelivery.state !== "ready") {
     const unconfirmed = nativeDelivery.state === "unconfirmed";
@@ -806,6 +842,25 @@ export function ApprovalCard({
               </Button>
             </div>
           )}
+        </AlertDescription>
+      </Alert>
+    );
+  }
+
+  if (status === "pending" && readOnly) {
+    return (
+      <Alert
+        data-testid="approval-card"
+        data-state="pending"
+        className={cn("flex flex-col gap-2 py-3 px-4", className)}
+      >
+        <AlertTitle className="flex items-center gap-2 text-ui">
+          <MessageCircleQuestionMark className="size-4 text-muted-foreground" />
+          {isAskUserQuestion ? askUserQuestionTitle : "Approval required"}
+        </AlertTitle>
+        <AlertDescription className="flex flex-col gap-2">
+          {requesterLine}
+          <span>Waiting for an editor.</span>
         </AlertDescription>
       </Alert>
     );
@@ -1131,6 +1186,7 @@ export function ApprovalCard({
             )}
           </>
         )}
+        {sendFailureNotice}
       </AlertDescription>
     </Alert>
   );
@@ -1186,6 +1242,7 @@ export function ElicitationCard({
       onSubmit={onSubmit}
       requester={requester}
       keyboardActive={keyboardActive}
+      sendFailure={item.sendFailure ?? null}
     />
   );
 }

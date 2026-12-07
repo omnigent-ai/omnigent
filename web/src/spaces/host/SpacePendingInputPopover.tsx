@@ -61,7 +61,7 @@ export function SpacePendingInputPopover({
   onClose: () => void;
 }) {
   const isMobile = useIsMobileViewport();
-  const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
+  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
   const frameRef = useRef<HTMLDivElement>(null);
   const cardsRef = useRef<HTMLDivElement>(null);
   const [area, setArea] = useState({ width: 0, height: 0 });
@@ -259,6 +259,7 @@ export function SpacePendingInputPopover({
               key={item.elicitation.elicitationId}
               item={item}
               verdict={verdictFor(item)}
+              sendFailure={failureFor(item)}
               onSubmit={makeSubmit(item)}
             />
           ))
