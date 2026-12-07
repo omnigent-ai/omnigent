@@ -2246,6 +2246,11 @@ describe("the Team's layout", () => {
       "7,996 / 8,000 bytes",
     );
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeEnabled();
+    fireEvent.change(field, { target: { value: "x".repeat(8_000) } });
+    expect(within(dialog).getByTestId("factory-team-instructions-size")).toHaveTextContent(
+      "8,000 / 8,000 bytes",
+    );
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeEnabled();
     // jsdom skips maxLength, which stands in for text past the routes' character cap.
     fireEvent.change(field, { target: { value: `${"x".repeat(7_990)}${" ".repeat(20)}` } });
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
@@ -2253,6 +2258,83 @@ describe("the Team's layout", () => {
     fireEvent.change(field, { target: { value: "é".repeat(4_001) } });
     expect(within(dialog).getByTestId("factory-team-instructions-size")).toHaveTextContent(
       "8,002 / 8,000 bytes. Shorten it to save.",
+    );
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("won't create a member whose instructions are past the limit", async () => {
+    const recorded = serve({ owned: true });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "New team member");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "Writer" },
+    });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "é".repeat(4_001) },
+    });
+    const add = within(dialog).getByRole("button", { name: "Add member" });
+    expect(add).toBeDisabled();
+    fireEvent.submit(add.closest("form")!);
+    expect(writes(recorded)).toEqual([]);
+  });
+
+  it.each([
+    { kind: "router", label: "Receives routed events" },
+    { kind: "reviewer", label: "Reviews changes" },
+  ])("keeps a pending $kind write locked while Routing closes and reopens", async ({ label }) => {
+    let finishWrite = () => {};
+    const pendingWrite = new Promise<void>((resolve) => {
+      finishWrite = resolve;
+    });
+    const recorded = serve({
+      owned: true,
+      override: async (method) => {
+        if (method === "PUT") await pendingWrite;
+        return undefined;
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Routing");
+    fireEvent.change(within(dialog).getByRole("combobox", { name: label }), {
+      target: { value: DESIGNER_ID },
+    });
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+
+    pick(dialog, "Lead");
+    pick(dialog, "Routing");
+    const select = within(dialog).getByRole("combobox", { name: label });
+    expect(select).toBeDisabled();
+    fireEvent.change(select, { target: { value: REVIEWER_ID } });
+    expect(writes(recorded)).toHaveLength(1);
+    await act(async () => finishWrite());
+    await waitFor(() =>
+      expect(within(dialog).getByRole("combobox", { name: label })).toBeEnabled(),
+    );
+    expect(writes(recorded)).toHaveLength(1);
+  });
+
+  it("says why Save is off while the settings that block it are folded away", async () => {
+    const unsafeMode = [...APPROVAL_SKIPPING_MODES][0];
+    serve({
+      owned: true,
+      identities: [
+        LEAD,
+        { ...DESIGNER, session_overrides: { permission_mode: unsafeMode, model: "local-model" } },
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+      target: { value: "another-model" },
+    });
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Agent & model/ }));
+    expect(within(dialog).queryByRole("textbox", { name: "Model" })).toBeNull();
+    expect(dialog).toHaveTextContent(
+      "Choose a supported permission mode under Agent & model to save these settings.",
     );
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
   });

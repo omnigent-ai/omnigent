@@ -722,9 +722,23 @@ function InstructionsField({
 }
 
 /** The folded agent and session settings, saying at a glance whether any differ. */
-function AgentAndModel({ custom, children }: { custom: boolean; children: ReactNode }) {
+function AgentAndModel({
+  custom,
+  open,
+  onOpenChange,
+  children,
+}: {
+  custom: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  children: ReactNode;
+}) {
   return (
-    <Collapsible className="rounded-lg border border-border/60">
+    <Collapsible
+      className="rounded-lg border border-border/60"
+      open={open}
+      onOpenChange={onOpenChange}
+    >
       <CollapsibleTrigger className="group flex w-full cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-left text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
         <span>
           Agent &amp; model{" "}
@@ -781,6 +795,7 @@ function IdentityPane({
   const { mutationKey, busy, canStartWrite } = useIdentityWriteState(projectId, identity.id);
   const canEdit = access.canManage;
   const formId = useId();
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [name, setName] = useState(identity.name);
   const [instructions, setInstructions] = useState(identity.instructions);
   const [overrides, setOverrides] = useState<SessionOverrides>(identity.session_overrides);
@@ -896,7 +911,7 @@ function IdentityPane({
           }}
           readOnly={!canEdit || busy}
         />
-        <AgentAndModel custom={customSettings}>
+        <AgentAndModel custom={customSettings} open={settingsOpen} onOpenChange={setSettingsOpen}>
           <IdentitySessionSettings
             projectId={projectId}
             overrides={overrides}
@@ -919,6 +934,13 @@ function IdentityPane({
         {identity.created_by_session_id && (
           <p className="text-sm text-muted-foreground">
             An agent created this role, so agents can edit it too.
+          </p>
+        )}
+        {blockedSettings && !settingsOpen && (
+          <p className="text-sm text-muted-foreground">
+            {access.owner
+              ? "Choose a supported permission mode under Agent & model to save these settings."
+              : "Ask the project owner to choose a supported permission mode before saving these settings."}
           </p>
         )}
         {canEdit ? (
@@ -1148,7 +1170,14 @@ function RoutingChoices({
   reviewerIdentityIds?: string[];
 }) {
   const { refresh, cacheAssignment } = useTeamCache(projectId);
+  const queryClient = useQueryClient();
+  // Project-scoped keys keep a write locked when the pane closes and reopens mid-request.
+  const routerFilter = { mutationKey: ["factory", projectId, "router-write"], exact: true };
+  const reviewerFilter = { mutationKey: ["factory", projectId, "reviewer-write"], exact: true };
+  const routerBusy = useIsMutating(routerFilter) > 0;
+  const reviewerBusy = useIsMutating(reviewerFilter) > 0;
   const router = useMutation({
+    mutationKey: routerFilter.mutationKey,
     mutationFn: (id: string) => setFactoryRouter(projectId, id || null),
     onSuccess: async (assigned) => {
       cacheAssignment("router", assigned.identity_id);
@@ -1156,6 +1185,7 @@ function RoutingChoices({
     },
   });
   const reviewer = useMutation({
+    mutationKey: reviewerFilter.mutationKey,
     mutationFn: (id: string) => setFactoryReviewer(projectId, id || null),
     onSuccess: async (assigned) => {
       cacheAssignment("reviewer", assigned.identity_id);
@@ -1171,8 +1201,10 @@ function RoutingChoices({
           aria-label="Receives routed events"
           className="rounded-md border bg-background p-2"
           value={identities.find((identity) => identity.router)?.id ?? ""}
-          disabled={!access.canManage || router.isPending}
-          onChange={(event) => router.mutate(event.target.value)}
+          disabled={!access.canManage || routerBusy}
+          onChange={(event) => {
+            if (queryClient.isMutating(routerFilter) === 0) router.mutate(event.target.value);
+          }}
         >
           <option value="">Use project default routing</option>
           {available.map((identity) => (
@@ -1197,8 +1229,11 @@ function RoutingChoices({
               aria-label="Reviews changes"
               className="rounded-md border bg-background p-2"
               value={reviewerIdentityId ?? ""}
-              disabled={!access.owner || reviewer.isPending}
-              onChange={(event) => reviewer.mutate(event.target.value)}
+              disabled={!access.owner || reviewerBusy}
+              onChange={(event) => {
+                if (queryClient.isMutating(reviewerFilter) === 0)
+                  reviewer.mutate(event.target.value);
+              }}
             >
               <option value="">Project owner</option>
               {available.map((identity) => (
