@@ -389,9 +389,16 @@ export interface PullRequestCapabilities {
  *  - `unsupported_remote` — no supported provider serves the workspace's
  *    remote (see `remote_host`).
  *  - `host_outdated` — the host predates the `/resources/github` route and
- *    404s "Resource 'github' not found"; synthesized in {@link fetchPullRequestInfo}. */
+ *    404s "Resource 'github' not found"; synthesized in {@link fetchPullRequestInfo}.
+ *  - `no_remote` — with `available: true`, a checkout with no git remote, so there's
+ *    no repository to look up. */
 export type PullRequestUnavailableReason =
-  "not_a_git_repo" | "no_os_env" | "unsupported_remote" | "provider_unavailable" | "host_outdated";
+  | "not_a_git_repo"
+  | "no_os_env"
+  | "unsupported_remote"
+  | "provider_unavailable"
+  | "host_outdated"
+  | "no_remote";
 
 export interface PullRequestAssociation {
   url: string;
@@ -3442,7 +3449,7 @@ export function usePullRequestCommentComposer(
     draft,
     /** The draft's key, which a pending review add clears only as it was sent. */
     draftKey: key,
-    /** The name Quote Reply asks this draft's box to open by. */
+    /** The name Quote reply asks this draft's box to open by. */
     boxName: commentBoxName(key),
     markdown: commentMarkdownBinding(queryClient, key, draft, conversationId, prUrl),
     setBody: (body: string) => updateDraft({ body, error: null, sentId: undefined }),
@@ -3459,7 +3466,7 @@ export function usePullRequestCommentComposer(
 }
 
 /**
- * Where Quote Reply puts a quote: the draft of the conversation's box, or of a thread's reply
+ * Where Quote reply puts a quote: the draft of the conversation's box, or of a thread's reply
  * box. The quote follows what's written, read as the click happens, and opens that box.
  */
 export function usePullRequestCommentQuote(

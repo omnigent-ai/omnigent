@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState, type ComponentProps } from "react";
+import { useContext, useState, type ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 import { isMacPlatform } from "@/lib/hotkeys";
 import type { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
 import type * as ReviewLayout from "@/components/diff-review/reviewLayout";
@@ -32,6 +33,8 @@ const captured = vi.hoisted(() => ({
   list: null as ComponentProps<typeof PullRequestPanel> | null,
   page: null as ComponentProps<typeof PullRequestPageBody> | null,
   review: null as ComponentProps<typeof ChangesReview> | null,
+  /** Whose filters the review remembers, as the review reads it. */
+  filterMemoryScope: undefined as string | null | undefined,
 }));
 
 // Unmeasured counts as wide; a test sets a width to see the narrow page's popover tree.
@@ -98,6 +101,7 @@ vi.mock("@/pullRequestPage/PullRequestPageBody", () => ({
 vi.mock("@/shell/ChangesReview", () => ({
   ChangesReview: (props: ComponentProps<typeof ChangesReview>) => {
     captured.review = props;
+    captured.filterMemoryScope = useContext(ReviewFilterMemoryScope);
     return <div data-testid="changes-review" />;
   },
 }));
@@ -710,5 +714,18 @@ describe("Changes tab", () => {
     renderView({ kind: "changes" }, { onCommentOnFile });
     await screen.findByTestId("changes-review");
     expect(captured.review?.onCommentOnFile).toBe(onCommentOnFile);
+  });
+});
+
+describe("review filter memory", () => {
+  it("keeps each tab's review filters apart with Pull Requests v2, and none without it", async () => {
+    renderView({ kind: "changes" });
+    await screen.findByTestId("changes-review");
+    expect(captured.filterMemoryScope).toBeNull();
+    cleanup();
+    captured.filterMemoryScope = undefined;
+    pullRequestsV2.on = true;
+    renderView({ kind: "changes" });
+    await waitFor(() => expect(captured.filterMemoryScope).toBe("conv_1\u0000tab_1"));
   });
 });

@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { triggerBrowserDownload, type FileContentResponse } from "@/hooks/useFileContent";
+import { downloadApiFile } from "@/hooks/useFileContent";
 import type { Comment } from "@/hooks/useComments";
 import {
   addProjectFileComment,
@@ -35,11 +35,15 @@ import {
 import { classifyImage, loadImageSource, mimeEssence } from "@/lib/imageSource";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { ApiError } from "@/lib/sessionsApi";
 import { decodePdfAnchor, displayAnchorContent } from "@/shell/pdfCommentHelpers";
 import type { ActiveSelection } from "@/shell/codeViewerHelpers";
 import { FileError, FilePages, fileReadDenied, refreshProjectFileLists } from "./ProjectFiles";
 
 const COMMENT_ANCHOR_MAX_CHARS = 2_000;
+const TEXT_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
+const PDF_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
+const IMAGE_PREVIEW_MAX_BYTES = 10 * 1024 * 1024;
 
 type FileSelection = Omit<ActiveSelection, "anchor_content"> & { anchor_content: string | null };
 
@@ -49,24 +53,6 @@ const PdfViewer = lazy(() =>
 const FileMarkdown = lazy(() =>
   import("./FactoryTicketMarkdown").then((module) => ({ default: module.TicketMarkdown })),
 );
-
-/** Adapt raw authorized bytes to the existing PDF viewer's filesystem-independent data shape. */
-async function pdfContent(blob: Blob, file: ProjectFile): Promise<FileContentResponse> {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  const chunks: string[] = [];
-  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
-    chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 0x8000)));
-  }
-  const content = btoa(chunks.join(""));
-  return {
-    object: "session.environment.filesystem.file_content",
-    path: file.filename,
-    content_type: file.content_type,
-    encoding: "base64",
-    content,
-    bytes: blob.size,
-  };
-}
 
 export function ProjectFileViewer({
   projectId,
@@ -99,9 +85,15 @@ export function ProjectFileViewer({
     >
       <DialogContent className="flex h-[85vh] max-w-[95vw] flex-col sm:max-w-6xl">
         <DialogHeader>
-          <DialogTitle>{file.data?.title || file.data?.filename || "File"}</DialogTitle>
+          <DialogTitle>
+            {!accessLost && (file.data?.title || file.data?.filename)
+              ? file.data.title || file.data.filename
+              : "File"}
+          </DialogTitle>
           <DialogDescription>
-            {file.data?.description || "Project file preview and comments"}
+            {!accessLost && file.data?.description
+              ? file.data.description
+              : "Project file preview and comments"}
           </DialogDescription>
         </DialogHeader>
         <div
@@ -126,6 +118,7 @@ export function ProjectFileViewer({
             level={level}
             selectionActionContainer={selectionActionContainer}
             onDeleted={onDeleted}
+            onReadDenied={file.refetch}
           />
         )}
       </DialogContent>
@@ -139,12 +132,14 @@ function FileBody({
   level,
   selectionActionContainer,
   onDeleted,
+  onReadDenied,
 }: {
   projectId: string;
   file: ProjectFile;
   level: number;
   selectionActionContainer: HTMLElement | null;
   onDeleted: (fileId: string) => void;
+  onReadDenied: () => Promise<unknown>;
 }) {
   const canEdit = canEditBoard(level);
   const [folder, setFolder] = useState(file.folder);
@@ -159,7 +154,10 @@ function FileBody({
   const client = useQueryClient();
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId);
   const canModifyComment = (comment: Comment) =>
-    canEdit && (comment.created_by == null || comment.created_by === viewerId);
+    canEdit &&
+    (comment.created_by === null ||
+      comment.created_by === undefined ||
+      comment.created_by === viewerId);
   const mime = mimeEssence(file.content_type);
   const isPdf = mime === "application/pdf";
   const isImage = classifyImage(mime).kind === "raster";
@@ -168,7 +166,11 @@ function FileBody({
   const isText =
     (mime.startsWith("text/") && mime !== "text/html") ||
     ["application/json", "application/xml"].includes(mime);
-  const previewable = isImage || isPdf || isText;
+  let previewLimit = TEXT_PREVIEW_MAX_BYTES;
+  if (isPdf) previewLimit = PDF_PREVIEW_MAX_BYTES;
+  else if (isImage) previewLimit = IMAGE_PREVIEW_MAX_BYTES;
+  const supportedPreview = isImage || isPdf || isText;
+  const previewable = supportedPreview && file.bytes <= previewLimit;
   const content = useQuery({
     queryKey: [...factoryKeys.file(projectId, file.id), "content"],
     queryFn: async ({ signal }) => {
@@ -176,7 +178,7 @@ function FileBody({
       return {
         blob,
         text: isText ? await blob.text() : "",
-        pdf: isPdf ? await pdfContent(blob, file) : null,
+        pdf: isPdf ? blob : null,
       };
     },
     retry: false,
@@ -214,6 +216,9 @@ function FileBody({
     getNextPageParam: (page) => page.next_cursor,
     retry: false,
   });
+  useEffect(() => {
+    if (fileReadDenied(content.error) || fileReadDenied(comments.error)) void onReadDenied();
+  }, [comments.error, content.error, onReadDenied]);
   useEffect(() => {
     const loadedIds = new Set(
       comments.data?.pages.flatMap((page) => page.data.map((comment) => comment.id)),
@@ -297,9 +302,9 @@ function FileBody({
     },
   });
   const download = useMutation({
-    mutationFn: async () => {
-      const blob = await readProjectFileContent(file.url);
-      triggerBrowserDownload(blob, file.filename);
+    mutationFn: () => downloadApiFile(file.url, file.filename),
+    onError: (error) => {
+      if (fileReadDenied(error)) void onReadDenied();
     },
   });
   const entries = [
@@ -309,7 +314,9 @@ function FileBody({
       ),
     ).values(),
   ].sort((left, right) => left.created_at - right.created_at || left.id.localeCompare(right.id));
-  const lostAccess = [content.error, comments.error, download.error].some(fileReadDenied);
+  const lostAccess = [content.error, comments.error].some(
+    (error) => error instanceof ApiError && [401, 403].includes(error.status),
+  );
   // A redacted PDF anchor may retain offsets but no longer contain valid geometry.
   const pdfComments = entries.filter((comment) => decodePdfAnchor(comment.anchor_content) !== null);
   const pdfSelection = useMemo(
@@ -319,6 +326,77 @@ function FileBody({
         : null,
     [selection],
   );
+  const renderPreview = () => {
+    if (!previewable)
+      return (
+        <p>
+          {supportedPreview
+            ? "File is too large to preview. Download to open it."
+            : "Preview unavailable for this file type. Download to open it."}
+        </p>
+      );
+    if (content.isPending) return <p role="status">Loading preview…</p>;
+    if (content.isError)
+      return (
+        <>
+          <FileError error={content.error} />
+          <Button variant="outline" onClick={() => void content.refetch()}>
+            Retry preview
+          </Button>
+        </>
+      );
+    if (lostAccess || !content.data) return null;
+    if (isImage)
+      return imageUrl ? (
+        <img src={imageUrl} alt={file.title || file.filename} className="max-w-full" />
+      ) : null;
+    if (isPdf && content.data.pdf)
+      return (
+        <Suspense fallback={<p>Loading PDF…</p>}>
+          <PdfViewer
+            data={content.data.pdf}
+            selectionActionContainer={selectionActionContainer}
+            canComment={canEdit}
+            comments={pdfComments}
+            activeSelection={pdfSelection}
+            onSetActiveSelection={canEdit ? setSelection : undefined}
+          />
+        </Suspense>
+      );
+    if (isMarkdown && !source)
+      return (
+        <Suspense fallback={<p>Loading Markdown…</p>}>
+          <FileMarkdown>{content.data.text}</FileMarkdown>
+        </Suspense>
+      );
+    return (
+      <pre
+        className="whitespace-pre-wrap break-words text-sm"
+        onMouseUp={(event) => {
+          if (!canEdit) return;
+          const selected = window.getSelection();
+          if (!selected?.rangeCount || selected.isCollapsed) return;
+          const range = selected.getRangeAt(0);
+          if (
+            !event.currentTarget.contains(range.startContainer) ||
+            !event.currentTarget.contains(range.endContainer)
+          )
+            return;
+          const before = range.cloneRange();
+          before.selectNodeContents(event.currentTarget);
+          before.setEnd(range.startContainer, range.startOffset);
+          const start = before.toString().length;
+          setSelection({
+            start_index: start,
+            end_index: start + range.toString().length,
+            anchor_content: range.toString(),
+          });
+        }}
+      >
+        {content.data.text}
+      </pre>
+    );
+  };
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
@@ -387,65 +465,7 @@ function FileBody({
           aria-label="File preview"
           className="min-h-48 min-w-0 flex-1 overflow-auto rounded-lg border p-3"
         >
-          {!previewable && <p>Preview unavailable for this file type. Download to open it.</p>}
-          {previewable && content.isPending && <p role="status">Loading preview…</p>}
-          {content.isError && (
-            <>
-              <FileError error={content.error} />
-              <Button variant="outline" onClick={() => void content.refetch()}>
-                Retry preview
-              </Button>
-            </>
-          )}
-          {!lostAccess &&
-            !content.isError &&
-            content.data &&
-            (isImage ? (
-              imageUrl && (
-                <img src={imageUrl} alt={file.title || file.filename} className="max-w-full" />
-              )
-            ) : isPdf && content.data.pdf ? (
-              <Suspense fallback={<p>Loading PDF…</p>}>
-                <PdfViewer
-                  data={content.data.pdf}
-                  selectionActionContainer={selectionActionContainer}
-                  canComment={canEdit}
-                  comments={pdfComments}
-                  activeSelection={pdfSelection}
-                  onSetActiveSelection={canEdit ? setSelection : undefined}
-                />
-              </Suspense>
-            ) : isMarkdown && !source ? (
-              <Suspense fallback={<p>Loading Markdown…</p>}>
-                <FileMarkdown>{content.data.text}</FileMarkdown>
-              </Suspense>
-            ) : (
-              <pre
-                className="whitespace-pre-wrap break-words text-sm"
-                onMouseUp={(event) => {
-                  if (!canEdit) return;
-                  const selected = window.getSelection();
-                  if (!selected?.rangeCount || selected.isCollapsed) return;
-                  const range = selected.getRangeAt(0);
-                  if (
-                    !event.currentTarget.contains(range.startContainer) ||
-                    !event.currentTarget.contains(range.endContainer)
-                  )
-                    return;
-                  const before = range.cloneRange();
-                  before.selectNodeContents(event.currentTarget);
-                  before.setEnd(range.startContainer, range.startOffset);
-                  const start = before.toString().length;
-                  setSelection({
-                    start_index: start,
-                    end_index: start + range.toString().length,
-                    anchor_content: range.toString(),
-                  });
-                }}
-              >
-                {content.data.text}
-              </pre>
-            ))}
+          {renderPreview()}
         </section>
         <section aria-label="File comments" className="flex flex-col gap-3 md:w-80 md:shrink-0">
           <h3 className="text-sm font-medium">Comments</h3>

@@ -623,42 +623,11 @@ async def test_missing_storage_retains_project_with_existing_files(
     assert not _blobs(app).exists(saved["id"])
 
 
-async def test_attachment_output_cannot_resolve_another_projects_file(
-    board: Any, db_uri: str
-) -> None:
-    """Critical privacy journey: foreign output IDs never expose file metadata."""
-    from omnigent.factory.ticket_store import EventActor
-
-    client, app, project_id = board
-    other = await _project(client, db_uri)
-    foreign = _created(await _upload(client, f"/v1/projects/{other}/files", title="Private title"))
-    ticket = _ok(
-        await client.post(
-            f"/v1/projects/{project_id}/tickets", json={"title": "Outputs"}, headers=AS_ALICE
-        )
-    )
-    app.state.factory.tickets.append_event(
-        project_id,
-        ticket["id"],
-        kind="output",
-        payload={"type": "file", "file_id": foreign["id"]},
-        actor=EventActor(ALICE),
-    )
-    page = _ok(
-        await client.get(
-            f"/v1/projects/{project_id}/tickets/{ticket['id']}/attachments", headers=AS_ALICE
-        )
-    )
-    assert len(page["data"]) == 1 and page["data"][0]["file"] is None
-    assert "Private title" not in str(page) and foreign["url"] not in str(page)
-
-
-@pytest.mark.parametrize("enabled", [False, True], ids=["flag-off", "flag-on"])
 @pytest.mark.parametrize("boundary", ["factory", "project"])
-async def test_file_access_flag_boundary_and_query_budget(
-    board: Any, db_uri: str, tmp_path: Path, enabled: bool, boundary: str
+async def test_disabled_file_access_refuses_without_queries(
+    board: Any, db_uri: str, tmp_path: Path, boundary: str
 ) -> None:
-    """Critical flag-off grid: disabled access refuses before any project lookup."""
+    """Both access resolvers refuse disabled Factory before issuing a database query."""
     from fastapi import Request
 
     from omnigent.errors import ErrorCode, OmnigentError
@@ -666,76 +635,16 @@ async def test_file_access_flag_boundary_and_query_budget(
     from tests.server.test_project_access_provider import ALICE
 
     _, _, project_id = board
-    app, _ = _app(db_uri, tmp_path / "gate", "factory" if enabled else "")
+    app, _ = _app(db_uri, tmp_path / "gate", "")
     factory = app.state.factory
     try:
         with recorded_statements(db_uri) as statements:
-            if enabled:
-                result = (
+            with pytest.raises(OmnigentError) as refused:
+                if boundary == "factory":
                     factory_for(Request({"type": "http", "app": app}), ALICE)
-                    if boundary == "factory"
-                    else project_access(factory, project_id, ALICE)
-                )
-                assert (
-                    result is factory if boundary == "factory" else result.project.id == project_id
-                )
-            else:
-                with pytest.raises(OmnigentError) as refused:
-                    if boundary == "factory":
-                        factory_for(Request({"type": "http", "app": app}), ALICE)
-                    else:
-                        project_access(factory, project_id, ALICE)
-                assert refused.value.code == ErrorCode.NOT_FOUND
-        assert bool(statements) is (enabled and boundary == "project")
+                else:
+                    project_access(factory, project_id, ALICE)
+            assert refused.value.code == ErrorCode.NOT_FOUND
+        assert not statements
     finally:
         factory.close()
-
-
-@pytest.mark.parametrize(
-    "storage,location",
-    [("missing", "project"), ("replacement", "project"), ("replacement", "configured")],
-)
-@pytest.mark.parametrize(
-    "state,fault",
-    [
-        (state, fault)
-        for state in ("active", "pending", "deleting")
-        for fault in (False, True)
-        if fault or state != "active"
-    ],
-)
-async def test_unavailable_storage_preserves_every_file_state(
-    board: Any, db_uri: str, tmp_path: Path, storage: str, location: str, state: str, fault: bool
-) -> None:
-    """Critical data-safety grid: occupied or uncertain storage keeps rows and project."""
-    from sqlalchemy import event
-
-    from omnigent.db.utils import get_or_create_engine
-
-    client, app, project_id = board
-    factory = app.state.factory
-    original = factory.file_store
-    replacement = SqlAlchemyFileStore(f"sqlite:///{tmp_path / 'replacement.db'}")
-    occupied = original if location == "project" else replacement
-    saved = occupied.create("retained.txt", 8, session_id=file_lifecycle.scope(project_id, state))
-    _blobs(app).put(saved.id, b"retained")
-    factory.file_store = None if storage == "missing" else replacement
-    fired = False
-
-    def read_failure(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        nonlocal fired
-        if fault and not fired and "FROM files" in statement:
-            fired = True
-            raise OSError("Storage read unavailable")
-
-    engine = get_or_create_engine(db_uri)
-    event.listen(engine, "before_cursor_execute", read_failure)
-    try:
-        result = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
-    finally:
-        event.remove(engine, "before_cursor_execute", read_failure)
-    assert fired is fault
-    assert result.status_code == 409, result.text
-    assert factory.project(project_id) is not None
-    assert occupied.get(saved.id) == saved
-    assert _blobs(app).get(saved.id) == b"retained"

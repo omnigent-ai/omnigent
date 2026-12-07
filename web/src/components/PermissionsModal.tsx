@@ -67,10 +67,8 @@ import { automationSharePath } from "@/lib/automationFromSession";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 import type { SavedWorkflow } from "@/hooks/useSavedWorkflows";
 import type { Session } from "@/lib/types";
-import { type Space, setSpaceShareMode } from "@/spaces/api/spaceApi";
-import { updateCachedSpace } from "@/spaces/ui/spaceQueries";
+import type { Space } from "@/spaces/api/spaceApi";
 import { spaceLink, spaceTemplateLink } from "@/spaces/ui/spaceNavigation";
-import { useOmnigentAnalytics } from "@/lib/analytics";
 import { cn } from "@/lib/utils";
 
 const PUBLIC_USER = "__public__";
@@ -196,15 +194,11 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   // server-side gate is the real enforcement point regardless.
   const info = useServerInfo();
   // A space is shared as a space (view, edit, manage) or as a template (template use only),
-  // where the server supports template links. Read-only sharing allows template use too: it
-  // gives less than Can view.
+  // set when it is made. Template use is offered where the server supports template links.
   const templateLinks = info !== "loading" && info.space_template_links === true;
-  const templatesSupported = templateLinks;
-  const [shareMode, setShareMode] = useState(space?.share_mode ?? "space");
-  useEffect(() => setShareMode(space?.share_mode ?? "space"), [space?.share_mode]);
-  const templateMode = templateLinks && shareMode === "template";
+  const templateMode = templateLinks && space?.share_mode === "template";
   // A deployment's own access rules can share templates without grants kept here; then the
-  // dialog offers the mode and the link, not a list of grants it can't read.
+  // dialog offers the template link, not a list of grants it can't read.
   const grantsManaged =
     !space || info === "loading" || info.space_sharing !== false || !templateLinks;
   const spaceLevels = SPACE_LEVELS.filter((level) =>
@@ -559,37 +553,6 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
             </div>
           </DialogDescription>
         </DialogHeader>
-        {space && templatesSupported && (
-          <div className="flex flex-col gap-2">
-            <span id="space-share-mode-label" className="text-sm font-medium">
-              Share as
-            </span>
-            <ShareModeToggle
-              labelledBy="space-share-mode-label"
-              componentId="diagnostics.permissions.space_share_mode"
-              value={shareMode === "template" ? "template" : "space"}
-              onSelect={(next) => {
-                setError(null);
-                setSpaceShareMode(space.id, next).then(
-                  (saved) => {
-                    setShareMode(saved.share_mode ?? next);
-                    // The space's toolbar and lists read its mode from the cache.
-                    updateCachedSpace(queryClient, saved);
-                  },
-                  (err: unknown) =>
-                    setError(
-                      err instanceof Error &&
-                        /shared with anyone|Remove everyone/i.test(err.message)
-                        ? "Remove everyone it’s shared with before changing how it’s shared."
-                        : err instanceof Error
-                          ? err.message
-                          : "Couldn’t change how it’s shared.",
-                    ),
-                );
-              }}
-            />
-          </div>
-        )}
         {managingAutomation && (
           <AutomationCallout
             title="Sharing is managed by an automation"
@@ -1155,78 +1118,6 @@ function getDeepLink(
     // Unparseable transform output: fall back to the current origin's host.
     return `omnigent://${window.location.host}${path}`;
   }
-}
-
-/** Copies the link that opens a space; only the people it is shared with can open it. */
-const SHARE_MODES = [
-  { value: "space", label: "Space" },
-  { value: "template", label: "Template" },
-] as const;
-
-type ShareMode = (typeof SHARE_MODES)[number]["value"];
-
-/** Two full-width choices, Space and Template, as a radio group. */
-function ShareModeToggle({
-  labelledBy,
-  componentId,
-  value,
-  onSelect,
-}: {
-  labelledBy: string;
-  componentId: string;
-  value: ShareMode;
-  onSelect: (value: ShareMode) => void;
-}) {
-  const { trackValueChange } = useOmnigentAnalytics();
-  const refs = useRef(new Map<ShareMode, HTMLButtonElement | null>());
-  const select = (next: ShareMode) => {
-    if (next === value) return;
-    trackValueChange(componentId, "select", next, { valueHasNoPii: true });
-    onSelect(next);
-  };
-  return (
-    <div
-      role="radiogroup"
-      aria-labelledby={labelledBy}
-      className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1"
-    >
-      {SHARE_MODES.map((mode, index) => {
-        const selected = mode.value === value;
-        return (
-          <button
-            key={mode.value}
-            ref={(element) => {
-              refs.current.set(mode.value, element);
-            }}
-            type="button"
-            role="radio"
-            aria-checked={selected}
-            tabIndex={selected ? 0 : -1}
-            onClick={() => select(mode.value)}
-            onKeyDown={(event) => {
-              const forward = event.key === "ArrowRight" || event.key === "ArrowDown";
-              const backward = event.key === "ArrowLeft" || event.key === "ArrowUp";
-              if (!forward && !backward) return;
-              event.preventDefault();
-              const next =
-                SHARE_MODES[(index + (forward ? 1 : -1) + SHARE_MODES.length) % SHARE_MODES.length]
-                  .value;
-              select(next);
-              refs.current.get(next)?.focus();
-            }}
-            className={cn(
-              "h-9 cursor-pointer rounded-md text-sm font-medium transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none",
-              selected
-                ? "bg-background text-foreground shadow-sm ring-1 ring-border"
-                : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
-            )}
-          >
-            {mode.label}
-          </button>
-        );
-      })}
-    </div>
-  );
 }
 
 function SpaceCopyLinkButton({

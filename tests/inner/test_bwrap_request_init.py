@@ -7,6 +7,7 @@ import errno
 import io
 import json
 import logging
+import os
 import signal
 import socket
 import subprocess
@@ -23,6 +24,12 @@ pytestmark = pytest.mark.posix_only
 
 _TOKEN = b"5" * 64
 _CONFIG = request_init._RequestConfig(_TOKEN, ("/bin/sh", "-c", "true"), "/workspace", {})
+
+
+@pytest.fixture(autouse=True)
+def _private_os(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep OS patches local so other threads' closes and waits run normally.
+    monkeypatch.setattr(request_init, "os", SimpleNamespace(**vars(os)))
 
 
 def _control_socket() -> MagicMock:

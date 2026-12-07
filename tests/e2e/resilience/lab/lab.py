@@ -30,6 +30,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import stat
 import sys
 import tempfile
@@ -1003,7 +1004,14 @@ class Lab:
             path.write_text("")
         return path
 
-    def _spawn(self, name: str, argv: list[str], env: dict[str, str]) -> ManagedProcess:
+    def _spawn(
+        self,
+        name: str,
+        argv: list[str],
+        env: dict[str, str],
+        *,
+        listener: socket.socket | None = None,
+    ) -> ManagedProcess:
         process = ManagedProcess(
             name,
             argv,
@@ -1011,6 +1019,7 @@ class Lab:
             cwd=self.root,
             log_path=self.logs / f"{name}.log",
             events=self.events,
+            listener=listener,
         )
         process.start()
         self._processes.append(process)
@@ -1068,8 +1077,10 @@ class Lab:
             "--config",
             str(config_home / "server.yaml"),
         ]
-        self._server_port_reservation.close()
-        self._server = self._spawn("server", argv, env)
+        try:
+            self._server = self._spawn("server", argv, env, listener=self._server_port_reservation)
+        finally:
+            self._server_port_reservation.close()
         self._wait_server_healthy()
 
     def _wait_server_healthy(self) -> None:
@@ -1210,7 +1221,10 @@ class Lab:
         def _online() -> bool | None:
             if not runner.running:
                 raise RuntimeError(f"runner exited:\n{runner.log_tail()}")
-            response = observer.get(f"/v1/runners/{self.runner_id}/status")
+            try:
+                response = observer.get(f"/v1/runners/{self.runner_id}/status")
+            except httpx.TransportError:
+                return None
             return True if response.status_code == 200 and response.json().get("online") else None
 
         wait_for(_online, timeout=_STARTUP_TIMEOUT_S, what="the runner to come online")
