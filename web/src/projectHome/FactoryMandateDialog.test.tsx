@@ -427,10 +427,14 @@ describe("mandate proposals", () => {
     expect(diff.querySelector('[data-kind="removed"]')).toHaveTextContent("Ship weekly.");
     expect(diff.querySelector('[data-kind="added"]')).toHaveTextContent("Ship daily.");
 
+    // The settings re-read that follows an Accept fails; the dialog keeps what it accepted.
+    server.failSettingsReads = 1;
     fireEvent.click(within(cards[0]).getByRole("button", { name: "Accept" }));
     await waitFor(() =>
       expect(within(section).getAllByRole("group", { name: "Proposed mandate" })).toHaveLength(1),
     );
+    await waitFor(() => expect(server.failSettingsReads).toBe(0));
+    expect(within(dialog).queryByRole("alert")).toBeNull();
     expect(server.mandate).toBe("Keep payments safe.\nShip daily.");
     // The draft follows the accepted mandate, so nothing is left unsaved.
     expect(field).toHaveValue("Keep payments safe.\nShip daily.");
@@ -452,11 +456,18 @@ describe("mandate proposals", () => {
       expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull(),
     );
     expect(server.mandate).toBe("Keep payments safe.\nShip daily.");
+
+    // Editing starts from the accepted mandate and saves as usual.
+    fireEvent.change(field, { target: { value: "Keep payments safe.\nShip daily.\nTest first." } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mandate" })).toBeNull());
+    expect(server.mandate).toBe("Keep payments safe.\nShip daily.\nTest first.");
     expect(writes(server.recorded).map(({ method, path }) => `${method} ${path}`)).toEqual([
       `POST ${PROJECT}/factory/mandate-proposals`,
       `POST ${PROJECT}/factory/mandate-proposals`,
       `POST ${PROJECT}/factory/mandate-proposals/proposal-1/accept`,
       `POST ${PROJECT}/factory/mandate-proposals/proposal-2/dismiss`,
+      `PATCH ${PROJECT}/factory/settings`,
     ]);
   });
 

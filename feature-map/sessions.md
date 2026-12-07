@@ -743,8 +743,9 @@ the header menu), and each place is a separate entry point.
   against the current mandate with hidden characters spelled out as ⟨U+…⟩ and
   counted in a warning; the owner and Managers **Accept** one to make it the
   mandate (not while edits are unsaved) or **Dismiss** it, and others only read
-  them. Proposals still listed after an Accept are marked as predating it and
-  can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`). Lane
+  them. If the proposals fail to load, the alert's **Try again** reads them again
+  and lists them. Proposals still listed after an Accept are marked as predating
+  it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`). Lane
   headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
