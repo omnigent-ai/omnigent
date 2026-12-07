@@ -100,6 +100,37 @@ const press = (element: Element) => {
 };
 const waitUntilArmed = () => waitFor(() => expect(armed()).toBe(true));
 
+/** One AskUserQuestion prompt with two questions: framework (React, Vue) and bundler. */
+function questionItems(elicitationId: string): InboxItem[] {
+  return collectInboxItems([
+    {
+      row: conversation(),
+      pendingElicitations: [
+        {
+          elicitation_id: elicitationId,
+          params: {
+            message: "Pick two",
+            mode: "form",
+            requested_schema: {},
+            ask_user_question: {
+              questions: [
+                {
+                  question: "Which framework?",
+                  options: [{ label: "React" }, { label: "Vue" }],
+                },
+                {
+                  question: "Which bundler?",
+                  options: [{ label: "Vite" }, { label: "esbuild" }],
+                },
+              ],
+            },
+          },
+        },
+      ],
+    },
+  ]);
+}
+
 beforeEach(() => {
   vi.mocked(sessionsApi.approve).mockReset();
   vi.mocked(sessionsApi.approve).mockResolvedValue(
@@ -170,31 +201,43 @@ describe("SpacePendingInputPopover", () => {
     }
   });
 
-  it("never arms while presses keep coming, then answers after a real pause", async () => {
-    renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
-    const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
-    const pause = (ms: number) =>
-      act(async () => {
-        await new Promise((resolve) => {
-          setTimeout(resolve, ms);
-        });
-      });
+  it("a rejected tap doesn't restart the wait, so a tap once it ends goes through", () => {
+    vi.useFakeTimers();
+    try {
+      renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+      const approveButton = screen.getByRole("button", { name: /^(Accept|Approve|Allow)/ });
 
-    // Presses 200 ms apart run past the first 600 ms: each held one starts the interval over.
-    press(approveButton);
-    await pause(200);
-    press(approveButton);
-    await pause(200);
-    press(approveButton);
-    await pause(200);
-    press(approveButton);
-    await pause(200);
-    press(approveButton);
-    expect(sessionsApi.approve).not.toHaveBeenCalled();
+      // Two taps 100 ms apart land inside the 250 ms wait: each is rejected.
+      act(() => vi.advanceTimersByTime(100));
+      press(approveButton);
+      act(() => vi.advanceTimersByTime(100));
+      press(approveButton);
+      expect(sessionsApi.approve).not.toHaveBeenCalled();
 
+      // The wait ended 250 ms after the popover last changed, not 250 ms after the last tap.
+      act(() => vi.advanceTimersByTime(60));
+      expect(armed()).toBe(true);
+      press(approveButton);
+      expect(sessionsApi.approve).toHaveBeenCalledWith(
+        "sess_1",
+        "eli_1",
+        expect.objectContaining({ action: "accept" }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("answers a tap on an option's text, not only on its radio", async () => {
+    renderPopover(questionItems("eli_q"));
     await waitUntilArmed();
-    press(approveButton);
-    await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(1));
+
+    const optionText = screen.getByText("Vue");
+    fireEvent.pointerDown(optionText);
+    fireEvent.pointerUp(optionText);
+    fireEvent.click(optionText, { detail: 1 });
+
+    expect(screen.getByLabelText(/^Vue/)).toBeChecked();
   });
 
   it("doesn't count a press that went down before it armed and came up after", async () => {
@@ -210,34 +253,6 @@ describe("SpacePendingInputPopover", () => {
   });
 
   it("re-arms on any change inside it: Next turning into Submit, a late card, a resize", async () => {
-    const question = (id: string) =>
-      collectInboxItems([
-        {
-          row: conversation(),
-          pendingElicitations: [
-            {
-              elicitation_id: id,
-              params: {
-                message: "Pick two",
-                mode: "form",
-                requested_schema: {},
-                ask_user_question: {
-                  questions: [
-                    {
-                      question: "Which framework?",
-                      options: [{ label: "React" }, { label: "Vue" }],
-                    },
-                    {
-                      question: "Which bundler?",
-                      options: [{ label: "Vite" }, { label: "esbuild" }],
-                    },
-                  ],
-                },
-              },
-            },
-          ],
-        },
-      ]);
     const resized: (() => void)[] = [];
     vi.stubGlobal(
       "ResizeObserver",
@@ -253,7 +268,7 @@ describe("SpacePendingInputPopover", () => {
       // A late card: opened while the prompts load, armed, then the card arrives.
       const { setItems } = renderPopover([]);
       await waitUntilArmed();
-      setItems(question("eli_q"));
+      setItems(questionItems("eli_q"));
       // The DOM change is seen as it settles.
       await waitFor(() => expect(armed()).toBe(false));
       await waitUntilArmed();
