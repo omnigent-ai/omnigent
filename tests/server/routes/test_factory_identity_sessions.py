@@ -4077,6 +4077,36 @@ async def test_lead_rollover_crash_and_delivery_contract(
         if phase in {"placement-missing", "placement-joined"}:
             assert active == old.id
             assert not store.get_conversation(old.id).archived
+            if phase == "placement-missing":
+                # A skipped reservation must not outlive compaction's trigger reset.
+                from omnigent.entities.conversation import CompactionData
+
+                released = store.get_conversation(old.id).labels[RESERVATION]
+                assert json.loads(released)["at"] == 0
+                [last] = store.list_items(old.id).data
+                store.append(
+                    old.id,
+                    [
+                        NewConversationItem(
+                            type="compaction",
+                            response_id="compacted",
+                            data=CompactionData(
+                                summary="Initial work summarized",
+                                last_item_id=last.id,
+                                token_count=1,
+                            ),
+                        )
+                    ],
+                )
+                store.set_host_id(old.id, _online_host(app, monkeypatch))
+                await rollover.check(old.id, ALICE)
+                assert (
+                    factory.identities.get_identity(
+                        project_id, LEAD_IDENTITY_UUID
+                    ).active_session_id
+                    == old.id
+                )
+                assert store.get_conversation(old.id).labels[RESERVATION] == released
         else:
             assert active != old.id
             assert store.get_conversation(active).host_id == placement_host
@@ -4654,6 +4684,16 @@ async def test_lead_rollover_crash_and_delivery_contract(
         assert not store.get_conversation(old.id).archived
         assert FINISHED not in store.get_conversation(active).labels
         if phase == "archive-flag":
+            # Reopening admission must not replay successor-owned input in cold history.
+            from omnigent.stores.conversation_store import TRANSFERRED_INPUT_RESPONSE_ID
+
+            receipt = store.get_item(old.id, pending.id)
+            assert receipt is not None and receipt.response_id == TRANSFERRED_INPUT_RESPONSE_ID
+            assert receipt.data == pending.data
+            for order in ("asc", "desc"):
+                assert pending.id not in {
+                    item.id for item in store.list_items(old.id, order=order).data
+                }
             assert not store.get_conversation(old.id).labels.get(
                 PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed"
             )

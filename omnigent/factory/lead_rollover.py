@@ -337,19 +337,20 @@ class LeadRollover:
         state = _claim_state(previous_claim)
         if state is not None and now_epoch() - state["at"] < RESERVATION_SECONDS:
             return False
-        if state is None:
-            compacted = await asyncio.to_thread(
-                store.list_items, old.id, limit=1, order="desc", type="compaction"
+        # An expired or released pre-swap claim must still meet the current threshold.
+        compacted = await asyncio.to_thread(
+            store.list_items, old.id, limit=1, order="desc", type="compaction"
+        )
+        position = (
+            await asyncio.to_thread(
+                store.transcript_boundary_after_item, old.id, compacted.data[0].id
             )
-            position = (
-                await asyncio.to_thread(
-                    store.transcript_boundary_after_item, old.id, compacted.data[0].id
-                )
-                if compacted.data
-                else 0
-            ) or 0
-            if not over_threshold(old, settings, compacted_position=position):
-                return True
+            if compacted.data
+            else 0
+        ) or 0
+        if not over_threshold(old, settings, compacted_position=position):
+            return True
+        if state is None:
             state = {"position": old.next_position or 0}
         state = {**state, "at": now_epoch(), "token": uuid.uuid4().hex}
         claim = json.dumps(state)

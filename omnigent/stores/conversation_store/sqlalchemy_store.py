@@ -3706,7 +3706,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .where(
                     SqlConversationItem.workspace_id == current_workspace_id(),
                     SqlConversationItem.conversation_id == conversation_id,
-                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+                    SqlConversationItem.response_id.not_in(
+                        (PENDING_INPUT_RESPONSE_ID, TRANSFERRED_INPUT_RESPONSE_ID)
+                    ),
                 )
             )
             if before_position is not None:
