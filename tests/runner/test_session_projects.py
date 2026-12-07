@@ -1,6 +1,10 @@
 """Runner-side argument handling and error mapping for the project tools."""
 
 import json
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -27,6 +31,50 @@ CHECKED_INFO = {"session_move_source_checks": True}
 
 def _client(handler) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://server")
+
+
+@contextmanager
+def _real_http_server(respond):
+    requests: list[dict[str, object]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _dispatch(self) -> None:
+            parsed = urlsplit(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b""
+            body = json.loads(raw) if raw else None
+            query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+            request = {
+                "method": self.command,
+                "path": parsed.path,
+                "query": query,
+                "body": body,
+            }
+            requests.append(request)
+            status, payload = respond(request)
+            encoded = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        do_GET = _dispatch
+        do_POST = _dispatch
+        do_PATCH = _dispatch
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 @pytest.mark.parametrize(
@@ -680,9 +728,7 @@ async def test_project_rename_reports_an_incomplete_member_cursor(cursor):
             if request.url.params.get("after") == "same":
                 return httpx.Response(200, json={"data": [], "has_more": True, "last_id": "same"})
             row = {"id": PARENT, "labels": {"omni_project": "Q3"}}
-            return httpx.Response(
-                200, json={"data": [row], "has_more": True, "last_id": cursor}
-            )
+            return httpx.Response(200, json={"data": [row], "has_more": True, "last_id": cursor})
         return base(request)
 
     async with _client(handler) as client:
@@ -691,7 +737,9 @@ async def test_project_rename_reports_an_incomplete_member_cursor(cursor):
         )
     assert result["status"] == "partial"
     assert "could not be listed completely" in result["warning"]
-    assert len([r for r in requests if r.url.path == "/v1/sessions"]) == (1 if cursor is None else 2)
+    assert len([r for r in requests if r.url.path == "/v1/sessions"]) == (
+        1 if cursor is None else 2
+    )
 
 
 async def test_label_folder_is_not_promoted_from_an_incomplete_member_page():
@@ -1044,3 +1092,66 @@ async def test_update_only_archives_another_sub_agent(session_id, args, error):
         )
     assert error in result["error"], result
     assert not [r for r in requests if r.method != "GET"]
+
+
+async def test_label_folder_is_not_promoted_after_an_incomplete_live_member_scan():
+    def respond(request):
+        if request["path"] == "/v1/info":
+            return 200, {"session_organize_source_checks": True}
+        if request["path"] == "/v1/projects":
+            return 200, {"data": [], "has_more": False}
+        if request["path"] == "/v1/sessions":
+            row = {"id": PARENT, "labels": {"omni_project": "Q3"}}
+            return 200, {"data": [row], "has_more": True}
+        return 404, {"detail": "unexpected route"}
+
+    with _real_http_server(respond) as (base_url, requests):
+        async with httpx.AsyncClient(base_url=base_url) as client:
+            result = json.loads(
+                await execute_project_update({"project": "Q3", "name": "Q4"}, client, SOURCE)
+            )
+
+    assert result == {
+        "project": "Q3",
+        "error": "the project's sessions could not be listed completely",
+    }
+    assert [(request["method"], request["path"]) for request in requests] == [
+        ("GET", "/v1/info"),
+        ("GET", "/v1/projects"),
+        ("GET", "/v1/sessions"),
+    ]
+
+
+async def test_existing_project_rename_reports_partial_live_member_scan():
+    def respond(request):
+        if request["path"] == "/v1/info":
+            return 200, {"session_organize_source_checks": True}
+        if request["path"] == "/v1/projects" and request["method"] == "GET":
+            return 200, {"data": [{"id": PROJECT_ID, "name": "Q3"}], "has_more": False}
+        if request["path"] == f"/v1/projects/{PROJECT_ID}" and request["method"] == "PATCH":
+            return 200, {"id": PROJECT_ID, "name": "Q4"}
+        if request["path"] == "/v1/sessions" and request["method"] == "GET":
+            row = {"id": PARENT, "labels": {"omni_project": "Q3"}}
+            return 200, {"data": [row], "has_more": True}
+        if request["path"] == f"/v1/sessions/{PARENT}" and request["method"] == "PATCH":
+            return 200, {"id": PARENT}
+        return 404, {"detail": "unexpected route"}
+
+    with _real_http_server(respond) as (base_url, requests):
+        async with httpx.AsyncClient(base_url=base_url) as client:
+            result = json.loads(
+                await execute_project_update({"project": "Q3", "name": "Q4"}, client, SOURCE)
+            )
+
+    assert result["project"] == "Q4"
+    assert result["previous_name"] == "Q3"
+    assert result["status"] == "partial"
+    assert "could not be listed completely" in result["warning"]
+    assert [
+        (request["method"], request["path"])
+        for request in requests
+        if request["method"] == "PATCH"
+    ] == [
+        ("PATCH", f"/v1/projects/{PROJECT_ID}"),
+        ("PATCH", f"/v1/sessions/{PARENT}"),
+    ]
