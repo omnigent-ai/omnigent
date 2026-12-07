@@ -9,7 +9,7 @@ import re
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from starlette.datastructures import Headers
@@ -216,13 +216,30 @@ async def deliver_turn(
     stable_id: str,
     automatic: str | None = None,
 ) -> bool | None:
+    """Accept a turn, preserving the delivered/saved, drop and retry results."""
+    result = await deliver_turn_result(
+        app, inputs, conv, text, user_id=user_id, stable_id=stable_id, automatic=automatic
+    )
+    return True if isinstance(result, str) else result
+
+
+async def deliver_turn_result(
+    app: Any,
+    inputs: ManagedStartupInputs,
+    conv: Conversation,
+    text: str,
+    *,
+    user_id: str | None,
+    stable_id: str,
+    automatic: str | None = None,
+) -> Literal["delivering", "saved", False] | None:
     """Save *text* as the session's next user turn and start delivering it.
 
     A turn can also be saved for another live replica while Factory and host
     sharding are enabled. A retry with the same *stable_id*, 32 lowercase hex
     characters, finds the saved turn instead of adding another.
 
-    :returns: True for delivered or saved, False to drop, or None to retry later.
+    :returns: The accepted state, False to drop, or None to retry later.
     """
     local = inputs.drains_here(app, conv)
     if not local:
@@ -230,7 +247,7 @@ async def deliver_turn(
             return False
         saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
         if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
-            return True
+            return "delivering"
         flags = getattr(app.state, "feature_flags", None)
         if not (
             getattr(app.state, "host_sharded", False)
@@ -270,7 +287,9 @@ async def deliver_turn(
         saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
         if saved is None:
             return None
-    return True if not local or await inputs.deliver_pending(app, conv.id) else None
+    if not local:
+        return "saved"
+    return "delivering" if await inputs.deliver_pending(app, conv.id) else None
 
 
 class ManagedStartupInputs:

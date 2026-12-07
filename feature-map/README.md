@@ -113,6 +113,9 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 
 ## Features
 
+- [Factory project Summary](./factory-summary.md) covers KPI values, activity
+  insights and recorded PR metrics under one project view.
+
 - [Automation failure visibility](./automation-failures.md) covers failed-run card
   warnings, Inbox surfacing, session deduplication and browser-local dismissal.
 

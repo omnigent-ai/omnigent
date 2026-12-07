@@ -1,4 +1,4 @@
-// A pull request's own header actions: the Pull Request Actions menu with Refresh Pull Request,
+// A pull request's own header actions: the Pull request actions menu with Refresh pull request,
 // its links and its removals, each run as its shared command says, with a failed refresh said
 // under it.
 
@@ -50,7 +50,7 @@ function renderActions({
         commands={commands}
         refreshing={refreshing}
         removeFinished={{
-          menuLabel: "Remove Closed Pull Requests",
+          menuLabel: "Remove closed pull requests",
           availability: finished,
           run: removeFinished,
         }}
@@ -61,7 +61,7 @@ function renderActions({
 }
 
 const openMenu = () => {
-  fireEvent.keyDown(screen.getByRole("button", { name: "Pull Request Actions" }), { key: "Enter" });
+  fireEvent.keyDown(screen.getByRole("button", { name: "Pull request actions" }), { key: "Enter" });
   return screen.getByRole("menu");
 };
 const itemNames = (menu: HTMLElement) =>
@@ -69,31 +69,31 @@ const itemNames = (menu: HTMLElement) =>
     .getAllByRole("menuitem")
     .map((item) => item.textContent);
 
-describe("Pull Request Actions", () => {
-  it("leads with Refresh Pull Request, then its links, then its removals", () => {
+describe("Pull request actions", () => {
+  it("leads with Refresh pull request, then its links, then its removals", () => {
     renderActions();
     // The header has no refresh button of its own: the menu holds it.
-    expect(screen.queryByRole("button", { name: "Refresh Pull Request" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Refresh pull request" })).toBeNull();
     const menu = openMenu();
     const names = itemNames(menu);
-    expect(names[0]).toBe("Refresh Pull Request");
+    expect(names[0]).toBe("Refresh pull request");
     expect(names).toContain("Open on GitHub");
     expect(names).toContain("Copy GitHub link");
-    expect(names.slice(-2)).toEqual(["Remove from this session", "Remove Closed Pull Requests"]);
+    expect(names.slice(-2)).toEqual(["Remove from this session", "Remove closed pull requests"]);
     expect(within(menu).getAllByRole("separator").length).toBeGreaterThanOrEqual(3);
   });
 
   it("says nothing and shows the menu glyph while no refresh runs", () => {
     renderActions();
     expect(screen.queryByRole("status")).toBeNull();
-    const trigger = screen.getByRole("button", { name: "Pull Request Actions" });
+    const trigger = screen.getByRole("button", { name: "Pull request actions" });
     expect(trigger).not.toHaveAttribute("aria-busy");
     expect(trigger.querySelector("svg")).not.toHaveClass("animate-spin");
   });
 
   it("refreshes this pull request from the menu", () => {
     const { runs } = renderActions();
-    fireEvent.click(within(openMenu()).getByRole("menuitem", { name: "Refresh Pull Request" }));
+    fireEvent.click(within(openMenu()).getByRole("menuitem", { name: "Refresh pull request" }));
     expect(runs.get("refresh")).toHaveBeenCalledTimes(1);
   });
 
@@ -103,14 +103,14 @@ describe("Pull Request Actions", () => {
       refresh: unavailableBecause(REFRESHING_PULL_REQUEST_REASON),
     });
     expect(screen.getByRole("status")).toHaveTextContent("Refreshing…");
-    const trigger = screen.getByRole("button", { name: "Pull Request Actions" });
+    const trigger = screen.getByRole("button", { name: "Pull request actions" });
     expect(trigger).toHaveAttribute("aria-busy", "true");
     // The spinner takes the menu glyph's place, so the header's actions keep their width.
     expect(trigger.querySelectorAll("svg")).toHaveLength(1);
     expect(trigger.querySelector("svg")).toHaveClass("animate-spin");
     expect(screen.getByRole("status")).toHaveClass("sr-only");
     expect(
-      within(openMenu()).getByRole("menuitem", { name: "Refresh Pull Request" }),
+      within(openMenu()).getByRole("menuitem", { name: "Refresh pull request" }),
     ).toHaveAttribute("aria-disabled", "true");
   });
 
@@ -120,7 +120,7 @@ describe("Pull Request Actions", () => {
     expect(runs.get("remove")).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     fireEvent.click(
-      within(openMenu()).getByRole("menuitem", { name: "Remove Closed Pull Requests" }),
+      within(openMenu()).getByRole("menuitem", { name: "Remove closed pull requests" }),
     );
     expect(removeFinished).toHaveBeenCalledTimes(1);
   });
@@ -132,10 +132,10 @@ describe("Pull Request Actions", () => {
     });
     const menu = openMenu();
     expect(
-      within(menu).getByRole("menuitem", { name: "Refresh Pull Request" }),
+      within(menu).getByRole("menuitem", { name: "Refresh pull request" }),
     ).not.toHaveAttribute("aria-disabled");
     expect(
-      within(menu).getByRole("menuitem", { name: "Remove Closed Pull Requests" }),
+      within(menu).getByRole("menuitem", { name: "Remove closed pull requests" }),
     ).toHaveAttribute("aria-disabled", "true");
   });
 
@@ -145,12 +145,12 @@ describe("Pull Request Actions", () => {
         <PullRequestHeaderActions commands={[]} refreshing={false} removeFinished={null} />
       </TooltipProvider>,
     );
-    expect(screen.getByRole("button", { name: "Pull Request Actions" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Pull request actions" })).toBeDisabled();
   });
 });
 
 describe("a refresh that didn't go through", () => {
-  it("says why under the header, with Try Again", () => {
+  it("says why under the header, with Try again", () => {
     const tryAgain = vi.fn();
     const { rerender } = render(
       <PullRequestRefreshNotice
@@ -162,7 +162,7 @@ describe("a refresh that didn't go through", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(
       "Couldn’t refresh this pull request: GitHub didn't answer.",
     );
-    fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(tryAgain).toHaveBeenCalledTimes(1);
     rerender(
       <PullRequestRefreshNotice failure={{ kind: "timed-out" }} refreshing onTryAgain={tryAgain} />,
@@ -170,7 +170,7 @@ describe("a refresh that didn't go through", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(
       "Refreshing this pull request is taking longer than it should.",
     );
-    expect(screen.getByRole("button", { name: "Try Again" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeDisabled();
     rerender(<PullRequestRefreshNotice failure={null} refreshing={false} onTryAgain={tryAgain} />);
     expect(screen.queryByRole("alert")).toBeNull();
   });
