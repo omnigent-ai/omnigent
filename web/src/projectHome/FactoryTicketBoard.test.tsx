@@ -1193,6 +1193,17 @@ describe("Factory project KPI definitions", () => {
     expect(screen.getByRole("button", { name: "Add a KPI" })).toBeDisabled();
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My next draft");
+    fireEvent.click(boardLink);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+    fireEvent.click(await screen.findByRole("button", { name: "KPI definitions" }));
+    const pendingName = await screen.findByRole("textbox", { name: "KPI 1 name" });
+    expect(pendingName).toBeDisabled();
+    expect(pendingName).toHaveValue("My next draft");
+    expect(screen.getByRole("button", { name: "Save KPIs" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Discard draft and reload" })).toBeDisabled();
+    fireEvent.submit(screen.getByRole("button", { name: "Save KPIs" }).closest("form")!);
+    expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(3);
     await act(async () => {
       finishSave([200, { revision, kpis }]);
     });

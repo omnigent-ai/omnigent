@@ -93,6 +93,7 @@ export function FactoryProjectKpis({
       return (
         <KpiEditor
           projectId={projectId}
+          pending={busy}
           current={editing}
           rows={rows}
           setRows={setRows}
@@ -169,7 +170,7 @@ export function FactoryProjectKpis({
     <Dialog
       open={open && active}
       onOpenChange={(next) => {
-        if (busy) return;
+        if (busy && !next) return;
         setOpen(next);
       }}
     >
@@ -196,6 +197,7 @@ export function FactoryProjectKpis({
 
 function KpiEditor({
   projectId,
+  pending,
   current,
   rows,
   setRows,
@@ -205,6 +207,7 @@ function KpiEditor({
   onClose,
 }: {
   projectId: string;
+  pending: boolean;
   current: EditableKpis;
   rows: Draft[];
   setRows: Dispatch<SetStateAction<Draft[]>>;
@@ -241,7 +244,7 @@ function KpiEditor({
     saveError.status === 409 &&
     saveError.code === "kpi_definitions_unreadable";
   const conflict = refused && saveError.code === "conflict";
-  const busy = save.isPending || reload.isPending;
+  const busy = pending || save.isPending || reload.isPending;
   function conflictHint() {
     if (unreadable)
       return " Saved definitions are preserved, and your draft is kept. Copy any changes you want to keep before choosing Discard draft and reload.";
