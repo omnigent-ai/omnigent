@@ -9,6 +9,7 @@ import { useFactoryAttention } from "./useFactoryAttention";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -24,6 +25,8 @@ it.each([
 ] as const)(
   "fetches and clears only available, already-listed sessions (Factory=%s)",
   async (mode) => {
+    if (mode === "unsupported" || mode === "continuation")
+      vi.useFakeTimers({ shouldAdvanceTime: true });
     const deployment = mode !== "off" && mode !== "deployment-off";
     const viewerEnabled = mode !== "off" && mode !== "viewer-off";
     const enabled = deployment && viewerEnabled;
@@ -85,12 +88,9 @@ it.each([
       expect(fetcher).not.toHaveBeenCalled();
       expect(result.current.feed.items).toEqual([]);
     } else if (mode === "unsupported") {
-      await waitFor(() => expect(fetcher).toHaveBeenCalled());
-      await act(async () => {
-        await new Promise((resolve) => {
-          setTimeout(resolve, 1200);
-        });
-      });
+      await waitFor(() => expect(result.current.feed.enabled).toBe(false));
+      // Cross four polling intervals: unsupported endpoints must stay quiet.
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
       expect(result.current.feed.items).toEqual([]);
       expect(result.current.feed.isError).toBe(false);
       expect(fetcher).toHaveBeenCalledTimes(1);
@@ -98,11 +98,9 @@ it.each([
       await waitFor(() => expect(fetcher.mock.calls.length).toBeGreaterThanOrEqual(3), {
         timeout: 3000,
       });
-      await act(async () => {
-        await new Promise((resolve) => {
-          setTimeout(resolve, 150);
-        });
-      });
+      await waitFor(() => expect(result.current.feed.isError).toBe(true));
+      // A failed continuation must not restart when the next poll would fire.
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
       expect(fetcher).toHaveBeenCalledTimes(3);
       expect(result.current.feed.items).toHaveLength(1);
     } else {

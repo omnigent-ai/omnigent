@@ -34,6 +34,7 @@ def turn_end(runtime: "FactoryRuntime", event: "SessionTurnEnd") -> None:
             if (
                 isinstance(item.data, MessageData)
                 and item.data.role == "user"
+                and item.data.origin is None
                 and (not item.data.is_meta or item.data.user_authored)
             ):
                 runtime.beta.put_attention(

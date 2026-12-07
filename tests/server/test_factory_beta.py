@@ -346,7 +346,7 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
         app.state.factory.close()
 
 
-@pytest.mark.parametrize("mode", ["normal", "automatic", "off"])
+@pytest.mark.parametrize("mode", ["normal", "automatic", "off", "loop"])
 @pytest.mark.asyncio
 async def test_attention_turns_and_viewed_messages(make: Any, db_uri: str, mode: str) -> None:
     # Real turn delivery and compare-and-clear must not resurrect a read turn or clear a newer one.
@@ -402,6 +402,35 @@ async def test_attention_turns_and_viewed_messages(make: Any, db_uri: str, mode:
     assert entry["session_id"] == session_id and entry["message_id"] == items[0].id
     path = f"/v1/factory/attention/{session_id}/clear"
     assert (await client.post(path, json={"message_id": items[0].id})).json() == {"cleared": True}
+    if mode == "loop":
+        # A non-meta loop is marked user-authored by persistence, but no human sent it.
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="loop-tick",
+                    data=MessageData(
+                        role="user",
+                        origin="loop",
+                        user_authored=True,
+                        content=[{"type": "input_text", "text": "Check again automatically"}],
+                    ),
+                ),
+                NewConversationItem(
+                    type="message",
+                    response_id="timer-wake",
+                    data=MessageData(
+                        role="user",
+                        is_meta=True,
+                        content=[{"type": "input_text", "text": "Automatic timer wake"}],
+                    ),
+                ),
+            ],
+        )
+        session_hooks.notify_turn_end(store.get_conversation(session_id), None, "completed")
+        assert session_hooks.flush_session_hooks()
+        assert (await client.get("/v1/factory/attention")).json()["data"] == []
     session_hooks.notify_turn_end(conversation, None, "completed")
     assert session_hooks.flush_session_hooks()
     assert (await client.get("/v1/factory/attention")).json()["data"] == []
@@ -414,6 +443,8 @@ async def test_attention_turns_and_viewed_messages(make: Any, db_uri: str, mode:
                 data=MessageData(
                     role="user",
                     content=[{"type": "input_text", "text": "One more question"}],
+                    is_meta=mode == "loop",
+                    user_authored=mode == "loop",
                 ),
             )
         ],
