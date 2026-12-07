@@ -375,6 +375,9 @@ export async function prefetchAvailableAgentDetails(
   }
 }
 
+const combineLookupResults = (results: { data?: AvailableAgent | null }[]) =>
+  results.map((result) => result.data ?? null);
+
 const agentByIdQueryKey = (id: string) => ["available-agent-by-id", id] as const;
 
 /**
@@ -488,8 +491,7 @@ async function fetchAvailableAgents(
     userAgents,
     catalog.suppressedNames,
   );
-  // Pins no other source lists are looked up by id; a failed lookup only leaves
-  // that pin out, as before.
+  // Pins no other source lists are looked up by id; a failed lookup only leaves that pin out.
   const unlistedIds = lookupPinnedAgents
     ? pinnedAgentIds.filter(
         (id) =>
@@ -837,13 +839,24 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
           !catalog.agents.some((a) => a.id === id) && !(userAgents ?? []).some((a) => a.id === id),
       );
   }, [catalog, userAgents, userAgentsSettled, pinnedKey]);
-  const pinnedLookupQuery = useQuery({
-    queryKey: ["available-agents-pinned", unlistedPinnedIds],
-    queryFn: () =>
-      lookupAgentsById(unlistedPinnedIds, queryClient, catalog?.suppressedNames ?? new Set()),
-    enabled: enabled && lookupPinnedAgents && unlistedPinnedIds.length > 0,
-    staleTime: AVAILABLE_AGENTS_STALE_MS,
+  // One query per id, so a failed lookup leaves only that id unresolved.
+  const pinnedLookups = useQueries({
+    queries: unlistedPinnedIds.map((id) => ({
+      queryKey: agentByIdQueryKey(id),
+      queryFn: () => fetchAgentById(id),
+      enabled: enabled && lookupPinnedAgents,
+      staleTime: AVAILABLE_AGENTS_STALE_MS,
+    })),
+    combine: combineLookupResults,
   });
+  const pinnedLookupAgents = useMemo(
+    () =>
+      pinnedLookups.filter(
+        (agent): agent is AvailableAgent =>
+          agent !== null && !(catalog?.suppressedNames.has(agentRootName(agent.name)) ?? false),
+      ),
+    [pinnedLookups, catalog],
+  );
   // Resolved only once every stored id was found: an id the detail route doesn't
   // return may still be a session's agent, so it waits for the session list.
   const pinnedAgentsResolved =
@@ -851,14 +864,9 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
     userAgentsSettled &&
     (unlistedPinnedIds.length === 0 ||
       (lookupPinnedAgents &&
-        unlistedPinnedIds.every((id) => pinnedLookupQuery.data?.some((agent) => agent.id === id))));
-  const pinnedLookupAgents = pinnedLookupQuery.data;
-  // Catalog, the caller's agents and looked-up stored agents, merged with an empty
-  // session discovery — the same rows a failing discovery degrades to — shown while
-  // the merged fetch waits on the session list and upgraded in place when it lands.
-  // Consumers that must not resolve stored ids against a partial list read
-  // isPlaceholderData to tell this state apart, and pinnedAgentsResolved to know
-  // whether their stored ids were checked anyway.
+        unlistedPinnedIds.every((id) => pinnedLookupAgents.some((agent) => agent.id === id))));
+  // Render catalog, owned, and resolved pinned agents while session discovery loads.
+  // Consumers check `pinnedAgentsResolved` before judging stored ids.
   const placeholderData = useMemo(() => {
     if (catalog === undefined) return undefined;
     const rows = mergeAvailableAgents(

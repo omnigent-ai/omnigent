@@ -2221,7 +2221,11 @@ describe("useAvailableAgents without waiting for the session list", () => {
       { wrapper: wrapperWithInfo({ agent_install: true }) },
     );
 
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some((call) => call[0] === USER_AGENTS_URL)).toBe(true),
+    );
     await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(fetchMock.mock.calls.some((call) => call[0] === AGENT_URL)).toBe(false);
     expect(result.current.isPlaceholderData).toBe(true);
     expect(result.current.pinnedAgentsResolved).toBe(false);
   });
@@ -2243,6 +2247,22 @@ describe("useAvailableAgents without waiting for the session list", () => {
     expect(result.current.isPlaceholderData).toBe(true);
     expect(result.current.pinnedAgentsResolved).toBe(false);
     expect(result.current.data?.map((a) => a.id)).not.toContain("ag_upload");
+  });
+
+  it("keeps a stored agent that was found when another stored agent's lookup fails", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}), {
+      [AGENT_URL]: mockResponse({ id: "ag_upload", name: "one-off", harness: "claude-sdk" }),
+      "/v1/agents/ag_other": mockResponse({}, { ok: false, status: 500 }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload", "ag_other"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => expect(result.current.data?.map((a) => a.id)).toContain("ag_upload"));
+    expect(fetchMock.mock.calls.some((call) => call[0] === "/v1/agents/ag_other")).toBe(true);
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.pinnedAgentsResolved).toBe(false);
   });
 
   it("keeps the caller's ownership of an agent found only by id", async () => {

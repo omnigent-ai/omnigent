@@ -2538,9 +2538,10 @@ function NewChatLandingContent({
     projectLaunch,
   ]);
 
-  // Read once, like the selection it seeds, so another tab's later pick doesn't change
-  // which agent's lookup this mount waits on.
-  const [mountedRememberedAgentId] = useState(readLastAgentId);
+  // The remembered agent a visit seeds from, read per visit (mount and project reset)
+  // rather than per render, so the lookup pins and the selection share one source and
+  // another tab's later pick doesn't change which agent this visit waits on.
+  const [rememberedAgentId, setRememberedAgentId] = useState(readLastAgentId);
   // Preserve a configured agent through name deduplication when it is in the
   // catalog or first 30 Mine sessions. Templates render while Mine is loading.
   const {
@@ -2553,7 +2554,7 @@ function NewChatLandingContent({
     pinnedAgentIds: [
       prefillConfig?.agentId,
       prefillConfig?.launchAgentId,
-      mountedRememberedAgentId,
+      rememberedAgentId,
       landingDraft?.pickedAgentId,
     ].filter((id): id is string => id != null && id !== ""),
   });
@@ -2958,7 +2959,7 @@ function NewChatLandingContent({
   // project-driven visit defers to the project-prefill effect instead
   // (which falls back to the same last pick).
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(
-    () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : readLastAgentId()),
+    () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : rememberedAgentId),
   );
   const agentExplicitlySelectedRef = useRef(false);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(
@@ -3446,7 +3447,9 @@ function NewChatLandingContent({
     setSandboxSelected(false);
     setSandboxProfile(null);
     setSelectedHostId(null);
-    setPickedAgentId(projectParam !== "" ? null : readLastAgentId());
+    const remembered = readLastAgentId();
+    setRememberedAgentId(remembered);
+    setPickedAgentId(projectParam !== "" ? null : remembered);
     agentExplicitlySelectedRef.current = false;
     setWorkspace("");
     setBranchName("");
@@ -5409,7 +5412,7 @@ function NewChatLandingContent({
       sandboxSelected,
       managedSandboxesEnabled,
       selectedHostId,
-      lastAgentId: readLastAgentId(),
+      lastAgentId: rememberedAgentId,
       config: prefillConfig,
     });
     if (step === null) return;
@@ -5459,6 +5462,7 @@ function NewChatLandingContent({
     hosts,
     agents,
     agentsArePlaceholder,
+    rememberedAgentId,
     agentList,
     sandboxSelected,
     managedSandboxesEnabled,

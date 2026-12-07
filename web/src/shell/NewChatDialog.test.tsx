@@ -1448,6 +1448,9 @@ function LandingNavigationProbe() {
       <button type="button" onClick={() => navigate("?debug=1")}>
         Change unrelated query
       </button>
+      <button type="button" onClick={() => navigate("/")}>
+        Open a plain new chat
+      </button>
       <button type="button" onClick={() => navigate("?prompt=Another+request")}>
         Open another prompt link
       </button>
@@ -2445,6 +2448,36 @@ describe("NewChatLandingScreen remembered agent while the session list is pendin
     listWithPinsResolvedOnlyWhenListed();
     renderLanding();
 
+    expect(screen.getByTestId("new-chat-landing-agent-select")).not.toHaveTextContent(
+      DEFAULT_LANDING_AGENTS[0]!.display_name,
+    );
+  });
+
+  it("waits on the agent remembered when a project visit becomes a plain new chat", () => {
+    localStorage.setItem(LAST_AGENT_KEY, DEFAULT_LANDING_AGENTS[1]!.id);
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "proj_alpha", name: "Alpha" }],
+    });
+    useProjectConfigMock.mockImplementation((id: string | null) =>
+      id === null
+        ? DISABLED_QUERY_RESULT
+        : ({
+            ...SUCCESS_QUERY_STATE,
+            data: { host_id: "host_1" },
+          } as unknown as ReturnType<typeof useProjectConfigMock>),
+    );
+    listWithPinsResolvedOnlyWhenListed();
+    renderLanding({}, "/?project=Alpha");
+
+    // Another tab remembers an agent only a session lists, then this composer
+    // moves to a plain new chat without remounting.
+    localStorage.setItem(LAST_AGENT_KEY, "a_only_in_a_session");
+    fireEvent.click(screen.getByText("Open a plain new chat"));
+
+    expect(
+      useAvailableAgentsMock.mock.calls.flatMap(([options]) => options?.pinnedAgentIds ?? []),
+    ).toContain("a_only_in_a_session");
     expect(screen.getByTestId("new-chat-landing-agent-select")).not.toHaveTextContent(
       DEFAULT_LANDING_AGENTS[0]!.display_name,
     );
