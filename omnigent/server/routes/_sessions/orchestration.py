@@ -2932,11 +2932,12 @@ async def _resolve_elicitation(
 
     # Only answering the dialog in the terminal ends such a prompt; a verdict here
     # would clear it while the agent still waits, and a decline could stop its turn.
+    # It's acknowledged and ignored, not refused: older clients decline every prompt.
     if isinstance(elicitation_id, str) and is_terminal_prompt_id(elicitation_id):
-        raise OmnigentError(
-            "This question is answered in the agent's terminal. Open the terminal to answer it.",
-            code=ErrorCode.CONFLICT,
+        _logger.info(
+            "Ignored a verdict for terminal prompt %s on session %s", elicitation_id, session_id
         )
+        return
     content = data.get("content")
     if (
         isinstance(elicitation_id, str)

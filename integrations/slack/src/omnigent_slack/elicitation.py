@@ -42,6 +42,11 @@ if TYPE_CHECKING:
 PostReply = Callable[["SlackClientProtocol", ThreadKey, str], Awaitable[None]]
 
 
+def _slack_escape(text: str) -> str:
+    """Show ``text`` literally in a Slack message: no mentions, links or entities."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 @dataclass
 class PendingElicitation:
     """An elicitation card in flight during a turn (pure-push model).
@@ -190,7 +195,12 @@ class ElicitationController:
                 # The session page, not the approve page: only the session can open the
                 # agent's terminal, which is where this is answered.
                 link = session_web_link(self._server_url, request.session_id)
-                waiting_on = f" ({request.content_preview})" if request.content_preview else ""
+                # The terminal's text is shown as is, never as mentions or links.
+                waiting_on = (
+                    f" ({_slack_escape(request.content_preview)})"
+                    if request.content_preview
+                    else ""
+                )
                 text = (
                     f":computer: The agent is waiting for an answer in its terminal{waiting_on}. "
                     f"Open the session to answer it there:\n{link}"

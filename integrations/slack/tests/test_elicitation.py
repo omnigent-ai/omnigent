@@ -146,7 +146,9 @@ async def test_a_terminal_prompt_links_to_the_session_and_never_posts_a_verdict(
         elicitation_id="elicit_terminal_1",
         message="The agent is waiting for an answer in its terminal",
         session_id="conv_1",
-        content_preview="Hook PreToolUse:Bash requires confirmation",
+        content_preview=(
+            "Hook PreToolUse:Bash requires confirmation <!channel> <https://x.example|ok> & go"
+        ),
         terminal_prompt=True,
     )
     # No card is posted (the fake Slack client has no chat_postMessage) and no
@@ -154,7 +156,12 @@ async def test_a_terminal_prompt_links_to_the_session_and_never_posts_a_verdict(
     await controller.start(omnigent, _turn(), request, state)  # type: ignore[arg-type]
     assert len(replies) == 1
     assert "waiting for an answer in its terminal" in replies[0]
-    assert "Hook PreToolUse:Bash requires confirmation" in replies[0]
+    # The terminal's text is shown literally: no channel ping and no disguised link.
+    assert (
+        "Hook PreToolUse:Bash requires confirmation &lt;!channel&gt; "
+        "&lt;https://x.example|ok&gt; &amp; go" in replies[0]
+    )
+    assert "<!channel>" not in replies[0]
     # The session page, which can open the terminal, not the standalone approve page.
     assert "http://omnigent.test/c/conv_1" in replies[0]
     assert "/approve/" not in replies[0]

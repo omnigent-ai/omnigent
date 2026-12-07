@@ -319,7 +319,7 @@ becomes a pending question after about 15 seconds, so the Inbox and an
 orchestrating session see it; a sub-agent's also shows in its parent's chat and
 pending count. Its card says to answer in the terminal, offers
 **Open terminal** for the chat's own session, takes no verdict (the server
-refuses one, and Slack only links to the session), and clears once it's answered.
+ignores one, and Slack, the SDK and the REPL send none), and clears once it's answered.
 A provider retry status is not such a prompt.
 
 **Pi Smart Routing:** enable Smart Routing for the session, then send a task
