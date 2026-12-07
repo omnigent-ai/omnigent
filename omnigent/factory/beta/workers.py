@@ -323,11 +323,16 @@ def _resume_attention(
     try:
         while remaining > 0 and monotonic() < deadline:
             started = monotonic()
+            previous_after = after
             result = store.sweep_attention_cursors(after, resume_limit=remaining)
             after = result.cursor
             remaining -= result.resumed
             deleted += result.deleted
-            if after is None or monotonic() - started > pacing.slow_batch_seconds:
+            if (
+                after is None
+                or after == previous_after
+                or monotonic() - started > pacing.slow_batch_seconds
+            ):
                 break
             sleep(pacing.pause_seconds)
     finally:

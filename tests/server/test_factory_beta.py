@@ -571,6 +571,60 @@ async def test_attention_turns_and_viewed_messages(
             monkeypatch.setattr(beta, "_clock", lambda: fair_started + 20 * 86400)
             for _ in range(2):
                 run_sweep(beta, holder="attention-long-fair", sleep=lambda _: None)
+        if mode == "long":
+            # A rolled-back server must not skip live cursors behind a legacy checkpoint.
+            from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+            from omnigent.factory.beta import store as beta_store
+            from omnigent.factory.beta.store import WORKSPACE_SCOPE
+
+            beta = app.state.factory.beta
+            assert beta.put_doc(
+                WORKSPACE_SCOPE,
+                "attention_resume",
+                "resume",
+                {"v": 1, "holder": "old-worker", "lease_until": 0, "after": None},
+            )
+            with beta._engine.begin() as connection:
+                connection.execute(
+                    sa.insert(SqlBetaFactoryDoc).values(
+                        workspace_id=0,
+                        project_id=WORKSPACE_SCOPE,
+                        kind=999,
+                        doc_key=b"unknown",
+                        payload={"v": 1},
+                        updated_at=int(beta.now()),
+                        expires_day=None,
+                    )
+                )
+            with monkeypatch.context() as page_patch:
+                page_patch.setattr(beta_store, "DELETE_BATCH", 4)
+                page = beta.sweep_attention_cursors(resume_limit=10)
+            expected = [0, WORKSPACE_SCOPE, 122, b"resume".hex()]
+            assert page.cursor == expected and page.resumed == 0
+            with monkeypatch.context() as page_patch:
+                page_patch.setattr(beta_store, "DELETE_BATCH", 1)
+                unknown_page = beta.sweep_attention_cursors(expected, resume_limit=10)
+            assert unknown_page.cursor == expected and unknown_page.resumed == 0
+            assert beta.attention_resume_lease("checkpoint-probe", 120) is not None
+            saved = beta.attention_resume_lease("checkpoint-probe", 0, after=page.cursor)
+            assert saved is not None and saved["after"] == expected
+            with beta._engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlBetaFactoryDoc)
+                    .where(
+                        SqlBetaFactoryDoc.workspace_id == 0,
+                        SqlBetaFactoryDoc.project_id == WORKSPACE_SCOPE,
+                        SqlBetaFactoryDoc.kind == 122,
+                    )
+                    .values(
+                        payload={
+                            "v": 1,
+                            "holder": "old-worker",
+                            "lease_until": 0,
+                            "after": [0, _project, 999, "61"],
+                        }
+                    )
+                )
         # A completed long turn must arrive through maintenance without another input or turn end.
         run_sweep(app.state.factory.beta, holder="attention-long-turn", sleep=lambda _: None)
         response = await client.get("/v1/factory/attention?limit=1")

@@ -113,6 +113,7 @@ from omnigent.factory.beta.kinds import (
 from omnigent.factory.beta.kpi_models import parse_revision
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+from omnigent.util.uuid import parse_uuid as parse_id
 
 _logger = logging.getLogger(__name__)
 
@@ -158,6 +159,7 @@ _DAY_SECONDS = 86_400
 # Damage is permanent; cipher outages propagate so callers can retry.
 _UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError)
 _NOT_DECODED = object()
+_RESUME_HOLDER = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
 
 _ItemT = TypeVar("_ItemT")
@@ -538,6 +540,31 @@ def _require_version(payload: dict[str, Any]) -> None:
         raise BetaStoreError('a payload is a dict with an integer "v"')
 
 
+def _valid_attention_resume_after(after: Any) -> bool:
+    if after is None:
+        return True
+    if not (
+        isinstance(after, list)
+        and len(after) == 4
+        and tuple(map(type, after)) == (int, str, int, str)
+        and parse_id(after[1]) == after[1]
+        and len(after[3]) <= 2 * BETA_FACTORY_DOC_KEY_MAX_BYTES
+    ):
+        return False
+    try:
+        raw = bytes.fromhex(after[3])
+        if raw.hex() != after[3]:
+            return False
+        if after[2] == COUNTER_KIND_CODE:
+            return raw == _TOTAL_KEY or any(
+                raw == spec.code.to_bytes(2, "big") for spec in DOC_KINDS.values()
+            )
+        spec = next((spec for spec in DOC_KINDS.values() if spec.code == after[2]), None)
+        return spec is not None and spec.key.matches(raw.decode())
+    except ValueError:
+        return False
+
+
 def _require_doc_payload(spec: DocKind, payload: dict[str, Any]) -> None:
     _require_version(payload)
     if spec.system_record:
@@ -546,11 +573,9 @@ def _require_doc_payload(spec: DocKind, payload: dict[str, Any]) -> None:
             set(payload) == {"v", "holder", "lease_until", "after"}
             and payload["v"] == 1
             and isinstance(payload["holder"], str)
+            and _RESUME_HOLDER.fullmatch(payload["holder"])
             and type(payload["lease_until"]) is int
-            and (
-                after is None
-                or (isinstance(after, list) and tuple(map(type, after)) == (int, str, int, str))
-            )
+            and _valid_attention_resume_after(after)
         ):
             raise BetaStoreError("invalid attention resume system record")
 
@@ -2776,14 +2801,8 @@ class SqlAlchemyBetaFactoryStore:
                 ):
                     return None
                 cursor = current.get("after") if current is not None and valid else None
-                if cursor is not None and (
-                    not isinstance(cursor, list)
-                    or len(cursor) != 4
-                    or type(cursor[0]) is not int
-                    or not isinstance(cursor[1], str)
-                    or type(cursor[2]) is not int
-                    or not isinstance(cursor[3], str)
-                ):
+                if not _valid_attention_resume_after(cursor):
+                    _logger.warning("Restarting attention resume: invalid checkpoint")
                     cursor = None
             payload = {"v": 1, "holder": holder, "lease_until": now + seconds, "after": cursor}
             self._upsert(
@@ -2930,6 +2949,18 @@ class SqlAlchemyBetaFactoryStore:
                 page[-1].doc_key.hex(),
             ]:
                 cursor = resume_after
+        if resume_limit > 0 and cursor is not None and not _valid_attention_resume_after(cursor):
+            _logger.warning("Attention resume checkpoint skipped an unsupported key")
+            cursor = next(
+                (
+                    position
+                    for row in reversed(page)
+                    if _valid_attention_resume_after(
+                        position := [row.workspace_id, row.project_id, row.kind, row.doc_key.hex()]
+                    )
+                ),
+                after,
+            )
         return PurgeBatch(deleted, len(page), cursor, resumed)
 
     def next_claim_workspace(
