@@ -236,12 +236,15 @@ cr.install_host_crash_hooks()
 """
 
 
-def _run_child(body: str, rows_path: Path) -> subprocess.Popen[str]:
+def _run_child(
+    body: str, rows_path: Path, *, capture_stderr: bool = False
+) -> subprocess.Popen[str]:
     script = _CHILD_PRELUDE + textwrap.dedent(body)
     return subprocess.Popen(
         [sys.executable, "-c", script, str(rows_path)],
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        # Capture stderr only when the caller reads it, so an unread pipe cannot fill.
+        stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
         text=True,
     )
 
@@ -310,7 +313,7 @@ def test_stop_signal_exit_row_reaches_the_terminal_mirror(tmp_path: Path) -> Non
         proc = subprocess.Popen(
             [sys.executable, "-c", script, str(tmp_path / "rows.jsonl")],
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             env={**os.environ, LOG_TTY_FD_ENV_VAR: str(write_fd)},
             pass_fds=(write_fd,),
@@ -334,7 +337,7 @@ def test_stop_signal_exit_row_reaches_the_terminal_mirror(tmp_path: Path) -> Non
 
 def test_uncaught_crash_reaches_sink(tmp_path: Path) -> None:
     rows_path = tmp_path / "rows.jsonl"
-    proc = _run_child('raise RuntimeError("daemon exploded")\n', rows_path)
+    proc = _run_child('raise RuntimeError("daemon exploded")\n', rows_path, capture_stderr=True)
     _, stderr = proc.communicate(timeout=30)
 
     assert proc.returncode == 1
@@ -428,7 +431,8 @@ def test_stop_signal_during_startup_is_reported(tmp_path: Path) -> None:
     proc = subprocess.Popen(
         [sys.executable, "-c", _STARTUP_CHILD, str(rows_path), str(tmp_path / "config.yaml")],
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        # The test never reads stderr, so discard it before a full pipe can block the child.
+        stderr=subprocess.DEVNULL,
         text=True,
     )
     try:

@@ -289,3 +289,89 @@ async def test_create_and_bind_init_messages_carry_text_only_with_a_provider(
             assert envelope["session_instructions"] == "Project guidance."
     if provider is not None:
         assert threading.get_ident() not in provider.threads
+
+
+class _ScopedProvider(_Provider):
+    """A provider with its own cheap check of the sessions it applies to."""
+
+    def __init__(
+        self, answer: Callable[[], str | None], applies: Callable[[Conversation], bool]
+    ) -> None:
+        super().__init__(answer)
+        self._applies = applies
+        self.asked: list[str] = []
+
+    def applies(self, conversation: Conversation) -> bool:
+        self.asked.append(conversation.id)
+        return self._applies(conversation)
+
+
+def _thread_hops(monkeypatch: pytest.MonkeyPatch) -> list[Callable[..., Any]]:
+    """Record the function each ``asyncio.to_thread`` call runs."""
+    hops: list[Callable[..., Any]] = []
+    real = asyncio.to_thread
+
+    async def to_thread(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        hops.append(func)
+        return await real(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", to_thread)
+    return hops
+
+
+def _cant_tell(_conversation: Conversation) -> bool:
+    raise RuntimeError("flag store down")
+
+
+async def test_when_no_provider_applies_an_init_clears_the_text_without_a_thread(
+    register: _Register, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    off = _ScopedProvider(lambda: "Never read.", lambda _conversation: False)
+    register_session_instructions_provider(off)
+    hops = _thread_hops(monkeypatch)
+    payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
+
+    sent = await with_session_instructions(payload, _conversation())
+
+    # The same "" a provider with no text sends, so the runner clears its copy.
+    assert sent[SESSION_INIT_PAYLOAD_KEY] == {
+        **payload[SESSION_INIT_PAYLOAD_KEY],  # type: ignore[dict-item]
+        "session_instructions": "",
+    }
+    assert hops == [] and off.threads == [] and off.asked == ["conv_instr"]
+    assert current_session_instructions(_conversation()) is None and off.threads == []
+
+
+async def test_only_the_providers_that_apply_are_read_on_a_worker_thread(
+    register: _Register, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    off = _ScopedProvider(lambda: "Never read.", lambda _conversation: False)
+    on = _ScopedProvider(lambda: "Scoped.", lambda _conversation: True)
+    unsure = _ScopedProvider(lambda: "Unsure.", _cant_tell)
+    for provider in (off, on):
+        register_session_instructions_provider(provider)
+    plain = register(lambda: "Plain.")
+    register_session_instructions_provider(unsure)
+    hops = _thread_hops(monkeypatch)
+    payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
+
+    sent = await with_session_instructions(payload, _conversation())
+
+    envelope = sent[SESSION_INIT_PAYLOAD_KEY]
+    assert isinstance(envelope, dict)
+    # A provider without the check, or whose check fails, is read as before.
+    assert envelope["session_instructions"] == "Scoped.\n\nPlain.\n\nUnsure."
+    assert hops == [session_instructions._read_providers]
+    assert off.threads == [] and len(on.threads + plain.threads + unsure.threads) == 3
+    assert threading.get_ident() not in on.threads + plain.threads + unsure.threads
+    assert "couldn't say whether it applies" in caplog.text
+
+
+async def test_a_failed_read_by_a_provider_that_applies_still_keeps_the_runner_s_text(
+    register: _Register, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    register_session_instructions_provider(_ScopedProvider(lambda: "Off.", lambda _c: False))
+    register_session_instructions_provider(_ScopedProvider(_raise, lambda _c: True))
+    payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
+
+    assert await with_session_instructions(payload, _conversation()) is payload

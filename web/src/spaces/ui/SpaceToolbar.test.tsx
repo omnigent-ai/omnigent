@@ -105,7 +105,7 @@ describe("the space's name", () => {
 });
 
 describe("Pin", () => {
-  it("pins the space to the viewer's sidebar, then offers to unpin it", async () => {
+  it("pins the space to the viewer's sidebar, and shows the pin as pressed", async () => {
     vi.mocked(pinSpace).mockResolvedValue({
       pinned: [{ id: "board", name: "Launch board" }],
       hasOwned: true,
@@ -116,10 +116,10 @@ describe("Pin", () => {
     await waitFor(() => expect(pin).toBeEnabled());
     fireEvent.click(pin);
     await waitFor(() => expect(pinSpace).toHaveBeenCalledWith("board", true));
-    const unpin = await screen.findByRole("button", { name: "Unpin from sidebar" });
-    expect(unpin).toHaveAttribute("aria-pressed", "true");
+    const pinned = await screen.findByRole("button", { name: "Pin to sidebar" });
+    expect(pinned).toHaveAttribute("aria-pressed", "true");
     // A filled pin, not a crossed-out one, shows it is pinned.
-    expect(unpin.querySelector("svg")).toHaveClass("fill-current");
+    expect(pinned.querySelector("svg")).toHaveClass("fill-current");
   });
 });
 

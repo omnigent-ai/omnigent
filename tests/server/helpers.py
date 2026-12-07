@@ -256,7 +256,9 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.cpu: int | None = None
         self.memory: int | None = None
         self.disk: int | None = None
+        self.auto_stop_minutes: int | None = None
         self.auto_delete_interval: int | None = None
+        self.daytona_secrets: dict[str, str] | None = None
         # Kubernetes ctor wiring (captured by install_fake_kubernetes_launcher).
         self.namespace: str | None = None
         self.secret_name: str | None = None
@@ -446,7 +448,9 @@ def install_fake_daytona_launcher(
         cpu: int | None = None,
         memory: int | None = None,
         disk: int | None = None,
+        auto_stop_minutes: int | None = None,
         auto_delete_interval: int | None = None,
+        secrets: dict[str, str] | None = None,
     ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.image = image
@@ -454,7 +458,9 @@ def install_fake_daytona_launcher(
         fake.cpu = cpu
         fake.memory = memory
         fake.disk = disk
+        fake.auto_stop_minutes = auto_stop_minutes
         fake.auto_delete_interval = auto_delete_interval
+        fake.daytona_secrets = secrets
         return fake
 
     monkeypatch.setattr(daytona_mod, "DaytonaSandboxLauncher", _ctor)

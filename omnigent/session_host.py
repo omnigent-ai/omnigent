@@ -255,6 +255,21 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
             return await self._send(request)
         session_id = _session_key(route)
         if session_id is None:
+            if request.method == "POST" and unquote(route) in (
+                "/lead/events",
+                "/orchestrator/events",
+            ):
+                # The server resolves each manager alias. Retry only an explicit
+                # routing refusal, and never cache an alias across projects.
+                response = await self._send(request)
+                refusal = await _wrong_replica_refusal(response)
+                if refusal is not None and "slice_key" in refusal:
+                    named = refusal["slice_key"]
+                    if isinstance(named, str) or named is None:
+                        await response.aclose()
+                        _readdress_to_refused_host(request, base_url, named or "")
+                        return await self._send(request)
+                return response
             return await self._send(request)
 
         caller_headers = request.headers.copy()

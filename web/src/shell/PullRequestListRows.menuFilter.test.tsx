@@ -162,14 +162,14 @@ describe("RowActionMenuBody", () => {
         nestedLabel: "In workspace sidebar",
       }),
       action("open-on-provider", "open", "Open on GitHub", { nestedLabel: "On GitHub" }),
-      action("request-review", "review", "Request Review…"),
-      action("edit-labels", "review", "Edit Labels…"),
+      action("request-review", "review", "Request review…"),
+      action("edit-labels", "review", "Edit labels…"),
       action("copy-link", "copy", "Copy GitHub link", { nestedLabel: "GitHub link" }),
       action("copy-branch", "copy", "Copy branch name", { nestedLabel: "Branch name" }),
       action("remove", "remove", "Remove from this session"),
     ]);
     expect(layout()).toBe(
-      "Open in new tab / Open / Copy / | / Request Review… / Edit Labels… / | / Remove from this session",
+      "Open in new tab / Open / Copy / | / Request review… / Edit labels… / | / Remove from this session",
     );
     expect(screen.getByRole("menuitem", { name: "Open in new tab" })).not.toHaveAttribute(
       "aria-haspopup",

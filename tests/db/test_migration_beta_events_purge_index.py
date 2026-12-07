@@ -272,21 +272,31 @@ def test_postgres_rebuilds_an_invalid_concurrent_index(db_uri: str, engine: Engi
 
 
 @pytest.mark.parametrize(
-    ("table", "index", "revision", "previous"),
+    ("table", "index", "revision", "previous", "retain_index"),
     [
-        ("agents", "ix_agents_owner_project_created", "b6331f2646e7", "84d572255c16"),
-        (_TABLE, _NEW_INDEX, _REVISION, _PREVIOUS),
-        ("beta_factory_docs", "ix_beta_factory_docs_oldest", "c4e8a136d702", _REVISION),
+        ("agents", "ix_agents_owner_project_created", "b6331f2646e7", "84d572255c16", False),
+        (_TABLE, _NEW_INDEX, _REVISION, _PREVIOUS, False),
+        ("beta_factory_docs", "ix_beta_factory_docs_oldest", "c4e8a136d702", _REVISION, False),
         (
             "project_ticket_sessions",
             "ix_project_ticket_sessions_created",
             "e65ac7910b42",
             "c4e8a136d702",
+            False,
         ),
+        ("project_tickets", "ix_project_tickets_owner", "7a1d9c4e82b6", "e65ac7910b42", True),
+        ("project_tickets", "ix_project_tickets_assignee", "7a1d9c4e82b6", "e65ac7910b42", True),
+        ("project_tickets", "ix_project_tickets_kind", "7a1d9c4e82b6", "e65ac7910b42", True),
     ],
 )
 def test_postgres_recovery_and_downgrade_preserve_a_shadow_index(
-    db_uri: str, engine: Engine, table: str, index: str, revision: str, previous: str
+    db_uri: str,
+    engine: Engine,
+    table: str,
+    index: str,
+    revision: str,
+    previous: str,
+    retain_index: bool,
 ) -> None:
     if engine.dialect.name != "postgresql":
         pytest.skip("PostgreSQL schema-qualified index resolution")
@@ -321,7 +331,7 @@ def test_postgres_recovery_and_downgrade_preserve_a_shadow_index(
             )
         assert sa.inspect(engine).has_index("unrelated", index, schema="migration_shadow")
         _migrate(db_uri, shadow_engine, command.downgrade, previous)
-        assert not sa.inspect(engine).has_index(table, index, schema="public")
+        assert sa.inspect(engine).has_index(table, index, schema="public") is retain_index
         assert sa.inspect(engine).has_index("unrelated", index, schema="migration_shadow")
     finally:
         shadow_engine.dispose()

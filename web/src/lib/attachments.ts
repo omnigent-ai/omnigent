@@ -189,6 +189,13 @@ export function attachmentAccept(policy?: FilesystemAttachmentsInfo | null): str
   ].join(",");
 }
 
+/** File-picker filter for Factory uploads, which accept only inline-readable types. */
+export function factoryFileAccept(): string {
+  return ["image/*", "application/pdf", "text/*", "application/json", ...TEXT_CODE_EXTENSIONS].join(
+    ",",
+  );
+}
+
 function extensionOf(filename: string): string {
   const dot = filename.lastIndexOf(".");
   return dot >= 0 ? filename.slice(dot).toLowerCase() : "";

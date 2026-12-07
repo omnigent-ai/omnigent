@@ -9,6 +9,7 @@ against the space's published revision. Results come back as the routes' JSON.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import uuid
@@ -187,7 +188,27 @@ async def _run(
         query = {"limit": args.get("limit"), "cursor": args.get("cursor")}
         return await server.call("GET", "", params=query)
     if tool_name == "sys_space_create":
-        created = await server.call("POST", "", body={"name": args.get("name")})
+        as_template = args.get("as_template")
+        if as_template is not None and not isinstance(as_template, bool):
+            raise _ToolError("invalid_input: as_template must be a boolean")
+        created = await server.call(
+            "POST", "", body={"name": args.get("name"), "as_template": as_template is True}
+        )
+        # Checked after the create, as a scope check is: an older server makes a space. That
+        # space is removed again, so a retry doesn't leave one behind.
+        if as_template is True and not (
+            isinstance(created, dict) and created.get("share_mode") == "template"
+        ):
+            removed = False
+            if isinstance(created, dict) and isinstance(created.get("id"), str):
+                with contextlib.suppress(_ToolError):
+                    await server.call("DELETE", f"/{_segment(created['id'], 'id')}")
+                    removed = True
+            raise _ToolError(
+                "this Omnigent server doesn't support template spaces; "
+                + ("the space it made was removed" if removed else "it kept the space it made")
+                + ", so don't use it as a template"
+            )
         session_id = args.get("session_id", conversation_id)
         if session_id is None:
             return created

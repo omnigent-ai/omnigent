@@ -140,7 +140,6 @@ for (const trustSource of trustSources) {
               },
             }),
           );
-          await openSessionBrowserTab(window, backend.serverUrl, backend.sessionId);
           const details = await electronApp.evaluate(({ BrowserWindow, app }) => {
             const win = BrowserWindow.getAllWindows().find((candidate) =>
               candidate.webContents.getURL().startsWith("http"),
@@ -157,6 +156,7 @@ for (const trustSource of trustSources) {
               profile: app.getPath("userData"),
             };
           });
+          await openSessionBrowserTab(window, backend.serverUrl, backend.sessionId);
           evidence.phases.push({ phase, ...details });
           stopCapture = await startMacCapture(electronApp, details.windowId, recordDir);
           return details;

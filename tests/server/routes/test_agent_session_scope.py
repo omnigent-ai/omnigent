@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -18,7 +19,7 @@ from fastapi import FastAPI
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.routes import _agent_origin
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -36,6 +37,22 @@ def _set_factory(app: FastAPI, enabled: bool) -> None:
     app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "factory" if enabled else ""}
     )
+
+
+@dataclass(frozen=True)
+class _CallerFactoryOffFlags(FeatureFlags):
+    deployment_enabled: bool = True
+
+    def enabled(self, feature: Feature) -> bool:
+        return feature is not Feature.FACTORY and super().enabled(feature)
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        return self.enabled(feature)
+
+    def may_be_enabled(self, feature: Feature) -> bool:
+        if feature is Feature.FACTORY and not self.deployment_enabled:
+            return False
+        return super().may_be_enabled(feature)
 
 
 async def _project_id(client: httpx.AsyncClient, name: str) -> str:
@@ -81,13 +98,23 @@ def _listed(response: httpx.Response) -> set[str]:
     return {row["id"] for row in response.json()["data"]}
 
 
+@pytest.mark.parametrize("caller_factory", [True, False], ids=["static", "caller_off"])
 async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled_sessions(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    caller_factory: bool,
 ) -> None:
     _set_factory(multi_user_app, True)
+    if not caller_factory:
+        multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+            enabled_features=multi_user_app.state.feature_flags.enabled_features
+        )
+    flags = multi_user_app.state.feature_flags
+    assert flags.enabled(Feature.FACTORY) is caller_factory
+    assert flags.enabled_for(Feature.FACTORY, ALICE) is caller_factory
+    assert flags.may_be_enabled(Feature.FACTORY)
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
     agent = alice["agent"]
@@ -328,6 +355,61 @@ def _token_only(headers: dict[str, str]) -> dict[str, str]:
     return {key: value for key, value in headers.items() if key != ORCHESTRATION_SOURCE_HEADER}
 
 
+@pytest.mark.parametrize(
+    "caller,expected",
+    [
+        ("named", {"Own"}),
+        ("token_only", {"Own", "Other"}),
+        ("unverified", set()),
+        ("person", {"Own", "Other", "Empty", "Legacy"}),
+        ("factory_off", {"Own", "Other", "Empty", "Legacy"}),
+        ("unfiled", {"Own", "Other", "Empty", "Legacy"}),
+    ],
+)
+async def test_session_project_summaries_follow_the_callers_scope(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+    expected: set[str],
+) -> None:
+    _set_factory(multi_user_app, caller != "factory_off")
+    alice = await _alice_with_two_projects(multi_user_client, db_uri)
+    await _project_id(multi_user_client, "Empty")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(alice["unfiled"], {"omni_project": "Legacy"})
+    headers = alice["agent"]
+    if caller == "token_only":
+        _bind_runner(db_uri, alice["other_session"])
+        headers = _token_only(headers)
+    elif caller == "unverified":
+        headers = {**_as_user(ALICE), RUNNER_TUNNEL_TOKEN_HEADER: "not-a-bound-token"}
+    elif caller == "person":
+        headers = _as_user(ALICE)
+    elif caller == "unfiled":
+        headers = {
+            **headers,
+            **_bind_runner(db_uri, alice["unfiled"]),
+            ORCHESTRATION_SOURCE_HEADER: alice["unfiled"],
+        }
+
+    def unreachable(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("The request read projects outside the caller's scope")
+
+    if caller in {"person", "factory_off"}:
+        monkeypatch.setattr(AgentSessionScope, "source", unreachable)
+    elif caller in {"named", "token_only", "unverified"}:
+        monkeypatch.setattr(SqlAlchemyConversationStore, "list_projects", unreachable)
+
+    response = await multi_user_client.get("/v1/sessions/projects", headers=headers)
+    assert response.status_code == 200, response.text
+    assert {project["name"] for project in response.json()} == expected
+    assert all(
+        project["id"] is not None for project in response.json() if project["name"] != "Legacy"
+    )
+
+
 async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_unfiled_sessions(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
 ) -> None:
@@ -349,6 +431,62 @@ async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_un
     seen = _listed(await client.get(_LIST, headers=token_only))
     assert alice["unfiled"] in seen
     assert alice["own_session"] not in seen
+
+
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+@pytest.mark.parametrize("bound_session", ["archived", "overlong_chain"])
+async def test_inactive_or_unresolved_bound_sessions_do_not_widen_a_runners_scope(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    factory: bool,
+    bound_session: str,
+) -> None:
+    _set_factory(multi_user_app, factory)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    source_id = alice["agent"][ORCHESTRATION_SOURCE_HEADER]
+    agent_id = store.get_conversation(source_id).agent_id
+    if bound_session == "archived":
+        store.update_conversation(source_id, archived=True)
+    else:
+        assert store.clear_runner_id(source_id)
+        # The root is beyond the ownership resolver's 32-session limit.
+        for _ in range(32):
+            source_id = _session(db_uri, agent_id, parent_conversation_id=source_id)
+        _bind_runner(db_uri, source_id)
+    _bind_runner(db_uri, alice["unfiled"])
+    headers = _token_only(alice["agent"])
+    if not factory:
+
+        def no_lookup(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("the agent origin was resolved while Factory is off")
+
+        monkeypatch.setattr(_agent_origin, "resolve_agent_origin", no_lookup)
+        monkeypatch.setattr("omnigent.server.agent_session_scope.resolve_agent_origin", no_lookup)
+
+    target = alice["other_session"]
+    original_title = store.get_conversation(target).title
+    response = await client.patch(
+        f"/v1/sessions/{target}", headers=headers, json={"title": "Changed"}
+    )
+    assert response.status_code == (404 if factory else 200), response.text
+    assert store.get_conversation(target).title == (original_title if factory else "Changed")
+    readable = await client.get(f"/v1/sessions/{alice['unfiled']}", headers=headers)
+    assert readable.status_code == 200, readable.text
+    if factory and bound_session == "archived":
+        own = await client.get(f"/v1/sessions/{alice['own_session']}", headers=headers)
+        assert own.status_code == 200, own.text
+    if factory and bound_session == "overlong_chain":
+        unfiled = _session(db_uri, agent_id)
+        refused = await client.patch(
+            f"/v1/sessions/{unfiled}", headers=headers, json={"title": "Changed"}
+        )
+        assert refused.status_code == 403, refused.text
+        created = await client.post("/v1/sessions", headers=headers, json={"agent_id": agent_id})
+        assert created.status_code == 403, created.text
 
 
 @pytest.mark.parametrize("origin", ["unbound_token", "unbound_source"])
@@ -376,13 +514,20 @@ async def test_with_factory_on_an_unverified_agent_call_reaches_only_unfiled_ses
     assert not {alice["other_session"], alice["own_session"]} & seen
 
 
+@pytest.mark.parametrize("per_user", [False, True], ids=["static", "per_user"])
 async def test_with_factory_off_an_agent_reaches_what_its_person_does_and_no_scope_query_runs(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    per_user: bool,
 ) -> None:
     _set_factory(multi_user_app, False)
+    if per_user:
+        multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+            enabled_features=multi_user_app.state.feature_flags.enabled_features,
+            deployment_enabled=False,
+        )
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
 

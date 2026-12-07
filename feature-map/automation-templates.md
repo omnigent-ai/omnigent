@@ -14,11 +14,11 @@ to customize.
 - `preview`: empty and populated lists show suggested automations in the All
   filter with no search; searches and Active/Paused filters hide the preview.
 - `create`: New automation opens with Trigger type set to Schedule. Choose
-  Jira, Slack, GitHub, Linear, or PagerDuty in the same form to configure matching
+  Jira, Slack, GitHub, Linear, PagerDuty, or Google Calendar in the same form to configure matching
   items; each option shows the service's logo (a clock for Schedule), as do the
   gallery items. Gallery items preselect their integration. Switching types preserves each
   draft until the dialog closes, including the schedule and any custom prompt edits.
-- `scope`: **equals** matches one project, channel, repository, team, or service.
+- `scope`: **equals** matches one project, channel, repository, team, service, or calendar.
   Choose **in** for a comma-separated list. Equals rejects lists without losing
   the entered values. PagerDuty also offers **contains**, matching every service
   whose name contains one piece of text; it rejects lists the same way. Slack can watch a channel, direct messages from listed
@@ -33,13 +33,18 @@ to customize.
   help text, and hide the Assignee condition; review requests start with link-back off.
   Pull request opened gains an optional Reviewer filter with a hint that it only sees
   reviewers requested before the first check after opening.
+- `google-calendar`: Google Calendar reads "Invite received on calendar primary", with no
+  operator and the first condition row opening "where". **Meeting ended** fires once per
+  occurrence and skips all-day, declined and earlier meetings. Calendars are typed by name
+  or ID. Conditions: Title, Organizer, Attendees, External attendees (no value) and Event
+  is about. Link-back starts off. The logo is in Google Calendar's brand colors.
 - `jira-custom-field`: Jira's **Add condition → Custom field** row shows a field-name
   input (a Jira field name or a `cf[10010]` ID) before the operator, which is equals,
   doesn't equal, is empty, or is set. Create stays disabled and the incomplete-condition
   hint shows until the row has a name, even for is empty and is set.
 - `link-posting`: a checkbox below the trigger controls posting the session link
-  back to Jira, Slack, GitHub, Linear, or PagerDuty (as an incident note). Sessions
-  start whether it is checked or not.
+  back to Jira, Slack, GitHub, Linear, PagerDuty (as an incident note), or Google
+  Calendar (in the event description). Sessions start whether it is checked or not.
 - `slack-thread-replies`: Slack **Message posted in a channel** triggers also send
   later replies in a handled message's thread to the session that handled it, which
   posts in the thread only when a reply needs it; no reply starts a session. The form
@@ -177,7 +182,7 @@ to customize.
   such as hourly 9 AM to 5 PM on weekdays, opens on RRULE, and an edit that leaves it alone
   saves it unchanged. Summaries show such rules as written. Rules with `COUNT=1` stay
   unsupported in the form.
-- `capabilities`: Jira, Slack, GitHub, Linear, and PagerDuty templates require session continuity
+- `capabilities`: Jira, Slack, GitHub, Linear, PagerDuty, and Google Calendar templates require session continuity
   and orchestration. Unsupported servers still allow creation from scratch.
 - `tools-note`: the form says which tools the agent needs where the task runs,
   except on an Arclet sandbox, which already has them. Neither the template form

@@ -23,36 +23,43 @@ interface ProjectHomeCommand {
 }
 
 /**
- * :param startSession: Opens the project's composer, as its New session button does.
+ * :param actions: The header's settings, rename and delete handlers, or `null` when
+ *     the project isn't the caller's to change, so the palette offers none of them.
+ * :param startSession: Opens the project's composer, or `null` when session filing is unavailable.
  */
 export function useProjectHomePaletteCommands(
   projectName: string,
-  actions: Pick<ProjectFolderMenuActions, "openSettings" | "openRename" | "openDelete">,
-  startSession: () => void,
+  actions: Pick<ProjectFolderMenuActions, "openSettings" | "openRename" | "openDelete"> | null,
+  startSession: (() => void) | null,
 ): void {
   const commands = useMemo<PaletteCommand[]>(() => {
-    const entries: ProjectHomeCommand[] = [
-      {
+    const entries: ProjectHomeCommand[] = [];
+    if (startSession) {
+      entries.push({
         id: "new-session",
         label: "New session in this project",
         icon: MessageCirclePlusIcon,
         run: startSession,
-      },
-      {
-        id: "settings",
-        label: "Project settings…",
-        icon: Settings2Icon,
-        run: actions.openSettings,
-      },
-      { id: "rename", label: "Rename project…", icon: PencilIcon, run: actions.openRename },
-      {
-        id: "delete",
-        label: "Delete project…",
-        icon: Trash2Icon,
-        destructive: true,
-        run: actions.openDelete,
-      },
-    ];
+      });
+    }
+    if (actions !== null) {
+      entries.push(
+        {
+          id: "settings",
+          label: "Project settings…",
+          icon: Settings2Icon,
+          run: actions.openSettings,
+        },
+        { id: "rename", label: "Rename project…", icon: PencilIcon, run: actions.openRename },
+        {
+          id: "delete",
+          label: "Delete project…",
+          icon: Trash2Icon,
+          destructive: true,
+          run: actions.openDelete,
+        },
+      );
+    }
     // Each opens a composer or dialog, so it runs once the palette has closed.
     return entries.map(({ id, ...command }) => ({
       ...command,

@@ -15,6 +15,90 @@ from omnigent.cli import _HostDaemonRecord, _SessionPagesResult, cli
 from omnigent.host.local_server import LocalServerInfo, LocalServerStartup
 
 
+@pytest.mark.parametrize("plane", ["project", "session"])
+@pytest.mark.parametrize("order", ["plane-first", "background-first", "alias"])
+def test_split_plane_background_refuses_before_dispatch(monkeypatch, plane, order):
+    spawn = Mock()
+    monkeypatch.setattr("omnigent.cli._run_background_server", spawn)
+    options = ["--plane", plane, "--background"]
+    if order == "background-first":
+        options = ["--background", "--plane", plane]
+    elif order == "alias":
+        options = ["--plane", plane, "start"]
+    result = CliRunner().invoke(cli, ["server", *options])
+    assert result.exit_code != 0
+    assert "foreground" in result.output
+    spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("args", [["--plane", "unknown"], ["--plane", "project", "--agent"]])
+def test_server_plane_rejects_invalid_input(monkeypatch, tmp_path, args):
+    spawn = Mock()
+    monkeypatch.setattr("omnigent.cli._run_background_server", spawn)
+    if args[-1] == "--agent":
+        args = [*args, str(tmp_path)]
+    result = CliRunner().invoke(cli, ["server", *args])
+    assert result.exit_code != 0
+    assert ("Invalid value" if "unknown" in args else "Agent registration") in result.output
+    spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("plane", [None, "all", "project", "session"])
+def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, db_uri, plane):
+    import uvicorn.server
+
+    from omnigent.host import local_server
+    from omnigent.server import app as app_module
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    SqlAlchemyConversationStore(db_uri)  # Prepare the database as an all server would.
+
+    monkeypatch.setenv("OMNIGENT_PLANE", "project")  # Obsolete configuration has no effect.
+    monkeypatch.setattr("omnigent.cli._default_db_uri", lambda: db_uri)
+    monkeypatch.setattr(
+        "omnigent.cli._default_artifact_location", lambda: str(tmp_path / "artifacts")
+    )
+    monkeypatch.setattr(local_server, "pick_local_port", lambda port: port)
+    lookup = Mock(return_value=None)
+    register = Mock()
+    clear = Mock()
+    monkeypatch.setattr(local_server, "local_server_url_if_healthy", lookup)
+    monkeypatch.setattr(local_server, "register_local_server", register)
+    monkeypatch.setattr(local_server, "clear_local_server_record", clear)
+    run = Mock()
+    monkeypatch.setattr(uvicorn.server.Server, "run", run)
+    monkeypatch.setattr("omnigent.cli._server_uvicorn_log_config", lambda path: None)
+    apps = []
+    original = app_module.create_app
+
+    def build(**kwargs):
+        assert kwargs["plane"] == (plane or "all")
+        app = original(**kwargs)
+        apps.append(app)
+        return app
+
+    monkeypatch.setattr(app_module, "create_app", build)
+    try:
+        result = CliRunner().invoke(
+            cli, ["server", "--no-open", *(["--plane", plane] if plane else [])]
+        )
+        assert result.exit_code == 0, result.output
+        run.assert_called_once()
+        assert len(apps) == 1
+        if plane in (None, "all"):
+            lookup.assert_called_once()
+            register.assert_called_once()
+            clear.assert_called_once()
+        else:
+            lookup.assert_not_called()
+            register.assert_not_called()
+            clear.assert_not_called()
+    finally:
+        for app in apps:
+            if app.state.factory is not None:
+                app.state.factory.close()
+
+
 def _record(
     target: str = "local", *, mode: str = "local", pid: int = 999_999
 ) -> _HostDaemonRecord:
@@ -299,6 +383,13 @@ def test_server_start_alias_warns_on_stderr_only(monkeypatch: pytest.MonkeyPatch
     assert "deprecated" in result.stderr
     assert "server --background" in result.stderr
     assert "deprecated" not in result.stdout
+
+
+def test_server_plane_is_hidden_from_help() -> None:
+    result = CliRunner().invoke(cli, ["server", "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "--plane" not in result.output
 
 
 def test_server_start_alias_is_hidden_from_help() -> None:
