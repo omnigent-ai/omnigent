@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import Markdown from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
+import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
 import { copyRichText, copyText } from "./clipboard";
@@ -60,8 +61,9 @@ function pruneChildren(node: HastNode): void {
 /**
  * Renders markdown to an HTML fragment for the clipboard's `text/html` flavor.
  *
- * GFM plus inline HTML, matching how assistant bubbles render (remark-breaks is
- * a user-bubble concern): without the raw step a `<br>` between two words is
+ * GFM, single-newline breaks and inline HTML, matching how chat bubbles
+ * render: a single newline becomes `<br>`, so CLI-style line lists paste as
+ * separate lines, and without the raw step a `<br>` between two words is
  * dropped and the words fuse. Sanitize then drops script, event handlers and
  * unsafe URLs, so agent output can't smuggle any of it into the app the user
  * pastes into.
@@ -73,7 +75,7 @@ export function markdownToHtml(markdown: string): string {
     flushSync(() => {
       root.render(
         <Markdown
-          remarkPlugins={[remarkGfm]}
+          remarkPlugins={[remarkGfm, remarkBreaks]}
           rehypePlugins={[rehypeRaw, rehypeSanitize, rehypePasteable]}
         >
           {markdown}
