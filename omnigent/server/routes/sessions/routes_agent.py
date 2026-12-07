@@ -567,6 +567,7 @@ def register_agent_routes(
                 "Artifact store not configured",
                 code=ErrorCode.INTERNAL_ERROR,
             )
+
         async def store_and_update_bundle() -> Any:
             try:
                 await to_thread_joined(artifact_store.put, new_loc, bundle_bytes)
@@ -587,14 +588,6 @@ def register_agent_routes(
                         f"Agent not found: {agent.id!r}",
                         code=ErrorCode.NOT_FOUND,
                     )
-
-                if agent_cache is not None:
-                    # Only server agents may expand ${VAR} against the server env;
-                    # user agents are tenant input.
-                    agent_cache.replace(
-                        agent.id, new_loc, bundle_bytes, expand_env=agent.operator_authored
-                    )
-                return updated_agent
             except BaseException:
                 try:
                     await to_thread_joined(artifact_store.delete, new_loc)
@@ -604,6 +597,14 @@ def register_agent_routes(
                         exc_info=True,
                     )
                 raise
+
+            if agent_cache is not None:
+                # Only server agents may expand ${VAR} against the server env;
+                # user agents are tenant input.
+                agent_cache.replace(
+                    agent.id, new_loc, bundle_bytes, expand_env=agent.operator_authored
+                )
+            return updated_agent
 
         updated = await await_joined(store_and_update_bundle())
 
