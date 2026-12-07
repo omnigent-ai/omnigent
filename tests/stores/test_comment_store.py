@@ -1024,6 +1024,30 @@ def test_reply_body_bounds(body: str) -> None:
         validate_reply_body(body)
 
 
+@pytest.mark.parametrize(
+    ("author_kind", "created_by", "message"),
+    [
+        ("agent", "a@example.test", "Agent replies must not have a user identity"),
+        ("user", "a" * 129, "Reply author exceeds"),
+        ("user", "é" * 257, "Reply author exceeds"),
+    ],
+    ids=["agent-with-identity", "too-many-characters", "too-many-bytes"],
+)
+def test_reply_author_attribution_is_validated(
+    store: SqlAlchemyCommentStore, author_kind: str, created_by: str, message: str
+) -> None:
+    parent = store.add("5" * 32, "a.py", "Question", 0, 1)
+    with pytest.raises(ValueError, match=message):
+        store.add_reply(
+            parent.id,
+            parent.conversation_id,
+            "Answer",
+            author_kind=author_kind,
+            created_by=created_by,
+        )
+    assert store.get(parent.id, parent.conversation_id).reply_count == 0
+
+
 def test_reply_scoping_and_cleanup(store: SqlAlchemyCommentStore) -> None:
     """Comment and bounded conversation cleanup leave other tenants intact."""
     conversation_id = "2" * 32

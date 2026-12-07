@@ -157,6 +157,8 @@ async def test_runner_comment_context_degrades_per_thread() -> None:
             json=[
                 {"id": "2" * 32, "reply_count": 1},
                 {"id": "3" * 32, "reply_count": 1},
+                # An older server omits reply_count and has no thread route.
+                {"id": "4" * 32},
             ],
         )
 
@@ -175,6 +177,7 @@ async def test_runner_comment_context_degrades_per_thread() -> None:
             {"author_kind": "user", "body": "Recovered", "created_at": 1}
         ]
         assert "replies_note" not in listed["comments"][1]
+        assert listed["comments"][2]["replies"] == []
         error = json.loads(
             await _execute_comment_tool(
                 "reply_to_comment",
