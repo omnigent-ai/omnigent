@@ -152,7 +152,7 @@ def test_sqlite_refuses_a_non_boolean_unread_flag(db_engine: Engine) -> None:
 
 
 def test_upgrade_and_downgrade_retry_after_unstamped_ddl(engine: Engine) -> None:
-    """Each step skips DDL that committed before its version stamp, and restores the index."""
+    """Each step skips DDL that committed before its version stamp and restores a missing index."""
 
     def stamp(revision: str) -> None:
         with engine.begin() as conn:
@@ -173,9 +173,11 @@ def test_upgrade_and_downgrade_retry_after_unstamped_ddl(engine: Engine) -> None
         conn.execute(_read_state(read_states))
     with engine.begin() as conn:
         {index.name: index for index in read_states.indexes}[_INDEX].drop(conn)
-    stamp(_PREVIOUS)
-    _migrate_on_one_connection(engine, _REVISION)
-    assert _get_current_db_revision(engine) == _REVISION
-    assert sa.inspect(engine).has_index(_TABLE, _INDEX)
+    # The first rerun restores the missing index; the second finds the schema complete.
+    for _ in range(2):
+        stamp(_PREVIOUS)
+        _migrate_on_one_connection(engine, _REVISION)
+        assert _get_current_db_revision(engine) == _REVISION
+        assert sa.inspect(engine).has_index(_TABLE, _INDEX)
     with engine.connect() as conn:
         assert conn.execute(sa.select(sa.func.count()).select_from(read_states)).scalar() == 1
