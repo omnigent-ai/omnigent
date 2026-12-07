@@ -31,7 +31,7 @@ from omnigent.factory.ticket_store import (
     TICKET_PAGE_MAX,
 )
 from omnigent.server import github_pr_status
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 
 #: Default page of the ticket and activity listings.
 TICKET_PAGE = 50
@@ -117,6 +117,14 @@ class TicketEdit(BaseModel):
     )
 
 
+class TicketOwnerChange(BaseModel):
+    """A compare-and-set handoff, separate from ordinary Editor fields."""
+
+    model_config = ConfigDict(extra="forbid")
+    owner_id: str = Field(min_length=1, max_length=OWNER_ID_MAX_CHARS)
+    expected_owner_id: str | None = Field(max_length=OWNER_ID_MAX_CHARS)
+
+
 class CommentCreate(BaseModel):
     """A comment on a ticket."""
 
@@ -155,7 +163,7 @@ OwnerFilter = Annotated[
     str | None,
     Query(
         max_length=OWNER_ID_MAX_CHARS,
-        description="The exact user id of whoever filed the ticket" + _EMPTY_HINT,
+        description="The exact user id responsible for the ticket" + _EMPTY_HINT,
     ),
 ]
 Group = Literal["owner"]
@@ -173,6 +181,9 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
     reader = Annotated[FactoryCaller, Depends(gate(access))]
     person = Annotated[FactoryCaller, Depends(gate(access, human_only=True))]
+    manager = Annotated[
+        FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE, human_only=True))
+    ]
     editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
     tickets_path = "/projects/{project_id}/tickets"
     ticket_path = tickets_path + "/{ticket_id}"
@@ -333,6 +344,24 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         up to a bound per cell; an empty ``value`` counts tickets without one. Owner counts
         are refused (409) where the database doesn't compare owner ids exactly."""
         return await run(request, caller, tickets.ticket_counts, group, values)
+
+    @router.get(tickets_path + "/owner-candidates")
+    async def list_owner_candidates(
+        request: Request,
+        caller: manager,
+        after: str | None = Query(None, max_length=1024),
+        limit: int = Query(50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        return await run(request, caller, tickets.owner_candidates, after=after, limit=limit)
+
+    @router.post(ticket_path + "/owner")
+    async def reassign_ticket_owner(
+        request: Request,
+        ticket_id: TicketId,
+        body: TicketOwnerChange,
+        caller: manager,
+    ) -> dict[str, Any]:
+        return await run(request, caller, tickets.reassign_owner, ticket_id, **body.model_dump())
 
     @router.get(ticket_path)
     async def get_ticket(request: Request, ticket_id: TicketId, caller: reader) -> dict[str, Any]:

@@ -109,7 +109,8 @@ export function FactoryRulesOverview({
     queryKey: identitiesKey,
     queryFn:
       active && !refusal.data
-        ? ({ pageParam }) => read(() => listIdentities(projectId, pageParam))
+        ? ({ pageParam, signal }) =>
+            read(() => listIdentities(projectId, { after: pageParam, signal }))
         : skipToken,
     initialPageParam: null as string | null,
     getNextPageParam: (page, _pages, _last, cursors) =>

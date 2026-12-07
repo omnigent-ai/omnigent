@@ -24,6 +24,7 @@ from sqlalchemy import (
     LargeBinary,
     delete,
     func,
+    inspect,
     literal,
     select,
     text,
@@ -277,6 +278,7 @@ class Ticket:
     next_event_position: int
     created_at: int
     updated_at: int
+    owner_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -415,6 +417,7 @@ class TicketChange:
     the same write, so the reply and those marks are saved or fail together.
     """
 
+    owner_id: str | None = None
     title: str | None = None
     description: str | None = None
     stage_id: str | None = None
@@ -506,6 +509,7 @@ def _ticket(row: SqlProjectTicket) -> Ticket:
         related_ids=_unpack_related(row.related_ids),
         latest_update=row.latest_update,
         requested_by=row.requested_by,
+        owner_id=row.owner_id,
         comment_count=row.comment_count,
         next_event_position=row.next_event_position,
         created_at=row.created_at,
@@ -1186,6 +1190,7 @@ class SqlAlchemyProjectTicketStore:
         actor: EventActor,
         edit: TicketEdit,
         lock_project: bool = False,
+        check_project: Callable[[Session, Project], None] | None = None,
         latest_kind: str | None = None,
     ) -> tuple[Ticket, list[TicketEvent]] | None:
         """Apply the change *edit* chooses from the locked ticket, with its events, at once.
@@ -1196,11 +1201,14 @@ class SqlAlchemyProjectTicketStore:
         is read under the ticket's lock and passed too. A stage move on its own, and a
         comment that belongs to it, may use the events :data:`STAGE_MOVE_RESERVE` keeps.
         A comment that settles a session's handoffs settles them in this transaction.
+        *check_project* runs under both locks using the write session.
 
         :returns: The ticket and the events recorded, or ``None`` when the ticket (or,
             with *lock_project*, its project) is missing.
         :raises TicketEventCapError: When the ticket has no room for the events.
         """
+        if check_project is not None and not lock_project:
+            raise ValueError("A transactional project check requires the project lock")
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
@@ -1215,6 +1223,8 @@ class SqlAlchemyProjectTicketStore:
             row = get_envelope_row(session, SqlProjectTicket, key, with_for_update=True)
             if row is None:
                 return None
+            if check_project is not None and project is not None:
+                check_project(session, project)
             latest = (
                 session.execute(_latest_event_query(key, latest_kind)).scalars().first()
                 if latest_kind is not None
@@ -2474,7 +2484,8 @@ def _keep_filter_columns(session: Session, row: SqlProjectTicket) -> None:
     from omnigent.factory.assignees import assigned_identity
 
     labels = {label["key"]: label.get("value", "") for label in row.labels}
-    row.owner_id = owner_filter_id(row.requested_by)
+    if inspect(row).transient:
+        row.owner_id = owner_filter_id(row.requested_by)
     row.assignee_id = assigned_identity(labels.get("assignee"))
     kind = labels.get("kind")
     config: dict[str, Any] = {}
@@ -2499,7 +2510,7 @@ def _lock_project(session: Session, project_id: str) -> Project | None:
 def _changed_fields(row: SqlProjectTicket, change: TicketChange) -> dict[str, Any]:
     """The columns *change* sets to a new value, in their stored form."""
     changed: dict[str, Any] = {}
-    for name in ("title", "description", "stage_id"):
+    for name in ("title", "description", "stage_id", "owner_id"):
         value = getattr(change, name)
         if value is not None and value != getattr(row, name):
             changed[name] = value

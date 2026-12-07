@@ -1,3 +1,5 @@
+// KPI journeys guard target results, UTC windows and refusal across shared observers.
+import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
@@ -50,6 +52,21 @@ function values(kpis = [metric()]): FactoryKpiValues {
   };
 }
 
+function WindowedValues() {
+  const [days, setDays] = useState(7);
+  return (
+    <>
+      <input
+        aria-label="Window"
+        type="number"
+        value={days}
+        onChange={(event) => setDays(Number(event.target.value))}
+      />
+      <FactoryProjectKpiValues projectId={PROJECT} window={{ days, onChange: setDays }} />
+    </>
+  );
+}
+
 function setup(
   reply: (url: URL, signal?: AbortSignal | null) => Reply | Promise<Reply>,
   cached?: FactoryKpiValues,
@@ -72,7 +89,7 @@ function setup(
   const mount = () =>
     render(
       <QueryClientProvider client={client}>
-        <FactoryProjectKpiValues projectId={PROJECT} />
+        <WindowedValues />
       </QueryClientProvider>,
     );
   const view = mount();
