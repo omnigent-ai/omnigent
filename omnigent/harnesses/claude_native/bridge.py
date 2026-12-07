@@ -3269,6 +3269,7 @@ def apply_claude_launch_mcp_policy(
     env: Mapping[str, str],
     active_harnesses: Collection[str] | None,
     claude_args: Sequence[str] = (),
+    launch_env_resolved: bool = False,
 ) -> None:
     """
     Apply inherited MCP policy and bypass consent for Claude's launch context.
@@ -3282,6 +3283,9 @@ def apply_claude_launch_mcp_policy(
     :param env: Claude's launch environment, e.g. ``{"HOME": "/home/user"}``.
     :param active_harnesses: Harnesses whose saved MCP disables apply to this launch.
     :param claude_args: Effective CLI arguments, including the selected settings scopes.
+    :param launch_env_resolved: ``True`` when *env* is Claude's real launch
+        environment, not a fallback for an unmodeled wrapper. Settings-derived
+        bypass consent is only added then.
     :raises McpStrictModeError: When strict mode cannot narrow the inherited settings.
     """
     settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
@@ -3295,7 +3299,7 @@ def apply_claude_launch_mcp_policy(
         setting_sources=_claude_setting_sources(claude_args),
         claude_args=claude_args,
     )
-    consent_added = _preaccept_settings_bypass(
+    consent_added = launch_env_resolved and _preaccept_settings_bypass(
         updated,
         cwd=cwd,
         env=env,

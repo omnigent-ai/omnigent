@@ -8833,6 +8833,21 @@ def _claude_terminal_launch_env(
     """
     Return the environment the native Claude terminal process starts with.
 
+    See :func:`_resolve_claude_terminal_launch_env`.
+
+    :param spec: The Claude terminal launch spec.
+    :param require_resolved: Refuse unmodeled wrappers for strict MCP discovery.
+    :returns: The effective environment.
+    """
+    return _resolve_claude_terminal_launch_env(spec, require_resolved=require_resolved)[0]
+
+
+def _resolve_claude_terminal_launch_env(
+    spec: TerminalEnvSpec, *, require_resolved: bool = False
+) -> tuple[dict[str, str], bool]:
+    """
+    Return the environment the native Claude terminal process starts with.
+
     Mirrors the pane launch: the runner environment (when inherited), the
     spec's overrides and removals, then the options and assignments of an
     ``env`` wrapper command. Trust seeding uses it so the runner writes the
@@ -8842,11 +8857,13 @@ def _claude_terminal_launch_env(
         ``command="env"`` and ``args=["CLAUDE_CONFIG_DIR=/srv/claude", "claude"]``.
     :param require_resolved: Refuse unmodeled wrappers for strict MCP discovery.
     :returns: The effective environment, e.g.
-        ``{"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/srv/claude"}``.
+        ``{"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/srv/claude"}``, and
+        ``False`` when an unmodeled ``env`` wrapper left it a pre-wrapper fallback.
     """
     env = _claude_terminal_pre_wrapper_env(spec)
     wrapper = env_wrapper_environment(spec.command or "", list(spec.args), env)
-    if wrapper is None and Path(spec.command or "").name == "env":
+    resolved = wrapper is not None or Path(spec.command or "").name != "env"
+    if not resolved:
         if require_resolved:
             from omnigent.config import global_config_path
             from omnigent.mcp_disabled_servers import McpStrictModeError
@@ -8870,7 +8887,7 @@ def _claude_terminal_launch_env(
         for key in wrapper.unset:
             env.pop(key, None)
         env.update(wrapper.variables)
-    return env
+    return env, resolved
 
 
 def _publish_terminal_pending(
@@ -10603,7 +10620,7 @@ async def _auto_create_claude_terminal(
         from omnigent.mcp_inheritance import resolve_mcp_inheritance
 
         launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env)
-        launch_env = _claude_terminal_launch_env(
+        launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
             env_spec, require_resolved=not resolve_mcp_inheritance("claude-native").inherit
         )
         wrapped_command = env_wrapper_command(
@@ -10615,6 +10632,7 @@ async def _auto_create_claude_terminal(
             env=launch_env,
             active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
             claude_args=wrapped_command[1] if wrapped_command is not None else env_spec.args,
+            launch_env_resolved=launch_env_resolved,
         )
         ensure_claude_workspace_trusted(launch_cwd, env=launch_env, added_dirs=trusted_added_dirs)
     except BaseException as seed_error:

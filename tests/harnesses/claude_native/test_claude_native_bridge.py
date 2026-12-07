@@ -4931,10 +4931,35 @@ def test_deferred_bypass_settings_use_terminal_cwd_and_environment(
         env={"CLAUDE_CONFIG_DIR": "config"},
         active_harnesses=None,
         claude_args=args,
+        launch_env_resolved=True,
     )
     settings = _load_invocation_settings(args)
     assert settings["skipDangerousModePermissionPrompt"] is True
     assert "defaultMode" not in settings["permissions"]
+
+
+def test_deferred_bypass_settings_abstain_without_a_resolved_launch_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests._helpers.mcp_disabled_servers import isolate_claude_settings
+
+    workspace = isolate_claude_settings(monkeypatch, tmp_path / "workspace")
+    (workspace / "settings.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}})
+    )
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    args = augment_claude_args(
+        (), bridge_dir=bridge, workspace=workspace, defer_inherited_mcp_discovery=True
+    )
+    apply_claude_launch_mcp_policy(
+        bridge,
+        cwd=workspace,
+        env={"CLAUDE_CONFIG_DIR": str(workspace)},
+        active_harnesses=None,
+        claude_args=args,
+    )
+    assert "skipDangerousModePermissionPrompt" not in _load_invocation_settings(args)
 
 
 def test_augment_claude_args_preapproves_project_mcp_servers(tmp_path: Path) -> None:

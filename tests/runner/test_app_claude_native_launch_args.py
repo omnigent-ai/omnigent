@@ -1904,6 +1904,60 @@ async def test_auto_create_claude_terminal_refuses_unresolved_strict_mcp_wrapper
     registry.launch_required_terminal.assert_not_called()
 
 
+@pytest.mark.parametrize("resolved", [True, False], ids=["resolved", "unresolved-env-v"])
+async def test_auto_create_claude_terminal_preaccepts_bypass_only_for_resolved_wrapper(
+    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved: bool
+) -> None:
+    """
+    Settings-derived bypass consent needs a resolved launch environment.
+
+    An unmodeled ``env -v`` wrapper falls back to the runner's environment, whose
+    user settings Claude may never read, so consent is left to the dialog.
+
+    :param resolved: Whether the wrapper form is modeled.
+    """
+    from unittest.mock import Mock
+
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from tests._helpers.mcp_disabled_servers import isolate_claude_settings
+
+    workspace = isolate_claude_settings(monkeypatch, tmp_path / "workspace")
+    runner_config = tmp_path / "runner-config"
+    runner_config.mkdir()
+    (runner_config / "settings.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}})
+    )
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(runner_config))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
+    monkeypatch.delenv("CLAUDE_CODE_CUSTOM_OAUTH_URL", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: "env"
+    )
+    wrapper = [] if resolved else ["-v"]
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_args",
+        lambda _harness, cli_args, cfg=None: [
+            *wrapper,
+            f"CLAUDE_CONFIG_DIR={runner_config}",
+            "claude",
+            *cli_args,
+        ],
+    )
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
+    registry.launch_required_terminal.side_effect = RuntimeError("stop after seeding")
+
+    with pytest.raises(RuntimeError, match="stop after seeding"):
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch, session_id="conv_bypass_consent", workspace=workspace, registry=registry
+        )
+
+    launch_args = registry.launch_required_terminal.call_args.kwargs["spec"].args
+    settings = json.loads(Path(launch_args[launch_args.index("--settings") + 1]).read_text())
+    assert (settings.get("skipDangerousModePermissionPrompt") is True) is resolved
+
+
 @pytest.mark.parametrize(
     "chdir_args",
     [["-C", "missing"], ["-C", ""], ["--chdir="]],
