@@ -94,6 +94,7 @@ import {
   resetLandingDraft,
 } from "./NewChatDialog";
 import { landingDrafts, newSessionHoldsSpaceDraft } from "./landingDrafts";
+import { writeProjectLaunchDefaults } from "@/lib/projectLaunchPreferences";
 import {
   useSandboxModelOptions,
   useSandboxUnsupportedAgents,
@@ -2383,40 +2384,59 @@ describe("NewChatLandingScreen initial picker loading", () => {
     expect(screen.getByTestId("new-chat-landing-host-chip")).toHaveAccessibleName(/machine-2/);
   });
 
+  /** The session list never answers; each stored agent id stands as `statuses` says. */
+  function mockPendingListWith(statuses: Record<string, "found" | "absent" | "pending">) {
+    useAvailableAgentsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: DEFAULT_LANDING_AGENTS,
+      isPlaceholderData: true,
+      pinnedAgentStatus: statuses,
+    } as unknown as ReturnType<typeof useAvailableAgents>);
+  }
+
+  function openProject() {
+    mockHosts([host("online")]);
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "proj_alpha", name: "Alpha" }],
+    });
+    useProjectConfigMock.mockImplementation((id: string | null) =>
+      id === null
+        ? DISABLED_QUERY_RESULT
+        : ({
+            ...SUCCESS_QUERY_STATE,
+            data: { host_id: "host_1" },
+          } as unknown as ReturnType<typeof useProjectConfigMock>),
+    );
+    mockModelQueries(() => preferredModels);
+  }
+
   it.each([
-    { pinnedAgentsResolved: true, ready: true },
-    { pinnedAgentsResolved: false, ready: false },
-  ])(
-    "shows a project's picker while the session list is pending only once stored agents are looked up ($pinnedAgentsResolved)",
-    ({ pinnedAgentsResolved, ready }) => {
+    { status: "found", ready: true },
+    { status: "pending", ready: false },
+  ] as const)(
+    "shows a project's picker while the session list is pending only once its last-used agent is $status",
+    ({ status, ready }) => {
       localStorage.setItem(LAST_AGENT_KEY, "a1");
-      mockHosts([host("online")]);
-      useProjectsMock.mockReturnValue({
-        ...SUCCESS_QUERY_STATE,
-        data: [{ id: "proj_alpha", name: "Alpha" }],
-      });
-      useProjectConfigMock.mockImplementation((id: string | null) =>
-        id === null
-          ? DISABLED_QUERY_RESULT
-          : ({
-              ...SUCCESS_QUERY_STATE,
-              data: { host_id: "host_1" },
-            } as unknown as ReturnType<typeof useProjectConfigMock>),
-      );
-      // The session list never answers, so the agents stay the placeholder rows.
-      useAvailableAgentsMock.mockReturnValue({
-        ...SUCCESS_QUERY_STATE,
-        data: DEFAULT_LANDING_AGENTS,
-        isPlaceholderData: true,
-        pinnedAgentsResolved,
-      } as unknown as ReturnType<typeof useAvailableAgents>);
-      mockModelQueries(() => preferredModels);
+      openProject();
+      mockPendingListWith({ a1: status });
       renderLanding({}, "/?project=Alpha");
 
       if (ready) expectReadyPicker();
       else expectLoading();
     },
   );
+
+  it("ignores a stale global preference when the project's last start agent is known", () => {
+    // The project's last start outranks the global preference, whose lookup is still open.
+    localStorage.setItem(LAST_AGENT_KEY, "a_stale");
+    writeProjectLaunchDefaults("proj_alpha", { agentId: "a1" }, { host_id: "host_1" });
+    openProject();
+    mockPendingListWith({ a1: "found", a_stale: "pending" });
+    renderLanding({}, "/?project=Alpha");
+
+    expectReadyPicker();
+  });
 });
 
 describe("NewChatLandingScreen remembered agent while the session list is pending", () => {
@@ -2436,8 +2456,11 @@ describe("NewChatLandingScreen remembered agent while the session list is pendin
           ...SUCCESS_QUERY_STATE,
           data: DEFAULT_LANDING_AGENTS,
           isPlaceholderData: true,
-          pinnedAgentsResolved: (options?.pinnedAgentIds ?? []).every((id) =>
-            DEFAULT_LANDING_AGENTS.some((agent) => agent.id === id),
+          pinnedAgentStatus: Object.fromEntries(
+            (options?.pinnedAgentIds ?? []).map((id) => [
+              id,
+              DEFAULT_LANDING_AGENTS.some((agent) => agent.id === id) ? "found" : "pending",
+            ]),
           ),
         }) as unknown as ReturnType<typeof useAvailableAgents>,
     );

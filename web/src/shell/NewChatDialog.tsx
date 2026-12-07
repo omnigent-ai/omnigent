@@ -2388,6 +2388,9 @@ export function NewChatLandingScreen({
   );
 }
 
+/** Stands in for the custom agent a draft is still creating. */
+const PENDING_AGENT_ID = "__pending_custom_agent__";
+
 function NewChatLandingContent({
   siblingSourceId,
   siblingSource,
@@ -2544,27 +2547,39 @@ function NewChatLandingContent({
   const [rememberedAgentId, setRememberedAgentId] = useState(readLastAgentId);
   // Preserve a configured agent through name deduplication when it is in the
   // catalog or first 30 Mine sessions. Templates render while Mine is loading.
+  const restoredPickedAgentId =
+    landingDraft?.project === projectParam ? landingDraft.pickedAgentId : null;
   const {
     data: agents,
     isLoading: agentsLoading,
     isError: agentsError,
     isPlaceholderData: agentsAreCatalogOnly,
     pinnedAgentsResolved,
-    pinnedLookupPending,
+    pinnedAgentStatus,
   } = useAvailableAgents({
     pinnedAgentIds: [
       prefillConfig?.agentId,
       prefillConfig?.launchAgentId,
       rememberedAgentId,
       // Only a draft this visit restores; another project's selection is discarded.
-      landingDraft?.project === projectParam ? landingDraft.pickedAgentId : null,
-    ].filter((id): id is string => id != null && id !== ""),
+      restoredPickedAgentId,
+    ].filter((id): id is string => id != null && id !== "" && id !== PENDING_AGENT_ID),
   });
   // A slow or failing session list must not hold the composer: the catalog and the
-  // caller's own agents are enough once the stored agent ids were looked up directly.
-  // Without that lookup, a partial list still waits for the session list.
-  const agentsArePlaceholder =
-    (agentsAreCatalogOnly && !pinnedAgentsResolved) || pinnedLookupPending;
+  // caller's own agents suffice when the agent this visit starts from is already
+  // known. Only the highest-priority stored agent counts, so a stale lower-priority
+  // id can't hold it; while that one is unresolved the partial list stays unjudged.
+  const startingAgentId = [
+    restoredPickedAgentId,
+    prefillConfig?.launchAgentId,
+    prefillConfig?.agentId,
+    rememberedAgentId,
+  ].find((id): id is string => id != null && id.trim() !== "" && id !== PENDING_AGENT_ID);
+  const startingAgentStatus =
+    startingAgentId === undefined ? undefined : pinnedAgentStatus?.[startingAgentId];
+  const agentsArePlaceholder = startingAgentId
+    ? startingAgentStatus === "pending"
+    : agentsAreCatalogOnly && !pinnedAgentsResolved;
   const info = useServerInfo();
   // refetchOnFocus: returning from a terminal `omni setup` must clear the
   // readiness badge even if the live push was missed while the tab was hidden.
@@ -2637,7 +2652,6 @@ function NewChatLandingContent({
   const [createAgentOpen, setCreateAgentOpen] = useState(false);
   const [pendingAgent, setPendingAgent] = useState<AgentBundleInput | null>(null);
   // Sentinel id for the pending custom agent in the picker dropdown.
-  const PENDING_AGENT_ID = "__pending_custom_agent__";
 
   // Surface element backing the iOS native server switcher overlay, which
   // the in-session view shows too — the picker stays reachable while starting

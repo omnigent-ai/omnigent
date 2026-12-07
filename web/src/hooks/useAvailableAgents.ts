@@ -710,6 +710,8 @@ export function useAgentCatalog(
   };
 }
 
+export type PinnedAgentStatus = "found" | "absent" | "pending";
+
 interface UseAvailableAgentsOptions {
   enabled?: boolean;
   /**
@@ -898,6 +900,25 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
           ({ settled }, index) =>
             !settled && !finishedList?.some((agent) => agent.id === unlistedPinnedIds[index]),
         )));
+  // Per stored id: `found`, `absent` (the finished list and the by-id lookup both
+  // lack it, so nothing else will supply it) or `pending`. A miss by id alone is not
+  // proof of absence, so it waits for the list.
+  const pinnedAgentStatus: Record<string, PinnedAgentStatus> = {};
+  for (const id of pinnedKey === "" ? [] : pinnedKey.split(",")) {
+    const lookupIndex = unlistedPinnedIds.indexOf(id);
+    const found =
+      catalog?.agents.some((a) => a.id === id) ||
+      (userAgents ?? []).some((a) => a.id === id) ||
+      pinnedLookupAgents.some((a) => a.id === id) ||
+      finishedList?.some((a) => a.id === id);
+    const lookupDone =
+      !lookupPinnedAgents || (lookupIndex >= 0 && pinnedLookups[lookupIndex]?.settled === true);
+    pinnedAgentStatus[id] = found
+      ? "found"
+      : finishedList !== undefined && lookupDone
+        ? "absent"
+        : "pending";
+  }
   return {
     ...query,
     isLoading: query.isLoading || (enabled && query.isPending && catalogQuery.isPending),
@@ -905,5 +926,7 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
     pinnedAgentsResolved,
     /** A stored-agent lookup is still running, even after the session list settled. */
     pinnedLookupPending,
+    /** Where each stored id stands; see {@link PinnedAgentStatus}. */
+    pinnedAgentStatus,
   };
 }

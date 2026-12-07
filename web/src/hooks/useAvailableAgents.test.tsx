@@ -2365,6 +2365,28 @@ describe("useAvailableAgents without waiting for the session list", () => {
     });
     expect(result.current.data?.map((a) => a.id)).toContain("ag_upload");
     expect(result.current.pinnedLookupPending).toBe(false);
+    expect(result.current.pinnedAgentStatus).toEqual({ ag_upload: "found" });
+  });
+
+  it("calls a stored agent absent only once the list and its lookup both lack it", async () => {
+    let releaseList!: (r: Response) => void;
+    const list = new Promise<Response>((resolve) => {
+      releaseList = resolve;
+    });
+    routeWithSessionList(() => list, {
+      [AGENT_URL]: mockResponse({}, { ok: false, status: 404 }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    // The route misses it, but a session may still list it.
+    await waitFor(() => expect(result.current.pinnedLookupPending).toBe(false));
+    expect(result.current.pinnedAgentStatus).toEqual({ ag_upload: "pending" });
+
+    releaseList(EMPTY_MINE);
+    await waitFor(() => expect(result.current.pinnedAgentStatus).toEqual({ ag_upload: "absent" }));
   });
 
   it("keeps the caller's ownership of an agent found only by id", async () => {
