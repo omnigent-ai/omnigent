@@ -2209,7 +2209,7 @@ describe("Factory board cursor and draft handling", () => {
   });
 
   it.each(["/projects/Payments", "/projects/Payments?view=files"])(
-    "offers New session in the New ticket split menu from %s",
+    "offers a plain New ticket button from %s",
     async (entry) => {
       serve({ owned: true, level: LEVEL_EDIT });
       renderHome(true, entry);
@@ -2219,13 +2219,9 @@ describe("Factory board cursor and draft handling", () => {
       fireEvent.click(create);
       fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
       await waitFor(() => expect(create).toHaveFocus());
-      fireEvent.keyDown(screen.getByRole("button", { name: "More create options" }), {
-        key: "ArrowDown",
-      });
-      fireEvent.click(await screen.findByRole("menuitem", { name: "New session" }));
-      expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
-      fireEvent.click(screen.getByRole("button", { name: "Close new session composer" }));
-      expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+      // Keep the Factory-only create action plain without changing its dialog or focus return.
+      expect(screen.queryByRole("button", { name: "More create options" })).toBeNull();
+      expect(screen.queryByRole("menuitem", { name: "New session" })).toBeNull();
       if (entry.includes("view=files"))
         expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
     },

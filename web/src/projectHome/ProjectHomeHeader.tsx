@@ -118,20 +118,13 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
 export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
   const { projectId, pending, error, canEdit, canCreateSession } = useFactoryProject(projectName);
-  const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
   if (projectId !== null && canEdit) {
-    createAction = (
-      <FactoryProjectActions
-        key={projectId}
-        projectId={projectId}
-        onNewSession={canCreateSession ? openComposer : undefined}
-      />
-    );
+    createAction = <FactoryProjectActions key={projectId} projectId={projectId} />;
   } else if (canCreateSession) {
     createAction = (
       <ProjectNewSessionButton projectName={projectName} canCreateSession={canCreateSession} />
