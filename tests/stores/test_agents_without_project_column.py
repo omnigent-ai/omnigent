@@ -11,6 +11,7 @@ checks that no statement on ``agents`` mentions it.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import threading
@@ -39,6 +40,7 @@ from omnigent.errors import StaleCursorError
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import factory_enabled, resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -324,6 +326,105 @@ async def test_agent_and_bundle_routes_never_name_project_id(
     agent_schemas = [schema for name, schema in schemas.items() if name.startswith("Agent")]
     assert len(agent_schemas) >= 3
     assert all("project_id" not in schema.get("properties", {}) for schema in agent_schemas)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_bundle_replacement_finishes_consistently_and_failure_rolls_back(
+    agent_app: FastAPI,
+    alice: httpx.AsyncClient,
+    no_column_db_uri: str,
+    fresh_workspace: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task cancellation drains replacement; a failed row update removes its new blob."""
+    with workspace_scope(fresh_workspace):
+        created = await alice.post(
+            "/v1/sessions", data={"metadata": "{}"}, files=_bundle_part("atlas", "v1")
+        )
+        assert created.status_code == 201, created.text
+        session_id = created.json()["session_id"]
+        agent_before = await alice.get(f"/v1/sessions/{session_id}/agent")
+        original_contents = await alice.get(f"/v1/sessions/{session_id}/agent/contents")
+        assert original_contents.status_code == 200, original_contents.text
+        agent_id = agent_before.json()["id"]
+
+        replacement = build_agent_bundle("atlas", description="v2")
+        new_location = bundle_location(agent_id, replacement)
+        artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+        original_put = LocalArtifactStore.put
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocked_put(store: LocalArtifactStore, key: str, data: bytes) -> None:
+            if key == new_location:
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("test did not release the bundle write")
+            original_put(store, key, data)
+
+        monkeypatch.setattr(LocalArtifactStore, "put", blocked_put)
+        request = asyncio.create_task(
+            alice.put(
+                f"/v1/sessions/{session_id}/agent",
+                files={"bundle": ("bundle.tar.gz", replacement, "application/gzip")},
+            )
+        )
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            request.cancel()
+            await asyncio.sleep(0)
+            assert not request.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(request, 5)
+        finally:
+            release.set()
+
+        replaced = await alice.get(f"/v1/sessions/{session_id}/agent")
+        contents = await alice.get(f"/v1/sessions/{session_id}/agent/contents")
+        assert replaced.status_code == 200, replaced.text
+        assert replaced.json()["version"] == 2
+        assert contents.status_code == 200, contents.text
+        assert contents.content == replacement
+        assert artifacts.exists(new_location)
+        stored_agent = SqlAlchemyAgentStore(no_column_db_uri).get(agent_id)
+        assert stored_agent is not None
+        assert stored_agent.bundle_location == new_location
+
+        failed_replacement = build_agent_bundle("atlas", description="failed")
+        failed_location = bundle_location(agent_id, failed_replacement)
+
+        def write_then_fail(store: LocalArtifactStore, key: str, data: bytes) -> None:
+            original_put(store, key, data)
+
+        monkeypatch.setattr(LocalArtifactStore, "put", write_then_fail)
+        monkeypatch.setattr(
+            SqlAlchemyAgentStore,
+            "update",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("row update failed")),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=agent_app, raise_app_exceptions=False),
+            base_url="http://test",
+            headers=alice.headers,
+        ) as failure_client:
+            failure = await failure_client.put(
+                f"/v1/sessions/{session_id}/agent",
+                files={"bundle": ("bundle.tar.gz", failed_replacement, "application/gzip")},
+            )
+        assert failure.status_code == 500, failure.text
+        assert not artifacts.exists(failed_location)
+        still_current = await alice.get(f"/v1/sessions/{session_id}/agent")
+        still_current_contents = await alice.get(
+            f"/v1/sessions/{session_id}/agent/contents"
+        )
+        assert still_current.json()["version"] == 2
+        assert still_current_contents.content == replacement
+        stored_after_failure = SqlAlchemyAgentStore(no_column_db_uri).get(agent_id)
+        assert stored_after_failure is not None
+        assert stored_after_failure.bundle_location == new_location
+
 
 
 def test_factory_code_reads_and_writes_project_id_explicitly(db_uri: str) -> None:

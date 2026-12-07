@@ -28,6 +28,7 @@ from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.mcp_selection import (
     FACTORY_MCP_SELECTION,
     MCP_SELECTION_HEADER,
@@ -66,7 +67,6 @@ from omnigent.server.bundles import (
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.permissions import check_session_access, session_owner_id
-from omnigent.server.request_work import request_scoped_thread
 from omnigent.server.routes._auth_helpers import (
     can_mutate_session_agent as _can_mutate_session_agent,
 )
@@ -567,25 +567,45 @@ def register_agent_routes(
                 "Artifact store not configured",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        await request_scoped_thread(artifact_store.put, new_loc, bundle_bytes)
-        if agent_store.supports_config_edit:
-            updated = await asyncio.to_thread(
-                agent_store.update, agent.id, new_loc, user_id, description=spec.description
-            )
-        else:
-            updated = await asyncio.to_thread(agent_store.update, agent.id, new_loc, user_id)
-        if updated is None:
-            raise OmnigentError(
-                f"Agent not found: {agent.id!r}",
-                code=ErrorCode.NOT_FOUND,
-            )
+        async def store_and_update_bundle() -> Any:
+            try:
+                await to_thread_joined(artifact_store.put, new_loc, bundle_bytes)
+                if agent_store.supports_config_edit:
+                    updated_agent = await to_thread_joined(
+                        agent_store.update,
+                        agent.id,
+                        new_loc,
+                        user_id,
+                        description=spec.description,
+                    )
+                else:
+                    updated_agent = await to_thread_joined(
+                        agent_store.update, agent.id, new_loc, user_id
+                    )
+                if updated_agent is None:
+                    raise OmnigentError(
+                        f"Agent not found: {agent.id!r}",
+                        code=ErrorCode.NOT_FOUND,
+                    )
 
-        if agent_cache is not None:
-            # Only server agents may expand ${VAR} against the server env;
-            # user agents are tenant input.
-            agent_cache.replace(
-                agent.id, new_loc, bundle_bytes, expand_env=agent.operator_authored
-            )
+                if agent_cache is not None:
+                    # Only server agents may expand ${VAR} against the server env;
+                    # user agents are tenant input.
+                    agent_cache.replace(
+                        agent.id, new_loc, bundle_bytes, expand_env=agent.operator_authored
+                    )
+                return updated_agent
+            except BaseException:
+                try:
+                    await to_thread_joined(artifact_store.delete, new_loc)
+                except Exception:
+                    _logger.warning(
+                        "Failed to remove agent bundle after an unsuccessful replacement",
+                        exc_info=True,
+                    )
+                raise
+
+        updated = await await_joined(store_and_update_bundle())
 
         return _to_agent_object(
             updated,
