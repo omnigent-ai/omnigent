@@ -837,6 +837,19 @@ def test_external_reference_round_trip_and_lifetime(
     current = factory.tickets.get_ticket(owner.project.id, recreated["id"])
     _, histories = kpi_values._tickets(factory, owner.project.id, Counter(), tickets=[current])
     assert histories[current.id][0].payload["title"] == "Fresh import"
+    # Same-second stage fallback must reject the old document, even at the reused event key.
+    missing_stage = {
+        current.id: [
+            replace(
+                event,
+                payload={key: value for key, value in event.payload.items() if key != "stage"},
+            )
+            for event in histories[current.id]
+        ]
+    }
+    skipped = Counter()
+    kpi_values._ticket_series(factory, owner.project.id, [current], missing_stage, skipped)
+    assert skipped["ticket_history"] == 1
     kpis.rebuild_stage_moves(factory, owner.project.id, current.id)
     cached_stage = factory.beta.get_doc(owner.project.id, "stage_moves", f"{current.id}:0")
     current_incarnation = factory.tickets.ticket_incarnations(owner.project.id, [current.id])[

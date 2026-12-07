@@ -22,6 +22,7 @@ from typing import Any, Generic, TypeVar, cast
 
 from sqlalchemy import (
     LargeBinary,
+    case,
     delete,
     func,
     select,
@@ -346,6 +347,7 @@ class PendingNotification:
     actor: EventActor
     created_at: int
     notification_state: int
+    storage_fingerprint: bytes | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -359,10 +361,12 @@ class NotificationBatch:
     members: tuple[tuple[str, str], ...]
     text: str
     created_at: int
+    incarnations: tuple[tuple[str, str], ...] = ()
 
     @property
     def metadata(self) -> dict[str, Any]:
         return {
+            **({"incarnations": dict(self.incarnations)} if self.incarnations else {}),
             "version": 1,
             "workspace": self.workspace_id,
             "project": self.project_id,
@@ -384,8 +388,15 @@ def notification_batch(event: TicketEvent) -> NotificationBatch:
     try:
         manifest = event.payload[BATCH_PAYLOAD_KEY]
         members = tuple(tuple(member) for member in manifest["members"])
+        incarnations = tuple(sorted(manifest.get("incarnations", {}).items()))
         if (
-            manifest["version"] != 1
+            any(
+                (key, key) not in members
+                or not isinstance(value, str)
+                or (value != "legacy" and re.fullmatch(r"[0-9a-f]{32}", value) is None)
+                for key, value in incarnations
+            )
+            or manifest["version"] != 1
             or manifest["workspace"] != event.workspace_id
             or manifest["project"] != event.project_id
             or manifest["author"] != event.actor.user_id
@@ -410,8 +421,9 @@ def notification_batch(event: TicketEvent) -> NotificationBatch:
             members,
             manifest["text"],
             manifest["created_at"],
+            incarnations,
         )
-    except (KeyError, TypeError, ValueError) as exc:
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise EnvelopeDecodeError("invalid notification reservation") from exc
 
 
@@ -1681,7 +1693,10 @@ class SqlAlchemyProjectTicketStore:
         after: str | None = None,
         limit: int = OUTBOX_PAGE_MAX,
     ) -> Page[PendingNotification]:
-        """Payload-free events in *states*, across workspaces, for the delivery worker.
+        """Unopened events in *states*, across workspaces, for the delivery worker.
+
+        Imported creation rows also capture a hash of their stored envelope. It
+        permits safe expiry during key outages without opening private content.
 
         Each state is one bounded range scan of ``ix_project_ticket_events_notification``
         in index order; the scans merge into one page ordered by
@@ -1709,11 +1724,23 @@ class SqlAlchemyProjectTicketStore:
             SqlProjectTicketEvent.id,
         )
         per_state: list[list[SqlProjectTicketEvent]] = []
+        fingerprints: dict[tuple[int, str, str, str], bytes] = {}
         with self._session("list_pending_ticket_notifications") as session:
             for state in wanted:
+                # A reused creation key can reappear in a later state scan.
                 stmt = (
-                    select(SqlProjectTicketEvent)
+                    select(
+                        SqlProjectTicketEvent,
+                        case(
+                            (
+                                SqlProjectTicketEvent.id == SqlProjectTicketEvent.ticket_id,
+                                type_coerce(SqlProjectTicketEvent.payload, LargeBinary),
+                            ),
+                            else_=None,
+                        ),
+                    )
                     .options(defer(SqlProjectTicketEvent.payload, raiseload=True))
+                    .execution_options(populate_existing=True)
                     .where(SqlProjectTicketEvent.notification_state == state)
                 )
                 if cursor is not None:
@@ -1727,7 +1754,13 @@ class SqlAlchemyProjectTicketStore:
                     .order_by(*order)
                     .limit(limit + 1)
                 )
-                per_state.append(list(session.execute(stmt).scalars()))
+                found = list(session.execute(stmt))
+                for row, stored in found:
+                    if stored is not None:
+                        fingerprints[(row.workspace_id, row.project_id, row.ticket_id, row.id)] = (
+                            hashlib.sha256(stored).digest()
+                        )
+                per_state.append([row for row, _ in found])
         merged = list(
             heapq.merge(
                 *per_state,
@@ -1768,26 +1801,26 @@ class SqlAlchemyProjectTicketStore:
                     ),
                     created_at=row.created_at,
                     notification_state=row.notification_state,
+                    storage_fingerprint=fingerprints.get(
+                        (row.workspace_id, row.project_id, row.ticket_id, row.id)
+                    ),
                 )
                 for row in page
             ],
             next_cursor,
         )
 
-    def notification_event(self, event: PendingNotification) -> TicketEvent | None:
+    def notification_event(self, event: PendingNotification | TicketEvent) -> TicketEvent | None:
         """Load an outbox event only after its workspace and project gates pass."""
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("notification payload requires its workspace scope")
-        with self._session("select_ticket_notification_event") as session:
-            row = get_envelope_row(
-                session,
-                SqlProjectTicketEvent,
-                (event.workspace_id, event.project_id, event.ticket_id, event.id),
-            )
-            return _event(row, self._session_ids) if row is not None else None
+        opened = self.notification_events([event]).get(event.id)
+        if isinstance(opened, EnvelopeDecodeError):
+            raise opened
+        return opened
 
     def notification_events(
-        self, events: Sequence[PendingNotification]
+        self, events: Sequence[PendingNotification | TicketEvent]
     ) -> dict[str, TicketEvent | EnvelopeDecodeError]:
         """Open one gated outbox page, retaining damage in its event's slot."""
         if len(events) > OUTBOX_PAGE_MAX:
@@ -1818,7 +1851,14 @@ class SqlAlchemyProjectTicketStore:
             .limit(OUTBOX_PAGE_MAX)
         )
         with self._session("select_ticket_notification_page") as session:
-            rows = list(session.execute(envelope_row_query(query, table)))
+            snapshots = {event.id: event for event in events}
+            rows = [
+                (row, stored)
+                for row, stored in session.execute(envelope_row_query(query, table))
+                if row.id != row.ticket_id
+                or not isinstance(snapshot := snapshots[row.id], PendingNotification)
+                or snapshot.storage_fingerprint == hashlib.sha256(stored).digest()
+            ]
             payloads = open_json_envelope_page(
                 workspace,
                 [row[1] for row in rows],
@@ -1835,9 +1875,47 @@ class SqlAlchemyProjectTicketStore:
                     )
                     result[row.id] = payload
                 else:
+                    snapshot = snapshots[row.id]
+                    if (
+                        row.id == row.ticket_id
+                        and isinstance(snapshot, TicketEvent)
+                        and creation_incarnation(payload) != creation_incarnation(snapshot.payload)
+                    ):
+                        continue
                     set_committed_value(row, "payload", payload)
                     result[row.id] = _event(row, self._session_ids)
             return result
+
+    def _notification_matches(
+        self,
+        session: Session,
+        event: TicketEvent | PendingNotification,
+    ) -> bool:
+        if event.id != event.ticket_id:
+            return True
+        key = (event.workspace_id, event.project_id, event.ticket_id, event.id)
+        if isinstance(event, PendingNotification):
+            table = SqlProjectTicketEvent
+            stored = session.scalar(
+                select(type_coerce(table.payload, LargeBinary))
+                .where(
+                    table.workspace_id == key[0],
+                    table.project_id == key[1],
+                    table.ticket_id == key[2],
+                    table.id == key[3],
+                )
+                .with_hint(table, "FORCE INDEX (PRIMARY)", "mysql")
+                .with_for_update()
+            )
+            return (
+                stored is not None and event.storage_fingerprint == hashlib.sha256(stored).digest()
+            )
+        if current_workspace_id() != event.workspace_id:
+            return False
+        row = get_envelope_row(session, SqlProjectTicketEvent, key, with_for_update=True)
+        return row is not None and creation_incarnation(row.payload) == creation_incarnation(
+            event.payload
+        )
 
     def set_notification_state(
         self,
@@ -1871,22 +1949,8 @@ class SqlAlchemyProjectTicketStore:
             )
 
         def write(session: Session) -> bool:
-            if event.id == event.ticket_id:
-                if (
-                    not isinstance(event, TicketEvent)
-                    or current_workspace_id() != event.workspace_id
-                ):
-                    return False
-                row = get_envelope_row(
-                    session,
-                    SqlProjectTicketEvent,
-                    (event.workspace_id, event.project_id, event.ticket_id, event.id),
-                    with_for_update=True,
-                )
-                if row is None or creation_incarnation(row.payload) != creation_incarnation(
-                    event.payload
-                ):
-                    return False
+            if not self._notification_matches(session, event):
+                return False
             statement = (
                 update(SqlProjectTicketEvent)
                 .prefix_with(
@@ -1947,6 +2011,13 @@ class SqlAlchemyProjectTicketStore:
             members,
             text,
             min(event.created_at for event in events),
+            tuple(
+                sorted(
+                    (event.id, creation_incarnation(event.payload) or "legacy")
+                    for event in events
+                    if event.id == event.ticket_id
+                )
+            ),
         )
 
         def write(session: Session) -> NotificationBatch | None:
@@ -1956,6 +2027,7 @@ class SqlAlchemyProjectTicketStore:
             if len(rows) != len(members) or any(
                 row.notification_state != NOTIFICATION_DIGEST_PENDING
                 or row.user_id != batch.user_id
+                or not self._batch_incarnation_matches(batch, row)
                 for row in rows
             ):
                 return None
@@ -1992,7 +2064,11 @@ class SqlAlchemyProjectTicketStore:
                 (event.workspace_id, event.project_id, event.ticket_id, event.id),
                 with_for_update=True,
             )
-            if row is None or row.user_id != event.actor.user_id:
+            if (
+                row is None
+                or row.user_id != event.actor.user_id
+                or not self._notification_matches(session, event)
+            ):
                 return None
             if row.notification_state == NOTIFICATION_SINGLETON_PENDING:
                 reserved = _event(row, self._session_ids)
@@ -2029,6 +2105,33 @@ class SqlAlchemyProjectTicketStore:
             .limit(OUTBOX_PAGE_MAX)
         )
 
+    @staticmethod
+    def _batch_incarnation_matches(batch: NotificationBatch, row: SqlProjectTicketEvent) -> bool:
+        return row.id != row.ticket_id or creation_incarnation(row.payload) == dict(
+            batch.incarnations
+        ).get(row.id, "legacy")
+
+    def notification_batch_current(self, batch: NotificationBatch) -> bool:
+        """Reject a frozen import delivery after any member has been replaced or removed."""
+        if current_workspace_id() != batch.workspace_id:
+            raise EnvelopeWorkspaceError("notification batch requires its workspace scope")
+        if not 0 < len(batch.members) <= OUTBOX_PAGE_MAX:
+            raise TicketStoreError("notification batch exceeds its bound")
+        imports = {event for ticket, event in batch.members if ticket == event}
+        if not imports:
+            return True
+        with self._session("check_ticket_notification_batch_incarnations") as session:
+            rows = select_envelope_rows(
+                session,
+                self._batch_rows(batch).where(
+                    SqlProjectTicketEvent.id == SqlProjectTicketEvent.ticket_id
+                ),
+                SqlProjectTicketEvent,
+            )
+            return imports <= {row.id for row in rows} and all(
+                self._batch_incarnation_matches(batch, row) for row in rows
+            )
+
     def settle_notification_batch(self, batch: NotificationBatch, state: int) -> bool:
         """Settle all surviving members together; stale replicas cannot settle them twice."""
         if state not in (NOTIFICATION_QUEUED, NOTIFICATION_SKIPPED):
@@ -2046,7 +2149,23 @@ class SqlAlchemyProjectTicketStore:
                     .with_for_update()
                 ).scalars()
             )
-            pending = [row for row in rows if row.notification_state == NOTIFICATION_BATCH_PENDING]
+            pending = []
+            for row in rows:
+                if row.notification_state != NOTIFICATION_BATCH_PENDING:
+                    continue
+                if row.id == row.ticket_id:
+                    opened = get_envelope_row(
+                        session,
+                        SqlProjectTicketEvent,
+                        (row.workspace_id, row.project_id, row.ticket_id, row.id),
+                    )
+                    if (
+                        opened is None
+                        or not self._batch_incarnation_matches(batch, opened)
+                        or opened.payload.get(BATCH_PAYLOAD_KEY) != batch.metadata
+                    ):
+                        continue
+                pending.append(row)
             if not pending:
                 return False
             # An unreadable or expired member may already be skipped. Do not strand
@@ -2146,13 +2265,7 @@ class SqlAlchemyProjectTicketStore:
             )
             if (
                 row is None
-                or (
-                    event.id == event.ticket_id
-                    and (
-                        not isinstance(event, TicketEvent)
-                        or creation_incarnation(row.payload) != creation_incarnation(event.payload)
-                    )
-                )
+                or not self._notification_matches(session, event)
                 or (expected_states is not None and row.notification_state not in expected_states)
             ):
                 return False

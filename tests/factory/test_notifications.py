@@ -1417,7 +1417,18 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
     monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
     first = tickets.create_ticket(board.factory, board.person(project), title="New <<< ticket")
-    second = tickets.create_ticket(board.factory, board.person(project), title="Another ticket")
+    # Imported creation settlement escaped the existing ordinary-ticket worker coverage.
+    second = tickets.create_ticket(
+        board.factory,
+        board.person(project),
+        title="Another ticket",
+        external_ref={
+            "provider": "gitlab",
+            "host": "gitlab.example.com",
+            "project": "group/repo",
+            "item": "42",
+        },
+    )
     monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: False)
     await board.worker.run_pass()
     assert board.sent.turns == []
@@ -1440,6 +1451,100 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
     assert len(turn.text.encode()) <= ticket_store.BATCH_TEXT_MAX_BYTES
     assert board.states(project, first["id"], "created") == [NOTIFICATION_QUEUED]
     assert board.states(project, second["id"], "created") == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["outbox", "opened", "batch", "singleton", "expiry"])
+async def test_reimport_does_not_deliver_or_settle_an_earlier_creation(
+    board: _Board,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """Same-second reuse crosses worker snapshots and reservations, which store-only tests miss."""
+    monkeypatch.setitem(envelope._ciphers, "factory", _XorCipher())
+    project = board.project()
+    router = board.lead(project)
+    clock = 1_800_000_001
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock)
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock)
+    reference = {
+        "provider": "gitlab",
+        "host": "gitlab.example.com",
+        "project": "group/repo",
+        "item": "42",
+    }
+
+    def create():
+        return tickets.create_ticket(
+            board.factory, board.person(project), title="Imported", external_ref=reference
+        )
+
+    store = board.factory.tickets
+    old = create()
+    pending = store.pending_notifications([NOTIFICATION_PENDING]).items[0]
+    opened = store.notification_event(pending)
+    assert opened is not None
+    batch = None
+    singleton = None
+    if phase in {"opened", "batch", "singleton"}:
+        assert store.set_notification_state(
+            opened, NOTIFICATION_DIGEST_PENDING, expected=NOTIFICATION_PENDING
+        )
+        opened = store.notification_event(opened)
+        assert opened is not None
+        if phase == "batch":
+            batch = store.reserve_notification_batch([opened], session_id=router, text="Frozen")
+            assert batch is not None
+        if phase == "singleton":
+            singleton = store.reserve_notification_singleton(opened, session_id=router)
+            assert singleton is not None
+    assert store.delete_ticket(project.id, old["id"])
+    current = create()
+    assert current["id"] == old["id"]
+    assert current["created_at"] == old["created_at"]
+    assert store.notification_event(pending) is None
+    if phase == "outbox":
+        await board.worker._project_events(pending.workspace_id, project.id, [pending])
+    elif phase == "opened":
+        fresh = store.list_events(project.id, current["id"]).items[0]
+        assert store.set_notification_state(fresh, NOTIFICATION_DIGEST_PENDING)
+        await board.worker._digest_events(project, [opened])
+    elif phase == "batch":
+        fresh = store.list_events(project.id, current["id"]).items[0]
+        assert store.set_notification_state(fresh, NOTIFICATION_DIGEST_PENDING)
+        fresh = store.notification_event(fresh)
+        replacement = store.reserve_notification_batch([fresh], session_id=router, text="Frozen")
+        assert replacement is not None and batch is not None
+        assert replacement.input_id != batch.input_id
+        assert not store.settle_notification_batch(batch, NOTIFICATION_QUEUED)
+        await board.worker._deliver_batch(project, batch)
+    elif phase == "singleton":
+        assert singleton is not None
+        await board.worker._deliver_singleton(project, singleton)
+    else:
+        # The raw snapshot guard can expire live imports even without workspace keys.
+        live = store.pending_notifications([NOTIFICATION_PENDING]).items[0]
+        clock += notifications.PENDING_MAX_AGE_SECONDS
+
+        class UnavailableCipher(_XorCipher):
+            def decrypt(self, metadata, ciphertext):
+                raise envelope.EnvelopeCipherUnavailableError("key unavailable")
+
+        with monkeypatch.context() as unavailable:
+            unavailable.setitem(envelope._ciphers, "factory", UnavailableCipher())
+            with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+                store.notification_event(live)
+            await board.worker._expire_unopened([pending])
+            assert not store.set_notification_state(pending, NOTIFICATION_SKIPPED)
+            await board.worker._expire_unopened([live])
+        assert board.states(project, current["id"], "created") == [NOTIFICATION_SKIPPED]
+        assert board.sent.turns == []
+        return
+    assert board.sent.turns == []
+    for _ in range(3):
+        await board.worker.run_pass()
+    assert board.sent.to() == [router]
+    assert board.states(project, current["id"], "created") == [NOTIFICATION_QUEUED]
 
 
 @pytest.mark.asyncio

@@ -51,6 +51,7 @@ from omnigent.db.envelope import (
 from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
 from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
+from omnigent.factory.external_refs import creation_incarnation
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -178,6 +179,8 @@ def owner_account_scope(owner_id: str | None) -> AbstractContextManager[None]:
 def delivery_id(event: TicketEvent, session_id: str) -> str:
     """The 32 hex characters a delivery of *event* to *session_id* is saved under."""
     key = f"factory-ticket:{event.workspace_id}:{event.id}:{session_id}"
+    if event.id == event.ticket_id:
+        key += f":{creation_incarnation(event.payload) or 'legacy'}"
     return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
@@ -407,12 +410,12 @@ class FactoryNotifications:
                 except Exception:
                     _logger.exception("Could not deliver ticket event %s", event.id)
                     state = None
-                if state is None and self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
+                if state is None and self._clock() - opened.created_at >= PENDING_MAX_AGE_SECONDS:
                     state = NOTIFICATION_SKIPPED
                 if state is None:
                     again = True
                 else:
-                    await self._settle_all([event], state)
+                    await self._settle_all([opened], state)
             if digests:
                 try:
                     again |= await self._digest_events(project, digests)
@@ -565,6 +568,8 @@ class FactoryNotifications:
     @staticmethod
     def _singleton_input_id(event: TicketEvent) -> str:
         key = f"factory-digest-singleton-v1:{event.workspace_id}:{event.project_id}:{event.id}"
+        if event.id == event.ticket_id:
+            key += f":{creation_incarnation(event.payload) or 'legacy'}"
         return hashlib.sha256(key.encode()).hexdigest()[:32]
 
     async def _deliver_batch(self, project: Project, batch: NotificationBatch) -> bool:
@@ -599,6 +604,9 @@ class FactoryNotifications:
             ((event.ticket_id, event.id),),
             ticket_batch_turn([event]),
             event.created_at,
+            ((event.id, creation_incarnation(event.payload) or "legacy"),)
+            if event.id == event.ticket_id
+            else (),
         )
         return await self._deliver_digest(project, batch, input_id, singleton=event)
 
@@ -626,6 +634,10 @@ class FactoryNotifications:
         if input_id in self._attempted_batches:
             return False
         self._attempted_batches.add(input_id)
+        if not await asyncio.to_thread(self._runtime.tickets.notification_batch_current, batch):
+            await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
+            self._retry_at.pop(input_id, None)
+            return False
         actor = TurnActor(batch.user_id)
         access = await asyncio.to_thread(turn_level, self._runtime, project, actor)
         expired = self._clock() - batch.created_at >= NO_ROUTER_MAX_AGE_SECONDS
