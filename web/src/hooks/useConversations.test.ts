@@ -3018,10 +3018,18 @@ describe("useProjectSessions", () => {
   ])("stops skipping live-only archived pages on a %s cursor", async (_case, cursor) => {
     fetchMock
       .mockResolvedValueOnce(
-        mockResponse({ data: [{ id: "live_1", archived: false }], last_id: "live_1", has_more: true }),
+        mockResponse({
+          data: [{ id: "live_1", archived: false }],
+          last_id: "live_1",
+          has_more: true,
+        }),
       )
       .mockResolvedValueOnce(
-        mockResponse({ data: [{ id: "live_2", archived: false }], last_id: cursor, has_more: true }),
+        mockResponse({
+          data: [{ id: "live_2", archived: false }],
+          last_id: cursor,
+          has_more: true,
+        }),
       );
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) =>
@@ -3034,6 +3042,87 @@ describe("useProjectSessions", () => {
     expect(result.current.error).toMatchObject({
       message: "Archived project listing returned an incomplete page",
     });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops the archived skip walk when a cursor cycles back", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({
+          data: [{ id: "live_a", archived: false }],
+          last_id: "cursor-a",
+          has_more: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({
+          data: [{ id: "live_b", archived: false }],
+          last_id: "cursor-b",
+          has_more: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({
+          data: [{ id: "live_c", archived: false }],
+          last_id: "cursor-a",
+          has_more: true,
+        }),
+      );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useProjectSessions("Board", true, "updated_at", true), {
+      wrapper,
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).toMatchObject({
+      message: "Archived project listing returned an incomplete page",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(
+      fetchMock.mock.calls.map(([url]) =>
+        new URL(String(url), "http://localhost").searchParams.get("after"),
+      ),
+    ).toEqual([null, "cursor-a", "cursor-b"]);
+  });
+
+  it("cancels an archived inner walk before issuing another page request", async () => {
+    const requestSignals: AbortSignal[] = [];
+    fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+      const params = new URL(input, "http://localhost").searchParams;
+      if (params.get("after") === null) {
+        return Promise.resolve(
+          mockResponse({
+            data: [{ id: "live_a", archived: false }],
+            last_id: "cursor-a",
+            has_more: true,
+          }),
+        );
+      }
+      const activeSignal = init?.signal;
+      if (!activeSignal) throw new Error("Project paging request did not receive an AbortSignal");
+      requestSignals.push(activeSignal);
+      return new Promise<Response>((_resolve, reject) => {
+        activeSignal.addEventListener(
+          "abort",
+          () => reject(activeSignal.reason ?? new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const queryKey = ["project-sessions", "Board", "updated_at", true];
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    renderHook(() => useProjectSessions("Board", true, "updated_at", true), { wrapper });
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      await queryClient.cancelQueries({ queryKey });
+    });
+
+    expect(requestSignals[0]?.aborted).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 

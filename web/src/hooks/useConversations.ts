@@ -3063,8 +3063,12 @@ async function fetchProjectSessionsPage(
   // The all+project path resolves owned first-class projects on older servers too.
   if (archived) params.set("include_archived", "true");
   if (after) params.set("after", after);
+  const seenCursors = new Set<string>(after ? [after] : []);
   // Requests are sequential because each page supplies the next cursor.
   for (;;) {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("The operation was aborted", "AbortError");
+    }
     const readMarker = muteReadMarker();
     // eslint-disable-next-line no-await-in-loop
     const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
@@ -3076,12 +3080,14 @@ async function fetchProjectSessionsPage(
     const page = applySessionTombstones(fetched, readMarker, !archived, fetched, project);
     if (!archived) return page;
     const data = page.data.filter((row) => row.archived === true);
-    if (page.has_more && (!page.last_id || page.last_id === params.get("after"))) {
+    if (page.has_more && (!page.last_id || seenCursors.has(page.last_id))) {
       throw new IncompletePaginationError("Archived project listing returned an incomplete page");
     }
     if (data.length || !page.has_more) return { ...page, data };
     // Skip live-only pages so an empty folder can still reach later archives.
-    params.set("after", page.last_id);
+    const nextCursor = page.last_id!;
+    seenCursors.add(nextCursor);
+    params.set("after", nextCursor);
   }
 }
 
