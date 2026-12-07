@@ -529,7 +529,7 @@ export function InboxPage() {
   const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
-  const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
+  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
 
   // "Settled" gating for the empty state: while the session list is
   // still paging or ANY snapshot is in flight, an empty `items` only
@@ -760,6 +760,7 @@ export function InboxPage() {
           <PendingApprovalCard
             item={item}
             verdict={verdict}
+            sendFailure={failureFor(item)}
             onSubmit={makeSubmit(item)}
             className="border-0 bg-transparent p-0"
           />
