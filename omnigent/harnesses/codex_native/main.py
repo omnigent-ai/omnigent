@@ -2214,11 +2214,13 @@ def _codex_tail_window_is_self_contained(items: Sequence[_JsonObject]) -> bool:
 
     The window is self-contained when it holds a builder-kept snapshot
     compaction and every function_call_output stored after that compaction
-    already has its call — either as an item in the window or inside the
-    snapshot itself. Synthesis carries such an open call into the
-    replacement history so the later output pairs; without the call the
-    output would be dropped as an orphan. Older pages are read until both
-    hold, so a fetch that stops rebuilds the same rollout as a full read.
+    has its original function_call item in the window. Synthesis orders
+    such an output against the original call item — pairing it, moving it
+    back to its call's exchange, and sorting parallel outputs into call
+    order — while a call that exists only inside the compaction snapshot
+    cannot provide that ordering. Older pages are read until every
+    post-snapshot output's original call is fetched, so a fetch that stops
+    rebuilds the same rollout as a full read.
 
     :param items: Flat API item dicts in fetch order (newest first).
     :returns: ``True`` when the window is sufficient for rollout synthesis.
@@ -2226,21 +2228,12 @@ def _codex_tail_window_is_self_contained(items: Sequence[_JsonObject]) -> bool:
     anchor = _codex_tail_window_anchor(items)
     if anchor is None:
         return False
-    anchor_index, anchor_item = anchor
+    anchor_index, _ = anchor
     known_calls = {
         item.get("call_id")
         for item in items
         if item.get("type") == "function_call" and isinstance(item.get("call_id"), str)
     }
-    snapshot = anchor_item.get("compacted_messages")
-    if isinstance(snapshot, list):
-        known_calls.update(
-            message.get("call_id")
-            for message in snapshot
-            if isinstance(message, dict)
-            and message.get("type") == "function_call"
-            and isinstance(message.get("call_id"), str)
-        )
     for item in items[:anchor_index]:
         call_id = item.get("call_id")
         if (

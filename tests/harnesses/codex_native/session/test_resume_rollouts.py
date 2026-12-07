@@ -1761,6 +1761,81 @@ async def test_tail_fetch_pages_back_to_a_call_on_an_older_page(
 
 
 @pytest.mark.asyncio
+async def test_tail_fetch_pages_back_to_a_call_only_in_the_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A post-snapshot output's call must be fetched even if the snapshot has it.
+
+    Synthesis orders a later output against the original call item — pairing
+    it and moving it back to its call's exchange — and a call that exists
+    only inside the compaction snapshot cannot provide that ordering.
+    """
+    _pin_rollout_timestamp(monkeypatch)
+    # 250-item pages: page 1 holds 599..350, page 2 holds 349..100.
+    snapshot_call = {
+        "type": "function_call",
+        "name": "shell",
+        "arguments": "{}",
+        "call_id": "call_snap",
+        "response_id": "codex_turn_87",
+    }
+    items: list[dict[str, Any]] = [_tail_item(i) for i in range(600)]
+    items[350] = _tail_compaction(350, snapshot=[snapshot_call])
+    # The original call sits immediately below the newest page.
+    items[349] = {**_tool_call("call_snap", "codex_turn_87"), "id": "item_349"}
+    items[400] = {**_user_message("after the snapshot", "codex_turn_100"), "id": "item_400"}
+    items[450] = {**_tool_output("call_snap", "codex_turn_112"), "id": "item_450"}
+    fetched, requests = await _tail_items_via_http(
+        items, stop_after_latest_compaction=True, page_limit=250
+    )
+
+    # The newest page holds the snapshot with the call copied inside it, but
+    # the original call item is still required for output ordering.
+    assert len(requests) == 2
+    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(100, 600)]
+    assert _rollout_records(fetched) == _rollout_records(items)
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_pages_back_to_parallel_calls_below_the_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parallel outputs are ordered by their original call items.
+
+    Synthesis sorts parallel outputs into call order from the original call
+    items; with only the snapshot's copies it keeps stored order, which a
+    full-history build would not produce.
+    """
+    _pin_rollout_timestamp(monkeypatch)
+    # 250-item pages: page 1 holds 599..350, page 2 holds 349..100.
+    snapshot_calls = [
+        {
+            "type": "function_call",
+            "name": "shell",
+            "arguments": "{}",
+            "call_id": f"call_{name}",
+            "response_id": "codex_turn_87",
+        }
+        for name in ("a", "b")
+    ]
+    items: list[dict[str, Any]] = [_tail_item(i) for i in range(600)]
+    items[350] = _tail_compaction(350, snapshot=snapshot_calls)
+    # Both original calls sit immediately below the newest page.
+    items[349] = {**_tool_call("call_b", "codex_turn_87"), "id": "item_349"}
+    items[348] = {**_tool_call("call_a", "codex_turn_87"), "id": "item_348"}
+    # Outputs stored in the reverse of call order.
+    items[400] = {**_tool_output("call_b", "codex_turn_100"), "id": "item_400"}
+    items[401] = {**_tool_output("call_a", "codex_turn_100"), "id": "item_401"}
+    fetched, requests = await _tail_items_via_http(
+        items, stop_after_latest_compaction=True, page_limit=250
+    )
+
+    assert len(requests) == 2
+    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(100, 600)]
+    assert _rollout_records(fetched) == _rollout_records(items)
+
+
+@pytest.mark.asyncio
 async def test_tail_fetch_skips_a_snapshot_of_an_interrupted_group(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
