@@ -484,12 +484,16 @@ class ServerInfoResponse(BaseModel):
     # POST /v1/spaces/{id}/copy makes a copy; needs ``spaces``. Absent on older servers,
     # which clients treat as unsupported.
     space_copy: bool = False
-    # Spaces can be shared "Can use as template" and made from under New space
-    # (/v1/spaces/templates, /v1/spaces/{id}/from-template): needs ``space_sharing``.
+    # The caller's templates and templates shared with them, under New space
+    # (/v1/spaces/templates). Needs ``spaces``; sharing a template needs ``space_sharing``.
     # Absent on older servers, which clients treat as unsupported.
     space_templates: bool = False
-    # Share modes and template links; absent on older servers, which offer neither.
+    # Template pages and their use (/v1/spaces/templates/{id}, .../use). Absent on older
+    # servers, which offer neither.
     space_template_links: bool = False
+    # ``sample_data`` on template use (/v1/spaces/templates/{id}/use). Absent on older
+    # servers, which always start a space from a template's sample data.
+    space_template_sample_data: bool = False
     # The server can list the spaces shared with a viewer; without it, "Shared with you"
     # holds the spaces the viewer has opened. Absent on older servers (clients treat it as
     # listing).
@@ -4674,17 +4678,11 @@ def create_app(
                 "space_sharing": app.state.spaces_available()
                 and stores_space_grants(permission_store),
                 "space_copy": app.state.spaces_available(),
-                "space_templates": app.state.spaces_available()
-                and stores_space_grants(permission_store),
-                # Share modes, template links and collection defaults (/v1/spaces/templates/
-                # {id}, .../use, /v1/spaces/{id}/share-mode).
-                "space_template_links": app.state.spaces_available()
-                and (
-                    stores_space_grants(permission_store)
-                    or not isinstance(
-                        getattr(app.state, "space_access", None), PermissionStoreSpaceAccess
-                    )
-                ),
+                # Templates are the owner's without sharing, so they need only spaces.
+                "space_templates": app.state.spaces_available(),
+                # Template pages and their use (/v1/spaces/templates/{id}, .../use).
+                "space_template_links": app.state.spaces_available(),
+                "space_template_sample_data": app.state.spaces_available(),
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,
                 "space_drafts": bool(app.state.spaces_available()),
