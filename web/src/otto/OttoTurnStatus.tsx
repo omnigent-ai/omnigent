@@ -1,6 +1,7 @@
 // What Otto is doing right now, under its chat: the session view's working row while it
 // works on the person's turn, a note while a card waits on them, and the error a failed
 // turn left, so the page never looks stuck.
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 
 import { WorkingIndicatorRow, computeIsTurnActive } from "@/components/chat/chatBubbleParts";
@@ -40,10 +41,17 @@ export function OttoTurnStatus({
   }, [sessionId]);
   const sessionStatus = useConversationEntryValue(sessionId, (state) => state.sessionStatus);
   const { session } = useSession(sessionId);
+  // The live status decides. The snapshot isn't refetched after a send, so it can still
+  // say failed after a retry worked; it only supplies the reason.
+  const failed = sessionStatus === "failed";
+  const failure = failed && session?.status === "failed" ? (session.lastTaskError ?? null) : null;
+  const queryClient = useQueryClient();
+  // A turn that fails while the page is open: reload the snapshot for its reason.
+  useEffect(() => {
+    if (failed) void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+  }, [failed, queryClient, sessionId]);
   const working =
     !waitingOnCard && (sending || (personsTurn && computeIsTurnActive(sessionStatus, false)));
-  const failed = sessionStatus === "failed" || session?.status === "failed";
-  const failure = session?.status === "failed" ? (session.lastTaskError ?? null) : null;
 
   return (
     <>

@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -80,18 +81,20 @@ describe("Otto's turn status", () => {
 
   it("clears when the turn ends", () => {
     live.status = "running";
-    const { rerender } = renderStatus();
+    const { rerender, queryClient } = renderStatus();
     expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
 
     live.status = "idle";
     rerender(
-      <OttoTurnStatus
-        sessionId="otto-1"
-        personsTurn
-        sending={false}
-        waitingOnCard={false}
-        errorShown={false}
-      />,
+      <QueryClientProvider client={queryClient}>
+        <OttoTurnStatus
+          sessionId="otto-1"
+          personsTurn
+          sending={false}
+          waitingOnCard={false}
+          errorShown={false}
+        />
+      </QueryClientProvider>,
     );
 
     expect(screen.queryByText(OTTO_WAITING_ON_CARD)).toBeNull();
@@ -114,6 +117,28 @@ describe("Otto's turn status", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(
       "Otto couldn't finish that. The model run stopped. Try sending it again.",
     );
+  });
+
+  it("drops an old failure once a retry works, even while the snapshot still says failed", () => {
+    live.status = "idle";
+    snapshot.session = { status: "failed", lastTaskError: { code: "x", message: "Old failure" } };
+    renderStatus();
+
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows a failure that happens while the page is open, and reloads it for the reason", () => {
+    live.status = "failed";
+    snapshot.session = { status: "running", lastTaskError: null };
+    const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+
+    renderStatus();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Otto couldn't finish that. Try sending it again.",
+    );
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["session", "otto-1"] });
+    invalidate.mockRestore();
   });
 
   it("adds no second error when the chat already shows one", () => {
