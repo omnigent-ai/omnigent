@@ -49,7 +49,7 @@ export function FactoryMandateDialog({
   owner?: boolean;
   onClose: () => void;
 }) {
-  // Edit only what the server says now: saving a cached copy could undo another Manager's change.
+  // Start from the server's mandate as it is now, not a cached copy; the last save still wins.
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
     queryFn: () => readFactorySettings(projectId),
