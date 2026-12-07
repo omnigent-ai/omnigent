@@ -113,7 +113,9 @@ export type TerminalFilesNoticeReason =
   /** More files than one drop or paste may send. */
   | "too-many"
   /** Cancelled after some files had already reached the terminal's computer. */
-  | "cancelled-after-send";
+  | "cancelled-after-send"
+  /** Dropped before the desktop app knew whether the terminal's session runs on this computer. */
+  | "not-ready";
 
 /** What a paste or drop of `files` on a terminal says, as nothing is added to its input. */
 export function terminalFilesNotice(
@@ -164,23 +166,40 @@ export function terminalFilesNotice(
     case "cancelled-after-send":
       return {
         title: "Cancelled",
-        description:
-          "Nothing was typed. Files already sent stay on the terminal's computer until the terminal closes.",
+        description: `Nothing was typed. ${FILES_LEFT_NOTE}`,
+      };
+    case "not-ready":
+      return {
+        title: "The terminal isn't ready for drops yet",
+        description: `${label} ${wasnt} added. Drop ${it} again in a moment.`,
       };
   }
+}
+
+const FILES_LEFT_NOTE =
+  "Files already sent stay on the terminal's computer until the terminal closes.";
+
+/** `notice`, saying files already sent stay on the terminal's computer when any did. */
+export function withFilesLeftNote(notice: TerminalFilesNotice, sent: number): TerminalFilesNotice {
+  if (sent <= 0) return notice;
+  return { ...notice, description: `${notice.description} ${FILES_LEFT_NOTE}` };
 }
 
 /** What a send that the server or the terminal's computer refused says. */
 export function terminalFilesRefusedNotice(
   files: readonly File[],
   message: string,
+  sent = 0,
 ): TerminalFilesNotice {
   const names = files.map(attachmentFilename);
   const several = names.length > 1;
-  return {
-    title: "Couldn't add to the terminal",
-    description: `${terminalFileItemsLabel(names)} ${several ? "weren't" : "wasn't"} added. ${message}`,
-  };
+  return withFilesLeftNote(
+    {
+      title: "Couldn't add to the terminal",
+      description: `${terminalFileItemsLabel(names)} ${several ? "weren't" : "wasn't"} added. ${message}`,
+    },
+    sent,
+  );
 }
 
 /** The progress notice while files go to the terminal's computer. */

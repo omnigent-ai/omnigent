@@ -40,7 +40,7 @@ import {
 import { subscribeCodeFont } from "@/lib/codeFontPreferences";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { useDesktopHostId } from "@/lib/desktopHostId";
+import { useDesktopHostId, useDesktopHostIdRead } from "@/lib/desktopHostId";
 import {
   TERMINAL_FILE_DROP_LABEL,
   TERMINAL_FILE_SEND_DROP_LABEL,
@@ -194,6 +194,24 @@ interface TerminalViewProps {
    * page URL and all HTTP traffic are unaffected either way.
    */
   directAttachUrl?: string;
+}
+
+/** Whether a session's host is this computer: null while the desktop shell hasn't said yet. */
+function hostIsThisMachine(
+  sessionHostId: string | null,
+  desktopHostId: string | null | undefined,
+): boolean | null {
+  // A session with no host is never this computer's to type paths for.
+  if (sessionHostId === null) return false;
+  if (desktopHostId === undefined) return null;
+  return sessionHostId === desktopHostId;
+}
+
+/** The drop cue's label: what a drop on this terminal does. */
+function terminalDropLabel(readOnly: boolean, typesLocalPaths: boolean): string {
+  if (readOnly) return TERMINAL_FILE_DROP_LABEL;
+  if (typesLocalPaths) return TERMINAL_LOCAL_PATH_DROP_LABEL;
+  return TERMINAL_FILE_SEND_DROP_LABEL;
 }
 
 export function TerminalView({
@@ -767,6 +785,9 @@ export function TerminalView({
   const desktopHostId = useDesktopHostId();
   const desktopHostIdRef = useRef(desktopHostId);
   desktopHostIdRef.current = desktopHostId;
+  const desktopHostIdRead = useDesktopHostIdRead();
+  const desktopHostIdReadRef = useRef(desktopHostIdRead);
+  desktopHostIdReadRef.current = desktopHostIdRead;
   // A gesture binds to this session object, attach and host; anything else changing ends it.
   const fileDropTarget = useCallback((): TerminalDropTarget | null => {
     const session = sessionRef.current;
@@ -779,7 +800,10 @@ export function TerminalView({
     const generation = attachGenerationRef.current;
     return {
       sessionHostId,
-      hostIsThisMachine: sessionHostId !== null && sessionHostId === desktopHostIdRef.current,
+      hostIsThisMachine: hostIsThisMachine(
+        sessionHostId,
+        desktopHostIdReadRef.current ? desktopHostIdRef.current : undefined,
+      ),
       // Only this session's terminal: the server and its runner check that again.
       send: (file, guard) => sendTerminalFile(sessionId, terminalId, file, guard),
       isCurrent: () =>
@@ -804,11 +828,10 @@ export function TerminalView({
     localPathsAvailable,
     dropTarget: fileDropTarget,
   });
-  const dropLabel = readOnly
-    ? TERMINAL_FILE_DROP_LABEL
-    : localPathsAvailable && desktopHostId !== null && getSessionHost(sessionId) === desktopHostId
-      ? TERMINAL_LOCAL_PATH_DROP_LABEL
-      : TERMINAL_FILE_SEND_DROP_LABEL;
+  const dropLabel = terminalDropLabel(
+    readOnly,
+    localPathsAvailable && desktopHostId !== null && getSessionHost(sessionId) === desktopHostId,
+  );
 
   // An early attach can be refused before its shell exists (4404 before
   // registration, 4500 while the runner is being rebound). After the create

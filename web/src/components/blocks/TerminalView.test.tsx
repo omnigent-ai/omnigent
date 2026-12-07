@@ -2075,6 +2075,7 @@ describe("files pasted or dropped on a terminal", () => {
   const screenshot = () => new File(["png"], "shot.png", { type: "image/png" });
 
   it("shows a drop cue and says a dropped file wasn't added", async () => {
+    sendTerminalFileMock.mockReset();
     renderWithFileInput(true);
     await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
 
@@ -2090,6 +2091,8 @@ describe("files pasted or dropped on a terminal", () => {
     expect(
       await screen.findByText("shot.png wasn't added. Attach it in the chat instead."),
     ).toBeInTheDocument();
+    // Not connected, so nothing goes to the terminal's computer either.
+    expect(sendTerminalFileMock).not.toHaveBeenCalled();
   });
 
   it("leaves file pastes and drops alone while the feature is off", async () => {
@@ -2236,6 +2239,43 @@ describe("items dropped on a terminal on this machine", () => {
       ),
     );
     expect(ask).not.toHaveBeenCalled();
+  });
+
+  // The shell hasn't said which host this computer is: the session may be here.
+  it("refuses a drop while the shell hasn't said which host this computer is", async () => {
+    const ask = vi.fn();
+    installShell({
+      getHostIdentity: () => new Promise(() => {}),
+      onHostStatusChanged: () => () => {},
+      getDesktopFeatures: async () => ({ terminalLocalPaths: { version: 1 } }),
+      terminalLocalPaths: ask,
+      cancelTerminalLocalPaths: vi.fn(),
+    });
+    await renderConnected();
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+
+    expect(
+      await screen.findByText("shot one.png wasn't added. Drop it again in a moment."),
+    ).toBeInTheDocument();
+    expect(ask).not.toHaveBeenCalled();
+    expect(sendTerminalFileMock).not.toHaveBeenCalled();
+  });
+
+  it("sends a drop when the shell says this computer has no host", async () => {
+    installShell({
+      getHostIdentity: async () => ({ cliInstalled: false, hostId: null }),
+      onHostStatusChanged: () => () => {},
+      getDesktopFeatures: async () => ({ terminalLocalPaths: { version: 1 } }),
+      terminalLocalPaths: vi.fn(),
+      cancelTerminalLocalPaths: vi.fn(),
+    });
+    sendTerminalFileMock.mockResolvedValue({ ok: true, path: "/staged/drop/shot one.png" });
+    await renderConnected();
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+
+    await waitFor(() => expect(sendTerminalFileMock).toHaveBeenCalledTimes(1));
   });
 
   function deferredShell() {

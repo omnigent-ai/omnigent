@@ -85,7 +85,7 @@ describe("stageTerminalFiles", () => {
       signal: new AbortController().signal,
     });
 
-    expect(outcome).toEqual({ kind: "unsafe-name" });
+    expect(outcome).toEqual({ kind: "unsafe-name", staged: 1 });
   });
 });
 
@@ -119,5 +119,39 @@ describe("stageTerminalFiles cancelled mid-file", () => {
     controller.abort();
 
     expect(await staging).toEqual({ kind: "cancelled", staged: 0 });
+  });
+});
+
+describe("stageTerminalFiles across a resend and a failing sender", () => {
+  it("counts nothing sent when a busy resend reset the progress before Cancel", async () => {
+    const controller = new AbortController();
+    const send: TerminalFileSender = (sent, guard) =>
+      new Promise((_resolve, reject) => {
+        // Every byte went, the server answered busy, and the resend starts from zero.
+        guard.onUploadProgress(sent.size, sent.size);
+        guard.onUploadProgress(0, null);
+        guard.signal.addEventListener("abort", () => reject(guard.signal.reason), { once: true });
+      });
+    const staging = stageTerminalFiles([file("a.png")], { send, signal: controller.signal });
+    controller.abort();
+
+    expect(await staging).toEqual({ kind: "cancelled", staged: 0 });
+  });
+
+  it("reports a sender that fails on its own as a failure, not a cancel", async () => {
+    const outcome = await stageTerminalFiles([file("a.png"), file("b.png")], {
+      send: vi
+        .fn<TerminalFileSender>()
+        .mockResolvedValueOnce({ ok: true, path: "/staged/a.png" })
+        .mockRejectedValueOnce(new Error("socket closed")),
+      signal: new AbortController().signal,
+    });
+
+    expect(outcome).toEqual({
+      kind: "refused",
+      code: "failed",
+      message: "The file couldn't be added to the terminal.",
+      staged: 1,
+    });
   });
 });

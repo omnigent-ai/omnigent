@@ -563,7 +563,7 @@ describe("useTerminalFileInput sending files to another computer", () => {
     expect(delivered).toBe(false);
     expect(onEnginePaste).not.toHaveBeenCalled();
     expect(terminal.typed).toEqual(["/staged/drop/shot.png "]);
-    expect(toast.dismiss).toHaveBeenCalledWith("terminal-files");
+    expect(toast.dismiss).toHaveBeenCalledWith(expect.stringMatching(/^terminal-files:send:/));
     expect(askTerminalLocalPaths).not.toHaveBeenCalled();
   });
 
@@ -637,7 +637,7 @@ describe("useTerminalFileInput sending files to another computer", () => {
 
     expect(terminal.sends[0].signal.aborted).toBe(true);
     expect(terminal.typed).toEqual([]);
-    expect(toast.dismiss).toHaveBeenCalledWith("terminal-files");
+    expect(toast.dismiss).toHaveBeenCalledWith(expect.stringMatching(/^terminal-files:send:/));
   });
 
   it("says the file may already be there when Cancel comes after its bytes went", async () => {
@@ -748,5 +748,122 @@ describe("useTerminalFileInput sending files to another computer", () => {
     await terminal.release(1, staged("b.png"));
 
     expect(terminal.typed).toEqual(["/staged/drop/shot.png ", "/staged/drop/b.png "]);
+  });
+});
+
+describe("useTerminalFileInput notices and Cancel across queued sends", () => {
+  type Sent = Awaited<ReturnType<TerminalFileSender>>;
+
+  function terminalElsewhere(hostIsThisMachine: boolean | null = false) {
+    const typed: string[] = [];
+    const sends: { file: File; signal: AbortSignal; release: (sent: Sent) => void }[] = [];
+    const target: TerminalDropTarget = {
+      sessionHostId: "host_remote",
+      hostIsThisMachine,
+      isCurrent: () => true,
+      type: (text, onResult) => {
+        typed.push(text);
+        onResult(null);
+      },
+      send: (file, guard) =>
+        new Promise<Sent>((resolve, reject) => {
+          guard.onUploadProgress(0, file.size);
+          guard.signal.addEventListener("abort", () => reject(guard.signal.reason), {
+            once: true,
+          });
+          sends.push({ file, signal: guard.signal, release: resolve });
+        }),
+    };
+    render(
+      <Harness
+        enabled
+        onSurfaceDrop={onSurfaceDrop}
+        onEnginePaste={onEnginePaste}
+        localPathsAvailable
+        dropTarget={() => target}
+      />,
+    );
+    const release = (index: number, sent: Sent) => act(async () => sends[index].release(sent));
+    return { typed, sends, release };
+  }
+
+  const drop = (name: string) =>
+    fireEvent.drop(screen.getByTestId("pane"), {
+      dataTransfer: fileDrag([new File(["x"], name)]),
+    });
+
+  beforeEach(() => {
+    vi.mocked(askTerminalLocalPaths).mockReset();
+    vi.mocked(toast.loading).mockClear();
+    vi.mocked(toast.dismiss).mockClear();
+  });
+
+  // The desktop app hasn't said which host it is: a session here would get an upload of a local file.
+  it("refuses a drop until it's known whether the session runs on this computer", async () => {
+    const terminal = terminalElsewhere(null);
+
+    drop("a.png");
+    await act(async () => {});
+
+    expect(terminal.sends).toEqual([]);
+    expect(askTerminalLocalPaths).not.toHaveBeenCalled();
+    expect(toast.info).toHaveBeenCalledWith(
+      "The terminal isn't ready for drops yet",
+      expect.objectContaining({ description: "a.png wasn't added. Drop it again in a moment." }),
+    );
+  });
+
+  it("keeps a refused send's notice when a queued send starts", async () => {
+    const terminal = terminalElsewhere();
+
+    drop("a.png");
+    drop("b.png");
+    await act(async () => {});
+    await terminal.release(0, { ok: false, code: "terminal_quota", message: "Too many." });
+
+    const refusal = vi
+      .mocked(toast.info)
+      .mock.calls.find(([title]) => title === "Couldn't add to the terminal");
+    const nextProgress = vi.mocked(toast.loading).mock.calls.at(-1);
+    expect(terminal.sends.map((sent) => sent.file.name)).toEqual(["a.png", "b.png"]);
+    expect(refusal?.[1]?.id).toBeDefined();
+    expect(nextProgress?.[1]?.id).toBeDefined();
+    expect(nextProgress?.[1]?.id).not.toBe(refusal?.[1]?.id);
+  });
+
+  it("stops the queued sends too when Cancel is pressed", async () => {
+    const terminal = terminalElsewhere();
+
+    drop("a.png");
+    drop("b.png");
+    await act(async () => {});
+    const options = vi.mocked(toast.loading).mock.calls.at(-1)?.[1] as unknown as {
+      action: { onClick: () => void };
+    };
+    await act(async () => options.action.onClick());
+
+    expect(terminal.sends.map((sent) => sent.file.name)).toEqual(["a.png"]);
+    expect(terminal.sends[0].signal.aborted).toBe(true);
+    expect(terminal.typed).toEqual([]);
+  });
+
+  it("says a file sent before a refusal stays on the terminal's computer", async () => {
+    const terminal = terminalElsewhere();
+
+    fireEvent.drop(screen.getByTestId("pane"), {
+      dataTransfer: fileDrag([new File(["a"], "a.png"), new File(["b"], "b.png")]),
+    });
+    await act(async () => {});
+    await terminal.release(0, { ok: true, path: "/staged/drop/a.png" });
+    await terminal.release(1, { ok: false, code: "terminal_quota", message: "Too many." });
+
+    expect(terminal.typed).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith(
+      "Couldn't add to the terminal",
+      expect.objectContaining({
+        description:
+          "a.png and b.png weren't added. Too many. Files already sent stay on the terminal's computer until the terminal closes.",
+      }),
+    );
   });
 });

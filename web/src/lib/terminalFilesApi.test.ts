@@ -126,3 +126,22 @@ describe("sendTerminalFile", () => {
     expect(authenticatedFetch).toHaveBeenCalledTimes(6);
   });
 });
+
+describe("sendTerminalFile progress across a busy resend", () => {
+  it("reports the resend from zero, so an earlier full upload isn't counted as staged", async () => {
+    vi.useFakeTimers();
+    vi.mocked(authenticatedFetch)
+      .mockResolvedValueOnce(json(429, { detail: { code: "busy", message: "Busy." } }))
+      .mockResolvedValueOnce(json(200, { path: "/staged/a.png" }));
+    const onUploadProgress = vi.fn();
+
+    const sending = sendTerminalFile("conv_1", "terminal_bash_s1", new File(["x"], "a.png"), {
+      onUploadProgress,
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await sending;
+
+    expect(onUploadProgress).toHaveBeenCalledWith(0, null);
+    vi.useRealTimers();
+  });
+});

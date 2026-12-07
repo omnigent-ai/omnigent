@@ -28,7 +28,9 @@ export interface TerminalFileGuard {
 }
 
 const OUTDATED_SERVER = "Update the Omnigent server to add files to terminals.";
-const FAILED = "The file couldn't be added to the terminal.";
+/** What a send that failed without a reason from the server says. */
+export const TERMINAL_FILE_FAILED = "The file couldn't be added to the terminal.";
+const FAILED = TERMINAL_FILE_FAILED;
 
 function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -110,6 +112,8 @@ export async function sendTerminalFile(
         : { ok: false, code: "failed", message: FAILED };
     }
     if (res.status !== 429 || attempt >= BUSY_RETRIES) return refusal(res);
+    // The server took none of this attempt's bytes; the resend reports from zero.
+    guard.onUploadProgress?.(0, null);
     // eslint-disable-next-line no-await-in-loop -- another of the session's files is in flight
     await wait(BUSY_WAIT_MS, guard.signal);
   }

@@ -1,7 +1,11 @@
 // One drop or paste of files on a terminal whose session runs on another computer: each file is
 // sent there in turn, and the staged paths become one line of shell words to type.
 
-import { TERMINAL_FILES_PER_GESTURE, type TerminalFileSent } from "./terminalFilesApi";
+import {
+  TERMINAL_FILE_FAILED,
+  TERMINAL_FILES_PER_GESTURE,
+  type TerminalFileSent,
+} from "./terminalFilesApi";
 import { terminalPathsInput } from "./terminalPathWord";
 
 /** Sends one file; see `sendTerminalFile`. */
@@ -24,8 +28,8 @@ export type TerminalFilesOutcome =
   /** Every file is staged; type `input`. */
   | { kind: "type"; input: string }
   | { kind: "too-many" }
-  /** A staged path can't be typed as a shell word. */
-  | { kind: "unsafe-name" }
+  /** A staged path can't be typed as a shell word; `staged` files are on the host. */
+  | { kind: "unsafe-name"; staged: number }
   /** The server or runner refused one file; nothing is typed. */
   | { kind: "refused"; code: string; message: string; staged: number }
   /** Stopped by the signal; `staged` files had reached the host, or had been sent in full. */
@@ -59,11 +63,20 @@ export async function stageTerminalFiles(
       answer = await send(file, {
         signal,
         onUploadProgress: (loaded, length) => {
-          if (length !== null && loaded >= length) sentInFull = true;
+          // A resend after a busy answer reports from zero again.
+          sentInFull = length !== null && loaded >= length;
           onProgress?.({ index, count: files.length, sent: before + loaded, total });
         },
       });
     } catch {
+      if (!signal.aborted) {
+        return {
+          kind: "refused",
+          code: "failed",
+          message: TERMINAL_FILE_FAILED,
+          staged: paths.length + (sentInFull ? 1 : 0),
+        };
+      }
       return { kind: "cancelled", staged: paths.length + (sentInFull ? 1 : 0) };
     }
     if (signal.aborted) {
@@ -76,5 +89,5 @@ export async function stageTerminalFiles(
     before += file.size;
   }
   const input = terminalPathsInput(paths);
-  return input === null ? { kind: "unsafe-name" } : { kind: "type", input };
+  return input === null ? { kind: "unsafe-name", staged: paths.length } : { kind: "type", input };
 }

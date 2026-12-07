@@ -248,7 +248,9 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   onto the real desktop shell and checks main answers their own paths. A real
   Finder drag isn't automated: in the desktop app with the flag on, drag a file
   from Finder onto a shell of a session on this Mac and expect its escaped path at
-  the prompt; for a session on another host, expect the notice.
+  the prompt. For a session on another host, expect "Adding file" with a
+  percentage and Cancel, then the staged path at the prompt; Cancel before it
+  finishes types nothing. With the flag off, expect neither.
 - **`agent-terminal-view`, `user-shell`, `split-panes`, keyboard:** no e2e
   coverage; component tests `web/src/hooks/useViewModeToggleHotkey.test.tsx`,
   `web/src/hooks/useNewShellHotkey.test.tsx`,

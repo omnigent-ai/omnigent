@@ -1,7 +1,6 @@
-// Files pasted or dropped on a terminal pane are taken by the page before the terminal engine
-// reads them as text, so a screenshot isn't lost and a file's bare name is never typed. Items
-// dropped on a terminal whose session runs on this machine are typed as their own paths; files
-// for a terminal on another computer are sent there first and typed as the staged paths.
+// Files pasted or dropped on a terminal are taken before the engine reads them as text: items
+// dropped on a terminal of this computer are typed as their own paths, and other files are
+// sent to the terminal's computer and typed as their staged paths.
 
 import { useCallback, useEffect, useRef } from "react";
 import { toast } from "sonner";
@@ -12,6 +11,8 @@ import {
   terminalFilesRefusedNotice,
   terminalFilesSendingNotice,
   terminalPastedFiles,
+  withFilesLeftNote,
+  type TerminalFilesNotice,
   type TerminalFilesNoticeReason,
 } from "@/lib/terminalFileInput";
 import { stageTerminalFiles, type TerminalFileSender } from "@/lib/terminalFileStaging";
@@ -21,8 +22,11 @@ import { askTerminalLocalPaths, type TerminalLocalPathsAnswer } from "@/lib/term
 export interface TerminalDropTarget {
   /** The host the bound session runs on, as the page knew it then, if it knew. */
   sessionHostId: string | null;
-  /** Whether that host is this computer, so dropped items can be typed as their own paths. */
-  hostIsThisMachine: boolean;
+  /**
+   * Whether that host is this computer, so dropped items can be typed as their own paths; null
+   * while the desktop shell hasn't said which host this computer is.
+   */
+  hostIsThisMachine: boolean | null;
   /** Whether the same terminal still takes input: same session, attach and host, connected. */
   isCurrent: () => boolean;
   /** Type `text` without Enter; `onResult` gets an error message, or null once typed. */
@@ -92,6 +96,10 @@ export function useTerminalFileInput({
   const pendingRef = useRef(new Set<AbortController>());
   // Each gesture settles after the one before it, so overlapping ones type in landing order.
   const lastGestureRef = useRef<Promise<void>>(Promise.resolve());
+  // Sends still to finish, so Cancel stops the queue, not only the file going now.
+  const sendsRef = useRef(new Set<AbortController>());
+  // Each send keeps its own notice, so a queued one can't replace an earlier one's result.
+  const sendCountRef = useRef(0);
 
   const notify = useCallback((files: readonly File[], reason: TerminalFilesNoticeReason) => {
     const notice = terminalFilesNotice(files, reason);
@@ -167,9 +175,17 @@ export function useTerminalFileInput({
       send: TerminalFileSender,
       place: GesturePlace,
     ) => {
-      const toastId = optionsRef.current.noticeId;
+      sendCountRef.current += 1;
+      const toastId = `${optionsRef.current.noticeId}:send:${sendCountRef.current}`;
+      const say = (notice: TerminalFilesNotice): void => {
+        toast.info(notice.title, { id: toastId, description: notice.description });
+      };
       const controller = begin();
       const { signal } = controller;
+      sendsRef.current.add(controller);
+      const cancelAll = () => {
+        for (const queued of sendsRef.current) queued.abort();
+      };
       // Sent in turn too: the server takes one of a session's files at a time.
       inTurn(files, controller, async () => {
         const outcome = await stageTerminalFiles(files, {
@@ -181,31 +197,34 @@ export function useTerminalFileInput({
             toast.loading(notice.title, {
               id: toastId,
               description: notice.description,
-              action: { label: "Cancel", onClick: () => controller.abort() },
+              action: { label: "Cancel", onClick: cancelAll },
             });
           },
-        });
+        }).finally(() => sendsRef.current.delete(controller));
         switch (outcome.kind) {
           case "type":
             toast.dismiss(toastId);
             if (signal.aborted) return;
+            if (!bound.isCurrent() || !stillHere(place)) {
+              return say(withFilesLeftNote(terminalFilesNotice(files, "abandoned"), files.length));
+            }
             return typeIfStillHere(files, bound, place, outcome.input);
           case "cancelled":
-            if (outcome.staged > 0) return notify(files, "cancelled-after-send");
+            if (outcome.staged > 0) return say(terminalFilesNotice(files, "cancelled-after-send"));
             toast.dismiss(toastId);
             return;
           case "too-many":
+            return say(terminalFilesNotice(files, "too-many"));
           case "unsafe-name":
-            return notify(files, outcome.kind);
-          case "refused": {
-            const notice = terminalFilesRefusedNotice(files, outcome.message);
-            toast.info(notice.title, { id: toastId, description: notice.description });
-            return;
-          }
+            return say(
+              withFilesLeftNote(terminalFilesNotice(files, "unsafe-name"), outcome.staged),
+            );
+          case "refused":
+            return say(terminalFilesRefusedNotice(files, outcome.message, outcome.staged));
         }
       });
     },
-    [begin, inTurn, notify, typeIfStillHere],
+    [begin, inTurn, typeIfStillHere],
   );
 
   const takePastedFiles = useCallback(
@@ -230,8 +249,12 @@ export function useTerminalFileInput({
       const bound = options.dropTarget?.() ?? null;
       if (bound === null || landedOn === null) return notify(files, "unsupported");
       const place = { pane: landedOn, focus };
-      if (options.localPathsAvailable && bound.hostIsThisMachine && bound.sessionHostId !== null) {
-        return typeLocalPaths(files, bound, bound.sessionHostId, place);
+      if (options.localPathsAvailable) {
+        // Not yet known whether this is a session here: never send a copy of a local file.
+        if (bound.hostIsThisMachine === null) return notify(files, "not-ready");
+        if (bound.hostIsThisMachine && bound.sessionHostId !== null) {
+          return typeLocalPaths(files, bound, bound.sessionHostId, place);
+        }
       }
       if (bound.send === undefined) return notify(files, "unsupported");
       if (dropsFolder(event)) return notify(files, "folder");
