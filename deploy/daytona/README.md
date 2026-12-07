@@ -236,7 +236,9 @@ recipes](../modal/README.md#llm-credentials-for-managed-sandboxes) and
 [git credentials](../modal/README.md#git-credentials-private-repositories).
 The in-sandbox host forwards the same standard set to its runners, and
 `OMNIGENT_RUNNER_ENV_PASSTHROUGH` (as an injected variable) names any
-extras.
+extras. With `DAYTONA_OUTBOUND_PROXY_URL` set, runners inherit the sandbox's
+proxy and CA variables. `HTTP_PROXY` and `HTTPS_PROXY` point to Daytona's gateway,
+which connects to the upstream proxy using the credentials in the configured URL.
 
 The same env-injection also carries **credentials for connecting to
 the server itself**, for a host that authenticates its dial-back with
@@ -319,6 +321,6 @@ the Modal guide.
 | `DAYTONA_API_KEY` | CLI machine / server | Daytona API credentials (required) |
 | `DAYTONA_API_URL` | CLI machine / server | Non-default Daytona API endpoint |
 | `DAYTONA_TARGET` | CLI machine / server | Target region for new sandboxes |
-| `DAYTONA_OUTBOUND_PROXY_URL` | CLI machine / server | Proxy URL new sandboxes route HTTP(S) traffic through (may embed credentials; set at sandbox creation only, as resuming keeps the original proxy) |
+| `DAYTONA_OUTBOUND_PROXY_URL` | CLI machine / server | Upstream HTTP(S) proxy for new sandboxes and their runners. The URL may embed credentials. Resumed sandboxes keep their original proxy |
 | `OMNIGENT_DAYTONA_HOST_IMAGE` | CLI machine / server | Override the host image ref (`sandbox.daytona.image` takes precedence) |
 | `OMNIGENT_DAYTONA_SANDBOX_ENV` | CLI machine / server | Comma-separated launcher-side env var names to inject (`sandbox.daytona.env` takes precedence for managed) |

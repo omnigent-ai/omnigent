@@ -167,6 +167,7 @@ export type RenderItem =
       askUserQuestion?: Record<string, unknown> | null;
       exitPlanMode?: Record<string, unknown> | null;
       fileEdit?: FileEditRequest | null;
+      cwd?: string | null;
       codexCommand?: {
         command: string;
         cwd: string | null;
@@ -1877,6 +1878,7 @@ function buildAssistantItems(
         askUserQuestion: b.askUserQuestion,
         exitPlanMode: b.exitPlanMode,
         fileEdit: b.fileEdit,
+        cwd: b.cwd,
         codexCommand: b.codexCommand,
         allowAllEdits: b.allowAllEdits,
         allowAutoMode: b.allowAutoMode,

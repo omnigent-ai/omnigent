@@ -193,6 +193,19 @@ describe("UI feature overrides", () => {
     },
   );
 
+  it("opens pull requests in Omnigent with a browser's Pull Requests v2, as the server would", () => {
+    // The server's v2 is off and its click policy follows it.
+    const reported = info({
+      quick_pick_palette: true,
+      pull_requests_v2: false,
+      pull_request_open_in_omnigent: false,
+    });
+    expect(writeUiFeatureOverride("pull_requests_v2", true)).toBe(true);
+    expect(isFeatureEnabled(reported, "pull_request_open_in_omnigent")).toBe(true);
+    expect(writeUiFeatureOverride("pull_requests_v2", null)).toBe(true);
+    expect(isFeatureEnabled(reported, "pull_request_open_in_omnigent")).toBe(false);
+  });
+
   it.each([
     { sidebar: true, floating: false, override: false },
     { sidebar: false, floating: true, override: true },

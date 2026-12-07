@@ -1,4 +1,12 @@
-import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -62,6 +70,7 @@ function Harness({
   return (
     <div ref={areaRef}>
       <SpacePendingInputPopover
+        spaceName="Team board"
         title="Deploy check"
         items={list}
         failed={failed}
@@ -117,7 +126,10 @@ describe("SpacePendingInputPopover", () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"], ["eli_2", "Then prod?"]));
 
     const popover = screen.getByTestId("space-pending-input-popover");
-    expect(popover).toHaveAttribute("aria-label", "Answer Deploy check");
+    expect(popover).toHaveAttribute("aria-label", "Team board needs you");
+    // The space and the session's title head the popover; the session's own cards follow.
+    expect(within(popover).getByText("Team board needs you")).toBeVisible();
+    expect(within(popover).getByText("Deploy check")).toBeVisible();
     const text = popover.textContent ?? "";
     expect(text.indexOf("Deploy to staging?")).toBeGreaterThanOrEqual(0);
     expect(text.indexOf("Then prod?")).toBeGreaterThan(text.indexOf("Deploy to staging?"));

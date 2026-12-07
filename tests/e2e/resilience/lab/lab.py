@@ -85,6 +85,7 @@ _DIAGNOSTIC_LIMIT = 4096
 _DIAGNOSTIC_SESSION_LIMIT = 8
 _DIAGNOSTIC_SNAPSHOT_BUDGET_S = 2.0
 _STATUS_PUBLICATION_LIMIT = 40
+_STATUS_PUBLICATION_LOOKBACK_S = 30.0
 _STATUS_LOG_TAIL_BYTES = 256 * 1024
 _STATUS_PUBLICATION = re.compile(
     r"(?P<stamp>\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+"
@@ -456,7 +457,7 @@ class Lab:
     def status_publications(
         self, session_id: str, observations: list[Observation], failed_at: float
     ) -> list[dict[str, Any]]:
-        """Project publications from the last completion before a failed check."""
+        """Project publications around the last completion before a failed check."""
         if not observations or not _DIAGNOSTIC_ID.fullmatch(session_id):
             return []
         start = min(obs.wall for obs in observations)
@@ -471,7 +472,9 @@ class Lab:
             and start <= hook.get("recorded_at", -1) <= before
         ]
         idles = [obs.wall for obs in observations if obs.status == "idle" and obs.wall <= before]
-        start = max(stops, default=max(idles, default=start))
+        completion = max(stops, default=max(idles, default=start))
+        # Reconnect can deliver statuses that were published before the turn completed.
+        start = max(start, completion - _STATUS_PUBLICATION_LOOKBACK_S)
         paths = sorted((self.root / "data" / "logs" / "runner").glob("runner-*.log"))[-16:]
         paths.append(self.root / "logs" / "runner-process.log")
         publications: list[dict[str, Any]] = []
