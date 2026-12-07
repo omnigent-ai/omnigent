@@ -3483,6 +3483,35 @@ def test_codex_builtin_command_completion_surfaces_nonzero_exit() -> None:
     assert completion.error == "Command exited with status 3."
 
 
+@pytest.mark.parametrize(
+    ("command_status", "output", "expected_result"),
+    [
+        ("declined", None, "[command status: declined]"),
+        ("failed", "partial", "[command status: failed]\npartial"),
+    ],
+)
+def test_codex_builtin_command_completion_reports_failed_or_declined_without_exit_code(
+    command_status: str, output: str | None, expected_result: str
+) -> None:
+    """A declined or failed command without an exit code is not a success."""
+
+    completion = _codex_builtin_tool_completion(
+        {
+            "id": "command-not-run",
+            "type": "commandExecution",
+            "command": "rm -rf build",
+            "aggregatedOutput": output,
+            "exitCode": None,
+            "status": command_status,
+        }
+    )
+
+    assert completion is not None
+    assert completion.status is ToolCallStatus.ERROR
+    assert completion.result == expected_result
+    assert completion.error == f"Command ended with status {command_status}."
+
+
 async def test_run_turn_refuses_to_adopt_stale_final_answer_event() -> None:
     """Adopt fallback must drop a stale final-answer item rather
     than adopt it as the new turn's response.
