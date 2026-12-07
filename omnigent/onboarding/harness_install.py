@@ -231,7 +231,7 @@ def genie_onboarded() -> bool:
 def genie_workspace() -> tuple[str | None, str | None]:
     """Return the workspace host and Databricks CLI profile genie's onboarding chose.
 
-    :returns: ``(host, profile)``, e.g. ``("https://example.cloud.databricks.com",
+    :returns: ``(host, profile)``, e.g. ``("https://workspace.example.com",
         "DEFAULT")``; either is ``None`` when the config doesn't name it.
     """
     config = _genie_config()
