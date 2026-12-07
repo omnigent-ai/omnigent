@@ -400,6 +400,14 @@ describe("a plain click on a chat PR link", () => {
     shownInSidebar();
   });
 
+  it("opens it in the sidebar from a chat that reads no PR status", () => {
+    renderChat({ scoped: false, chatText: true, chatViewer: tabsViewer() });
+    const link = screen.getByRole("link", { name: "the fix" });
+    expect(link).toHaveAttribute("title", `Opens in the workspace sidebar · ${PR_URL}`);
+    expect(click(link).defaultPrevented).toBe(true);
+    shownInSidebar();
+  });
+
   it("opens it in the sidebar from tool output and plans too", () => {
     renderChat({ chatText: false, chatViewer: tabsViewer() });
     click(screen.getByRole("link", { name: /the fix/ }));
