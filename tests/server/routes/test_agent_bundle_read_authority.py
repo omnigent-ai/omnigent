@@ -177,13 +177,20 @@ async def test_slow_bundle_download_keeps_server_responsive_and_redacted(
 
     started = threading.Event()
     release = threading.Event()
+    watchdog_expired = threading.Event()
+    event_loop_thread = threading.get_ident()
+    read_threads: list[int] = []
     original_get = artifacts.get
 
     def slow_get(key: str) -> bytes:
+        read_threads.append(threading.get_ident())
         started.set()
-        if not release.wait(3):
-            raise TimeoutError("test did not release the slow artifact read")
+        release.wait()
         return original_get(key)
+
+    def release_for_cleanup() -> None:
+        watchdog_expired.set()
+        release.set()
 
     monkeypatch.setattr(artifacts, "get", slow_get)
     router = APIRouter()
@@ -208,23 +215,30 @@ async def test_slow_bundle_download_keeps_server_responsive_and_redacted(
         async with httpx.AsyncClient(
             transport=transport, base_url="http://testserver", headers=headers
         ) as client:
-            timer = threading.Timer(1.0, release.set)
-            timer.start()
+            # This watchdog only prevents a blocking regression from hanging the test.
+            # A pass requires the health response before any release of the store.
+            watchdog = threading.Timer(5.0, release_for_cleanup)
+            watchdog.start()
             download = asyncio.create_task(
                 client.get(f"/v1/sessions/{conversation.id}/agent/contents")
             )
             try:
                 assert await asyncio.to_thread(started.wait, 2)
-                before = asyncio.get_running_loop().time()
-                health_response = await client.get("/health")
-                health_elapsed = asyncio.get_running_loop().time() - before
+                assert read_threads and all(
+                    thread_id != event_loop_thread for thread_id in read_threads
+                ), "artifact read ran on the event-loop thread"
+                assert not release.is_set()
+                assert not download.done()
+                health_response = await asyncio.wait_for(client.get("/health"), 2)
                 assert health_response.status_code == 200
-                assert health_elapsed < 0.25
-                release.set()
-                response = await asyncio.wait_for(download, 3)
+                assert not watchdog_expired.is_set(), "cleanup watchdog released the read"
+                assert not release.is_set()
+                assert not download.done()
             finally:
                 release.set()
-                timer.cancel()
+                watchdog.cancel()
+                watchdog.join()
+                response = await asyncio.wait_for(download, 3)
 
         assert response.status_code == 200, response.text
         assert response.headers["x-agent-bundle-redacted"] == "true"
