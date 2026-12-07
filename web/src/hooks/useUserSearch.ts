@@ -8,8 +8,8 @@
  * text input.
  */
 
-import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import { replaceEqualDeep, useQuery } from "@tanstack/react-query";
 import { getOmnigentUserSearch, type UserSuggestion } from "@/lib/host";
 
 const DEBOUNCE_MS = 300;
@@ -40,8 +40,12 @@ export function useUserSearch(query: string): UseUserSearchResult {
     enabled,
   });
 
+  // Unchanged people must not reset keyboard selection when the debounce settles.
+  const suggestions = useRef<UserSuggestion[]>([]);
+  suggestions.current = replaceEqualDeep(suggestions.current, data ?? []);
+
   return {
-    suggestions: data ?? [],
+    suggestions: suggestions.current,
     isLoading: enabled && isFetching,
     enabled: !!searchUsers,
   };

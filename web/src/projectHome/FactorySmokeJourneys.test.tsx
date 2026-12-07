@@ -1,6 +1,7 @@
 // Factory components must complete their main flows together through real hooks and HTTP adapters.
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -654,10 +655,12 @@ it.each([false, true])(
     // The host boundary supplies new people; standalone suggestions use existing shares.
     if (!hostSearch) await within(dialog).findByText(PERSON);
     const person = within(dialog).getByRole("combobox", { name: "User ID" });
+    const user = userEvent.setup();
+    await user.click(person);
     fireEvent.change(person, { target: { value: "stranger@example.test" } });
     expect(within(dialog).queryByRole("option")).toBeNull();
     if (!hostSearch) {
-      fireEvent.click(within(dialog).getByRole("button", { name: "Share" }));
+      await user.keyboard("{Enter}");
       await within(dialog).findByRole("button", {
         name: "Stop sharing with stranger@example.test",
       });
@@ -667,10 +670,18 @@ it.each([false, true])(
       );
       await waitFor(() => expect(within(dialog).queryByText("stranger@example.test")).toBeNull());
     }
+    await user.click(person);
     fireEvent.change(person, { target: { value: "REAd" } });
     expect(await within(dialog).findByRole("option", { name: PERSON })).toBeVisible();
     fireEvent.keyDown(person, { key: "ArrowDown" });
-    fireEvent.keyDown(person, { key: "Enter" });
+    // A debounce rerender must not turn the selected recipient into a free-form prefix grant.
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 350);
+      });
+    });
+    await user.keyboard("{Enter}");
+    expect(server.requests).not.toContain(`PUT ${PROJECT}/factory/shares/REAd`);
     expect(person).toHaveValue(PERSON);
     fireEvent.click(within(dialog).getByRole("combobox", { name: "Level for the new share" }));
     fireEvent.click(screen.getByRole("option", { name: "Editor" }));
@@ -682,8 +693,12 @@ it.each([false, true])(
       ).toHaveTextContent("Editor"),
     );
     expect(server.shares).toEqual([{ user_id: PERSON, level: "editor", factory_enabled: true }]);
+    await user.click(person);
     fireEvent.change(person, { target: { value: "REAd" } });
     expect(await within(dialog).findAllByRole("option", { name: PERSON })).toHaveLength(1);
+    await user.keyboard("{Enter}");
+    expect(person).toHaveValue("REAd");
+    expect(server.requests).not.toContain(`PUT ${PROJECT}/factory/shares/REAd`);
     fireEvent.change(person, { target: { value: "" } });
     fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${PERSON}` }));
     await waitFor(() => expect(within(dialog).queryByText(PERSON)).toBeNull());

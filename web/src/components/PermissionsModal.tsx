@@ -1020,11 +1020,10 @@ export function UserSuggestionCombobox({
       e.preventDefault();
       setActiveIndex((i) => Math.max(i - 1, 0));
     } else if (e.key === "Enter") {
-      // Only intercept Enter to pick a highlighted suggestion; otherwise let it
-      // fall through to submit the grant form with the typed value.
-      if (isOpen && activeIndex >= 0) {
+      // An open result list must not submit a prefix as a free-form recipient.
+      if (isOpen && (isLoading || suggestions.length > 0)) {
         e.preventDefault();
-        commit(activeIndex);
+        if (!isLoading && activeIndex >= 0) commit(activeIndex);
       }
     } else if (e.key === "Escape") {
       // When the dropdown is open, Escape dismisses only the suggestions.
