@@ -406,8 +406,12 @@ class NotificationBatch:
 
     @property
     def input_id(self) -> str:
-        # Ownership evidence must not change the v1 identity reconstructed by older readers.
-        manifest = json.dumps(self._identity_metadata, sort_keys=True, separators=(",", ":"))
+        # Only frozen real incarnations distinguish imports; ordinary batches keep v1 IDs.
+        identity = self._identity_metadata
+        incarnations = {key: value for key, value in self.incarnations if value != "legacy"}
+        if incarnations:
+            identity["incarnations"] = incarnations
+        manifest = json.dumps(identity, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(manifest.encode()).hexdigest()[:32]
 
 

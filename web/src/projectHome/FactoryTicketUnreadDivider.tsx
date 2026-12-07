@@ -32,6 +32,9 @@ function cachedTicketReadState(
     seen_position: seenPosition,
     last_position: lastPosition,
     unread: currentRows.every((readState) => readState.unread),
+    incarnation: currentRows.every((row) => row.incarnation === currentRows[0].incarnation)
+      ? currentRows[0].incarnation
+      : undefined,
   };
 }
 
@@ -64,17 +67,18 @@ export function useInitialUnreadPosition(
     [client, projectId, ticketId],
   );
   const incarnation = useSyncExternalStore(subscribe, snapshot, snapshot);
-  const capture = () => ({
-    projectId,
-    ticketId,
-    viewerId,
-    incarnation,
-    refreshing: false,
-    hasKnownViewer: viewerId !== null,
-    position: paused
-      ? undefined
-      : getFirstUnreadPosition(cachedTicketReadState(client, projectId, ticketId)),
-  });
+  const capture = () => {
+    const readState = cachedTicketReadState(client, projectId, ticketId);
+    return {
+      projectId,
+      ticketId,
+      viewerId,
+      incarnation: readState?.incarnation ?? incarnation,
+      refreshing: incarnation !== undefined && readState?.incarnation !== incarnation,
+      hasKnownViewer: viewerId !== null,
+      position: paused ? undefined : getFirstUnreadPosition(readState),
+    };
+  };
   const [captured, setCaptured] = useState<{
     projectId: string;
     ticketId: string;
@@ -104,18 +108,17 @@ export function useInitialUnreadPosition(
   } else if (scopeChanged) {
     current = capture();
     setCaptured(current);
-  } else if (incarnationChanged && current.incarnation === undefined) {
-    // The first frame identifies the displayed history, which may already be acknowledged.
-    current = { ...current, incarnation };
-    setCaptured(current);
   } else if (incarnationChanged) {
-    // Lane rows have no incarnation: refresh before capturing a replacement's marker.
+    // Unknown or changed evidence needs an authoritative marker before acknowledgement.
     current = { ...current, incarnation, refreshing: true, position: undefined };
     setCaptured(current);
   } else if (current.position === undefined && !paused && !current.refreshing) {
+    const readState = cachedTicketReadState(client, projectId, ticketId);
     current = {
       ...current,
-      position: getFirstUnreadPosition(cachedTicketReadState(client, projectId, ticketId)),
+      incarnation: readState?.incarnation ?? current.incarnation,
+      refreshing: incarnation !== undefined && readState?.incarnation !== incarnation,
+      position: getFirstUnreadPosition(readState),
     };
     setCaptured(current);
   }
@@ -142,7 +145,11 @@ export function useInitialUnreadPosition(
           if (after !== null) cursors.add(after);
         } while (readState === undefined && after !== null);
         // Missing or failed reads never stand in for a confirmed missing marker.
-        if (readState === undefined) throw new Error("Ticket read state is unavailable");
+        if (
+          readState === undefined ||
+          (readState.incarnation !== undefined && readState.incarnation !== current.incarnation)
+        )
+          throw new Error("Ticket read state is unavailable");
         const position = getFirstUnreadPosition(readState);
         setCaptured((previous) =>
           previous.projectId === projectId &&

@@ -179,8 +179,10 @@ def owner_account_scope(owner_id: str | None) -> AbstractContextManager[None]:
 def delivery_id(event: TicketEvent, session_id: str) -> str:
     """The 32 hex characters a delivery of *event* to *session_id* is saved under."""
     key = f"factory-ticket:{event.workspace_id}:{event.id}:{session_id}"
-    if event.id == event.ticket_id:
-        key += f":{creation_incarnation(event.payload) or 'legacy'}"
+    if event.id == event.ticket_id and (
+        incarnation := creation_incarnation(event.payload)
+    ) not in (None, "legacy"):
+        key += f":{incarnation}"
     return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
@@ -574,8 +576,10 @@ class FactoryNotifications:
     @staticmethod
     def _singleton_input_id(event: TicketEvent) -> str:
         key = f"factory-digest-singleton-v1:{event.workspace_id}:{event.project_id}:{event.id}"
-        if event.id == event.ticket_id:
-            key += f":{creation_incarnation(event.payload) or 'legacy'}"
+        if event.id == event.ticket_id and (
+            incarnation := creation_incarnation(event.payload)
+        ) not in (None, "legacy"):
+            key += f":{incarnation}"
         return hashlib.sha256(key.encode()).hexdigest()[:32]
 
     async def _deliver_batch(self, project: Project, batch: NotificationBatch) -> bool:

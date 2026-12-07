@@ -344,6 +344,7 @@ export type TicketPullRequestRead =
     };
 
 export interface TicketReadState {
+  incarnation?: string;
   ticket_id: string;
   last_position: number;
   seen_position: number | null;

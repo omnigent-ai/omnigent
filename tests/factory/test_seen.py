@@ -181,10 +181,14 @@ def test_rows_are_read_by_key_prefix_and_written_under_their_lock(
 def test_import_overflow_is_private_capped_and_lazily_pruned(
     db_uri: str,
     store: SqlAlchemyFactorySeenStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A real preference grid guards spill retention bounds and cleanup across private scopes."""
+    from omnigent.factory import seen
     from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 
+    clock = [NOW]
+    monkeypatch.setattr(seen, "now_epoch", lambda: clock[0])
     project = uuid.uuid4().hex
     incarnation = uuid.uuid4().hex
     markers = [
@@ -217,7 +221,7 @@ def test_import_overflow_is_private_capped_and_lazily_pruned(
 
     damaged, healthy = _ticket(1), _ticket(IMPORTED_MARKERS_MAX)
     with tickets._session_immediate("seed_pruning_incarnations") as session:
-        for ticket_id in (damaged, healthy):
+        for ticket_id in (_ticket(i) for i in range(1, IMPORTED_MARKERS_MAX + 1)):
             session.add(
                 SqlProjectTicketEvent(
                     project_id=project,
@@ -231,6 +235,29 @@ def test_import_overflow_is_private_capped_and_lazily_pruned(
                     notification_state=0,
                 )
             )
+    # Read-only pruning of live markers must not rewrite the large preference parcel.
+    with store._session("inspect_unchanged_parcel") as session:
+        before = session.get(SqlPreference, (0, PERSON, key)).value
+    with recorded_statements(db_uri) as unchanged:
+        for _ in range(2):
+            store.read_imports(
+                PERSON, project, [], lambda ids: tickets.ticket_incarnation_page(project, ids)
+            )
+            clock[0] += 60
+    with store._session("inspect_unchanged_parcel") as session:
+        assert session.get(SqlPreference, (0, PERSON, key)).value == before
+    assert not any(
+        sql.lstrip().upper().startswith("UPDATE ") and "preferences" in sql for sql in unchanged
+    )
+    clock[0] = NOW
+    with tickets._session_immediate("leave_pruning_survivors") as session:
+        session.execute(
+            sa.delete(SqlProjectTicketEvent).where(
+                SqlProjectTicketEvent.workspace_id == 0,
+                SqlProjectTicketEvent.project_id == project,
+                SqlProjectTicketEvent.id.not_in([damaged, healthy]),
+            )
+        )
     with tickets._session_immediate("damage_off_page_creation") as session:
         session.execute(
             sa.update(SqlProjectTicketEvent)
@@ -265,7 +292,8 @@ def test_import_overflow_is_private_capped_and_lazily_pruned(
         )
         for statement in preference_reads
     )
-    for _ in range(IMPORTED_MARKERS_MAX // IMPORT_PRUNE_PAGE_MAX):
+    for _ in range(2 * IMPORTED_MARKERS_MAX // IMPORT_PRUNE_PAGE_MAX):
+        clock[0] += 60
         store.read_imports(
             PERSON, project, [], lambda ids: tickets.ticket_incarnation_page(project, ids)
         )

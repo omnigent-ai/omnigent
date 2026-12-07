@@ -73,6 +73,11 @@ def _read_view(
         "last_position": last,
         "seen_position": marker[0] if marker is not None else None,
         "unread": uncertain or not read,
+        **(
+            {"incarnation": incarnation}
+            if incarnation not in (None, "legacy") and not uncertain
+            else {}
+        ),
     }
 
 

@@ -940,6 +940,14 @@ def test_external_reference_round_trip_and_lifetime(
 
     compacted = factory.seen.update(ALICE, owner.project.id, compact)
     incarnation = factory.tickets.ticket_incarnations(owner.project.id, [first["id"]])[first["id"]]
+    assert (
+        next(
+            row
+            for row in inbox.read_state(factory, owner)["data"]
+            if row["ticket_id"] == first["id"]
+        )["incarnation"]
+        == incarnation
+    )
     assert f"{first['id']}:{incarnation}" not in compacted.seen
     # A staged old writer drops unknown hot-document fields but leaves private spill storage.
     import json

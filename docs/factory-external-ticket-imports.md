@@ -103,8 +103,10 @@ reached, an evicted imported ticket can show unread until it is read again.
 Frozen notification batches settle the members they still own, even if bulk
 cleanup deletes another member. Older manifests without incarnation metadata are
 recovered from their surviving creation events without changing their delivery
-input IDs. A stale pending scan cannot reopen an event that another worker has
-already settled.
+input IDs. Frozen real incarnations distinguish notifications for same-second
+reimports. Rolling back to a pre-PR server while an import batch is pending may
+deliver that batch once more; ordinary batches keep their existing identity.
+A stale pending scan cannot reopen an event that another worker has already settled.
 
 Scoped deterministic IDs permit someone with raw database access to test guesses
 about a ticket's source identity. They do not expose the reference through

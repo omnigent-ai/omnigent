@@ -222,8 +222,8 @@ def board(db_uri: str) -> Iterator[_Board]:
         board.factory.close()
 
 
-def test_imported_batch_identity_matches_the_v1_reader() -> None:
-    """Cross-version retries must reuse an accepted input despite extra ownership evidence."""
+def test_imported_batch_identity_preserves_frozen_incarnations_and_v1_ids() -> None:
+    """Distinct imports need distinct receipts; ordinary and frozen recovery IDs must not drift."""
     batch = ticket_store.NotificationBatch(
         0,
         "a" * 32,
@@ -244,7 +244,26 @@ def test_imported_batch_identity_matches_the_v1_reader() -> None:
         manifest["text"],
         manifest["created_at"],
     )
-    assert batch.input_id == legacy.input_id
+    assert legacy.input_id == "a0a290a46f8e1e3a7943bd8aff8f286e"
+    assert replace(legacy, incarnations=(("c" * 32, "legacy"),)).input_id == legacy.input_id
+    assert batch.input_id != legacy.input_id
+    assert replace(batch, incarnations=(("c" * 32, "e" * 32),)).input_id != batch.input_id
+    assert replace(batch, observed_incarnations=(("c" * 32, "f" * 32),)).input_id == batch.input_id
+    event = TicketEvent(
+        0,
+        "a" * 32,
+        "c" * 32,
+        "c" * 32,
+        0,
+        "created",
+        EventActor(OWNER),
+        {ticket_store.BATCH_PAYLOAD_KEY: manifest},
+        1_800_000_001,
+        NOTIFICATION_PENDING,
+    )
+    assert ticket_store.notification_batch(event).input_id == batch.input_id
+    assert notifications.delivery_id(event, "b" * 32) == "7da26aba0da6ae6ec8cbd23502ed9ec8"
+    assert FactoryNotifications._singleton_input_id(event) == "cce871e9c3e3d4532bf2923e239134af"
     assert manifest["incarnations"] == {"c" * 32: "d" * 32}
 
 
@@ -1534,12 +1553,14 @@ async def test_reimport_does_not_deliver_or_settle_an_earlier_creation(
         assert store.delete_ticket(project.id, old["id"])
         if phase == "delivered-second":
             clock += 1
-        current = create("Changed import" if phase == "delivered-text" else "Imported")
+        title = "Changed import" if phase == "delivered-text" else "Imported"
+        current = create(title)
+        assert create(title) == current
         for _ in range(3):
             await board.worker.run_pass()
         # The external receiver deduplicates repeated attempts under the same stable input id.
         deliveries = {(turn.session_id, turn.stable_id) for turn in board.sent.turns}
-        assert len(deliveries) == (1 if phase == "delivered-same" else 2)
+        assert len(deliveries) == 2
         assert board.states(project, current["id"], "created") == [NOTIFICATION_QUEUED]
         assert len(store.list_events(project.id, current["id"]).items) == 1
         return
@@ -1590,7 +1611,7 @@ async def test_reimport_does_not_deliver_or_settle_an_earlier_creation(
         fresh = store.notification_event(fresh)
         replacement = store.reserve_notification_batch([fresh], session_id=router, text="Frozen")
         assert replacement is not None and batch is not None
-        assert replacement.input_id == batch.input_id
+        assert replacement.input_id != batch.input_id
         assert replacement.incarnations != batch.incarnations
         assert not store.settle_notification_batch(batch, NOTIFICATION_QUEUED)
         await board.worker._deliver_batch(project, batch)
@@ -2013,8 +2034,9 @@ async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement
     frozen = ticket_store.notification_batch(
         board.factory.tickets.list_events(project.id, first["id"]).items[0]
     )
-    # An older recovering reader omits unknown incarnation evidence, but must reuse the receipt.
-    assert replace(frozen, incarnations=()).input_id == accepted[0]
+    # Recovery preserves the frozen evidence; rollback to a pre-PR reader may duplicate imports.
+    assert frozen.input_id == accepted[0]
+    assert replace(frozen, incarnations=()).input_id != accepted[0]
     router = board.role(project, "Coordinator")
     board.factory.settings.update(
         project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
@@ -2030,6 +2052,7 @@ async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement
     first_turns = [turn for turn in board.sent.turns if first["id"] in turn.text]
     second_turns = [turn for turn in board.sent.turns if second["id"] in turn.text]
     assert len(first_turns) == 2 and first_turns[0].stable_id == first_turns[1].stable_id
+    assert len({turn.stable_id for turn in first_turns}) == 1
     assert {turn.session_id for turn in first_turns} == {lead}
     assert second_turns[0].session_id == router.active_session_id
     assert len(second_turns) == 1 and second_turns[0].stable_id not in accepted

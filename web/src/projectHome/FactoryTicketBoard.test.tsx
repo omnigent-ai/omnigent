@@ -3130,7 +3130,15 @@ describe("Factory ticket board levels", () => {
             200,
             {
               object: "list",
-              data: [{ ticket_id: TICKET_ID, seen_position: 0, last_position: 1, unread: true }],
+              data: [
+                {
+                  ticket_id: TICKET_ID,
+                  seen_position: 0,
+                  last_position: 1,
+                  unread: true,
+                  incarnation: "shown-import",
+                },
+              ],
               next_cursor: null,
             },
           ];
@@ -3155,6 +3163,7 @@ describe("Factory ticket board levels", () => {
                         ticket_id: TICKET_ID,
                         last_position: replacementPosition,
                         seen_position: serverSeen,
+                        incarnation: serverIncarnation,
                         unread: serverSeen === null || serverSeen < replacementPosition,
                       },
                     ]
@@ -3256,12 +3265,6 @@ describe("Factory ticket board levels", () => {
     expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
       "Unread",
     );
-    // Cache eviction must not discard the live watch's token or reject a valid acknowledgement.
-    client.removeQueries({
-      queryKey: [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "incarnation"],
-      exact: true,
-    });
-    // New rendered activity reuses the retained token after the cache entry is gone.
     replacementPosition = 1;
     serverSeen = 0;
     act(() =>
@@ -3310,7 +3313,7 @@ describe("Factory ticket board levels", () => {
         incarnation: "replacement-import",
       }),
     );
-    // A degraded lane must not release B's acknowledgement before its marker is captured.
+    // A failed direct read must not release B's acknowledgement before its marker is captured.
     await waitFor(() => expect(finishReadState).toBeDefined());
     await act(async () => finishReadState!([503, { detail: "Temporarily unavailable" }]));
     expect(ackPosition).toBeUndefined();
@@ -3337,7 +3340,7 @@ describe("Factory ticket board levels", () => {
         within(lane).getByRole("link", { name: /Fix the login redirect/ }),
       ).not.toHaveTextContent("Unread"),
     );
-    // Reopen cached B before C's watch response: retained history must still acknowledge B.
+    // Cached B history stays bound to B while C's read-state evidence pauses acknowledgements.
     serverIncarnation = "next-import";
     serverSeen = null;
     replacementPosition = 0;
@@ -3352,17 +3355,50 @@ describe("Factory ticket board levels", () => {
     );
     const reopened = await openTicketCard();
     await within(reopened).findByText("Seen on staging too.");
-    await waitFor(() =>
-      expect(recorded.slice(beforeReopen)).toContainEqual({
-        method: "POST",
-        path: `${ticketPath}/seen?incarnation=replacement-import`,
-        body: { position: 1 },
-      }),
-    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(recorded.slice(beforeReopen).filter((request) => request.method === "POST")).toEqual([]);
     expect(serverSeen).toBeNull();
     expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
       "Unread",
     );
+    // Even before any watch frame, read-state evidence must bind A's captured boundary.
+    fireEvent.click(within(reopened).getByRole("button", { name: "Close ticket" }));
+    const historyKey = [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "events"];
+    expect(
+      client.getQueriesData({ queryKey: historyKey }).some(([, data]) => data !== undefined),
+    ).toBe(true);
+    client.removeQueries({ queryKey: historyKey });
+    serverIncarnation = "before-first-frame";
+    serverSeen = 0;
+    replacementPosition = 1;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: [...factoryKeys.board(PROJECT_ID), "lane"] });
+    });
+    const firstFramePanel = await openTicketCard();
+    await within(firstFramePanel).findByText("Seen on staging too.");
+    await waitFor(() =>
+      expect(
+        within(lane).getByRole("link", { name: /Fix the login redirect/ }),
+      ).not.toHaveTextContent("Unread"),
+    );
+    expect(serverSeen).toBe(1);
+    expect(within(firstFramePanel).getByLabelText("Unread activity begins")).toBeInTheDocument();
+    serverIncarnation = "after-first-frame";
+    serverSeen = null;
+    ackPosition = undefined;
+    act(() =>
+      emitFrame({
+        type: "ticket_activity",
+        project_id: PROJECT_ID,
+        ticket_id: TICKET_ID,
+        position: 1,
+        incarnation: serverIncarnation,
+      }),
+    );
+    await waitFor(() => expect(ackPosition).toBe(1));
+    expect(within(firstFramePanel).queryByLabelText("Unread activity begins")).toBeNull();
   });
 
   it("shows a pull request an agent links while the ticket is open", async () => {
@@ -5889,6 +5925,27 @@ describe("Factory board retained state", () => {
   });
 
   it("doesn't read or mark a ticket's activity while a chat covers it", async () => {
+    const actual = await vi.importActual<typeof TicketActivityUpdatesModule>(
+      "@/lib/ticketActivityUpdates",
+    );
+    vi.mocked(watchTicketActivity).mockImplementation(actual.watchTicketActivity);
+    const emitFrame = captureSessionFrames();
+    let initialReadState = true;
+    let finishInitialReadState!: (reply: Reply) => void;
+    let serverSeen = 0;
+    const readState = () => ({
+      object: "list",
+      next_cursor: null,
+      data: [
+        {
+          ticket_id: TICKET_ID,
+          last_position: 1,
+          seen_position: serverSeen,
+          unread: serverSeen < 1,
+          incarnation: "paused-import",
+        },
+      ],
+    });
     const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
     const originalFile = {
       id: "original-file",
@@ -5915,7 +5972,21 @@ describe("Factory board retained state", () => {
     const recorded = serve({
       owned: true,
       level: LEVEL_EDIT,
-      override: (_method, path) => {
+      override: (method, path, body, url) => {
+        if (
+          path === `/v1/projects/${PROJECT_ID}/read-state` &&
+          url.searchParams.get("stage_id") === "open"
+        ) {
+          if (initialReadState) {
+            initialReadState = false;
+            return new Promise<Reply>((resolve) => {
+              finishInitialReadState = resolve;
+            });
+          }
+          return [200, readState()];
+        }
+        if (method === "POST" && path === `${ticketPath}/seen`)
+          serverSeen = (body as { position: number }).position;
         if (path === `${ticketPath}/attachments`)
           return [
             200,
@@ -5950,7 +6021,7 @@ describe("Factory board retained state", () => {
         return undefined;
       },
     });
-    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=lead-1`);
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=lead-1`, { push: true });
     expect(await screen.findByTestId("project-session-panel")).toHaveTextContent("lead-1");
     expect(await screen.findByTestId("factory-ticket-panel")).not.toBeVisible();
     // The hidden ticket has rendered, so its activity would have been read by now.
@@ -5962,6 +6033,9 @@ describe("Factory board retained state", () => {
     expect(
       await within(screen.getByTestId("factory-ticket-panel")).findByText("Original attachment"),
     ).toBeInTheDocument();
+    // The marker arrives after the hidden panel mounted; capture is deferred until resume.
+    await waitFor(() => expect(finishInitialReadState).toBeDefined());
+    await act(async () => finishInitialReadState([200, readState()]));
     const attachmentReads = () =>
       recorded.filter((request) => request.path.split("?")[0] === `${ticketPath}/attachments`)
         .length;
@@ -6000,6 +6074,26 @@ describe("Factory board retained state", () => {
     expect(screen.getByText(/Original attachment — File no longer available/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Original attachment/ })).toBeNull();
     expect(attachmentReads()).toBeGreaterThan(attachmentReadsUnderChat);
+    expect(serverSeen).toBe(1);
+    const resumed = screen.getByTestId("factory-ticket-panel");
+    expect(within(resumed).getByLabelText("Unread activity begins")).toBeInTheDocument();
+    act(() =>
+      emitFrame({
+        type: "ticket_activity",
+        project_id: PROJECT_ID,
+        ticket_id: TICKET_ID,
+        position: 1,
+        incarnation: "paused-import",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        recorded.some((request) => request.path === `${ticketPath}/seen?incarnation=paused-import`),
+      ).toBe(true),
+    );
+    expect(
+      within(resumed).getByLabelText("Unread activity begins").nextElementSibling,
+    ).toHaveAttribute("data-ticket-event-position", "1");
   });
 
   it("keeps Escape inside a comment draft, and closes the panel when pressed outside text entry", async () => {

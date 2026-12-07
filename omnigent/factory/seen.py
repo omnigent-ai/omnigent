@@ -156,24 +156,21 @@ def _import_marker(key: str) -> bool:
     )
 
 
-def _overflow(row: SqlPreference | None) -> tuple[dict[str, int], str]:
+def _overflow(row: SqlPreference | None) -> dict[str, int]:
     try:
         value = json.loads(row.value) if row is not None else {}
         if not isinstance(value, dict) or value.get("v") != 1:
-            return {}, ""
+            return {}
         markers = value.get("seen", {})
         if not isinstance(markers, dict):
-            return {}, ""
-        return (
-            {
-                key: position
-                for key, position in list(markers.items())[-IMPORTED_MARKERS_MAX:]
-                if _import_marker(key) and type(position) is int and 0 <= position < 2**32
-            },
-            value.get("after", "") if isinstance(value.get("after"), str) else "",
-        )
+            return {}
+        return {
+            key: position
+            for key, position in list(markers.items())[-IMPORTED_MARKERS_MAX:]
+            if _import_marker(key) and type(position) is int and 0 <= position < 2**32
+        }
     except (TypeError, ValueError):
-        return {}, ""
+        return {}
 
 
 def _save_overflow(
@@ -182,16 +179,17 @@ def _save_overflow(
     project: str,
     row: SqlPreference | None,
     markers: dict[str, int],
-    after: str,
 ) -> None:
     if not markers:
         if row is not None:
             session.delete(row)
         return
+    if row is not None and list(_overflow(row).items()) == list(markers.items()):
+        return
     while len(markers) > IMPORTED_MARKERS_MAX:
         del markers[next(iter(markers))]
     while True:
-        value = json.dumps({"v": 1, "seen": markers, "after": after}, separators=(",", ":"))
+        value = json.dumps({"v": 1, "seen": markers}, separators=(",", ":"))
         stored = encode(value)
         assert stored is not None
         if len(stored) <= IMPORT_OVERFLOW_STORED_MAX_BYTES:
@@ -303,7 +301,7 @@ class SqlAlchemyFactorySeenStore:
                 if state.overflow or has_import or (keep is not None and _import_marker(keep))
                 else None
             )
-            overflow, after = _overflow(overflow_row)
+            overflow = _overflow(overflow_row)
             if keep is not None and keep in overflow:
                 previous = state.seen.get(keep, (-1, 0))
                 state.seen[keep] = (max(previous[0], overflow.pop(keep)), previous[1])
@@ -314,7 +312,7 @@ class SqlAlchemyFactorySeenStore:
                     position = max(position, overflow.pop(marker, -1))
                     overflow[marker] = position
             if overflow or overflow_row is not None:
-                _save_overflow(session, user_id, project_id, overflow_row, overflow, after)
+                _save_overflow(session, user_id, project_id, overflow_row, overflow)
             state.overflow = bool(overflow)
             row.value = state.serialized()
             return state
@@ -344,11 +342,12 @@ class SqlAlchemyFactorySeenStore:
                 (current_workspace_id(), user_id, IMPORT_OVERFLOW_PREFIX + project_id),
                 with_for_update=True,
             )
-            markers, after = _overflow(overflow_row)
+            markers = _overflow(overflow_row)
             keys = sorted(markers)
-            pruning = [key for key in keys if key > after][:IMPORT_PRUNE_PAGE_MAX] or keys[
-                :IMPORT_PRUNE_PAGE_MAX
-            ]
+            # A minute selects one bounded window without rewriting an unchanged parcel.
+            windows = max(1, (len(keys) + IMPORT_PRUNE_PAGE_MAX - 1) // IMPORT_PRUNE_PAGE_MAX)
+            start = (now_epoch() // 60 % windows) * IMPORT_PRUNE_PAGE_MAX
+            pruning = keys[start : start + IMPORT_PRUNE_PAGE_MAX]
             checked = list(dict.fromkeys([*ticket_ids, *(key.split(":")[0] for key in pruning)]))
             evidence = lookup(checked)
             incarnations = evidence.values
@@ -360,9 +359,7 @@ class SqlAlchemyFactorySeenStore:
                     and incarnations.get(ticket) != incarnation
                 ):
                     del markers[marker]
-            _save_overflow(
-                session, user_id, project_id, overflow_row, markers, pruning[-1] if pruning else ""
-            )
+            _save_overflow(session, user_id, project_id, overflow_row, markers)
             state.overflow = bool(markers)
             if row is not None:
                 row.value = state.serialized()
