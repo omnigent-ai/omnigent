@@ -12,6 +12,7 @@ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import {
   factoryKeys,
+  factorySharesKey,
   type FactorySettings,
   type FactorySpend,
   type TicketGroupLane,
@@ -2385,80 +2386,189 @@ describe("Factory Summary navigation", () => {
     return undefined;
   };
 
-  it("keeps section state and reads lazily", async () => {
-    const recorded = serve({
-      owned: false,
-      level: LEVEL_READ,
-      betaAvailable: true,
-      override: (method, path) =>
-        path === `/v1/projects/${PROJECT_ID}/factory/beta/spend`
-          ? [404, { detail: "Not found" }]
-          : reply(method, path),
-    });
-    renderHome(false, undefined, { factoryAvailable: true });
-    const summary = await screen.findByRole("link", { name: "Summary" });
-    const board = screen.getByTestId("factory-ticket-board");
-    board.scrollLeft = 120;
-    const reads = () =>
-      recorded.filter(({ path }) =>
-        [
-          valuesPath,
-          prsPath,
-          statsPath,
-          telemetryPath,
-          `/v1/projects/${PROJECT_ID}/factory/beta/spend/attribution`,
-        ].some((prefix) => path.startsWith(prefix)),
+  it.each([
+    { factory: true, beta: true },
+    { factory: true, beta: false },
+    { factory: true, beta: undefined },
+    { factory: false, beta: true },
+  ])(
+    "keeps navigation state and reads lazily (Factory=$factory, beta=$beta)",
+    async ({ factory, beta }) => {
+      // View/history changes must not unmount ticket drafts or scroll; gated projects start no Rules reads.
+      const recorded = serve({
+        owned: false,
+        level: LEVEL_EDIT,
+        betaAvailable: beta,
+        override: (method, path) => {
+          const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+          if (method === "GET" && path === ticketPath)
+            return [200, ticket({ related_ids: [NEW_TICKET_ID] })];
+          if (path === `${ticketPath}/related`)
+            return [
+              200,
+              {
+                data: [ticket({ id: NEW_TICKET_ID, title: "Related synthetic ticket" })],
+                next_cursor: null,
+              },
+            ];
+          return path === `/v1/projects/${PROJECT_ID}/factory/beta/spend`
+            ? [404, { detail: "Not found" }]
+            : (serveLead(method, path) ?? reply(method, path));
+        },
+      });
+      renderHome(
+        factory,
+        factory && beta ? undefined : "/projects/Payments?tab=rules&rules_section=tools",
+        { factoryAvailable: factory },
       );
-    expect(reads()).toEqual([]);
-    fireEvent.click(summary);
-    expect(board).not.toBeVisible();
-    await screen.findByRole("region", { name: "Shipped" });
-    expect(screen.getByRole("heading", { name: "KPIs · Beta" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
-    expect(reads().map(({ path }) => path)).toEqual([`${valuesPath}?days=7`]);
-    fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
-    await waitFor(() => expect(reads()).toHaveLength(2));
-    await screen.findByRole("region", { name: "Shipped" });
-    const detail = screen.getByText("Daily values").closest("details")!;
-    detail.open = true;
-    fireEvent.click(screen.getByRole("link", { name: "Insights" }));
-    await screen.findByRole("region", { name: "Work started" });
-    expect(screen.getByRole("heading", { name: "Insights · Beta" })).toBeVisible();
-    expect(reads().map(({ path }) => path)).toEqual([
-      `${valuesPath}?days=7`,
-      `${valuesPath}?days=30`,
-      `${telemetryPath}?days=7`,
-    ]);
-    expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
-    fireEvent.click(screen.getByRole("link", { name: "Pull requests" }));
-    await screen.findByText("No commit reports loaded.");
-    expect(screen.getByRole("heading", { name: "Pull requests · Beta" })).toBeVisible();
-    expect(recorded.some(({ method, path }) => method === "POST" && path.startsWith(prsPath))).toBe(
-      false,
-    );
-    fireEvent.click(screen.getByRole("link", { name: "Board" }));
-    expect(screen.getByTestId("factory-ticket-board")).toBe(board);
-    expect(board).toBeVisible();
-    expect(board.scrollLeft).toBe(120);
-    expect(screen.queryByRole("navigation", { name: "Summary sections" })).toBeNull();
-    const summaryUrl = new URL(
-      screen.getByRole("link", { name: "Summary" }).getAttribute("href")!,
-      "https://example.test",
-    );
-    expect(Object.fromEntries(summaryUrl.searchParams)).toEqual({
-      tab: "summary",
-      section: "prs",
-    });
-    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
-    expect(screen.getByRole("link", { name: "Pull requests" })).toHaveAttribute(
-      "aria-current",
-      "page",
-    );
-    fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
-    expect(screen.getByLabelText("Window")).toHaveValue("30");
-    expect(screen.getByText("Daily values").closest("details")).toHaveAttribute("open");
-    expect(reads()).toHaveLength(5);
-  });
+      if (!factory || !beta) {
+        expect(
+          await screen.findByTestId(factory ? "factory-ticket-board" : "sessions-board"),
+        ).toBeVisible();
+        expect(screen.queryByRole("link", { name: "Rules" })).toBeNull();
+        expect(screen.queryByRole("navigation", { name: "Rules sections" })).toBeNull();
+        expect(recorded.some(({ path }) => path.includes("/factory/beta/"))).toBe(false);
+        if (!factory) expect(factoryRequests(recorded)).toEqual([]);
+        return;
+      }
+      const summary = await screen.findByRole("link", { name: "Summary" });
+      const board = screen.getByTestId("factory-ticket-board");
+      board.scrollLeft = 120;
+      const reads = () =>
+        recorded.filter(({ path }) =>
+          [
+            valuesPath,
+            prsPath,
+            statsPath,
+            telemetryPath,
+            `/v1/projects/${PROJECT_ID}/factory/beta/spend/attribution`,
+          ].some((prefix) => path.startsWith(prefix)),
+        );
+      expect(reads()).toEqual([]);
+      fireEvent.click(summary);
+      expect(board).not.toBeVisible();
+      await screen.findByRole("region", { name: "Shipped" });
+      expect(screen.getByRole("heading", { name: "KPIs · Beta" })).toBeVisible();
+      expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
+      expect(reads().map(({ path }) => path)).toEqual([`${valuesPath}?days=7`]);
+      fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+      await waitFor(() => expect(reads()).toHaveLength(2));
+      await screen.findByRole("region", { name: "Shipped" });
+      const detail = screen.getByText("Daily values").closest("details")!;
+      detail.open = true;
+      fireEvent.click(screen.getByRole("link", { name: "Insights" }));
+      await screen.findByRole("region", { name: "Work started" });
+      expect(screen.getByRole("heading", { name: "Insights · Beta" })).toBeVisible();
+      expect(reads().map(({ path }) => path)).toEqual([
+        `${valuesPath}?days=7`,
+        `${valuesPath}?days=30`,
+        `${telemetryPath}?days=7`,
+      ]);
+      expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+      fireEvent.click(screen.getByRole("link", { name: "Pull requests" }));
+      await screen.findByText("No commit reports loaded.");
+      expect(screen.getByRole("heading", { name: "Pull requests · Beta" })).toBeVisible();
+      expect(
+        recorded.some(({ method, path }) => method === "POST" && path.startsWith(prsPath)),
+      ).toBe(false);
+      fireEvent.click(screen.getByRole("link", { name: "Board" }));
+      expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+      expect(board).toBeVisible();
+      expect(board.scrollLeft).toBe(120);
+      expect(screen.queryByRole("navigation", { name: "Summary sections" })).toBeNull();
+      const summaryUrl = new URL(
+        screen.getByRole("link", { name: "Summary" }).getAttribute("href")!,
+        "https://example.test",
+      );
+      expect(Object.fromEntries(summaryUrl.searchParams)).toEqual({
+        tab: "summary",
+        section: "prs",
+      });
+      fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+      expect(screen.getByRole("link", { name: "Pull requests" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
+      expect(screen.getByLabelText("Window")).toHaveValue("30");
+      expect(screen.getByText("Daily values").closest("details")).toHaveAttribute("open");
+      expect(reads()).toHaveLength(5);
+      fireEvent.click(screen.getByRole("link", { name: "Board" }));
+      const lane = screen.getByTestId("factory-lane-open").lastElementChild!;
+      lane.scrollTop = 160;
+      fireEvent.pointerDown(lane);
+      fireEvent.scroll(lane);
+      fireEvent.click(within(board).getByRole("link", { name: /Fix the login redirect/ }));
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      const draft = await within(panel).findByRole("textbox", { name: "Comment" });
+      fireEvent.change(draft, { target: { value: "Keep this Rules navigation draft" } });
+      const beforeRules = recorded.length;
+      fireEvent.click(screen.getByRole("link", { name: "Rules" }));
+      expect(screen.getByRole("heading", { name: "Rules" })).toBeVisible();
+      expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
+      expect(draft).toHaveValue("Keep this Rules navigation draft");
+      expect(recorded.slice(beforeRules).filter(({ path }) => path.includes("/settings"))).toEqual(
+        [],
+      );
+
+      expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+      const rulesScroll = screen.getByTestId("factory-rules-content");
+      rulesScroll.scrollTop = 80;
+      fireEvent.pointerDown(rulesScroll);
+      fireEvent.scroll(rulesScroll);
+      fireEvent.click(screen.getByRole("link", { name: "Project tools" }));
+      expect(screen.getByTestId("location")).toHaveTextContent("rules_section=tools");
+      const related = await within(panel).findByRole("link", { name: /Related synthetic ticket/ });
+      expect(
+        Object.fromEntries(
+          new URL(related.getAttribute("href")!, "https://example.test").searchParams,
+        ),
+      ).toMatchObject({ tab: "rules", rules_section: "tools", ticket: NEW_TICKET_ID });
+      fireEvent.click(await within(panel).findByRole("link", { name: /Lead.*Open chat/ }));
+      expect(await screen.findByTestId("project-session-panel")).toBeVisible();
+      expect(screen.getByTestId("location")).toHaveTextContent("rules_section=tools");
+      expect(screen.getByRole("link", { name: "Rules" })).toHaveAttribute("aria-current", "page");
+      fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+      expect(draft).toHaveValue("Keep this Rules navigation draft");
+      // Close replaces the chat entry; Back first reaches the preceding tools entry.
+      fireEvent.click(screen.getByRole("button", { name: "Back once" }));
+      await waitFor(() =>
+        expect(screen.getByRole("link", { name: "Project tools" })).toHaveAttribute(
+          "aria-current",
+          "page",
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Back once" }));
+      await waitFor(() =>
+        expect(screen.getByRole("link", { name: "Overview" })).toHaveAttribute(
+          "aria-current",
+          "page",
+        ),
+      );
+      fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+      expect(screen.getByLabelText("Window")).toHaveValue("30");
+      expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
+      fireEvent.click(screen.getByRole("link", { name: "Board" }));
+      expect(board.scrollLeft).toBe(120);
+      expect(lane.scrollTop).toBe(160);
+      expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(draft);
+      fireEvent.click(screen.getByRole("link", { name: "Rules" }));
+      fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+      expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+      expect(screen.getByRole("link", { name: "Rules" })).toHaveFocus();
+      expect(rulesScroll.scrollTop).toBe(80);
+      fireEvent.click(screen.getByRole("button", { name: "Files" }));
+      expect(await screen.findByRole("region", { name: "Project files" })).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Close files" }));
+      expect(screen.getByRole("heading", { name: "Rules" })).toBeVisible();
+      expect(rulesScroll.scrollTop).toBe(80);
+      fireEvent.click(screen.getByRole("link", { name: "Project tools" }));
+      fireEvent.click(screen.getByRole("button", { name: "Open Team" }));
+      const team = await screen.findByRole("dialog", { name: "Team" });
+      fireEvent.keyDown(team, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+    },
+  );
 
   it("keeps the phone lane scroll while Summary hides the mounted board", async () => {
     viewport.phone = true;
@@ -6931,4 +7041,182 @@ describe("Factory ticket inline media", () => {
       expect(within(panel).getByRole("button", { name: "Remove quoted" })).toBeInTheDocument();
     },
   );
+});
+
+describe("Rules contents", () => {
+  it.each([
+    { level: LEVEL_READ, owner: false },
+    { level: LEVEL_EDIT, owner: false },
+    { level: LEVEL_MANAGE, owner: false },
+    { level: 4, owner: true },
+    { level: LEVEL_READ, owner: false, legacy: true },
+    { level: LEVEL_MANAGE, owner: false, legacy: true },
+    { level: LEVEL_MANAGE, owner: false, sharesDenial: true },
+    ...[401, 403, 404].map((denial) => ({ level: LEVEL_MANAGE, owner: false, denial })),
+  ])("keeps Rules truthful and edits permission-gated: %j", async ({ level, owner, ...row }) => {
+    // A cached roster must disappear after refusal; dialog saves must keep the ticket draft.
+    const legacy = "legacy" in row && row.legacy;
+    const denial = "denial" in row ? row.denial : undefined;
+    let refused = false;
+    let sharesRefused = false;
+    let mandate = "Synthetic project mandate";
+    const project = `/v1/projects/${PROJECT_ID}`;
+    const recorded = serve({
+      owned: owner,
+      level,
+      betaAvailable: true,
+      extraSettings: () => ({
+        mandate,
+        review_stage: "open",
+        ...(legacy
+          ? {}
+          : {
+              work_rules: {
+                format: 1,
+                kinds: [
+                  {
+                    id: "maintenance",
+                    name: "Maintenance",
+                    file_by: "owner",
+                    start: { instructions: "Discuss scope first" },
+                    land: { owner: { allowed: true, requires: ["approved"] }, non_owner: null },
+                  },
+                ],
+              },
+              ...(owner ? { board_readers: ["reader-project"] } : {}),
+            }),
+      }),
+      override: (method, path, body, url) => {
+        if (path === `${project}/identities`) {
+          if (refused) return [denial!, { detail: "Access refused" }];
+          const data = serveLead(method, path)![1] as { data: unknown[] };
+          return [
+            200,
+            {
+              ...data,
+              data: url.searchParams.has("after")
+                ? [
+                    {
+                      ...(data.data[0] as object),
+                      id: "helper",
+                      name: "Synthetic helper",
+                      is_lead: false,
+                    },
+                  ]
+                : data.data,
+              router_identity_id: "helper",
+              ...(legacy ? {} : { reviewer_identity_ids: ["helper"] }),
+              next_cursor: url.searchParams.has("after") ? null : "next",
+            },
+          ];
+        }
+        if (path === `${project}/factory/shares` && sharesRefused)
+          return [403, { detail: "Access refused" }];
+        if (path === `${project}/factory/shares` && legacy) return [404, { detail: "Not found" }];
+        if (path === `${project}/factory/shares`)
+          return [
+            200,
+            { data: [{ user_id: "viewer@example.test", level: "viewer" }], next_cursor: null },
+          ];
+        if (path === `${project}/factory/settings` && method === "PATCH") {
+          mandate = (body as { mandate: string }).mandate;
+          return [
+            200,
+            {
+              enabled: true,
+              beta_available: true,
+              mandate,
+              stages: { stages: [] },
+              permission_level: level,
+            },
+          ];
+        }
+        return serveLead(method, path);
+      },
+    });
+    const client = renderHome(true);
+    const board = await screen.findByTestId("factory-ticket-board");
+    expect(
+      recorded.filter(({ path }) => path.includes("/identities") || path.includes("/shares")),
+    ).toEqual([]);
+    fireEvent.click(await within(board).findByRole("link", { name: /Fix the login redirect/ }));
+    const draft =
+      level >= LEVEL_EDIT ? await screen.findByRole("textbox", { name: "Comment" }) : undefined;
+    if (draft) fireEvent.change(draft, { target: { value: "Unsent Rules draft" } });
+    fireEvent.click(screen.getByRole("link", { name: "Rules" }));
+    const rules = await screen.findByRole("region", { name: "Rules overview" });
+    const edits = within(rules)
+      .queryAllByRole("button", { name: /^Edit/ })
+      .map((button) => button.textContent);
+    expect(edits).toEqual(
+      level >= LEVEL_MANAGE
+        ? ["Edit mandate", "Edit stages", "Edit team and routing", "Edit access"]
+        : level >= LEVEL_EDIT
+          ? ["Edit stages"]
+          : [],
+    );
+    expect(await within(rules).findByText(mandate)).toBeVisible();
+    expect(within(rules).getByText(/Effective sign-off policy: Not available yet/)).toBeVisible();
+    if (legacy)
+      expect(within(rules).getByText("Work rules are not available on this server.")).toBeVisible();
+    else {
+      expect(within(rules).getByText("Discuss scope first")).toBeVisible();
+      expect(
+        within(rules).getByText(/Non-owner landing profile \(configured\): Not configured/),
+      ).toBeVisible();
+    }
+    await within(rules).findByText(/Router: helper/);
+    fireEvent.click(within(rules).getByRole("button", { name: "Load more roles" }));
+    await within(rules).findByText("Synthetic helper");
+    const identityReads = recorded.filter(({ path }) => path.startsWith(`${project}/identities`));
+    expect(
+      identityReads.every(
+        ({ path }) => new URL(path, "https://example.test").searchParams.get("limit") === "100",
+      ),
+    ).toBe(true);
+    expect(
+      identityReads.filter(
+        ({ path }) => new URL(path, "https://example.test").searchParams.get("after") === "next",
+      ),
+    ).toHaveLength(1);
+    expect(
+      recorded.some(
+        ({ method, path }) =>
+          method !== "GET" && (path.includes("/identities") || path.includes("/factory/settings")),
+      ),
+    ).toBe(false);
+    expect(recorded.some(({ path }) => path.includes("/factory/shares"))).toBe(
+      level >= LEVEL_MANAGE,
+    );
+    if (denial) {
+      refused = true;
+      fireEvent.click(within(rules).getByRole("button", { name: "Edit team and routing" }));
+      const refusedDialog = await screen.findByRole("dialog", { name: "Team" });
+      expect(await within(rules).findByText(/Rules are unavailable/)).toBeVisible();
+      expect(within(rules).queryByText(mandate)).toBeNull();
+      expect(within(rules).queryByText("Synthetic helper")).toBeNull();
+      fireEvent.keyDown(refusedDialog, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+      const count = recorded.length;
+      fireEvent.click(screen.getByRole("link", { name: "Project tools" }));
+      fireEvent.click(screen.getByRole("link", { name: "Overview" }));
+      expect(recorded.length).toBe(count);
+    } else if ("sharesDenial" in row) {
+      sharesRefused = true;
+      await act(() => client.invalidateQueries({ queryKey: factorySharesKey(PROJECT_ID) }));
+      expect(await within(rules).findByText(/Shared access is unavailable/)).toBeVisible();
+      expect(within(rules).queryByText(/viewer@example.test/)).toBeNull();
+      expect(within(rules).getByText(mandate)).toBeVisible();
+    } else if (level >= LEVEL_MANAGE) {
+      fireEvent.click(within(rules).getByRole("button", { name: "Edit mandate" }));
+      const dialog = await screen.findByRole("dialog", { name: "Mandate" });
+      const editor = await within(dialog).findByRole("textbox", { name: "Mandate" });
+      fireEvent.change(editor, { target: { value: "Updated synthetic mandate" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mandate" })).toBeNull());
+      expect(await within(rules).findByText("Updated synthetic mandate")).toBeVisible();
+    }
+    if (draft) expect(draft).toHaveValue("Unsent Rules draft");
+    client.clear();
+  });
 });
