@@ -1,13 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import {
-  factoryKeys,
-  formatMicroUsd,
-  formatUtcDay,
-  getFactoryTicketSpend,
-  writeErrorMessage,
-} from "@/lib/factoryApi";
+import { factoryKeys, formatMicroUsd, formatUtcDay, getFactoryTicketSpend } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { readFactorySettings } from "./useFactoryProject";
 
@@ -53,13 +47,15 @@ export function FactoryTicketSpend({
               <Button variant="ghost" size="xs" className="tabular-nums">
                 {spend.isError || spend.data.micros === null
                   ? "Cost unavailable"
-                  : `≈ ${formatMicroUsd(spend.data.micros)}`}
+                  : `≈ ${formatMicroUsd(spend.data.micros)}${spend.data.partial ? " (partial)" : ""}`}
               </Button>
             </PopoverTrigger>
             <PopoverContent aria-label="Ticket cost details" className="space-y-2 text-xs">
               <h2 className="font-medium">Approximate ticket cost · {DAYS}-day snapshot</h2>
               {spend.isError ? (
-                <p role="status">{writeErrorMessage(spend.error)}</p>
+                <p role="status">
+                  {spend.error instanceof Error ? spend.error.message : "Cost could not be read."}
+                </p>
               ) : (
                 <>
                   <p>

@@ -967,9 +967,14 @@ describe("Factory project home gate", () => {
 });
 
 describe("Factory ticket cost", () => {
-  it.each([1234567, null])(
+  it.each([
+    { micros: 1234567, partial: false, error: false },
+    { micros: 1234567, partial: true, error: false },
+    { micros: null, partial: true, error: false },
+    { micros: null, partial: false, error: true },
+  ])(
     "reads the exact allocation, retains drafts and hides denied cache (%s)",
-    async (micros) => {
+    async ({ micros, partial, error }) => {
       let refuse = false;
       const path = `/v1/projects/${PROJECT_ID}/factory/beta/spend/attribution/tickets/${TICKET_ID}`;
       const recorded = serve({
@@ -980,36 +985,43 @@ describe("Factory ticket cost", () => {
           target === path
             ? refuse
               ? [403, { error: { code: "forbidden", message: "Denied" } }]
-              : [
-                  200,
-                  {
-                    generation: "a".repeat(32),
-                    ticket_id: TICKET_ID,
-                    micros,
-                    first_day: 19977,
-                    last_day: 20006,
-                    as_of: 1728600000,
-                    partial: micros === null,
-                    skipped: micros === null ? 1 : 0,
-                    page_skipped: 0,
-                    approximate: true,
-                    approximation_reasons: ["lossy_spend_collection"],
-                    limitations: "Historical role changes are not reconstructed.",
-                  },
-                ]
+              : error
+                ? [409, { error: { code: "conflict", message: "An Editor can refresh it." } }]
+                : [
+                    200,
+                    {
+                      generation: "a".repeat(32),
+                      ticket_id: TICKET_ID,
+                      micros,
+                      first_day: 19977,
+                      last_day: 20006,
+                      as_of: 1728600000,
+                      partial,
+                      skipped: partial ? 1 : 0,
+                      page_skipped: 0,
+                      approximate: true,
+                      approximation_reasons: ["lossy_spend_collection"],
+                      limitations: "Historical role changes are not reconstructed.",
+                    },
+                  ]
             : undefined,
       });
       const client = renderHome(true);
       const panel = await openTicketCard();
       fireEvent.click(
         await within(panel).findByRole("button", {
-          name: micros === null ? "Cost unavailable" : "≈ $1.23",
+          name: micros === null ? "Cost unavailable" : `≈ $1.23${partial ? " (partial)" : ""}`,
         }),
       );
       const details = await screen.findByRole("dialog", { name: "Ticket cost details" });
-      expect(details).toHaveTextContent("2024-09-11 – 2024-10-10 UTC");
-      expect(details).toHaveTextContent("Root session-day costs allocated by ticket activity");
-      if (micros === null) expect(details).toHaveTextContent("Missing allocation is unknown");
+      if (error) {
+        expect(details).toHaveTextContent("An Editor can refresh it.");
+        expect(details).not.toHaveTextContent("Not saved");
+      } else {
+        expect(details).toHaveTextContent("2024-09-11 – 2024-10-10 UTC");
+        expect(details).toHaveTextContent("Root session-day costs allocated by ticket activity");
+        if (partial) expect(details).toHaveTextContent("Missing allocation is unknown");
+      }
       expect(recorded.filter((r) => r.path.startsWith(path)).map((r) => r.path)).toEqual([
         path + "?days=30",
       ]);
