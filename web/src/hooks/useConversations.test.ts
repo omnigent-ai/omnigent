@@ -18,6 +18,7 @@ import {
   markSessionsDeleting,
   fetchAllArchivedProjectNames,
   fetchProjectSessionIds,
+  findDroppedCreateSession,
   renameConversation,
   useArchiveConversation,
   useArchivedProjectNames,
@@ -3343,6 +3344,61 @@ describe("fetchProjectSessionIds", () => {
       visibility: "all",
       include_archived: "true",
     });
+  });
+});
+
+describe("findDroppedCreateSession", () => {
+  const isOurs = (row: { labels?: Record<string, string> }) => row.labels?.token === "ours";
+
+  it("keeps asking while the server is unreachable, then returns the matching row", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    fetchMock
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(mockResponse({ detail: "Bad gateway" }, { ok: false, status: 502 }))
+      .mockResolvedValueOnce(
+        mockResponse({
+          data: [
+            { id: "conv_other", labels: { token: "theirs" } },
+            { id: "conv_ours", labels: { token: "ours" } },
+          ],
+        }),
+      );
+
+    const found = findDroppedCreateSession(isOurs, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(4_000);
+
+    await expect(found).resolves.toMatchObject({ id: "conv_ours" });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const params = new URL(String(fetchMock.mock.calls[0][0]), "http://localhost").searchParams;
+    expect(Object.fromEntries(params)).toMatchObject({
+      order: "desc",
+      sort_by: "created_at",
+      visibility: "mine",
+    });
+  });
+
+  it("returns null once the server lists no match, or after its last attempt", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ data: [{ id: "conv_other", labels: { token: "theirs" } }] }),
+    );
+    await expect(findDroppedCreateSession(isOurs, new AbortController().signal)).resolves.toBe(
+      null,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    fetchMock.mockReset();
+    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
+    const unreachable = findDroppedCreateSession(isOurs, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await expect(unreachable).resolves.toBe(null);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
   });
 });
 

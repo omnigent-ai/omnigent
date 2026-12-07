@@ -3156,6 +3156,49 @@ async function fetchAllProjectSessions(project: string): Promise<Conversation[]>
   return [...members.values()];
 }
 
+const DROPPED_CREATE_LOOKUP_ATTEMPTS = 6;
+const DROPPED_CREATE_LOOKUP_INTERVAL_MS = 2_000;
+
+/**
+ * Find the caller's newest session matching `match` after its create request
+ * failed in transport, which the server still finishes. Retries while the server
+ * is unreachable; returns `null` once it lists no match or the attempts run out.
+ */
+export async function findDroppedCreateSession(
+  match: (row: Conversation) => boolean,
+  signal: AbortSignal,
+): Promise<Conversation | null> {
+  const params = new URLSearchParams({
+    order: "desc",
+    sort_by: "created_at",
+    limit: "20",
+    visibility: "mine",
+  });
+  for (let attempt = 0; attempt < DROPPED_CREATE_LOOKUP_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, DROPPED_CREATE_LOOKUP_INTERVAL_MS);
+      });
+    }
+    if (signal.aborted) return null;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
+        signal: listDeadlineSignal(signal),
+      });
+      if (res.ok) {
+        // eslint-disable-next-line no-await-in-loop
+        const page = (await res.json()) as ConversationsPage;
+        return page.data.find(match) ?? null;
+      }
+    } catch {
+      // Still unreachable; try again.
+    }
+  }
+  return null;
+}
+
 /**
  * Fetch up to `limit` session ids filed under a project (archived included),
  * server-side via the `?project=` filter. A single page — enough to answer

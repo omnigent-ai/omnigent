@@ -852,7 +852,10 @@ describe("NewChatLandingScreen in the floating panel", () => {
   });
 
   it("tells a space's Create session its create failed, and names no session", async () => {
-    vi.mocked(authenticatedFetch).mockRejectedValueOnce(new Error("offline"));
+    // The server lists no session for the dropped create.
+    vi.mocked(authenticatedFetch)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(Response.json({ data: [], has_more: false }));
     const panel = floatingPanel();
     const outcomes: string[] = [];
     const stopAttempts = onSessionCreationAttempt((attempt, outcome) =>
@@ -1524,7 +1527,10 @@ describe("NewChatLandingScreen create flow", () => {
       createToken: "1234567890abcdef1234567890abcdef",
     });
     removeLocalConversationMock.mockReturnValue(true);
-    vi.mocked(authenticatedFetch).mockRejectedValueOnce(new Error("offline"));
+    // The server lists no session for the dropped create.
+    vi.mocked(authenticatedFetch)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(Response.json({ data: [], has_more: false }));
     try {
       renderLanding();
       await waitForWorkspaceSeed();
@@ -2007,6 +2013,49 @@ describe("NewChatLandingScreen create flow", () => {
       ),
     );
     expect(resolveCreate).toBeTypeOf("function");
+  });
+
+  it("opens the session the server made for a create whose request dropped", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async (_url, init) => {
+      if (init?.method === "POST") throw new TypeError("Failed to fetch");
+      return Response.json({
+        data: [
+          {
+            id: "conv_dropped",
+            parent_session_id: null,
+            labels: { "omnigent.client_create_token": "1234567890abcdef1234567890abcdef" },
+          },
+        ],
+        has_more: false,
+      });
+    });
+    beginLocalConversationMock.mockReturnValue({
+      tempConvId: "temp:1234567890abcdef1234567890abcdef",
+      pendingMsgTempId: "pend_1",
+      createToken: "1234567890abcdef1234567890abcdef",
+    });
+
+    renderLanding();
+    await waitForWorkspaceSeed();
+    typeMessage("inspect the repo");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() =>
+      expect(hydrateLocalConversationMock).toHaveBeenCalledWith(
+        "temp:1234567890abcdef1234567890abcdef",
+        "conv_dropped",
+        "ag_hello",
+        "inspect the repo",
+        [],
+        "pend_1",
+        null,
+        expect.any(Function),
+        expect.any(Function),
+        undefined,
+        false,
+      ),
+    );
+    expect(removeLocalConversationMock).not.toHaveBeenCalled();
   });
 
   it("keeps a managed create on its temp route until the HTTP response succeeds", async () => {
