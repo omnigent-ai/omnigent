@@ -142,6 +142,8 @@ function RequesterFilterChips({
 }) {
   const viewerId = useViewerId();
   const allActive = !needsYou?.active && !needsInput?.active && !stalled?.active;
+  // Clicking the view that's showing goes back to all tickets.
+  const pick = (chip: BoardViewChip) => (chip.active ? onShowAll?.() : chip.onSelect());
   const viewChip = (selected: boolean) =>
     cn(CHIP, selected ? "bg-brand-accent/10 text-foreground ring-brand-accent/35" : CHIP_OFF);
   return (
@@ -165,7 +167,7 @@ function RequesterFilterChips({
           aria-pressed={needsYou.active}
           title="Only tickets waiting on you, or on a group you're in such as the product approvers"
           data-testid="ticket-needs-you-filter"
-          onClick={needsYou.onSelect}
+          onClick={() => pick(needsYou)}
           className={viewChip(needsYou.active)}
         >
           <HandIcon aria-hidden className="size-3.5 text-muted-foreground" />
@@ -178,7 +180,7 @@ function RequesterFilterChips({
           aria-pressed={needsInput.active}
           title="Only tickets waiting on anyone's input"
           data-testid="ticket-needs-input-filter"
-          onClick={needsInput.onSelect}
+          onClick={() => pick(needsInput)}
           className={viewChip(needsInput.active)}
         >
           <span className="text-optical">Needs input ({needsInput.count})</span>
@@ -190,7 +192,7 @@ function RequesterFilterChips({
           aria-pressed={stalled.active}
           title="Only cards no one has worked on for a while"
           data-testid="ticket-stalled-filter"
-          onClick={stalled.onSelect}
+          onClick={() => pick(stalled)}
           className={cn(
             viewChip(stalled.active),
             !stalled.active && "text-foreground ring-amber-500/40 hover:text-foreground",

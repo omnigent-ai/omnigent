@@ -118,14 +118,16 @@ describe("TicketBoardRequesterFilter", () => {
     expect(onSelect).toHaveBeenCalledOnce();
   });
 
-  it("shows Needs you (N) first, apart from Needs input, and presses it when it's the view", () => {
+  it("shows Needs you (N) first, apart from Needs input; pressed as the view, a click leaves it", () => {
     const onSelect = vi.fn();
+    const onShowAll = vi.fn();
     render(
       <TicketBoardRequesterFilter
         mine={false}
         onChange={() => {}}
         needsYou={{ count: 2, active: true, onSelect }}
         needsInput={{ count: 3, active: false, onSelect: () => {} }}
+        onShowAll={onShowAll}
         compact
       />,
     );
@@ -141,6 +143,7 @@ describe("TicketBoardRequesterFilter", () => {
     const chips = screen.getAllByRole("button").map((button) => button.textContent);
     expect(chips.indexOf("Needs you (2)")).toBeLessThan(chips.indexOf("Needs input (3)"));
     fireEvent.click(needsYou);
-    expect(onSelect).toHaveBeenCalledOnce();
+    expect(onShowAll).toHaveBeenCalledOnce();
+    expect(onSelect).not.toHaveBeenCalled();
   });
 });
