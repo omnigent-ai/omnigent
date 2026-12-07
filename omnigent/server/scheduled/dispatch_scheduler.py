@@ -1088,20 +1088,28 @@ class PersistentTaskScheduler:
         return window if math.isfinite(window) and window > 0 else 0
 
     @staticmethod
+    def _staggered(task: ScheduledTask) -> bool:
+        """Whether a task's starts are staggered: only a scheduled automation's are.
+
+        A reminder or session timer was asked for at one moment, and a trigger
+        automation's next check is a poll the scheduler sets itself, so none of
+        them is aligned to a shared minute.
+        """
+        return task.kind == "automation" and not is_trigger_automation(task)
+
+    @staticmethod
     def _stagger_ready_at(
         task: ScheduledTask, *, next_run: int | None, stagger_seconds: float
     ) -> int:
         """When a due occurrence may be claimed: its time plus a deterministic stagger offset.
 
-        Only a scheduled automation is staggered. A reminder or session timer was
-        asked for at one moment, and a trigger automation's next check is a poll
-        the scheduler sets itself, so none of them is aligned to a shared minute.
-        The window is clamped to half the gap to the following occurrence, so a
-        short-interval task is never staggered past its next run. The offset
-        moves only the claim, never the occurrence's recorded time.
+        Only a task ``_staggered`` accepts is delayed. The window is clamped to
+        half the gap to the following occurrence, so a short-interval task is
+        never staggered past its next run. The offset moves only the claim,
+        never the occurrence's recorded time.
         """
         assert task.next_run_at is not None
-        if stagger_seconds <= 0 or task.kind != "automation" or is_trigger_automation(task):
+        if stagger_seconds <= 0 or not PersistentTaskScheduler._staggered(task):
             return task.next_run_at
         window = stagger_seconds
         if next_run is not None:
@@ -1115,13 +1123,16 @@ class PersistentTaskScheduler:
 
         A deferred occurrence stays due for its whole window, so this keeps later
         polls from validating it, checking its ownership and searching its
-        schedule again before it can be claimed.
+        schedule again before it can be claimed. An edit can make the task one
+        that is never staggered without moving its occurrence, so the task as it
+        is read now decides, not the deferral remembered for it.
         """
         deferred = self._stagger_deferred.get((task.workspace_id, task.id))
         return (
             deferred is not None
             and deferred[:2] == (task.next_run_at, stagger_seconds)
             and now < deferred[2]
+            and self._staggered(task)
         )
 
     async def _claim_due(self) -> None:
