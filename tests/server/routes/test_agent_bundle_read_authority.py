@@ -68,6 +68,19 @@ def test_read_only_agent_bundle_is_redacted(
     secret = "SOURCE_PRIVATE_CREDENTIAL_23938"
     bundle = _source_bundle(agent.name, secret)
     artifacts.put(agent.bundle_location, bundle)
+    original_get = artifacts.get
+    reads_off_loop: list[bool] = []
+
+    def record_get(key: str) -> bytes:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            reads_off_loop.append(True)
+        else:
+            reads_off_loop.append(False)
+        return original_get(key)
+
+    monkeypatch.setattr(artifacts, "get", record_get)
     conversation = conversations.create_conversation(agent_id=agent.id)
     permissions.grant("collaborator@example.com", conversation.id, level)
 
@@ -92,6 +105,7 @@ def test_read_only_agent_bundle_is_redacted(
         with TestClient(app, headers={"X-Forwarded-Email": "collaborator@example.com"}) as client:
             response = client.get(f"/v1/sessions/{conversation.id}/agent/contents")
         assert response.status_code == 200, response.text
+        assert reads_off_loop and all(reads_off_loop)
         assert response.headers["cache-control"] == "no-store"
         # The runner takes handler authority from these headers.
         assert json.loads(response.headers["x-omnigent-policy-modules"]) == [

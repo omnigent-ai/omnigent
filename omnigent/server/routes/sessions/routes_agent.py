@@ -306,7 +306,7 @@ def register_agent_routes(
                 "Artifact store not configured",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        bundle_bytes = artifact_store.get(agent.bundle_location)
+        bundle_bytes = await asyncio.to_thread(artifact_store.get, agent.bundle_location)
         if bundle_bytes is None:
             raise OmnigentError(
                 "Agent bundle not found in artifact store",
