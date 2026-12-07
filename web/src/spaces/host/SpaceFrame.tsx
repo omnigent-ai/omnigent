@@ -53,7 +53,7 @@ import {
   spaceNewSessionUrl,
   spaceSessionUrl,
 } from "./spacePages";
-import { createPreviewRpc } from "./previewRpc";
+import { type PreviewRecords, createPreviewRpc } from "./previewRpc";
 import {
   pendingInputTargets,
   retainedItemsBySession,
@@ -321,6 +321,8 @@ export interface SpaceFrameProps {
   onRevisionChanged: () => void;
   /** A template preview: data lives in memory, and actions, navigation and selections are off. */
   preview?: boolean;
+  /** A preview's starting records. Remount the frame (by `key`) to start it with other records. */
+  previewRecords?: PreviewRecords;
   /**
    * The session the space shows beside, in that session's side panel. Its actions and quotes go
    * there; without it they go to the viewer's space session.
@@ -433,12 +435,14 @@ export function SpaceFrame({
   content,
   onRevisionChanged,
   preview = false,
+  previewRecords,
   sessionId,
   onAddComment,
   commentsStacked = false,
 }: SpaceFrameProps) {
   const HostFrame = getOmnigentSpaceFrame();
-  const previewRpc = useMemo(() => createPreviewRpc(), []);
+  // A preview's data is seeded once, when its frame mounts; a new set of records remounts it.
+  const [previewRpc] = useState(() => createPreviewRpc(undefined, previewRecords));
   const colorScheme = useResolvedThemeMode();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const frameWindowRef = useRef<Window | null>(null);

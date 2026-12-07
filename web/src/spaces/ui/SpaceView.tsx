@@ -15,6 +15,7 @@ import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceBuildingState } from "./SpaceBuildingState";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SpaceCommentsButton } from "./SpaceToolbar";
+import { TemplateDraftBanner } from "./TemplateDraftBanner";
 import { spaceErrorMessage, useSpaceNavigate } from "./spaceNavigation";
 import { SPACES_KEY, permissionsKey, spaceContentKey, spaceContentQuery } from "./spaceQueries";
 import { useSpaceComments } from "./useSpaceComments";
@@ -281,6 +282,9 @@ export function SpaceView({
       {/* Below md the panel stacks under the space; from md it sits beside it. */}
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {space.pending_revision_id && (
+            <TemplateDraftBanner space={space} onPublished={onReloadSpace} />
+          )}
           {space.published_revision ? (
             <PublishedSpace
               // A new revision of this space keeps its state; another space, or the viewer's
