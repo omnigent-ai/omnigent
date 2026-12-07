@@ -49,6 +49,10 @@ const LABEL_KEY_MAX_CHARS = 64;
 const LABEL_VALUE_MAX_CHARS = 256;
 /** The picker's value for a ticket with no assignee, which the default role takes. */
 const UNASSIGNED = "__unassigned__";
+const LABEL_ICONS = new Map<string, typeof TagIcon>([
+  [NEEDS_HUMAN_LABEL, HandIcon],
+  [ASSIGNEE_LABEL, UserRoundIcon],
+]);
 
 /** A ticket edit the panel runs, which refreshes the ticket and the board when it lands. */
 export type TicketEditWrite = UseMutationResult<unknown, Error, TicketEdit>;
@@ -133,7 +137,7 @@ export function TicketLabelChips({
   viewerId: string | null;
   compact?: boolean;
 }) {
-  return (
+  const chips = (
     <span className={cn("flex min-w-0 flex-wrap", compact ? "gap-1" : "gap-1.5")}>
       {orderedLabels(labels).map((label) =>
         compact ? (
@@ -144,6 +148,7 @@ export function TicketLabelChips({
       )}
     </span>
   );
+  return compact ? <TooltipProvider delayDuration={0}>{chips}</TooltipProvider> : chips;
 }
 
 /** Compact card labels keep their full text accessible and available on hover. */
@@ -160,38 +165,31 @@ function CompactLabel({
     label.key === NEEDS_HUMAN_LABEL
       ? `${needsChip(ask, viewerId).text}${label.value ? `: ${label.value}` : ""}`
       : `${label.key}${label.value ? `: ${label.value}` : ""}${label.retired ? " (retired)" : ""}`;
-  const Icon =
-    label.key === NEEDS_HUMAN_LABEL
-      ? HandIcon
-      : label.key === ASSIGNEE_LABEL
-        ? UserRoundIcon
-        : TagIcon;
+  const Icon = LABEL_ICONS.get(label.key) ?? TagIcon;
   return (
-    <TooltipProvider delayDuration={0}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span
-            role="img"
-            aria-label={text}
-            className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md bg-muted/60 text-muted-foreground pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1"
-          >
-            <Icon aria-hidden className="size-3.5 shrink-0" />
-            <span className="sr-only pointer-coarse:not-sr-only pointer-coarse:min-w-0 pointer-coarse:text-xs pointer-coarse:break-words">
-              {text}
-            </span>
-          </span>
-        </TooltipTrigger>
-        <TooltipContent
-          className="max-w-72 whitespace-pre-wrap wrap-anywhere"
-          onPointerDown={(event) => event.stopPropagation()}
-          onMouseDown={(event) => event.stopPropagation()}
-          onTouchStart={(event) => event.stopPropagation()}
-          onClick={(event) => event.stopPropagation()}
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span
+          role="img"
+          aria-label={text}
+          className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md bg-muted/60 text-muted-foreground pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1"
         >
-          {text}
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+          <Icon aria-hidden className="size-3.5 shrink-0" />
+          <span className="sr-only pointer-coarse:not-sr-only pointer-coarse:min-w-0 pointer-coarse:text-xs pointer-coarse:break-words">
+            {text}
+          </span>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent
+        className="max-w-72 whitespace-pre-wrap wrap-anywhere"
+        onPointerDown={(event) => event.stopPropagation()}
+        onMouseDown={(event) => event.stopPropagation()}
+        onTouchStart={(event) => event.stopPropagation()}
+        onClick={(event) => event.stopPropagation()}
+      >
+        {text}
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
