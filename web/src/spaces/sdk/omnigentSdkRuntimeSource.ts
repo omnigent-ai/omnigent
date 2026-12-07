@@ -62,6 +62,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var client = null;
   var disposed = false;
   var pending = new Map();
+  // Whether the viewer's decision on letting the space see their sessions is open. Session calls
+  // made meanwhile, and those already waiting, have no deadline until it is made.
+  var consentHeld = false;
   var watches = new Set();
   // Viewer-wide action watches; a request queued from this page wakes each one.
   var actionWakers = new Set();
@@ -183,6 +186,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     if (data.kind === 'event' && data.event === 'agent.starting' && typeof data.starting === 'boolean') {
       setAgentStarting(data.starting);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'sessions.consent' && typeof data.pending === 'boolean') {
+      holdSessionDeadlines(data.pending);
       return;
     }
     if (data.kind === 'event' && data.event === 'ui.theme' && data.theme && typeof data.theme === 'object') {
@@ -450,7 +457,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return new Promise(function (resolve, reject) {
       var timer = null;
       var onAbort = null;
+      var sessionCall = method.indexOf('sessions.v1.') === 0;
       var entry = {
+        method: method,
+        sessionCall: sessionCall,
         mutating: mutating,
         operationId: operationId,
         resolve: resolve,
@@ -458,9 +468,17 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         settle: function () {
           pending.delete(id);
           clearTimeout(timer);
+          timer = null;
           if (onAbort && options.signal) {
             options.signal.removeEventListener('abort', onAbort);
           }
+        },
+        hold: function () {
+          clearTimeout(timer);
+          timer = null;
+        },
+        release: function () {
+          if (timer === null && pending.has(id)) arm();
         },
       };
       function abandon(code, text) {
@@ -473,9 +491,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var outcome = mutating ? MAY_HAVE_APPLIED : '';
         reject(new OmnigentError(code, text + outcome, !mutating && code === 'DEADLINE_EXCEEDED', operationId));
       }
-      timer = setTimeout(function () {
-        abandon('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadlineMs + ' ms.');
-      }, deadlineMs);
+      function arm() {
+        timer = setTimeout(function () {
+          abandon('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadlineMs + ' ms.');
+        }, deadlineMs);
+      }
+      // A session call waits for the viewer's decision with no deadline, as the host's own does.
+      if (!(sessionCall && consentHeld)) arm();
       if (options.signal) {
         onAbort = function () {
           abandon('CANCELLED', 'The call was cancelled.');
@@ -490,6 +512,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var code = error && error.name === 'DataCloneError' ? 'INVALID_ARGUMENT' : 'UNAVAILABLE';
         reject(new OmnigentError(code, 'The request could not be sent to Omnigent', !mutating && code === 'UNAVAILABLE', operationId));
       }
+    });
+  }
+
+  // The viewer's decision on letting the space see their sessions opened or closed.
+  function holdSessionDeadlines(held) {
+    consentHeld = held;
+    pending.forEach(function (entry) {
+      if (!entry.sessionCall) return;
+      if (held) entry.hold();
+      else entry.release();
     });
   }
 

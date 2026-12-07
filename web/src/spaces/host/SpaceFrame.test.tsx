@@ -812,9 +812,59 @@ describe("SpaceFrame", () => {
           error: { code: "PERMISSION_DENIED" },
         }),
       );
-      list("r2");
-      await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: false }));
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("asks again on the next call after the viewer does not allow it", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const { list, responseFor } = connectWithSessions();
+
+      list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+      await waitFor(() => expect(responseFor("r1")).toMatchObject({ ok: false }));
+
+      // Only Allow is remembered for the page load: the next call asks, and Allow then lists.
+      list("r2");
+      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: true }));
+    });
+
+    it("treats Escape as not now: the call is refused, and the next call asks again", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const { list, responseFor } = connectWithSessions();
+
+      list("r1");
+      await screen.findByText("Let this space see your sessions?");
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      await waitFor(() =>
+        expect(responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
+
+      list("r2");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: true }));
     });
   });
 
@@ -1274,7 +1324,7 @@ describe("SpaceFrame", () => {
       ]);
     });
 
-    it("opens nothing for a call that ran out of time while the viewer decided to allow it", async () => {
+    it("keeps a call waiting with no deadline while the viewer decides, then answers it", async () => {
       const { frame, call, responseFor } = connectWithPendingInput({
         local: { sess_1: 1 },
         server: { sess_1: 1 },
@@ -1287,7 +1337,7 @@ describe("SpaceFrame", () => {
         100,
       );
       const allowButton = await screen.findByRole("button", { name: "Allow" });
-      // The call's deadline (as short as the protocol allows here) passes before Allow.
+      // Longer than the call's deadline (as short as the protocol allows here): the dialog holds it.
       await act(async () => {
         await new Promise((resolve) => {
           setTimeout(resolve, 250);
@@ -1295,10 +1345,8 @@ describe("SpaceFrame", () => {
       });
 
       fireEvent.click(allowButton);
-      await waitFor(() =>
-        expect(responseFor("s1")).toMatchObject({ ok: false, error: { code: "CANCELLED" } }),
-      );
-      expect(screen.queryByTestId("space-pending-input-popover")).toBeNull();
+      await waitFor(() => expect(responseFor("s1")).toMatchObject({ ok: true }));
+      expect(await screen.findByTestId("space-pending-input-popover")).toBeVisible();
     });
 
     it("answers a second read at once when the kinds already loaded", async () => {

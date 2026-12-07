@@ -457,6 +457,7 @@ export function SpaceFrame({
   // The viewer's answer to letting this mount read their sessions, asked once per page load.
   const [sessionsAccess, setSessionsAccess] = useState<PendingConfirmation | null>(null);
   const sessionsAccessRef = useRef<Promise<boolean> | null>(null);
+  const declineSessionsAccessRef = useRef<HTMLButtonElement>(null);
   // New automation the space opened, for the viewer to review and save.
   const [automationDraft, setAutomationDraft] = useState<SpaceAutomationDraft | null>(null);
   const [closedReason, setClosedReason] = useState<"protocol_violations" | "navigated" | null>(
@@ -657,10 +658,13 @@ export function SpaceFrame({
   }, []);
 
   // A space that can read sessions and write shared data could copy what it learns about the
-  // viewer's sessions where its author can read them, so the viewer decides first.
+  // viewer's sessions where its author can read them, so the viewer decides first. Only Allow
+  // lasts for the page load; a refusal is asked again by the next call.
   const askSessionsAccess = useCallback(() => {
     sessionsAccessRef.current ??= new Promise<boolean>((resolve) => {
       setSessionsAccess({ resolve });
+      // The calls waiting on this decision keep their deadlines paused until it is made.
+      bridgeRef.current?.setConsentPending(true);
     });
     return sessionsAccessRef.current;
   }, []);
@@ -844,9 +848,19 @@ export function SpaceFrame({
       ? undefined
       : pendingInputTargets(serverPendingRows, retainedItems).get(shownPendingInput.sessionId);
 
+  // Focus goes to the dialog's first button on every open: Radix focuses only when it mounts, and a
+  // reopen during the close animation reuses the mounted dialog.
+  useEffect(() => {
+    if (sessionsAccess !== null) declineSessionsAccessRef.current?.focus();
+  }, [sessionsAccess]);
+
   const settleSessionsAccess = useCallback(
     (allowed: boolean) => {
-      if (!allowed) reportFrameError("consent_declined", "sessions_read");
+      if (!allowed) {
+        reportFrameError("consent_declined", "sessions_read");
+        sessionsAccessRef.current = null;
+      }
+      bridgeRef.current?.setConsentPending(false);
       setSessionsAccess((pending) => {
         pending?.resolve(allowed);
         return null;
@@ -1223,6 +1237,7 @@ export function SpaceFrame({
           </DialogHeader>
           <DialogFooter>
             <Button
+              ref={declineSessionsAccessRef}
               variant="outline"
               componentId="spaces.sessions_access.decline"
               onClick={() => settleSessionsAccess(false)}
