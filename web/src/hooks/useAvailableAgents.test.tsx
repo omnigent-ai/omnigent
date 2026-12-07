@@ -2389,6 +2389,30 @@ describe("useAvailableAgents without waiting for the session list", () => {
     await waitFor(() => expect(result.current.pinnedAgentStatus).toEqual({ ag_upload: "absent" }));
   });
 
+  it("keeps an owned agent found by id whose name a packaged agent hides", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}), {
+      [BUILTINS_URL]: mockResponse({
+        data: [{ id: "ag_polly", name: "polly", harness: "claude-sdk", builtin: true }],
+        has_more: false,
+        suppressed_agent_names: ["one-off"],
+      }),
+      [USER_AGENTS_URL]: mockResponse({ data: [], has_more: false }),
+      [AGENT_URL]: mockResponse({
+        id: "ag_upload",
+        name: "one-off",
+        harness: "claude-sdk",
+        user_owned: true,
+      }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => expect(result.current.data?.map((a) => a.id)).toContain("ag_upload"));
+    expect(result.current.pinnedAgentStatus).toEqual({ ag_upload: "found" });
+  });
+
   it("keeps the caller's ownership of an agent found only by id", async () => {
     routeWithSessionList(() => new Promise<Response>(() => {}), {
       [AGENT_URL]: mockResponse({

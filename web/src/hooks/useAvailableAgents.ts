@@ -823,7 +823,8 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
   const pinnedLookupAgents = useMemo(
     () =>
       pinnedLookups.flatMap(({ agent }) =>
-        agent !== null && !(catalog?.suppressedNames.has(agentRootName(agent.name)) ?? false)
+        agent !== null &&
+        (agent.mine === true || !(catalog?.suppressedNames.has(agentRootName(agent.name)) ?? false))
           ? [agent]
           : [],
       ),
