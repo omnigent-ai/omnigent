@@ -274,7 +274,21 @@ def run_sweep(
             _sweep_claims(run, store, state, monotonic)
         # Older servers saved queue_after and queue_complete here. They no longer
         # affect completion: only the project and claim walks have work left to do.
-        completed = state.get("claims_complete") is True and not run.stopped
+        while (
+            state.get("claims_complete") is True
+            and state.get("attention_complete") is not True
+            and not run.out_of_time()
+        ):
+            started = monotonic()
+            result = store.sweep_attention_cursors(state.get("attention_after"))
+            run.deleted += result.deleted
+            state["attention_after"] = result.cursor
+            if result.cursor is None:
+                state["attention_complete"] = True
+            if run.slow(started) or run.renew(state) is None or result.cursor is None:
+                break
+            sleep(pacing.pause_seconds)
+        completed = state.get("attention_complete") is True and not run.stopped
     finally:
         run.finish(completed=completed)
     return run.deleted

@@ -496,12 +496,10 @@ export function InboxPage() {
     if (markingFactory || !factoryAttention.enabled) return;
     setMarkingFactory(true);
     try {
-      const delay = Math.max(0, (factoryRemaining?.retryAt ?? 0) - Date.now());
-      if (delay)
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, delay);
-        });
-      const result = await factoryAttention.acknowledgeMany(targets);
+      const result = await factoryAttention.acknowledgeMany(
+        targets,
+        factoryRemaining?.retryAt ?? 0,
+      );
       for (const item of targets) {
         if (
           !result.remaining.some(

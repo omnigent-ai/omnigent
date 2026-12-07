@@ -1470,7 +1470,13 @@ class FactoryRuntime:
         def build() -> SqlAlchemyBetaFactoryStore:
             from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 
-            return SqlAlchemyBetaFactoryStore(self._storage_location, gate=self.beta_open)
+            return SqlAlchemyBetaFactoryStore(
+                self._storage_location,
+                gate=self.beta_open,
+                read_sessions=self._sessions.get_conversations
+                if self._sessions is not None
+                else None,
+            )
 
         return self._store("beta", build)
 

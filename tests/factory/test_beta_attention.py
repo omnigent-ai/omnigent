@@ -44,6 +44,73 @@ def test_repeated_turn_end_keeps_timestamp_and_expiry(
     assert changed.payload["pending"] is True
     assert not store.clear_attention("alice", "session", "message1")
     assert store.get_doc(_scope(store, "alice"), "attention", "session") == changed
+    # Concurrent callbacks must not lose new input or replay consumed input after eviction.
+    key = "raced:" + "a" * 32
+
+    def progress(boundary: int) -> dict[str, int | str | None]:
+        return {
+            "v": 1,
+            "completed": boundary,
+            "target": boundary,
+            "before": None,
+            "status": "completed",
+            "queued_target": boundary,
+            "queued_status": "completed",
+        }
+
+    assert store.put_attention(
+        project,
+        "alice",
+        "raced",
+        "old",
+        "completed",
+        before_position=10,
+        scan=(key, None, progress(10), 1),
+    )
+    assert store.put_attention(
+        project,
+        "alice",
+        "raced",
+        "latest",
+        "completed",
+        before_position=20,
+        scan=(key, None, progress(20), 11),
+    )
+    assert store.clear_attention("alice", "raced", "latest")
+    assert store.delete_doc(_scope(store, "alice"), "attention", "raced")
+    assert not store.put_attention(
+        project,
+        "alice",
+        "raced",
+        "old",
+        "completed",
+        before_position=10,
+        scan=(key, None, progress(10), 1),
+    )
+    assert store.get_doc(_scope(store, "alice"), "attention", "raced") is None
+    assert store.get_doc(project, "attention_cursor", key).payload["completed"] == 20
+    base = progress(100)
+    assert not store.put_attention(
+        project,
+        "alice",
+        "ranged",
+        None,
+        "completed",
+        scan=("ranged:" + "a" * 32, None, base, None),
+    )
+    first = {**progress(100), "target": 3000, "before": 2000, "queued_target": 3000}
+    second = {**progress(100), "target": 2500, "before": 1500, "queued_target": 2500}
+    for saved in (first, second):
+        store.put_attention(
+            project,
+            "alice",
+            "ranged",
+            None,
+            "completed",
+            scan=("ranged:" + "a" * 32, base, saved, None),
+        )
+    merged = store.get_doc(project, "attention_cursor", "ranged:" + "a" * 32).payload
+    assert (merged["completed"], merged["target"], merged["before"]) == (100, 3000, 1500)
 
 
 def test_cap_evicts_oldest_across_projects_but_not_other_users(

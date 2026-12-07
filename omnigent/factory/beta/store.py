@@ -719,6 +719,7 @@ class SqlAlchemyBetaFactoryStore:
         *,
         gate: Callable[[str], bool],
         clock: Callable[[], float] = time.time,
+        read_sessions: Callable[[list[str]], Mapping[str, Any]] | None = None,
     ) -> None:
         self._engine = create_small_pool_engine(
             storage_location, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
@@ -734,6 +735,7 @@ class SqlAlchemyBetaFactoryStore:
         self._gate = gate
         self._clock = clock
         self._limits = _PodLimits(clock)
+        self._read_sessions = read_sessions
 
     def close(self) -> None:
         """Close the beta pool's connections."""
@@ -872,10 +874,11 @@ class SqlAlchemyBetaFactoryStore:
         project_id: str,
         owner_id: str | None,
         session_id: str,
-        message_id: str,
+        message_id: str | None,
         status: str,
         *,
         before_position: int | None = None,
+        scan: tuple[str, dict[str, Any] | None, dict[str, Any], int | None] | None = None,
     ) -> bool:
         """Record the latest user turn once, evicting the oldest session at the user cap."""
         project = _project(project_id)
@@ -892,21 +895,94 @@ class SqlAlchemyBetaFactoryStore:
                 and boundary >= before_position
             )
 
-        scope = self.get_user_scope(owner_id)
+        scope = self.get_user_scope(owner_id) if message_id is not None else None
         if scope is not None:
             previous = self.get_doc(scope, "attention", session_id)
-            if already_recorded(previous):
+            if scan is None and already_recorded(previous):
                 return False
-        scope = self.ensure_user_scope(owner_id)
-        if scope is None:
-            return False
-        spec = _doc_kind("attention", scope)
+        if message_id is not None:
+            scope = self.ensure_user_scope(owner_id)
+            if scope is None:
+                return False
+        spec = DOC_KINDS["attention"]
         key = _key(spec, session_id)
         workspace, now = current_workspace_id(), int(self._clock())
         table = SqlBetaFactoryDoc
 
         def write(session: Session) -> bool:
             require_active_account(session, owner_id)
+            notify = True
+            if scan is not None:
+                cursor_key, expected, progress, input_position = scan
+                cursor_spec = _doc_kind("attention_cursor", project)
+                raw_cursor_key = _key(cursor_spec, cursor_key)
+                self._lock_kind(session, workspace, project, cursor_spec, now)
+                current = _locked_payload(
+                    session, _doc_pk(workspace, project, cursor_spec.code, raw_cursor_key)
+                )
+                if expected is not None and current is None:
+                    return False
+                consumed = current.get("completed", 0) if current else 0
+                notify = input_position is not None and input_position > consumed
+                if current is not None:
+                    if current.get("v") != 1 or type(consumed) is not int:
+                        raise BetaStoreError("Unreadable attention scan cursor")
+                    states = [current, progress]
+                    completed = max(state["completed"] for state in states)
+                    queued = max(
+                        states, key=lambda state: state.get("queued_target", state["target"])
+                    )
+                    queued_target = queued.get("queued_target", queued["target"])
+                    queued_status = queued.get("queued_status", queued["status"])
+                    pending = [
+                        state
+                        for state in states
+                        if state["completed"] == completed
+                        and state["before"] is not None
+                        and state["target"] > completed
+                    ]
+                    if len(pending) == 2 and max(state["before"] for state in pending) <= min(
+                        state["target"] for state in pending
+                    ):
+                        active = max(pending, key=lambda state: state["target"])
+                        target, before, cursor_status = (
+                            active["target"],
+                            min(state["before"] for state in pending),
+                            active["status"],
+                        )
+                    elif pending:
+                        active = min(pending, key=lambda state: (state["target"], state["before"]))
+                        target, before, cursor_status = (
+                            active["target"],
+                            active["before"],
+                            active["status"],
+                        )
+                    else:
+                        target, cursor_status = queued_target, queued_status
+                        before = target if target > completed else None
+                    progress = {
+                        "v": 1,
+                        "completed": completed,
+                        "target": target,
+                        "before": before,
+                        "status": cursor_status,
+                        "queued_target": queued_target,
+                        "queued_status": queued_status,
+                    }
+                self._take_write(workspace, project, "attention_cursor", cursor_spec)
+                self._upsert(
+                    session,
+                    workspace,
+                    project,
+                    cursor_spec,
+                    raw_cursor_key,
+                    now,
+                    progress,
+                    exists=current is not None,
+                )
+            if message_id is None or (scan is not None and not notify):
+                return False
+            assert scope is not None
             self._lock_kind(session, workspace, scope, spec, now)
             row = session.execute(
                 select(*_DOC_COLUMNS)
@@ -2594,6 +2670,75 @@ class SqlAlchemyBetaFactoryStore:
         if table_index >= len(tables):
             return missing, None
         return missing, [table_index, *(cursor or ())]
+
+    def sweep_attention_cursors(self, after: list[Any] | None = None) -> PurgeBatch:
+        """Prune deleted sessions' cursors while walking a bounded page of document keys."""
+        if self._read_sessions is None:
+            return PurgeBatch(0, 0)
+        from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
+
+        docs = SqlBetaFactoryDoc
+        columns = (docs.workspace_id, docs.project_id, docs.kind, docs.doc_key)
+        statement = select(*columns).order_by(*columns).limit(DELETE_BATCH + 1)
+        if after is not None:
+            if (
+                len(after) != 4
+                or type(after[0]) is not int
+                or type(after[2]) is not int
+                or not isinstance(after[1], str)
+                or not isinstance(after[3], str)
+            ):
+                raise BetaStoreError("Malformed attention cleanup cursor")
+            saved = (after[0], _project(after[1]), after[2], bytes.fromhex(after[3]))
+            statement = statement.where(keyset_after(self._engine.dialect.name, columns, saved))
+        with self._session("scan_attention_cursors") as session:
+            rows = list(session.execute(statement))
+        page = rows[:DELETE_BATCH]
+        spec = DOC_KINDS["attention_cursor"]
+        candidates = [row for row in page if row.kind == spec.code]
+        deleted = 0
+        for workspace in sorted({row.workspace_id for row in candidates}):
+            try:
+                with background_scope(workspace):
+                    selected = [row for row in candidates if row.workspace_id == workspace]
+                    ids = list({row.doc_key.decode().split(":", 1)[0] for row in selected})
+                    existing = self._read_sessions(ids)
+                    missing = [
+                        row
+                        for row in selected
+                        if row.doc_key.decode().split(":", 1)[0] not in existing
+                    ]
+
+                    def write(
+                        session: Session, missing: list[Any] = missing, workspace: int = workspace
+                    ) -> int:
+                        removed = 0
+                        for row in missing:
+                            pk = _doc_pk(workspace, row.project_id, spec.code, row.doc_key)
+                            if (
+                                session.execute(
+                                    select(docs.doc_key).where(*pk).with_for_update()
+                                ).first()
+                                is None
+                            ):
+                                continue
+                            session.execute(delete(docs).where(*pk))
+                            self._count(
+                                session, workspace, row.project_id, spec, -1, int(self._clock())
+                            )
+                            removed += 1
+                        return removed
+
+                    if missing:
+                        deleted += self._write("delete_attention_cursors", write)
+            except BackgroundScopeUnavailableError:
+                _logger.warning("Background principal unavailable in workspace %d", workspace)
+        cursor = (
+            [page[-1].workspace_id, page[-1].project_id, page[-1].kind, page[-1].doc_key.hex()]
+            if len(rows) > DELETE_BATCH
+            else None
+        )
+        return PurgeBatch(deleted, len(page), cursor)
 
     def next_claim_workspace(
         self, claim_kind: str, after: int | None = None

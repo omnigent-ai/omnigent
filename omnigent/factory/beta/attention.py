@@ -1,6 +1,6 @@
 """Per-user inbox attention, refreshed once for each session's latest user message."""
 
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, cast
 
 from omnigent.entities import MessageData
 
@@ -18,18 +18,69 @@ def turn_end(runtime: "FactoryRuntime", event: "SessionTurnEnd") -> None:
     sessions = runtime.conversation_store
     if sessions is None:
         return
-    after = None
-    # The hook reads at most ten pages. If it finds no user message in them,
-    # the next turn end tries again.
-    for _ in range(10):
+    import hashlib
+
+    from omnigent.factory.beta.store import BetaStoreError
+
+    beta = runtime.beta
+    owner = hashlib.sha256(
+        b"local" if event.owner_id is None else b"user:" + event.owner_id.encode()
+    ).hexdigest()[:32]
+    key = f"{event.conversation.id}:{owner}"
+    saved = beta.get_doc(project_id, "attention_cursor", key)
+    previous = saved.payload if saved is not None else None
+    if previous is not None and (
+        previous.get("v") != 1
+        or type(previous.get("completed")) is not int
+        or type(previous.get("target")) is not int
+        or (previous.get("before") is not None and type(previous["before"]) is not int)
+        or not isinstance(previous.get("status"), str)
+        or type(previous.get("queued_target", previous["target"])) is not int
+        or not isinstance(previous.get("queued_status", previous["status"]), str)
+    ):
+        raise BetaStoreError("Unreadable attention scan cursor")
+    completed = cast(int, previous["completed"]) if previous else 0
+    boundary = event.conversation.next_position
+    budget = 10
+    if boundary is None:
+        latest = sessions.list_items(event.conversation.id, type="message", order="desc", limit=1)
+        budget -= 1
+        boundary = (
+            sessions.transcript_boundary_after_item(event.conversation.id, latest.data[0].id)
+            if latest.data
+            else 0
+        )
+    if boundary is None:
+        return
+    queued_target = cast(int, previous.get("queued_target", previous["target"])) if previous else 0
+    queued_status = (
+        cast(str, previous.get("queued_status", previous["status"])) if previous else event.status
+    )
+    if boundary >= queued_target:
+        queued_target, queued_status = boundary, event.status
+    if previous and previous["before"] is not None:
+        target, before, status = (
+            cast(int, previous["target"]),
+            cast(int, previous["before"]),
+            cast(str, previous["status"]),
+        )
+    else:
+        if queued_target <= completed:
+            return
+        target, before, status = queued_target, queued_target, queued_status
+    message_id = input_position = message_boundary = None
+    message_status = status
+    finished = False
+    # Each callback shares one budget across its continuation and any newer boundary.
+    while budget:
         page = sessions.list_items(
             event.conversation.id,
             type="message",
             order="desc",
             limit=100,
-            after=after,
-            before_position=event.conversation.next_position,
+            before_position=before,
         )
+        budget -= 1
         for item in page.data:
             if (
                 isinstance(item.data, MessageData)
@@ -37,18 +88,50 @@ def turn_end(runtime: "FactoryRuntime", event: "SessionTurnEnd") -> None:
                 and item.data.origin is None
                 and (not item.data.is_meta or item.data.user_authored)
             ):
-                runtime.beta.put_attention(
-                    project_id,
-                    event.owner_id,
-                    event.conversation.id,
-                    item.id,
-                    event.status,
-                    before_position=event.conversation.next_position,
+                position = sessions.transcript_boundary_after_item(event.conversation.id, item.id)
+                if position is None:
+                    raise BetaStoreError("Attention input disappeared during its scan")
+                if position > completed:
+                    message_id, input_position, message_boundary = item.id, position, target
+                    message_status = status
+                finished = True
+                break
+        if not finished:
+            if not page.has_more or not page.data:
+                finished = True
+            else:
+                position = sessions.transcript_boundary_after_item(
+                    event.conversation.id, page.data[-1].id
                 )
-                return
-        if not page.has_more or not page.data:
-            return
-        after = page.data[-1].id
+                if position is None:
+                    raise BetaStoreError("Attention scan boundary disappeared")
+                before = position - 1
+                finished = before <= completed
+        if finished:
+            completed = target
+            if queued_target > target:
+                target, before, status = queued_target, queued_target, queued_status
+                finished = False
+            else:
+                break
+    progress = {
+        "v": 1,
+        "completed": completed,
+        "target": target,
+        "before": None if finished else before,
+        "status": status,
+        "queued_target": queued_target,
+        "queued_status": queued_status,
+    }
+    beta.put_attention(
+        project_id,
+        event.owner_id,
+        event.conversation.id,
+        message_id,
+        message_status,
+        before_position=message_boundary,
+        scan=(key, previous, progress, input_position),
+    )
 
 
 def add_routes(router, gate) -> None:

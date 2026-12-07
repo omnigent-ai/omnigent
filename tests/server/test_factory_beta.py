@@ -347,9 +347,11 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
         app.state.factory.close()
 
 
-@pytest.mark.parametrize("mode", ["normal", "automatic", "off", "loop"])
+@pytest.mark.parametrize("mode", ["normal", "automatic", "off", "loop", "long"])
 @pytest.mark.asyncio
-async def test_attention_turns_and_viewed_messages(make: Any, db_uri: str, mode: str) -> None:
+async def test_attention_turns_and_viewed_messages(
+    make: Any, db_uri: str, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Real turn delivery and compare-and-clear must not resurrect a read turn or clear a newer one.
     from omnigent.db.utils import get_or_create_engine
     from omnigent.entities import MessageData, NewConversationItem
@@ -382,6 +384,23 @@ async def test_attention_turns_and_viewed_messages(make: Any, db_uri: str, mode:
             ),
         ],
     )
+    if mode == "long":
+        # A persisted turn can exceed the per-callback transcript budget.
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="r1",
+                    data=MessageData(
+                        role="assistant",
+                        agent="test-agent",
+                        content=[{"type": "output_text", "text": "More work"}],
+                    ),
+                )
+                for _ in range(1000)
+            ],
+        )
     app.state.factory.start_beta_hooks()
     conversation = store.get_conversation(session_id)
     with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
@@ -399,11 +418,49 @@ async def test_attention_turns_and_viewed_messages(make: Any, db_uri: str, mode:
         assert response.json()["data"] == []
         assert app.state.factory.beta.get_user_scope(None) is None
         return
+    expected_message = items[0].id
+    if mode == "long":
+        assert (
+            sum(
+                "FROM conversation_items" in sql
+                and "ORDER BY conversation_items.position DESC" in sql
+                for sql in statements
+            )
+            <= 11  # Ten collector pages plus the existing terminal-event snapshot read.
+        )
+        assert response.json()["data"] == []
+        [queued] = store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="newer-human",
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "A newer human turn"}]
+                    ),
+                )
+            ],
+        )
+        expected_message = queued.id
+        session_hooks.notify_turn_end(store.get_conversation(session_id), None, "failed")
+        assert session_hooks.flush_session_hooks()
+        response = await client.get("/v1/factory/attention?limit=1")
     [entry] = response.json()["data"]
-    assert entry["session_id"] == session_id and entry["message_id"] == items[0].id
+    assert entry["session_id"] == session_id and entry["message_id"] == expected_message
     path = f"/v1/factory/attention/{session_id}/clear"
-    assert (await client.post(path, json={"message_id": items[0].id})).json() == {"cleared": True}
+    assert (await client.post(path, json={"message_id": expected_message})).json() == {
+        "cleared": True
+    }
     if mode == "loop":
+        from dataclasses import replace
+
+        from omnigent.factory.beta.kinds import DOC_KINDS
+
+        beta = app.state.factory.beta
+        monkeypatch.setitem(DOC_KINDS, "attention", replace(DOC_KINDS["attention"], cap=1))
+        assert beta.put_attention(_project, None, "e" * 32, "other", "completed")
+        scope = beta.get_user_scope(None)
+        assert scope is not None and beta.get_doc(scope, "attention", session_id) is None
         # A non-meta loop is marked user-authored by persistence, but no human sent it.
         store.append(
             session_id,
@@ -431,7 +488,8 @@ async def test_attention_turns_and_viewed_messages(make: Any, db_uri: str, mode:
         )
         session_hooks.notify_turn_end(store.get_conversation(session_id), None, "completed")
         assert session_hooks.flush_session_hooks()
-        assert (await client.get("/v1/factory/attention")).json()["data"] == []
+        loop_response = await client.get("/v1/factory/attention")
+        assert loop_response.json().get("data") == [], loop_response.text
     session_hooks.notify_turn_end(conversation, None, "completed")
     assert session_hooks.flush_session_hooks()
     assert (await client.get("/v1/factory/attention")).json()["data"] == []
@@ -471,6 +529,35 @@ async def test_attention_turns_and_viewed_messages(make: Any, db_uri: str, mode:
     )
     assert result.status_code == 200, result.text
     assert result.json()["cleared"] == [{"session_id": session_id, "message_id": new.id}]
+    if mode == "loop":
+        now = beta.now()
+        monkeypatch.setattr(beta, "_clock", lambda: now + 31 * 86400)
+        beta.purge_steps()[0]()
+        assert beta.get_doc(scope, "attention", session_id) is None
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="later-loop",
+                    data=MessageData(
+                        role="user",
+                        origin="loop",
+                        content=[{"type": "input_text", "text": "Tick"}],
+                    ),
+                )
+            ],
+        )
+        session_hooks.notify_turn_end(store.get_conversation(session_id), None, "completed")
+        assert session_hooks.flush_session_hooks()
+        assert (await client.get("/v1/factory/attention")).json()["data"] == []
+        cursors = beta.list_docs(_project, "attention_cursor").items
+        assert len(cursors) == 1 and cursors[0].key.startswith(session_id + ":")
+        await store.delete_conversation(session_id)
+        from omnigent.factory.beta.workers import run_sweep
+
+        run_sweep(beta, holder="attention-session-cleanup")
+        assert beta.list_docs(_project, "attention_cursor").items == []
 
 
 @pytest.mark.parametrize(
