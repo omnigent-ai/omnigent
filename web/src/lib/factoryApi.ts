@@ -787,6 +787,8 @@ export interface ProjectIdentity {
 export interface IdentityPage extends Page<ProjectIdentity> {
   router_identity_id: string | null;
   reviewer_identity_id?: string | null;
+  /** Ordered reviewers; older servers expose only `reviewer_identity_id`. */
+  reviewer_identity_ids?: string[];
 }
 
 /** A change to an identity; `session_overrides` replaces the whole overlay. */
@@ -925,6 +927,17 @@ export function setFactoryReviewer(
   identityId: string | null,
 ): Promise<{ identity_id: string | null }> {
   return send(projectPath(projectId, "/factory/reviewer"), "PUT", { identity_id: identityId });
+}
+
+/** The server permits at most five reviewers, with review-stage work sent to the first. */
+export const FACTORY_REVIEWERS_MAX = 5;
+
+/** Only the owner, in person, may choose the ordered reviewers; an empty list means owner only. */
+export function setFactoryReviewers(
+  projectId: string,
+  identityIds: readonly string[],
+): Promise<{ identity_id: string | null; identity_ids: string[] }> {
+  return send(projectPath(projectId, "/factory/reviewer"), "PUT", { identity_ids: identityIds });
 }
 
 /** Most labels a ticket holds; the server refuses more. */

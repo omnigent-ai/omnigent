@@ -98,6 +98,7 @@ function serve({
   optedIn = true,
   level = OWNER,
   identities = [LEAD, REVIEWER, DESIGNER],
+  reviewerIds: initialReviewerIds,
   override,
   projectConfig = {},
 }: {
@@ -106,6 +107,7 @@ function serve({
   optedIn?: boolean;
   level?: number;
   identities?: unknown[];
+  reviewerIds?: string[];
   override?: (
     method: string,
     path: string,
@@ -113,12 +115,16 @@ function serve({
   ) => Reply | undefined | Promise<Reply | undefined>;
 }): Recorded[] {
   const recorded: Recorded[] = [];
+  let reviewerIds = initialReviewerIds;
   let storedIdentities = identities;
   let enabled = optedIn;
   let routerId =
     (identities as { id: string; router?: boolean }[]).find((role) => role.router)?.id ?? null;
   let reviewerId =
-    (identities as { id: string; reviewer?: boolean }[]).find((role) => role.reviewer)?.id ?? null;
+    reviewerIds !== undefined
+      ? (reviewerIds[0] ?? null)
+      : ((identities as { id: string; reviewer?: boolean }[]).find((role) => role.reviewer)?.id ??
+        null);
   const settings = {
     project_id: PROJECT_ID,
     enabled: true,
@@ -156,13 +162,24 @@ function serve({
     if (path === `${PROJECT}/factory/router` || path === `${PROJECT}/factory/reviewer`) {
       const selected = (body as { identity_id: string | null }).identity_id;
       if (path.endsWith("/router")) routerId = selected ?? "orchestrator";
-      else reviewerId = selected;
+      else {
+        if (reviewerIds !== undefined) {
+          reviewerIds = (body as { identity_ids: string[] }).identity_ids;
+          reviewerId = reviewerIds[0] ?? null;
+        } else reviewerId = selected;
+      }
       storedIdentities = (storedIdentities as { id: string }[]).map((role) => ({
         ...role,
         router: role.id === routerId,
-        reviewer: role.id === reviewerId,
+        reviewer: reviewerIds?.includes(role.id) ?? role.id === reviewerId,
       }));
-      return [200, { identity_id: path.endsWith("/router") ? routerId : reviewerId }];
+      return [
+        200,
+        {
+          identity_id: path.endsWith("/router") ? routerId : reviewerId,
+          ...(reviewerIds !== undefined && { identity_ids: reviewerIds }),
+        },
+      ];
     }
     if (path === `${PROJECT}/factory/settings` && method === "PATCH") {
       return [200, { ...settings, ...(body as object) }];
@@ -182,6 +199,7 @@ function serve({
           ...list(storedIdentities),
           router_identity_id: routerId,
           reviewer_identity_id: reviewerId,
+          ...(reviewerIds !== undefined && { reviewer_identity_ids: reviewerIds }),
         },
       ];
     }
@@ -1393,10 +1411,11 @@ describe("the Factory Team", () => {
     "keeps a successful %s visible when the following refresh fails",
     async (action) => {
       let changed = false;
-      serve({
+      const recorded = serve({
         owned: true,
         identities: [
           LEAD,
+          REVIEWER,
           {
             ...DESIGNER,
             agent_id: null,
@@ -1404,6 +1423,7 @@ describe("the Factory Team", () => {
             retired: action === "restore" ? { retired_at: 1, reason: "Paused" } : null,
           },
         ],
+        reviewerIds: action === "delete" ? [DESIGNER_ID, "orchestrator"] : undefined,
         override: (method, path) => {
           if (method === "POST" || method === "DELETE") changed = true;
           return changed && method === "GET" && path === `${PROJECT}/identities`
@@ -1434,6 +1454,16 @@ describe("the Factory Team", () => {
           }),
         ).toBeNull();
         expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toBeInTheDocument();
+        const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
+        expect(within(reviewers).getAllByRole("listitem")).toHaveLength(1);
+        expect(within(reviewers).getByText("Lead (first)")).toBeInTheDocument();
+        fireEvent.change(within(reviewers).getByRole("combobox"), {
+          target: { value: REVIEWER_ID },
+        });
+        await waitFor(() => expect(within(reviewers).getAllByRole("listitem")).toHaveLength(2));
+        expect(JSON.parse(writes(recorded).at(-1)!.body!)).toEqual({
+          identity_ids: ["orchestrator", REVIEWER_ID],
+        });
       } else if (action === "retire") {
         expect(within(dialog).getByText("Retired: Paused")).toBeInTheDocument();
         await waitFor(() =>
@@ -1625,7 +1655,6 @@ describe("Factory routing and opt-in", () => {
                 next_cursor: null,
                 router_identity_id: "orchestrator",
                 reviewer_identity_id: REVIEWER_ID,
-                reviewer_identity_ids: [REVIEWER_ID, DESIGNER_ID],
               },
             ];
           }
@@ -1664,6 +1693,167 @@ describe("Factory routing and opt-in", () => {
       ).toBeGreaterThan(1);
     },
   );
+
+  // Guard ordered replacement payloads and the committed cache when a refresh fails.
+  it.each([false, true])(
+    "preserves all reviewers when adding and removing (refresh fails: %s)",
+    async (failRefresh) => {
+      let written = false;
+      const recorded = serve({
+        owned: true,
+        identities: [LEAD, DESIGNER, REVIEWER],
+        reviewerIds: [REVIEWER_ID, DESIGNER_ID],
+        override: (method, path) => {
+          if (method === "PUT") written = true;
+          return failRefresh && written && method === "GET" && path === `${PROJECT}/identities`
+            ? [503, { error: { message: "Team unavailable" } }]
+            : undefined;
+        },
+      });
+      renderHome();
+      const dialog = await openTeam();
+      const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
+      expect(
+        within(reviewers)
+          .getAllByRole("listitem")
+          .map((item) => item.textContent),
+      ).toEqual(["Reviewer (first)Remove", "DesignerRemove"]);
+      fireEvent.change(within(reviewers).getByRole("combobox", { name: "Add reviewer" }), {
+        target: { value: "orchestrator" },
+      });
+      await waitFor(() => expect(within(reviewers).getAllByRole("listitem")).toHaveLength(3));
+      expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+        identity_ids: [REVIEWER_ID, DESIGNER_ID, "orchestrator"],
+      });
+      await waitFor(() =>
+        expect(
+          within(reviewers).getByRole("button", { name: "Remove reviewer Designer" }),
+        ).not.toBeDisabled(),
+      );
+      fireEvent.click(within(reviewers).getByRole("button", { name: "Remove reviewer Designer" }));
+      await waitFor(() => expect(within(reviewers).getAllByRole("listitem")).toHaveLength(2));
+      expect(JSON.parse(writes(recorded)[1].body!)).toEqual({
+        identity_ids: [REVIEWER_ID, "orchestrator"],
+      });
+      pick(dialog, "Lead");
+      expect(
+        within(dialog).getByText("Reviewer", { selector: '[data-slot="badge"]' }),
+      ).toBeInTheDocument();
+    },
+  );
+
+  // Shared managers must see every reviewer without gaining the owner's write authority.
+  it.each([VIEWER, EDITOR, MANAGER])(
+    "keeps multiple reviewers read-only at shared level %s",
+    async (level) => {
+      const recorded = serve({ owned: false, level, reviewerIds: [REVIEWER_ID, DESIGNER_ID] });
+      renderHome();
+      const dialog = await openTeam();
+      const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
+      expect(within(reviewers).getAllByRole("listitem")).toHaveLength(2);
+      expect(within(reviewers).getByRole("combobox")).toBeDisabled();
+      for (const button of within(reviewers).getAllByRole("button")) expect(button).toBeDisabled();
+      fireEvent.change(within(reviewers).getByRole("combobox"), {
+        target: { value: "orchestrator" },
+      });
+      expect(writes(recorded)).toEqual([]);
+    },
+  );
+
+  // The server permits agent-created first reviewers, but only person-created extras.
+  it("keeps selections on a pending or rejected write and filters eligible extras", async () => {
+    let rejectWrite: ((reply: Reply) => void) | undefined;
+    const agentRole = identity({
+      id: "agent-role",
+      name: "Agent role",
+      created_by_session_id: "conv_creator",
+    });
+    const retiredRole = identity({
+      id: "retired-role",
+      name: "Retired role",
+      retired: { retired_at: 1, reason: "Paused" },
+    });
+    const recorded = serve({
+      owned: true,
+      identities: [LEAD, REVIEWER, DESIGNER, agentRole, retiredRole],
+      reviewerIds: [REVIEWER_ID],
+      override: (method, path) =>
+        method === "PUT" && path.endsWith("/reviewer")
+          ? new Promise<Reply>((resolve) => {
+              rejectWrite = resolve;
+            })
+          : undefined,
+    });
+    renderHome();
+    const dialog = await openTeam();
+    const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
+    expect(within(reviewers).queryByRole("option", { name: "Agent role" })).not.toBeInTheDocument();
+    expect(
+      within(reviewers).queryByRole("option", { name: "Retired role" }),
+    ).not.toBeInTheDocument();
+    fireEvent.change(within(reviewers).getByRole("combobox"), { target: { value: DESIGNER_ID } });
+    await waitFor(() => expect(within(reviewers).getByRole("combobox")).toBeDisabled());
+    expect(within(reviewers).getAllByRole("listitem")).toHaveLength(1);
+    await act(async () =>
+      rejectWrite!([400, { error: { message: "Reviewer is no longer eligible" } }]),
+    );
+    await waitFor(() =>
+      expect(within(reviewers).getByRole("alert")).toHaveTextContent(
+        "Reviewer is no longer eligible",
+      ),
+    );
+    expect(within(reviewers).getByRole("combobox")).not.toBeDisabled();
+    expect(within(reviewers).getAllByRole("listitem")).toHaveLength(1);
+    expect(writes(recorded)).toHaveLength(1);
+  });
+
+  // Match the server cap while retaining removal and the explicit owner-only empty list.
+  it.each([
+    { count: 1, ids: [REVIEWER_ID] },
+    { count: 5, ids: [REVIEWER_ID, DESIGNER_ID, "orchestrator", "extra-a", "extra-b"] },
+  ])("allows removal with $count reviewers selected", async ({ ids: initialIds }) => {
+    const extras = ["extra-a", "extra-b", "extra-c"].map((id) => identity({ id, name: id }));
+    const recorded = serve({
+      owned: true,
+      identities: [LEAD, REVIEWER, DESIGNER, ...extras],
+      reviewerIds: initialIds,
+    });
+    renderHome();
+    const dialog = await openTeam();
+    const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
+    if (initialIds.length === 5) expect(within(reviewers).getByRole("combobox")).toBeDisabled();
+    fireEvent.click(within(reviewers).getByRole("button", { name: "Remove reviewer Reviewer" }));
+    await waitFor(() =>
+      expect(
+        within(reviewers).queryByRole("button", { name: "Remove reviewer Reviewer" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({ identity_ids: initialIds.slice(1) });
+    if (initialIds.length === 1)
+      expect(within(reviewers).getByText("Project owner only")).toBeInTheDocument();
+    await waitFor(() => expect(within(reviewers).getByRole("combobox")).not.toBeDisabled());
+  });
+
+  // Agent-created roles are eligible as the first reviewer, unlike additional reviewers.
+  it("offers an agent-created role as the first reviewer", async () => {
+    const recorded = serve({
+      owned: true,
+      identities: [
+        LEAD,
+        identity({ id: REVIEWER_ID, name: "Agent role", created_by_session_id: "conv_creator" }),
+      ],
+      reviewerIds: [],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
+    expect(within(reviewers).getByRole("option", { name: "Agent role" })).toBeInTheDocument();
+    fireEvent.change(within(reviewers).getByRole("combobox"), { target: { value: REVIEWER_ID } });
+    await waitFor(() =>
+      expect(within(reviewers).getByText("Agent role (first)")).toBeInTheDocument(),
+    );
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({ identity_ids: [REVIEWER_ID] });
+  });
 
   it("restores a retired role for a Manager", async () => {
     const recorded = serve({
