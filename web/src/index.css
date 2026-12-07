@@ -1722,6 +1722,23 @@ html[data-electron-mac] .breadcrumb-folder {
   *:focus-visible {
     @apply outline-2 outline-offset-2 outline-ring;
   }
+  /* Preflight gives buttons the default arrow, so every enabled control shows a pointer
+   * here. A control's own cursor utility still wins over this base layer. */
+  :is(
+    button,
+    select,
+    summary,
+    [role="button"],
+    [role="tab"],
+    [role^="menuitem"],
+    [role="option"],
+    [role="switch"],
+    [role="checkbox"],
+    [role="radio"],
+    input:is([type="checkbox"], [type="radio"], [type="file"], [type="submit"], [type="button"])
+  ):not(:disabled, [aria-disabled="true"], [data-disabled=""], [data-disabled="true"]) {
+    cursor: pointer;
+  }
   body {
     @apply bg-background text-foreground;
   }
