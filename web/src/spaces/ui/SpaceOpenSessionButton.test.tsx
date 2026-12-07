@@ -1,11 +1,25 @@
 import { type ReactElement, type ReactNode, useState } from "react";
-import { act, fireEvent, render as renderUi, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render as renderUi,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
 import { markConversationUnread } from "@/hooks/useUnseenConversations";
+import * as sessionsApi from "@/lib/sessionsApi";
+
+vi.mock("@/lib/sessionsApi", async (importActual) => ({
+  ...(await importActual<typeof sessionsApi>()),
+  getSession: vi.fn(),
+  approve: vi.fn(),
+}));
 
 import {
   requestSpaceCreateSessionMenu,
@@ -143,7 +157,9 @@ function hoverOpen(button: HTMLElement) {
 describe("SpaceOpenSessionButton", () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    queryClient = new QueryClient();
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.mocked(sessionsApi.getSession).mockReset();
+    vi.mocked(sessionsApi.approve).mockReset();
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -529,6 +545,91 @@ describe("SpaceOpenSessionButton", () => {
     it("shows a session New session just created as starting", () => {
       renderButton({ sessionId: null, starting: true });
       expect(badge()).toHaveAttribute("data-state", "starting");
+    });
+
+    it("opens a dropdown with the session's waiting options when Needs response is clicked, and submits the answer", async () => {
+      vi.useRealTimers();
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        id: "conv_wait",
+        pendingElicitations: [
+          {
+            elicitation_id: "eli_q1",
+            params: {
+              message: "Pick an output format",
+              mode: "form",
+              requested_schema: { type: "object", properties: {} },
+              ask_user_question: {
+                questions: [
+                  {
+                    question: "Which format should we export?",
+                    header: "Format",
+                    multiSelect: false,
+                    options: [
+                      { label: "Parquet", description: "Columnar file" },
+                      { label: "CSV", description: "Plain text" },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      } as never);
+      vi.mocked(sessionsApi.approve).mockResolvedValue(undefined as never);
+      listSession({ id: "conv_wait", status: "running", pending_elicitations_count: 1 });
+      renderButton({ sessionId: "conv_wait" });
+
+      const trigger = badge()!;
+      expect(trigger.tagName).toBe("BUTTON");
+      // Does not fetch session prompts until the viewer clicks the chip.
+      expect(sessionsApi.getSession).not.toHaveBeenCalled();
+
+      fireEvent.click(trigger);
+      const popover = await screen.findByTestId("space-needs-response-popover");
+      expect(
+        await within(popover).findByText("Which format should we export?"),
+      ).toBeInTheDocument();
+      expect(sessionsApi.getSession).toHaveBeenCalledWith("conv_wait");
+
+      fireEvent.click(within(popover).getByRole("radio", { name: /Parquet/i }));
+      fireEvent.click(within(popover).getByRole("button", { name: "Submit" }));
+      await waitFor(() =>
+        expect(sessionsApi.approve).toHaveBeenCalledWith(
+          "conv_wait",
+          "eli_q1",
+          expect.objectContaining({
+            action: "accept",
+            content: { "Which format should we export?": "Parquet" },
+          }),
+        ),
+      );
+    });
+
+    it("offers Open session in the dropdown for a terminal-only prompt", async () => {
+      vi.useRealTimers();
+      const onOpenSession = vi.fn();
+      listSession({
+        id: "conv_term",
+        status: "running",
+        pending_elicitations_count: 0,
+        blocked_on: "terminal_prompt",
+      });
+      renderButton({ sessionId: "conv_term", onOpenSession });
+
+      const trigger = badge()!;
+      expect(trigger.tagName).toBe("BUTTON");
+      fireEvent.click(trigger);
+
+      const popover = await screen.findByTestId("space-needs-response-popover");
+      const openBtn = within(popover).getByRole("button", { name: "Open session" });
+      fireEvent.click(openBtn);
+      expect(onOpenSession).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps non-awaiting status badges non-interactive", () => {
+      listSession({ id: "conv_run", status: "running" });
+      renderButton({ sessionId: "conv_run" });
+      expect(badge()?.tagName).toBe("SPAN");
     });
   });
 
