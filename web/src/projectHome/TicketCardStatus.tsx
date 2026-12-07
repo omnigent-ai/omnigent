@@ -335,7 +335,13 @@ function MarkPopover({ ticket, mark }: { ticket: ProjectTicket; mark: CardMark }
             return;
           }
           // Focus on the mark already fires no focus event, so there's nothing to skip.
-          if (document.activeElement !== trigger.current) skipFocusOpen.current = true;
+          if (document.activeElement === trigger.current) return;
+          skipFocusOpen.current = true;
+          // The mark gets focus right after this; a right or middle click elsewhere skips that,
+          // and the next Tab onto the mark must still open it.
+          queueMicrotask(() => {
+            skipFocusOpen.current = false;
+          });
         }}
       >
         {/* The shared popover doesn't pass a ref through, so the panel's body holds it. */}

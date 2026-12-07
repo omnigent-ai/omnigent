@@ -239,6 +239,26 @@ describe("stalled cards", () => {
     expect(elsewhere).toHaveFocus();
   });
 
+  // Radix hands no focus back after a right or middle click outside; nothing in the diff shows that.
+  it("open on the next focus after a right click elsewhere closed the panel", async () => {
+    renderStatus(ticket);
+    const mark = screen.getByTestId("ticket-stalled");
+    fireEvent.focus(mark);
+    const wake = await screen.findByRole("button", { name: "Wake the Lead" });
+    fireEvent.click(mark);
+    expect(wake).toHaveFocus();
+    const settle = () =>
+      new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    await settle();
+    fireEvent.pointerDown(document.body, { button: 2 });
+    await settle();
+    expect(screen.queryByTestId("ticket-status-popover")).toBeNull();
+    fireEvent.focus(mark);
+    expect(await screen.findByTestId("ticket-status-popover")).toBeInTheDocument();
+  });
+
   it("flag a wait that ran too long, count it as stuck and offer Wake", async () => {
     const threeDaysAgo = NOW_MS / 1000 - 3 * 24 * 3600;
     const long = {
