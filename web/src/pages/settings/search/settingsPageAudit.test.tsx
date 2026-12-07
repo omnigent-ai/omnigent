@@ -417,7 +417,7 @@ const GENERAL_WEB_HIDES = {
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
-  "open-pull-request-links-in-sidebar": PULL_REQUESTS_V2_OFF,
+  "pull-request-open-destination": PULL_REQUESTS_V2_OFF,
 };
 const TITLES_LOADED = "0 / 500 characters";
 const TITLES_SAVED = "16 / 500 characters";
@@ -707,9 +707,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     },
     ready: [TITLES_LOADED],
     hides: Object.fromEntries(
-      Object.entries(GENERAL_WEB_HIDES).filter(
-        ([id]) => id !== "open-pull-request-links-in-sidebar",
-      ),
+      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "pull-request-open-destination"),
     ),
     states: { "session-title-instructions": ["loaded"] },
   },

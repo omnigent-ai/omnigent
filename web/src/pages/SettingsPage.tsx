@@ -42,7 +42,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { paneCornersSetting } from "@/shell/settingsCommands";
+import { paneCornersSetting, pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
 import { usePaneCorners } from "@/shell/useFloatingPanes";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
@@ -116,7 +116,7 @@ import {
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
-  OPEN_PULL_REQUEST_LINKS_IN_SIDEBAR_ENTRY,
+  PULL_REQUEST_OPEN_DESTINATION_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
@@ -419,12 +419,8 @@ import {
   writeOpenInDesktopApp,
 } from "@/lib/desktopAppHandoff";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
-import {
-  readOpenLinksInApp,
-  readOpenPullRequestLinksInSidebar,
-  writeOpenLinksInApp,
-  writeOpenPullRequestLinksInSidebar,
-} from "@/lib/linkOpenPreferences";
+import { readOpenLinksInApp, writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
+import { usePullRequestOpenDestinationState } from "@/lib/pullRequestOpenDestination";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
 import { cn } from "@/lib/utils";
 import {
@@ -2091,28 +2087,43 @@ function OpenLinksInAppControl() {
   );
 }
 
-/** Plain clicks on a chat's PR links show them in its sidebar; on by default. */
-function OpenPullRequestLinksInSidebarControl() {
-  const [enabled, setEnabled] = useState(readOpenPullRequestLinksInSidebar);
-  const toggle = useCallback((next: boolean) => {
-    setEnabled(next);
-    writeOpenPullRequestLinksInSidebar(next);
-  }, []);
-
+/** Where a click on a chat's pull request link opens it; the same setting as ⌘K's row. */
+function PullRequestOpenDestinationControl() {
+  const setting = pullRequestOpenDestinationSetting(usePullRequestOpenDestinationState());
+  const current = setting.choices.find((choice) => choice.value === setting.current);
   return (
     <SettingsItem
-      entry={OPEN_PULL_REQUEST_LINKS_IN_SIDEBAR_ENTRY}
-      className="flex items-start justify-between gap-6"
+      entry={PULL_REQUEST_OPEN_DESTINATION_ENTRY}
+      className="flex items-center justify-between gap-4"
     >
-      <SettingsEntryLabel entry={OPEN_PULL_REQUEST_LINKS_IN_SIDEBAR_ENTRY} className="flex-1" />
-      <Switch
-        {...settingsControlProps(OPEN_PULL_REQUEST_LINKS_IN_SIDEBAR_ENTRY)}
-        checked={enabled}
-        onCheckedChange={toggle}
-        data-testid="open-pull-request-links-in-sidebar-toggle"
-        className="mt-0.5 shrink-0"
-        componentId="settings.general.open_pull_request_links_in_sidebar"
-      />
+      <SettingsEntryLabel entry={PULL_REQUEST_OPEN_DESTINATION_ENTRY} className="flex-1" />
+      <SettingsOwner entry={PULL_REQUEST_OPEN_DESTINATION_ENTRY}>
+        <Select
+          value={setting.current}
+          onValueChange={(next) => void setting.choose(next)}
+          componentId="settings.general.pull_request_open_destination"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(PULL_REQUEST_OPEN_DESTINATION_ENTRY)}
+            data-testid="pull-request-open-destination-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{current?.label}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(PULL_REQUEST_OPEN_DESTINATION_ENTRY)}>
+            {setting.choices.map((choice) => (
+              <SelectItem
+                key={choice.value}
+                value={choice.value}
+                data-testid={`pull-request-open-destination-${choice.value}`}
+              >
+                {choice.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
     </SettingsItem>
   );
 }
@@ -2371,7 +2382,7 @@ function GeneralSection() {
         {(supportsBrowser() || pullRequestsV2) && (
           <SettingsGroup title="Links" testId="settings-group-links">
             {supportsBrowser() && <OpenLinksInAppControl />}
-            {pullRequestsV2 && <OpenPullRequestLinksInSidebarControl />}
+            {pullRequestsV2 && <PullRequestOpenDestinationControl />}
           </SettingsGroup>
         )}
         {desktopAppHandoffSupported() && (

@@ -14,6 +14,8 @@ const host = vi.hoisted(() => ({
   pullRequestsV2: true,
   serves: true,
   behaviorReads: 0,
+  // What Automatic gives, as the server's `pull_request_open_in_omnigent` policy would.
+  automatic: "omnigent" as "omnigent" | "github",
   lookups: [] as { session: string; url: string; answer: (data: unknown) => void }[],
 }));
 
@@ -36,6 +38,10 @@ vi.mock("@/lib/hostPullRequestReads", () => ({
       host.lookups.push({ session, url, answer: resolve });
     }),
 }));
+vi.mock("@/lib/pullRequestOpenDestination", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  usePullRequestOpenPolicy: () => host.automatic,
+}));
 vi.mock("@/shell/pullRequestLinks/chatPullRequestLinkBehavior", async (importOriginal) => {
   const actual = await importOriginal<typeof LinkBehaviorModule>();
   return {
@@ -55,7 +61,12 @@ import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 
-import { cardCommand } from "../pullRequestLinks/chatPullRequestLinkBehavior";
+import { PULL_REQUEST_OPEN_DESTINATION_STORAGE_KEY } from "@/lib/pullRequestOpenDestination";
+
+import {
+  chatPullRequestOpening,
+  openPullRequestOnPlainClick,
+} from "../pullRequestLinks/chatPullRequestLinkBehavior";
 import { ChatPullRequestReferenceScope } from "./ChatPullRequestReferenceScope";
 
 const PR_URL = "https://github.com/acme/app/pull/12";
@@ -124,7 +135,13 @@ async function answer(data: unknown) {
 
 beforeEach(() => {
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  Object.assign(host, { pullRequestsV2: true, serves: true, behaviorReads: 0, lookups: [] });
+  Object.assign(host, {
+    pullRequestsV2: true,
+    serves: true,
+    behaviorReads: 0,
+    automatic: "omnigent",
+    lookups: [],
+  });
 });
 
 afterEach(async () => {
@@ -153,10 +170,8 @@ describe("a chat PR link's hover card", () => {
     const card = await screen.findByTestId("pull-request-reference-card");
     expect(within(card).getByText("Teach the parser to strip input")).toBeInTheDocument();
     expect(within(card).getByLabelText("Pull request status: Open")).toBeInTheDocument();
-    // Without pull request tabs in this chat's sidebar, the card opens the PR on GitHub.
-    expect(within(card).getByTestId("pull-request-reference-open-on-provider")).toHaveTextContent(
-      "Open on GitHub",
-    );
+    // Without pull request tabs in this chat's sidebar, a click already opens it on GitHub.
+    expect(within(card).queryByRole("button")).toBeNull();
   });
 
   it("keeps the chat's PR menu on the link, before and after its status arrives", async () => {
@@ -327,7 +342,6 @@ describe("a chat PR link's hover card", () => {
 });
 
 describe("a plain click on a chat PR link", () => {
-  const SIDEBAR_SETTING = "omnigent:open-pull-request-links-in-sidebar";
   let showPullRequests: ReturnType<typeof vi.fn>;
   /** The chat's viewer, whose sidebar shows each PR in its own tab unless `tabs` is false. */
   const tabsViewer = (tabs = true) => ({ ...viewer, showPullRequests, showsPullRequestTabs: tabs });
@@ -338,41 +352,64 @@ describe("a plain click on a chat PR link", () => {
     });
     return event;
   };
+  const shownInSidebar = () =>
+    expect(showPullRequests).toHaveBeenCalledWith(
+      { kind: "pull", url: PR_URL },
+      { classic: "stay" },
+    );
 
   beforeEach(() => {
     showPullRequests = vi.fn();
-    window.localStorage.removeItem(SIDEBAR_SETTING);
+    window.localStorage.removeItem(PULL_REQUEST_OPEN_DESTINATION_STORAGE_KEY);
     // Where a click falls back to outside a desktop shell.
     vi.spyOn(window, "open").mockReturnValue(null);
   });
   afterEach(() => {
-    window.localStorage.removeItem(SIDEBAR_SETTING);
+    window.localStorage.removeItem(PULL_REQUEST_OPEN_DESTINATION_STORAGE_KEY);
     vi.restoreAllMocks();
   });
 
-  it("shows the PR in the chat's sidebar, before and after its status arrives", async () => {
-    const { unmount } = renderChat({ chatText: true, chatViewer: tabsViewer() });
-    const plain = click(screen.getByRole("link", { name: /the fix/ }));
-    expect(plain.defaultPrevented).toBe(true);
-    expect(showPullRequests).toHaveBeenLastCalledWith(
-      { kind: "pull", url: PR_URL },
-      { classic: "stay" },
-    );
+  it("opens it in the chat's sidebar on Automatic, before and after its status arrives", async () => {
+    renderChat({ chatText: true, chatViewer: tabsViewer() });
+    const link = screen.getByRole("link", { name: /the fix/ });
+    expect(link).toHaveAttribute("title", `Opens in the workspace sidebar · ${PR_URL}`);
+    expect(click(link).defaultPrevented).toBe(true);
+    shownInSidebar();
     await answer(FOUND);
     const withStatus = click(await screen.findByRole("link", { name: /the fix, Open/ }));
     expect(withStatus.defaultPrevented).toBe(true);
     expect(showPullRequests).toHaveBeenCalledTimes(2);
     expect(window.open).not.toHaveBeenCalled();
-    unmount();
+  });
+
+  it("offers GitHub in the card when a click opens the sidebar, and the sidebar when it doesn't", async () => {
+    const user = userEvent.setup();
+    renderChat({ chatText: true, chatViewer: tabsViewer() });
+    await answer(FOUND);
+    await user.tab();
+    const card = await screen.findByTestId("pull-request-reference-card");
+    expect(within(card).getByTestId("pull-request-reference-open-on-provider")).toHaveTextContent(
+      "Open on GitHub",
+    );
+    cleanup();
+    window.localStorage.setItem(PULL_REQUEST_OPEN_DESTINATION_STORAGE_KEY, "github");
+    renderChat({ chatText: true, chatViewer: tabsViewer() });
+    await user.tab();
+    const githubCard = await screen.findByTestId("pull-request-reference-card");
+    await user.click(within(githubCard).getByTestId("pull-request-reference-open-in-sidebar"));
+    shownInSidebar();
+  });
+
+  it("opens it in the sidebar from tool output and plans too", () => {
+    renderChat({ chatText: false, chatViewer: tabsViewer() });
+    click(screen.getByRole("link", { name: /the fix/ }));
+    shownInSidebar();
   });
 
   it("shows a side chat's PR in the sidebar of the chat on screen", () => {
     renderChat({ sideChat: "conv_side", chatText: true, chatViewer: tabsViewer() });
     click(screen.getByRole("link", { name: /the fix/ }));
-    expect(showPullRequests).toHaveBeenCalledWith(
-      { kind: "pull", url: PR_URL },
-      { classic: "stay" },
-    );
+    shownInSidebar();
   });
 
   it.each([
@@ -380,35 +417,39 @@ describe("a plain click on a chat PR link", () => {
     ["⌘", { metaKey: true }],
     ["Ctrl", { ctrlKey: true }],
     ["Alt", { altKey: true }],
-  ])("keeps a %s+click the link's own click", (_key, modifiers) => {
+    ["middle", { button: 1 }],
+  ])("keeps a %s click the link's own click", (_key, init) => {
     renderChat({ chatText: true, chatViewer: tabsViewer() });
-    click(screen.getByRole("link", { name: /the fix/ }), modifiers);
-    expect(showPullRequests).not.toHaveBeenCalled();
-  });
-
-  it("keeps a middle click the link's own", () => {
-    renderChat({ chatText: true, chatViewer: tabsViewer() });
-    click(screen.getByRole("link", { name: /the fix/ }), { button: 1 });
+    click(screen.getByRole("link", { name: /the fix/ }), init);
     expect(showPullRequests).not.toHaveBeenCalled();
   });
 
   it.each([
-    ["with the setting off", { setting: "false", tabs: true, chatText: true }],
-    ["where the sidebar shows no PR tabs", { setting: null, tabs: false, chatText: true }],
-    [
-      "in text that isn't the chat's own, as tool output",
-      { setting: null, tabs: true, chatText: false },
-    ],
-  ])("opens the link as before %s", (_case, { setting, tabs, chatText }) => {
-    if (setting !== null) window.localStorage.setItem(SIDEBAR_SETTING, setting);
-    renderChat({ chatText, chatViewer: tabsViewer(tabs) });
-    click(screen.getByRole("link", { name: /the fix/ }));
+    ["GitHub is chosen", { stored: "github", automatic: "omnigent", tabs: true }],
+    ["Automatic gives GitHub", { stored: null, automatic: "github", tabs: true }],
+    ["the sidebar shows no PR tabs", { stored: "omnigent", automatic: "omnigent", tabs: false }],
+  ] as const)("opens the link on its host when %s", (_case, { stored, automatic, tabs }) => {
+    if (stored !== null)
+      window.localStorage.setItem(PULL_REQUEST_OPEN_DESTINATION_STORAGE_KEY, stored);
+    host.automatic = automatic;
+    renderChat({ chatText: true, chatViewer: tabsViewer(tabs) });
+    const link = screen.getByRole("link", { name: /the fix/ });
+    expect(link).toHaveAttribute("title", PR_URL);
+    click(link);
     expect(showPullRequests).not.toHaveBeenCalled();
     expect(window.open).toHaveBeenCalled();
   });
+
+  it("opens it in the sidebar when Omnigent is chosen, whatever Automatic gives", () => {
+    window.localStorage.setItem(PULL_REQUEST_OPEN_DESTINATION_STORAGE_KEY, "omnigent");
+    host.automatic = "github";
+    renderChat({ chatText: true, chatViewer: tabsViewer() });
+    click(screen.getByRole("link", { name: /the fix/ }));
+    shownInSidebar();
+  });
 });
 
-describe("cardCommand", () => {
+describe("chatPullRequestOpening", () => {
   const pullRequest = {
     provider: "github" as const,
     host: "github.com",
@@ -416,9 +457,86 @@ describe("cardCommand", () => {
     number: 12,
     url: PR_URL,
   };
+  const opening = (workspaceTab: boolean, intent: "automatic" | "omnigent" | "github") =>
+    chatPullRequestOpening(pullRequest, { workspaceTab, intent, automatic: "omnigent" });
 
-  it("opens the PR in the sidebar where the chat shows PR tabs, else on its host", () => {
-    expect(cardCommand(pullRequest, true)?.id).toBe("open-in-workspace");
-    expect(cardCommand(pullRequest, false)?.id).toBe("open-on-provider");
+  it("opens where chosen, and the card offers the other place where it can open", () => {
+    expect(opening(true, "automatic")).toMatchObject({
+      destination: "omnigent",
+      click: { id: "open-in-workspace" },
+      card: { id: "open-on-provider" },
+    });
+    expect(opening(true, "github")).toMatchObject({
+      destination: "github",
+      click: { id: "open-on-provider" },
+      card: { id: "open-in-workspace" },
+    });
+  });
+
+  it("opens on its host without PR tabs, and the card then offers nothing", () => {
+    expect(opening(false, "omnigent")).toMatchObject({
+      destination: "github",
+      click: { id: "open-on-provider" },
+      card: null,
+    });
+  });
+
+  it("keeps the page the link names when it opens on its host", () => {
+    const files = `${PR_URL}/files`;
+    const result = chatPullRequestOpening(pullRequest, {
+      workspaceTab: true,
+      intent: "github",
+      automatic: "omnigent",
+      linkHref: files,
+    });
+    expect(result?.click.href).toBe(files);
+  });
+});
+
+describe("openPullRequestOnPlainClick", () => {
+  /** A plain left click, which records whether its default was prevented. */
+  const plainClick = () => {
+    const event = {
+      defaultPrevented: false,
+      button: 0,
+      shiftKey: false,
+      altKey: false,
+      metaKey: false,
+      ctrlKey: false,
+      preventDefault: vi.fn(() => {
+        event.defaultPrevented = true;
+      }),
+    };
+    return event;
+  };
+  let click: ReturnType<typeof plainClick>;
+  const pageCommand = (href: string) =>
+    ({ id: "open-on-provider", href, availability: { available: true } }) as never;
+
+  beforeEach(() => {
+    click = plainClick();
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("leaves the link's own click alone when the destination is the link's page", () => {
+    const openInWorkspace = vi.fn();
+    openPullRequestOnPlainClick(click, pageCommand(`${PR_URL}/files`), {
+      linkHref: `${PR_URL}/files`,
+      conversationId: "conv_1",
+      openInWorkspace,
+    });
+    expect(click.preventDefault).not.toHaveBeenCalled();
+    expect(openInWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("follows a destination with a page of its own instead of the link", () => {
+    const opened = vi.spyOn(window, "open").mockReturnValue(null);
+    openPullRequestOnPlainClick(click, pageCommand("https://review.example.com/acme/app/12"), {
+      linkHref: PR_URL,
+      conversationId: "conv_1",
+      openInWorkspace: vi.fn(),
+    });
+    expect(click.preventDefault).toHaveBeenCalled();
+    expect(opened).toHaveBeenCalled();
   });
 });

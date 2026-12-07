@@ -272,7 +272,7 @@ describe("availability", () => {
     ["proactive-agent", "proactiveAgent"],
     ["widen-window-for-right-sidebar", "widenWindowForRightSidebar"],
     ["pane-corners", "floatingPanes"],
-    ["open-pull-request-links-in-sidebar", "pullRequestsV2"],
+    ["pull-request-open-destination", "pullRequestsV2"],
   ] as const)("offers the catalog's %s only where %s is on", (id, gate) => {
     const offered = (availability: SettingsAvailability) =>
       settingsSearchTargets(SETTINGS_ENTRIES, SECTIONS, availability).map((target) => target.key);

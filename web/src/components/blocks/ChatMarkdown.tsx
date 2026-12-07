@@ -81,9 +81,8 @@ import {
 import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
-import { ChatPullRequestLinkMenu } from "@/shell/pullRequestLinks/ChatPullRequestLinkMenu";
 import {
-  openPullRequestClickInSidebar,
+  type ChatPullRequestLinkBehavior,
   useChatPullRequestLinkBehavior,
 } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
 import {
@@ -683,15 +682,12 @@ interface ChatPullRequestReferenceLook {
   written?: React.ReactNode;
 }
 
-/** Set by chat text that links its PR references; tool output and plans keep plain links. */
-const ChatLinksPullRequestsContext = createContext(false);
-
 /**
  * With Pull Requests v2, a pull request link in a session's chat opens the chat's PR menu: link it
  * to the session, open it, or copy it. Given the link's `reference` look in a chat that reads its
  * PRs, it also shows the PR's status and a hover card with its title, state and an action. A
- * side chat's links act for the side chat's own session; a plain click in the chat's own text
- * shows the PR in the sidebar on screen.
+ * plain click opens the PR where the user chose; a side chat's links act for the side chat's own
+ * session, which reaches the sidebar on screen through the opener its menu registers.
  */
 function WithChatPullRequestMenu({
   href,
@@ -707,7 +703,6 @@ function WithChatPullRequestMenu({
 }) {
   const scopedConversationId = useContext(ConversationScopeContext);
   const viewerConversationId = useFileViewerConversationId();
-  const linksPullRequests = useContext(ChatLinksPullRequestsContext);
   const pullRequestsV2 = usePullRequestsV2();
   const sessionId = scopedConversationId ?? viewerConversationId;
   const githubHosts = useSessionGithubHosts(pullRequestsV2 ? sessionId : undefined);
@@ -719,35 +714,64 @@ function WithChatPullRequestMenu({
     return typeof href === "string" ? parseCodeHostPullRequestUrl(href, githubHosts) : null;
   }, [pullRequestsV2, resolved, href, githubHosts]);
   if (!pullRequest || !sessionId || isTempConvId(sessionId)) return children;
-  // A side chat's links reach the sidebar on screen through the opener its menu registers.
-  const showInSidebarFirst =
-    (onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined) =>
-    (event: React.MouseEvent<HTMLAnchorElement>) => {
-      if (linksPullRequests && openPullRequestClickInSidebar(event, sessionId, pullRequest)) {
-        return;
-      }
-      onClick?.(event);
-    };
-  const plainLink = (
-    <ChatPullRequestLinkMenu sessionId={sessionId} url={pullRequest.url} pullRequest={pullRequest}>
-      {cloneElement(children, { onClick: showInSidebarFirst(children.props.onClick) })}
-    </ChatPullRequestLinkMenu>
-  );
-  if (!reference || !referenceScope?.hostSession || typeof href !== "string") return plainLink;
+  if (!reference || !referenceScope?.hostSession || typeof href !== "string") {
+    return (
+      <ChatPullRequestPlainLink sessionId={sessionId} pullRequest={pullRequest}>
+        {children}
+      </ChatPullRequestPlainLink>
+    );
+  }
   return (
     <ChatPullRequestReferenceLink
       sessionId={sessionId}
       hostSession={referenceScope.hostSession}
       pullRequest={pullRequest}
       href={href}
-      reference={{
-        ...reference,
-        linkProps: {
-          ...reference.linkProps,
-          onClick: showInSidebarFirst(reference.linkProps.onClick),
-        },
-      }}
+      reference={reference}
     />
+  );
+}
+
+/** The link's own click, after the PR opens where the user chose on a plain click. */
+function openedFirst(
+  behavior: ChatPullRequestLinkBehavior,
+  pullRequest: CodeHostPullRequest,
+  onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined,
+): React.MouseEventHandler<HTMLAnchorElement> {
+  return (event) => {
+    behavior.onClick(pullRequest, event);
+    onClick?.(event);
+  };
+}
+
+/** The link's title, saying where a plain click opens it when that isn't the link itself. */
+function clickTitle(
+  behavior: ChatPullRequestLinkBehavior,
+  pullRequest: CodeHostPullRequest,
+  title: string | undefined,
+): string | undefined {
+  const where = behavior.clickTitle(pullRequest);
+  if (!where) return title;
+  return title ? `${where} · ${title}` : where;
+}
+
+/** A chat PR link with no status to show: the chat's menu around it, and its click. */
+function ChatPullRequestPlainLink({
+  sessionId,
+  pullRequest,
+  children,
+}: {
+  sessionId: string;
+  pullRequest: CodeHostPullRequest;
+  children: React.ReactElement<React.ComponentProps<"a">>;
+}) {
+  const behavior = useChatPullRequestLinkBehavior(sessionId);
+  return behavior.wrapTrigger(
+    pullRequest,
+    cloneElement(children, {
+      onClick: openedFirst(behavior, pullRequest, children.props.onClick),
+      title: clickTitle(behavior, pullRequest, children.props.title),
+    }),
   );
 }
 
@@ -775,8 +799,14 @@ function ChatPullRequestReferenceLink({
     <PullRequestReferenceLink
       reference={{ target: pullRequest, label: shortPullRequestLabel(pullRequest) }}
       href={href}
-      linkProps={reference.linkProps}
-      plain={reference.plain}
+      linkProps={{
+        ...reference.linkProps,
+        onClick: openedFirst(behavior, pullRequest, reference.linkProps.onClick),
+      }}
+      plain={{
+        ...reference.plain,
+        title: clickTitle(behavior, pullRequest, reference.plain.title),
+      }}
       wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
       cardAction={looksUp ? behavior.cardAction(pullRequest) : undefined}
     >
@@ -1270,21 +1300,19 @@ export function FilePathAwareMessageResponse({
 
   return (
     <MessageVideoRowContext.Provider value={videoRow}>
-      <ChatLinksPullRequestsContext.Provider value={linkPullRequestRefs}>
-        <MessageResponse
-          // Streamdown's memo ignores plugin changes, so a command published after
-          // the first render needs a fresh tree.
-          key={leadingCommand}
-          {...props}
-          components={components}
-          remarkPlugins={remarkPlugins}
-          markFileLinks
-          // The shown text can trail the latest by one interval after the stream ends.
-          isStreaming={isStreaming || throttledText !== normalizedText}
-        >
-          {isString ? throttledText : children}
-        </MessageResponse>
-      </ChatLinksPullRequestsContext.Provider>
+      <MessageResponse
+        // Streamdown's memo ignores plugin changes, so a command published after
+        // the first render needs a fresh tree.
+        key={leadingCommand}
+        {...props}
+        components={components}
+        remarkPlugins={remarkPlugins}
+        markFileLinks
+        // The shown text can trail the latest by one interval after the stream ends.
+        isStreaming={isStreaming || throttledText !== normalizedText}
+      >
+        {isString ? throttledText : children}
+      </MessageResponse>
       {/* Several videos scroll sideways instead of stacking. */}
       <div
         ref={setVideoRow}
