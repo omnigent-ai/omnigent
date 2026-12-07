@@ -269,6 +269,32 @@ export interface TicketAsk {
   raised_by_session_id?: string | null;
 }
 
+/** Viewer-specific, recorded facts returned with a Factory ticket list row. */
+export interface TicketCardStatus {
+  observed_at: number;
+  /** Client receipt time in milliseconds, renewed only by a successful list read. */
+  receivedAt?: number;
+  wait: {
+    kind: "person" | "sign_off" | "until" | "unknown";
+    reason: string | null;
+    responders: string[];
+    raised_at: number | null;
+    until: number | null;
+  } | null;
+  agents:
+    | {
+        session_id: string;
+        name: string | null;
+        state: string;
+        last_update: number | null;
+        raised_ask: boolean;
+        /** Session state, not permission to submit an answer. */ can_respond: boolean;
+      }[]
+    | null;
+  agents_total: number | null;
+  agents_total_capped: boolean | null;
+}
+
 export interface Ticket {
   id: string;
   /** Optional display number; older servers omit it. */
@@ -286,8 +312,10 @@ export interface Ticket {
   updated_at: number;
   /** The tickets this one lists as related, by id. */
   related_ids?: string[];
-  /** Present on single-ticket reads and writes. */
+  /** Present on current list responses and single-ticket reads and writes. */
   ask?: TicketAsk | null;
+  /** Omitted by older servers. */
+  card_status?: TicketCardStatus | null;
   /** Single-ticket reads and writes: when it entered its end stages, or null if unrecorded. */
   completed_at?: number | null;
 }
@@ -703,13 +731,27 @@ export function editStages(projectId: string, edit: StageEdit): Promise<FactoryS
   return send(projectPath(projectId, "/factory/stages"), "PUT", edit);
 }
 
+/** Renew live-state freshness only after a successful page read. */
+async function ticketPage(path: string, signal?: AbortSignal): Promise<Page<Ticket>> {
+  const page = await request<Page<Ticket>>(path, { signal });
+  const receivedAt = Date.now();
+  return {
+    ...page,
+    data: page.data.map((ticket) =>
+      ticket.card_status
+        ? { ...ticket, card_status: { ...ticket.card_status, receivedAt } }
+        : ticket,
+    ),
+  };
+}
+
 /** One page of a stage's tickets, newest first. */
 export function listTickets(
   projectId: string,
   stageId: string,
   after: string | null,
 ): Promise<Page<Ticket>> {
-  return request(
+  return ticketPage(
     projectPath(projectId, `/tickets${query({ stage_id: stageId, after, limit: PAGE })}`),
   );
 }
@@ -729,7 +771,7 @@ export function listCellTickets(
   signal?: AbortSignal,
 ): Promise<Page<Ticket>> {
   const params = { stage_id: stageId, [filter.group]: filter.value, after, limit: CELL_PAGE };
-  return request(projectPath(projectId, `/tickets${query(params)}`), { signal });
+  return ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal);
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */

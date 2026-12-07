@@ -8657,6 +8657,25 @@ def create_runner_app(
                 # them here too; the idle watchdog reads them for native turns.
                 _record_native_pane_status(conversation_id, status)
                 resource_registry.note_external_session_status(conversation_id, status)
+                if (
+                    status == "idle"
+                    and isinstance(data, dict)
+                    and data.get("turn_completed") is True
+                ):
+                    # Stop already reached the server through the forwarder. Drop older
+                    # unsent statuses so reconnect cannot reopen that completed turn.
+                    queue = _session_event_queues.get(conversation_id)
+                    if queue is not None:
+                        retained = []
+                        while not queue.empty():
+                            queued = queue.get_nowait()
+                            if (
+                                not isinstance(queued, dict)
+                                or queued.get("type") != "session.status"
+                            ):
+                                retained.append(queued)
+                        for queued in retained:
+                            queue.put_nowait(queued)
                 if status in ("running", "waiting"):
                     note_subagent_child_start_reported(
                         conversation_id,
