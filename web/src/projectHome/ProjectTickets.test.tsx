@@ -445,7 +445,7 @@ describe("Project ticket board", () => {
     );
   });
 
-  it("overlays deduplicated circular agent icons without changing ticket navigation", async () => {
+  it("overlays deduplicated agent icons as one stack without changing ticket navigation", async () => {
     ticket.agents = [
       { agent_name: "claude-native-ui", harness: "claude-native" },
       { agent_name: "claude-native-ui (fork one)", harness: "claude-native" },
@@ -454,6 +454,7 @@ describe("Project ticket board", () => {
       { agent_name: "codex-native-ui", harness: "codex-native" },
       { agent_name: "debby", harness: "claude-sdk" },
     ];
+    ticket.comment_count = 3;
     const user = userEvent.setup();
     renderBoard(
       <>
@@ -461,26 +462,22 @@ describe("Project ticket board", () => {
         <LocationProbe />
       </>,
     );
-    const icons = await screen.findByRole("group", { name: "Ticket agents" });
-    expect(within(icons).getAllByRole("button")).toHaveLength(4);
-    const claude = within(icons).getByRole("button", { name: "Claude Code" });
-    expect(claude).toHaveClass("rounded-full", "bg-card-solid");
-    expect(claude.closest("a")).toBeNull();
-    expect(claude.querySelector('[data-harness-icon="claude"]')).not.toBeNull();
-    expect(
-      within(icons)
-        .getByRole("button", { name: "Maestro" })
-        .querySelector('[data-agent-icon="maestro"]'),
-    ).not.toBeNull();
-    await user.click(claude);
-    expect(
-      await screen.findByText("Claude Code", {
-        selector: '[data-slot="hover-card-content"]',
-      }),
-    ).toHaveTextContent(/^Claude Code$/);
+    const stack = await screen.findByTestId("ticket-agents");
+    expect(stack).toHaveAccessibleName(/^Involved: Claude Code, Maestro, /);
+    expect(stack.closest("a")).toBeNull();
+    // Four agents: two icons and a +2, none of them a control of its own.
+    expect(stack.children).toHaveLength(3);
+    expect(stack.lastElementChild).toHaveTextContent(/^\+2$/);
+    expect(within(stack).queryAllByRole("button")).toHaveLength(0);
+    expect(stack.querySelector('[data-harness-icon="claude"]')).not.toBeNull();
+    expect(stack.querySelector('[data-agent-icon="maestro"]')).not.toBeNull();
+    // The comment count ends the footer; the stack's room sits just before it.
+    const card = screen.getByRole("link", { name: "Open ticket: Ship the board" });
+    const count = within(card).getByLabelText("3 comments");
+    expect(count.parentElement?.lastElementChild).toBe(count);
+    await user.click(stack);
     expect(screen.getByLabelText("Current location")).toBeEmptyDOMElement();
-    await user.keyboard("{Escape}");
-    await user.click(screen.getByRole("link", { name: "Open ticket: Ship the board" }));
+    await user.click(card);
     expect(screen.getByLabelText("Current location")).toHaveTextContent("?ticket=ticket");
     expect(api.listTicketSessions).not.toHaveBeenCalled();
     expect(fetchConversationById).not.toHaveBeenCalled();
@@ -1381,49 +1378,40 @@ describe("Project ticket board", () => {
     expect(await screen.findByRole("tooltip")).toHaveTextContent(/^Owner: Bob/);
   });
 
-  it("stacks a card's agents, folding those past three into a +N that names them", async () => {
+  // The cap counts the +N chip, and one tooltip must name everyone, folded or not; a stack
+  // that drew three icons plus +N, or named only the folded ones, still reads as plausible code.
+  it("stacks a card's agents as at most three chips with one tooltip naming everyone", async () => {
     ticket.agents = ["Lead", "Reviewer", "Platform Engineer", "Docs Writer", "Analyst"].map(
       (persona) => ({ agent_name: "claude-native-ui", harness: "claude-native", persona }),
     );
     const user = userEvent.setup();
     renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
-    const icons = await screen.findByRole("group", { name: "Ticket agents" });
-    // Chips overlap by half and stay opaque, a hovered one rising above its neighbours.
-    expect(icons).toHaveClass("-space-x-3");
-    for (const orb of icons.children) {
-      expect(orb.className).not.toMatch(/(^| )(hover:)?bg-muted( |$)|border-border\//);
-      // Dark themes' card color is translucent, so the orbs use the solid card color.
-      expect(orb).toHaveClass("bg-card-solid", "ring-card-solid", "hover:z-10");
-      expect(orb.className).not.toMatch(/(^| )(bg|ring)-card( |$)/);
+    const stack = await screen.findByTestId("ticket-agents");
+    const everyone = "Lead, Reviewer, Platform Engineer, Docs Writer, Analyst";
+    expect(stack).toHaveAttribute("role", "img");
+    expect(stack).toHaveAccessibleName(`Involved: ${everyone}`);
+    expect(stack).toHaveAttribute("tabindex", "0");
+    // Chips overlap by half and stay opaque; dark themes' card color is translucent.
+    expect(stack).toHaveClass("-space-x-3");
+    expect([...stack.children].map((chip) => chip.textContent)).toEqual(["L", "R", "+3"]);
+    for (const chip of stack.children) {
+      expect(chip).toHaveClass("bg-card-solid", "ring-card-solid");
+      expect(chip.className).not.toMatch(/(^| )(bg|ring)-card( |$)|hover:/);
+      expect(chip).not.toHaveAttribute("tabindex");
+      expect(chip).not.toHaveAttribute("title");
     }
-    const personas = within(icons).getAllByRole("img");
-    expect(personas.map((orb) => orb.getAttribute("aria-label"))).toEqual([
-      "Lead",
-      "Reviewer",
-      "Platform Engineer",
-    ]);
-    for (const orb of personas) {
-      expect(orb).not.toHaveAttribute("title");
-      expect(orb).toHaveAttribute("tabindex", "0");
-    }
-    // Named at once, on hover or on keyboard focus.
-    await user.hover(personas[1]);
-    expect(await screen.findByRole("tooltip")).toHaveTextContent(/^Reviewer$/);
+    const named = (tooltip: HTMLElement) => tooltip.textContent;
+    await user.hover(stack.children[2] as HTMLElement);
+    expect(named(await screen.findByRole("tooltip"))).toBe(
+      `Involved${everyone.replaceAll(", ", "")}`,
+    );
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
-    await user.unhover(personas[1]);
-    fireEvent.focus(personas[2]);
-    expect(await screen.findByRole("tooltip")).toHaveTextContent(/^Platform Engineer$/);
-    fireEvent.blur(personas[2]);
-    const more = within(icons).getByRole("button", { name: "2 more agents: Docs Writer, Analyst" });
-    expect(more).toHaveTextContent(/^\+2$/);
-    await user.click(more);
-    const names = await screen.findByRole("list");
-    expect(
-      within(names)
-        .getAllByRole("listitem")
-        .map((item) => item.textContent),
-    ).toEqual(["Docs Writer", "Analyst"]);
+    await user.unhover(stack);
+    fireEvent.focus(stack);
+    expect(named(await screen.findByRole("tooltip"))).toBe(
+      `Involved${everyone.replaceAll(", ", "")}`,
+    );
   });
 
   it("keeps snapshot and legacy history readable after stage rename or removal", async () => {

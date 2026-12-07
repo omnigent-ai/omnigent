@@ -19,10 +19,9 @@ describe("ticketAgentOrbs", () => {
 });
 
 describe("stackedOrbCount", () => {
-  it("draws up to three orbs, then one more for the rest", () => {
-    expect([0, 1, 3, 4, 9].map((orbs) => stackedOrbCount(orbs))).toEqual([0, 1, 3, 4, 4]);
-    // Agents the server didn't list still get the extra orb.
-    expect(stackedOrbCount(2, true)).toBe(3);
-    expect(stackedOrbCount(0, true)).toBe(0);
+  it("draws one orb each for up to three, else two and a +N, never more than three", () => {
+    expect([0, 1, 2, 3, 4, 9].map((orbs) => stackedOrbCount(orbs))).toEqual([0, 1, 2, 3, 3, 3]);
+    // Agents the server didn't list fold into the +N too.
+    expect([0, 1, 2, 3].map((orbs) => stackedOrbCount(orbs, true))).toEqual([0, 2, 3, 3]);
   });
 });

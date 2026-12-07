@@ -1295,8 +1295,14 @@ function TicketCardCorner({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: num
           </span>
         </div>
       )}
-      <div className="absolute right-3 bottom-3 z-10 flex items-center gap-2">
-        <TicketAgentIcons ticket={ticket} />
+      {/* The agent orbs sit just left of the comment count; an unseen copy holds its place.
+          Inset 13px like the mark, to clear the card's 1px border. */}
+      <div className="pointer-events-none absolute right-[13px] bottom-[13px] z-10 flex items-center gap-2">
+        <TicketAgentIcons
+          ticket={ticket}
+          className="pointer-events-auto pointer-coarse:pointer-events-none"
+        />
+        <TicketCommentCount ticket={ticket} spacer />
       </div>
     </>
   );
@@ -1360,9 +1366,9 @@ function TicketCardContent({
         </div>
         <div className="flex shrink-0 items-center gap-2">
           {showDone && <OttoDoneMark />}
-          <TicketCommentCount ticket={ticket} />
-          {/* Room for the agent icons drawn over this corner. */}
+          {/* Room for the agent orbs drawn over this corner, left of the comment count. */}
           <TicketAgentIconsSpace ticket={ticket} />
+          <TicketCommentCount ticket={ticket} />
         </div>
       </div>
     </>
@@ -1555,7 +1561,14 @@ export function isSystemUpdate(update: string, commentCount: number): boolean {
  * The comment count, in the accent with a dot when some are new to the viewer since they
  * last opened the ticket (like the sidebar Inbox badge).
  */
-function TicketCommentCount({ ticket }: { ticket: ProjectTicket }) {
+/** A spacer copy keeps the count's width with nothing to read or hover. */
+function TicketCommentCount({
+  ticket,
+  spacer = false,
+}: {
+  ticket: ProjectTicket;
+  spacer?: boolean;
+}) {
   const total = ticket.comment_count;
   const fresh = Math.min(ticket.new_comment_count ?? 0, total);
   if (total === 0) return null;
@@ -1567,15 +1580,23 @@ function TicketCommentCount({ ticket }: { ticket: ProjectTicket }) {
   const capped = total > 99;
   return (
     <span
-      data-testid={fresh > 0 ? "ticket-new-activity" : undefined}
+      data-testid={fresh > 0 && !spacer ? "ticket-new-activity" : undefined}
       title={
-        capped ? label : fresh > 0 ? `${fresh} new since you last opened this ticket` : undefined
+        spacer
+          ? undefined
+          : capped
+            ? label
+            : fresh > 0
+              ? `${fresh} new since you last opened this ticket`
+              : undefined
       }
-      aria-label={label}
+      aria-label={spacer ? undefined : label}
+      aria-hidden={spacer || undefined}
       className={cn(
         // One step below the caption size, following the Appearance setting (`text-xs` is an alias).
         "flex shrink-0 items-center gap-1 text-[length:calc(var(--text-sm)-1px)] tabular-nums",
         fresh > 0 && "font-semibold text-brand-accent",
+        spacer && "invisible",
       )}
     >
       <span className="relative">

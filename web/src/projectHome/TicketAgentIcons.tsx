@@ -1,7 +1,5 @@
-import { useId, useState } from "react";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { PersonaAvatar } from "@/components/PersonaAvatar";
-import { SessionAgentIcon } from "@/components/SessionAgentIcon";
-import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 import { InstantTooltip } from "./TicketControls";
 import { sessionAgentIdentity, type SessionAgentIdentity } from "@/lib/sessionAgentIdentity";
@@ -9,11 +7,9 @@ import { cn } from "@/lib/utils";
 // Stacked orbs overlap by half, and every layer is opaque so no orb shows through another.
 // Dark themes' card color is translucent glass, so the orbs use the palette's solid card color.
 const ORB_CLASS =
-  "relative size-6 rounded-full border border-border bg-card-solid shadow-xs ring-2 ring-card-solid hover:z-10 focus-visible:z-10";
-/** An opaque hover tint, unlike the translucent `bg-muted`. */
-const ORB_HOVER_CLASS = "hover:bg-[color-mix(in_srgb,var(--foreground)_8%,var(--card-solid))]";
-/** Orbs shown before the rest fold into one "+N" orb. */
-export const VISIBLE_AGENT_ORBS = 3;
+  "relative inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-border bg-card-solid shadow-xs ring-2 ring-card-solid";
+/** The most orbs a card draws, counting the "+N" that folds in the rest. */
+export const MAX_AGENT_ORBS = 3;
 /** The first orb's width, then what each stacked orb adds (size-6, -space-x-3), in px. */
 const ORB_PX = 24;
 const STACK_STEP_PX = 12;
@@ -34,10 +30,16 @@ export function ticketAgentOrbs(agents: NonNullable<ProjectTicket["agents"]>) {
   return orbs;
 }
 
-/** How many orbs the card draws: up to three, then one "+N" for the rest. */
+/** How many orbs the card draws: one each for up to three, else two and a "+N" for the rest. */
 export function stackedOrbCount(orbs: number, hasMore = false) {
   if (!orbs) return 0;
-  return Math.min(orbs, VISIBLE_AGENT_ORBS) + (orbs > VISIBLE_AGENT_ORBS || hasMore ? 1 : 0);
+  if (orbs <= MAX_AGENT_ORBS && !hasMore) return orbs;
+  return Math.min(orbs, MAX_AGENT_ORBS - 1) + 1;
+}
+
+/** The stack's one name: everyone involved, for screen readers and the tooltip. */
+export function involvedLabel(names: string[], others: boolean) {
+  return `Involved: ${names.join(", ")}${others ? ", and others" : ""}`;
 }
 
 function orbName(orb: TicketAgentOrb) {
@@ -60,6 +62,10 @@ export function TicketAgentIconsSpace({ ticket }: { ticket: ProjectTicket }) {
   );
 }
 
+/**
+ * Who has worked on the ticket, as one stack with one tooltip: hovering or focusing anywhere on
+ * it lists everyone, so no one has to point at each orb in turn.
+ */
 export function TicketAgentIcons({
   ticket,
   className,
@@ -69,78 +75,55 @@ export function TicketAgentIcons({
 }) {
   const orbs = [...ticketAgentOrbs(ticket.agents ?? [])];
   if (!orbs.length) return null;
-  const hidden = orbs.slice(VISIBLE_AGENT_ORBS);
+  const others = ticket.agents_has_more === true;
+  const folds = orbs.length > MAX_AGENT_ORBS || others;
+  const shown = folds ? stackedOrbCount(orbs.length, others) - 1 : orbs.length;
+  const hidden = orbs.length - shown;
+  const names = orbs.map(([key, orb]) => ({ key, name: orbName(orb) }));
   return (
-    <div role="group" aria-label="Ticket agents" className={cn("z-10 flex -space-x-3", className)}>
-      {orbs.slice(0, VISIBLE_AGENT_ORBS).map(([key, orb]) =>
-        "persona" in orb ? (
-          <InstantTooltip key={key} content={orb.persona}>
-            <span
-              role="img"
-              tabIndex={0}
-              aria-label={orb.persona}
-              className={`inline-flex items-center justify-center outline-none focus-visible:ring-ring ${ORB_CLASS}`}
-            >
-              <PersonaAvatar name={orb.persona} size="sm" />
-            </span>
-          </InstantTooltip>
-        ) : (
-          <SessionAgentIcon
-            key={key}
-            agent={orb.agent}
-            openDelay={0}
-            className={`${ORB_CLASS} ${ORB_HOVER_CLASS}`}
-            iconClassName="size-4"
-          />
-        ),
-      )}
-      {(hidden.length > 0 || ticket.agents_has_more) && (
-        <MoreAgentsOrb
-          names={hidden.map(([, orb]) => orbName(orb))}
-          others={ticket.agents_has_more === true}
-        />
-      )}
-    </div>
-  );
-}
-
-/** "+2" for the agents past the first three, naming them on hover or tap. */
-function MoreAgentsOrb({ names, others }: { names: string[]; others: boolean }) {
-  const [open, setOpen] = useState(false);
-  const cardId = useId();
-  return (
-    <HoverCard open={open} onOpenChange={setOpen} openDelay={0}>
-      <HoverCardTrigger asChild>
-        <button
-          type="button"
-          aria-label={
-            names.length ? `${names.length} more agents: ${names.join(", ")}` : "More agents"
-          }
-          aria-expanded={open}
-          aria-controls={open ? cardId : undefined}
-          onClick={() => setOpen(true)}
-          onKeyDown={(event) => {
-            if (event.key === "Escape") setOpen(false);
-          }}
-          className={cn(
-            "inline-flex shrink-0 items-center justify-center text-[11px] font-medium text-muted-foreground tabular-nums outline-none focus-visible:ring-ring",
-            ORB_CLASS,
-            ORB_HOVER_CLASS,
-          )}
-        >
-          {names.length ? `+${names.length}` : "+"}
-        </button>
-      </HoverCardTrigger>
-      <HoverCardContent id={cardId} className="w-auto max-w-64 px-2.5 py-1.5 text-sm">
-        <ul className="flex flex-col gap-0.5">
-          {names.map((name) => (
-            <li key={name} className="truncate font-medium">
+    <InstantTooltip
+      content={
+        <span className="flex flex-col gap-0.5">
+          <span className="text-muted-foreground">Involved</span>
+          {names.map(({ key, name }) => (
+            <span key={key} className="font-medium">
               {name}
-            </li>
+            </span>
           ))}
-          {others && <li className="text-muted-foreground">and others</li>}
-        </ul>
-      </HoverCardContent>
-    </HoverCard>
+          {others && <span className="text-muted-foreground">and others</span>}
+        </span>
+      }
+    >
+      <span
+        role="img"
+        tabIndex={0}
+        aria-label={involvedLabel(
+          names.map(({ name }) => name),
+          others,
+        )}
+        data-testid="ticket-agents"
+        className={cn(
+          "z-10 flex -space-x-3 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          className,
+        )}
+      >
+        {orbs.slice(0, shown).map(([key, orb]) => (
+          <span key={key} className={ORB_CLASS}>
+            {"persona" in orb ? (
+              <PersonaAvatar name={orb.persona} size="sm" />
+            ) : (
+              <ComposerAgentIcon agent={orb.agent} className="size-4" />
+            )}
+          </span>
+        ))}
+        {folds && (
+          <span
+            className={cn(ORB_CLASS, "text-[11px] font-medium text-muted-foreground tabular-nums")}
+          >
+            {hidden > 0 ? `+${hidden}` : "+"}
+          </span>
+        )}
+      </span>
+    </InstantTooltip>
   );
 }
