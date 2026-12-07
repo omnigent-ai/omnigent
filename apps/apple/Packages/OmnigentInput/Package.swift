@@ -22,6 +22,11 @@ let package = Package(
   products: [.library(name: "OmnigentInput", targets: ["OmnigentInput"])],
   targets: [
     .target(name: "OmnigentInput", swiftSettings: mainActorSwiftSettings),
+    .testTarget(
+      name: "OmnigentInputTests",
+      dependencies: ["OmnigentInput"],
+      swiftSettings: mainActorSwiftSettings
+    ),
   ],
   swiftLanguageModes: [.v6]
 )
