@@ -13,6 +13,8 @@ from unittest.mock import MagicMock
 import pytest
 from alembic import command
 from sqlalchemy import Engine, create_engine, event, insert, text
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from omnigent.db.db_models import SqlUser
 from omnigent.db.utils import (
@@ -36,6 +38,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     is_cockroachdb,
     is_postgresql_family,
+    is_transient_database_error,
     make_managed_session_maker,
     normalize_database_url,
     rollback_shared_reads,
@@ -1588,6 +1591,22 @@ def test_run_migrations_with_retry_propagates_non_operational_error(
     # Failed on the first attempt without retrying, but still disposed.
     assert slept == []
     engine.dispose.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("exc", "transient"),
+    [
+        (OperationalError("SELECT 1", {}, Exception("(1040, Too many connections)")), True),
+        (PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached"), True),
+        (DBAPIError("SELECT 1", {}, Exception("lost"), connection_invalidated=True), True),
+        (IntegrityError("INSERT", {}, Exception("duplicate key")), False),
+        (RuntimeError("boom"), False),
+    ],
+    ids=["operational", "pool-timeout", "invalidated-connection", "integrity", "non-database"],
+)
+def test_is_transient_database_error(exc: BaseException, transient: bool) -> None:
+    """Only connection-level database failures count as transient outages."""
+    assert is_transient_database_error(exc) is transient
 
 
 def test_run_migrations_with_retry_rejects_bad_max_attempts() -> None:

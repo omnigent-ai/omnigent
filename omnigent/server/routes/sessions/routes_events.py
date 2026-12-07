@@ -243,6 +243,7 @@ from omnigent.server.routes._sessions.helpers import (
     _persist_external_subagent_start,
     _persist_policy_deny_sentinel,
     _persist_session_status_error_labels,
+    _policy_evaluation_error_reason,
     _prune_session_read_state,
     _publish_btw_sidechat,
     _publish_compaction_completed,
@@ -2084,10 +2085,7 @@ def register_events_routes(
                 )
                 _input_verdict = {
                     "verdict": "deny",
-                    "reason": (
-                        "Denied by policy (policy evaluation error: "
-                        f"{type(_policy_exc).__name__})."
-                    ),
+                    "reason": _policy_evaluation_error_reason(_policy_exc),
                 }
             if _input_verdict is not None:
                 # DENY or ASK — don't forward to runner. Publish a

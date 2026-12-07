@@ -3549,6 +3549,7 @@ async def _check_timer_wake(deps: FireDeps, task: ScheduledTask, conv: Conversat
         _build_actor,
         _evaluate_input_policy,
         _persist_policy_deny_sentinel,
+        _policy_evaluation_error_reason,
     )
 
     if conv.agent_id is None:
@@ -3570,7 +3571,7 @@ async def _check_timer_wake(deps: FireDeps, task: ScheduledTask, conv: Conversat
     except Exception as exc:
         # As for a message, a policy that can't be checked refuses the input.
         _logger.warning("Input policy evaluation failed for timer %s", task.id, exc_info=True)
-        verdict = {"reason": f"Denied by policy (policy evaluation error: {type(exc).__name__})."}
+        verdict = {"reason": _policy_evaluation_error_reason(exc)}
     if verdict is None:
         return
     reason = str(verdict.get("reason") or "Denied by policy")

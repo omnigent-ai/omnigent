@@ -2689,6 +2689,44 @@ async def test_peer_cancelled_rpc_is_booked_upstream_while_real_faults_stay_unha
     assert unhandled.getMessage().startswith("Unhandled exception:")
 
 
+@pytest.mark.asyncio
+async def test_unhandled_database_outage_tells_the_user_to_retry(app: FastAPI) -> None:
+    """
+    An exhausted or unreachable database answers a retry hint; other faults stay generic.
+
+    :param app: The real application, for its registered handlers.
+    :returns: None.
+    """
+    import json
+
+    from sqlalchemy.exc import OperationalError
+
+    handler = app.exception_handlers[Exception]
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/events",
+            "raw_path": b"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/events",
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+
+    outage = await handler(
+        request, OperationalError("SELECT 1", {}, Exception("(1040, Too many connections)"))
+    )
+    fault = await handler(request, RuntimeError("boom"))
+
+    assert outage.status_code == 500
+    assert json.loads(outage.body)["error"] == {
+        "code": "internal_error",
+        "message": "A temporary database error occurred. Please try again in a moment.",
+    }
+    assert fault.status_code == 500
+    assert json.loads(fault.body)["error"]["message"] == "An internal error occurred."
+
+
 async def test_missing_conversation_is_a_404_not_an_unhandled_error(
     app: FastAPI,
     caplog: pytest.LogCaptureFixture,

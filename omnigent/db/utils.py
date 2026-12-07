@@ -20,7 +20,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar
 
 from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import Connection, make_url
-from sqlalchemy.exc import DBAPIError, NoSuchModuleError
+from sqlalchemy.exc import DBAPIError, NoSuchModuleError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 if TYPE_CHECKING:
     from alembic.config import Config
@@ -717,8 +718,6 @@ def run_migrations_with_retry(
 
         engine_factory = sqlalchemy.create_engine
 
-    from sqlalchemy.exc import OperationalError
-
     for attempt in range(1, max_attempts + 1):
         engine = engine_factory(db_uri)
         try:
@@ -1351,6 +1350,17 @@ def _is_serialization_failure(exc: DBAPIError) -> bool:
     return (
         getattr(original, "sqlstate", None) == "40001"
         or getattr(original, "pgcode", None) == "40001"
+    )
+
+
+def is_transient_database_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` is a connection-level database failure that a retry may clear.
+
+    Covers a database that refused or dropped the connection (for example, its
+    connection limit was reached) and a local pool that timed out waiting for one.
+    """
+    return isinstance(exc, (OperationalError, PoolTimeoutError)) or (
+        isinstance(exc, DBAPIError) and exc.connection_invalidated
     )
 
 

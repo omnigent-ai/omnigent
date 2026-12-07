@@ -42,6 +42,7 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import InvalidUuidError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+from omnigent.db.utils import is_transient_database_error
 from omnigent.debug_logging import (
     add_audit_attrs,
     audit_event_logger,
@@ -4081,15 +4082,15 @@ def create_app(
             ),
         )
         request_id = getattr(request.state, "audit_request_id", None)
+        message = (
+            "A temporary database error occurred. Please try again in a moment."
+            if is_transient_database_error(exc)
+            else "An internal error occurred."
+        )
         return JSONResponse(
             status_code=500,
             headers={"X-Request-Id": request_id} if isinstance(request_id, str) else None,
-            content={
-                "error": {
-                    "code": ErrorCode.INTERNAL_ERROR,
-                    "message": "An internal error occurred.",
-                },
-            },
+            content={"error": {"code": ErrorCode.INTERNAL_ERROR, "message": message}},
         )
 
     def _host_is_online(host_id: str) -> bool:
