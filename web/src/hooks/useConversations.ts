@@ -138,7 +138,7 @@ export const LIST_FETCH_TIMEOUT_MS = 10_000;
  * aborts a superseded or unmounted page walk. (Search pages replace the query
  * signal with their own timeout instead, see `fetchConversationsPage`.)
  */
-function listDeadlineSignal(requestSignal: AbortSignal | undefined): AbortSignal {
+function listDeadlineSignal(requestSignal?: AbortSignal): AbortSignal {
   const deadline = AbortSignal.timeout(LIST_FETCH_TIMEOUT_MS);
   if (!requestSignal) return deadline;
   // AbortSignal.any is missing on older Safari and iOS, so forward both aborts
@@ -167,24 +167,15 @@ function listTimeoutError(): ApiError {
 }
 
 /**
- * One `GET /v1/sessions` page (status check plus body read) bounded by the
- * list deadline (see {@link LIST_FETCH_TIMEOUT_MS}). The whole response —
- * headers and body stream — happens inside the try, so a deadline that fires
- * mid-body is re-raised as the retryable `ApiError` too; the caller's own
- * cancellation signal still propagates untouched.
+ * Convert a list page's deadline aborts into the retryable `ApiError`. Applied
+ * to both halves of a page read — the fetch (headers) and the `res.json()`
+ * body stream: the deadline signal governs both, so a deadline that fires
+ * while a slow body is still streaming must surface the same way as one that
+ * fires on the headers. The search path never converts — its TimeoutError is
+ * terminal.
  */
-async function fetchSessionsPageJsonWithDeadline<T>(
-  url: string,
-  requestSignal?: AbortSignal,
-): Promise<T> {
-  try {
-    const res = await authenticatedFetch(url, { signal: listDeadlineSignal(requestSignal) });
-    if (!res.ok) throw await apiErrorFromResponse(res);
-    return (await res.json()) as T;
-  } catch (error) {
-    if (isAbortTimeout(error)) throw listTimeoutError();
-    throw error;
-  }
+function rethrowListTimeout(error: unknown, convert: boolean): void {
+  if (convert && isAbortTimeout(error)) throw listTimeoutError();
 }
 
 /**
@@ -755,21 +746,35 @@ export async function fetchConversationsPage({
   // Taken before the request, so a stream report that arrives while it is in flight can
   // be told apart from the state this response describes.
   const sinceOrder = currentPendingOrder();
-  // The list path fetches and reads the body under one deadline (see
-  // fetchSessionsPageJsonWithDeadline); the search path keeps its own timeout,
-  // whose TimeoutError — from the headers or the body — stays terminal.
-  const wirePage =
-    searchQuery === ""
-      ? await fetchSessionsPageJsonWithDeadline<ConversationsPage>(url, requestSignal)
-      : await (async () => {
-          const res = await authenticatedFetch(url, {
-            signal: AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS),
-          });
-          // Carries the server's `code`, so a dead cursor stays recognizable as
-          // `stale_cursor` instead of an opaque "400 Bad Request".
-          if (!res.ok) throw await apiErrorFromResponse(res);
-          return (await res.json()) as ConversationsPage;
-        })();
+  // Bound fetches with a client-side deadline (see SEARCH_FETCH_TIMEOUT_MS and
+  // LIST_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
+  // hang, and a stalled backend would otherwise hold the sidebar's spinner
+  // open for minutes. Search keeps its own timeout (terminal on expiry);
+  // plain list pagination layers the list deadline on the query's cancellation
+  // signal and converts an expiry into a retryable gateway-timeout error.
+  let res: Response;
+  try {
+    res = await authenticatedFetch(url, {
+      signal: searchQuery
+        ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS)
+        : listDeadlineSignal(requestSignal),
+    });
+  } catch (error) {
+    rethrowListTimeout(error, !searchQuery);
+    throw error;
+  }
+  // Carries the server's `code`, so a dead cursor stays recognizable as
+  // `stale_cursor` instead of an opaque "400 Bad Request".
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  // The deadline signal also governs the body stream; a mid-body expiry is
+  // converted the same way as the headers.
+  let wirePage: ConversationsPage;
+  try {
+    wirePage = (await res.json()) as ConversationsPage;
+  } catch (error) {
+    rethrowListTimeout(error, !searchQuery);
+    throw error;
+  }
   // Main list reads preserve newer streamed pending fields; pinned and project-folder reads are not guarded.
   const page = keepNewerPendingState(wirePage, sinceOrder);
   // Seed the session→host map from every list row, not just sessions the user
@@ -2009,10 +2014,20 @@ async function fetchPinnedScope(
     // LIST_FETCH_TIMEOUT_MS) — an unbounded pin page would stall the whole
     // pinned query.
     const readMarker = muteReadMarker();
-    // eslint-disable-next-line no-await-in-loop
-    const wirePage = await fetchSessionsPageJsonWithDeadline<ConversationsPage>(
-      `/v1/sessions?${params.toString()}`,
-    );
+    let wirePage: ConversationsPage;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
+        signal: listDeadlineSignal(),
+      });
+      // eslint-disable-next-line no-await-in-loop
+      if (!res.ok) throw await apiErrorFromResponse(res);
+      // eslint-disable-next-line no-await-in-loop
+      wirePage = (await res.json()) as ConversationsPage;
+    } catch (error) {
+      rethrowListTimeout(error, true);
+      throw error;
+    }
     const page = applySessionTombstones(wirePage, readMarker, true);
     for (const row of page.data) byId.set(row.id, row);
     if (
