@@ -44,10 +44,9 @@ class PullRequestCommentAnchor:
 
 @dataclasses.dataclass(frozen=True)
 class CommentReplySummary:
-    """Latest reply metadata for a collapsed comment, with no plaintext body."""
+    """Latest reply kind and time for a collapsed comment, with no body or identity."""
 
     author_kind: CommentReplyAuthorKind
-    created_by: str | None
     created_at: int
 
 

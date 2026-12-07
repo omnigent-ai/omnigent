@@ -45,7 +45,7 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import cast
 
-from sqlalchemy import Engine, and_, select, text, tuple_, update
+from sqlalchemy import Engine, and_, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session, aliased
 
@@ -112,8 +112,6 @@ class RemapReport:
         data the remap cannot move, e.g. ``["alice -> alice@example.com"]``.
     :param committed: ``True`` if the transaction was committed,
         ``False`` for a dry run (changes rolled back).
-    :param per_table_at_least: Lower bounds a dry run reports for columns that
-        a commit drains in batches, e.g. ``{"comment_replies": 500}``.
     """
 
     mapping: dict[str, str]
@@ -122,7 +120,6 @@ class RemapReport:
     refused: list[str] = field(default_factory=list)
     refused_spaces: list[str] = field(default_factory=list)
     committed: bool = False
-    per_table_at_least: dict[str, int] = field(default_factory=dict)
 
     def _bump(self, table: str, n: int = 1) -> None:
         """Increment the per-table counter (internal helper).
@@ -260,70 +257,6 @@ _SHELF_SESSIONS_PER_PAGE = 50
 _SHELF_PRUNE_DOCUMENTS = 500
 
 
-# Reply authors and thread-summary authors are drained after the remap commits,
-# one indexed batch per transaction; each entry is (model, author column, key columns).
-_REPLY_AUTHOR_COLUMNS = (
-    (
-        SqlCommentReply,
-        SqlCommentReply.created_by,
-        (SqlCommentReply.conversation_id, SqlCommentReply.comment_id, SqlCommentReply.id),
-    ),
-    (
-        SqlComment,
-        SqlComment.last_reply_created_by,
-        (SqlComment.conversation_id, SqlComment.id),
-    ),
-)
-_REPLY_AUTHOR_BATCH = 500
-
-
-def _count_reply_authors(session: Session, old_id: str, report: RemapReport) -> None:
-    """Record at most one batch of reply-author rows per column for a dry run."""
-    for model, column, keys in _REPLY_AUTHOR_COLUMNS:
-        found = len(
-            session.execute(
-                select(*keys)
-                .where(model.workspace_id == current_workspace_id(), column == old_id)
-                .limit(_REPLY_AUTHOR_BATCH)
-            ).all()
-        )
-        if found:
-            table = model.__tablename__
-            report.per_table_at_least[table] = report.per_table_at_least.get(table, 0) + found
-
-
-def _drain_reply_authors(engine: Engine, old_id: str, new_id: str, report: RemapReport) -> None:
-    """Repoint reply and summary authors in bounded batches, one transaction each.
-
-    Updated rows leave the ``(workspace_id, author)`` index range, so each batch
-    seeks the range afresh. Rerunning a remap resumes an interrupted drain.
-    """
-    for model, column, keys in _REPLY_AUTHOR_COLUMNS:
-        while True:
-            with (
-                query_name_scope("omnigent.identity_migration.remap_reply_authors"),
-                Session(engine) as session,
-                session.begin(),
-            ):
-                scope = (model.workspace_id == current_workspace_id(), column == old_id)
-                batch = session.execute(
-                    select(*keys).where(*scope).order_by(*keys).limit(_REPLY_AUTHOR_BATCH)
-                ).all()
-                if not batch:
-                    break
-                result = cast(
-                    CursorResult[tuple[object]],
-                    session.execute(
-                        update(model)
-                        .where(*scope, tuple_(*keys).in_([tuple(row) for row in batch]))
-                        .values({column: new_id})
-                    ),
-                )
-            report._bump(model.__tablename__, result.rowcount or 0)
-            if len(batch) < _REPLY_AUTHOR_BATCH or not result.rowcount:
-                break
-
-
 def remap_identities(
     engine: Engine,
     mapping: dict[str, str],
@@ -332,7 +265,7 @@ def remap_identities(
     force: bool = False,
     space_store: SpaceStore | None = None,
 ) -> RemapReport:
-    """Rewrite user-identity strings in one transaction, then drain reply authors.
+    """Rewrite user-identity strings across the database in one transaction.
 
     For each ``old -> new`` pair (``old == new`` is skipped):
 
@@ -348,9 +281,6 @@ def remap_identities(
     3. Repoint every user-id-bearing child column from ``old`` to ``new``
        (grants merge by max level on a conversation collision).
     4. Delete the ``old`` ``users`` row.
-    5. After a commit, drain reply and thread-summary authors in bounded
-       batches. A pair whose ``old`` row is already gone still drains, so a
-       rerun finishes an interrupted drain. A dry run reports lower bounds.
 
     :param engine: SQLAlchemy engine bound to the target database.
     :param mapping: ``old -> new`` identity map, e.g.
@@ -363,8 +293,6 @@ def remap_identities(
     :returns: A :class:`RemapReport` describing the outcome.
     """
     report = RemapReport(mapping=dict(mapping))
-    # Pairs whose reply authors move after the commit, including resumed ones.
-    drained: list[tuple[str, str]] = []
 
     with (
         query_name_scope("omnigent.identity_migration.remap_identities"),
@@ -379,7 +307,6 @@ def remap_identities(
             old_user = session.get(SqlUser, (current_workspace_id(), old_id))
             if old_user is None:
                 report.skipped_missing.append(old_id)
-                drained.append((old_id, new_id))
                 continue
 
             if _holds_space_data(old_user, space_store, prune=not dry_run):
@@ -442,6 +369,7 @@ def remap_identities(
             # uniqueness on these columns).
             for model, column in (
                 (SqlComment, SqlComment.created_by),
+                (SqlCommentReply, SqlCommentReply.created_by),
                 (SqlPolicy, SqlPolicy.created_by),
             ):
                 result = cast(
@@ -449,7 +377,7 @@ def remap_identities(
                     session.execute(
                         update(model)
                         .where(model.workspace_id == current_workspace_id(), column == old_id)
-                        .values({column: new_id})
+                        .values(created_by=new_id)
                     ),
                 )
                 report._bump(model.__tablename__, result.rowcount or 0)
@@ -508,18 +436,12 @@ def remap_identities(
             session.delete(old_user)
             report._bump("users_deleted")
             session.flush()
-            drained.append((old_id, new_id))
 
         if dry_run:
-            for old_id, _new_id in drained:
-                _count_reply_authors(session, old_id, report)
             session.rollback()
             report.committed = False
         else:
             session.commit()
             report.committed = True
 
-    if report.committed:
-        for old_id, new_id in drained:
-            _drain_reply_authors(engine, old_id, new_id, report)
     return report

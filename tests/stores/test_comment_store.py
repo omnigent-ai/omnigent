@@ -1079,7 +1079,7 @@ def test_reply_summary_tracks_latest_delete_and_edits(store: SqlAlchemyCommentSt
     remaining = store.get(parent.id, conversation_id)
     assert remaining is not None and remaining.reply_count == 1
     assert remaining.last_reply is not None
-    assert remaining.last_reply.created_by == "a@example.test"
+    assert remaining.last_reply.author_kind == "user"
     assert remaining.last_reply.created_at == first.created_at
     assert store.delete_reply(parent.id, conversation_id, first.id)
     empty = store.list_for_conversation(conversation_id)[0]

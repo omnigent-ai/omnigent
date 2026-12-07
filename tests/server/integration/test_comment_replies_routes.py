@@ -91,7 +91,6 @@ async def test_reply_routes_permissions_and_pagination(
     assert descending.json()["replies"][0]["id"] == response.json()["replies"][-1]["id"]
     assert listed[0]["last_reply"] == {
         "author_kind": "user",
-        "created_by": None,
         "created_at": response.json()["replies"][-1]["created_at"],
     }
     assert (await auth_client.delete(f"{base}/{reply['id']}", headers=owner)).json() == {
@@ -145,7 +144,7 @@ async def test_agent_reply_requires_matching_runner_origin(
     listed = (await auth_client.get(f"/v1/sessions/{session_id}/comments", headers=user)).json()[0]
     assert listed["reply_count"] == 1
     assert listed["last_reply"] == {
-        key: response.json()[key] for key in ("author_kind", "created_by", "created_at")
+        key: response.json()[key] for key in ("author_kind", "created_at")
     }
     other = _seed_session_with_grants(db_uri, {OWNER: LEVEL_OWNER})
     conversations.set_runner_id(other, token_bound_runner_id(token))

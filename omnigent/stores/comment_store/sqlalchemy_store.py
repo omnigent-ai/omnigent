@@ -68,7 +68,6 @@ def _to_entity(row: SqlComment) -> Comment:
                 CommentReplyAuthorKind,
                 decode_comment_reply_author_kind(row.last_reply_author_kind),
             ),
-            created_by=row.last_reply_created_by,
             created_at=row.last_reply_created_at,
         )
         if row.last_reply_author_kind is not None and row.last_reply_created_at is not None
@@ -415,7 +414,6 @@ class SqlAlchemyCommentStore(CommentStore):
             parent.updated_at = created_at
             parent.reply_count += 1
             parent.last_reply_author_kind = author_code
-            parent.last_reply_created_by = created_by
             parent.last_reply_created_at = created_at
             return _reply_entity(row)
 
@@ -512,7 +510,6 @@ class SqlAlchemyCommentStore(CommentStore):
                 latest = session.execute(
                     select(
                         SqlCommentReply.author_kind,
-                        SqlCommentReply.created_by,
                         SqlCommentReply.created_at,
                     )
                     .where(
@@ -524,7 +521,6 @@ class SqlAlchemyCommentStore(CommentStore):
                     .with_for_update()
                 ).first()
                 parent.last_reply_author_kind = latest.author_kind if latest else None
-                parent.last_reply_created_by = latest.created_by if latest else None
                 parent.last_reply_created_at = latest.created_at if latest else None
             parent.updated_at = max(now_epoch_us(), parent.updated_at + 1)
             return True

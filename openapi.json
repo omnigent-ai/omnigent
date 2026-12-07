@@ -2007,7 +2007,7 @@
         "type": "object"
       },
       "CommentReplySummary": {
-        "description": "Latest reply metadata for a collapsed comment, with no plaintext body.",
+        "description": "Latest reply kind and time for a collapsed comment, with no body or identity.",
         "properties": {
           "author_kind": {
             "enum": [
@@ -2021,22 +2021,10 @@
             "format": "int64",
             "title": "Created At",
             "type": "integer"
-          },
-          "created_by": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Created By"
           }
         },
         "required": [
           "author_kind",
-          "created_by",
           "created_at"
         ],
         "title": "CommentReplySummary",

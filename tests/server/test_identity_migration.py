@@ -290,9 +290,7 @@ def account_store_ids(db_uri: str) -> set[str]:
         return set(session.execute(select(SqlUser.id)).scalars())
 
 
-def test_remap_repoints_comments_policies_tokens_hosts(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_remap_repoints_comments_policies_tokens_hosts(db_uri: str) -> None:
     """Every user-id-bearing column is repointed, not just users/grants."""
     account_store = SqlAlchemyAccountStore(db_uri)
     account_store.create_user_with_password("alice", hash_password("password123"))
@@ -351,40 +349,15 @@ def test_remap_repoints_comments_policies_tokens_hosts(
 
     from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 
-    comments = SqlAlchemyCommentStore(db_uri)
-    second = comments.add("8af356d908005a65f872c246158c6293", "b.py", "Why?", 0, 1)
-    for index in range(4):
-        comments.add_reply(
-            second.id, second.conversation_id, f"Answer {index}", created_by="alice"
-        )
-    reply = comments.add_reply(
+    reply = SqlAlchemyCommentStore(db_uri).add_reply(
         "747618b4b2dd94383e50ddf180ceddc3",
         "8af356d908005a65f872c246158c6293",
         "Answer",
         created_by="alice",
     )
     assert reply is not None
-    # Two rows per batch: five replies take three batches, two summaries two.
-    monkeypatch.setattr("omnigent.server.identity_migration._REPLY_AUTHOR_BATCH", 2)
-    preview = remap_identities(engine, {"alice": "alice@example.com"}, dry_run=True)
-    assert preview.per_table_at_least == {"comment_replies": 2, "comments": 2}
     report = remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False)
-    assert report.per_table["comment_replies"] == 5
-    assert report.per_table_at_least == {}
-    migrated = comments.get(reply.comment_id, reply.conversation_id)
-    assert migrated is not None and migrated.last_reply is not None
-    assert migrated.last_reply.created_by == "alice@example.com"
-    assert comments.get(second.id, second.conversation_id).last_reply.created_by == (
-        "alice@example.com"
-    )
-    # A drain interrupted after the commit resumes although the old user row is gone.
-    leftover = comments.add_reply(second.id, second.conversation_id, "Late", created_by="alice")
-    resumed = remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False)
-    assert resumed.skipped_missing == ["alice"]
-    assert resumed.per_table == {"comment_replies": 1, "comments": 1}
-    assert comments.get_reply(second.id, second.conversation_id, leftover.id).created_by == (
-        "alice@example.com"
-    )
+    assert report.per_table["comment_replies"] == 1
 
     with Session(engine) as s:
         assert (
