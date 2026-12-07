@@ -373,18 +373,29 @@ def test_auth_aware_native_harness_reports_binary_missing(
     assert result["opencode-native"] == "binary-missing"
 
 
+_ENV_WRAPPED_LAUNCHER = {"command": "env", "args": ["WRAPPER_MODE=omni", "claude-wrapper", "--"]}
+_DIRECT_LAUNCHER = {"command": "claude-wrapper", "args": ["--"]}
+
+
 @pytest.mark.parametrize(
-    ("launched_command", "launcher_installed", "expected"),
+    ("launch", "launcher_installed", "expected"),
     [
-        ("claude-wrapper", True, True),
-        ("claude-wrapper", False, "binary-missing"),
-        ("claude", True, "binary-missing"),
+        pytest.param(_ENV_WRAPPED_LAUNCHER, True, True, id="env-wrapped"),
+        pytest.param(_ENV_WRAPPED_LAUNCHER, False, "binary-missing", id="env-wrapped-missing"),
+        pytest.param(_DIRECT_LAUNCHER, True, True, id="direct"),
+        pytest.param(_DIRECT_LAUNCHER, False, "binary-missing", id="direct-missing"),
+        pytest.param(
+            {"command": "env", "args": ["WRAPPER_MODE=omni", "claude", "--"]},
+            True,
+            "binary-missing",
+            id="env-wrapped-claude",
+        ),
     ],
 )
 def test_configured_claude_launcher_decides_claude_native_readiness(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    launched_command: str,
+    launch: dict[str, object],
     launcher_installed: bool,
     expected: HarnessAvailability,
 ) -> None:
@@ -393,7 +404,6 @@ def test_configured_claude_launcher_decides_claude_native_readiness(
     launcher_dir.mkdir()
     if launcher_installed:
         _write_fake_executable(launcher_dir, "claude-wrapper", None)
-    launch = {"command": "env", "args": ["WRAPPER_MODE=omni", launched_command, "--"]}
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({"harness": {"claude-native": launch}}))
     monkeypatch.delenv("OMNIGENT_CLAUDE_PATH", raising=False)
     monkeypatch.setenv(
@@ -406,6 +416,16 @@ def test_configured_claude_launcher_decides_claude_native_readiness(
     assert result["claude-native"] == expected
     assert result["native-claude"] == expected
     assert harness_is_configured("claude-native") is (expected is True)
+    missing_cli = hi.missing_harness_cli("claude-native")
+    assert (missing_cli is None) is (expected is True)
+    if not launcher_installed:
+        assert missing_cli is not None
+        assert missing_cli.binary == "claude-wrapper"
+        assert (missing_cli.install_command, missing_cli.login_args, missing_cli.status_args) == (
+            None,
+            None,
+            None,
+        )
 
 
 def test_auth_aware_native_harness_needs_auth_when_installed_not_signed_in(

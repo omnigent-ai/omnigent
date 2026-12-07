@@ -739,6 +739,12 @@ def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessIn
             spec,
             binary=launcher.command,
             package=None,
+            login_args=None,
+            logout_args=None,
+            status_args=None,
+            login_status_key=None,
+            auth_hint=None,
+            install_command=None,
             install_hint=(
                 f"the installer for `{launcher.command}`, which harness.claude-native.command runs"
             ),
