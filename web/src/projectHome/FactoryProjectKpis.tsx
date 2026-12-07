@@ -125,9 +125,12 @@ export function FactoryProjectKpis({
           {current.kpis.length === 0 ? (
             <p className="text-sm text-muted-foreground">No KPI definitions yet.</p>
           ) : (
-            <ul className="grid gap-3 @lg/kpis:grid-cols-2">
+            <ul className="grid gap-4 @lg/kpis:grid-cols-2">
               {current.kpis.map((kpi) => (
-                <li key={kpi.name} className="space-y-2 rounded-lg border p-3">
+                <li
+                  key={kpi.name}
+                  className="space-y-2 rounded-[16px] border border-border/60 bg-background p-4 shadow-sm"
+                >
                   <h3 className="font-medium wrap-break-word">{kpi.name}</h3>
                   <p className="text-sm text-muted-foreground">{kpi.why}</p>
                   <p className="text-sm">{FACTORY_KPI_METRICS[kpi.metric]?.label ?? kpi.metric}</p>

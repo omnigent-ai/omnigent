@@ -4,6 +4,8 @@ Factory projects with beta availability show a Board / Summary switch. Summary
 puts recorded KPI values, activity insights and pull request metrics in the main
 project area, with section navigation beside the content on wide layouts and
 above it on narrow layouts.
+The section links, rounded cards, tinted icons and inset metric cells follow
+the ticket-board prototype's Summary styles using the app's theme colors.
 
 ## Sub-features
 
