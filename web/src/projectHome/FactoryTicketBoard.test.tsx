@@ -668,7 +668,8 @@ describe("Expanded Factory ticket", () => {
     expect(pullRequestUrl).toHaveProperty("selectionEnd", 26);
     const properties = within(panel).getByRole("complementary", { name: "Ticket properties" });
     expect(within(properties).getByText("Requested by")).toBeInTheDocument();
-    expect(within(properties).queryByText("Owner")).toBeNull();
+    expect(within(properties).getByText("Owner")).toBeVisible();
+    expect(within(properties).getByText("Unavailable on this server")).toBeVisible();
     expect(within(properties).queryByText("Cost")).toBeNull();
     fireEvent.keyDown(within(properties).getByRole("combobox", { name: "Stage" }), {
       key: "ArrowDown",
