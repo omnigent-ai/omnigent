@@ -4836,13 +4836,13 @@ describe("Factory board groups", () => {
     expect(eighth.getByRole("link", { name: /Owner 8's ticket/ })).toBeInTheDocument();
   });
 
-  // A general filter capability does not prove the database can compare owner ids exactly.
+  // Needs filters use ask data even when the database cannot compare owner ids exactly.
   it.each([
     { filters: false, groups: ["owner"], reported: "filters false" },
     { filters: null, groups: ["owner"], reported: "filters omitted" },
     { filters: true, groups: [], reported: "owner absent" },
   ])(
-    "offers no owner controls without exact filter support ($reported)",
+    "keeps advertised Needs filters without owner controls ($reported)",
     async ({ filters, groups }) => {
       identity.owner = "owner@example.com";
       const recorded = serve({
@@ -4853,12 +4853,44 @@ describe("Factory board groups", () => {
           ticket_filter_groups: groups,
           ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
         }),
+        override: (method, path, _body, url) => {
+          const needs = url.searchParams.get("needs");
+          if (method === "GET" && path.endsWith("/tickets") && needs) {
+            return [
+              200,
+              {
+                data:
+                  url.searchParams.get("stage_id") === "open"
+                    ? [ticket({ title: needs === "you" ? "Routed ask" : "Open ask" })]
+                    : [],
+                next_cursor: null,
+              },
+            ];
+          }
+          return undefined;
+        },
       });
       renderHome(true);
       await screen.findByRole("link", { name: /Fix the login redirect/ });
       expect(screen.queryByRole("button", { name: "Group tickets into lanes" })).toBeNull();
-      expect(screen.queryByRole("group", { name: "Filter tickets" })).toBeNull();
-      const grouped = /\/tickets\/(lanes|counts)|[?&](owner|needs)=/;
+      expect(screen.queryByRole("button", { name: "Yours" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Needs you" }));
+      await screen.findByRole("link", { name: /Routed ask/ });
+      expect(screen.getByRole("button", { name: "Needs you" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Needs input" }));
+      await screen.findByRole("link", { name: /Open ask/ });
+      expect(screen.getByRole("button", { name: "Needs input" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      expect(screen.getByRole("button", { name: "Needs you" })).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      );
+      const grouped = /\/tickets\/(lanes|counts)|[?&]owner=/;
       expect(recorded.filter(({ path }) => grouped.test(path))).toEqual([]);
     },
   );

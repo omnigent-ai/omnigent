@@ -399,7 +399,6 @@ function FactoryProjectHome({
             viewerId={viewerId}
             actionFiltersSupported={
               settings.data.ticket_action_filters?.unknown_counts === true &&
-              ticketGroupings(settings.data).includes("owner") &&
               ["you", "input"].every((needs) =>
                 settings.data!.ticket_action_filters!.needs.includes(needs),
               )
@@ -638,11 +637,13 @@ export function FactoryTicketBoard({
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
   const [chosenActions, setChosenActions] = useState<TicketActions>({});
   const [yours, setYours] = useState(false);
+  const ownerSupported = groupings.includes("owner");
+  const yoursActive = yours && ownerSupported;
   const actions: TicketActions = actionFiltersSupported
-    ? { ...chosenActions, owner: yours ? (viewerId ?? undefined) : undefined }
+    ? { ...chosenActions, owner: yoursActive ? (viewerId ?? undefined) : undefined }
     : {};
   const viewerReady =
-    viewerId !== null || !actionFiltersSupported || (!yours && actions.needs !== "you");
+    viewerId !== null || !actionFiltersSupported || (!yoursActive && actions.needs !== "you");
   const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
   const viewId = JSON.stringify(viewKey);
   const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
@@ -772,15 +773,17 @@ export function FactoryTicketBoard({
               {needs === "you" ? "Needs you" : "Needs input"}
             </Button>
           ))}
-          <Button
-            size="sm"
-            variant={yours ? "secondary" : "ghost"}
-            aria-pressed={yours}
-            disabled={viewerId === null}
-            onClick={() => setYours((current) => !current)}
-          >
-            Yours
-          </Button>
+          {ownerSupported && (
+            <Button
+              size="sm"
+              variant={yours ? "secondary" : "ghost"}
+              aria-pressed={yours}
+              disabled={viewerId === null}
+              onClick={() => setYours((current) => !current)}
+            >
+              Yours
+            </Button>
+          )}
         </div>
       )}
       {!summaryOpen && searchTerm === "" && groupings.length > 0 && (
