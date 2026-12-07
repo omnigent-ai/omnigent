@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, delete, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
@@ -80,6 +80,36 @@ def _granted(level: int | None, owner_id: str | None, user_id: str, turned_on: b
 
 def delete_project_shares_batch(session: Session, project_id: str) -> int:
     """Delete one indexed batch inside the caller's transaction."""
+    users = list(
+        session.scalars(
+            select(SqlProjectShare.user_id)
+            .where(
+                SqlProjectShare.workspace_id == current_workspace_id(),
+                SqlProjectShare.project_id == project_id,
+            )
+            .limit(DELETE_BATCH)
+        )
+    )
+    if users:
+        session.execute(
+            delete(SqlPreference).where(
+                SqlPreference.workspace_id == current_workspace_id(),
+                SqlPreference.user_id.in_(users),
+                SqlPreference.key == seen_key(project_id),
+            )
+        )
+        session.execute(
+            delete(SqlProjectShare).where(
+                SqlProjectShare.workspace_id == current_workspace_id(),
+                SqlProjectShare.project_id == project_id,
+                SqlProjectShare.user_id.in_(users),
+            )
+        )
+    return len(users)
+
+
+def _delete_exact_project_shares_batch(session: Session, project_id: str) -> int:
+    """Remove grants and only their exact grantees' seen preferences in one batch."""
     shares = list(
         session.scalars(
             select(SqlProjectShare)
@@ -391,10 +421,15 @@ class SqlProjectShareProvider:
 
     def on_project_deleted(self, project: Project) -> None:
         """Commit one batch of grant cleanup; ask the caller to retry a full batch."""
+        cleanup = (
+            _delete_exact_project_shares_batch
+            if factory_settings(project.config).get("enabled") is True
+            else delete_project_shares_batch
+        )
         deleted = run_write_transaction(
             self._session_immediate,
             "delete_project_shares",
-            lambda session: delete_project_shares_batch(session, project.id),
+            lambda session: cleanup(session, project.id),
         )
         if deleted == DELETE_BATCH:
             raise OmnigentError(
