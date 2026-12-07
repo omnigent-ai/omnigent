@@ -82,13 +82,13 @@ def _source_level_cap(request: Request, source_session_id: str) -> int | None:
     :raises OmnigentError: ``FORBIDDEN`` for a cap that can't be read.
     """
     from omnigent.factory.notifications import read_level_cap
-    from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 
     origin = getattr(request.state, "verified_agent_origin", None)
     source = None if origin is None else origin.source
     if source is None or source.id != source_session_id:
         raise OmnigentError("A verified source session is required", code=ErrorCode.FORBIDDEN)
-    written = source.labels.get(_TURN_LEVEL_CAP_LABEL)
+    written = source.labels.get(TURN_LEVEL_CAP_LABEL)
     if written is None:
         return None
     try:
