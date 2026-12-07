@@ -2569,15 +2569,20 @@ function NewChatLandingContent({
   // caller's own agents suffice when the agent this visit starts from is already
   // known. Only the highest-priority stored agent counts, so a stale lower-priority
   // id can't hold it; while that one is unresolved the partial list stays unjudged.
-  const startingAgentId = [
+  // Walk those in priority order: a hint the lists and the lookup both lack (a stale draft,
+  // last start or preference) is skipped, but the project's explicit agent stays the one
+  // that applies, so a missing one is reported rather than replaced.
+  const startingAgentIds = [
     restoredPickedAgentId,
     prefillConfig?.launchAgentId,
     prefillConfig?.agentId,
     rememberedAgentId,
-  ].find((id): id is string => id != null && id.trim() !== "" && id !== PENDING_AGENT_ID);
-  const startingAgentStatus =
-    startingAgentId === undefined ? undefined : pinnedAgentStatus?.[startingAgentId];
-  const agentsArePlaceholder = startingAgentId
+  ].filter((id): id is string => id != null && id.trim() !== "" && id !== PENDING_AGENT_ID);
+  const startingAgentStatus = startingAgentIds
+    .map((id) => ({ id, status: pinnedAgentStatus?.[id] }))
+    .find(({ id, status }) => status !== "absent" || id === prefillConfig?.agentId)?.status;
+  const hasStartingAgent = startingAgentIds.length > 0;
+  const agentsArePlaceholder = hasStartingAgent
     ? startingAgentStatus === "pending"
     : agentsAreCatalogOnly && !pinnedAgentsResolved;
   const info = useServerInfo();

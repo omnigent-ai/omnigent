@@ -2427,6 +2427,22 @@ describe("NewChatLandingScreen initial picker loading", () => {
     },
   );
 
+  it("waits on the remembered agent once the project's stale last start agent is gone", () => {
+    localStorage.setItem(LAST_AGENT_KEY, "a2");
+    writeProjectLaunchDefaults("proj_alpha", { agentId: "a_stale_start" }, { host_id: "host_1" });
+    openProject();
+    mockPendingListWith({ a_stale_start: "absent", a2: "pending" });
+    const { rerenderWith } = renderLanding({}, "/?project=Alpha");
+
+    expectLoading();
+    // Once the remembered agent resolves it is the one selected, not the default.
+    mockPendingListWith({ a_stale_start: "absent", a2: "found" });
+    rerenderWith({});
+    expect(expectReadyPicker()).toHaveAccessibleName(
+      new RegExp(DEFAULT_LANDING_AGENTS.find((agent) => agent.id === "a2")!.display_name),
+    );
+  });
+
   it("ignores a stale global preference when the project's last start agent is known", () => {
     // The project's last start outranks the global preference, whose lookup is still open.
     localStorage.setItem(LAST_AGENT_KEY, "a_stale");
