@@ -3792,15 +3792,9 @@ async def _persist_external_conversation_item_unlocked(
         )
     if drained is not None:
         item = item.model_copy(update={"replaces_pending_id": drained.stable_id})
-    # Build the batch: skipped entries first (their positions must precede
-    # the matched item to match broadcast order), then the anchor. Each
-    # skipped entry gets a user message, plus an error unless the native turn
-    # accepted it, with stable IDs derived from pending_id, so the whole batch
-    # is idempotent under the append lock. A drain reports at most
-    # ``pending_inputs._MAX_ENTRIES_PER_CONVERSATION`` skipped entries, so one
-    # append writes at most ``2 * cap + 1`` rows whatever state a rolled-back
-    # drain left the queue in. A concurrent retry that slipped past the probe
-    # above comes back deduplicated and its queue entries are unheld.
+    # Skipped entries precede the anchor to match broadcast order. Stable IDs from
+    # pending_id keep the batch (at most 2 * _MAX_ENTRIES_PER_CONVERSATION + 1 rows)
+    # idempotent, so a concurrent retry comes back deduplicated with its entries unheld.
     try:
         skipped_new_items = _build_skipped_native_items(session_id, conv, skipped_pending)
         batch = [*skipped_new_items, item, *claude_subagent_completion_markers(item)]
@@ -3853,10 +3847,8 @@ async def _persist_external_conversation_item_unlocked(
     if item.replaces_pending_id is not None and conv.host_id is not None:
         # A saved startup input's receipt frees the next one queued behind it.
         wake_startup_worker(conv.host_id)
-    # Not a duplicate: publish side effects for each skipped entry, in the
-    # order ``_build_skipped_native_items`` laid them out. The consumed event
-    # names each skipped entry so clients settle those bubbles in order before
-    # the matched message's own receipt arrives.
+    # Not a duplicate: publish each skipped entry's side effects in batch order, so
+    # clients settle those bubbles before the matched message's own receipt arrives.
     position = 0
     for skipped in skipped_pending:
         persisted_user = persisted_items[position]
