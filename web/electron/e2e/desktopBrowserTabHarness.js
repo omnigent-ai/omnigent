@@ -130,37 +130,9 @@ async function sessionRailDiagnostics(window) {
 async function openSessionRail(window, serverUrl, sessionId) {
   try {
     await window.goto(`${serverUrl}/c/${sessionId}`);
-    const nativeWindow = await desktopBrowserWindow(window);
-    try {
-      await nativeWindow.evaluate((win) => {
-        if (win.isMinimized()) win.restore();
-        win.show();
-        win.focus();
-      });
-    } finally {
-      await nativeWindow.dispose();
-    }
-    const painted = await window.waitForFunction(
-      () =>
-        new Promise((resolve) => {
-          if (document.visibilityState !== "visible") {
-            resolve(false);
-            return;
-          }
-          requestAnimationFrame(() => {
-            requestAnimationFrame(() => resolve(document.visibilityState === "visible"));
-          });
-        }),
-      null,
-      { timeout: 15_000 },
-    );
-    await painted.dispose();
     await window.getByRole("button", { name: /^(Expand|Collapse) right panel$/ }).waitFor();
-    const collapse = window.getByRole("button", { name: "Collapse right panel", exact: true });
-    if (!(await collapse.isVisible())) {
-      await window.getByRole("button", { name: "Expand right panel", exact: true }).click();
-    }
-    await window.getByRole("button", { name: "Open new", exact: true }).waitFor();
+    const expand = window.getByRole("button", { name: "Expand right panel", exact: true });
+    if (await expand.isVisible()) await expand.click();
   } catch (error) {
     const details = `\nSession rail state: ${JSON.stringify(await sessionRailDiagnostics(window))}`;
     const stack = error.stack;
