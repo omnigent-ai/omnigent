@@ -2556,7 +2556,8 @@ function NewChatLandingContent({
       prefillConfig?.agentId,
       prefillConfig?.launchAgentId,
       rememberedAgentId,
-      landingDraft?.pickedAgentId,
+      // Only a draft this visit restores; another project's selection is discarded.
+      landingDraft?.project === projectParam ? landingDraft.pickedAgentId : null,
     ].filter((id): id is string => id != null && id !== ""),
   });
   // A slow or failing session list must not hold the composer: the catalog and the

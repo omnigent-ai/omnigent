@@ -93,7 +93,7 @@ import {
   NewChatLandingScreen,
   resetLandingDraft,
 } from "./NewChatDialog";
-import { newSessionHoldsSpaceDraft } from "./landingDrafts";
+import { landingDrafts, newSessionHoldsSpaceDraft } from "./landingDrafts";
 import {
   useSandboxModelOptions,
   useSandboxUnsupportedAgents,
@@ -2481,6 +2481,43 @@ describe("NewChatLandingScreen remembered agent while the session list is pendin
     expect(screen.getByTestId("new-chat-landing-agent-select")).not.toHaveTextContent(
       DEFAULT_LANDING_AGENTS[0]!.display_name,
     );
+  });
+
+  it("does not wait on the agent of a draft another project discarded", () => {
+    localStorage.setItem(LAST_AGENT_KEY, DEFAULT_LANDING_AGENTS[0]!.id);
+    landingDrafts.set(null, {
+      draft: {
+        project: "Beta",
+        message: "kept text",
+        pickedAgentId: "a_gone",
+        mcpRegistryServices: [],
+      },
+      revision: 0,
+    } as unknown as ReturnType<typeof landingDrafts.get> & object);
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "proj_alpha", name: "Alpha" }],
+    });
+    useProjectConfigMock.mockImplementation((id: string | null) =>
+      id === null
+        ? DISABLED_QUERY_RESULT
+        : ({
+            ...SUCCESS_QUERY_STATE,
+            data: { host_id: "host_1" },
+          } as unknown as ReturnType<typeof useProjectConfigMock>),
+    );
+    mockModelQueries(() => ({
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "opus", displayName: "Opus", isDefault: true }],
+    }));
+    listWithPinsResolvedOnlyWhenListed();
+    try {
+      renderLanding({}, "/?project=Alpha");
+
+      expect(screen.queryByTestId("new-chat-landing-picker-loading")).toBeNull();
+    } finally {
+      landingDrafts.delete(null);
+    }
   });
 
   it("keeps waiting on the agent it mounted with when another tab changes the preference", () => {
