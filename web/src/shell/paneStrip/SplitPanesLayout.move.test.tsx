@@ -758,6 +758,44 @@ describe("SplitPanesLayout: a floating pane's title grip", () => {
     expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(false);
   });
 
+  it("keeps the grabbing cursor through a hold, though the row's pointer capture retargets moves to it", () => {
+    setup();
+    fireEvent.pointerMove(grip("a")!, { pointerId: 1, clientX: 20, clientY: 10 });
+    pressGrip("a", 20);
+    expect(held("a")).toBe(true);
+    // Captured, the pointer's moves land on the row itself, wherever the pointer is.
+    fireEvent.pointerMove(row("a"), { pointerId: 1, clientX: 24, clientY: 10 });
+    expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(true);
+    expect(row("a").className).toMatch(
+      /data-\[pane-strip-held\]:data-\[pane-strip-over-grip\]:cursor-grabbing/,
+    );
+    moveTo(700, 300);
+    fireEvent.pointerMove(row("a"), { pointerId: 1, clientX: 700, clientY: 300 });
+    expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(true);
+    release(700, 300);
+    // Set down, the next move reads where the pointer is again.
+    fireEvent.pointerMove(row("a"), { pointerId: 1, clientX: 300, clientY: 10 });
+    expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(false);
+  });
+
+  it("drops the icon grip from a compact row with no room for it, moving from anywhere instead", () => {
+    // Narrower than the icon beside the row's padding: only the controls fit.
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const width = this.hasAttribute("data-pane-strip-window-inset") ? 0 : 40;
+      return { ...VIEW, width, right: width, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+    setup();
+    expect(row("a").hasAttribute("data-pane-strip-compact")).toBe(true);
+    expect(grip("a")).toBeNull();
+    // A press on the row's blank space lifts the pane, so it can still be dragged.
+    press("a", 10);
+    expect(held("a")).toBe(true);
+    release(10, 10);
+    expect(held("a")).toBe(false);
+  });
+
   it("keeps the whole row for moving and maximizing without floating panes, its title the grip shown", () => {
     floating.on = false;
     const toggleZoom = vi.fn();
@@ -765,7 +803,7 @@ describe("SplitPanesLayout: a floating pane's title grip", () => {
     // The title still shows as the grip, under the grab cursor.
     fireEvent.pointerMove(grip("a")!, { pointerId: 1, clientX: 20, clientY: 10 });
     expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(true);
-    // A press beside it still lifts and drags the pane, as before.
+    // Without floating panes a press beside the title also lifts and drags the pane.
     press("a", 300);
     expect(held("a")).toBe(true);
     moveTo(300 + PANE_DRAG_THRESHOLD_PX + 1, 10);

@@ -266,8 +266,9 @@ export function PaneTitleStrip({
   const movable = onDragStart !== undefined;
   // With floating panes only the title moves the pane; the rest of the row's space maximizes it.
   const titleGrip = useFloatingPanes();
-  // A movable pane's title is the grip it's dragged by; a compact row's is its icon alone.
-  const gripShown = movable;
+  // A movable pane's title is the grip it's dragged by; a compact row's is its icon alone, while
+  // the row has room for it.
+  const gripShown = movable && layout.icon;
   // A click on the row's own space, not a control, is a click into the pane.
   const focusFromRow = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (onAControl(event)) return;
@@ -285,7 +286,8 @@ export function PaneTitleStrip({
   // can't move has no grip; without floating panes, the whole row is both.
   const zoneOf = (event: { target: EventTarget | null }): PaneStripZone => {
     if (!movable) return "row";
-    if (!titleGrip) return "whole";
+    // A row with no room for its grip moves from anywhere, as one without floating panes does.
+    if (!titleGrip || !gripShown) return "whole";
     return paneStripZone(event.target);
   };
   // A press on the title moves the pane; elsewhere it only focuses it, so a double-click there
@@ -295,6 +297,8 @@ export function PaneTitleStrip({
   };
   // The grab cursor shows over the title, the grip, in every layout that shows it.
   const showGrip = (event: ReactPointerEvent<HTMLDivElement>) => {
+    // Held, the row captures the pointer and every move lands on it: the grip stays as pressed.
+    if (held) return;
     const overGrip = gripShown && paneStripZone(event.target) === "grip";
     event.currentTarget.toggleAttribute("data-pane-strip-over-grip", overGrip);
   };

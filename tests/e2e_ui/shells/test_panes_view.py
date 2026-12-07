@@ -636,7 +636,7 @@ def test_a_split_panes_title_is_its_drag_grip_clear_of_its_tasks(
     """A lone pane's title is no grip. In a split, hovering a pane's title shows it as the grip,
     a pill with the move icon, with no placeholder over the rest of the row: the chat pane's task
     preview stays clear. Dragged by its title, the pane moves. At the divider's stop the row hides
-    its title and moves from anywhere."""
+    its name, and its icon stays the grip, with the switch still inside the row."""
     base_url, session_id = panes_session
     layout = "floating" if floating else "flush"
     _open(page, base_url, session_id, floating=floating)
@@ -705,7 +705,15 @@ def test_a_split_panes_title_is_its_drag_grip_clear_of_its_tasks(
     _narrow_to_its_stop(page, panes, agent_pane)
     expect(chat_row).to_have_attribute("data-pane-strip-compact", "")
     expect(chat_row.get_by_test_id("tasks-preview")).to_be_visible()
-    expect(chat_row.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
+    switch = chat_row.get_by_role("group", name="Switch between chat and terminal")
+    expect(switch).to_be_visible()
+    # The icon grip takes its room from the row without pushing the switch out of it.
+    switch_box, narrow_row = switch.bounding_box(), chat_row.bounding_box()
+    assert switch_box is not None and narrow_row is not None
+    assert switch_box["x"] + switch_box["width"] <= narrow_row["x"] + narrow_row["width"], (
+        switch_box,
+        narrow_row,
+    )
     grip = _hover_grip(page, chat_row)
     expect(move_icon).to_be_visible()
     grip_box, narrow_preview = grip.bounding_box(), preview.bounding_box()
