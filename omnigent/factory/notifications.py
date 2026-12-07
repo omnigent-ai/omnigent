@@ -724,11 +724,8 @@ class FactoryNotifications:
             return NOTIFICATION_SKIPPED
         tiers = iter(plan.tiers)
         while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
-            if (
-                event.kind == "comment"
-                and event.actor.session_id is None
-                and any(delivery.worker for delivery in tier)
-            ):
+            if event.kind == "comment" and event.actor.session_id is None and tier:
+                # Claim router comments too, so a concurrent pair cannot also own them.
                 handoff_started = await asyncio.to_thread(
                     self._runtime.tickets.set_notification_state,
                     event,
@@ -736,7 +733,8 @@ class FactoryNotifications:
                     expected=(NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING),
                     worker_session_ids=[
                         delivery.session.id for delivery in tier if delivery.worker
-                    ],
+                    ]
+                    or None,
                 )
                 if not handoff_started:
                     return None
@@ -777,7 +775,7 @@ class FactoryNotifications:
         created = await asyncio.to_thread(
             self._runtime.tickets.first_event, project.id, event.ticket_id, "created"
         )
-        if created is None:
+        if created is None or self._clock() - created.created_at >= NO_ROUTER_MAX_AGE_SECONDS:
             return False, None
         comment = await asyncio.to_thread(
             self._runtime.tickets.first_event, project.id, event.ticket_id, "comment"
@@ -834,9 +832,6 @@ class FactoryNotifications:
             is None
         ):
             return False, first_comment
-        input_id = self._singleton_input_id(creation_event)
-        if self._clock() < self._retry_at.get(input_id, 0):
-            return True, first_comment
         try:
             batch = await asyncio.to_thread(
                 self._runtime.tickets.reserve_notification_batch,
@@ -853,10 +848,9 @@ class FactoryNotifications:
             EnvelopeDecodeError,
             EnvelopeCipherUnavailableError,
         ):
-            # Splitting this pair would restore the two independent delivery lanes.
+            # If combining fails, deliver the events separately at once, as before.
             _logger.warning("Could not reserve creation handoff for event %s", created.id)
-            self._defer_batch(input_id)
-            return True, first_comment
+            return False, first_comment
         if batch is not None:
             await self._deliver_batch(project, batch)
         # A competing reservation may have won; reload before choosing either lane.

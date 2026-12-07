@@ -1714,9 +1714,18 @@ async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mention", [False, True])
+@pytest.mark.parametrize(
+    "mention, expired_creation, first_lane",
+    [(False, False, 0), (True, False, 0), (True, True, 0), (True, True, 1)],
+    ids=["plain", "paired", "expired-comment-first", "expired-digest-first"],
+)
 async def test_digest_waits_for_an_owner_started_session_then_expires_without_one(
-    board: _Board, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mention: bool
+    board: _Board,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mention: bool,
+    expired_creation: bool,
+    first_lane: int,
 ) -> None:
     """Digests wait for an owner-started router session and expire without creating one."""
     project = board.project()
@@ -1724,14 +1733,23 @@ async def test_digest_waits_for_an_owner_started_session_then_expires_without_on
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
     monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
     first = tickets.create_ticket(board.factory, board.person(project), title="Wait for Lead")
-    if mention:
+    if mention and not expired_creation:
         board.comment(project, first["id"], "@Lead please triage this new ticket")
     await board.worker.run_pass()
     assert board.sent.turns == []
     assert board.states(project, first["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
+    if expired_creation:
+        clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS + 1
+        board.comment(project, first["id"], "@Lead a fresh comment must still arrive")
     lead = board.lead(project)
+    board.worker._next_lane = first_lane
+    await board.worker.run_pass()
     await board.worker.run_pass()
     assert board.sent.to() == [lead]
+    if expired_creation:
+        assert "a fresh comment must still arrive" in board.sent.turns[0].text
+        assert board.states(project, first["id"], "created") == [NOTIFICATION_SKIPPED]
+        assert board.states(project, first["id"]) == [NOTIFICATION_QUEUED]
     other = board.project()
     expired = tickets.create_ticket(board.factory, board.person(other), title="PRIVATE CONTENT")
     await board.worker.run_pass()
@@ -1842,6 +1860,14 @@ async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement
     monkeypatch.setattr(replica, "_batch_writes_enabled", lambda: True)
     await replica.run_pass()
     first_turns = [turn for turn in board.sent.turns if turn.stable_id in accepted]
+    unexpected = [
+        turn
+        for turn in board.sent.turns
+        if first["id"] in turn.text and turn.stable_id not in accepted
+    ]
+    assert len(unexpected) == (1 if mention == "after" else 0)
+    if unexpected:
+        assert "later first comment" in unexpected[0].text
     if mention != "none":
         comment_turns = [turn for turn in board.sent.turns if "later first comment" in turn.text]
         assert len(comment_turns) == (1 if mention == "after" else 0)
@@ -1954,6 +1980,7 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
     ticket = board.ticket(project)
     payload = {"text": "Waiting for a compact reservation"}
     worker = board.worker
+    normal_pages = notifications.PAGES_PER_PASS
     page_limit = 2
     pending_page = board.factory.tickets.pending_notifications
 
@@ -2109,35 +2136,114 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
     assert board.states(project, ticket, "created")[-1] == NOTIFICATION_SKIPPED
     assert board.sent.turns == before
 
-    # Pair overflow must roll back both claims and expire without restoring either lane.
-    pair = tickets.create_ticket(board.factory, board.person(project), title="Atomic handoff")
-    board.comment(project, pair["id"], "@Lead please triage this new ticket")
-    pair_attempts = 0
+    from threading import Event
 
-    def refuse_pair(events, **options):
-        nonlocal pair_attempts
-        if any(event.ticket_id == pair["id"] for event in events):
-            assert options.get("creation_comment") is True and len(events) == 2
-            pair_attempts += 1
-            raise ticket_store.TicketValueTooLargeError("pair metadata does not fit")
-        return reserve_batch(events, **options)
+    from omnigent.factory.identity_store import ROUTER_SETTING
 
-    monkeypatch.setattr(board.factory.tickets, "reserve_notification_batch", refuse_pair)
-    for _ in range(3):
-        await worker.run_pass()
-    assert pair_attempts == 1 and board.sent.turns == before
-    assert board.states(project, pair["id"]) == [NOTIFICATION_PENDING]
-    assert board.states(project, pair["id"], "created") == [NOTIFICATION_PENDING]
-    clock[0] += notifications.RETRY_SECONDS
-    await worker.run_pass()
-    assert pair_attempts == 2 and board.sent.turns == before
-    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
-    for _ in range(3):
-        await worker.run_pass()
-    assert board.states(project, pair["id"]) == [NOTIFICATION_SKIPPED]
-    assert board.states(project, pair["id"], "created") == [NOTIFICATION_SKIPPED]
-    assert pair_attempts == 2
-    assert board.sent.turns == before
+    monkeypatch.setattr(board.factory.tickets, "pending_notifications", pending_page)
+    monkeypatch.setattr(notifications, "PAGES_PER_PASS", normal_pages)
+    # Precommit failures must not lose a staggered comment, and either replica may win.
+    for first_lane in (0, 1):
+        for failure in ("overflow", "router-change", "transient", "competing-pair"):
+            current = board.project()
+            old_router = board.lead(current)
+            replacement = (
+                board.role(current, "Coordinator") if failure == "router-change" else None
+            )
+            pair = tickets.create_ticket(
+                board.factory, board.person(current), title="Creation fallback"
+            )
+            clock[0] += 61
+            board.comment(current, pair["id"], "@Lead comment fallback")
+            created = board.factory.tickets.first_event(current.id, pair["id"], "created")
+            assert created is not None
+            board.factory.tickets.set_notification_state(created, NOTIFICATION_DIGEST_PENDING)
+            board.sent.turns.clear()
+            pair_attempts = 0
+            failed, release = Event(), Event()
+
+            def refuse_pair(
+                events,
+                *,
+                pair=pair,
+                failure=failure,
+                replacement=replacement,
+                current=current,
+                failed=failed,
+                release=release,
+                **options,
+            ):
+                nonlocal pair_attempts
+                if options.get("creation_comment") and any(
+                    event.ticket_id == pair["id"] for event in events
+                ):
+                    pair_attempts += 1
+                    if failure == "overflow" or pair_attempts == 1:
+                        if replacement is not None:
+                            board.factory.settings.update(
+                                current.id,
+                                actor_user_id=OWNER,
+                                changes={ROUTER_SETTING: replacement.id},
+                            )
+                        if failure == "competing-pair":
+                            failed.set()
+                            assert release.wait(10)
+                        raise ticket_store.TicketValueTooLargeError("pair metadata does not fit")
+                return reserve_batch(events, **options)
+
+            first_worker = FactoryNotifications(
+                board.factory,
+                board.sent,
+                clock=lambda: clock[0],
+                batch_writes_enabled=lambda: True,
+            )
+            first_worker._next_lane = first_lane
+            fresh_worker = FactoryNotifications(
+                board.factory,
+                board.sent,
+                clock=lambda: clock[0],
+                batch_writes_enabled=lambda: True,
+            )
+            with monkeypatch.context() as fault:
+                fault.setattr(board.factory.tickets, "reserve_notification_batch", refuse_pair)
+                if failure == "competing-pair":
+                    first_pass = asyncio.create_task(first_worker.run_pass())
+                    try:
+                        assert await asyncio.to_thread(failed.wait, 10)
+                        await fresh_worker.run_pass()
+                    finally:
+                        release.set()
+                        await first_pass
+                else:
+                    await first_worker.run_pass()
+                await fresh_worker.run_pass()
+                creation_turns = [
+                    turn
+                    for turn in board.sent.turns
+                    if f"Ticket `{pair['id']}`: created." in turn.text
+                ]
+                comment_turns = [
+                    turn for turn in board.sent.turns if "comment fallback" in turn.text
+                ]
+                assert len(creation_turns) == len(comment_turns) == 1, (first_lane, failure)
+                assert comment_turns[0].session_id == old_router
+                assert len({turn.stable_id for turn in board.sent.turns}) == (
+                    1 if failure == "competing-pair" else 2
+                ), (first_lane, failure)
+                before_restart = list(board.sent.turns)
+                clock[0] = pair["created_at"] + notifications.NO_ROUTER_MAX_AGE_SECONDS - 1
+                restarted = FactoryNotifications(
+                    board.factory,
+                    board.sent,
+                    clock=lambda: clock[0],
+                    batch_writes_enabled=lambda: True,
+                )
+                restarted._next_lane = first_lane
+                await restarted.run_pass()
+                clock[0] += 62
+                await restarted.run_pass()
+                assert board.sent.turns == before_restart, (first_lane, failure)
+                assert pair_attempts == (2 if failure == "competing-pair" else 1)
 
 
 @pytest.mark.asyncio
