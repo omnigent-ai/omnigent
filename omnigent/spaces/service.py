@@ -314,10 +314,10 @@ def _requested_by(value: Any) -> str | None:
 
 
 def _requested_by_viewer(value: Any, viewer: SpaceViewer) -> bool:
-    """Whether *viewer* asked for a ledger entry; one that names no requester is anyone's."""
+    """Whether *viewer* asked for a ledger entry. One that names no requester belongs to nobody."""
     requester = _requested_by(value)
     if requester is None:
-        return True
+        return False
     return viewer.wrote(requester, value.get("requester_registration"))
 
 

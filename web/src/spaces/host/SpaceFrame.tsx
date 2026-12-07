@@ -1225,12 +1225,14 @@ export function SpaceFrame({
           <DialogFooter>
             <Button
               variant="outline"
+              className="mobile-touch-target"
               componentId="spaces.sessions_access.decline"
               onClick={() => settleSessionsAccess(false)}
             >
               Don’t allow
             </Button>
             <Button
+              className="mobile-touch-target"
               componentId="spaces.sessions_access.allow"
               onClick={() => settleSessionsAccess(true)}
             >
