@@ -19,7 +19,12 @@ from tempfile import NamedTemporaryFile
 
 from omnigent.entities import ConversationItem
 from omnigent.factory.background import background_scope
-from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, effective_router, retired_identities
+from omnigent.factory.identity_store import (
+    IDENTITY_PAGE_MAX,
+    effective_router,
+    parse_id,
+    retired_identities,
+)
 from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
@@ -31,6 +36,7 @@ from omnigent.stores.conversation_store import (
     STUCK_NOTIFIED_LABEL_KEY,
     ConversationStore,
 )
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 _logger = logging.getLogger(__name__)
 STUCK_AFTER_S = 20 * 60
@@ -212,7 +218,7 @@ class StuckToolCallCheck:
             progressed = open_tool_call(item) is None or (
                 item is not None
                 and receipt is not None
-                and receipt != self._receipt(workspace_id, session_id, item.id)
+                and receipt.split(":", 1)[0] != self._receipt(workspace_id, session_id, item.id)
             )
             # A handoff removes local ownership while the persisted turn keeps running.
             if (
@@ -247,7 +253,8 @@ class StuckToolCallCheck:
                 return
             assert item is not None
             receipt = self._receipt(workspace_id, session_id, item.id)
-            if conv.labels.get(STUCK_NOTIFIED_LABEL_KEY) == receipt:
+            notified = conv.labels.get(STUCK_NOTIFIED_LABEL_KEY)
+            if notified == receipt:
                 await self._remember(workspace_id, session_id)
                 return
             minutes = int((self._clock() - call.opened_at) // 60)
@@ -260,19 +267,50 @@ class StuckToolCallCheck:
                 self._factory.identities.list_identities, project.id, limit=IDENTITY_PAGE_MAX
             )
             roles_by_id = {role.id: role for role in roles.items if role.id not in retired}
-            router_role = roles_by_id.get(effective_router(settings, list(roles_by_id)) or "")
+            pinned = notified.split(":", 1) if notified else []
+            destination = pinned[1] if len(pinned) == 2 and pinned[0] == receipt else None
+            router_role = (
+                next(
+                    (
+                        role
+                        for role in roles_by_id.values()
+                        if role.active_session_id == destination
+                    ),
+                    None,
+                )
+                if destination is not None
+                else roles_by_id.get(effective_router(settings, list(roles_by_id)) or "")
+            )
+            router_session_id = (
+                destination or router_role.active_session_id if router_role is not None else None
+            )
             router = (
                 await asyncio.to_thread(
-                    self._factory.project_session, project, router_role.active_session_id
+                    store.get_conversation,
+                    router_session_id,
+                    label_keys=(PROJECT_IDENTITY_LABEL_KEY, CLOSED_LABEL_KEY),
                 )
-                if router_role is not None
+                if router_session_id is not None
                 else None
             )
             if (
                 router_role is None
                 or router is None
+                or router.archived
+                or is_session_closed(router.labels, router.title)
+                or parse_id(router.project_id) != parse_id(project.id)
+                or self._factory.owner_of_session(router) != project.user_id
                 or router.id == session_id
                 or router.labels.get(PROJECT_IDENTITY_LABEL_KEY) != router_role.id
+            ):
+                return
+            decision = f"{receipt}:{router.id}"
+            if destination is None and not await asyncio.to_thread(
+                store.replace_label_if,
+                session_id,
+                STUCK_NOTIFIED_LABEL_KEY,
+                expected=notified,
+                value=decision,
             ):
                 return
             title = defuse_tags(conv.title or "Untitled", WRAPPER_TAGS)
@@ -285,9 +323,8 @@ class StuckToolCallCheck:
                 "[Stuck tool call] For the project's router (the Lead by default): "
                 f"session `{session_id}` has been on one tool call for "
                 f"{minutes} min with no output:\n\n{details}\n\n"
-                "If it is stuck, stop its turn with "
-                f'sys_session_interrupt(session_id="{session_id}"). It keeps its context; '
-                "then message it about what to do instead."
+                "If it is stuck, ask the session's owner to open its page and press Stop. "
+                "It keeps its context; then message it about what to do instead."
             )
             accepted = await self._delivery.deliver(
                 router.id,
@@ -302,5 +339,9 @@ class StuckToolCallCheck:
             )
             if accepted is True:
                 await asyncio.to_thread(
-                    store.set_labels, session_id, {STUCK_NOTIFIED_LABEL_KEY: receipt}
+                    store.replace_label_if,
+                    session_id,
+                    STUCK_NOTIFIED_LABEL_KEY,
+                    expected=decision,
+                    value=receipt,
                 )
