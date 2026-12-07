@@ -205,6 +205,7 @@ export function TicketCard({
   dragging = false,
   desktopPresentation = false,
 }: TicketCardProps) {
+  const commentLabel = `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`;
   useEffect(() => {
     onHover?.(refreshing(ticket));
     onFocus?.(refreshing(ticket));
@@ -231,7 +232,7 @@ export function TicketCard({
       onFocus={() => onFocus?.(relationOf(ticket))}
       onBlur={() => onFocus?.(releasing(ticket.id))}
       className={cn(
-        "group/ticket-card flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs outline-none transition-colors",
+        "flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs outline-none transition-colors",
         "hover:border-primary/60 hover:bg-primary/5 hover:ring-2 hover:ring-primary/15",
         "focus-visible:border-primary/60 focus-visible:bg-primary/5 focus-visible:ring-2 focus-visible:ring-ring",
         related && "border-muted-foreground/50 bg-muted/30",
@@ -288,20 +289,15 @@ export function TicketCard({
           )}
         </span>
         {ticket.comment_count > 0 && (
-          <span
-            className="flex shrink-0 items-center gap-1 tabular-nums"
-            title={`${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`}
-          >
+          <span className="flex shrink-0 items-center gap-1 tabular-nums" title={commentLabel}>
             {desktopPresentation ? (
               <>
                 <MessageSquareIcon aria-hidden className="size-3.5" />
                 <span aria-hidden>{ticket.comment_count}</span>
-                <span className="sr-only">
-                  {`${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`}
-                </span>
+                <span className="sr-only">{commentLabel}</span>
               </>
             ) : (
-              `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`
+              commentLabel
             )}
           </span>
         )}

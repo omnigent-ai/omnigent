@@ -1,4 +1,4 @@
-"""Ticket filter DDL is additive and retry-safe; current writers require its columns."""
+"""Ticket filter DDL is additive and retry-safe; owner reads require its columns."""
 
 from __future__ import annotations
 
@@ -202,9 +202,6 @@ def test_upgrade_preserves_rows_and_downgrade_can_upgrade_again(
     project = uuid4().hex
     actor = EventActor(user_id="owner@example.com")
     ticket_id = _insert_legacy_ticket(engine, project)
-    with workspace_scope(0):
-        ticket = store.get_ticket(project, ticket_id)
-        assert ticket is not None
     before = {c["name"] for c in sa.inspect(engine).get_columns("project_tickets")}
     _migrate(engine, "upgrade", _REVISION)
     _assert_schema(engine)
@@ -216,10 +213,13 @@ def test_upgrade_preserves_rows_and_downgrade_can_upgrade_again(
             conn.execute(sa.text("SELECT owner_id, assignee_id, kind FROM project_tickets")).one()
         ) == (None, None, None)
     with workspace_scope(0), Session(engine) as session:
-        row = session.get(SqlProjectTicket, (0, ticket.project_id, ticket.id))
+        row = session.get(SqlProjectTicket, (0, project, ticket_id))
         assert row is not None
         row.owner_id, row.assignee_id, row.kind = "owner@example.com", uuid4().hex, "task"
         session.commit()
+    with workspace_scope(0):
+        ticket = store.get_ticket(project, ticket_id)
+        assert ticket is not None and ticket.owner_id == "owner@example.com"
     populated = _ticket_schema_and_rows(engine)
     _migrate(engine, "downgrade", _PREVIOUS)
     assert _ticket_schema_and_rows(engine) == populated
@@ -327,10 +327,10 @@ def test_downgrade_retries_after_lost_stamp(
     store = _store(engine, monkeypatch)
     project = uuid4().hex
     ticket_id = _insert_legacy_ticket(engine, project)
+    _migrate(engine, "upgrade", _REVISION)
     with workspace_scope(0):
         ticket = store.get_ticket(project, ticket_id)
         assert ticket is not None
-    _migrate(engine, "upgrade", _REVISION)
     upgraded = _ticket_schema_and_rows(engine)
 
     def interrupt_stamp(*args: Any, **kwargs: Any) -> Any:
@@ -370,17 +370,20 @@ def test_downgrade_in_caller_owned_transaction(postgres_revision_engine: sa.Engi
     _assert_schema(engine)
 
 
-def test_model_defers_unset_filter_columns() -> None:
+def test_model_loads_owner_and_defers_unused_filter_columns() -> None:
     mapper = sa.inspect(SqlProjectTicket)
     for name in _COLUMNS:
         prop = mapper.attrs[name]
-        assert prop.deferred and prop.raiseload
+        if name == "owner_id":
+            assert not prop.deferred and not prop.raiseload
+        else:
+            assert prop.deferred and prop.raiseload
         column = SqlProjectTicket.__table__.c[name]
         assert column.type.should_evaluate_none
         assert column.nullable and column.default is None and column.server_default is None
 
 
-def test_ticket_store_reads_before_and_writes_after_filter_columns(
+def test_ticket_store_requires_owner_column_and_defers_other_filters(
     ticket_store_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     engine = ticket_store_engine
@@ -398,11 +401,14 @@ def test_ticket_store_reads_before_and_writes_after_filter_columns(
         with workspace_scope(0):
             project, session_id = uuid4().hex, uuid4().hex
             ticket_id = _insert_legacy_ticket(engine, project)
-            legacy = store.get_ticket(project, ticket_id)
-            assert legacy is not None and store.list_tickets(project).items == [legacy]
-            for column in _COLUMNS:
+            with pytest.raises(sa.exc.DBAPIError, match="owner_id"):
+                store.get_ticket(project, ticket_id)
+            for column in _COLUMNS[1:]:
                 assert not any(re.search(rf"\b{column}\b", stmt) for stmt in statements)
             _migrate(engine, "upgrade", _REVISION)
+            legacy = store.get_ticket(project, ticket_id)
+            assert legacy is not None and legacy.owner_id is None
+            assert store.list_tickets(project).items == [legacy]
             assert store.delete_ticket(project, ticket_id)
             actor = EventActor(user_id="owner@example.com")
             ticket = store.create_ticket(
@@ -435,7 +441,9 @@ def test_ticket_store_reads_before_and_writes_after_filter_columns(
         sa.event.remove(engine, "before_cursor_execute", record)
     for column in _COLUMNS:
         selects = [stmt for stmt in statements if stmt.lstrip().upper().startswith("SELECT")]
-        assert not any(re.search(rf"\b{column}\b", statement) for statement in selects)
+        assert any(re.search(rf"\b{column}\b", statement) for statement in selects) == (
+            column == "owner_id"
+        )
         assert any(
             re.search(rf"\b{column}\b", statement)
             for statement in statements
@@ -455,7 +463,8 @@ def test_ticket_store_reads_before_and_writes_after_filter_columns(
         with Session(engine) as session:
             row = session.get(SqlProjectTicket, (0, ticket.project_id, ticket.id))
             assert row is not None
-            for name in _COLUMNS:
+            assert row.owner_id is None
+            for name in _COLUMNS[1:]:
                 with pytest.raises(sa.exc.InvalidRequestError, match="raiseload"):
                     getattr(row, name)
             row.owner_id, row.assignee_id, row.kind = "owner@example.com", uuid4().hex, None

@@ -9,6 +9,9 @@ toggle all run the same toggle; on a narrow page they open the tree's popover. S
 the filesystem PUT endpoint (no agent run); the width rules are in the unit tests
 (``useRememberedPaneWidth``).
 
+With no file open, the tree always shows, with no toggle, and Go to file shows beside it
+only on a page wide enough to dock it.
+
 On a real host's repository, the trees follow the rail: a 1280px window's default rail is too
 narrow to dock the Files tree, a wider rail docks it, both trees widen with the rail at the
 same share, and hiding the tree leaves the toolbar in place.
@@ -221,6 +224,43 @@ def test_the_tree_shows_and_hides_from_the_chord_the_palette_and_the_toolbar(
     expect(header).to_have_count(0)
     run_palette(page, "Show Files tree")
     expect(header).to_be_visible()
+
+
+def test_with_no_file_open_the_tree_always_shows_and_go_to_file_only_beside_it(
+    page: Page, readme_session: tuple[str, str]
+) -> None:
+    """An empty Files tab has one toolbar, the tree's, and no toggle; Go to file needs room."""
+    base_url, session_id = readme_session
+    sidebar = open_workspace(page, base_url, session_id)
+    _open_app(page, sidebar, "Files")
+    place = sidebar.locator('[data-testid="workspace-files-place"]:visible')
+    header = place.get_by_test_id("files-page-tree-header")
+    expect(header).to_be_visible(timeout=30_000)
+    expect(place.get_by_role("treeitem", name="README.md", exact=True)).to_be_visible()
+    toggles = place.get_by_role("button", name=re.compile(r"^(Show|Hide) Files tree$"))
+    # The page's own Go to file, not the tree header's "Go to file in workspace…".
+    go_to_file = place.get_by_role("button", name=re.compile(r"^Go to file(?! in workspace)"))
+
+    # Too narrow to dock: the tree is the page, with nothing drawn under it.
+    expect(toggles).to_have_count(0)
+    expect(place.get_by_text("Open a file", exact=True)).to_have_count(0)
+    expect(go_to_file).to_have_count(0)
+    # The chord that hides the tree beside a file leaves it here.
+    page.keyboard.press(_toggle_tree_chord(page))
+    expect(header).to_be_visible()
+
+    # Wide enough to dock: the tree sits beside Go to file, still with no toggle.
+    page.get_by_role("button", name="Full screen", exact=True).click()
+    expect(go_to_file).to_be_visible()
+    expect(toggles).to_have_count(0)
+    tree_box, button_box = header.bounding_box(), go_to_file.bounding_box()
+    assert tree_box is not None and button_box is not None
+    assert button_box["x"] + button_box["width"] <= tree_box["x"]
+
+    # A file brings back its toolbar and the toggle.
+    place.get_by_role("treeitem", name="README.md", exact=True).click()
+    expect(place.get_by_text("readme-sentinel")).to_be_visible(timeout=30_000)
+    expect(place.get_by_role("button", name="Hide Files tree")).to_be_visible()
 
 
 def test_a_narrow_page_opens_the_tree_popover_from_the_chord(

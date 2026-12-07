@@ -159,7 +159,7 @@ class FactorySettingsSnapshot:
 
     @cached_property
     def _lead_exists(self) -> bool:
-        return self.identities.get_identity(self.project_id, LEAD_IDENTITY_UUID) is not None
+        return self.identities.identity_exists(self.project_id, LEAD_IDENTITY_UUID)
 
 
 def factory_turned_on(snapshot: FactorySettingsSnapshot) -> bool:

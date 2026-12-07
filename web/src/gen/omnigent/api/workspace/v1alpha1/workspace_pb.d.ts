@@ -379,7 +379,7 @@ export declare type SearchFilesRequest = Message<"omnigent.api.workspace.v1alpha
   exclude: string[];
 
   /**
-   * Also search files Git ignores.
+   * Also search files Git ignores. Only with FILE_SEARCH_SOURCE_WORKING_TREE.
    *
    * @generated from field: bool include_git_ignored = 7;
    */
@@ -400,11 +400,17 @@ export declare type SearchFilesRequest = Message<"omnigent.api.workspace.v1alpha
 
   /**
    * Look for untracked files again now, even if a search just did. Send it
-   * once, for the user's retry, not on follow-up requests.
+   * once, for the user's retry, not on follow-up requests. Only with
+   * FILE_SEARCH_SOURCE_WORKING_TREE.
    *
    * @generated from field: bool retry_untracked = 10;
    */
   retryUntracked: boolean;
+
+  /**
+   * @generated from field: omnigent.api.workspace.v1alpha1.FileSearchSource source = 11;
+   */
+  source: FileSearchSource;
 };
 
 /**
@@ -487,12 +493,21 @@ export declare type SearchFilesResponse = Message<"omnigent.api.workspace.v1alph
   refreshing: boolean;
 
   /**
-   * Untracked files couldn't be listed, so new files not yet in Git may be
-   * missing. Ask again with `retry_untracked`.
+   * Untracked files were left out: FILE_SEARCH_SOURCE_GIT_INDEX was used, or
+   * they couldn't be listed. New files not yet in Git may be missing; ask
+   * again with FILE_SEARCH_SOURCE_WORKING_TREE and `retry_untracked`.
    *
    * @generated from field: bool untracked_unavailable = 6;
    */
   untrackedUnavailable: boolean;
+
+  /**
+   * The list the host searched. FILE_SEARCH_SOURCE_WORKING_TREE outside a
+   * repository, where it walks the disk. Unset from a host that predates it.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.FileSearchSource source = 7;
+   */
+  source: FileSearchSource;
 };
 
 /**
@@ -4000,6 +4015,45 @@ export enum FileSearchMode {
  * Describes the enum omnigent.api.workspace.v1alpha1.FileSearchMode.
  */
 export declare const FileSearchModeSchema: GenEnum<FileSearchMode>;
+
+/**
+ * Which list of files a SearchFiles request searches in a Git repository.
+ * Outside a repository the host walks the disk whichever is asked.
+ *
+ * @generated from enum omnigent.api.workspace.v1alpha1.FileSearchSource
+ */
+export enum FileSearchSource {
+  /**
+   * The default: FILE_SEARCH_SOURCE_GIT_INDEX.
+   *
+   * @generated from enum value: FILE_SEARCH_SOURCE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * Only the files in Git's index, as `git ls-files` lists them, without
+   * walking the disk, so a large checkout answers at once. Untracked and
+   * ignored files are left out and `untracked_unavailable` is set. Feature
+   * "search_files.git_index".
+   *
+   * @generated from enum value: FILE_SEARCH_SOURCE_GIT_INDEX = 1;
+   */
+  GIT_INDEX = 1,
+
+  /**
+   * Git's index plus the untracked files found by walking the disk, and
+   * ignored files too with `include_git_ignored`. Feature
+   * "search_files.working_tree".
+   *
+   * @generated from enum value: FILE_SEARCH_SOURCE_WORKING_TREE = 2;
+   */
+  WORKING_TREE = 2,
+}
+
+/**
+ * Describes the enum omnigent.api.workspace.v1alpha1.FileSearchSource.
+ */
+export declare const FileSearchSourceSchema: GenEnum<FileSearchSource>;
 
 /**
  * @generated from enum omnigent.api.workspace.v1alpha1.SearchOrder
