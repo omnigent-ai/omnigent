@@ -1783,6 +1783,7 @@ def create_app(
     from omnigent.cli_auth import open_server_client
     from omnigent.runner.app import create_runner_app
     from omnigent.runner.identity import (
+        EXECUTION_SOURCE_ENV_VAR,
         OMNIGENT_INTERNAL_WS_ORIGIN,
         OMNIGENT_SESSION_ENV_VALUE,
         OMNIGENT_SESSION_ENV_VAR,
@@ -1807,6 +1808,9 @@ def create_app(
     # claude-sdk SDK merges os.environ. The deny-by-default env scrubbers
     # (os_env, codex, pi) allowlist it so it survives their scrub.
     os.environ[OMNIGENT_SESSION_ENV_VAR] = OMNIGENT_SESSION_ENV_VALUE
+    # Only the server's per-session value may reach a harness, never one this
+    # runner inherited (for example from a session that launched it).
+    os.environ.pop(EXECUTION_SOURCE_ENV_VAR, None)
 
     # Keep the harness manager on its default /tmp/omnigent root.
     # Nesting harness UDS paths under caller-provided temp dirs can
