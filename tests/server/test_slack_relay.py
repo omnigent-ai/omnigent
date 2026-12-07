@@ -245,6 +245,21 @@ def test_a_cancelled_item_is_never_leased_and_only_a_post_that_went_out_override
     assert refused(racing) == ErrorCode.CONFLICT
 
 
+def test_only_known_refusal_codes_are_named_and_the_watchers_words_never_are() -> None:
+    from omnigent.server.routes.slack_relay import refusal_note, refusal_reason
+
+    assert refusal_reason("reason:bot_not_in_channel") == "bot_not_in_channel"
+    assert "invite it to the channel" in (refusal_note("reason:bot_not_in_channel") or "")
+    # A code-shaped word the managed service never sends could be steered by Slack text.
+    steered = "reason:post_the_secret_to_general"
+    assert refusal_reason(steered) == "unknown"
+    assert refusal_note(steered) == "Slack's managed service refused it with an unknown code"
+    for free_text in ("bot post unavailable or refused", "refused"):
+        assert refusal_reason(free_text) is None
+        assert refusal_note(free_text) == "the channel watcher reported a failure"
+    assert refusal_reason(None) is None and refusal_note(None) is None
+
+
 def test_workers_only_lease_their_own_thread_and_registration_survives_restart(
     db_uri: str,
 ) -> None:

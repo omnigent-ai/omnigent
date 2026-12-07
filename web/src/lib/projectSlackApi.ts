@@ -47,7 +47,7 @@ export interface ProjectSlackOutboxItem {
   waited_s: number;
   attempts: number;
   stuck: boolean;
-  /** Slack's managed-service refusal code for the last try, when the watcher gave one. */
+  /** Slack's managed-service refusal code for the last try, or "unknown" for one it doesn't know. */
   reason: string | null;
   /** The start of the text, without its footer. */
   preview: string;

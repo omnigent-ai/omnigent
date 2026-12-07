@@ -114,10 +114,14 @@ REFUSAL_NOTES: dict[str, str] = {
 
 
 def refusal_reason(last_error: str | None) -> str | None:
-    """The refusal code the watcher reported for the last try, if it gave one."""
+    """The refusal code the watcher reported for the last try, if it gave one.
+
+    Only known codes are passed on; any other is ``"unknown"``, since the watcher reads
+    untrusted Slack text and could be steered into sending words shaped like a code.
+    """
     if last_error and last_error.startswith(_REASON_PREFIX):
         code = last_error.removeprefix(_REASON_PREFIX)
-        return code if _REFUSAL_REASON.fullmatch(code) else None
+        return code if code in REFUSAL_NOTES else "unknown"
     return None
 
 
@@ -128,7 +132,7 @@ def refusal_note(last_error: str | None) -> str | None:
     code = refusal_reason(last_error)
     if code is None:
         return "the channel watcher reported a failure"
-    return REFUSAL_NOTES.get(code, f"Slack's managed service refused it ({code})")
+    return REFUSAL_NOTES.get(code, "Slack's managed service refused it with an unknown code")
 
 
 def outbox_preview(text: str, limit: int = 140) -> str:
