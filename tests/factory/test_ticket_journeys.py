@@ -935,7 +935,9 @@ async def test_list_card_query_budget_is_constant(
     assert all(row["ask"]["responders"] == [BOB] for row in listed["data"])
 
 
-async def test_list_card_session_facts_follow_live_read_access(board: Any, db_uri: str) -> None:
+async def test_list_card_session_facts_follow_live_read_access(
+    board: Any, db_uri: str, caplog: pytest.LogCaptureFixture
+) -> None:
     """Guards activity disclosure as grants, sharing restrictions and session scope change."""
     from omnigent.db.db_models import SqlConversation
     from omnigent.db.utils import get_or_create_engine, now_epoch
@@ -1032,19 +1034,51 @@ async def test_list_card_session_facts_follow_live_read_access(board: Any, db_ur
     assert archived["state"] == "archived" and archived["can_respond"] is False
     sessions.update_conversation(session.id, archived=False)
 
-    # A driver failure must degrade the projection without dropping the ticket list.
-    def fail_session_read(_conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any) -> None:
-        if "FROM conversations" in sql:
-            raise sa.exc.OperationalError(sql, params, RuntimeError("Session lookup unavailable"))
+    # A failed hydration must neither drop the list nor log private cipher diagnostics.
+    from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 
-    engine = board.factory.tickets._engine
-    sa.event.listen(engine, "before_cursor_execute", fail_session_read)
-    try:
-        failed_read = (await board.request("GET"))["data"][0]
-    finally:
-        sa.event.remove(engine, "before_cursor_execute", fail_session_read)
-    assert failed_read["card_status"]["agents"][0] == unknown
-    assert failed_read["card_status"]["agents_total"] == 1
+    diagnostic = "private-cipher-diagnostic-example"
+    for failure in ("statement", "decode", "cipher", "chain", "driver"):
+
+        def fail_session_read(
+            _conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any, failure: str = failure
+        ) -> None:
+            if "FROM conversations" not in sql:
+                return
+            try:
+                raise RuntimeError(diagnostic)
+            except RuntimeError as cause:
+                if failure == "driver":
+                    raise sa.exc.OperationalError(sql, params, cause) from cause
+                if failure == "decode":
+                    raise EnvelopeDecodeError("Unreadable stored content") from cause
+                try:
+                    raise EnvelopeCipherUnavailableError("Storage unavailable") from cause
+                except EnvelopeCipherUnavailableError as unavailable:
+                    if failure == "cipher":
+                        raise
+                    if failure == "statement":
+                        raise sa.exc.StatementError(
+                            "Storage unavailable", sql, params, unavailable
+                        ) from unavailable
+                    raise RuntimeError("Hydration failed") from unavailable
+
+        engine = board.factory.tickets._engine
+        caplog.clear()
+        sa.event.listen(engine, "before_cursor_execute", fail_session_read)
+        try:
+            failed_read = (await board.request("GET"))["data"][0]
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", fail_session_read)
+        assert failed_read["card_status"]["agents"][0] == unknown
+        assert failed_read["card_status"]["agents_total"] == 1
+        assert diagnostic not in str(failed_read) and diagnostic not in caplog.text
+        records = [
+            record
+            for record in caplog.records
+            if record.name == "omnigent.factory.ticket_card_status"
+        ]
+        assert records and all(record.exc_info is None for record in records)
 
     # Cross-project and sub-agent links are deliberately outside this bounded projection.
     sessions.set_conversation_project(session.id, None)

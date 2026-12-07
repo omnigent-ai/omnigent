@@ -28,6 +28,10 @@ from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
+from tests.server.conftest import mock_llm as mock_llm
+from tests.server.conftest import runtime_init as runtime_init
+from tests.server.routes.test_factory_routes import AS_ALICE
+from tests.server.routes.test_factory_routes import server as server
 from tests.server.test_project_access_provider import ALICE
 
 ACTOR = EventActor(user_id=ALICE)
@@ -850,9 +854,10 @@ def test_agent_audits_describe_only_changed_fields(
     )
 
 
-@pytest.mark.parametrize("view", ["ticket", "list", "stage", "owner"])
-def test_views_never_read_private_role_instructions(
-    service: Any, monkeypatch: pytest.MonkeyPatch, view: str
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["ticket", "list", "stage", "owner", "route"])
+async def test_views_never_read_private_role_instructions(
+    service: Any, server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, view: str
 ) -> None:
     """Guards the critical view privacy grid that must never read private role instructions."""
     from omnigent.db import envelope
@@ -866,10 +871,19 @@ def test_views_never_read_private_role_instructions(
         name="Builder",
         actor_user_id=ALICE,
         instructions="private-role-instructions",
+        session_overrides={"model": "private-role-overrides"},
     )
     filed = tickets.create_ticket(
         factory, owner, title="Assigned", labels=[{"key": "assignee", "value": role.name}]
     )
+    if view == "route":
+        from tests.server.test_project_access_provider import _seed_session
+
+        client, _, _ = await server("factory")
+        linked = _seed_session(db_uri, ALICE)
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(linked, owner.project.id)
+        factory.tickets.link_session(owner.project.id, filed["id"], linked)
+        factory.identities.set_active_session(owner.project.id, role.id, linked)
     assert factory._stores["usage_delivery"].flush()
     decrypted: list[Any] = []
     decrypt = cipher.decrypt_many
@@ -881,7 +895,13 @@ def test_views_never_read_private_role_instructions(
 
     monkeypatch.setattr(cipher, "decrypt_many", record)
     with recorded_statements(engines=[factory.tickets._engine]) as statements:
-        if view == "ticket":
+        if view == "route":
+            response = await client.get(
+                f"/v1/projects/{owner.project.id}/tickets", headers=AS_ALICE
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["data"][0]["card_status"]["agents"][0]["name"] == "Builder"
+        elif view == "ticket":
             tickets.get_ticket(factory, owner, filed["id"])
         else:
             filters = (
@@ -893,9 +913,20 @@ def test_views_never_read_private_role_instructions(
             )
             tickets.list_tickets(factory, owner, **filters)
     assert not any(
-        isinstance(value, bytes) and b"private-role-instructions" in value for value in decrypted
+        isinstance(value, bytes)
+        and (b"private-role-instructions" in value or b"private-role-overrides" in value)
+        for value in decrypted
     )
-    assert all("project_identities.instructions" not in sql for sql in statements)
+    assert all(
+        "project_identities.instructions" not in sql
+        and "project_identities.session_overrides" not in sql
+        for sql in statements
+    ), [
+        sql
+        for sql in statements
+        if "project_identities.instructions" in sql
+        or "project_identities.session_overrides" in sql
+    ]
 
 
 @pytest.mark.parametrize("reverse", [False, True])

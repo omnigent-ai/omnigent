@@ -11,7 +11,6 @@ from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.factory.access import FactoryAccess, FactoryCaller
 from omnigent.factory.asks import needs_human, open_ask
-from omnigent.factory.identity_store import IDENTITY_PAGE_MAX
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import CARD_AGENTS_TOTAL_MAX, CARD_SESSIONS_MAX, parse_id
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC, effective_admin
@@ -201,7 +200,7 @@ def enrich_ticket_page(
         ]
         readable = _readable(access, caller.user_id, eligible)
         if readable:
-            roles = factory.identities.list_identities(caller.project.id, limit=IDENTITY_PAGE_MAX)
+            role_names = factory.identities.active_session_names(caller.project.id, list(readable))
             if factory.agent_store is not None:
                 agents = factory.agent_store.get_names(
                     list(
@@ -217,15 +216,9 @@ def enrich_ticket_page(
                     for session in sessions.values()
                     if session.id in readable and session.agent_id in agents
                 }
-            names.update(
-                {
-                    role.active_session_id: role.name
-                    for role in roles.items
-                    if role.active_session_id is not None and role.active_session_id in readable
-                }
-            )
-    except Exception:
-        _logger.exception("Could not read ticket card agent status")
+            names.update(role_names)
+    except Exception:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
+        _logger.warning("Could not read ticket card agent status")
     for row in rows:
         ask = open_ask(
             row["labels"],
