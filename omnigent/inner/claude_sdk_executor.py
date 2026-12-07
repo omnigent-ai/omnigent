@@ -2773,7 +2773,7 @@ class ClaudeSDKExecutor(Executor):
         if entrypoint := os.environ.get("OMNIGENT_CLAUDE_CODE_ENTRYPOINT"):
             self._extra_env["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
 
-        # Pass the retry budget and response-header timeout to the Claude CLI.
+        # Pass the retry budget, response-header timeout, and stream watchdog to the Claude CLI.
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
         self._extra_env.update(self._retry_policy.claude_cli.env())
 

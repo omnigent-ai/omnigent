@@ -2133,20 +2133,24 @@ def test_claude_terminal_env_keeps_a_user_claude_env_file(
 
 
 @pytest.mark.parametrize("source", ["ambient", "provider"])
-def test_claude_terminal_env_keeps_a_user_api_timeout(
-    monkeypatch: pytest.MonkeyPatch, source: str
+@pytest.mark.parametrize(
+    ("name", "user_value"),
+    [("API_TIMEOUT_MS", "600000"), ("CLAUDE_ENABLE_STREAM_WATCHDOG", "0")],
+)
+def test_claude_terminal_env_keeps_a_user_request_setting(
+    monkeypatch: pytest.MonkeyPatch, source: str, name: str, user_value: str
 ) -> None:
-    """A user's own API_TIMEOUT_MS wins over the default request timeout."""
+    """A user's own request timeout or stream watchdog setting wins over the default."""
     config = None
     if source == "ambient":
-        monkeypatch.setenv("API_TIMEOUT_MS", "600000")
+        monkeypatch.setenv(name, user_value)
     else:
-        monkeypatch.delenv("API_TIMEOUT_MS", raising=False)
-        config = ClaudeNativeUcodeConfig(env={"API_TIMEOUT_MS": "600000"})
+        monkeypatch.delenv(name, raising=False)
+        config = ClaudeNativeUcodeConfig(env={name: user_value})
 
     terminal_env = build_native_claude_terminal_env(config)
 
     if source == "provider":
-        assert terminal_env["API_TIMEOUT_MS"] == "600000"
+        assert terminal_env[name] == user_value
     else:
-        assert "API_TIMEOUT_MS" not in terminal_env
+        assert name not in terminal_env

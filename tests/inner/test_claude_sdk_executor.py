@@ -2855,6 +2855,7 @@ async def test_retry_policy_reaches_cli_options() -> None:
 
     assert options.env["CLAUDE_CODE_MAX_RETRIES"] == "2"
     assert options.env["API_TIMEOUT_MS"] == "45500"
+    assert options.env["CLAUDE_ENABLE_STREAM_WATCHDOG"] == "1"
     assert "ANTHROPIC_MAX_RETRIES" not in options.env
     assert "ANTHROPIC_REQUEST_TIMEOUT_SECONDS" not in options.env
 
