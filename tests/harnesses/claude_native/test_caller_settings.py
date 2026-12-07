@@ -244,13 +244,31 @@ async def test_no_caller_settings_does_not_start_validation_or_create_files(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ordinary_args", [False, True], ids=["split-string", "ordinary-args"])
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["unsandboxed", "sandboxed"])
 async def test_unsupported_env_split_settings_warn_without_disclosing_values(
-    tmp_path: Path, validator: AsyncMock, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    validator: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+    ordinary_args: bool,
+    sandboxed: bool,
 ) -> None:
     baseline = tmp_path / "bridge" / "claude-settings.json"
-    args = ["-S", "-v claude --settings private-caller.json", "--settings", str(baseline)]
+    baseline.parent.mkdir(mode=0o700)
+    baseline.write_text("{}")
+    args = (
+        ["-v", "claude", "--settings", '{"language":"English","private":"do-not-log"}']
+        if ordinary_args
+        else ["-S", "-v claude --settings private-caller.json"]
+    )
+    args.extend(["--settings", str(baseline)])
     instance = _instance(tmp_path, list(args))
     instance.command = "env"
+    if sandboxed:
+        instance.sandbox_policy = SandboxPolicy("linux_bwrap", True, [], [], [], False)
+    validator.side_effect = validation.CallerSettingsError(
+        validation.CallerSettingsErrorReason.VALIDATION_UNAVAILABLE
+    )
     await settings.prepare_claude_caller_settings(
         instance,
         bridge_dir=baseline.parent,
@@ -261,6 +279,7 @@ async def test_unsupported_env_split_settings_warn_without_disclosing_values(
     validator.assert_not_awaited()
     assert "unsupported_env_wrapper" in caplog.text
     assert "private-caller" not in caplog.text
+    assert "do-not-log" not in caplog.text
 
 
 @pytest.mark.parametrize("payload", ['{"secret":"do-not-log"', '["do-not-log"]', '{"x":NaN}'])

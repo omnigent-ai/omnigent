@@ -80,12 +80,12 @@ async def prepare_claude_caller_settings(
         sandbox_policy=instance.sandbox_policy,
     )
     wrapper = env_wrapper_launch(instance.command, instance.args, launch_env)
+    wrapper_start = len(instance.args) - len(wrapper.args) if wrapper is not None else 0
     workspace: Path | None = environment.cwd
     if wrapper is not None and Path(wrapper.command).name.removesuffix(".exe") == "claude":
         args = wrapper.args
-        start = len(instance.args) - len(args)
-        if start >= 0 and instance.args[start:] == args:
-            prefix = instance.args[:start]
+        if wrapper_start >= 0 and instance.args[wrapper_start:] == args:
+            prefix = instance.args[:wrapper_start]
         else:
             prefix = [] if wrapper.environment.inherit else ["-i"]
             for name in wrapper.environment.unset:
@@ -99,17 +99,20 @@ async def prepare_claude_caller_settings(
                     wrapper.command,
                 ]
             )
-    elif Path(instance.command).name == "env" and any(
-        "--settings" in arg
-        for index, arg in enumerate(instance.args)
-        if not (
-            arg == "--settings" and instance.args[index + 1 : index + 2] == [str(baseline_path)]
-        )
+    elif Path(instance.command).name == "env" and (
+        wrapper is None or wrapper_start < 0 or instance.args[wrapper_start:] != wrapper.args
     ):
-        _warn_unapplied_caller_settings("unsupported_env_wrapper")
-    if Path(instance.command).name == "env" and wrapper is None:
-        workspace = None
-    elif wrapper is not None and wrapper.chdir is not None:
+        if any(
+            "--settings" in arg
+            for index, arg in enumerate(instance.args)
+            if not (
+                arg == "--settings"
+                and instance.args[index + 1 : index + 2] == [str(baseline_path)]
+            )
+        ):
+            _warn_unapplied_caller_settings("unsupported_env_wrapper")
+        return
+    if wrapper is not None and wrapper.chdir is not None:
         workspace = environment.cwd / wrapper.chdir
     paths: set[Path] = set()
     has_baseline = False
