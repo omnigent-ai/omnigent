@@ -529,7 +529,7 @@ def test_ensure_local_omnigent_server_spawns_when_none_healthy(
     assert env["DATABRICKS_CONFIG_PROFILE"] == "ambient"
 
 
-@pytest.mark.parametrize("entrypoint", ["module", "console", "runner"])
+@pytest.mark.parametrize("entrypoint", ["module", "console", "runner", "pair-config"])
 def test_spawn_local_server_preserves_runtime_and_workspace(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entrypoint: str
 ) -> None:
@@ -549,11 +549,20 @@ def test_spawn_local_server_preserves_runtime_and_workspace(
     for name in ("PYTHONSAFEPATH", "PYTHONPATH", "OMNIGENT_DATABASE_URI"):
         monkeypatch.delenv(name, raising=False)
 
+    if entrypoint == "pair-config":
+        global_config = local_server.global_config_path()
+        global_config.parent.mkdir(parents=True)
+        global_config.write_text("admins: [global-admin]\n")
+        selected_config = tmp_path / "selected.yaml"
+        selected_config.write_text("admins: [explicit-admin]\n")
+        monkeypatch.setenv("OMNIGENT_CONFIG", str(selected_config))
     with patch.object(local_server.subprocess, "Popen") as popen:
-        local_server._spawn_local_server(8765, "")
+        local_server._spawn_local_server(8765, "", two_process=entrypoint == "pair-config")
     popen.assert_called_once()
     args = popen.call_args.args[0]
     kwargs = popen.call_args.kwargs
+    if entrypoint == "pair-config":
+        assert args[args.index("--config") + 1] == str(selected_config)
     module_index = args.index("-m")
     assert args[module_index + 1 : module_index + 3] == ["omnigent.cli", "server"]
     # Exercise the captured interpreter options without starting a server

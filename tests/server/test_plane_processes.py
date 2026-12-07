@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 import httpx
 import psutil
 import pytest
+from click import ClickException
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -268,8 +269,46 @@ if "--plane" in sys.argv:
         }
         plain_command = [sys.executable, "-m", "omnigent.cli", "server", "--no-open"]
         command = [*plain_command, "--two-process"]
-        parents = []
+        owned = {}
         foreground = None
+
+        def remember_record():
+            try:
+                value = json.loads(record_path.read_text())
+            except (OSError, ValueError):
+                return
+            for entry in [value.get("parent", {}), *value.get("children", [])]:
+                if entry.get("started") is not None:
+                    owned[(entry["pid"], entry["started"])] = entry
+
+        def cleanup():
+            from omnigent.planes.supervisor import _identity, _process
+
+            remember_record()
+            # A failed background command can detach before writing any record.
+            for process in psutil.process_iter():
+                try:
+                    if process.environ().get("OMNIGENT_DATA_DIR") == directory:
+                        entry = _identity(process.pid)
+                        owned[(entry["pid"], entry["started"])] = entry
+                except (psutil.Error, ClickException):
+                    continue
+            processes = [p for entry in owned.values() if (p := _process(entry)) is not None]
+            for process in processes:
+                with suppress(psutil.NoSuchProcess):
+                    process.terminate()
+            psutil.wait_procs(processes, timeout=20)
+            for entry in owned.values():
+                process = _process(entry)
+                if process is not None:
+                    with suppress(psutil.NoSuchProcess):
+                        process.kill()
+            psutil.wait_procs(processes, timeout=5)
+            if foreground is not None:
+                foreground.wait(timeout=5)
+            assert not [entry["pid"] for entry in owned.values() if _process(entry)], (
+                "owned plane process survived test cleanup"
+            )
 
         def read_record():
             try:
@@ -279,16 +318,21 @@ if "--plane" in sys.argv:
                 return None
 
         def background():
-            result = subprocess.run(
-                [*command, "--background"],
-                env=env,
-                cwd=_REPO,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
+            try:
+                result = subprocess.run(
+                    [*command, "--background"],
+                    env=env,
+                    cwd=_REPO,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            finally:
+                # Take ownership even if readiness, the launcher, or a later assertion fails.
+                remember_record()
             assert result.returncode == 0, result.stdout + result.stderr
             poll_until(read_record, timeout_s=90, interval_s=0.1)
+            remember_record()
             return read_record()
 
         def gone(pid):
@@ -527,7 +571,7 @@ if "--plane" in sys.argv:
                     poll_until(lambda pid=old_parent: gone(pid), timeout_s=10, interval_s=0.1)
                     record = background()
                     assert record["parent"]["pid"] != old_parent
-                parents.append(record["parent"]["pid"])
+                remember_record()
                 assert len(record["children"]) == 2
                 child_envs = [psutil.Process(item["pid"]).environ() for item in record["children"]]
                 for item in record["children"]:
@@ -588,7 +632,7 @@ if "--plane" in sys.argv:
                 interval_s=0.1,
             )
             record = background()
-            parents.append(record["parent"]["pid"])
+            remember_record()
             project_pid, session_pid = [item["pid"] for item in record["children"]]
             os.kill(project_pid, signal.SIGSTOP)
             (root / "local_server.pid").unlink()
@@ -630,9 +674,4 @@ if "--plane" in sys.argv:
                 if not gone(session_pid):
                     os.kill(session_pid, signal.SIGKILL)
         finally:
-            for pid in set(parents):
-                if not gone(pid):
-                    os.kill(pid, signal.SIGTERM)
-            if foreground is not None and foreground.poll() is None:
-                foreground.terminate()
-                foreground.wait(timeout=30)
+            cleanup()

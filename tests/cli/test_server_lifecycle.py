@@ -196,7 +196,15 @@ def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: s
         "yaml-keys",
         "adopt-missing-key",
         "adopt-bad-record",
+        "adopt-runner-token",
         "public-key",
+        "runner-token-replaced",
+        "runner-token-added",
+        "runner-token-removed",
+        "auth-header",
+        "runner-token-empty",
+        "ambient-provider",
+        "environment-config",
     ],
 )
 def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypatch, caplog, case):
@@ -208,9 +216,9 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
     import httpx
     import yaml
 
-    from omnigent.cli import _resolve_server_configuration
+    from omnigent.cli import _apply_bind_auth_defaults, _resolve_server_configuration
     from omnigent.host.local_server import server_config_signature
-    from omnigent.planes.supervisor import _identity, signature
+    from omnigent.planes.supervisor import _identity, policy_signature, signature
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "/proxy")
@@ -218,6 +226,9 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
     auth_vars = ("OMNIGENT_AUTH_PROVIDER", "OMNIGENT_AUTH_ENABLED", "OMNIGENT_LOCAL_SINGLE_USER")
     for variable in auth_vars:
         monkeypatch.delenv(variable, raising=False)
+    monkeypatch.delenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", raising=False)
+    if case in {"runner-token-replaced", "runner-token-removed"}:
+        monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "runner-policy-before")
     host = "0.0.0.0" if case == "non-loopback" else "127.0.0.1"
     if host == "0.0.0.0":
         monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
@@ -246,6 +257,16 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
         "/proxy",
         "--no-open",
     ]
+    if case == "environment-config":
+        monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "user"))
+        user = tmp_path / "user" / "config.yaml"
+        user.parent.mkdir()
+        user.write_text("admins: [global-admin]\n")
+        monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+        resolved = _resolve_server_configuration(None, None, None, None, for_pair=True)
+        assert resolved["server_config"] == settings
+        assert os.environ["OMNIGENT_CONFIG"] == str(config)
+        return
     effective = _resolve_server_configuration(str(config), None, None, None, for_pair=True)
     if case == "background-equivalent":
         arguments.remove("--no-open")
@@ -257,10 +278,21 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
             "--artifact-location",
             effective["artifact_location"],
         ]
+    _apply_bind_auth_defaults(host)
+    if case == "non-loopback":
+        from omnigent.server.accounts_secret import load_or_generate_cookie_secret
+
+        monkeypatch.setenv(
+            "OMNIGENT_ACCOUNTS_COOKIE_SECRET",
+            load_or_generate_cookie_secret(effective["artifact_location"]),
+        )
     with cli.commands["server"].make_context("server", list(arguments)) as ctx:
         recorded_signature = signature(
             ctx.params, configuration=effective, local_server=host != "0.0.0.0"
         )
+    recorded_policy = policy_signature(
+        tmp_path, local_server=host != "0.0.0.0", url="http://127.0.0.1:9100"
+    )
     runtime_signature = server_config_signature(two_process=True)
     monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH")
     for variable in auth_vars:
@@ -268,10 +300,11 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
     changed = case not in {
         "loopback",
         "non-loopback",
-        "admin-password",
         "clock-shift",
         "background-equivalent",
         "yaml-keys",
+        "runner-token-empty",
+        "ambient-provider",
     }
     if case == "background-equivalent":
         arguments = ["--two-process"]
@@ -306,6 +339,17 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
         (tmp_path / "plane-signature.key").chmod(0)
     elif case == "missing-key":
         (tmp_path / "plane-signature.key").unlink()
+    elif case in {"runner-token-replaced", "runner-token-added"}:
+        monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "runner-policy-after")
+    elif case == "runner-token-removed":
+        monkeypatch.delenv("OMNIGENT_RUNNER_TUNNEL_TOKEN")
+    elif case == "runner-token-empty":
+        monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "")
+    elif case == "auth-header":
+        monkeypatch.setenv("OMNIGENT_AUTH_HEADER", "X-Other-Principal")
+    elif case == "ambient-provider":
+        monkeypatch.setenv("OPENAI_API_KEY", "unrelated-provider-value")
+        monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "unrelated-profile")
     elif case == "public-key":
         (tmp_path / "plane-signature.key").chmod(0o644)
     elif case == "admin-password":
@@ -319,6 +363,7 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
                     "ready": True,
                     "stopping": case == "stopping",
                     "signature": recorded_signature,
+                    "policy_signature": recorded_policy,
                     "runtime_signature": runtime_signature,
                     "local_signature": runtime_signature,
                     "url": "http://127.0.0.1:9100",
@@ -351,8 +396,14 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
             monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "/proxy")
             if case == "adopt-missing-key":
                 (tmp_path / "plane-signature.key").unlink()
-                assert adoptable(tmp_path) == "http://127.0.0.1:9100"
+                assert adoptable(tmp_path) is None
                 assert not (tmp_path / "plane-signature.key").exists()
+                assert "not adoptable" in caplog.text
+            elif case == "adopt-runner-token":
+                assert adoptable(tmp_path) == "http://127.0.0.1:9100"
+                monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "changed-adoption-policy")
+                assert adoptable(tmp_path) is None
+                assert "policy differs" in caplog.text
             else:
                 (tmp_path / "plane-pair.json").write_text("invalid JSON")
                 assert adoptable(tmp_path) is None
@@ -377,6 +428,12 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
         else:
             assert result.exit_code == 0, result.output
             assert "reusing" in result.output
+    stored = (tmp_path / "plane-pair.json").read_text()
+    assert "runner-policy-before" not in stored and "runner-policy-after" not in stored
+    assert "test-bootstrap-value" not in stored
+    assert (
+        "runner-policy-before" not in result.output and "runner-policy-after" not in result.output
+    )
     if case == "missing-key":
         assert not (tmp_path / "plane-signature.key").exists()
     if case not in {"bad-key", "unreadable-key", "missing-key", "public-key"}:

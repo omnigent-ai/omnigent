@@ -175,8 +175,12 @@ def _resolve_server_configuration(
         load_server_config,
     )
 
-    if for_pair and config_path is None and global_config_path().exists():
-        config_path = str(global_config_path())
+    if for_pair and config_path is None:
+        explicit = os.environ.get("OMNIGENT_CONFIG", "").strip()
+        if explicit:
+            config_path = explicit
+        elif global_config_path().exists():
+            config_path = str(global_config_path())
     cfg = _load_config(config_path)
     authority_id = cfg.get("shared_preferences_authority_id")
     if authority_id is not None:
@@ -5123,17 +5127,33 @@ def server(
             )
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
+        pair_local = (
+            _is_canonical_local_server or os.environ.get("OMNIGENT_PLANE_LOCAL_PAIR") == "1"
+        )
+        from omnigent.server.auth import resolve_auth_source
+
+        if resolve_auth_source() == "accounts":
+            from omnigent.server.accounts_secret import load_or_generate_cookie_secret
+
+            cookie_root = (
+                _local_data_dir() if pair_local else resolved_configuration["artifact_location"]
+            )
+            os.environ.setdefault(
+                "OMNIGENT_ACCOUNTS_COOKIE_SECRET", load_or_generate_cookie_secret(cookie_root)
+            )
         pair_signature = supervisor.signature(
             ctx.params,
             configuration=resolved_configuration,
-            local_server=_is_canonical_local_server
-            or os.environ.get("OMNIGENT_PLANE_LOCAL_PAIR") == "1",
+            local_server=pair_local,
         )
         pair_url = supervisor.reusable(_local_data_dir(), pair_signature)
         if pair_url is not None:
             click.echo(f"A two-process server is already running at {pair_url} — reusing it.")
             return
         pair_lease = ctx.with_resource(supervisor.PairLease(_local_data_dir(), pair_signature))
+        pair_lease.policy_signature = supervisor.policy_signature(
+            _local_data_dir(), local_server=pair_local, url=f"http://{host}:{port}"
+        )
 
     if _is_canonical_local_server:
         from omnigent.host.local_server import (

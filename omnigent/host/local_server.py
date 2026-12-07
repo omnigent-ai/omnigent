@@ -891,6 +891,10 @@ def _spawn_local_server(
         # freshly picked one.
         child_env["OMNIGENT_ACCOUNTS_BASE_URL"] = f"http://127.0.0.1:{port}"
 
+    startup_config = global_config_path()
+    if two_process and (explicit_config := os.environ.get("OMNIGENT_CONFIG", "").strip()):
+        startup_config = Path(explicit_config)
+
     try:
         with child_logging_popen_kwargs(child_env) as logging_kwargs:
             proc: subprocess.Popen[bytes] = subprocess.Popen(
@@ -911,7 +915,7 @@ def _spawn_local_server(
                     db_uri,
                     "--artifact-location",
                     str(artifact_path),
-                    *(["--config", str(p)] if (p := global_config_path()).exists() else []),
+                    *(["--config", str(startup_config)] if startup_config.exists() else []),
                 ],
                 env=child_env,
                 stdout=log_fh,

@@ -166,6 +166,181 @@ def _canonical_json(value: Any) -> Any:
     return value
 
 
+# These namespaces belong to server policy, rather than a runner or an SDK.
+_POLICY_PREFIXES = (
+    "OMNIGENT_AUTH_",
+    "OMNIGENT_ACCOUNTS_",
+    "OMNIGENT_OIDC_",
+    "OMNIGENT_GITHUB_APP_",
+    "OMNIGENT_DATABRICKS_",
+    "OMNIGENT_CREDENTIAL_",
+    "OMNIGENT_DEVICE_",
+    "OMNIGENT_MACHINE_",
+    "OMNIGENT_MCP_",
+    "OMNIGENT_DICTATION_",
+    "OMNIGENT_DB_",
+)
+_POLICY_NAMES = {
+    "OMNIGENT_RUNNER_TUNNEL_TOKEN",
+    "OMNIGENT_LOCAL_SINGLE_USER",
+    "OMNIGENT_DOMAIN",
+    "OMNIGENT_ADMIN_LIST_PATH",
+    "OMNIGENT_ADMIN_CREDENTIALS_PATH",
+    "OMNIGENT_WS_ALLOWED_ORIGINS",
+    "OMNIGENT_PUBLIC_SHARING",
+    "OMNIGENT_PUBLIC_SHARING_MAX_LEVEL",
+    "OMNIGENT_DEFAULT_PUBLIC_SESSIONS",
+    "OMNIGENT_GRANT_MAX_LIFETIME_DAYS",
+    "OMNIGENT_MANAGED_HOST_ONLINE_TIMEOUT_S",
+    "OMNIGENT_HOST_LAUNCH_TIMEOUT_S",
+    "OMNIGENT_SERVER_SHUTDOWN_TIMEOUT_S",
+    "OMNIGENT_DATA_DIR",
+    "OMNIGENT_CONFIG_HOME",
+    "OMNIGENT_DATABASE_URI",
+    "OMNIGENT_CONVERSATION_DATABASE_URI",
+    "OMNIGENT_ARTIFACT_LOCATION",
+    "OMNIGENT_CONTAINER_RUNTIME",
+    "OMNIGENT_LAKEBASE_INSTANCE",
+    "OMNIGENT_WEB_UI_DIST",
+    "OMNIGENT_EXTENSION_DEV_BUNDLES",
+    "OMNIGENT_BUILTIN_AGENT_DIRS",
+    "OMNIGENT_SEEDED_AGENTS",
+    "OMNIGENT_HARNESS_INSTALL_ENABLED",
+}
+# Blank numeric settings can be invalid, so preserve them instead of treating them as defaults.
+_POLICY_NUMERIC_NAMES = {
+    "OMNIGENT_ACCOUNTS_SESSION_TTL_HOURS",
+    "OMNIGENT_ACCOUNTS_INVITE_TTL_HOURS",
+    "OMNIGENT_ACCOUNTS_MAGIC_TTL_MINUTES",
+    "OMNIGENT_OIDC_SESSION_TTL_HOURS",
+    "OMNIGENT_MANAGED_HOST_ONLINE_TIMEOUT_S",
+    "OMNIGENT_SERVER_SHUTDOWN_TIMEOUT_S",
+}
+
+
+def _startup_policy(
+    root: Path, *, local_server: bool, url: str | None, adopting: bool = False
+) -> dict[str, Any]:
+    """Snapshot server-owned policy in memory; callers persist only a keyed digest."""
+    from omnigent.config import global_config_path
+    from omnigent.host.local_server import _local_server_endpoint, _resolve_effective_base_path
+    from omnigent.server.auth import _auth_enabled, resolve_auth_source
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.server_config import resolve_config_path
+
+    environment = {}
+    for name, raw in os.environ.items():
+        if name not in _POLICY_NAMES and not name.startswith(_POLICY_PREFIXES):
+            continue
+        if name in {
+            "OMNIGENT_ACCOUNTS_AUTO_OPEN",
+            "OMNIGENT_AUTH_PROVIDER",
+            "OMNIGENT_AUTH_ENABLED",
+        }:
+            continue
+        # Tunnel and bootstrap passwords are opaque; startup does not strip them.
+        value = (
+            raw
+            if name
+            in {
+                "OMNIGENT_RUNNER_TUNNEL_TOKEN",
+                "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD",
+                "OMNIGENT_MCP_OAUTH_STATE_SECRET",
+                "OMNIGENT_DATA_DIR",
+                "OMNIGENT_CONFIG_HOME",
+                "OMNIGENT_WEB_UI_DIST",
+                "OMNIGENT_DATABASE_URI",
+                "OMNIGENT_CONVERSATION_DATABASE_URI",
+                "OMNIGENT_ARTIFACT_LOCATION",
+                "OMNIGENT_MCP_REGISTRY",
+            }
+            else raw.strip()
+        )
+        if (
+            value
+            or name in _POLICY_NUMERIC_NAMES
+            or name
+            in {
+                "OMNIGENT_SEEDED_AGENTS",
+                "OMNIGENT_ACCOUNTS_COOKIE_SECRET",
+                "OMNIGENT_ACCOUNTS_BASE_URL",
+            }
+        ):
+            environment[name] = value
+    single_user = os.environ.get("OMNIGENT_LOCAL_SINGLE_USER")
+    if local_server and adopting and single_user is None:
+        single_user = "1"  # The canonical background launcher supplies this default.
+    environment["OMNIGENT_LOCAL_SINGLE_USER"] = (
+        "1" if (single_user or "").strip().lower() in {"1", "true", "yes"} else "0"
+    )
+    if resolve_auth_source() == "accounts":
+        cookie = environment.get("OMNIGENT_ACCOUNTS_COOKIE_SECRET")
+        if cookie is None and local_server:
+            try:
+                cookie = (root / "accounts-cookie-secret").read_text().strip()
+            except OSError:
+                raise click.ClickException(
+                    "Cannot read the pair's cookie key; refusing reuse."
+                ) from None
+        if cookie is not None:
+            environment["OMNIGENT_ACCOUNTS_COOKIE_SECRET"] = cookie
+        base_url = environment.get("OMNIGENT_ACCOUNTS_BASE_URL")
+        if base_url is None or (
+            url and _local_server_endpoint(base_url) == _local_server_endpoint(url)
+        ):
+            environment["OMNIGENT_ACCOUNTS_BASE_URL"] = "<listener>"
+    selected = os.environ.get("OMNIGENT_CONFIG", "").strip()
+    path = Path(selected) if selected else global_config_path()
+    if not selected and not path.exists():
+        path = resolve_config_path()
+    files: dict[str, str] = {}
+    github_key_path = None
+    if (
+        environment.get("OMNIGENT_GITHUB_APP_CLIENT_ID")
+        and environment.get("OMNIGENT_GITHUB_APP_CLIENT_SECRET")
+        and not environment.get("OMNIGENT_GITHUB_APP_PRIVATE_KEY")
+    ):
+        github_key_path = environment.get("OMNIGENT_GITHUB_APP_PRIVATE_KEY_PATH")
+    # These files are loaded at boot. Live admin/sharing files remain live, not snapshotted.
+    for name, file_path in (
+        ("configuration", path),
+        ("github_private_key", github_key_path),
+        ("mcp_registry", environment.get("OMNIGENT_MCP_REGISTRY")),
+    ):
+        if file_path:
+            try:
+                files[name] = Path(file_path).read_text()
+            except OSError:
+                raise click.ClickException(
+                    "Cannot read a server policy file; refusing reuse."
+                ) from None
+    return {
+        "environment": environment,
+        "files": files,
+        "configuration_path": str(path.resolve()) if path is not None else None,
+        "auth_source": resolve_auth_source(),
+        "auth_enabled": _auth_enabled(),
+        "base_path": _resolve_effective_base_path(),
+        "features": resolve_feature_flags().enabled_names(),
+    }
+
+
+def policy_signature(
+    root: Path, *, local_server: bool, url: str | None = None, adopting: bool = False
+) -> str:
+    """Compare the same private policy for foreground reuse and background adoption."""
+    payload = json.dumps(
+        _startup_policy(root, local_server=local_server, url=url, adopting=adopting),
+        sort_keys=True,
+    )
+    return (
+        "hmac-sha256:"
+        + hmac.new(
+            _signature_key(root, create=False), payload.encode(), hashlib.sha256
+        ).hexdigest()
+    )
+
+
 def signature(
     options: dict[str, Any],
     *,
@@ -187,6 +362,9 @@ def signature(
         name: value for name, value in (configuration or {}).items() if name != "config_path"
     }
     cfg = resolved.get("cfg", {})
+    from omnigent.cli import _space_location
+
+    resolved["space_location"] = _space_location(cfg, (configuration or {}).get("config_path"))
     memory = cfg.get("memory") if isinstance(cfg.get("memory"), dict) else {}
     # Hash behavior, not whether a value arrived as a default or a rendered child argument.
     config = {
@@ -214,7 +392,17 @@ def signature(
         options.get("memory_backend") or memory.get("backend") or "sqlalchemy"
     )
     payload = json.dumps(
-        _canonical_json({"options": config, "configuration": resolved}),
+        _canonical_json(
+            {
+                "options": config,
+                "configuration": resolved,
+                "policy": _startup_policy(
+                    root,
+                    local_server=local_server,
+                    url=f"http://{options.get('host', '127.0.0.1')}:{options.get('port', 6767)}",
+                ),
+            }
+        ),
         sort_keys=True,
         default=str,
     )
@@ -233,6 +421,10 @@ def reusable(root: Path, expected: str) -> str | None:
     matches = (
         record.get("runtime_signature") == runtime_signature
         and record.get("signature") == expected
+        and record.get("policy_signature")
+        == policy_signature(
+            root, local_server=bool(record.get("local_signature")), url=record.get("url")
+        )
     )
     if not matches:
         return None
@@ -257,7 +449,7 @@ def _healthy_pair_url(record: dict[str, Any]) -> str | None:
 
 
 def adoptable(root: Path) -> str | None:
-    """Adopt only a healthy local pair, without requiring or creating a signature key."""
+    """Adopt only a healthy local pair with matching policy; never create a key."""
     from omnigent.host.local_server import server_config_signature
 
     try:
@@ -266,12 +458,24 @@ def adoptable(root: Path) -> str | None:
         if record.get("local_signature") != runtime or record.get("runtime_signature") != runtime:
             _logger.warning("Pair record is not adoptable: missing or incompatible local settings")
             return None
+        expected = policy_signature(root, local_server=True, url=record.get("url"), adopting=True)
+        if not hmac.compare_digest(str(record.get("policy_signature", "")), expected):
+            _logger.warning("Pair record is not adoptable: server policy differs")
+            return None
         result = _healthy_pair_url(record)
         if result is None:
             _logger.warning("Pair record is not adoptable: stale identities or unavailable health")
         return result
-    except (KeyError, TypeError, ValueError, OSError, psutil.Error, httpx.HTTPError):
-        _logger.warning("Pair record is not adoptable: invalid or unreadable record")
+    except (
+        click.ClickException,
+        KeyError,
+        TypeError,
+        ValueError,
+        OSError,
+        psutil.Error,
+        httpx.HTTPError,
+    ):
+        _logger.warning("Pair record is not adoptable: invalid record or unreadable policy/key")
         return None
 
 
@@ -281,6 +485,7 @@ class PairLease:
     def __init__(self, root: Path, config_signature: str) -> None:
         self.root = root
         self.signature = config_signature
+        self.policy_signature: str | None = None
         self.record = root / "plane-pair.json"
         self.local = False
         self.shutdown_grace_s: float | None = None
@@ -332,6 +537,8 @@ class PairLease:
             "ready": ready,
             "runtime_signature": server_config_signature(two_process=True),
         }
+        if self.policy_signature is not None:
+            value["policy_signature"] = self.policy_signature
         if self.local:
             value["local_signature"] = server_config_signature(two_process=True)
         if self.shutdown_grace_s is not None:
