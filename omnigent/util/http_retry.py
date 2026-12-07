@@ -2,12 +2,52 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import random
+import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
 import httpx
+
+_clock = time.monotonic
+_sleep = asyncio.sleep
+
+
+def clearly_unaccepted(error: httpx.HTTPError) -> bool:
+    """Whether the connection failed before sending, or the server refused the request."""
+    return isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)) or (
+        isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (429, 503)
+    )
+
+
+async def retry_unaccepted[T](operation: Callable[[float], Awaitable[T]], *, budget: float) -> T:
+    """Retry clearly unaccepted requests within one deadline, including request time.
+
+    The operation receives the remaining timeout and must raise for 429 and 503.
+    Ambiguous failures propagate immediately so a write without a key is never replayed.
+    """
+    deadline = _clock() + budget
+    backoff = 0.5
+    while True:
+        remaining = deadline - _clock()
+        try:
+            async with asyncio.timeout(remaining):
+                return await operation(remaining)
+        except httpx.HTTPError as error:
+            if not clearly_unaccepted(error):
+                raise
+            remaining = deadline - _clock()
+            response = error.response if isinstance(error, httpx.HTTPStatusError) else None
+            delay = jittered_retry_delay(response, backoff=backoff, max_delay=remaining)
+            if delay is None or delay >= remaining:
+                raise
+            await _sleep(delay)
+            if _clock() >= deadline:
+                raise
+            backoff = min(backoff * 2, 5.0)
 
 
 def bounded_retry_after_seconds(

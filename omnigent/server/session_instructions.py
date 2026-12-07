@@ -19,7 +19,10 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Protocol
 
+import httpx
+
 from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
+from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -99,7 +102,10 @@ def _applying(conversation: Conversation) -> list[SessionInstructionsProvider]:
 
 
 def _read_providers(
-    conversation: Conversation, providers: list[SessionInstructionsProvider]
+    conversation: Conversation,
+    providers: list[SessionInstructionsProvider],
+    *,
+    retry_transient: bool = False,
 ) -> tuple[str | None, bool]:
     """*providers*' joined text, or ``None``, and whether any provider failed."""
     texts: list[str] = []
@@ -107,7 +113,13 @@ def _read_providers(
     for provider in providers:
         try:
             text = provider.current_instructions(conversation)
-        except Exception:
+        except Exception as error:
+            if (
+                retry_transient
+                and isinstance(error, httpx.HTTPError)
+                and clearly_unaccepted(error)
+            ):
+                raise
             _logger.warning(
                 "Session instructions provider %s failed; "
                 "the session keeps its previous instructions, if any",
@@ -137,7 +149,8 @@ async def with_session_instructions(
     without the field leaves it. So the field carries the text, or ``""`` when no
     provider has any, but it's left out when any provider failed, so the runner
     keeps its last complete text rather than a part of it. With no provider
-    registered, *payload* itself comes back unread.
+    registered, *payload* itself comes back unread. Clearly failed HTTP reads retry
+    for up to five seconds, leaving time for the rest of session initialization.
 
     :param payload: A body from
         :func:`~omnigent.runner.session_init_protocol.build_runner_session_init_payload`.
@@ -151,8 +164,22 @@ async def with_session_instructions(
     applying = _applying(conversation)
     text: str | None = None
     if applying:
-        async with store_slots or nullcontext():
-            text, failed = await asyncio.to_thread(_read_providers, conversation, applying)
+
+        async def read(_timeout: float) -> tuple[str | None, bool]:
+            async with store_slots or nullcontext():
+                return await asyncio.to_thread(
+                    _read_providers, conversation, applying, retry_transient=True
+                )
+
+        try:
+            text, failed = await retry_unaccepted(read, budget=5)
+        except (httpx.HTTPError, TimeoutError):
+            _logger.warning(
+                "Session instructions unavailable; keeping the previous text",
+                exc_info=True,
+                extra={"session_id": conversation.id},
+            )
+            return payload
         if failed:
             return payload
     instructions = text or ""

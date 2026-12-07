@@ -13,6 +13,7 @@ from omnigent.tools.builtins.session_message import (
     SESSION_MESSAGE_ROUTER_ALIASES,
     peer_session_messaging_enabled,
 )
+from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
 
 # A failed send's ``delivery``: "refused" when nothing was queued, "unconfirmed" when it
 # may have been. Accepted sends return only the server's acknowledgement.
@@ -60,14 +61,26 @@ async def execute_message_tool(
         return _failed_send("Session messaging requires an authenticated runner", "refused")
     if not peer_session_messaging_enabled():
         return _failed_send("Messaging other sessions is disabled on this runner", "refused")
-    try:
+
+    async def send(timeout: float) -> httpx.Response:
         path = f"/v1/sessions/{target}/events"
         payload = {"type": "session_message", "data": {"message": message}}
         headers = {ORCHESTRATION_SOURCE_HEADER: source_id}
-        response = await client.post(path, headers=headers, json=payload, timeout=60)
+        assert client is not None
+        response = await client.post(path, headers=headers, json=payload, timeout=timeout)
+        if response.status_code in (429, 503):
+            response.raise_for_status()
+        return response
+
+    try:
+        response = await retry_unaccepted(send, budget=60)
         if response.status_code >= 500 or response.status_code in (408, 429):
             raise httpx.HTTPError("Delivery acknowledgement unavailable")
-    except (httpx.HTTPError, ValueError):
+    except httpx.HTTPError as error:
+        if clearly_unaccepted(error):
+            return _failed_send("Session message was not accepted; retry later", "refused")
+        return _failed_send(_UNCONFIRMED_ERROR, "unconfirmed")
+    except (TimeoutError, ValueError):
         return _failed_send(_UNCONFIRMED_ERROR, "unconfirmed")
     if response.is_error:
         if alias and response.status_code == 400:
