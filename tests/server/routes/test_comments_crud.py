@@ -398,3 +398,60 @@ async def test_send_comments_includes_thread(
     assert "User (a@example.test): Could you explain?\n    Second line" in message
     assert "Agent: It preserves order" in message
     assert message.index("User (a@example.test):") < message.index("Agent:")
+
+
+async def test_send_comments_cards_and_status_choice(
+    client: httpx.AsyncClient, session_id: str, db_uri: str
+) -> None:
+    from omnigent.server.routes.comments import COMMENT_THREAD_FENCE
+
+    store = SqlAlchemyCommentStore(db_uri)
+    question = "Why not\n```\nraise\n```?"
+    parent = store.add(session_id, "file.py", question, 0, 1, anchor_content="x = 1")
+    for index in range(20):
+        store.add_reply(parent.id, session_id, f"Old {index}")
+    answer = "Line one\n```python\nprint('```')\n```"
+    store.add_reply(parent.id, session_id, answer, created_by="a@example.test")
+    url = f"/v1/sessions/{session_id}/comments/send"
+    response = await client.post(
+        url, json={"comment_ids": [parent.id], "format": "cards", "mark_addressed": False}
+    )
+    assert response.status_code == 200
+    message = response.json()["formatted_message"]
+    header, fenced = message.split("\n\n", 1)
+    assert header == "Please address the following review comments."
+    assert fenced.startswith(f"{COMMENT_THREAD_FENCE}\n") and fenced.endswith("\n```")
+    # Bodies stay inside JSON strings, so the only line-leading fence closes the block.
+    assert [line for line in fenced.splitlines() if line.startswith("```")] == [
+        COMMENT_THREAD_FENCE,
+        "```",
+    ]
+    card = json.loads(fenced[len(COMMENT_THREAD_FENCE) : -len("```")])
+    assert card["v"] == 1
+    assert card["comment"] == {
+        "id": parent.id,
+        "path": "file.py",
+        "anchor_content": "x = 1",
+        "start_index": 0,
+        "end_index": 1,
+        "body": question,
+        "created_by": None,
+        "status": "draft",
+    }
+    assert len(card["replies"]) == 20 and card["omitted"] == 1
+    assert card["replies"][0]["body"] == "Old 1"
+    assert card["replies"][-1] == {
+        "author_kind": "user",
+        "created_by": "a@example.test",
+        "created_at": store.recent_replies(parent.id, session_id, limit=1)[0].created_at,
+        "body": answer,
+    }
+    assert card["instruction"] == (
+        f"Answer in-thread with reply_to_comment(comment_id='{parent.id}', body=...)."
+    )
+    assert store.get(parent.id, session_id).status == "draft"
+    # The default request keeps the text format and marks the comment addressed.
+    default = (await client.post(url, json={"comment_ids": [parent.id]})).json()
+    assert COMMENT_THREAD_FENCE not in default["formatted_message"]
+    assert '• "x = 1" (offset 0–1)' in default["formatted_message"]
+    assert store.get(parent.id, session_id).status == "addressed"

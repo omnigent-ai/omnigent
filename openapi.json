@@ -8424,6 +8424,16 @@
             "title": "Comment Ids",
             "type": "array"
           },
+          "format": {
+            "default": "text",
+            "description": "`\"text\"` for grouped bullets, or `\"cards\"` for one `omnigent-comment-thread` fenced JSON block per comment.",
+            "enum": [
+              "text",
+              "cards"
+            ],
+            "title": "Format",
+            "type": "string"
+          },
           "instruction": {
             "anyOf": [
               {
@@ -8435,6 +8445,12 @@
             ],
             "description": "Optional custom instruction prefix; defaults to the standard \"Please address the following file review comments.\" header.",
             "title": "Instruction"
+          },
+          "mark_addressed": {
+            "default": true,
+            "description": "Whether sending marks each comment addressed.",
+            "title": "Mark Addressed",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8501,6 +8517,11 @@
           "comment_replies": {
             "default": true,
             "title": "Comment Replies",
+            "type": "boolean"
+          },
+          "comment_send_cards": {
+            "default": true,
+            "title": "Comment Send Cards",
             "type": "boolean"
           },
           "databricks_features": {

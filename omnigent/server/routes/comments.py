@@ -7,6 +7,7 @@ Comments can be sent to the agent as a formatted message via the
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import asdict
 from typing import Any, Literal
 
@@ -36,6 +37,13 @@ from omnigent.stores.comment_store import (
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.util.uuid import normalize_uuid
 
+COMMENT_THREAD_FENCE = "```omnigent-comment-thread"
+_MESSAGE_HEADER = "Please address the following review comments."
+
+
+def _reply_instruction(comment_id: str) -> str:
+    return f"Answer in-thread with reply_to_comment(comment_id={comment_id!r}, body=...)."
+
 
 def _format_message(
     comments: list[Comment],
@@ -56,7 +64,7 @@ def _format_message(
     for c in comments:
         by_path.setdefault(c.path, []).append(c)
 
-    lines = ["Please address the following review comments."]
+    lines = [_MESSAGE_HEADER]
     for path in sorted(by_path):
         lines.append("")
         lines.append(f"File: {path}")
@@ -65,9 +73,7 @@ def _format_message(
             lines.append(f"• {anchor}(offset {c.start_index}–{c.end_index}): {c.body}")
             thread = (replies or {}).get(c.id, [])
             if thread:
-                lines.append(
-                    f"  Answer in-thread with reply_to_comment(comment_id={c.id!r}, body=...)."
-                )
+                lines.append(f"  {_reply_instruction(c.id)}")
                 omitted = c.reply_count - len(thread)
                 if omitted > 0:
                     # list_comments returns this same window, so no tool reaches older replies.
@@ -84,6 +90,49 @@ def _format_message(
                     lines.extend(f"    {line}" for line in reply_lines[1:])
 
     return "\n".join(lines)
+
+
+def _format_cards(
+    comments: list[Comment],
+    replies: dict[str, list[CommentReply]],
+) -> str:
+    """Format each comment and its recent thread as one fenced JSON card.
+
+    JSON escapes newlines, so no line inside a fence can start a closing fence.
+    """
+    cards = [_MESSAGE_HEADER]
+    for comment in sorted(comments, key=lambda c: (c.path, c.start_index)):
+        thread = replies.get(comment.id, [])
+        card = {
+            "v": 1,
+            "comment": {
+                "id": comment.id,
+                "path": comment.path,
+                "anchor_content": comment.anchor_content,
+                "start_index": comment.start_index,
+                "end_index": comment.end_index,
+                "body": comment.body,
+                "created_by": comment.created_by,
+                "status": comment.status,
+            },
+            "replies": [
+                {
+                    "author_kind": reply.author_kind,
+                    "created_by": reply.created_by,
+                    "created_at": reply.created_at,
+                    "body": reply.body,
+                }
+                for reply in thread
+            ],
+            "omitted": max(comment.reply_count - len(thread), 0),
+            "instruction": _reply_instruction(comment.id),
+        }
+        # Keep quoted attachment markers out of the chat's mention rewriting.
+        encoded = json.dumps(card, ensure_ascii=False, indent=2).replace(
+            "[Attached", "\\u005bAttached"
+        )
+        cards.append(f"{COMMENT_THREAD_FENCE}\n{encoded}\n```")
+    return "\n\n".join(cards)
 
 
 # ── Request models ─────────────────────────────────────────────────────────────
@@ -179,10 +228,17 @@ class SendCommentsRequest(BaseModel):
     :param instruction: Optional custom instruction prefix; defaults
         to the standard "Please address the following file review
         comments." header.
+    :param mark_addressed: Whether sending marks each comment addressed.
+    :param format: ``"text"`` for grouped bullets, or ``"cards"`` for one
+        ``omnigent-comment-thread`` fenced JSON block per comment.
     """
 
     comment_ids: list[str]
     instruction: str | None = None
+    # False leaves each comment's status unchanged, e.g. to keep it open.
+    mark_addressed: bool = True
+    # "cards" fences each comment thread as JSON for rich rendering.
+    format: Literal["text", "cards"] = "text"
 
 
 # ── Router factory ─────────────────────────────────────────────────────────────
@@ -605,8 +661,9 @@ def create_comments_router(
                         code=ErrorCode.INVALID_INPUT,
                     )
                 fetched.append(comment)
-            for comment in fetched:
-                store.update_comment(comment.id, session_id, status="addressed")
+            if body.mark_addressed:
+                for comment in fetched:
+                    store.update_comment(comment.id, session_id, status="addressed")
             return fetched
 
         to_send = await asyncio.to_thread(_fetch_and_mark)
@@ -620,7 +677,11 @@ def create_comments_router(
                 if comment.reply_count > 0
             }
         )
-        formatted = _format_message(to_send, threads)
+        formatted = (
+            _format_cards(to_send, threads)
+            if body.format == "cards"
+            else _format_message(to_send, threads)
+        )
         return {
             "formatted_message": formatted,
             "sent_comment_ids": [c.id for c in to_send],

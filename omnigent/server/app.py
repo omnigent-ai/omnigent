@@ -508,6 +508,8 @@ class ServerInfoResponse(BaseModel):
     comment_anchor_metadata: bool = True
     # File-comment threads and user/agent replies are available.
     comment_replies: bool = True
+    # /comments/send accepts mark_addressed and format="cards".
+    comment_send_cards: bool = True
     # Absent on older servers, which clients treat as the default extensions.
     filesystem_attachments: FilesystemAttachmentsInfo | None = None
     # Scheduled tasks accept ``project_id``; older servers reject it.
