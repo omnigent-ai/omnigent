@@ -231,6 +231,13 @@ the header menu), and each place is a separate entry point.
   read it. Disabled beta and older servers without beta availability show no
   spend control.
   The board’s **Team** button opens the mandate, roles and role-session controls.
+  Under **Reviews changes**, the project owner can use **Add reviewer** and each
+  role's **Remove** button to keep an ordered list of up to five reviewers.
+  Any selected reviewer can approve changes; tickets entering review go to the
+  first listed role. Additional reviewers must be roles created by a person.
+  Removing one preserves the remaining order; removing all leaves review to the
+  project owner. Shared callers can read the selection but cannot change it.
+  Older servers offer a single-reviewer selector instead.
   A beta-enabled project also offers **Summary → Insights**: a read-only view of
   recorded ticket, session, message, role and board activity over seven UTC days.
   It identifies incomplete collections and read limits. Opening it loads the
