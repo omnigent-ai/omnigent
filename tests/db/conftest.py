@@ -5,9 +5,9 @@ change commits under SERIALIZABLE isolation. CockroachDB's descriptor and
 system tables are cluster-wide — shared even across the per-worker test
 databases (``omnigent_test_w0``, ``omnigent_test_w1``, …) — so DDL from
 parallel workers contends on them and CockroachDB aborts a transaction with
-``RETRY_SERIALIZABLE``. The tests invoke migrations directly, bypassing the
-product's serialization-retry path, so a losing worker surfaces the abort as
-a hard failure — a different migration test each run.
+``RETRY_SERIALIZABLE``. The tests invoke migrations directly, so a losing
+worker surfaces the abort as a hard failure. Recreate its database after a
+failed schema test so later tests do not inherit a partially migrated schema.
 
 Serialize configured CockroachDB migration tests behind a cross-process lock.
 SQLite-only migration tests and non-DDL unit tests stay fully parallel. Wait
@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from sqlalchemy import Engine
+from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.engine import make_url
 
 if TYPE_CHECKING:
     from filelock import BaseFileLock
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
 # One lock file per runner; all workers on the host contend on it.
 _CRDB_SCHEMA_LOCK = Path(tempfile.gettempdir()) / "omnigent-crdb-schema-ddl.lock"
 _CALL_PASSED = pytest.StashKey[bool]()
+_SCHEMA_TEST_FAILED = pytest.StashKey[bool]()
+_SCHEMA_DB_URI = pytest.StashKey[str]()
 
 
 def _uses_cockroachdb() -> bool:
@@ -75,6 +78,57 @@ def pytest_runtest_protocol(item: pytest.Item) -> Iterator[None]:
         yield
 
 
+def _recreate_crdb_worker_database(uri: str) -> None:
+    """Discard a failed migration's schema rather than trying to migrate it back."""
+    from omnigent.db.utils import _engine_cache, _engine_lock, get_or_create_engine
+    from tests.conftest import _clear_cached_database_stores
+
+    database = make_url(uri).database
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "w0")
+    if database != f"omnigent_test_{worker}":
+        raise ValueError("Schema recovery requires this worker's test database")
+    _clear_cached_database_stores(uri)
+    with _engine_lock:
+        engine = _engine_cache.pop(uri, None)
+    if engine is not None:
+        engine.dispose()
+
+    admin = create_engine(os.environ["OMNIGENT_TEST_DB_URI"], isolation_level="AUTOCOMMIT")
+    try:
+        quoted = admin.dialect.identifier_preparer.quote(database)
+        with admin.connect() as connection:
+            connection.execute(text(f"DROP DATABASE IF EXISTS {quoted} CASCADE"))
+            connection.execute(text(f"CREATE DATABASE {quoted}"))
+    finally:
+        admin.dispose()
+    get_or_create_engine(uri)
+
+
+@pytest.fixture
+def db_uri(db_uri: str, request: pytest.FixtureRequest) -> str:
+    """Remember the shared database even when a test requests it dynamically."""
+    request.node.stash[_SCHEMA_DB_URI] = db_uri
+    return db_uri
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(
+    item: pytest.Item, nextitem: pytest.Item | None
+) -> Generator[None, None, None]:
+    uri = item.stash.get(_SCHEMA_DB_URI, "")
+    recover = bool(nextitem is not None and uri and _uses_cockroachdb() and _runs_schema_ddl(item))
+    failed = item.stash.get(_SCHEMA_TEST_FAILED, False)
+    try:
+        return (yield)
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        # Fixture cleanup runs first; the protocol hook still holds the schema lock.
+        if recover and failed:
+            _recreate_crdb_worker_database(uri)
+
+
 @pytest.fixture(scope="session")
 def crdb_schema_lock() -> AbstractContextManager[object]:
     """Hold the schema lock for DDL that may run outside a locked test.
@@ -89,6 +143,8 @@ def crdb_schema_lock() -> AbstractContextManager[object]:
 def pytest_runtest_makereport(item: pytest.Item) -> Generator[None, Any, None]:
     outcome = yield
     report = outcome.get_result()
+    if report.when == "setup" or report.failed:
+        item.stash[_SCHEMA_TEST_FAILED] = report.failed
     if report.when == "call":
         item.stash[_CALL_PASSED] = report.passed
 

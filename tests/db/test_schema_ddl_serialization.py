@@ -168,3 +168,177 @@ def test_configured_schema(db_uri):
     pytester.runpytest_subprocess("-p", "pytest_timeout", "--timeout=1", "-q").assert_outcomes(
         passed=1
     )
+
+
+def test_schema_recovery_rejects_another_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    with pytest.raises(ValueError, match="this worker's test database"):
+        schema_fixtures._recreate_crdb_worker_database("cockroachdb://localhost/omnigent_test_gw1")
+
+
+@pytest.mark.parametrize("database", ["cockroachdb", "sqlite"])
+def test_failed_schema_tests_recover_after_cleanup_under_the_lock(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, database: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_TEST_DB_URI", f"{database}://localhost/database")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    pytester.makeini("[pytest]\n")
+    pytester.makepyfile(
+        database_fixtures="""
+import pytest
+
+@pytest.fixture
+def db_uri():
+    return "worker-uri"
+"""
+    )
+    pytester.makeconftest("""
+from pathlib import Path
+
+import pytest
+from filelock import FileLock, Timeout
+
+from tests.db import conftest as schema_fixtures
+
+pytest_plugins = ["database_fixtures", "tests.db.conftest"]
+schema_fixtures._CRDB_SCHEMA_LOCK = Path(__file__).with_suffix(".lock")
+cleaned = []
+
+@pytest.fixture(autouse=True)
+def cleanup(request):
+    yield
+    cleaned.append(request.node.name)
+
+@pytest.fixture
+def broken_setup(db_uri):
+    raise RuntimeError("setup failed")
+
+@pytest.fixture
+def broken_teardown(db_uri):
+    yield
+    raise RuntimeError("teardown failed")
+
+def recover(uri):
+    assert uri == "worker-uri"
+    with pytest.raises(Timeout), FileLock(schema_fixtures._CRDB_SCHEMA_LOCK, timeout=0):
+        pass
+    with Path("recovered.txt").open("a") as recovered:
+        recovered.write(cleaned[-1] + "\\n")
+
+schema_fixtures._recreate_crdb_worker_database = recover
+""")
+    pytester.makepyfile(
+        test_aaa_ordinary="""
+def test_non_ddl_failure(db_uri):
+    assert False
+""",
+        test_migration_example="""
+import pytest
+
+def test_passes(db_uri):
+    pass
+
+def test_call_fails(db_uri):
+    assert False
+
+def test_setup_fails(broken_setup, db_uri):
+    pass
+
+def test_teardown_fails(broken_teardown, db_uri):
+    pass
+
+def test_skips(db_uri):
+    pytest.skip("not a failure")
+
+@pytest.mark.parametrize("db_engine", ["configured"])
+def test_dynamic_database(db_engine, request):
+    request.getfixturevalue("db_uri")
+    assert False
+
+def test_last_failure(db_uri):
+    assert False
+""",
+    )
+    pytester.runpytest_subprocess("-q").assert_outcomes(passed=2, failed=4, skipped=1, errors=2)
+    recovered = pytester.path / "recovered.txt"
+    if database == "cockroachdb":
+        assert recovered.read_text().splitlines() == [
+            "test_call_fails",
+            "test_setup_fails",
+            "test_teardown_fails",
+            "test_dynamic_database[configured]",
+        ]
+    else:
+        assert not recovered.exists()
+
+
+def test_crdb_commit_failure_does_not_poison_the_next_test(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not schema_fixtures._uses_cockroachdb():
+        pytest.skip("requires the configured CockroachDB test database")
+
+    from uuid import uuid4
+
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", f"recovery_{uuid4().hex}")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    pytester.makeini("[pytest]\n")
+    pytester.makeconftest("""
+pytest_plugins = ["tests.conftest", "tests.db.conftest"]
+""")
+    pytester.makepyfile(
+        test_migration_recovery="""
+import sqlalchemy as sa
+
+from omnigent.db.utils import (
+    _get_current_db_revision, _get_head_db_revision, get_or_create_engine,
+)
+from tests.db.test_migration_compress_inference_snapshot import _migrate, _PREVIOUS
+
+
+def test_failed_downgrade(db_uri, monkeypatch):
+    engine = get_or_create_engine(db_uri)
+    armed = False
+
+    @sa.event.listens_for(engine, "before_cursor_execute")
+    def arm_failure(conn, cursor, statement, parameters, context, executemany):
+        nonlocal armed
+        if "ADD COLUMN _inference_snapshot_text" in statement:
+            armed = True
+
+    original_commit = engine.dialect.do_commit
+
+    def fail_commit(connection):
+        if armed:
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT crdb_internal.force_retry('10s')")
+            except Exception:
+                connection.rollback()
+                raise
+        original_commit(connection)
+
+    monkeypatch.setattr(engine.dialect, "do_commit", fail_commit)
+    try:
+        _migrate(engine, _PREVIOUS, downgrade=True)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", arm_failure)
+
+
+def test_next_test_has_a_clean_head_schema(db_uri):
+    engine = get_or_create_engine(db_uri)
+    assert _get_current_db_revision(engine) == _get_head_db_revision(db_uri)
+    columns = {column["name"]: column["type"] for column in sa.inspect(engine).get_columns(
+        "omnigent_conversation_metadata"
+    )}
+    assert isinstance(columns["inference_snapshot"], sa.LargeBinary)
+    assert not any(name.startswith("_inference_snapshot") for name in columns)
+"""
+    )
+    result = pytester.runpytest_subprocess(
+        "-p", "pytest_playwright_visual_snapshot.plugin", "-q", timeout=240
+    )
+    result.assert_outcomes(failed=1, passed=1)
+    result.stdout.fnmatch_lines(["*SerializationFailure*", "*bind.commit()*"])

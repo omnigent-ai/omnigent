@@ -962,8 +962,10 @@ def _worker_db_uri() -> Generator[str, None, None]:
 
     _clear_cached_database_stores(uri)
     with _engine_lock:
-        _engine_cache.pop(uri, None)
+        current_engine = _engine_cache.pop(uri, None)
     engine.dispose()
+    if current_engine is not None and current_engine is not engine:
+        current_engine.dispose()
 
     root_engine2 = _sa.create_engine(base_uri, isolation_level="AUTOCOMMIT")
     with root_engine2.connect() as conn:
