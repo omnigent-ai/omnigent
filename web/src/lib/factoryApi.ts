@@ -217,6 +217,8 @@ export interface TicketAsk {
 
 export interface Ticket {
   id: string;
+  /** Optional display number; older servers omit it. */
+  number?: number | null;
   title: string;
   description: string;
   stage_id: string;

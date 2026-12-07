@@ -1,3 +1,4 @@
+// Ticket board journeys guard permissions, live updates, editing and responsive panel navigation.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -490,29 +491,50 @@ describe("Expanded Factory ticket", () => {
     expect(within(panel).getByRole("alert")).toHaveTextContent("Stage update refused");
   });
 
-  it("restores before closing on Escape, and the Board link preserves other query parameters", async () => {
-    serve({ owned: true, level: LEVEL_EDIT });
-    renderHome(true, `/projects/Payments?filter=open&ticket=${TICKET_ID}`);
-    const panel = await screen.findByTestId("factory-ticket-panel");
-    fireEvent.click(await within(panel).findByRole("button", { name: "Expand ticket" }));
-    expect(within(panel).getByRole("link", { name: "Board" })).toHaveAttribute(
-      "href",
-      "/projects/Payments?filter=open",
-    );
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(within(panel).getByRole("button", { name: "Expand ticket" })).toBeInTheDocument();
-    fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
-    fireEvent.click(within(panel).getByRole("link", { name: "Board" }));
-    await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
-    expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments?filter=open");
-    fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
-    const reopened = await screen.findByTestId("factory-ticket-panel");
-    expect(
-      await within(reopened).findByRole("button", { name: "Expand ticket" }),
-    ).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
-  });
+  // Numbered and legacy tickets share navigation; their full bar label must survive truncation.
+  it.each([309, undefined])(
+    "names ticket %s and preserves navigation through expansion",
+    async (number) => {
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (method, path) =>
+          method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`
+            ? [200, ticket({ number })]
+            : undefined,
+      });
+      renderHome(true, `/projects/Payments?filter=open&ticket=${TICKET_ID}`);
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      const fullLabel = `${number == null ? "" : `T-${number} · `}Open · Fix the login redirect`;
+      const bar = await within(panel).findByTitle(fullLabel);
+      expect(bar).toHaveTextContent(fullLabel);
+      expect(
+        within(panel).getByRole("heading", { name: "Fix the login redirect" }),
+      ).toBeInTheDocument();
+      expect(
+        within(bar).getByRole("button", { name: "Edit title: Fix the login redirect" }),
+      ).toBeInTheDocument();
+      fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+      expect(within(panel).getByTitle(fullLabel)).toBe(bar);
+      expect(within(panel).getByRole("link", { name: "Board" })).toHaveAttribute(
+        "href",
+        "/projects/Payments?filter=open",
+      );
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(within(panel).getByRole("button", { name: "Expand ticket" })).toBeInTheDocument();
+      fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+      fireEvent.click(within(panel).getByRole("link", { name: "Board" }));
+      await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+      expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments?filter=open");
+      fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
+      const reopened = await screen.findByTestId("factory-ticket-panel");
+      expect(
+        await within(reopened).findByRole("button", { name: "Expand ticket" }),
+      ).toBeInTheDocument();
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+    },
+  );
 
   it.each([
     { level: LEVEL_EDIT, canEdit: true },
