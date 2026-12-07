@@ -1729,3 +1729,58 @@ async def test_runner_exited_invokes_callback_with_runner_and_error(
     assert received == [(_HOST_ID, "runner_x", "exited with code 1")]
     # The callback owns the event; the tunnel must not log a session-less duplicate.
     assert not [r for r in caplog.records if getattr(r, "event_name", None) == "runner_exited"]
+
+
+async def test_disk_warning_clears_after_host_reports_recovery(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # A real tunnel-to-REST journey guards stale warnings and old-host compatibility.
+    import shutil
+
+    from omnigent.host.disk_status import read_disk_volumes
+    from omnigent.host.frames import HostDiskStatusFrame
+
+    app, registry, _hs, _cs = host_api_app
+    comm = await _connect_host(app, registry)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get(f"/v1/hosts/{_HOST_ID}")).json()["disk_status"] is None
+            assert (await client.get("/v1/hosts")).json()["hosts"][0]["disk_status"] is None
+            before = time.time()
+            for free_gib, level in [(5, "low"), (1, "critical"), (30, "normal")]:
+                usage = shutil._ntuple_diskusage(
+                    100 * 1024**3, (100 - free_gib) * 1024**3, free_gib * 1024**3
+                )
+                monkeypatch.setattr(shutil, "disk_usage", lambda _path, usage=usage: usage)
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostDiskStatusFrame(read_disk_volumes([tmp_path]))
+                        ),
+                    }
+                )
+                async with asyncio.timeout(5):
+                    while True:
+                        view = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+                        if (
+                            view["disk_status"] is not None
+                            and view["disk_status"]["level"] == level
+                        ):
+                            break
+                        await asyncio.sleep(0.01)
+                status = view["disk_status"]
+                assert before <= status["checked_at"] <= time.time()
+                assert len(status["volumes"]) == 1
+                assert status["volumes"][0] == {
+                    "path": read_disk_volumes([tmp_path])[0].path,
+                    "free_bytes": free_gib * 1024**3,
+                    "total_bytes": 100 * 1024**3,
+                    "level": level,
+                }
+                assert (await client.get("/v1/hosts")).json()["hosts"][0]["disk_status"] == status
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=5)

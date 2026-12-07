@@ -12,11 +12,24 @@ import { harnessAccountKey } from "@/lib/nativeHarnessModes";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import type { NativeModelOption } from "@/lib/types";
 
+export interface HostDiskStatus {
+  level: "normal" | "low" | "critical";
+  checked_at: number;
+  volumes: {
+    path: string;
+    free_bytes: number;
+    total_bytes: number;
+    level: "normal" | "low" | "critical";
+  }[];
+}
+
 export interface Host {
   host_id: string;
   name: string;
   owner: string;
   status: "online" | "offline";
+  /** Absent on older servers; null until a connected host reports disk usage. */
+  disk_status?: HostDiskStatus | null;
   /**
    * Sandbox provider backing a server-managed host (e.g. "modal");
    * null for user-connected hosts. Optional because older servers
