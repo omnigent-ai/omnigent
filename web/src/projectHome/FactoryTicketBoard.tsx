@@ -399,7 +399,7 @@ function FactoryProjectHome({
             viewerId={viewerId}
             actionFiltersSupported={
               settings.data.ticket_action_filters?.unknown_counts === true &&
-              settings.data.ticket_filters === true &&
+              ticketGroupings(settings.data).includes("owner") &&
               ["you", "input"].every((needs) =>
                 settings.data!.ticket_action_filters!.needs.includes(needs),
               )

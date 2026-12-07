@@ -4836,13 +4836,24 @@ describe("Factory board groups", () => {
     expect(eighth.getByRole("link", { name: /Owner 8's ticket/ })).toBeInTheDocument();
   });
 
+  // A general filter capability does not prove the database can compare owner ids exactly.
   it.each([
-    { filters: false, reported: "false" },
-    { filters: null, reported: "omitted" },
+    { filters: false, groups: ["owner"], reported: "filters false" },
+    { filters: null, groups: ["owner"], reported: "filters omitted" },
+    { filters: true, groups: [], reported: "owner absent" },
   ])(
-    "offers no grouping on a server without ticket filters (ticket_filters $reported)",
-    async ({ filters }) => {
-      const recorded = serveGroups({ lanePages: [[]], filters: () => filters });
+    "offers no owner controls without exact filter support ($reported)",
+    async ({ filters, groups }) => {
+      identity.owner = "owner@example.com";
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_READ,
+        extraSettings: () => ({
+          ticket_filters: filters ?? undefined,
+          ticket_filter_groups: groups,
+          ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
+        }),
+      });
       renderHome(true);
       await screen.findByRole("link", { name: /Fix the login redirect/ });
       expect(screen.queryByRole("button", { name: "Group tickets into lanes" })).toBeNull();
