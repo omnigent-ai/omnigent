@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal
 from omnigent.db.compression import encode
 from omnigent.entities import Comment, CommentsFingerprint
 from omnigent.entities.comment import (
+    AGENT_COMMENT_REPLY_WINDOW,
     COMMENT_ANCHOR_MAX_STORED_BYTES,
     CommentReply,
     PullRequestCommentAnchor,
@@ -19,7 +20,6 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
 MAX_COMMENT_PAGE_SIZE = 100
-AGENT_COMMENT_REPLY_WINDOW = 20
 
 
 def serialize_comment_anchor(anchor: PullRequestCommentAnchor | None) -> str | None:

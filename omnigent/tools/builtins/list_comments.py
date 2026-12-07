@@ -6,7 +6,7 @@ import json
 from dataclasses import asdict
 from typing import Any
 
-from omnigent.stores.comment_store import AGENT_COMMENT_REPLY_WINDOW
+from omnigent.entities.comment import AGENT_COMMENT_REPLY_WINDOW
 from omnigent.tools.base import Tool, ToolContext
 
 

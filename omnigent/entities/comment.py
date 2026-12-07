@@ -5,6 +5,9 @@ from __future__ import annotations
 import dataclasses
 from typing import Literal
 
+# Replies an agent sees per thread; shared by the server and DB-free runner code.
+AGENT_COMMENT_REPLY_WINDOW = 20
+
 COMMENT_ANCHOR_MAX_STORED_BYTES = 1_024
 CommentReplyAuthorKind = Literal["user", "agent"]
 

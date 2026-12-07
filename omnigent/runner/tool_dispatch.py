@@ -57,6 +57,7 @@ if TYPE_CHECKING:
 import httpx
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.entities.comment import AGENT_COMMENT_REPLY_WINDOW
 from omnigent.harness_aliases import (
     canonicalize_harness,
     is_native_harness,
@@ -85,7 +86,6 @@ from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
 from omnigent.spec.types import MEMORY_TOOL_NAMES
-from omnigent.stores.comment_store import AGENT_COMMENT_REPLY_WINDOW
 from omnigent.tools import ToolManager
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.browser_agent_tools import ADVANCED_BROWSER_TOOL_NAMES
