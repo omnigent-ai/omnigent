@@ -335,7 +335,11 @@ def test_session_grid_drag_persist_live_updates_and_close(
         first_cell.get_by_role("button", name="Chat view", exact=True).click()
         expect(first_cell.get_by_test_id("side-chat-input")).to_have_value("Keep this chat draft")
         first_cell.get_by_role("button", name="Terminal view", exact=True).click()
-        assert terminal_connections == connections
+        # Chat view releases the cell's attach, so reopening its terminal dials once more.
+        expect(first_cell.get_by_test_id("terminal-view")).to_have_attribute(
+            "data-state", "connected"
+        )
+        assert terminal_connections == {**connections, "grid-0": connections["grid-0"] + 1}
         first_cell.get_by_role("button", name="Chat view", exact=True).click()
         first_cell.get_by_test_id("side-chat-input").fill("")
         _move_cell(page, "grid-0", "grid-1")

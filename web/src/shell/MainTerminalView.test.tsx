@@ -202,7 +202,7 @@ describe("MainTerminalView — the terminals it shows", () => {
   const rendered = () =>
     screen.queryAllByTestId("terminal-view").map((view) => `terminal:${view.dataset.terminalId}`);
 
-  it("reports the shell it was opened on, then the agent's terminal once hidden, then none", async () => {
+  it("reports the shell it was opened on, none while hidden, then the agent's terminal", async () => {
     const shown = vi.fn();
     const props = { terminals: [REPL_TERMINAL, BASH_SHELL], onShownTerminalKeys: shown };
     const { rerender, unmount } = renderView({ ...props, initialTerminalKey: SHELL_KEY });
@@ -210,6 +210,10 @@ describe("MainTerminalView — the terminals it shows", () => {
     await waitFor(() => expect(rendered()).toEqual([SHELL_KEY]));
 
     rerender(viewTree({ ...props, initialTerminalKey: SHELL_KEY, visible: false }));
+    expect(shown).toHaveBeenLastCalledWith([]);
+    expect(rendered()).toEqual([]);
+
+    rerender(viewTree({ ...props, initialTerminalKey: SHELL_KEY }));
     expect(shown).toHaveBeenLastCalledWith([REPL_KEY]);
     await waitFor(() => expect(rendered()).toEqual([REPL_KEY]));
 
@@ -449,12 +453,12 @@ describe("MainTerminalView — automatic recovery", () => {
     );
     const props = { terminals: [REPL_TERMINAL], runnerOnline: true, onResume };
     const { rerender } = renderView(props);
-    const instance = (await screen.findByTestId("terminal-view")).getAttribute("data-instance");
+    await screen.findByTestId("terminal-view");
 
     rerender(viewTree({ ...props, visible: false }));
     rerender(viewTree({ ...props, runnerOnline: false }));
     expect(screen.getByRole("status")).toHaveTextContent("Reconnecting…");
-    expect(screen.getByTestId("terminal-view")).toHaveAttribute("data-instance", instance);
+    const instance = screen.getByTestId("terminal-view").getAttribute("data-instance");
     expect(screen.getByTestId("terminal-view")).toHaveAttribute("data-resume-generation", "0");
     expect(screen.queryByRole("button", { name: /Resume/ })).toBeNull();
 
@@ -915,14 +919,12 @@ describe("MainTerminalView — native wrapper sessions", () => {
   });
 });
 
-describe("MainTerminalView — persistent hidden mount", () => {
-  it("toggles inert without remounting the terminal across a hide/show flip", () => {
+describe("MainTerminalView — hidden mount", () => {
+  it("attaches its terminal only while shown", async () => {
     // ChatPage keeps this surface mounted as a hidden overlay while the
-    // user is in chat. A new data-instance after the round-trip means
-    // the flip tore down the xterm + WS it exists to preserve.
+    // user is in chat; an attach there would resize the session's tmux window.
     const { rerender } = renderView({ terminals: [REPL_TERMINAL] });
-    const view = screen.getByTestId("terminal-view");
-    const instance = view.getAttribute("data-instance");
+    const instance = (await screen.findByTestId("terminal-view")).getAttribute("data-instance");
     expect(screen.getByTestId("main-terminal-view")).toHaveAttribute("data-visible", "true");
     expect(screen.getByTestId("main-terminal-view")).not.toHaveAttribute("inert");
 
@@ -938,7 +940,7 @@ describe("MainTerminalView — persistent hidden mount", () => {
     );
     expect(screen.getByTestId("main-terminal-view")).toHaveAttribute("data-visible", "false");
     expect(screen.getByTestId("main-terminal-view")).toHaveAttribute("inert", "");
-    expect(screen.getByTestId("terminal-view").getAttribute("data-instance")).toBe(instance);
+    expect(screen.queryByTestId("terminal-view")).toBeNull();
 
     rerender(
       <TerminalFirstContextProvider value={makeCtx(false)}>
@@ -952,15 +954,15 @@ describe("MainTerminalView — persistent hidden mount", () => {
     );
     expect(screen.getByTestId("main-terminal-view")).toHaveAttribute("data-visible", "true");
     expect(screen.getByTestId("main-terminal-view")).not.toHaveAttribute("inert");
-    expect(screen.getByTestId("terminal-view").getAttribute("data-instance")).toBe(instance);
+    expect(screen.getByTestId("terminal-view").getAttribute("data-instance")).not.toBe(instance);
   });
 
-  it("makes an initially hidden pre-warmed terminal inert on mount", () => {
+  it("makes an initially hidden view inert without attaching a terminal", () => {
     renderView({ terminals: [REPL_TERMINAL], visible: false });
 
     expect(screen.getByTestId("main-terminal-view")).toHaveAttribute("data-visible", "false");
     expect(screen.getByTestId("main-terminal-view")).toHaveAttribute("inert", "");
-    expect(screen.getByTestId("terminal-view")).toBeInTheDocument();
+    expect(screen.queryByTestId("terminal-view")).toBeNull();
   });
 
   it("falls back to the agent pane when the restored target no longer exists", () => {
@@ -1004,12 +1006,11 @@ describe("MainTerminalView — persistent hidden mount", () => {
         />
       </TerminalFirstContextProvider>,
     );
-    // The hidden background attach now targets the agent terminal — the
-    // pane the next open will actually show.
-    expect(screen.getByTestId("terminal-view")).toHaveAttribute(
-      "data-terminal-id",
-      "terminal_tui_main",
+    expect(screen.getByTestId("main-terminal-view")).toHaveAttribute(
+      "data-active-terminal",
+      "terminal:terminal_tui_main",
     );
+    expect(screen.queryByTestId("terminal-view")).toBeNull();
   });
 });
 
@@ -1273,13 +1274,13 @@ describe("MainTerminalView — split panes", () => {
     );
   });
 
-  it("renders hidden and read-only surfaces unsplit", async () => {
+  it("attaches nothing hidden and renders read-only surfaces unsplit", async () => {
     writeSessionWorkspaceState("conv_split_gates", { terminalSplit: savedSplit });
     const terminals = [REPL_TERMINAL, BASH_SHELL];
     const view = render(splitTree("conv_split_gates", terminals, true, { visible: false }));
-    expect(await screen.findAllByTestId("terminal-view")).toHaveLength(1);
+    expect(screen.queryAllByTestId("terminal-view")).toHaveLength(0);
     view.rerender(splitTree("conv_split_gates", terminals, true, { readOnly: true }));
-    expect(screen.getAllByTestId("terminal-view")).toHaveLength(1);
+    expect(await screen.findAllByTestId("terminal-view")).toHaveLength(1);
     expect(readSessionWorkspaceState("conv_split_gates").terminalSplit).toEqual(savedSplit);
   });
 

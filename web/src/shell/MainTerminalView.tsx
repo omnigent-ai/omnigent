@@ -69,12 +69,11 @@ interface MainTerminalViewProps {
    */
   initialTerminalKey?: string | null;
   /**
-   * False while the surface is mounted but hidden behind the chat view
-   * (the pre-warmed overlay in MainAgentSurface). The WS attach and
-   * xterm buffer stay alive so flipping to Terminal is instant; on the
+   * False while the surface is mounted but hidden behind the chat view.
+   * A hidden view keeps its selection and recovery state but attaches no
+   * terminal: an attach resizes the session's shared tmux window. On the
    * visible→hidden edge a user-shell selection resets to the agent
-   * terminal so the next open targets the agent pane, matching the old
-   * unmount-on-close behavior. Default true.
+   * terminal so the next open targets the agent pane. Default true.
    */
   visible?: boolean;
   /** A visible grid cell may be inactive and must not claim keyboard focus. */
@@ -231,11 +230,7 @@ export function MainTerminalView({
     if (!stillValid) setActiveKey(agentTerminal ? terminalTabKey(agentTerminal) : "");
   }, [terminals, agentTerminal, activeKey]);
 
-  // While hidden, drop a user-shell selection back to the agent terminal.
-  // The surface used to unmount on close (forgetting the selection), so
-  // reopening always showed the agent pane; the persistent pre-warmed
-  // mount must reproduce that, and it points the background attach at
-  // the pane the next open will actually show.
+  // While hidden, reset a user-shell selection so the next open shows the agent pane.
   useEffect(() => {
     if (visible || terminals.length === 0) return;
     setActiveKey(agentTerminal ? terminalTabKey(agentTerminal) : "");
@@ -314,8 +309,7 @@ export function MainTerminalView({
     !isMobile &&
     isFeatureEnabled(serverInfo, "splittable_terminal_view_ui");
   const savedSplit = useTerminalSplitPanes(conversationId);
-  // A rail-opened shell takes over the view unsplit, and hidden pre-warmed
-  // surfaces attach only the agent pane.
+  // A rail-opened shell takes over the view unsplit; a hidden view mounts no panes.
   const split = splitEnabled && visible && !isShellView ? savedSplit : undefined;
   // The divider being dragged; applied to the latest saved layout until release.
   const [drag, setDrag] = useState<{ path: number[]; ratio: number } | null>(null);
@@ -377,12 +371,13 @@ export function MainTerminalView({
   // Saved panes keep rendering while the agent terminal is missing but shells are live.
   const showPanes = activeTerminal !== null || (split !== undefined && terminals.length > 0);
   // The panes below render a terminal for each listed key; reported before paint.
-  const shownTerminalKeys = showPanes
-    ? geometry.panes
-        .map((pane) => pane.key)
-        .filter((key) => terminals.some((t) => terminalTabKey(t) === key))
-        .join("\n")
-    : "";
+  const shownTerminalKeys =
+    visible && showPanes
+      ? geometry.panes
+          .map((pane) => pane.key)
+          .filter((key) => terminals.some((t) => terminalTabKey(t) === key))
+          .join("\n")
+      : "";
   // What the current listener last heard: a new listener hears the keys, and the one it replaces
   // hears [], so each ends on what it's told last.
   const reported = useRef<{ listener: ShownTerminalKeysListener; keys: string } | null>(null);
@@ -434,8 +429,8 @@ export function MainTerminalView({
       // Exposed for e2e assertions that an expand targeted the right
       // terminal (not just that the view opened).
       data-active-terminal={activeKey}
-      // Distinguishes the revealed surface from the hidden pre-warmed
-      // mount for tests — both are in the DOM.
+      // Distinguishes the revealed surface from the hidden mount for
+      // tests — both are in the DOM.
       data-visible={visible}
       className={cn(
         "main-terminal-view flex min-h-0 flex-1 flex-col",
@@ -577,13 +572,17 @@ export function MainTerminalView({
                     )}
                     onFocusCapture={split ? () => focusPane(pane.key) : undefined}
                   >
-                    {terminal ? (
+                    {!terminal ? (
+                      <div className="flex flex-1 items-center justify-center text-muted-foreground text-ui">
+                        Terminal unavailable.
+                      </div>
+                    ) : visible ? (
                       <Suspense fallback={null}>
                         <TerminalView
                           sessionId={conversationId}
                           terminalId={terminal.id}
                           readOnly={readOnly}
-                          active={visible && active && focused}
+                          active={active && focused}
                           directAttachUrl={terminal.directAttachUrl}
                           onResume={
                             runnerOffline && onResume && !showLoading && !showResumeError
@@ -601,11 +600,7 @@ export function MainTerminalView({
                           onActivity={() => markTerminalActive(terminal.id)}
                         />
                       </Suspense>
-                    ) : (
-                      <div className="flex flex-1 items-center justify-center text-muted-foreground text-ui">
-                        Terminal unavailable.
-                      </div>
-                    )}
+                    ) : null}
                   </div>
                 );
               })}
