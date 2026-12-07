@@ -10,15 +10,14 @@ from typing import Final
 from fastapi import APIRouter, Query, WebSocket
 
 from omnigent.debug_logging import set_current_user_id
-from omnigent.errors import OmnigentError
 from omnigent.runtime import get_runner_ws_factory
 from omnigent.server._runner_ws_tunnel import (
     RunnerRuntimeSupportWSError,
     RunnerUnavailableWSError,
     WrongReplicaWSError,
 )
-from omnigent.server.auth import LEVEL_OWNER, AuthProvider
-from omnigent.server.routes._auth_helpers import require_access
+from omnigent.server.auth import AuthProvider
+from omnigent.server.routes._auth_helpers import is_session_owner
 from omnigent.server.routes.terminal_attach import (
     _authorize_terminal_attach,
     _RunnerWSClosed,
@@ -78,12 +77,17 @@ def create_chrome_browser_attach_router(
         )
         set_current_user_id(user_id)
         await websocket.accept()
-        if permission_store is not None and conversation_store is not None and user_id:
-            try:
-                await require_access(
-                    user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
-                )
-            except OmnigentError:
+        if permission_store is not None and conversation_store is not None:
+            conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            # No admin bypass: an admin who doesn't own the session would see the owner's pages.
+            owner = conversation is not None and await asyncio.to_thread(
+                is_session_owner,
+                user_id,
+                conversation,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
+            if not owner:
                 # Accepted first so the browser receives the code, not a failed handshake.
                 await websocket.close(
                     code=WS_CLOSE_CHROME_BROWSER_OWNER_ONLY,

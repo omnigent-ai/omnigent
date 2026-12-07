@@ -29,6 +29,7 @@ _ATTACH_PATH = "/v1/sessions/conv_alice/resources/chrome_browser/attach"
 _OWNER = {"X-Forwarded-Email": "owner@example.com"}
 _READER = {"X-Forwarded-Email": "reader@example.com"}
 _STRANGER = {"X-Forwarded-Email": "stranger@example.com"}
+_ADMIN = {"X-Forwarded-Email": "admin@example.com"}
 
 
 @pytest.fixture(autouse=True)
@@ -44,6 +45,8 @@ def _app_with_permissions() -> FastAPI:
     permission_store = _StubPermissionStore()
     permission_store.add_grant("owner@example.com", "conv_alice", LEVEL_OWNER)
     permission_store.add_grant("reader@example.com", "conv_alice", LEVEL_READ)
+    # An administrator holding no grant on the session.
+    permission_store._admins.add("admin@example.com")
     app = FastAPI()
     app.include_router(
         create_chrome_browser_attach_router(
@@ -72,13 +75,16 @@ def test_owner_attach_relays_frames_both_ways() -> None:
     assert conn.received == ['{"type":"reload"}']
 
 
+@pytest.mark.parametrize("headers", [_READER, _ADMIN])
 @pytest.mark.parametrize("query", ["", "?read_only=true"])
-def test_a_reader_is_told_the_browser_is_owner_only(query: str) -> None:
+def test_a_non_owner_is_told_the_browser_is_owner_only(
+    query: str, headers: dict[str, str]
+) -> None:
     factory = _FakeRunnerWSFactory(_FakeRunnerWSConn(outgoing=[b"frame"]))
     set_runner_ws_factory(factory)
 
     with TestClient(_app_with_permissions()).websocket_connect(
-        f"{_ATTACH_PATH}{query}", headers=_READER
+        f"{_ATTACH_PATH}{query}", headers=headers
     ) as ws:
         with pytest.raises(WebSocketDisconnect) as refused:
             ws.receive_bytes()

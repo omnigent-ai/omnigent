@@ -430,6 +430,8 @@ class ChromeBrowserSession:
         self._target_id: str | None = None
         self._session_id: str | None = None
         self._main_frame_id: str | None = None
+        # The session being set up for a tab switch; its frames are shown already.
+        self._incoming_session_id: str | None = None
         self._loading = False
         self._viewport: tuple[int, int] | None = None
 
@@ -439,8 +441,9 @@ class ChromeBrowserSession:
         targets = (await self._cdp.command("Target.getTargets")).get("targetInfos", [])
         for target in targets:
             self._note_tab(target)
-        await self._send_json({"type": "ready", "read_only": self._read_only})
         await self._attach_first_usable()
+        # Only once a page is shown, so a viewer can't mistake a failing attach for a stream.
+        await self._send_json({"type": "ready", "read_only": self._read_only})
 
         events = asyncio.create_task(self._pump_events())
         inputs = asyncio.create_task(self._pump_viewer())
@@ -507,31 +510,48 @@ class ChromeBrowserSession:
                 raise
             self._refuse(target_id)
             return False
+        session_id = str(attached["sessionId"])
+        # Set the new tab up fully before switching, so a failure leaves the current one shown.
+        self._incoming_session_id = session_id
+        try:
+            main_frame_id = await self._set_up_page(target_id, session_id)
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self._detach(session_id)
+            raise
+        finally:
+            self._incoming_session_id = None
         previous_session_id = self._session_id
         self._target_id = target_id
-        self._session_id = str(attached["sessionId"])
+        self._session_id = session_id
+        self._main_frame_id = main_frame_id
+        self._loading = False
         if previous_session_id is not None:
             with contextlib.suppress(Exception):
-                await self._cdp.command(
-                    "Target.detachFromTarget", {"sessionId": previous_session_id}
-                )
-        self._loading = False
-        await self._page("Page.enable")
-        frame_tree = await self._page("Page.getFrameTree")
-        self._main_frame_id = frame_tree.get("frameTree", {}).get("frame", {}).get("id")
+                await self._detach(previous_session_id)
+        await self._send_state()
+        return True
+
+    async def _set_up_page(self, target_id: str, session_id: str) -> str | None:
+        """Enable, size and start screencasting the page; returns its main frame id."""
+        await self._cdp.command("Page.enable", session_id=session_id)
+        frame_tree = await self._cdp.command("Page.getFrameTree", session_id=session_id)
         # Chrome only paints, and so only screencasts, the tab in front.
         with contextlib.suppress(Exception):
             await self._cdp.command("Target.activateTarget", {"targetId": target_id})
         if self._viewport is not None:
-            await self._apply_viewport()
-        await self._start_screencast()
-        await self._send_state()
-        return True
+            await self._apply_viewport(session_id)
+        await self._start_screencast(session_id)
+        return frame_tree.get("frameTree", {}).get("frame", {}).get("id")
 
-    async def _start_screencast(self) -> None:
-        await self._page(
+    async def _detach(self, session_id: str) -> None:
+        await self._cdp.command("Target.detachFromTarget", {"sessionId": session_id})
+
+    async def _start_screencast(self, session_id: str | None = None) -> None:
+        await self._cdp.command(
             "Page.startScreencast",
             {"format": "jpeg", "quality": _JPEG_QUALITY, "everyNthFrame": 1},
+            session_id=session_id or self._session_id,
         )
 
     async def _restart_screencast(self) -> None:
@@ -546,14 +566,15 @@ class ChromeBrowserSession:
     async def _page_notify(self, method: str, params: Mapping[str, Any]) -> None:
         await self._cdp.notify(method, params, session_id=self._session_id)
 
-    async def _apply_viewport(self) -> None:
+    async def _apply_viewport(self, session_id: str | None = None) -> None:
         if self._viewport is None:
             return
         width, height = self._viewport
-        await self._page(
+        await self._cdp.command(
             "Emulation.setDeviceMetricsOverride",
             # deviceScaleFactor 0 keeps Chrome's own scale.
             {"width": width, "height": height, "deviceScaleFactor": 0, "mobile": False},
+            session_id=session_id or self._session_id,
         )
 
     async def _send_json(self, payload: Mapping[str, Any]) -> None:
@@ -592,7 +613,7 @@ class ChromeBrowserSession:
                 )
             try:
                 await self._handle_event(event)
-            except CdpCommandError as exc:
+            except (CdpCommandError, TimeoutError) as exc:
                 _logger.debug("Chrome browser event %s failed: %s", event.get("method"), exc)
 
     async def _handle_event(self, event: Mapping[str, Any]) -> None:
@@ -611,11 +632,16 @@ class ChromeBrowserSession:
                 )
             await self._send_state()
             return
-        if event.get("sessionId") != self._session_id:
+        event_session_id = event.get("sessionId")
+        if event_session_id is None:
             return
         if method == "Page.screencastFrame":
-            await self._handle_frame(params)
-        elif method in {"Page.frameStartedLoading", "Page.frameStoppedLoading"}:
+            if event_session_id in {self._session_id, self._incoming_session_id}:
+                await self._handle_frame(params, str(event_session_id))
+            return
+        if event_session_id != self._session_id:
+            return
+        if method in {"Page.frameStartedLoading", "Page.frameStoppedLoading"}:
             if params.get("frameId") == self._main_frame_id:
                 self._loading = method == "Page.frameStartedLoading"
                 await self._send_state()
@@ -629,9 +655,13 @@ class ChromeBrowserSession:
         elif method == "Page.javascriptDialogOpening":
             await self._handle_dialog(params)
 
-    async def _handle_frame(self, params: Mapping[str, Any]) -> None:
+    async def _handle_frame(self, params: Mapping[str, Any], session_id: str) -> None:
         # Acknowledge at once; the viewer, not Chrome, is what gets paced.
-        await self._page_notify("Page.screencastFrameAck", {"sessionId": params.get("sessionId")})
+        await self._cdp.notify(
+            "Page.screencastFrameAck",
+            {"sessionId": params.get("sessionId")},
+            session_id=session_id,
+        )
         metadata = params.get("metadata", {})
         sequence = self._frames.next_sequence()
         frame = encode_frame(
@@ -698,6 +728,11 @@ class ChromeBrowserSession:
             # Chrome refuses commands while a page is being replaced; the viewer can retry.
             await self._send_json(
                 {"type": "notice", "message": "The browser didn't accept that. Try again."}
+            )
+        except TimeoutError:
+            # A slow page answers a navigation late; the stream keeps going meanwhile.
+            await self._send_json(
+                {"type": "notice", "message": "The browser is taking a while to respond."}
             )
 
     async def _handle_control(self, kind: object, payload: Mapping[str, Any]) -> None:
