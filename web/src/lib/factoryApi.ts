@@ -382,6 +382,7 @@ export const factoryKeys = {
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
+  highlightsRefusal: (projectId: string) => ["factory", projectId, "highlights-refused"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
   ticketSpend: (projectId: string, ticketId: string, days: number) =>
     ["factory", projectId, "ticket-spend", ticketId, days] as const,
@@ -475,6 +476,8 @@ function query(
   const text = search.toString();
   return text ? `?${text}` : "";
 }
+
+export { request as factoryRequest };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await authenticatedFetch(path, init);
@@ -939,9 +942,13 @@ function identityPath(projectId: string, identityId: string, rest = ""): string 
 }
 
 /** The project's identities, oldest first; one page holds them all. */
-export async function listIdentities(projectId: string): Promise<IdentityPage> {
+export async function listIdentities(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<IdentityPage> {
   const page = await request<IdentityPage>(
     projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE })}`),
+    { signal },
   );
   return { ...page, data: page.data.map(normalizeIdentity) };
 }
