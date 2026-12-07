@@ -199,6 +199,7 @@ class PurgeBatch:
     deleted: int
     scanned: int
     cursor: list[Any] | None = None
+    resumed: int = 0
 
 
 @dataclass
@@ -720,6 +721,7 @@ class SqlAlchemyBetaFactoryStore:
         gate: Callable[[str], bool],
         clock: Callable[[], float] = time.time,
         read_sessions: Callable[[list[str]], Mapping[str, Any]] | None = None,
+        resume_attention: Callable[[str, str, dict[str, Any], Any], None] | None = None,
     ) -> None:
         self._engine = create_small_pool_engine(
             storage_location, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
@@ -736,6 +738,7 @@ class SqlAlchemyBetaFactoryStore:
         self._clock = clock
         self._limits = _PodLimits(clock)
         self._read_sessions = read_sessions
+        self._resume_attention = resume_attention
 
     def close(self) -> None:
         """Close the beta pool's connections."""
@@ -987,6 +990,8 @@ class SqlAlchemyBetaFactoryStore:
                         "queued_target": queued_target,
                         "queued_status": queued_status,
                         "bootstrap": active.get("bootstrap", False) if pending else False,
+                        "owner_id": progress.get("owner_id"),
+                        "owner_generation": progress.get("owner_generation"),
                     }
                 notify = input_position is not None and input_position > consumed
                 self._take_write(workspace, project, "attention_cursor", cursor_spec)
@@ -2709,7 +2714,78 @@ class SqlAlchemyBetaFactoryStore:
             return missing, None
         return missing, [table_index, *(cursor or ())]
 
-    def sweep_attention_cursors(self, after: list[Any] | None = None) -> PurgeBatch:
+    def attention_resume_ready(self) -> bool:
+        """Check query-free availability before entering the background principal."""
+        return self._resume_attention is not None and self._gate(WORKSPACE_SCOPE)
+
+    def attention_resume_lease(
+        self, holder: str, seconds: int, *, after: Any = _NOT_DECODED
+    ) -> dict[str, Any] | None:
+        """Acquire or checkpoint the bounded resume walk in one workspace beta document."""
+        if not self.attention_resume_ready():
+            return None
+        spec = _doc_kind("attention_resume", WORKSPACE_SCOPE)
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, WORKSPACE_SCOPE, "attention_resume", spec)
+        key = _key(spec, "resume")
+
+        def write(session: Session) -> dict[str, Any] | None:
+            self._lock_kind(session, workspace, WORKSPACE_SCOPE, spec, now)
+            current = _locked_payload(session, _doc_pk(workspace, WORKSPACE_SCOPE, spec.code, key))
+            valid = (
+                current is not None
+                and current.get("v") == 1
+                and isinstance(current.get("holder"), str)
+                and type(current.get("lease_until")) is int
+            )
+            if current and current.get("v") != 1:
+                _logger.warning("Unsupported attention resume lease")
+                return None
+            if after is not _NOT_DECODED:
+                if (
+                    current is None
+                    or not valid
+                    or current["holder"] != holder
+                    or current["lease_until"] <= now
+                ):
+                    return None
+                cursor = after
+            else:
+                if (
+                    current is not None
+                    and valid
+                    and current["holder"] != holder
+                    and current["lease_until"] > now
+                ):
+                    return None
+                cursor = current.get("after") if current is not None and valid else None
+                if cursor is not None and (
+                    not isinstance(cursor, list)
+                    or len(cursor) != 4
+                    or type(cursor[0]) is not int
+                    or not isinstance(cursor[1], str)
+                    or type(cursor[2]) is not int
+                    or not isinstance(cursor[3], str)
+                ):
+                    cursor = None
+            payload = {"v": 1, "holder": holder, "lease_until": now + seconds, "after": cursor}
+            self._upsert(
+                session,
+                workspace,
+                WORKSPACE_SCOPE,
+                spec,
+                key,
+                now,
+                payload,
+                exists=current is not None,
+            )
+            return payload
+
+        return self._write("attention_resume_lease", write)
+
+    def sweep_attention_cursors(
+        self, after: list[Any] | None = None, *, resume_limit: int = 0
+    ) -> PurgeBatch:
         """Prune deleted sessions' cursors while walking a bounded page of document keys."""
         if self._read_sessions is None:
             return PurgeBatch(0, 0)
@@ -2717,7 +2793,8 @@ class SqlAlchemyBetaFactoryStore:
 
         docs = SqlBetaFactoryDoc
         columns = (docs.workspace_id, docs.project_id, docs.kind, docs.doc_key)
-        statement = select(*columns).order_by(*columns).limit(DELETE_BATCH + 1)
+        page_limit = DELETE_BATCH
+        statement = select(*columns).order_by(*columns).limit(page_limit + 1)
         if after is not None:
             if (
                 len(after) != 4
@@ -2731,10 +2808,11 @@ class SqlAlchemyBetaFactoryStore:
             statement = statement.where(keyset_after(self._engine.dialect.name, columns, saved))
         with self._session("scan_attention_cursors") as session:
             rows = list(session.execute(statement))
-        page = rows[:DELETE_BATCH]
+        page = rows[:page_limit]
         spec = DOC_KINDS["attention_cursor"]
         candidates = [row for row in page if row.kind == spec.code]
-        deleted = 0
+        deleted = resumed = 0
+        resume_after = None
         for workspace in sorted({row.workspace_id for row in candidates}):
             try:
                 with background_scope(workspace):
@@ -2744,7 +2822,12 @@ class SqlAlchemyBetaFactoryStore:
                     missing = [
                         row
                         for row in selected
-                        if row.doc_key.decode().split(":", 1)[0] not in existing
+                        if (
+                            row.doc_key.decode().split(":", 1)[0] not in existing
+                            or existing[row.doc_key.decode().split(":", 1)[0]].archived
+                            or existing[row.doc_key.decode().split(":", 1)[0]].project_id
+                            != row.project_id
+                        )
                     ]
 
                     def write(
@@ -2772,14 +2855,65 @@ class SqlAlchemyBetaFactoryStore:
 
                     if missing:
                         deleted += self._write("delete_attention_cursors", write)
+                    if self._resume_attention is not None:
+                        for row in selected:
+                            if resumed >= resume_limit:
+                                break
+                            key = row.doc_key.decode()
+                            conversation = existing.get(key.split(":", 1)[0])
+                            if conversation is None:
+                                continue
+                            try:
+                                doc = self.get_doc(row.project_id, "attention_cursor", key)
+                            except Exception:  # noqa: BLE001 - Keep cursor failures isolated.
+                                resumed += 1
+                                resume_after = [
+                                    row.workspace_id,
+                                    row.project_id,
+                                    row.kind,
+                                    row.doc_key.hex(),
+                                ]
+                                _logger.error("Attention maintenance scan failed")
+                                continue
+                            if (
+                                doc is None
+                                or doc.payload.get("before") is None
+                                or (
+                                    doc.expires_day is not None
+                                    and doc.expires_day < day_of(self._clock())
+                                )
+                            ):
+                                continue
+                            resumed += 1
+                            resume_after = [
+                                row.workspace_id,
+                                row.project_id,
+                                row.kind,
+                                row.doc_key.hex(),
+                            ]
+                            try:
+                                self._resume_attention(
+                                    row.project_id, key, doc.payload, conversation
+                                )
+                            except Exception:  # noqa: BLE001 - Keep cursor failures isolated.
+                                _logger.error("Attention maintenance scan failed")
+
             except BackgroundScopeUnavailableError:
                 _logger.warning("Background principal unavailable in workspace %d", workspace)
         cursor = (
             [page[-1].workspace_id, page[-1].project_id, page[-1].kind, page[-1].doc_key.hex()]
-            if len(rows) > DELETE_BATCH
+            if len(rows) > page_limit
             else None
         )
-        return PurgeBatch(deleted, len(page), cursor)
+        if resume_limit > 0 and resumed >= resume_limit and resume_after is not None:
+            if cursor is not None or resume_after != [
+                page[-1].workspace_id,
+                page[-1].project_id,
+                page[-1].kind,
+                page[-1].doc_key.hex(),
+            ]:
+                cursor = resume_after
+        return PurgeBatch(deleted, len(page), cursor, resumed)
 
     def next_claim_workspace(
         self, claim_kind: str, after: int | None = None

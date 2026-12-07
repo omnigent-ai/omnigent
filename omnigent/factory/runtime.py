@@ -24,6 +24,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
 
@@ -1468,14 +1469,16 @@ class FactoryRuntime:
         """The beta store, on its own small pool, opened on first use, behind :meth:`beta_open`."""
 
         def build() -> SqlAlchemyBetaFactoryStore:
+            from omnigent.factory.beta.attention import resume
             from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 
             return SqlAlchemyBetaFactoryStore(
                 self._storage_location,
                 gate=self.beta_open,
-                read_sessions=self._sessions.get_conversations
+                read_sessions=partial(self._sessions.get_conversations, label_keys=())
                 if self._sessions is not None
                 else None,
+                resume_attention=partial(resume, self),
             )
 
         return self._store("beta", build)

@@ -555,6 +555,20 @@ def unattended_run_note(sent_at: float) -> str:
     )
 
 
+def is_unattended_run_text(text: str) -> bool:
+    """Whether text ends with the server's unattended note, with or without its run time."""
+    start = text.rfind(_AUTOMATION_CONTEXT_OPEN)
+    if start < 0:
+        return False
+    block = text[start:].rstrip()
+    if block == UNATTENDED_RUN_NOTE:
+        return True
+    if not block.startswith(_AUTOMATION_CONTEXT_OPEN + "Run time: "):
+        return False
+    _run_time, separator, body = block[len(_AUTOMATION_CONTEXT_OPEN) :].partition("\n")
+    return bool(separator) and _AUTOMATION_CONTEXT_OPEN + body == UNATTENDED_RUN_NOTE
+
+
 def _prompt_event(prompt: str) -> SessionEventInput:
     """Build the user-message event that carries a task's prompt to the runner."""
     text = f"{strip_trigger_header(prompt).rstrip()}\n\n{unattended_run_note(time.time())}"

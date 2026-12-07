@@ -54,6 +54,7 @@ class Pacing:
 
 
 DEFAULT_PACING = Pacing()
+ATTENTION_RESUMES_PER_PASS = 10
 
 
 class _Run:
@@ -291,7 +292,54 @@ def run_sweep(
         completed = state.get("attention_complete") is True and not run.stopped
     finally:
         run.finish(completed=completed)
-    return run.deleted
+    return run.deleted + _resume_attention(store, holder, pacing, monotonic, sleep)
+
+
+def _resume_attention(
+    store: SqlAlchemyBetaFactoryStore,
+    holder: str,
+    pacing: Pacing,
+    monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> int:
+    """Rotate unfinished scans without coupling their position to critical cleanup."""
+    with workspace_scope(DEFAULT_WORKSPACE_ID):
+        if not store.attention_resume_ready():
+            return 0
+    try:
+        with background_scope(DEFAULT_WORKSPACE_ID):
+            saved = store.attention_resume_lease(holder, LEASE_SECONDS)
+    except Exception:  # noqa: BLE001 - Resume failures must not block critical cleanup.
+        _logger.error("Attention maintenance lease unavailable")
+        return 0
+    if saved is None:
+        return 0
+    after = saved.get("after")
+    deadline, remaining, deleted = (
+        monotonic() + pacing.budget_seconds,
+        ATTENTION_RESUMES_PER_PASS,
+        0,
+    )
+    try:
+        while remaining > 0 and monotonic() < deadline:
+            started = monotonic()
+            result = store.sweep_attention_cursors(after, resume_limit=remaining)
+            after = result.cursor
+            remaining -= result.resumed
+            deleted += result.deleted
+            if after is None or monotonic() - started > pacing.slow_batch_seconds:
+                break
+            sleep(pacing.pause_seconds)
+    finally:
+        with workspace_scope(DEFAULT_WORKSPACE_ID):
+            ready = store.attention_resume_ready()
+        if ready:
+            try:
+                with background_scope(DEFAULT_WORKSPACE_ID):
+                    store.attention_resume_lease(holder, 0, after=after)
+            except Exception:  # noqa: BLE001 - Preserve isolation when the key service fails.
+                _logger.error("Attention maintenance lease checkpoint failed")
+    return deleted
 
 
 def _claims_cursor(saved: Any) -> tuple[str, int, str | None] | None:

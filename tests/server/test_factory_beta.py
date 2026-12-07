@@ -348,7 +348,22 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
 
 
 @pytest.mark.parametrize(
-    "mode", ["first-human", "automatic", "off", "loop", "long", "bootstrap", "expired"]
+    "mode",
+    [
+        "first-human",
+        "automatic",
+        "off",
+        "loop",
+        "long",
+        "long-fair",
+        "long-gated",
+        "long-principal",
+        "bootstrap",
+        "expired",
+        "ticket-delivery",
+        "scheduled",
+        "queued-human",
+    ],
 )
 @pytest.mark.asyncio
 async def test_attention_turns_and_viewed_messages(
@@ -386,7 +401,7 @@ async def test_attention_turns_and_viewed_messages(
             ),
         ],
     )
-    if mode == "long":
+    if mode in {"long", "long-fair", "long-gated", "long-principal"}:
         # A persisted turn can exceed the per-callback transcript budget.
         store.append(
             session_id,
@@ -413,6 +428,33 @@ async def test_attention_turns_and_viewed_messages(
         assert session_hooks.flush_session_hooks()
     if mode == "off":
         assert statements == []
+        not_ready = FactoryRuntime(
+            db_uri,
+            enabled_for=lambda _owner: True,
+            access_provider=app.state.factory.access_provider,
+            conversation_store=store,
+            beta_ready=lambda: False,
+        )
+        try:
+            for runtime in (app.state.factory, not_ready):
+                beta = runtime.beta
+                with recorded_statements(
+                    engines=[get_or_create_engine(db_uri), beta._engine]
+                ) as resume_sql:
+                    assert beta.attention_resume_lease("gated", 120) is None
+                    import time
+
+                    from omnigent.factory.beta.workers import DEFAULT_PACING, _resume_attention
+
+                    assert (
+                        _resume_attention(
+                            beta, "gated", DEFAULT_PACING, time.monotonic, lambda _: None
+                        )
+                        == 0
+                    )
+                assert resume_sql == []
+        finally:
+            not_ready.close()
         with recorded_statements(engines=[get_or_create_engine(db_uri)]) as reads:
             response = await client.get("/v1/factory/attention")
         assert response.status_code == 404 and reads == []
@@ -424,7 +466,8 @@ async def test_attention_turns_and_viewed_messages(
         assert app.state.factory.beta.get_user_scope(None) is None
         return
     expected_message = items[0].id
-    if mode == "long":
+    fair_started = 0.0
+    if mode in {"long", "long-fair", "long-gated", "long-principal"}:
         assert (
             sum(
                 "FROM conversation_items" in sql
@@ -434,21 +477,102 @@ async def test_attention_turns_and_viewed_messages(
             <= 11  # Ten collector pages plus the existing terminal-event snapshot read.
         )
         assert response.json()["data"] == []
-        [queued] = store.append(
-            session_id,
-            [
-                NewConversationItem(
-                    type="message",
-                    response_id="newer-human",
-                    data=MessageData(
-                        role="user", content=[{"type": "input_text", "text": "A newer human turn"}]
-                    ),
+        from omnigent.factory.beta.workers import run_sweep
+
+        if mode == "long-principal":
+            # The Factory cipher requires a background principal for lease and cursor writes.
+            from contextlib import contextmanager
+
+            from omnigent.db.envelope import EnvelopeCipherUnavailableError, set_envelope_cipher
+            from omnigent.factory import background
+            from tests.db.test_envelope import _XorCipher
+
+            active = False
+
+            class PrincipalCipher(_XorCipher):
+                def encrypt(self, plaintext):
+                    if not active:
+                        raise EnvelopeCipherUnavailableError("principal required")
+                    return super().encrypt(plaintext)
+
+                def decrypt(self, metadata, ciphertext):
+                    if not active:
+                        raise EnvelopeCipherUnavailableError("principal required")
+                    return super().decrypt(metadata, ciphertext)
+
+            @contextmanager
+            def provider(_workspace):
+                nonlocal active
+                previous, active = active, True
+                try:
+                    yield
+                finally:
+                    active = previous
+
+            background.set_background_scope(provider)
+            set_envelope_cipher(PrincipalCipher(), domain="factory")
+            try:
+                run_sweep(
+                    app.state.factory.beta, holder="attention-principal", sleep=lambda _: None
                 )
-            ],
-        )
-        expected_message = queued.id
-        session_hooks.notify_turn_end(store.get_conversation(session_id), None, "failed")
-        assert session_hooks.flush_session_hooks()
+                with provider(0):
+                    response = await client.get("/v1/factory/attention?limit=1")
+                    assert response.json()["data"][0]["message_id"] == expected_message
+            finally:
+                background.set_background_scope(None)
+                set_envelope_cipher(None, domain="factory")
+            return
+        if mode == "long-gated":
+            # Opted-out projects must not decrypt cursor payloads during maintenance.
+            runtime = app.state.factory
+            runtime.settings.update(_project, actor_user_id=None, changes={"enabled": False})
+            runtime.project(_project)
+            payload_reads = []
+
+            def capture_payload(_conn, _cursor, sql, parameters, _context, _many):
+                values = (
+                    list(parameters.values()) if isinstance(parameters, dict) else list(parameters)
+                )
+                if (
+                    sql.lstrip().upper().startswith("SELECT")
+                    and "beta_factory_docs" in sql
+                    and "payload" in sql
+                    and any(
+                        value == _project or value == bytes.fromhex(_project) for value in values
+                    )
+                    and 121 in values
+                ):
+                    payload_reads.append(sql)
+
+            sa.event.listen(runtime.beta._engine, "before_cursor_execute", capture_payload)
+            try:
+                run_sweep(runtime.beta, holder="attention-gated", sleep=lambda _: None)
+            finally:
+                sa.event.remove(runtime.beta._engine, "before_cursor_execute", capture_payload)
+            assert payload_reads == []
+            return
+        if mode == "long-fair":
+            # Ten inaccessible predecessors must not starve a live unfinished completion.
+            beta = app.state.factory.beta
+            [saved] = beta.list_docs(_project, "attention_cursor").items
+            fair_started = beta.now()
+            from omnigent.factory.beta.attention import _cursor_key
+
+            for n in range(10):
+                archived = store.create_conversation(
+                    conversation_id=f"{n:032x}", project_id=_project
+                )
+                assert beta.put_doc(
+                    _project,
+                    "attention_cursor",
+                    _cursor_key(archived.id, ALICE),
+                    {**saved.payload, "owner_id": ALICE},
+                )
+            monkeypatch.setattr(beta, "_clock", lambda: fair_started + 20 * 86400)
+            for _ in range(2):
+                run_sweep(beta, holder="attention-long-fair", sleep=lambda _: None)
+        # A completed long turn must arrive through maintenance without another input or turn end.
+        run_sweep(app.state.factory.beta, holder="attention-long-turn", sleep=lambda _: None)
         response = await client.get("/v1/factory/attention?limit=1")
     [entry] = response.json()["data"]
     assert entry["session_id"] == session_id and entry["message_id"] == expected_message
@@ -456,6 +580,66 @@ async def test_attention_turns_and_viewed_messages(
     assert (await client.post(path, json={"message_id": expected_message})).json() == {
         "cleared": True
     }
+    if mode in {"ticket-delivery", "scheduled", "queued-human"}:
+        # Real queue data must retain automatic provenance without changing queued human data.
+        from omnigent.server.routes._sessions.helpers import _build_new_item
+        from omnigent.server.schemas import SessionEventInput
+
+        if mode == "scheduled":
+            from omnigent.server.scheduled.fire import _prompt_event
+
+            event = _prompt_event("Check scheduled work")
+            [delivered] = store.append(session_id, [_build_new_item(event, "scheduled-fire")])
+        else:
+            from omnigent.server.host_registry import HostRegistry
+            from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn_result
+
+            inputs = ManagedStartupInputs(store, HostRegistry())
+            current = store.get_conversation(session_id)
+            original_registry = app.state.tunnel_registry
+            app.state.tunnel_registry = {current.runner_id: object()}
+            try:
+                await deliver_turn_result(
+                    app,
+                    inputs,
+                    current,
+                    "An accepted input",
+                    user_id=None,
+                    stable_id="f" * 32,
+                    automatic="ticket_update" if mode == "ticket-delivery" else None,
+                )
+                pending = store.get_item(session_id, "f" * 32)
+                assert isinstance(pending.data, MessageData)
+                if mode == "queued-human":
+                    assert pending.data.model_dump(exclude={"startup_options"}) == MessageData(
+                        role="user",
+                        user_authored=True,
+                        content=[{"type": "input_text", "text": "An accepted input"}],
+                    ).model_dump(exclude={"startup_options"})
+                # The dispatch boundary strips only startup options before storing the receipt.
+                event = SessionEventInput(
+                    type="message", data=pending.data.model_dump(exclude={"startup_options"})
+                )
+                receipt = _build_new_item(event, "accepted-input").model_copy(
+                    update={"stable_id": pending.id, "replaces_pending_id": pending.id}
+                )
+                [delivered] = store.append(session_id, [receipt])
+                assert delivered.data.content == [
+                    {"type": "input_text", "text": "An accepted input"}
+                ]
+            finally:
+                app.state.tunnel_registry = original_registry
+                await inputs.shutdown()
+        session_hooks.notify_turn_end(store.get_conversation(session_id), None, "completed")
+        assert session_hooks.flush_session_hooks()
+        rows = (await client.get("/v1/factory/attention")).json()["data"]
+        if mode == "queued-human":
+            assert len(rows) == 1 and rows[0]["message_id"] == delivered.id
+            assert (await client.post(path, json={"message_id": delivered.id})).json() == {
+                "cleared": True
+            }
+        else:
+            assert rows == []
     if mode in {"bootstrap", "expired"}:
         # A pre-deploy clear or expired cursor must not let an automated turn replay old input.
         beta = app.state.factory.beta
@@ -597,22 +781,40 @@ async def test_attention_turns_and_viewed_messages(
             )
         after = None
         pages = removed = 0
-        while True:
-            batch = beta.sweep_attention_cursors(after)
-            assert batch.scanned <= 1
-            removed += batch.deleted
-            pages += 1
-            if batch.cursor is None:
-                break
-            assert batch.cursor != after
-            after = batch.cursor
+        with recorded_statements(
+            engines=[get_or_create_engine(db_uri), beta._engine]
+        ) as cleanup_sql:
+            while True:
+                batch = beta.sweep_attention_cursors(after)
+                assert batch.scanned <= 1
+                removed += batch.deleted
+                pages += 1
+                if batch.cursor is None:
+                    break
+                assert batch.cursor != after
+                after = batch.cursor
+        label_sql = [sql for sql in cleanup_sql if "conversation_labels" in sql]
+        assert label_sql and all(
+            ".keyIN(" in sql.replace(" ", "").replace('"', "").replace("`", "")
+            and "1!=1" in sql.replace(" ", "")
+            for sql in label_sql
+        )
         assert pages > 3 and removed == 3
         assert beta.get_doc(_project, "attention_cursor", cursors[0].key) is not None
         await store.delete_conversation(session_id)
         from omnigent.factory.beta.workers import run_sweep
 
-        run_sweep(beta, holder="attention-session-cleanup")
+        run_sweep(beta, holder="attention-session-cleanup", sleep=lambda _: None)
         assert beta.list_docs(_project, "attention_cursor").items == []
+    if mode == "long-fair":
+        # Skips expire from creation, while the eligible cursor renewed at day twenty survives.
+        from omnigent.factory.beta.workers import run_purge
+
+        beta = app.state.factory.beta
+        monkeypatch.setattr(beta, "_clock", lambda: fair_started + 31 * 86400)
+        run_purge(beta, holder="attention-skipped-expiry", sleep=lambda _: None)
+        remaining = beta.list_docs(_project, "attention_cursor").items
+        assert len(remaining) == 1 and remaining[0].key.startswith(session_id + ":")
 
 
 @pytest.mark.parametrize(

@@ -1,8 +1,9 @@
 """Per-user inbox attention, refreshed once for each session's latest user message."""
 
-from typing import TYPE_CHECKING, Annotated, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
-from omnigent.entities import MessageData
+from omnigent.db.account_authority import account_authority_scope, account_generation
+from omnigent.entities import Conversation, MessageData
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
@@ -18,15 +19,10 @@ def turn_end(runtime: "FactoryRuntime", event: "SessionTurnEnd") -> None:
     sessions = runtime.conversation_store
     if sessions is None:
         return
-    import hashlib
-
     from omnigent.factory.beta.store import BetaStoreError, day_of
 
     beta = runtime.beta
-    owner = hashlib.sha256(
-        b"local" if event.owner_id is None else b"user:" + event.owner_id.encode()
-    ).hexdigest()[:32]
-    key = f"{event.conversation.id}:{owner}"
+    key = _cursor_key(event.conversation.id, event.owner_id)
     saved = beta.get_doc(project_id, "attention_cursor", key)
     previous = (
         saved.payload
@@ -90,20 +86,14 @@ def turn_end(runtime: "FactoryRuntime", event: "SessionTurnEnd") -> None:
         )
         budget -= 1
         for item in page.data:
+            human = isinstance(item.data, MessageData) and _human_input(item.data)
             if bootstrap and isinstance(item.data, MessageData) and item.data.role == "user":
                 bootstrap = False
-                if item.data.origin is not None or (
-                    item.data.is_meta and not item.data.user_authored
-                ):
+                if not human:
                     # Without a retained cursor, automated input establishes a baseline only.
                     finished = True
                     break
-            if (
-                isinstance(item.data, MessageData)
-                and item.data.role == "user"
-                and item.data.origin is None
-                and (not item.data.is_meta or item.data.user_authored)
-            ):
+            if human:
                 position = sessions.transcript_boundary_after_item(event.conversation.id, item.id)
                 if position is None:
                     raise BetaStoreError("Attention input disappeared during its scan")
@@ -139,6 +129,8 @@ def turn_end(runtime: "FactoryRuntime", event: "SessionTurnEnd") -> None:
         "queued_target": queued_target,
         "queued_status": queued_status,
         "bootstrap": bootstrap,
+        "owner_id": event.owner_id,
+        "owner_generation": account_generation(event.owner_id) if event.owner_id else None,
     }
     beta.put_attention(
         project_id,
@@ -149,6 +141,82 @@ def turn_end(runtime: "FactoryRuntime", event: "SessionTurnEnd") -> None:
         before_position=message_boundary,
         scan=(key, previous, progress, input_position),
     )
+
+
+def _human_input(data: MessageData) -> bool:
+    from omnigent.server.scheduled.fire import is_unattended_run_text
+
+    return (
+        data.role == "user"
+        and data.origin is None
+        and (not data.is_meta or data.user_authored)
+        and not any(
+            is_unattended_run_text(part["text"])
+            for part in data.content
+            if isinstance(part.get("text"), str)
+        )
+    )
+
+
+def _cursor_key(session_id: str, owner_id: str | None) -> str:
+    import hashlib
+
+    owner = hashlib.sha256(
+        b"local" if owner_id is None else b"user:" + owner_id.encode()
+    ).hexdigest()[:32]
+    return f"{session_id}:{owner}"
+
+
+def resume(
+    runtime: "FactoryRuntime",
+    project_id: str,
+    key: str,
+    payload: dict[str, Any],
+    conversation: Conversation,
+) -> None:
+    """Continue one completed turn under its saved owner, without capturing new input."""
+    from dataclasses import replace
+
+    from omnigent.factory.runtime import SessionTurnEnd
+    from omnigent.server.auth import LEVEL_READ
+
+    owner_id = payload.get("owner_id")
+    generation = payload.get("owner_generation")
+    boundary = payload.get("queued_target", payload.get("target"))
+    status = payload.get("queued_status", payload.get("status"))
+    if (
+        "owner_id" not in payload
+        or (owner_id is not None and not isinstance(owner_id, str))
+        or (generation is not None and not isinstance(generation, str))
+        or type(boundary) is not int
+        or not isinstance(status, str)
+        or not runtime.enabled_for(owner_id)
+        or not runtime.beta_ready()
+        or conversation.project_id != project_id
+        or conversation.archived
+        or key != _cursor_key(conversation.id, owner_id)
+    ):
+        return
+    sessions = runtime.conversation_store
+    if sessions is None:
+        return
+    with account_authority_scope(owner_id, generation):
+        if not runtime.beta_open(project_id):
+            return
+        owner = sessions.get_session_owner_authority(
+            conversation.root_conversation_id, owner_only=True
+        )
+        if (owner.user_id if owner else None) != owner_id or (
+            owner.generation if owner else None
+        ) != generation:
+            return
+        project = runtime.project(project_id)
+        if project is None or (runtime.project_level(project, owner_id) or 0) < LEVEL_READ:
+            return
+        turn_end(
+            runtime,
+            SessionTurnEnd(replace(conversation, next_position=boundary), owner_id, status),
+        )
 
 
 def add_routes(router, gate) -> None:

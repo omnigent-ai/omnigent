@@ -253,6 +253,15 @@ DOC_KINDS: dict[str, DocKind] = {
         writes_per_second=100,
         burst=200,
     ),
+    "attention_resume": DocKind(
+        code=122,
+        cap=1,
+        key=key_format(literal("resume")),
+        scope=Scope.WORKSPACE,
+        ttl_days=30,
+        writes_per_second=100,
+        burst=200,
+    ),
     # Keyed by the sha256 of the memory's path; the path is in the payload.
     "memory": DocKind(code=110, cap=1_000, key=key_format(HASH)),
     # Day, then root session. Each holds that session tree's integer micro-dollar
