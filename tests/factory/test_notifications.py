@@ -1401,10 +1401,19 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_comment, refused",
+    [(None, False), (OWNER, False), (EDITOR, False), (OWNER, True), ("multi", False)],
+)
+@pytest.mark.parametrize("first_lane", [0, 1])
 async def test_new_tickets_reach_the_configured_router_without_a_comment(
-    board: _Board, monkeypatch: pytest.MonkeyPatch
+    board: _Board,
+    monkeypatch: pytest.MonkeyPatch,
+    first_comment: str | None,
+    first_lane: int,
+    refused: bool,
 ) -> None:
-    """Creation events reach the configured router without exposing batch metadata as activity."""
+    """Lane-order and replica races cannot duplicate creation and first-mention deliveries."""
     from omnigent.factory.identity_store import ROUTER_SETTING
 
     project = board.project()
@@ -1417,11 +1426,28 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
     monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
     first = tickets.create_ticket(board.factory, board.person(project), title="New <<< ticket")
-    second = tickets.create_ticket(board.factory, board.person(project), title="Another ticket")
+    second = None
+    other_role = None
+    if first_comment is None:
+        second = tickets.create_ticket(
+            board.factory, board.person(project), title="Another ticket"
+        )
+    else:
+        board.share(project, EDITOR, LEVEL_EDIT)
+        if first_comment == "multi":
+            other_role = board.role(project, "Worker")
+        tickets.comment_on_ticket(
+            board.factory,
+            FactoryCaller(OWNER if other_role else first_comment, project, LEVEL_EDIT),
+            first["id"],
+            text="@Coordinator please triage this new ticket" + (" @Worker" if other_role else ""),
+        )
+    board.worker._next_lane = first_lane
     monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: False)
-    await board.worker.run_pass()
-    assert board.sent.turns == []
-    assert board.states(project, first["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
+    if first_comment is None:
+        await board.worker.run_pass()
+        assert board.sent.turns == []
+        assert board.states(project, first["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
     for event in board.factory.tickets.list_events(project.id, first["id"]).items:
         # The disabled writer must not create metadata older readers would expose.
         old_activity_payload = {
@@ -1431,15 +1457,76 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
         assert "notification_batch" not in old_activity_payload
         assert "notification_batch" not in old_attachment_payload
     monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: True)
-    await board.worker.run_pass()
-    assert board.sent.to() == [router.active_session_id]
-    turn = board.sent.turns[0]
-    assert first["id"] in turn.text and second["id"] in turn.text
+    replica = FactoryNotifications(
+        board.factory, board.sent, clock=lambda: clock[0], batch_writes_enabled=lambda: True
+    )
+    if refused:
+        board.sent.refused.add(router.active_session_id)
+        await board.worker.run_pass()
+        assert board.sent.turns == []
+        assert board.states(project, first["id"], "created") == [
+            ticket_store.NOTIFICATION_BATCH_PENDING
+        ]
+        assert board.states(project, first["id"]) == [ticket_store.NOTIFICATION_BATCH_PENDING]
+        board.sent.refused.clear()
+        clock[0] += notifications.RETRY_SECONDS
+    if first_comment == OWNER and not refused:
+        from threading import Event
+
+        # Freeze the pair between genuine reads to expose a mixed snapshot on another replica.
+        read = Event()
+        release = Event()
+        first_event = board.factory.tickets.first_event
+        comment = first_event(project.id, first["id"], "comment")
+        assert comment is not None
+
+        def pause_creation_read(*args):
+            value = first_event(*args)
+            if args[-1] == "created" and not read.is_set():
+                read.set()
+                assert release.wait(10)
+            return value
+
+        with monkeypatch.context() as interleave:
+            interleave.setattr(board.factory.tickets, "first_event", pause_creation_read)
+            stale = asyncio.create_task(board.worker._event(project, comment))
+            try:
+                assert await asyncio.to_thread(read.wait, 10)
+                await replica.run_pass()
+            finally:
+                release.set()
+                await stale
+    else:
+        await asyncio.gather(board.worker.run_pass(), replica.run_pass())
+    await replica.run_pass()
+    # The delivery boundary deduplicates accepted retries by their frozen input ID.
+    unique_turns = {turn.stable_id: turn for turn in board.sent.turns}
+    assert len({(turn.stable_id, turn.text) for turn in board.sent.turns}) == len(unique_turns)
+    board.sent.turns[:] = unique_turns.values()
+    expected_authors = [OWNER] if first_comment != EDITOR else [OWNER, EDITOR]
+    recipients = [router.active_session_id] * len(expected_authors)
+    if other_role is not None:
+        expected_authors = [OWNER] * 3
+        recipients = [router.active_session_id] * 2 + [other_role.active_session_id]
+    assert sorted(board.sent.to()) == sorted(recipients)
+    assert sorted(turn.user_id for turn in board.sent.turns) == sorted(expected_authors)
+    turn = next(
+        turn
+        for turn in board.sent.turns
+        if turn.user_id == OWNER and turn.automatic == "ticket_update"
+    )
+    assert first["id"] in turn.text
+    if second is not None:
+        assert second["id"] in turn.text
+    if first_comment == OWNER:
+        assert "please triage this new ticket" in turn.text
+        assert board.states(project, first["id"]) == [NOTIFICATION_QUEUED]
     assert "New < < < ticket" in turn.text
     assert turn.user_id == OWNER and turn.automatic == "ticket_update"
     assert len(turn.text.encode()) <= ticket_store.BATCH_TEXT_MAX_BYTES
     assert board.states(project, first["id"], "created") == [NOTIFICATION_QUEUED]
-    assert board.states(project, second["id"], "created") == [NOTIFICATION_QUEUED]
+    if second is not None:
+        assert board.states(project, second["id"], "created") == [NOTIFICATION_QUEUED]
 
 
 @pytest.mark.asyncio
@@ -1569,8 +1656,9 @@ async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mention", [False, True])
 async def test_digest_waits_for_an_owner_started_session_then_expires_without_one(
-    board: _Board, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    board: _Board, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mention: bool
 ) -> None:
     """Digests wait for an owner-started router session and expire without creating one."""
     project = board.project()
@@ -1578,6 +1666,8 @@ async def test_digest_waits_for_an_owner_started_session_then_expires_without_on
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
     monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
     first = tickets.create_ticket(board.factory, board.person(project), title="Wait for Lead")
+    if mention:
+        board.comment(project, first["id"], "@Lead please triage this new ticket")
     await board.worker.run_pass()
     assert board.sent.turns == []
     assert board.states(project, first["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
@@ -1654,8 +1744,9 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mention", ["none", "before", "after"])
 async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement(
-    board: _Board, monkeypatch: pytest.MonkeyPatch
+    board: _Board, monkeypatch: pytest.MonkeyPatch, mention: str
 ) -> None:
     """Retries preserve frozen digest members and recipient despite router changes and arrivals."""
     from omnigent.factory.identity_store import ROUTER_SETTING
@@ -1663,6 +1754,8 @@ async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement
     project = board.project()
     lead = board.lead(project)
     first = tickets.create_ticket(board.factory, board.person(project), title="First")
+    if mention == "before":
+        board.comment(project, first["id"], "@Lead please triage this new ticket")
     settle = board.factory.tickets.settle_notification_batch
     accepted: list[str] = []
 
@@ -1673,6 +1766,8 @@ async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement
     monkeypatch.setattr(board.factory.tickets, "settle_notification_batch", crash)
     await board.worker.run_pass()
     assert board.sent.to() == [lead]
+    if mention == "after":
+        board.comment(project, first["id"], "@Lead a later first comment is separate")
     router = board.role(project, "Coordinator")
     board.factory.settings.update(
         project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
@@ -1685,7 +1780,13 @@ async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement
     assert board.states(project, second["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
     monkeypatch.setattr(replica, "_batch_writes_enabled", lambda: True)
     await replica.run_pass()
-    first_turns = [turn for turn in board.sent.turns if first["id"] in turn.text]
+    first_turns = [turn for turn in board.sent.turns if turn.stable_id in accepted]
+    if mention != "none":
+        comment_turns = [turn for turn in board.sent.turns if "later first comment" in turn.text]
+        assert len(comment_turns) == (1 if mention == "after" else 0)
+        assert board.states(project, first["id"]) == [
+            NOTIFICATION_AWAITING_WORKER if mention == "after" else NOTIFICATION_QUEUED
+        ]
     second_turns = [turn for turn in board.sent.turns if second["id"] in turn.text]
     assert len(first_turns) == 2 and first_turns[0].stable_id == first_turns[1].stable_id
     assert {turn.session_id for turn in first_turns} == {lead}
@@ -1945,6 +2046,35 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
     clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
     await worker.run_pass()
     assert board.states(project, ticket, "created")[-1] == NOTIFICATION_SKIPPED
+    assert board.sent.turns == before
+
+    # Pair overflow must roll back both claims and expire without restoring either lane.
+    pair = tickets.create_ticket(board.factory, board.person(project), title="Atomic handoff")
+    board.comment(project, pair["id"], "@Lead please triage this new ticket")
+    pair_attempts = 0
+
+    def refuse_pair(events, **options):
+        nonlocal pair_attempts
+        if any(event.ticket_id == pair["id"] for event in events):
+            assert options.get("creation_comment") is True and len(events) == 2
+            pair_attempts += 1
+            raise ticket_store.TicketValueTooLargeError("pair metadata does not fit")
+        return reserve_batch(events, **options)
+
+    monkeypatch.setattr(board.factory.tickets, "reserve_notification_batch", refuse_pair)
+    for _ in range(3):
+        await worker.run_pass()
+    assert pair_attempts == 1 and board.sent.turns == before
+    assert board.states(project, pair["id"]) == [NOTIFICATION_PENDING]
+    assert board.states(project, pair["id"], "created") == [NOTIFICATION_PENDING]
+    clock[0] += notifications.RETRY_SECONDS
+    await worker.run_pass()
+    assert pair_attempts == 2 and board.sent.turns == before
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
+    for _ in range(3):
+        await worker.run_pass()
+    assert board.states(project, pair["id"]) == [NOTIFICATION_SKIPPED]
+    assert board.states(project, pair["id"], "created") == [NOTIFICATION_SKIPPED]
     assert board.sent.turns == before
 
 

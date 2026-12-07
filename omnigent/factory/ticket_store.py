@@ -1420,6 +1420,20 @@ class SqlAlchemyProjectTicketStore:
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
         return Page([_event(row, self._session_ids) for row in page], next_cursor)
 
+    def first_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
+        """Read the first event of a kind through the bounded ticket-kind index."""
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None or kind not in EVENT_KINDS:
+            return None
+        query = (
+            _latest_event_query(key, kind)
+            .order_by(None)
+            .order_by(SqlProjectTicketEvent.position, SqlProjectTicketEvent.id)
+        )
+        with self._session("select_first_ticket_event") as session:
+            rows = select_envelope_rows(session, query, SqlProjectTicketEvent)
+            return _event(rows[0], self._session_ids) if rows else None
+
     def latest_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
         """The ticket's latest event of *kind*, served by ``ix_project_ticket_events_kind``."""
         key = self._ticket_key(project_id, ticket_id)
@@ -1690,7 +1704,12 @@ class SqlAlchemyProjectTicketStore:
         )
 
     def reserve_notification_batch(
-        self, events: Sequence[TicketEvent], *, session_id: str, text: str
+        self,
+        events: Sequence[TicketEvent],
+        *,
+        session_id: str,
+        text: str,
+        creation_comment: bool = False,
     ) -> NotificationBatch | None:
         """Reserve a bounded, single-author batch atomically, or lose an overlapping claim.
 
@@ -1698,6 +1717,8 @@ class SqlAlchemyProjectTicketStore:
         strand the other members, and a retry never adds newly arrived events.
         A deleted member's snapshot remains in surviving manifests until those
         tickets are deleted or an explicit rollback cleanup removes the metadata.
+        With *creation_comment*, claim a creation and its first comment before either
+        lane delivers; ordinary digest reservations still require digest-pending rows.
         """
         if not events or len(events) > OUTBOX_PAGE_MAX:
             raise TicketStoreError("notification batch exceeds its bound")
@@ -1712,6 +1733,13 @@ class SqlAlchemyProjectTicketStore:
             raise TicketStoreError("notification batch requires one project and author")
         if len(text.encode()) > BATCH_TEXT_MAX_BYTES:
             raise TicketValueTooLargeError("notification batch text exceeds its bound")
+        if creation_comment and (
+            len(events) != 2
+            or [event.kind for event in events] != ["created", "comment"]
+            or events[0].ticket_id != events[1].ticket_id
+            or any(event.actor.session_id or event.actor.agent_id for event in events)
+        ):
+            raise TicketStoreError("creation handoff requires a person's creation and comment")
         members = tuple(sorted({(event.ticket_id, event.id) for event in events}))
         batch = NotificationBatch(
             first.workspace_id,
@@ -1723,12 +1751,19 @@ class SqlAlchemyProjectTicketStore:
             min(event.created_at for event in events),
         )
 
+        expected_states = {event.id: (NOTIFICATION_DIGEST_PENDING,) for event in events}
+        if creation_comment:
+            expected_states = {
+                events[0].id: (NOTIFICATION_PENDING, NOTIFICATION_DIGEST_PENDING),
+                events[1].id: (NOTIFICATION_PENDING,),
+            }
+
         def write(session: Session) -> NotificationBatch | None:
             rows = select_envelope_rows(
                 session, self._batch_rows(batch).with_for_update(), SqlProjectTicketEvent
             )
             if len(rows) != len(members) or any(
-                row.notification_state != NOTIFICATION_DIGEST_PENDING
+                row.notification_state not in expected_states[row.id]
                 or row.user_id != batch.user_id
                 for row in rows
             ):
