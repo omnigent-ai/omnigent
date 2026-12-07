@@ -10804,6 +10804,7 @@ def _fetch_session_pages(
     """
     after: str | None = None
     sessions: list[_HostSessionRow] = []
+    seen_cursors: set[str] = set()
     while True:
         page_result = _host_http_json(
             base_url=base_url,
@@ -10827,8 +10828,15 @@ def _fetch_session_pages(
                 unreachable=page.unreachable and after is None,
             )
         sessions.extend(page.sessions)
-        if not page.has_more or page.last_id is None:
+        if not page.has_more:
             return _SessionPagesResult(sessions=sessions, error=None)
+        if page.last_id is None or page.last_id in seen_cursors:
+            # A degraded or malformed page must not be accepted as a complete
+            # list, nor spin on the same cursor while the store is unavailable.
+            return _SessionPagesResult(
+                sessions=[], error="session list pagination did not advance"
+            )
+        seen_cursors.add(page.last_id)
         after = page.last_id
 
 
