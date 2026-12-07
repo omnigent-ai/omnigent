@@ -298,9 +298,12 @@ class _FireResult(Enum):
 class _CannotLaunchScheduledFire(RuntimeError):
     """A fire cannot start because its target or launch settings are not usable."""
 
-    def __init__(self, message: str, *, error_code: str) -> None:
+    def __init__(
+        self, message: str, *, error_code: str, status: Literal["failed", "skipped"] = "failed"
+    ) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.status = status
 
 
 @dataclass
@@ -1004,7 +1007,7 @@ async def _run_fire_for_task(
             try:
                 await _await_host_reconnect(deps, task)
             except _CannotLaunchScheduledFire as exc:
-                await recorder.finish("failed", error=str(exc), error_code=exc.error_code)
+                await recorder.finish(exc.status, error=str(exc), error_code=exc.error_code)
                 return
         await _continue_session(
             deps, task, fire_dispatch.reuse or _make_reuse_dispatch(deps), recorder
@@ -1047,7 +1050,7 @@ async def _run_fire_for_task(
         effective = await _resolve_effective_task(deps, task)
     except _CannotLaunchScheduledFire as exc:
         _logger.warning("scheduled fire: task %s cannot launch: %s", task.id, exc)
-        await recorder.finish("failed", error=str(exc), error_code=exc.error_code)
+        await recorder.finish(exc.status, error=str(exc), error_code=exc.error_code)
         return
 
     start_fire_stage("input_validation")
@@ -2001,11 +2004,38 @@ async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> None:
     if not candidates or any(registry.get(host_id) is not None for host_id in candidates):
         return
     _logger.info("scheduled fire: task %s waiting up to %.0fs for its host", task.id, grace_s)
+    before_wait = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
     deadline = time.monotonic() + grace_s
     while (remaining := deadline - time.monotonic()) > 0:
         await asyncio.sleep(min(1.0, remaining))
         if any(registry.get(host_id) is not None for host_id in candidates):
-            return
+            break
+    current = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
+    if current is None or before_wait is None or current.state == "deleted":
+        raise _CannotLaunchScheduledFire(
+            "The automation was deleted while waiting for its host.",
+            error_code="task_unavailable",
+            status="skipped",
+        )
+    # Scheduling cursors and prior-run accounting are not edits to the task.
+    current = replace(
+        current,
+        next_run_at=before_wait.next_run_at,
+        last_run_at=before_wait.last_run_at,
+        last_run_conversation_id=before_wait.last_run_conversation_id,
+    )
+    if current != before_wait:
+        raise _CannotLaunchScheduledFire(
+            "The automation changed while waiting for its host; this run was skipped.",
+            error_code="task_changed",
+            status="skipped",
+        )
+    if is_proactive_task(current):
+        skip = await asyncio.to_thread(fire_skip_reason, deps.app_state, deps.agent_store, current)
+        if skip is not None:
+            raise _CannotLaunchScheduledFire(
+                skip, error_code="proactive_agent_off", status="skipped"
+            )
 
 
 async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:

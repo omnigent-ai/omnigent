@@ -163,7 +163,7 @@ class ScheduledTaskScheduler:
                     continue
                 try:
                     if self._on_missed is not None and task.kind != "timer":
-                        await self._on_missed(task.workspace_id, task.id, int(self._now()))
+                        await self._report_missed(task.workspace_id, task.id, int(self._now()))
                         if self._startup_changes is not changed:
                             return
                         if task.id in changed:
@@ -323,6 +323,17 @@ class ScheduledTaskScheduler:
             if self._jobs.get((job.workspace_id, job.task_id)) is job:
                 self._arm(job)
 
+    async def _report_missed(self, workspace_id: int, task_id: str, observed_at: int) -> None:
+        """Keep advisory history failures from interrupting task scheduling."""
+        if self._on_missed is None:
+            return
+        try:
+            await self._on_missed(workspace_id, task_id, observed_at)
+        except Exception:
+            _logger.warning(
+                "scheduler: could not report missed runs for task %s", task_id, exc_info=True
+            )
+
     async def _fire_job(self, job: _Job, *, scheduled_epoch: float) -> bool:
         """Invoke ``on_fire`` for a job, applying overlap + misfire policy.
 
@@ -339,7 +350,7 @@ class ScheduledTaskScheduler:
                 now_epoch - scheduled_epoch,
             )
             if self._on_missed is not None:
-                await self._on_missed(job.workspace_id, job.task_id, int(now_epoch))
+                await self._report_missed(job.workspace_id, job.task_id, int(now_epoch))
             return False
         job.running = True
         try:

@@ -482,9 +482,22 @@ async def test_ten_minute_timer_by_execution(execution_target, session_mode):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["reconnect", "offline", "missed"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "reconnect",
+        "offline",
+        "missed",
+        "reporter_failure",
+        "gone",
+        "paused",
+        "changed_prompt",
+        "changed_schedule",
+        "changed_host",
+    ],
+)
 async def test_host_reconnect_and_missed_run_history(
-    db_uri, tmp_path, monkeypatch, runtime_init, scenario
+    db_uri, tmp_path, monkeypatch, runtime_init, caplog, scenario
 ):
     # This lifecycle grid catches timing and duplicate-history bugs that isolated checks miss.
     import contextlib
@@ -530,6 +543,11 @@ async def test_host_reconnect_and_missed_run_history(
         workspace="/repo",
     )
     clock = FakeClock(task.created_at)
+    monkeypatch.setattr(
+        "omnigent.stores.scheduled_task_store.sqlalchemy_store.now_epoch",
+        lambda: task.created_at,
+    )
+    task = store.update(task.id, name="hourly queue check")
     checked_clock = asyncio.Event()
 
     def monotonic():
@@ -550,6 +568,25 @@ async def test_host_reconnect_and_missed_run_history(
     deps.host_reconnect_grace_s = 180
     timers = FakeScheduleSeam()
     missed_callback = fire_module.build_on_missed(deps) if scenario == "missed" else None
+    if scenario == "reporter_failure":
+        store.create(
+            uuid.uuid4().hex,
+            "another hourly check",
+            "Check another queue",
+            "FREQ=HOURLY",
+            None,
+            task.agent_id,
+            "UTC",
+            host_id=host_id,
+            workspace="/repo",
+        )
+        report_missed = fire_module.build_on_missed(deps)
+
+        async def missed_callback(workspace_id, task_id, observed_at):
+            if task_id == task.id:
+                raise RuntimeError("history storage unavailable")
+            await report_missed(workspace_id, task_id, observed_at)
+
     scheduler_options = {"on_missed": missed_callback} if missed_callback else {}
 
     def scheduler():
@@ -563,6 +600,22 @@ async def test_host_reconnect_and_missed_run_history(
         )
 
     engine = scheduler()
+    if scenario == "reporter_failure":
+        # Reporting faults must not disable this task or its neighbors at startup or misfire.
+        clock.advance(7200)
+        try:
+            await engine.start()
+            assert engine.is_started and engine.job_count == 2
+            assert len(timers.live()) == 2
+            job = engine._jobs[(task.workspace_id, task.id)]
+            clock.advance(job.next_run_epoch - clock.now() + MISFIRE_GRACE_TIME_S + 1)
+            await job.timer.callback()
+            assert engine.job_count == 2 and job.timer is not None
+            assert job.next_run_epoch > clock.now()
+            assert task.id in caplog.text and "history storage unavailable" in caplog.text
+        finally:
+            engine.stop()
+        return
     if scenario == "missed":
         clock.advance(7200)
         # Repeat startup, including a fresh scheduler, against the same durable history.
@@ -615,10 +668,41 @@ async def test_host_reconnect_and_missed_run_history(
         assert store.list_runs(task.id)[0] == [], "The fire failed before its reconnect grace"
         clock.advance(179)
         assert store.list_runs(task.id)[0] == []
-        if scenario == "reconnect":
+        changed_during_wait = scenario in {
+            "gone",
+            "paused",
+            "changed_prompt",
+            "changed_schedule",
+            "changed_host",
+        }
+        if changed_during_wait:
+            # Same-second edits must invalidate the saved launch snapshot too.
+            if scenario == "gone":
+                store.delete(task.id)
+            else:
+                changes = {
+                    "paused": {"state": "paused"},
+                    "changed_prompt": {"prompt": "Use the new instructions"},
+                    "changed_schedule": {"rrule": "FREQ=DAILY"},
+                    "changed_host": {"host_id": uuid.uuid4().hex},
+                }[scenario]
+                updated = store.update(task.id, **changes)
+                assert updated.updated_at == task.updated_at
+        if scenario == "reconnect" or changed_during_wait:
             hosts.upsert_on_connect(host_id, "scheduled-host", "local")
             conn = registry.register(host_id, FakeWebSocket(), _make_hello(), owner="local")
             peer = asyncio.create_task(host_peer())
+            if changed_during_wait:
+                await poll_until_async(
+                    lambda: bool(launch_frames) or bool(store.list_runs(task.id)[0]),
+                    timeout_s=10,
+                    interval_s=0.01,
+                )
+                assert not launch_frames, "A task edited during reconnect still launched"
+                rows, _ = store.list_runs(task.id)
+                assert len(rows) == 1 and rows[0].status == "skipped"
+                assert rows[0].error_code in {"task_unavailable", "task_changed"}
+                return
             await poll_until_async(lambda: bool(launch_frames), timeout_s=10, interval_s=0.01)
             session = deps.conversation_store.get_conversation(launch_frames[0]["session_id"])
             assert session is not None and session.host_id == host_id
