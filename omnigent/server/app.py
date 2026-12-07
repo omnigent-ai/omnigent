@@ -5421,6 +5421,8 @@ def create_app(
                 conversations=conversation_store,
                 permissions=permission_store,
                 auth_provider=auth_provider,
+                project_store=project_store,
+                ticket_store=ticket_store,
             ),
             prefix="/v1",
             tags=["assistant"],

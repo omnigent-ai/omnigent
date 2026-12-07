@@ -13,10 +13,14 @@ from typing import Any, ClassVar
 from omnigent.server.assistant_messages import (
     CARD_ACTION_LABEL_MAX_CHARS,
     CARD_ACTIONS_MAX,
+    CARD_COMMENT_MAX_CHARS,
+    CARD_DO_ACTIONS,
     CARD_FIELD_LABEL_MAX_CHARS,
     CARD_FIELD_VALUE_MAX_CHARS,
     CARD_FIELDS_MAX,
     CARD_KINDS,
+    CARD_REFERENCE_MAX_CHARS,
+    CARD_SIGN_OFF_LABELS,
     CARD_TITLE_MAX_CHARS,
     REF_LABEL_MAX_CHARS,
     REQUESTED_BY_MAX_CHARS,
@@ -268,7 +272,10 @@ class AssistantProposeTool(_AssistantWorkspaceTool):
     tool_description = (
         "Show the person a card to decide on (ask_first) or to act on themselves (you_do_it). "
         "It changes nothing by itself. Links must be paths inside Omnigent; other links are "
-        "dropped."
+        "dropped. For something only the person can do, give a you_do_it card a `do` action: "
+        "post_comment (a reply on a ticket that you drafted, posted as them), sign_off (a "
+        "sign-off label they give) or factory_on (turning Factory on for a project they own). "
+        "The person's own button runs it; never try these yourself."
     )
     parameters = _object(
         {
@@ -309,6 +316,35 @@ class AssistantProposeTool(_AssistantWorkspaceTool):
                     required=("label", "href"),
                 ),
             },
+            "do": _object(
+                {
+                    "action": {"type": "string", "enum": list(CARD_DO_ACTIONS)},
+                    "project": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": CARD_REFERENCE_MAX_CHARS,
+                        "description": "The project's ID or name.",
+                    },
+                    "ticket": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": CARD_REFERENCE_MAX_CHARS,
+                        "description": "The ticket's ID, for post_comment and sign_off.",
+                    },
+                    "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": CARD_COMMENT_MAX_CHARS,
+                        "description": "post_comment only: the reply, in the person's words.",
+                    },
+                    "label": {
+                        "type": "string",
+                        "enum": list(CARD_SIGN_OFF_LABELS),
+                        "description": "sign_off only: the sign-off they give.",
+                    },
+                },
+                required=("action", "project"),
+            ),
         },
         required=("kind", "title"),
     )

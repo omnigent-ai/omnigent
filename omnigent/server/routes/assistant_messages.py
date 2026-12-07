@@ -3,7 +3,8 @@
 Both serve Otto's own session only (see :mod:`._assistant_authority`). ``tell_person`` writes
 one assistant message in that session and marks the mail it answers as told, through the
 mailbox when the mailbox is installed. ``assistant_propose`` returns a validated card and writes
-nothing.
+nothing. A card's person-only action comes back with its project and ticket as the person reads
+them.
 """
 
 from __future__ import annotations
@@ -14,7 +15,9 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Body, Depends, Request
 
 from omnigent.entities.conversation import ConversationItem
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime import session_stream
+from omnigent.server.assistant_card_actions import resolve_card_action
 from omnigent.server.assistant_messages import TellRef, tell_item, validate_card, validate_tell
 from omnigent.server.assistant_metrics import record_told
 from omnigent.server.auth import AuthProvider
@@ -23,7 +26,8 @@ from omnigent.server.routes._assistant_authority import (
     assistant_feature_gate,
 )
 from omnigent.server.schemas import OutputItemDoneEvent
-from omnigent.stores import ConversationStore, PermissionStore
+from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
+from omnigent.stores.project_ticket_store import ProjectTicketStore
 
 
 def _write_message(
@@ -50,12 +54,17 @@ def create_assistant_messages_router(
     conversations: ConversationStore,
     permissions: PermissionStore | None,
     auth_provider: AuthProvider | None,
+    project_store: ProjectStore | None = None,
+    ticket_store: ProjectTicketStore | None = None,
 ) -> APIRouter:
     """Build Otto's message and card routes (mounted under ``/v1``).
 
     :param conversations: Appends Otto's messages to its own session.
     :param permissions: Session permissions; ``None`` when sign-in is off.
     :param auth_provider: Auth provider; ``None`` when auth is off.
+    :param project_store: Reads the project a card's action names; without it, and
+        *ticket_store*, a card can't carry one.
+    :param ticket_store: Reads the feature-board ticket a card's action names.
     """
     router = APIRouter(dependencies=[Depends(assistant_feature_gate)])
 
@@ -76,13 +85,29 @@ def create_assistant_messages_router(
 
     @router.post("/assistant/agent/propose")
     async def propose(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
-        await agent_assistant(
+        user_id, _, _ = await agent_assistant(
             request,
             "Proposing a card",
             auth_provider=auth_provider,
             conversations=conversations,
             permissions=permissions,
         )
-        return {"object": "assistant.card", **validate_card(body)}
+        card = validate_card(body)
+        action = card["do"]
+        if action is not None:
+            if project_store is None or ticket_store is None:
+                raise OmnigentError(
+                    "This server has no projects, so a card can't carry an action",
+                    code=ErrorCode.CONFLICT,
+                )
+            card["do"] = await asyncio.to_thread(
+                resolve_card_action,
+                action,
+                user_id=user_id,
+                project_store=project_store,
+                ticket_store=ticket_store,
+                factory=getattr(request.app.state, "factory", None),
+            )
+        return {"object": "assistant.card", **card}
 
     return router

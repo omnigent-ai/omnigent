@@ -35,7 +35,7 @@ _ROUTES: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "assistant_propose": (
         "POST",
         "/v1/assistant/agent/propose",
-        ("kind", "title", "fields", "requested_by", "actions"),
+        ("kind", "title", "fields", "requested_by", "actions", "do"),
     ),
     "assistant_project_create": (
         "POST",

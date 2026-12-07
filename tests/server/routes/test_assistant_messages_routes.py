@@ -249,6 +249,34 @@ async def test_a_card_needs_a_known_kind_and_a_title(otto_chat: SimpleNamespace)
         assert refused.status_code == 400, body
 
 
+async def test_a_card_action_is_only_one_of_the_person_only_actions(
+    otto_chat: SimpleNamespace,
+) -> None:
+    sign_off = {"action": "sign_off", "project": "p1", "ticket": "t1", "label": "risk-ok"}
+    for body in (
+        {"kind": "ask_first", "title": "Go", "do": sign_off},
+        {"kind": "you_do_it", "title": "Go", "do": {**sign_off, "action": "merge"}},
+        {"kind": "you_do_it", "title": "Go", "do": {**sign_off, "label": "approved"}},
+        {"kind": "you_do_it", "title": "Go", "do": {**sign_off, "text": "extra"}},
+        {"kind": "you_do_it", "title": "Go", "do": {"action": "post_comment", "project": "p1"}},
+        {"kind": "you_do_it", "title": "Go", "do": {"action": "factory_on"}},
+    ):
+        refused = await otto_chat.client.post(
+            PROPOSE, json=body, headers=_as(ALICE, otto_chat.otto)
+        )
+        assert refused.status_code == 400, body
+
+
+async def test_a_card_action_needs_a_server_with_projects(otto_chat: SimpleNamespace) -> None:
+    refused = await otto_chat.client.post(
+        PROPOSE,
+        json={"kind": "you_do_it", "title": "Go", "do": {"action": "factory_on", "project": "p"}},
+        headers=_as(ALICE, otto_chat.otto),
+    )
+
+    assert refused.status_code == 409, refused.text
+
+
 async def test_a_card_is_refused_from_a_session_that_is_not_otto(
     otto_chat: SimpleNamespace,
 ) -> None:

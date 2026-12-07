@@ -18,7 +18,10 @@ from omnigent.runner.tool_dispatch import (
 )
 from omnigent.server.assistant_messages import (
     CARD_ACTIONS_MAX,
+    CARD_COMMENT_MAX_CHARS,
+    CARD_DO_ACTIONS,
     CARD_FIELDS_MAX,
+    CARD_SIGN_OFF_LABELS,
     REF_LABEL_MAX_CHARS,
     TELL_DIRECTIONS,
     TELL_REFS_MAX,
@@ -160,6 +163,10 @@ def test_the_schema_bounds_match_the_server_bounds() -> None:
     card = _parameters("assistant_propose")["properties"]
     assert card["fields"]["maxItems"] == CARD_FIELDS_MAX
     assert card["actions"]["maxItems"] == CARD_ACTIONS_MAX
+    person_action = card["do"]["properties"]
+    assert person_action["action"]["enum"] == list(CARD_DO_ACTIONS)
+    assert person_action["label"]["enum"] == list(CARD_SIGN_OFF_LABELS)
+    assert person_action["text"]["maxLength"] == CARD_COMMENT_MAX_CHARS
     project_name = _parameters("assistant_project_create")["properties"]["name"]
     assert project_name["maxLength"] == PROJECT_NAME_MAX_CHARS
     ticket = _parameters("assistant_ticket_create")["properties"]
@@ -236,7 +243,8 @@ async def test_writes_send_only_their_named_fields_as_json() -> None:
         },
         handler,
     )
-    await _run("assistant_propose", {"kind": "you_do_it", "title": "Go"}, handler)
+    sign_off = {"action": "sign_off", "project": "p1", "ticket": "t1", "label": "risk-ok"}
+    await _run("assistant_propose", {"kind": "you_do_it", "title": "Go", "do": sign_off}, handler)
 
     methods_and_paths = [(r.method, r.url.path) for r in seen]
     assert methods_and_paths == [
@@ -254,7 +262,7 @@ async def test_writes_send_only_their_named_fields_as_json() -> None:
         "text": "Done.",
         "refs": [{"direction": "from", "label": "x", "mail_seq": 3}],
     }
-    assert bodies[4] == {"kind": "you_do_it", "title": "Go"}
+    assert bodies[4] == {"kind": "you_do_it", "title": "Go", "do": sign_off}
     assert all(r.headers[ORCHESTRATION_SOURCE_HEADER] == _SOURCE for r in seen)
 
 

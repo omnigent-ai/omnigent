@@ -3,6 +3,8 @@
 ``tell_person`` is the only way a background turn speaks in the chat. It writes one assistant
 message in Otto's own session, with a receipt block per reference. ``assistant_propose`` renders
 a card and has no side effect. Its links must be paths inside Omnigent; any other link is dropped.
+A "you do it" card may also carry one person-only action (``do``). The person's browser runs it,
+as the person; Otto only drafts it.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from typing import Any
 from omnigent.db.utils import generate_task_id
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.signoffs import GATE_LABELS
 from omnigent.server.assistant_sessions import ASSISTANT_AGENT_NAME, ASSISTANT_TELL_ORIGIN
 from omnigent.server.assistant_settings import (
     in_app_href,
@@ -33,6 +36,18 @@ CARD_ACTIONS_MAX = 6
 CARD_ACTION_LABEL_MAX_CHARS = 60
 CARD_HREF_MAX_CHARS = 300
 REQUESTED_BY_MAX_CHARS = 128
+#: The person-only actions a "you do it" card can put in front of the person.
+CARD_DO_ACTIONS = ("post_comment", "sign_off", "factory_on")
+#: The sign-offs a card can offer: the labels that answer an ask routed to the person.
+CARD_SIGN_OFF_LABELS = GATE_LABELS
+#: A drafted comment fits either board's comment limit.
+CARD_COMMENT_MAX_CHARS = 2_000
+CARD_REFERENCE_MAX_CHARS = 200
+_DO_FIELDS: dict[str, frozenset[str]] = {
+    "post_comment": frozenset({"action", "project", "ticket", "text"}),
+    "sign_off": frozenset({"action", "project", "ticket", "label"}),
+    "factory_on": frozenset({"action", "project"}),
+}
 
 
 @dataclass(frozen=True)
@@ -133,11 +148,14 @@ def validate_card(body: object) -> dict[str, Any]:
     """
     fields = require_object(body, "Card")
     reject_unknown_fields(
-        fields, frozenset({"kind", "title", "fields", "requested_by", "actions"}), "Card"
+        fields, frozenset({"kind", "title", "fields", "requested_by", "actions", "do"}), "Card"
     )
     kind = fields.get("kind")
     if kind not in CARD_KINDS:
         raise _invalid("kind must be ask_first or you_do_it")
+    person_action = fields.get("do")
+    if person_action is not None and kind != "you_do_it":
+        raise _invalid("Only a you_do_it card carries an action for the person")
     card_fields = _card_fields(fields.get("fields"))
     requested_by = fields.get("requested_by")
     if requested_by is not None:
@@ -151,7 +169,35 @@ def validate_card(body: object) -> dict[str, Any]:
         "requested_by": requested_by,
         "actions": [{"label": action["label"], "href": action["href"]} for action in kept],
         "dropped_actions": len(actions) - len(kept),
+        "do": None if person_action is None else validate_card_action(person_action),
     }
+
+
+def validate_card_action(value: object) -> dict[str, str]:
+    """The person-only action a "you do it" card offers, with only its own fields.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for an unknown action, a missing or extra field, or
+        a label that isn't a sign-off.
+    """
+    fields = require_object(value, "Action for the person")
+    action = fields.get("action")
+    if action not in CARD_DO_ACTIONS:
+        raise _invalid(f"do.action must be one of {', '.join(CARD_DO_ACTIONS)}")
+    reject_unknown_fields(fields, _DO_FIELDS[action], "Action for the person")
+    result = {
+        "action": str(action),
+        "project": _text(fields.get("project"), "do.project", CARD_REFERENCE_MAX_CHARS),
+    }
+    if action in ("post_comment", "sign_off"):
+        result["ticket"] = _text(fields.get("ticket"), "do.ticket", CARD_REFERENCE_MAX_CHARS)
+    if action == "post_comment":
+        result["text"] = _text(fields.get("text"), "do.text", CARD_COMMENT_MAX_CHARS)
+    if action == "sign_off":
+        label = fields.get("label")
+        if label not in CARD_SIGN_OFF_LABELS:
+            raise _invalid(f"do.label must be one of {', '.join(CARD_SIGN_OFF_LABELS)}")
+        result["label"] = str(label)
+    return result
 
 
 def _card_fields(value: object) -> list[dict[str, str]]:
