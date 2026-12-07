@@ -51,6 +51,8 @@ class FileMove(BaseModel):
 
 
 class LinkEdit(BaseModel):
+    """Replace the title, destination and description; an omitted description is cleared."""
+
     model_config = ConfigDict(extra="forbid")
     title: str = Field(min_length=1, max_length=files.TITLE_MAX_CHARS)
     link_url: str = Field(min_length=1, max_length=files.LINK_URL_MAX_CHARS)

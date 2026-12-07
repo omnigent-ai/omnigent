@@ -305,6 +305,7 @@ def save_link(
     folder: str | None = None,
 ) -> dict[str, Any]:
     """Save a web link in the project's files scope, optionally attached to a ticket."""
+    require_level(caller, LEVEL_EDIT)
     checked_title = _optional_text(title, "title", TITLE_MAX_CHARS)
     if checked_title is None:
         raise _invalid("A saved link needs a title")
@@ -358,8 +359,6 @@ def _save(
             if fields[field] is not None:
                 fields[field] = redaction.scan_text(fields[field], f"file.{field}", found)[:bound]
     if destination is not None:
-        if by_agent and redaction.scan_text(destination, "file.link_url", found) != destination:
-            raise _invalid("Remove secrets from the link before saving it")
         fields.update(type="link", link_url=destination)
     fields = {key: value for key, value in fields.items() if value is not None}
     metadata = {_METADATA_KEY: fields}
@@ -388,8 +387,6 @@ def _save(
             output.update(
                 (key, view[key]) for key in ("title", "description", "kind", "content_type")
             )
-            if destination is not None:
-                output["link_url"] = destination
             _record_output(factory, caller, fields["ticket_id"], output)
     except BaseException:
         try:
@@ -604,7 +601,10 @@ def update_link(
     link_url: str,
     description: str | None = None,
 ) -> dict[str, Any]:
-    """Replace a saved link's editable fields, preserving association and provenance."""
+    """Replace a link's title, URL and description; omitting description clears it.
+
+    Association and provenance are preserved.
+    """
     require_level(caller, LEVEL_EDIT)
     stored = _scoped_file(factory, caller.project.id, file_id)
     _require_agent_artifact(caller, stored, "edit")
@@ -620,8 +620,6 @@ def update_link(
     }
     found: list[dict[str, Any]] = []
     if caller.source_session_id is not None:
-        if redaction.scan_text(changes["link_url"], "file.link_url", found) != changes["link_url"]:
-            raise _invalid("Remove secrets from the link before saving it")
         for field, bound in (("title", TITLE_MAX_CHARS), ("description", DESCRIPTION_MAX_CHARS)):
             value = changes[field]
             if value is not None:

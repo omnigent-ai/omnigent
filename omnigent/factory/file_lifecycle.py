@@ -135,7 +135,8 @@ class FactoryFileLifecycle:
             session.add(row)
             return _to_entity(row)
 
-        return run_write_transaction(self._session, "register_pending_file", write)
+        name = "register_pending_file" if has_content else "register_project_link"
+        return run_write_transaction(self._session, name, write)
 
     def publish(
         self, project_id: str, file_id: str, content: bytes, artifacts: ArtifactStore

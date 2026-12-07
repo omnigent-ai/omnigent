@@ -36,10 +36,10 @@ import { classifyImage, loadImageSource, mimeEssence } from "@/lib/imageSource";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
+import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { decodePdfAnchor, displayAnchorContent } from "@/shell/pdfCommentHelpers";
 import type { ActiveSelection } from "@/shell/codeViewerHelpers";
 import { FileError, FilePages, fileReadDenied, refreshProjectFileLists } from "./ProjectFiles";
-
 import { ProjectLinkForm } from "./ProjectLinks";
 
 const COMMENT_ANCHOR_MAX_CHARS = 2_000;
@@ -334,8 +334,12 @@ function FileBody({
   const renderPreview = () => {
     if (isLink) {
       const destination = file.link_url;
+      const parsed = destination ? parseHttpUrl(destination) : null;
       const safe =
         destination &&
+        parsed &&
+        !parsed.username &&
+        !parsed.password &&
         /^https?:\/\//i.test(destination) &&
         !/[\s\\]/.test(destination) &&
         !Array.from(destination).some(

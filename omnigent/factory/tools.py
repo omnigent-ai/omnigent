@@ -621,7 +621,8 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "link_update",
         "Edit title, link_url and description of an agent-authored saved link (Editor). "
-        "Its ticket association and provenance stay unchanged." + _SCOPE,
+        "Omitting description clears it. Ticket association and provenance stay unchanged."
+        + _SCOPE,
         _LinkUpdate,
         _fenced_file_write(files.update_link, "file_id"),
     ),

@@ -684,6 +684,7 @@ async def test_saved_links_share_scoped_listing_folders_and_ticket_lifecycle(
     attachments = f"{tickets_url}/{ticket['id']}/attachments"
     [entry] = _ok(await client.get(attachments, headers=AS_ALICE))["data"]
     assert entry["file"] == saved and entry["output"]["file_id"] == saved["id"]
+    assert "link_url" not in entry["output"]
     agent_headers = _from_agent(db_uri, ALICE)
     edit = {"title": "Final design", "link_url": "https://example.com/final"}
     for method, path, body in (
@@ -701,6 +702,9 @@ async def test_saved_links_share_scoped_listing_folders_and_ticket_lifecycle(
         await client.patch(f"{url}/{saved['id']}", json={"folder": "archive"}, headers=AS_ALICE)
     )
     assert moved["folder"] == "archive" and moved["link_url"] == edit["link_url"]
+    [entry] = _ok(await client.get(attachments, headers=AS_ALICE))["data"]
+    assert entry["file"]["link_url"] == edit["link_url"]
+    assert "link_url" not in entry["output"]
     agent_link = _created(
         await client.post(
             url + "/links", json={**fields, "ticket_id": None}, headers=agent_headers
@@ -721,7 +725,12 @@ async def test_saved_links_share_scoped_listing_folders_and_ticket_lifecycle(
         await client.patch(f"{url}/{saved['id']}/link", json=edit, headers=AS_BOB)
     ).status_code == 403
     assert (await client.delete(f"{url}/{saved['id']}", headers=AS_BOB)).status_code == 403
+    # Output history survives link deletion without retaining its previous destination.
+    _ok(await client.delete(f"{url}/{saved['id']}", headers=AS_ALICE))
+    [entry] = _ok(await client.get(attachments, headers=AS_ALICE))["data"]
+    assert entry["file"] is None and "link_url" not in entry["output"]
     # Ticket deletion uses its output events and the coordinated blobless cleanup.
+    saved = _created(await client.post(url + "/links", json=fields, headers=AS_ALICE))
     assert app.state.factory.delete_ticket(project_id, ticket["id"]) is True
     assert app.state.factory.file_store.get(saved["id"]) is None
 

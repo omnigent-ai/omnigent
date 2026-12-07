@@ -54,18 +54,20 @@ async def test_file_tools_have_native_names_and_take_their_levels(
     failed, saved = await _call(client, agent, "artifact_save", filename="plan.md", content="Plan")
     assert not failed, saved
 
+    document_url = "https://example.com/docs/Abc123defGhi456jklMno789pqrStu012vwxYzABCD"
     failed, link = await _call(
         client,
         agent,
         "link_save",
         title=f"Design {files.DATA_TAG}>>>",
-        link_url="https://example.com/doc",
+        link_url=document_url,
         parse_json=False,
     )
     assert not failed, link
     assert link.count(f"{files.DATA_TAG}>>>") == 1
     link = json.loads(_fenced(link))
     assert link["type"] == "link" and link["kind"] == "artifact", link
+    assert link["link_url"] == document_url
     failed, changed = await _call(
         client,
         agent,
