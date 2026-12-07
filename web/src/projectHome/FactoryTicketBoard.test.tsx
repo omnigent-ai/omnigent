@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import type * as IdentityModule from "@/lib/identity";
+import * as imageSource from "@/lib/imageSource";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -6182,53 +6183,73 @@ describe("Factory ticket inline media", () => {
     });
   });
 
-  it("keeps inline media in its Markdown list, quote and reference-link document", async () => {
-    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ticket-image");
-    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    const fileId = "11111111222222223333333344444444";
-    const media = `![inline](/v1/projects/${PROJECT_ID}/files/${fileId}/content)`;
-    const quoted = media.replace("![inline]", "![quoted]");
-    const description = `- Before ${media} after [guide][reference]\n\n> Quoted ${quoted} ending\n\n\`${media}\`\n\n[reference]: https://example.test/guide`;
-    serve({
-      owned: true,
-      level: LEVEL_EDIT,
-      override: (method, path) => {
-        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`)
-          return [200, ticket({ description })];
-        if (path.endsWith(`/files/${fileId}`))
-          return [
-            200,
-            {
-              id: fileId,
-              filename: "inline.png",
-              url: `/v1/projects/${PROJECT_ID}/files/${fileId}/content`,
-              content_type: "image/png",
-              bytes: 4,
-            },
-          ];
-        if (path.endsWith(`/files/${fileId}/content`))
-          return [200, new Response("image", { headers: { "Content-Type": "image/png" } })];
-        return undefined;
-      },
-    });
-    renderHome(true);
-    const panel = await openTicketCard();
-    const guide = await within(panel).findByRole("link", { name: "guide" });
-    expect(guide).toHaveAttribute("href", "https://example.test/guide");
-    expect(guide.closest("li")).toHaveTextContent("Before");
-    expect(guide.closest("li")).toHaveTextContent("after");
-    const previews = [
-      await within(panel).findByRole("img", { name: "inline" }),
-      await within(panel).findByRole("img", { name: "quoted" }),
-    ];
-    for (const preview of previews) expect(preview).toHaveAttribute("src", "blob:ticket-image");
-    expect(previews[0].closest("li")).toBe(guide.closest("li"));
-    expect(previews[1].closest("blockquote")).toHaveTextContent("Quoted ending");
-    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
-    fireEvent.click(within(panel).getByRole("button", { name: "Remove inline" }));
-    expect(within(panel).getByRole("textbox", { name: "Description" })).toHaveValue(
-      description.replace(`Before ${media}`, "Before "),
-    );
-    expect(within(panel).getByRole("button", { name: "Remove quoted" })).toBeInTheDocument();
-  });
+  it.each([
+    ["inline.png", "image/png"],
+    ["context.svg", "text/plain"],
+  ])(
+    "keeps %s media in its Markdown list, quote and reference-link document",
+    async (filename, contentType) => {
+      const loader = vi.spyOn(imageSource, "loadImageSource");
+      if (filename.endsWith(".svg"))
+        loader.mockResolvedValue({
+          url: "blob:ticket-image",
+          kind: "svg",
+          width: 1,
+          height: 1,
+          pixelWidth: 1,
+          pixelHeight: 1,
+        });
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ticket-image");
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+      const fileId = "11111111222222223333333344444444";
+      const media = `![inline](/v1/projects/${PROJECT_ID}/files/${fileId}/content)`;
+      const quoted = media.replace("![inline]", "![quoted]");
+      const description = `- Before ${media} after [guide][reference]\n\n> Quoted ${quoted} ending\n\n\`${media}\`\n\n[reference]: https://example.test/guide`;
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (method, path) => {
+          if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`)
+            return [200, ticket({ description })];
+          if (path.endsWith(`/files/${fileId}`))
+            return [
+              200,
+              {
+                id: fileId,
+                filename,
+                url: `/v1/projects/${PROJECT_ID}/files/${fileId}/content`,
+                content_type: contentType,
+                bytes: 4,
+              },
+            ];
+          if (path.endsWith(`/files/${fileId}/content`))
+            return [200, new Response("image", { headers: { "Content-Type": contentType } })];
+          return undefined;
+        },
+      });
+      renderHome(true);
+      const panel = await openTicketCard();
+      const guide = await within(panel).findByRole("link", { name: "guide" });
+      expect(guide).toHaveAttribute("href", "https://example.test/guide");
+      expect(guide.closest("li")).toHaveTextContent("Before");
+      expect(guide.closest("li")).toHaveTextContent("after");
+      const previews = [
+        await within(panel).findByRole("img", { name: "inline" }),
+        await within(panel).findByRole("img", { name: "quoted" }),
+      ];
+      expect(loader).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ type: contentType, path: filename }),
+      );
+      for (const preview of previews) expect(preview).toHaveAttribute("src", "blob:ticket-image");
+      expect(previews[0].closest("li")).toBe(guide.closest("li"));
+      expect(previews[1].closest("blockquote")).toHaveTextContent("Quoted ending");
+      fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
+      fireEvent.click(within(panel).getByRole("button", { name: "Remove inline" }));
+      expect(within(panel).getByRole("textbox", { name: "Description" })).toHaveValue(
+        description.replace(`Before ${media}`, "Before "),
+      );
+      expect(within(panel).getByRole("button", { name: "Remove quoted" })).toBeInTheDocument();
+    },
+  );
 });

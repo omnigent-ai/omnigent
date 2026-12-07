@@ -54,8 +54,13 @@ function MediaBytes({ file, alt }: { file: ProjectFile; alt: string }) {
         if (blob.size > FACTORY_MEDIA_MAX_BYTES) throw new Error("Too large");
         objectUrl = videoType
           ? URL.createObjectURL(new Blob([blob], { type: videoType }))
-          : (await loadImageSource(blob, { type: file.content_type, signal: controller.signal }))
-              .url;
+          : (
+              await loadImageSource(blob, {
+                type: file.content_type,
+                path: file.filename,
+                signal: controller.signal,
+              })
+            ).url;
         if (!controller.signal.aborted) setSource(objectUrl);
         else URL.revokeObjectURL(objectUrl);
       } catch {
@@ -66,7 +71,7 @@ function MediaBytes({ file, alt }: { file: ProjectFile; alt: string }) {
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [file.url, file.content_type, file.bytes, videoType, attempt]);
+  }, [file.url, file.content_type, file.filename, file.bytes, videoType, attempt]);
   if (failed)
     return (
       <span className="text-sm text-muted-foreground">
