@@ -4765,6 +4765,35 @@ def test_augment_claude_args_preaccepts_bypass_dialog(
 
 
 @pytest.mark.parametrize(
+    ("claude_args", "skills_filter", "expected"),
+    [
+        ((), "all", True),
+        (("--permission-mode", "plan"), "all", False),
+        (("--setting-sources", "project"), "all", False),
+        ((), "none", False),
+    ],
+    ids=["inherited", "explicit-mode", "user-source-disabled", "all-sources-disabled"],
+)
+def test_augment_claude_args_preaccepts_inherited_bypass_only_when_effective(
+    claude_args: tuple[str, ...],
+    skills_filter: str,
+    expected: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_settings = tmp_path / "user-settings.json"
+    user_settings.write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(claude_native_bridge, "_USER_CLAUDE_SETTINGS_PATH", user_settings)
+
+    args = augment_claude_args(claude_args, bridge_dir=tmp_path, skills_filter=skills_filter)
+    settings = _load_invocation_settings(args)
+
+    assert (settings.get("skipDangerousModePermissionPrompt") is True) is expected
+
+
+@pytest.mark.parametrize(
     "non_bypass_args",
     [
         (),

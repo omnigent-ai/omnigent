@@ -3194,6 +3194,12 @@ def augment_claude_args(
         inherited settings for *workspace* and this process's environment.
     :returns: Augmented argument list for the terminal resource.
     """
+    setting_sources = [] if skills_filter == "none" else _claude_setting_sources(claude_args)
+    inherited_bypass = (
+        _arg_value(claude_args, "--permission-mode") is None
+        and (setting_sources is None or "user" in setting_sources)
+        and _user_settings_request_bypass_permissions()
+    )
     hook_settings = build_hook_settings(
         bridge_dir,
         python_executable=python_executable,
@@ -3203,7 +3209,8 @@ def augment_claude_args(
         model_overrides=model_overrides,
         launch_model=_arg_value(claude_args, "--model"),
         launch_permission_mode=_arg_value(claude_args, "--permission-mode"),
-        launch_bypass_permissions=_args_request_bypass_permissions(claude_args),
+        launch_bypass_permissions=_args_request_bypass_permissions(claude_args)
+        or inherited_bypass,
         launch_effort=_launch_effort_arg(claude_args),
         subagent_router_dir=subagent_router_dir,
         turn_routing=turn_routing,
@@ -3214,7 +3221,7 @@ def augment_claude_args(
         cwd=workspace,
         env=None,
         discover_inherited=not defer_inherited_mcp_discovery,
-        setting_sources=[] if skills_filter == "none" else _claude_setting_sources(claude_args),
+        setting_sources=setting_sources,
         claude_args=claude_args,
     )
     args = _merge_disallowed_tools(list(claude_args), _OMNIGENT_DISALLOWED_TOOLS)
@@ -3372,6 +3379,18 @@ def _args_request_bypass_permissions(args: tuple[str, ...]) -> bool:
     return "--dangerously-skip-permissions" in args or (
         _arg_value(args, "--permission-mode") == "bypassPermissions"
     )
+
+
+def _user_settings_request_bypass_permissions() -> bool:
+    """Whether Claude's inherited user settings request bypass mode."""
+    try:
+        settings = json.loads(_USER_CLAUDE_SETTINGS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(settings, dict):
+        return False
+    permissions = settings.get("permissions")
+    return isinstance(permissions, dict) and permissions.get("defaultMode") == "bypassPermissions"
 
 
 _CLAUDE_LAUNCH_PERMISSION_MODES = frozenset(
