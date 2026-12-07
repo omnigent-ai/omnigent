@@ -1055,6 +1055,7 @@ async def test_events_compact_on_cursor_native_pastes_summarize_and_raises_spinn
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize(
     ("inject_exc", "label"),
     [
@@ -1071,6 +1072,7 @@ async def test_events_compact_on_cursor_native_pastes_summarize_and_raises_spinn
 async def test_events_compact_on_cursor_native_503_dismisses_spinner_on_inject_failure(
     inject_exc: Exception,
     label: str,
+    deferred: bool,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1085,6 +1087,7 @@ async def test_events_compact_on_cursor_native_503_dismisses_spinner_on_inject_f
     latter is unique to cursor's bracketed-paste path.
     """
     from omnigent.runner.app import _session_event_queues_ref
+    from tests._helpers.polling import poll_until_async
 
     monkeypatch.setattr(cursor_native_bridge, "_BRIDGE_ROOT", tmp_path / "cursor-bridge")
 
@@ -1109,20 +1112,39 @@ async def test_events_compact_on_cursor_native_503_dismisses_spinner_on_inject_f
         _drain_session_event_queue(_session_event_queues_ref.get(conv_id))
 
         resp = await client.post(
-            f"/v1/sessions/{conv_id}/events",
-            json={"type": "compact"},
+            f"/v1/sessions/{conv_id}/mcp/execute"
+            if deferred
+            else f"/v1/sessions/{conv_id}/events",
+            json={
+                "method": "tools/call",
+                "params": {"name": "sys_session_compact", "arguments": {}},
+            }
+            if deferred
+            else {"type": "compact"},
         )
+
+        if deferred:
+            assert resp.status_code == 200, resp.text
+            assert json.loads(resp.json()["result"]["output"])["status"] == "queued"
+            await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "external_session_status", "data": {"status": "idle"}},
+            )
+            await poll_until_async(
+                lambda: not app.state.session_compaction.has_pending, timeout_s=3
+            )
 
         queued_events = _drain_session_event_queue(_session_event_queues_ref.get(conv_id))
 
-    assert resp.status_code == 503, (
-        f"Cursor-native compact with no live pane must return 503; "
-        f"got {resp.status_code}: {resp.text}"
-    )
-    body = resp.json()
-    assert body.get("error") == "cursor_native_compact_failed", (
-        f"503 body must carry the cursor bridge-failure error code; got {body!r}"
-    )
+    if not deferred:
+        assert resp.status_code == 503, (
+            f"Cursor-native compact with no live pane must return 503; "
+            f"got {resp.status_code}: {resp.text}"
+        )
+        body = resp.json()
+        assert body.get("error") == "cursor_native_compact_failed", (
+            f"503 body must carry the cursor bridge-failure error code; got {body!r}"
+        )
 
     compaction_types = [
         e.get("type")
@@ -1344,11 +1366,14 @@ async def test_events_compact_on_qwen_native_submits_compress_and_raises_spinner
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("deferred", [False, True])
 async def test_events_compact_on_qwen_native_503_dismisses_spinner_on_submit_failure(
     monkeypatch: pytest.MonkeyPatch,
+    deferred: bool,
 ) -> None:
     """A submit failure surfaces as 503 AND dismisses the spinner (in_progress->failed)."""
     from omnigent.runner.app import _session_event_queues_ref
+    from tests._helpers.polling import poll_until_async
 
     def _fake_submit(bridge_dir: Any, *, content: str) -> None:
         del bridge_dir, content
@@ -1370,14 +1395,33 @@ async def test_events_compact_on_qwen_native_503_dismisses_spinner_on_submit_fai
         _drain_session_event_queue(_session_event_queues_ref.get(conv_id))
 
         resp = await client.post(
-            f"/v1/sessions/{conv_id}/events",
-            json={"type": "compact"},
+            f"/v1/sessions/{conv_id}/mcp/execute"
+            if deferred
+            else f"/v1/sessions/{conv_id}/events",
+            json={
+                "method": "tools/call",
+                "params": {"name": "sys_session_compact", "arguments": {}},
+            }
+            if deferred
+            else {"type": "compact"},
         )
+
+        if deferred:
+            assert resp.status_code == 200, resp.text
+            assert json.loads(resp.json()["result"]["output"])["status"] == "queued"
+            await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "external_session_status", "data": {"status": "idle"}},
+            )
+            await poll_until_async(
+                lambda: not app.state.session_compaction.has_pending, timeout_s=3
+            )
 
         queued_events = _drain_session_event_queue(_session_event_queues_ref.get(conv_id))
 
-    assert resp.status_code == 503, f"got {resp.status_code}: {resp.text}"
-    assert resp.json().get("error") == "qwen_native_compact_failed"
+    if not deferred:
+        assert resp.status_code == 503, f"got {resp.status_code}: {resp.text}"
+        assert resp.json().get("error") == "qwen_native_compact_failed"
     compaction_types = [
         e.get("type")
         for e in queued_events
@@ -3845,6 +3889,7 @@ async def test_events_compact_on_claude_sdk_buffers_behind_active_turn() -> None
     pm = _FakeProcessManager(hc)
 
     sdk_spec = _harness_spec("claude-sdk")
+    sdk_spec.executor.model = "claude-test"
 
     async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
         """Return the claude-sdk spec for any agent_id."""
@@ -4028,7 +4073,9 @@ async def test_cancelled_claude_sdk_clear_does_not_block_later_input(
         return build(**kwargs)
 
     monkeypatch.setattr(runner_app, "build_native_controls", keep_gate)
-    app, pm = await _build_app_for_spec(_harness_spec("claude-sdk"))
+    sdk_spec = _harness_spec("claude-sdk")
+    sdk_spec.executor.model = "claude-test"
+    app, pm = await _build_app_for_spec(sdk_spec)
     sid = "f5b4cad6e7f38d9e1f2a3b4c53647566"
     ingest_held, release_ingest = asyncio.Event(), asyncio.Event()
     resolve_content = runner_app._resolve_forwarded_message_content
@@ -4132,7 +4179,9 @@ async def test_queued_claude_sdk_clear_ends_when_its_session_is_deleted_first(
         return build(**kwargs)
 
     monkeypatch.setattr(runner_app, "build_native_controls", keep_gate)
-    app, _pm = await _build_app_for_spec(_harness_spec("claude-sdk"))
+    sdk_spec = _harness_spec("claude-sdk")
+    sdk_spec.executor.model = "claude-test"
+    app, _pm = await _build_app_for_spec(sdk_spec)
     sid = "b7c6dce8f9a05b1c2d3e4f5a67584930"
     async with _runner_client(app) as client:
         created = await client.post(
@@ -4246,17 +4295,21 @@ async def _accumulate_session_events(
 
 def _build_claude_sdk_compact_app(
     sse_frames: list[str],
+    *,
+    executor_model: str | None = None,
 ) -> tuple[Any, _FakeProcessManager, _ScriptedHarnessClient]:
     """Wire a runner app whose claude-sdk turn streams *sse_frames*.
 
     :param sse_frames: The SSE frames the scripted harness relays for the
         dispatched ``/compact`` turn.
+    :param executor_model: Explicit model for callers that must skip catalog discovery.
     :returns: ``(app, process_manager, harness_client)``.
     """
     hc = _ScriptedHarnessClient(sse_frames)
     pm = _FakeProcessManager(hc)
 
     sdk_spec = _harness_spec("claude-sdk")
+    sdk_spec.executor.model = executor_model
 
     async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
         del agent_id, session_id
@@ -4613,3 +4666,627 @@ async def test_events_compact_on_claude_sdk_buffered_compact_failed_fallback() -
         f"swallowed); got {len(in_progress)} from types {[e.get('type') for e in events]}"
     )
     assert completed == [], "no completed should appear when nothing compacted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("harness", "compact_status", "cancel_control", "settle_while_forwarding"),
+    [
+        ("claude-native", 200, None, False),
+        ("codex-native", 200, None, False),
+        ("claude-native", 503, None, False),
+        ("claude-native", 200, "delete", False),
+        ("claude-native", 200, "interrupt", False),
+        ("codex-native", 200, "interrupt", False),
+        ("codex-native", 200, "interrupt", True),
+        ("claude-native", 200, "clear", False),
+        ("claude-native", 200, "stop_session", False),
+        ("codex-native", 200, "stop_session", False),
+    ],
+)
+async def test_session_compact_tool_waits_for_native_turn_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    compact_status: int,
+    cancel_control: str | None,
+    settle_while_forwarding: bool,
+) -> None:
+    """A self-request survives prompt delivery and runs only after native idle."""
+    from dataclasses import replace
+
+    from fastapi.responses import Response
+
+    from omnigent.runner import app as runner_app
+    from tests._helpers.polling import poll_until_async
+
+    compacted: list[str] = []
+    controls: list[str] = []
+    forwarding, finish_forwarding = asyncio.Event(), asyncio.Event()
+    control_task = None
+    build_controls = runner_app.build_native_controls
+
+    async def compact(session_id: str) -> Response:
+        compacted.append(session_id)
+        return Response(status_code=compact_status)
+
+    async def clear(_session_id: str) -> Response:
+        assert not app.state.session_compaction.has_pending
+        controls.append("clear")
+        return Response(status_code=200)
+
+    async def interrupt(_self: Any, _harness: str | None, _session_id: str) -> Response:
+        assert not app.state.session_compaction.has_pending
+        controls.append("interrupt")
+        forwarding.set()
+        await finish_forwarding.wait()
+        return Response(status_code=204)
+
+    async def stop(_self: Any, _harness: str | None, _session_id: str) -> Response:
+        assert not app.state.session_compaction.has_pending
+        controls.append("stop_session")
+        forwarding.set()
+        await finish_forwarding.wait()
+        return Response(status_code=204)
+
+    def controls_with_compact(**kwargs: Any) -> native_controls.NativeControls:
+        return replace(
+            build_controls(**kwargs),
+            **{
+                f"handle_{harness.replace('-', '_')}_compact": compact,
+                f"handle_{harness.replace('-', '_')}_clear": clear,
+            },
+        )
+
+    async def terminal_ready(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(runner_app, "build_native_controls", controls_with_compact)
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", terminal_ready)
+    monkeypatch.setattr(runner_app.NativeInterruptRunner, "interrupt", interrupt)
+    monkeypatch.setattr(runner_app.NativeInterruptRunner, "stop", stop)
+    app, _ = await _build_app_for_spec(_harness_spec(harness))
+    session_id = uuid.uuid4().hex
+    registry = app.state.session_resource_registry
+    busy_observed = asyncio.Event()
+    turn_is_active = registry.session_turn_is_active
+
+    def observed_turn_is_active(target: str) -> bool:
+        busy_observed.set()
+        return turn_is_active(target)
+
+    monkeypatch.setattr(registry, "session_turn_is_active", observed_turn_is_active)
+
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": session_id, "agent_id": uuid.uuid4().hex},
+        )
+        assert created.status_code == 201, created.text
+        registry.note_external_session_status(session_id, "idle")
+        app.state.native_pane_status[session_id] = "idle"
+        busy_observed.clear()
+        tool_call = {
+            "method": "tools/call",
+            "params": {"name": "sys_session_compact", "arguments": {}},
+        }
+        try:
+            responses = [
+                await client.post(
+                    f"/v1/sessions/{session_id}/mcp/execute",
+                    json=tool_call,
+                )
+                for _ in range(2)
+            ]
+            for response in responses:
+                assert response.status_code == 200, response.text
+                output = json.loads(response.json()["result"]["output"])
+                assert output["status"] == "queued"
+                assert output["session_id"] == session_id
+            assert app.state.native_pane_status[session_id] == "running"
+            assert turn_is_active(session_id)
+            app.state.native_pane_status[session_id] = "idle"
+            await asyncio.wait_for(busy_observed.wait(), timeout=2)
+            assert session_id not in app.state.active_turns
+            assert compacted == []
+            assert app.state.session_compaction.has_pending
+            assert app.state.has_active_work()
+
+            if cancel_control is not None:
+                if cancel_control == "delete":
+                    cancelled = await client.delete(f"/v1/sessions/{session_id}")
+                elif cancel_control in {"interrupt", "stop_session"}:
+                    control_task = asyncio.create_task(
+                        client.post(
+                            f"/v1/sessions/{session_id}/events", json={"type": cancel_control}
+                        )
+                    )
+                    await asyncio.wait_for(forwarding.wait(), timeout=2)
+                    if settle_while_forwarding:
+                        await client.post(
+                            f"/v1/sessions/{session_id}/events",
+                            json={"type": "external_session_status", "data": {"status": "idle"}},
+                        )
+                    late = await client.post(
+                        f"/v1/sessions/{session_id}/mcp/execute", json=tool_call
+                    )
+                    assert json.loads(late.json()["result"]["output"])["error"] == (
+                        "The current turn is being interrupted."
+                    )
+                    assert not app.state.session_compaction.has_pending
+                    finish_forwarding.set()
+                    cancelled = await asyncio.wait_for(control_task, timeout=3)
+                else:
+                    cancelled = await client.post(
+                        f"/v1/sessions/{session_id}/events", json={"type": cancel_control}
+                    )
+                    assert controls == [cancel_control]
+                expected_status = 204 if cancel_control in {"interrupt", "stop_session"} else 200
+                assert cancelled.status_code == expected_status, cancelled.text
+                assert not app.state.session_compaction.has_pending
+                assert compacted == []
+                if cancel_control in {"interrupt", "stop_session"}:
+                    if not settle_while_forwarding:
+                        after_stop = await client.post(
+                            f"/v1/sessions/{session_id}/mcp/execute", json=tool_call
+                        )
+                        assert json.loads(after_stop.json()["result"]["output"])["error"] == (
+                            "The current turn is being interrupted."
+                        )
+                    await client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "external_session_status", "data": {"status": "idle"}},
+                    )
+                    assert not app.state.session_compaction.has_pending
+                    assert compacted == []
+                    # A turn typed into the TUI has no runner message or turn slot.
+                    followed = await client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "external_session_status", "data": {"status": "running"}},
+                    )
+                    assert followed.status_code == 204, followed.text
+                    accepted = await client.post(
+                        f"/v1/sessions/{session_id}/mcp/execute", json=tool_call
+                    )
+                    assert json.loads(accepted.json()["result"]["output"])["status"] == "queued"
+                    await client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "external_session_status", "data": {"status": "idle"}},
+                    )
+                    await poll_until_async(
+                        lambda: not app.state.session_compaction.has_pending, timeout_s=3
+                    )
+                    assert compacted == [session_id]
+                return
+
+            idle = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={"type": "external_session_status", "data": {"status": "idle"}},
+            )
+            assert idle.status_code == 204, idle.text
+            await poll_until_async(
+                lambda: not app.state.session_compaction.has_pending, timeout_s=3
+            )
+            assert compacted == [session_id]
+            if compact_status == 503:
+                events = await _accumulate_session_events(
+                    session_id, until_types={"response.compaction.failed"}
+                )
+                assert any(event["type"] == "response.compaction.failed" for event in events)
+        finally:
+            finish_forwarding.set()
+            if control_task is not None:
+                await asyncio.gather(control_task, return_exceptions=True)
+            await app.state.session_compaction.cancel_all()
+
+
+@pytest.mark.asyncio
+async def test_session_compact_tool_on_sdk_runs_after_requesting_turn_ends() -> None:
+    """The MCP result returns before the SDK's own compact turn is started."""
+    from tests._helpers.polling import poll_until_async
+
+    frames = [
+        _sse({"type": "response.created", "response": {"id": "resp_compact"}}),
+        _sse({"type": "response.compaction.in_progress"}),
+        _sse({"type": "response.compaction.completed"}),
+        _sse({"type": "response.completed", "response": {"id": "resp_compact"}}),
+    ]
+    app, _, harness = _build_claude_sdk_compact_app(frames, executor_model="claude-test")
+    session_id = uuid.uuid4().hex
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": session_id, "agent_id": uuid.uuid4().hex},
+        )
+        assert created.status_code == 201, created.text
+        app.state.active_turns[session_id] = None
+        try:
+            response = await client.post(
+                f"/v1/sessions/{session_id}/mcp/execute",
+                json={
+                    "method": "tools/call",
+                    "params": {"name": "sys_session_compact", "arguments": {}},
+                },
+            )
+            assert response.status_code == 200, response.text
+            assert json.loads(response.json()["result"]["output"])["status"] == "queued"
+            assert harness.posted_bodies == []
+            app.state.active_turns.pop(session_id)
+            await poll_until_async(lambda: bool(harness.posted_bodies), timeout_s=3)
+            events = await _accumulate_session_events(
+                session_id, until_types={"response.compaction.completed"}
+            )
+            assert len(harness.posted_bodies) == 1
+            assert _body_carries_text(harness.posted_bodies[0], "/compact")
+            assert any(event["type"] == "response.compaction.completed" for event in events)
+            await poll_until_async(
+                lambda: not app.state.session_compaction.has_pending, timeout_s=3
+            )
+            app.state.shutting_down.set()
+            refused = await client.post(
+                f"/v1/sessions/{session_id}/mcp/execute",
+                json={
+                    "method": "tools/call",
+                    "params": {"name": "sys_session_compact", "arguments": {}},
+                },
+            )
+            assert json.loads(refused.json()["result"]["output"])["error"] == (
+                "Runner is shutting down."
+            )
+            assert not app.state.session_compaction.has_pending
+        finally:
+            app.state.active_turns.pop(session_id, None)
+            await app.state.session_compaction.cancel_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["interrupt", "stop_session"])
+async def test_late_sdk_compaction_is_refused_while_interrupt_forwarding(
+    monkeypatch: pytest.MonkeyPatch, control: str
+) -> None:
+    """A tool held in policy evaluation cannot requeue compaction after Stop."""
+    from tests._helpers.polling import poll_until_async
+
+    frames = [_sse({"type": "response.completed", "response": {"id": "resp_next"}})]
+    app, _, harness = _build_claude_sdk_compact_app(frames, executor_model="claude-test")
+    forwarding, finish_forwarding = asyncio.Event(), asyncio.Event()
+    post = harness.post
+
+    async def held_interrupt(url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+        if json.get("type") == "interrupt":
+            forwarding.set()
+            await finish_forwarding.wait()
+        return await post(url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(harness, "post", held_interrupt)
+    sid = uuid.uuid4().hex
+    stop = None
+    old_turn = None
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": sid, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201, created.text
+        tool_call = {
+            "method": "tools/call",
+            "params": {"name": "sys_session_compact", "arguments": {}},
+        }
+        try:
+            old_turn = asyncio.create_task(asyncio.Event().wait())
+            app.state.active_turns[sid] = old_turn
+            stop = asyncio.create_task(
+                client.post(f"/v1/sessions/{sid}/events", json={"type": control})
+            )
+            await asyncio.wait_for(forwarding.wait(), timeout=2)
+            assert not app.state.session_compaction.has_pending
+            late = await client.post(f"/v1/sessions/{sid}/mcp/execute", json=tool_call)
+            assert json.loads(late.json()["result"]["output"])["error"] == (
+                "The current turn is being interrupted."
+            )
+            assert not app.state.session_compaction.has_pending
+            finish_forwarding.set()
+            stopped = await asyncio.wait_for(stop, timeout=3)
+            assert stopped.status_code == 204, stopped.text
+            assert not any(_body_carries_text(body, "/compact") for body in harness.posted_bodies)
+            after_stop = await client.post(f"/v1/sessions/{sid}/mcp/execute", json=tool_call)
+            assert json.loads(after_stop.json()["result"]["output"])["error"] == (
+                "The current turn is being interrupted."
+            )
+            followed = await client.post(
+                f"/v1/sessions/{sid}/events",
+                json={"type": "message", "content": [{"type": "input_text", "text": "next turn"}]},
+            )
+            assert followed.status_code == 202, followed.text
+            await poll_until_async(lambda: sid not in app.state.active_turns, timeout_s=3)
+            accepted = await client.post(f"/v1/sessions/{sid}/mcp/execute", json=tool_call)
+            assert json.loads(accepted.json()["result"]["output"])["status"] == "queued"
+            await poll_until_async(
+                lambda: any(
+                    _body_carries_text(body, "/compact") for body in harness.posted_bodies
+                ),
+                timeout_s=3,
+            )
+        finally:
+            finish_forwarding.set()
+            for task in (stop, old_turn):
+                if task is not None:
+                    task.cancel()
+            await asyncio.gather(
+                *(task for task in (stop, old_turn) if task is not None), return_exceptions=True
+            )
+            await app.state.session_compaction.cancel_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["admission", "history", "lost_admission"])
+@pytest.mark.parametrize("control", ["interrupt", "stop_session", "clear"])
+async def test_cancelling_dispatched_sdk_compaction_keeps_ingest_gate(
+    monkeypatch: pytest.MonkeyPatch, stage: str, control: str
+) -> None:
+    """Stop/Clear must retire a compact ticket and clear pre-turn progress."""
+    from omnigent.runner import app as runner_app
+    from tests._helpers.polling import poll_until_async
+
+    gate: dict[str, Any] = {}
+    held, release = asyncio.Event(), asyncio.Event()
+    model_started, finish_model = asyncio.Event(), asyncio.Event()
+    build = runner_app.build_native_controls
+    resolve_content = runner_app._resolve_forwarded_message_content
+
+    async def hold_content(*args: Any, **kwargs: Any) -> Any:
+        held.set()
+        await release.wait()
+        return await resolve_content(*args, **kwargs)
+
+    def controls(**kwargs: Any) -> native_controls.NativeControls:
+        gate.update(next_seq=kwargs["_ingest_next_seq"], serving=kwargs["_ingest_now_serving"])
+        load_history = kwargs["_load_history_as_input"]
+
+        async def hold_history(session_id: str) -> Any:
+            held.set()
+            await release.wait()
+            return await load_history(session_id)
+
+        if stage == "history":
+            kwargs["_load_history_as_input"] = hold_history
+        return build(**kwargs)
+
+    monkeypatch.setattr(runner_app, "build_native_controls", controls)
+    if stage != "history":
+        monkeypatch.setattr(runner_app, "_resolve_forwarded_message_content", hold_content)
+    if stage == "lost_admission":
+        stream = _ScriptedHarnessClient._StreamHandle.aiter_text
+
+        async def held_model(handle: Any) -> Any:
+            model_started.set()
+            await finish_model.wait()
+            async for frame in stream(handle):
+                yield frame
+
+        monkeypatch.setattr(_ScriptedHarnessClient._StreamHandle, "aiter_text", held_model)
+    frames = [_sse({"type": "response.completed", "response": {"id": "resp_after_stop"}})]
+    app, _, harness = _build_claude_sdk_compact_app(frames, executor_model="claude-test")
+    sid = uuid.uuid4().hex
+    tasks: list[asyncio.Task[Any]] = []
+    if stage == "lost_admission":
+        post = harness.post
+
+        async def acknowledge_interrupt(
+            url: str, *, json: dict[str, Any], timeout: Any = None
+        ) -> Any:
+            if json.get("type") == "interrupt":
+                finish_model.set()
+            return await post(url, json=json, timeout=timeout)
+
+        monkeypatch.setattr(harness, "post", acknowledge_interrupt)
+    message = {"type": "message", "content": [{"type": "input_text", "text": "ahead"}]}
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": sid, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201, created.text
+        try:
+            if stage != "history":
+                tasks.append(
+                    asyncio.create_task(client.post(f"/v1/sessions/{sid}/events", json=message))
+                )
+                await asyncio.wait_for(held.wait(), timeout=2)
+            assert app.state.session_compaction.request(sid)["status"] == "queued"
+            if stage == "history":
+                await asyncio.wait_for(held.wait(), timeout=2)
+                assert sid in app.state.sdk_compact_inprogress
+            else:
+                await poll_until_async(lambda: gate["next_seq"].get(sid) == 2, timeout_s=2)
+            if stage == "lost_admission":
+                release.set()
+                await asyncio.wait_for(model_started.wait(), timeout=2)
+                await poll_until_async(lambda: gate["serving"].get(sid) == 2, timeout_s=2)
+                assert app.state.session_compaction.has_pending
+                assert not any(
+                    _body_carries_text(body, "/compact")
+                    for body in app.state.session_message_buffers.get(sid, [])
+                )
+            tasks.append(
+                asyncio.create_task(
+                    client.post(
+                        f"/v1/sessions/{sid}/events",
+                        json={"type": control, "continue_in_new_session": True},
+                    )
+                )
+            )
+            await poll_until_async(
+                lambda: not app.state.session_compaction.has_pending, timeout_s=2
+            )
+            release.set()
+            responses = await asyncio.wait_for(asyncio.gather(*tasks), timeout=3)
+            if stage == "lost_admission" and control == "clear":
+                assert responses[-1].status_code == 409, responses[-1].text
+            else:
+                assert all(response.status_code < 300 for response in responses)
+            finish_model.set()
+            await poll_until_async(lambda: sid not in app.state.active_turns, timeout_s=3)
+            assert sid not in app.state.sdk_compact_inprogress
+            assert not any(_body_carries_text(body, "/compact") for body in harness.posted_bodies)
+            if stage == "history":
+                events = await _accumulate_session_events(
+                    sid, until_types={"response.compaction.failed"}
+                )
+                assert sum(event["type"] == "response.compaction.failed" for event in events) == 1
+                assert not any(
+                    _body_carries_text(body, "/compact") for body in harness.posted_bodies
+                )
+            later = await asyncio.wait_for(
+                client.post(
+                    f"/v1/sessions/{sid}/events",
+                    json={
+                        "type": "message",
+                        "content": [{"type": "input_text", "text": "after stop"}],
+                    },
+                ),
+                timeout=3,
+            )
+            assert later.status_code == 202, later.text
+            await poll_until_async(lambda: sid not in app.state.active_turns, timeout_s=3)
+            assert any("after stop" in json.dumps(body) for body in harness.posted_bodies)
+            assert gate["next_seq"][sid] == gate["serving"][sid]
+        finally:
+            release.set()
+            finish_model.set()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await app.state.session_compaction.cancel_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_phase", ["dispatch", "release"])
+async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_phase: str,
+) -> None:
+    """Cancellation waits for native typing before a new message can start."""
+    from dataclasses import replace
+
+    from fastapi.responses import Response
+
+    from omnigent.runner import app as runner_app
+    from tests._helpers.polling import poll_until_async
+
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    message_ingesting = asyncio.Event()
+    releasing = asyncio.Event()
+    ingest_conditions: dict[str, asyncio.Condition] = {}
+    build_controls = runner_app.build_native_controls
+
+    async def compact(_session_id: str) -> Response:
+        started.set()
+        await finish.wait()
+        return Response(status_code=200)
+
+    def controls_with_compact(**kwargs: Any) -> native_controls.NativeControls:
+        nonlocal ingest_conditions
+        ingest_conditions = kwargs["_ingest_cond"]
+        return replace(build_controls(**kwargs), handle_claude_native_compact=compact)
+
+    async def terminal_ready(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(runner_app, "build_native_controls", controls_with_compact)
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", terminal_ready)
+    app, _ = await _build_app_for_spec(_harness_spec("claude-native"))
+    registry = app.state.session_resource_registry
+    note_turn_started = registry.note_session_turn_started
+
+    def observed_turn_started(session_id: str) -> None:
+        note_turn_started(session_id)
+        message_ingesting.set()
+
+    monkeypatch.setattr(registry, "note_session_turn_started", observed_turn_started)
+    session_id = uuid.uuid4().hex
+    cancel_task = None
+    repeated_cancel_task = None
+    message_task = None
+    held_cond: asyncio.Condition | None = None
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": session_id, "agent_id": uuid.uuid4().hex},
+        )
+        assert created.status_code == 201, created.text
+        registry.note_external_session_status(session_id, "idle")
+        app.state.native_pane_status[session_id] = "idle"
+        try:
+            app.state.session_compaction.request(session_id)
+            await asyncio.wait_for(started.wait(), timeout=2)
+            if cancel_phase == "release":
+                held_cond = ingest_conditions[session_id]
+                await held_cond.acquire()
+                acquire = held_cond.acquire
+
+                async def observe_release() -> bool:
+                    releasing.set()
+                    return await acquire()
+
+                monkeypatch.setattr(held_cond, "acquire", observe_release)
+                finish.set()
+                await asyncio.wait_for(releasing.wait(), timeout=2)
+            cancel_task = asyncio.create_task(app.state.session_compaction.cancel(session_id))
+            if cancel_phase == "dispatch":
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(cancel_task), timeout=0.05)
+                repeated_cancel_task = asyncio.create_task(
+                    app.state.session_compaction.cancel(session_id)
+                )
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(repeated_cancel_task), timeout=0.05)
+                late = await client.post(
+                    f"/v1/sessions/{session_id}/mcp/execute",
+                    json={
+                        "method": "tools/call",
+                        "params": {"name": "sys_session_compact", "arguments": {}},
+                    },
+                )
+                assert json.loads(late.json()["result"]["output"])["error"] == (
+                    "Compaction is being cancelled."
+                )
+            else:
+                await asyncio.wait_for(asyncio.shield(cancel_task), timeout=2)
+
+            message_task = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={
+                        "type": "message",
+                        "content": [{"type": "input_text", "text": "Continue after compaction"}],
+                    },
+                )
+            )
+            await asyncio.wait_for(message_ingesting.wait(), timeout=2)
+            assert not message_task.done()
+            assert session_id not in app.state.active_turns
+            finish.set()
+            if held_cond is not None:
+                held_cond.release()
+                held_cond = None
+            await asyncio.wait_for(cancel_task, timeout=2)
+            if repeated_cancel_task is not None:
+                await asyncio.wait_for(repeated_cancel_task, timeout=2)
+            delivered = await asyncio.wait_for(message_task, timeout=2)
+            assert delivered.status_code == 202, delivered.text
+            await poll_until_async(lambda: session_id not in app.state.active_turns, timeout_s=3)
+            assert not app.state.session_compaction.has_pending
+            assert app.state.session_compaction.request(session_id)["status"] == "queued"
+        finally:
+            finish.set()
+            if held_cond is not None:
+                held_cond.release()
+            await asyncio.gather(
+                *(
+                    task
+                    for task in (cancel_task, repeated_cancel_task, message_task)
+                    if task is not None
+                ),
+                return_exceptions=True,
+            )
+            await app.state.session_compaction.cancel_all()

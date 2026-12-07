@@ -330,11 +330,10 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
     return ".".join(str(part) for part in version)
 
 
-#: Omnigent tools the framework calls on every session's behalf, pre-approved
-#: so codex never raises an interactive prompt for them. The rename keeps a
-#: session's title current, which the framework does unprompted on any session.
+#: Pre-approve session self-management so it can run without an interactive prompt.
 # Automation mutations still require Omnigent's server-side human approval.
 _FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
+    "sys_session_compact",
     "sys_session_rename",
     "sys_scheduled_task_create",
     "sys_scheduled_task_update",

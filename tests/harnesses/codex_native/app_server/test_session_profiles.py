@@ -29,6 +29,7 @@ from tests.harnesses.codex_native.app_server._support import (
 )
 
 _ROUTED_TOOL_APPROVALS = {
+    "sys_session_compact": {"approval_mode": "approve"},
     "sys_scheduled_task_create": {"approval_mode": "approve"},
     "sys_scheduled_task_update": {"approval_mode": "approve"},
     "sys_session_rename": {"approval_mode": "approve"},
