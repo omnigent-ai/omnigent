@@ -425,7 +425,6 @@ function FactoryProjectHome({
                 <FactoryTeamButton
                   projectId={projectId}
                   projectName={projectName}
-                  settings={settings.data}
                   access={teamAccess(owner, level)}
                 />
               }

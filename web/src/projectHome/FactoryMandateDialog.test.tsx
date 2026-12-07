@@ -1,0 +1,249 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import type * as ConversationsModule from "@/hooks/useConversations";
+import { MANDATE_MAX_BYTES } from "./FactoryMandateDialog";
+import { ProjectHomeTitle } from "./ProjectHomeHeader";
+
+// The project's header menu is rendered alone, with the real Factory gate and a fake server.
+const PROJECT_ID = "0123456789abcdef0123456789abcdef";
+const PROJECT = `/v1/projects/${PROJECT_ID}`;
+const actions = vi.hoisted(() => ({
+  openRename: () => undefined,
+  openSettings: () => undefined,
+  openDelete: () => undefined,
+  onMenuOpen: () => undefined,
+  onMenuClose: () => undefined,
+  onCloseAutoFocus: () => undefined,
+}));
+
+// The caller owns Payments unless a test shares it with them instead.
+const ownership = vi.hoisted(() => ({ owned: true }));
+
+vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => false }));
+vi.mock("@/hooks/useConversations", async (importOriginal) => ({
+  ...(await importOriginal<typeof ConversationsModule>()),
+  useProjects: () => ({
+    data: ownership.owned ? [{ id: PROJECT_ID, name: "Payments" }] : [],
+    isPending: false,
+    isSuccess: true,
+  }),
+  useProjectConfig: () => ({ data: {} }),
+}));
+vi.mock("@/components/ProjectIconPicker", () => ({ ProjectLandingIcon: () => null }));
+vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: () => ({ actions, dialogs: null }) }));
+
+interface Recorded {
+  method: string;
+  path: string;
+  body: unknown;
+}
+
+/** Serves a project whose mandate saves change what later reads return. */
+function serve({
+  mandate,
+  level,
+  refuseSave = false,
+}: {
+  mandate: string;
+  level: number;
+  refuseSave?: boolean;
+}) {
+  const state = { mandate, recorded: [] as Recorded[] };
+  const settings = () => ({
+    enabled: true,
+    mandate: state.mandate,
+    stages: { stages: [{ id: "open", name: "Open" }] },
+    permission_level: level,
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+      state.recorded.push({ method, path: url.pathname, body });
+      let reply: [number, unknown] = [404, { error: { code: "not_found", message: "Not found" } }];
+      if (url.pathname === "/v1/factory/shared-projects") {
+        const shared = [
+          { id: PROJECT_ID, name: "Payments", config: {}, shared: true, permission_level: level },
+        ];
+        reply = [200, { object: "list", data: ownership.owned ? [] : shared, next_cursor: null }];
+      } else if (url.pathname === `${PROJECT}/factory`) {
+        reply = [200, settings()];
+      } else if (url.pathname === `${PROJECT}/factory/settings` && method === "PATCH") {
+        if (refuseSave) reply = [403, { error: { code: "forbidden", message: "Mandate refused" } }];
+        else {
+          state.mandate = (body as { mandate: string }).mandate;
+          reply = [200, settings()];
+        }
+      }
+      return new Response(JSON.stringify(reply[1]), {
+        status: reply[0],
+        headers: { "Content-Type": "application/json" },
+      });
+    }),
+  );
+  return state;
+}
+
+function renderHeader({ factory = true }: { factory?: boolean } = {}) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { factory }, factory_available: factory }}
+      >
+        <MemoryRouter initialEntries={["/projects/Payments"]}>
+          <TooltipProvider>
+            <ProjectHomeTitle projectName="Payments" />
+          </TooltipProvider>
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
+  );
+}
+
+async function openMenu() {
+  fireEvent.pointerDown(
+    await screen.findByRole("button", { name: "Project actions for Payments" }),
+    { button: 0 },
+  );
+}
+
+async function openMandate(item: "Edit mandate" | "View mandate") {
+  await openMenu();
+  fireEvent.click(await screen.findByRole("menuitem", { name: item }));
+  const dialog = await screen.findByRole("dialog", { name: "Mandate" });
+  await within(dialog).findByRole("region", { name: "Mandate preview" });
+  return dialog;
+}
+
+const writes = (recorded: Recorded[]) => recorded.filter((request) => request.method !== "GET");
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  ownership.owned = true;
+});
+
+describe("Factory mandate dialog", () => {
+  it.each([
+    { who: "owner", owned: true },
+    { who: "shared Manager", owned: false },
+  ])("lets the $who open the mandate from the menu, edit it and save it", async ({ owned }) => {
+    ownership.owned = owned;
+    const server = serve({ mandate: "Keep payments **safe**.", level: LEVEL_MANAGE });
+    renderHeader();
+    let dialog = await openMandate("Edit mandate");
+
+    const preview = within(dialog).getByRole("region", { name: "Mandate preview" });
+    expect(
+      within(preview).getByText("safe", { selector: '[data-streamdown="strong"]' }),
+    ).toBeVisible();
+    fireEvent.mouseDown(within(dialog).getByRole("tab", { name: "Edit" }), { button: 0 });
+    const field = await within(dialog).findByRole("textbox", { name: "Mandate" });
+    expect(field).toHaveValue("Keep payments **safe**.");
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.change(field, { target: { value: "Keep payments safe and fast." } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mandate" })).toBeNull());
+    expect(writes(server.recorded)).toEqual([
+      {
+        method: "PATCH",
+        path: `${PROJECT}/factory/settings`,
+        body: { mandate: "Keep payments safe and fast." },
+      },
+    ]);
+    dialog = await openMandate("Edit mandate");
+    expect(within(dialog).getByRole("region", { name: "Mandate preview" })).toHaveTextContent(
+      "Keep payments safe and fast.",
+    );
+  });
+
+  it.each([
+    { name: "Viewer", level: LEVEL_READ, menu: ["View mandate"] },
+    { name: "Editor", level: LEVEL_EDIT, menu: ["Edit stages", "View mandate"] },
+  ])("shows a shared $name the mandate read-only", async ({ level, menu }) => {
+    ownership.owned = false;
+    const server = serve({ mandate: "Keep payments safe.", level });
+    renderHeader();
+    await waitFor(() =>
+      expect(server.recorded.map((request) => request.path)).toContain(`${PROJECT}/factory`),
+    );
+    await openMenu();
+    await screen.findByRole("menuitem", { name: "View mandate" });
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(menu);
+    fireEvent.click(screen.getByRole("menuitem", { name: "View mandate" }));
+    const dialog = await screen.findByRole("dialog", { name: "Mandate" });
+
+    expect(await within(dialog).findByTestId("factory-mandate-read-only")).toHaveTextContent(
+      "Only a Manager or the project owner changes the mandate.",
+    );
+    expect(within(dialog).getByRole("region", { name: "Mandate preview" })).toHaveTextContent(
+      "Keep payments safe.",
+    );
+    expect(within(dialog).queryByRole("tab")).toBeNull();
+    expect(within(dialog).queryByRole("textbox")).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: "Save" })).toBeNull();
+    // The footer's Close, beside the dialog's own close button.
+    const form = within(dialog).getByRole("region", { name: "Mandate preview" }).closest("form")!;
+    fireEvent.click(within(form).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mandate" })).toBeNull());
+    expect(writes(server.recorded)).toEqual([]);
+  });
+
+  it("keeps the draft and the dialog open when the server refuses the save", async () => {
+    const server = serve({ mandate: "", level: LEVEL_MANAGE, refuseSave: true });
+    renderHeader();
+    await openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit mandate" }));
+    const dialog = await screen.findByRole("dialog", { name: "Mandate" });
+
+    // A blank mandate opens ready to write.
+    const field = await within(dialog).findByRole("textbox", { name: "Mandate" });
+    fireEvent.change(field, { target: { value: "Ship small changes." } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "You can't do this: Mandate refused",
+    );
+    expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toHaveValue(
+      "Ship small changes.",
+    );
+    expect(writes(server.recorded)).toHaveLength(1);
+  });
+
+  it("won't save a mandate over the server's size limit", async () => {
+    const server = serve({ mandate: "", level: LEVEL_MANAGE });
+    renderHeader();
+    await openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit mandate" }));
+    const dialog = await screen.findByRole("dialog", { name: "Mandate" });
+
+    // Each "é" takes two UTF-8 bytes, so half the limit in characters is just over it.
+    const field = await within(dialog).findByRole("textbox", { name: "Mandate" });
+    fireEvent.change(field, { target: { value: "é".repeat(MANDATE_MAX_BYTES / 2 + 1) } });
+    expect(within(dialog).getByTestId("factory-mandate-size")).toHaveTextContent(
+      `${(MANDATE_MAX_BYTES + 2).toLocaleString()} / ${MANDATE_MAX_BYTES.toLocaleString()} bytes`,
+    );
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.submit(field.closest("form")!);
+    expect(writes(server.recorded)).toEqual([]);
+  });
+
+  it("isn't offered, and reads nothing, without Factory", async () => {
+    const server = serve({ mandate: "Keep payments safe.", level: LEVEL_MANAGE });
+    renderHeader({ factory: false });
+    await openMenu();
+    expect(await screen.findByRole("menuitem", { name: "Rename project" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /mandate/ })).toBeNull();
+    expect(server.recorded.filter((request) => request.path.includes("/factory"))).toEqual([]);
+  });
+});
