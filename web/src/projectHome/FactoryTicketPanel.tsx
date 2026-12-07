@@ -93,6 +93,10 @@ import {
   type FactoryDraftSender,
 } from "./factoryTicketDrafts";
 
+import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
+
+import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
+
 const NO_RELATED: string[] = [];
 const NO_ROLES: ProjectIdentity[] = [];
 
@@ -231,6 +235,14 @@ export function FactoryTicketPanel({
     },
     enabled: !unavailable,
   });
+  const updateDescriptionMedia = (update: (current: string) => string) =>
+    editor.setDescription((current) => update(current ?? ticketQuery.data?.description ?? ""));
+  const descriptionMedia = useFactoryTicketMedia(
+    projectId,
+    ticketId,
+    "description",
+    updateDescriptionMedia,
+  );
   const accessLost =
     ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
   useEffect(() => {
@@ -272,7 +284,8 @@ export function FactoryTicketPanel({
   const { title, description } = editor.fields(ticket);
   function save(event: FormEvent) {
     event.preventDefault();
-    if (canEdit && ticket) editor.save(ticket);
+    if (canEdit && ticket && !descriptionMedia.isBlocked() && description.length <= 3000)
+      editor.save(ticket);
   }
   const properties = (
     <div className="space-y-5">
@@ -431,10 +444,15 @@ export function FactoryTicketPanel({
           triggerRef={editor.titleTriggerRef}
           canEdit={canEdit}
           editing={editing}
-          busy={writePending}
+          busy={writePending || descriptionMedia.pending}
           onChange={(value) => editor.change(ticket, "title", value)}
           onStart={(field) => editor.start(ticket, field)}
-          onCancel={editor.cancel}
+          onCancel={() => {
+            if (!descriptionMedia.pending) {
+              descriptionMedia.discard();
+              editor.cancel();
+            }
+          }}
         />
       }
       properties={properties}
@@ -449,22 +467,53 @@ export function FactoryTicketPanel({
         <>
           <FactoryTicketDescription
             description={ticket.description}
-            value={description}
+            value={ticketMediaEditorText(description, projectId)}
             title={title}
             formId={formId}
             inputRef={editor.descriptionInputRef}
             triggerRef={editor.descriptionTriggerRef}
             sessionId={leadSessionId}
+            projectId={projectId}
+            renderMediaEditor={(input) => (
+              <FactoryTicketMediaEditor
+                projectId={projectId}
+                text={description}
+                updateText={updateDescriptionMedia}
+                media={descriptionMedia}
+                disabled={writePending}
+              >
+                {input}
+              </FactoryTicketMediaEditor>
+            )}
             canEdit={canEdit}
             editing={editing}
-            busy={writePending}
+            busy={writePending || descriptionMedia.pending}
             saving={editor.saving}
-            canSave={editor.isDirty(ticket)}
-            error={editor.error ? writeErrorMessage(editor.error) : undefined}
-            onChange={(value) => editor.change(ticket, "description", value)}
+            canSave={
+              editor.isDirty(ticket) && !descriptionMedia.blocked && description.length <= 3000
+            }
+            error={
+              description.length > 3000
+                ? "Shorten the description to 3000 characters before saving."
+                : editor.error
+                  ? writeErrorMessage(editor.error)
+                  : undefined
+            }
+            onChange={(value) =>
+              editor.change(
+                ticket,
+                "description",
+                replaceTicketMediaText(description, value, projectId),
+              )
+            }
             onStart={(field) => editor.start(ticket, field)}
             onSave={save}
-            onCancel={editor.cancel}
+            onCancel={() => {
+              if (!descriptionMedia.pending) {
+                descriptionMedia.discard();
+                editor.cancel();
+              }
+            }}
           />
           {changeStage.isError && <WriteError error={changeStage.error} />}
           <FactoryTicketAttachments
@@ -761,6 +810,7 @@ function TicketActivity({
 }) {
   const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
   const isMobile = useIsMobileViewport();
+  const media = useFactoryTicketMedia(projectId, ticketId, "comment", setText);
   const queryClient = useQueryClient();
   // One per ticket, so a post still pending when the panel reopens, or sign-in settles, isn't
   // made twice.
@@ -781,7 +831,13 @@ function TicketActivity({
   function post(event: FormEvent) {
     event.preventDefault();
     // Keyboard submits can arrive while the button is disabled.
-    if (text.trim() && queryClient.isMutating({ mutationKey }) === 0) {
+    if (
+      canEdit &&
+      text.trim() &&
+      text.length <= 2000 &&
+      !media.isBlocked() &&
+      queryClient.isMutating({ mutationKey }) === 0
+    ) {
       comment.mutate({ sent: text, sender: factoryDraftSender() });
     }
   }
@@ -811,19 +867,39 @@ function TicketActivity({
       )}
       {canEdit && (
         <form onSubmit={post} className="flex flex-col gap-2">
-          <RoleMentionTextarea
-            ref={commentBox}
-            aria-label="Comment"
-            placeholder="Add a comment; @ mentions a role"
-            value={text}
-            maxLength={2000}
-            rows={3}
-            roles={roles}
-            onValueChange={setText}
-            onKeyDown={commentKeyDown}
-          />
+          <FactoryTicketMediaEditor
+            projectId={projectId}
+            text={text}
+            updateText={setText}
+            media={media}
+            disabled={posting}
+          >
+            <RoleMentionTextarea
+              ref={commentBox}
+              aria-label="Comment"
+              placeholder="Add a comment; @ mentions a role"
+              value={ticketMediaEditorText(text, projectId)}
+              maxLength={2000}
+              rows={3}
+              roles={roles}
+              onValueChange={(value) =>
+                setText((current) => replaceTicketMediaText(current, value, projectId))
+              }
+              onKeyDown={commentKeyDown}
+            />
+          </FactoryTicketMediaEditor>
+          {text.length > 2000 && (
+            <p role="alert" className="text-sm text-destructive">
+              Shorten the comment to 2000 characters before posting.
+            </p>
+          )}
           {comment.isError && <WriteError error={comment.error} />}
-          <Button type="submit" size="sm" className="self-end" disabled={!text.trim() || posting}>
+          <Button
+            type="submit"
+            size="sm"
+            className="self-end"
+            disabled={!text.trim() || posting || media.blocked || text.length > 2000}
+          >
             {posting ? "Posting…" : "Comment"}
           </Button>
         </form>

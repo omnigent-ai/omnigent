@@ -1,0 +1,96 @@
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import {
+  factoryKeys,
+  getProjectFile,
+  readProjectFileContent,
+  type ProjectFile,
+} from "@/lib/factoryApi";
+import { loadImageSource } from "@/lib/imageSource";
+import { allowedVideoType } from "@/lib/videoFetch";
+import { FACTORY_MEDIA_MAX_BYTES } from "./factoryTicketMediaFormat";
+
+/** Metadata and bytes both pass the normal authenticated Factory file routes. */
+export function FactoryTicketMedia({
+  projectId,
+  fileId,
+  alt,
+}: {
+  projectId: string;
+  fileId: string;
+  alt: string;
+}) {
+  const file = useQuery({
+    queryKey: factoryKeys.file(projectId, fileId),
+    queryFn: () => getProjectFile(projectId, fileId),
+    retry: false,
+    gcTime: 0,
+  });
+  if (file.isError)
+    return <p className="text-sm text-muted-foreground">Attachment unavailable: {alt}</p>;
+  if (!file.data)
+    return (
+      <p role="status" className="text-sm text-muted-foreground">
+        Loading {alt}…
+      </p>
+    );
+  return <MediaBytes key={file.data.id} file={file.data} alt={alt} />;
+}
+function MediaBytes({ file, alt }: { file: ProjectFile; alt: string }) {
+  const [source, setSource] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const videoType = allowedVideoType(file.content_type, file.filename);
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl: string | null = null;
+    setSource(null);
+    setFailed(false);
+    void (async () => {
+      try {
+        if (file.bytes > FACTORY_MEDIA_MAX_BYTES) throw new Error("Too large");
+        const blob = await readProjectFileContent(file.url, controller.signal);
+        if (blob.size > FACTORY_MEDIA_MAX_BYTES) throw new Error("Too large");
+        objectUrl = videoType
+          ? URL.createObjectURL(new Blob([blob], { type: videoType }))
+          : (await loadImageSource(blob, { type: file.content_type, signal: controller.signal }))
+              .url;
+        if (!controller.signal.aborted) setSource(objectUrl);
+        else URL.revokeObjectURL(objectUrl);
+      } catch {
+        if (!controller.signal.aborted) setFailed(true);
+      }
+    })();
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [file.url, file.content_type, file.bytes, videoType, attempt]);
+  if (failed)
+    return (
+      <div className="text-sm text-muted-foreground">
+        Couldn’t preview {alt}.{" "}
+        <Button type="button" variant="link" size="sm" onClick={() => setAttempt((n) => n + 1)}>
+          Retry preview
+        </Button>
+      </div>
+    );
+  if (!source)
+    return (
+      <p role="status" className="text-sm text-muted-foreground">
+        Loading {alt}…
+      </p>
+    );
+  return videoType ? (
+    <video
+      src={source}
+      controls
+      preload="metadata"
+      aria-label={alt}
+      className="max-h-80 max-w-full rounded-lg border bg-black"
+    />
+  ) : (
+    <img src={source} alt={alt} className="max-h-80 max-w-full rounded-lg border object-contain" />
+  );
+}

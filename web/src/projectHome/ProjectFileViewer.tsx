@@ -42,6 +42,9 @@ import type { ActiveSelection } from "@/shell/codeViewerHelpers";
 import { FileError, FilePages, fileReadDenied, refreshProjectFileLists } from "./ProjectFiles";
 import { ProjectLinkForm } from "./ProjectLinks";
 
+import { allowedVideoType } from "@/lib/videoFetch";
+import { FactoryTicketMedia } from "./FactoryTicketMedia";
+
 const COMMENT_ANCHOR_MAX_CHARS = 2_000;
 const TEXT_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
 const PDF_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
@@ -379,6 +382,14 @@ function FileBody({
         </div>
       );
     }
+    if (allowedVideoType(file.content_type, file.filename))
+      return (
+        <FactoryTicketMedia
+          projectId={projectId}
+          fileId={file.id}
+          alt={file.title || file.filename}
+        />
+      );
     if (!previewable)
       return (
         <p>

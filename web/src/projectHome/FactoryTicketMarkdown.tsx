@@ -13,6 +13,9 @@ import { cn } from "@/lib/utils";
 import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerContext";
 import { citedFilePosition } from "@/shell/filePositionState";
 
+import { ticketMediaReferences } from "./factoryTicketMediaFormat";
+import { FactoryTicketMedia } from "./FactoryTicketMedia";
+
 const NEVER_CHANGED = () => false;
 /** Text longer than either bound folds to an excerpt behind "Show more". */
 const FOLD_MIN_CHARACTERS = 800;
@@ -64,15 +67,45 @@ function TicketFileLinks({
 export function TicketMarkdown({
   children,
   sessionId,
+  projectId,
   className,
 }: {
   children: string;
   sessionId?: string | null;
+  projectId?: string;
   className?: string;
 }) {
+  const references = projectId ? ticketMediaReferences(children, projectId) : [];
+  let end = 0;
+  const content: ReactNode[] = [];
+  for (const reference of references) {
+    const before = children.slice(end, reference.start);
+    if (before.trim())
+      content.push(
+        <ProseMarkdown key={`text-${end}`} className={cn("text-sm wrap-anywhere", className)}>
+          {before}
+        </ProseMarkdown>,
+      );
+    content.push(
+      <FactoryTicketMedia
+        key={`media-${reference.start}`}
+        projectId={projectId!}
+        fileId={reference.fileId}
+        alt={reference.alt}
+      />,
+    );
+    end = reference.end;
+  }
+  const rest = children.slice(end);
+  if (rest.trim() || !references.length)
+    content.push(
+      <ProseMarkdown key={`text-${end}`} className={cn("text-sm wrap-anywhere", className)}>
+        {rest}
+      </ProseMarkdown>,
+    );
   return (
     <TicketFileLinks sessionId={sessionId}>
-      <ProseMarkdown className={cn("text-sm wrap-anywhere", className)}>{children}</ProseMarkdown>
+      <div className="flex min-w-0 flex-col gap-2">{content}</div>
     </TicketFileLinks>
   );
 }
@@ -162,10 +195,12 @@ export function markdownExcerpt(body: string): { text: string; markdown: boolean
 export function FoldedTicketMarkdown({
   children,
   sessionId,
+  projectId,
   className,
 }: {
   children: string;
   sessionId?: string | null;
+  projectId?: string;
   className?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -180,6 +215,7 @@ export function FoldedTicketMarkdown({
           <TicketMarkdown
             key={expanded ? "whole" : "excerpt"}
             sessionId={sessionId}
+            projectId={projectId}
             className={className}
           >
             {shown.text}

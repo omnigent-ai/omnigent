@@ -233,7 +233,12 @@ function serve({
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "http://localhost");
       const method = init?.method ?? "GET";
-      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as unknown)
+          : init?.body instanceof FormData
+            ? init.body
+            : undefined;
       recorded.push({ method, path: `${url.pathname}${url.search}`, body });
       const [status, reply] = await answer(method, url, body);
       return new Response(JSON.stringify(reply), {
@@ -981,7 +986,7 @@ describe("Factory project home gate", () => {
       await client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
     });
     expect(await within(open).findByText("Filed meanwhile")).toBeInTheDocument();
-    expect(screen.getByRole("dialog", { name: "New ticket" })).toBeVisible();
+    expect(screen.getByRole("region", { name: "New ticket" })).toBeVisible();
     expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Keep this ticket draft");
     expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(
       "The lane can fill while this stays open.",
@@ -2922,6 +2927,13 @@ describe("Factory ticket board levels", () => {
     fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
     expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Add an audit log");
     const description = screen.getByRole("textbox", { name: "Description" });
+    expect(screen.queryByRole("dialog", { name: "New ticket" })).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent("ticket=new");
+    const board = screen.getByRole("region", { name: "Open" });
+    fireEvent.click(screen.getByRole("button", { name: "Expand ticket" }));
+    expect(description).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Restore ticket panel" }));
+    expect(screen.getByRole("region", { name: "Open" })).toBe(board);
     expect(description).toHaveValue("Record who changed what.");
     expect(recorded.some((request) => request.method === "POST")).toBe(false);
     fireEvent.keyDown(description, { key: "Enter", ctrlKey: true });
@@ -2963,7 +2975,7 @@ describe("Factory ticket board levels", () => {
       });
       fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
       await screen.findByRole("button", { name: "Creating…" });
-      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      fireEvent.click(screen.getByRole("button", { name: "Close ticket" }));
       if (action.startsWith("leave")) {
         fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
       }
@@ -2996,7 +3008,9 @@ describe("Factory ticket board levels", () => {
       if (action === "leave")
         expect(screen.getByTestId("location")).toHaveTextContent(/^\/elsewhere$/);
       else {
-        expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+        expect(screen.getByTestId("location")).toHaveTextContent(
+          /^\/projects\/Payments\?ticket=new$/,
+        );
         expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue(
           edited ? "Different draft" : "",
         );
@@ -3048,13 +3062,13 @@ describe("Factory ticket board levels", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
     expect(
-      await within(screen.getByRole("dialog", { name: "New ticket" })).findByRole("alert"),
+      await within(screen.getByRole("region", { name: "New ticket" })).findByRole("alert"),
     ).toHaveTextContent("You can't do this: Ticket creation was refused");
     expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Refused ticket");
     expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(
       "Keep this creation draft",
     );
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close ticket" }));
     const panel = await openTicketCard();
     fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
       target: { value: "Can I still comment?" },
@@ -3412,7 +3426,7 @@ describe("Factory board cursor and draft handling", () => {
       expect(screen.queryByTestId("project-floating-composer")).toBeNull();
       if (level === LEVEL_EDIT) {
         fireEvent.click(screen.getByRole("button", { name: "New ticket" }));
-        expect(await screen.findByRole("dialog", { name: "New ticket" })).toBeInTheDocument();
+        expect(await screen.findByRole("region", { name: "New ticket" })).toBeInTheDocument();
         fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
       } else expect(screen.queryByRole("button", { name: "New ticket" })).toBeNull();
       expect(recorded.filter(({ method }) => method !== "GET")).toEqual([]);
@@ -5832,7 +5846,7 @@ describe("Factory board controls", () => {
     const openPanel = await screen.findByRole("tabpanel");
     expect(await within(openPanel).findByText("Nothing new right now.")).toBeVisible();
     fireEvent.click(within(openPanel).getByRole("button", { name: "New ticket" }));
-    expect(await screen.findByRole("dialog", { name: "New ticket" })).toBeVisible();
+    expect(await screen.findByRole("region", { name: "New ticket" })).toBeVisible();
   });
 
   it("keeps the phone first-lane action from Viewers", async () => {
@@ -5862,4 +5876,125 @@ describe("Factory board controls", () => {
     expect(await within(openPanel).findByText("Nothing new right now.")).toBeVisible();
     expect(within(openPanel).queryByRole("button", { name: "New ticket" })).toBeNull();
   });
+});
+
+describe("Factory ticket inline media", () => {
+  it.each(["create", "description", "comment"] as const)(
+    "retains %s media through upload/save failures and panel navigation",
+    async (surface) => {
+      const fileId = "11111111222222223333333344444444";
+      const contentUrl = `/v1/projects/${PROJECT_ID}/files/${fileId}/content`;
+      const markdown = `![clip.mp4](${contentUrl})`;
+      let finishUpload!: (reply: Reply) => void;
+      let attempts = 0;
+      let refuseSave = true;
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (method, path) => {
+          if (method === "POST" && (path.endsWith("/attachments") || path.endsWith("/files"))) {
+            attempts += 1;
+            if (attempts === 1)
+              return [503, { error: { code: "unavailable", message: "Upload interrupted" } }];
+            return new Promise<Reply>((resolve) => {
+              finishUpload = resolve;
+            });
+          }
+          if (method === "GET" && path.endsWith(`/files/${fileId}`))
+            return [404, { error: { code: "not_found", message: "Preview unavailable" } }];
+          if (
+            refuseSave &&
+            ((surface === "create" && method === "POST" && path.endsWith("/tickets")) ||
+              (surface === "description" && method === "PATCH") ||
+              (surface === "comment" && method === "POST" && path.endsWith("/comments")))
+          )
+            return [409, { error: { code: "conflict", message: "Save interrupted" } }];
+          return undefined;
+        },
+      });
+      renderHome(true);
+      let panel: HTMLElement;
+      if (surface === "create") {
+        fireEvent.click(await screen.findByRole("button", { name: "New ticket" }));
+        panel = screen.getByRole("region", { name: "New ticket" });
+        fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
+          target: { value: "Media context" },
+        });
+      } else {
+        panel = await openTicketCard();
+        if (surface === "description")
+          fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+      }
+      const label = surface === "comment" ? "Comment" : "Description";
+      const submit =
+        surface === "create" ? "Create ticket" : surface === "comment" ? "Comment" : "Save";
+      let textbox = await within(panel).findByRole("textbox", { name: label });
+      fireEvent.change(textbox, { target: { value: "Keep this context" } });
+      const editor = textbox.closest("form")!;
+      const input = within(editor).getByLabelText("Attach images or videos");
+      const clip = new File(["clip"], "clip.mp4", { type: "video/mp4" });
+      if (surface === "create") fireEvent.change(input, { target: { files: [clip] } });
+      else if (surface === "description")
+        fireEvent.paste(textbox, {
+          clipboardData: { files: [clip], items: [{ kind: "file", getAsFile: () => clip }] },
+        });
+      else fireEvent.drop(textbox, { dataTransfer: { files: [clip], types: ["Files"] } });
+      await within(editor).findByRole("button", { name: "Retry upload" });
+      expect(within(editor).getByRole("button", { name: submit })).toBeDisabled();
+      fireEvent.click(within(editor).getByRole("button", { name: "Retry upload" }));
+      await waitFor(() => expect(finishUpload).toBeDefined());
+      fireEvent.keyDown(textbox, { key: "Enter", ctrlKey: true });
+      expect(
+        recorded.filter(
+          (r) =>
+            r.method === "POST" && (r.path.endsWith("/tickets") || r.path.endsWith("/comments")),
+        ),
+      ).toEqual([]);
+      fireEvent.click(screen.getByRole("button", { name: "Close ticket" }));
+      await act(async () =>
+        finishUpload([
+          201,
+          { id: fileId, filename: "clip.mp4", url: contentUrl, content_type: "video/mp4" },
+        ]),
+      );
+      if (surface === "create") fireEvent.click(screen.getByRole("button", { name: "New ticket" }));
+      else await openTicketCard();
+      panel = screen.getByTestId("factory-ticket-panel");
+      textbox = await within(panel).findByRole("textbox", { name: label });
+      expect(textbox).toHaveValue("Keep this context");
+      expect(
+        within(textbox.closest("form")!).getByRole("button", { name: "Remove clip.mp4" }),
+      ).toBeInTheDocument();
+      expect(
+        recorded.filter(
+          (r) =>
+            r.method === "POST" && (r.path.endsWith("/files") || r.path.endsWith("/attachments")),
+        ),
+      ).toHaveLength(2);
+      fireEvent.click(within(textbox.closest("form")!).getByRole("button", { name: submit }));
+      await within(panel).findByText(/Save interrupted/);
+      expect(textbox).toHaveValue("Keep this context");
+      expect(
+        within(textbox.closest("form")!).getByRole("button", { name: "Remove clip.mp4" }),
+      ).toBeInTheDocument();
+      refuseSave = false;
+      fireEvent.click(within(textbox.closest("form")!).getByRole("button", { name: submit }));
+      await waitFor(() =>
+        expect(
+          recorded.filter(
+            (r) =>
+              r.method === "POST" && (r.path.endsWith("/files") || r.path.endsWith("/attachments")),
+          ),
+        ).toHaveLength(2),
+      );
+      const sent = () =>
+        recorded.filter(
+          (r) =>
+            r.method === "PATCH" ||
+            (r.method === "POST" && (r.path.endsWith("/tickets") || r.path.endsWith("/comments"))),
+        );
+      await waitFor(() => expect(sent()).toHaveLength(2));
+      expect(JSON.stringify(sent().at(-1)?.body)).toContain(markdown);
+    },
+  );
 });
