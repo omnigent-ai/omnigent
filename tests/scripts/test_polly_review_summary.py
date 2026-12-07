@@ -121,6 +121,7 @@ def test_metrics_use_real_patch_including_binary_rename_and_quoted_paths(tmp_pat
     assert "| Documentation | 1 | 1 | 1 | 15.4% |" in stats["markdown"]
     assert "| Dependencies and lockfiles | 1 | 1 | 1 | 15.4% |" in stats["markdown"]
     assert set(stats["test_files"]) == {"tests/test_app.py", "tests/test caf\u00e9\tname.py"}
+    assert set(stats["files"]) == (set(files) - {"rename.py"}) | {"renamed.py"}
 
 
 @pytest.mark.parametrize(
@@ -137,6 +138,7 @@ def test_empty_diff_has_no_percentage_or_test_inventory(tmp_path: Path) -> None:
     assert "0 files; +0 / -0 lines" in stats["markdown"]
     assert "| Tests and test support | 0 | 0 | 0 | N/A |" in stats["markdown"]
     assert stats["test_files"] == []
+    assert stats["files"] == []
 
 
 def test_invalid_diff_fails_instead_of_claiming_zero_changes(tmp_path: Path) -> None:

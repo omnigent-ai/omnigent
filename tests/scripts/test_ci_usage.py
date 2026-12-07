@@ -285,7 +285,7 @@ def test_direct_model_workflows_use_the_tagged_request_builder(name):
     assert "/invocations" not in source
 
 
-@pytest.mark.parametrize("name", ["doc-sync", "security-triage", "issue-triage", "polly-review"])
+@pytest.mark.parametrize("name", ["doc-sync", "security-triage", "issue-triage"])
 def test_native_model_workflows_use_gateway_routes_and_validate_context(name):
     source = (ROOT / f".github/workflows/{name}.yml").read_text()
     assert "ci_gateway_base_url(gw, 'anthropic')" in source

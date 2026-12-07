@@ -60,12 +60,14 @@ def diff_stats(diff: Path) -> dict:
     )
     groups = {name: {"files": 0, "added": 0, "deleted": 0} for name in CATEGORIES}
     test_files = []
+    changed_files = []
     binary_files = 0
     for record in raw.split(b"\0"):
         if not record:
             continue
         added, deleted, encoded_path = record.split(b"\t", 2)
         filename = encoded_path.decode("utf-8", errors="replace")
+        changed_files.append(filename)
         kind = category(filename)
         group = groups[kind]
         group["files"] += 1
@@ -98,7 +100,7 @@ def diff_stats(diff: Path) -> dict:
         + "Binary files have no line count. Tests include fixtures/helpers under test paths "
         + "and colocated test/spec files; categories are path-based, not coverage measurements.",
     ]
-    return {"markdown": "\n".join(lines), "test_files": test_files}
+    return {"markdown": "\n".join(lines), "test_files": test_files, "files": changed_files}
 
 
 def collapse_test_assessment(summary_body: str) -> str:
