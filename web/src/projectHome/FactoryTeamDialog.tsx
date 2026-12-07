@@ -2,7 +2,7 @@
 // instructions for this project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode, type Ref } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlusIcon, UsersIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -81,16 +81,18 @@ export function FactoryTeamButton({
   projectName,
   settings,
   access,
+  buttonRef,
 }: {
   projectId: string;
   projectName: string;
   settings: FactorySettings;
   access: TeamAccess;
+  buttonRef?: Ref<HTMLButtonElement>;
 }) {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+      <Button ref={buttonRef} size="sm" variant="outline" onClick={() => setOpen(true)}>
         <UsersIcon /> Team
       </Button>
       {open && (
