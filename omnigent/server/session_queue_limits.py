@@ -136,11 +136,12 @@ async def check_room(
 
     :raises QueueFullError: The session already holds as many as it may.
     """
-    from omnigent.server.startup_inputs import STARTUP_LABEL
+    from omnigent.server.startup_inputs import counts_saved_inputs, session_is_busy
 
     startup = getattr(app.state, "startup_inputs", None)
     saved = None
-    if startup is not None and STARTUP_LABEL in conv.labels:
+    # Counted as the session view shows them: a stopped startup's leftovers don't wait.
+    if startup is not None and counts_saved_inputs(conv):
         saved = await asyncio.to_thread(startup.conversations.list_pending_inputs, conv.id)
     waiting = count_waiting(conv, saved)
     session_queue_stats.record(conv.id, input_class, "arrived")
@@ -150,7 +151,12 @@ async def check_room(
         mine = waiting.person_by_sender.get(user_id or RESERVED_USER_LOCAL, 0)
         if mine >= PERSON_CAP_PER_PERSON:
             refusal = (
-                f"{name} has {mine} of your messages waiting. Wait, or stop its current turn.",
+                f"{name} has {mine} of your messages waiting. "
+                + (
+                    "Wait, or stop its current turn."
+                    if session_is_busy(conv)
+                    else "Wait for it to take them, then send again."
+                ),
                 {
                     "class": "person",
                     "limit": "per_person",
@@ -246,7 +252,7 @@ async def delivery_note(
     :param delivering: Pending id of the message being handed over, which
         doesn't count as waiting.
     """
-    from omnigent.server.startup_inputs import STARTUP_LABEL
+    from omnigent.server.startup_inputs import counts_saved_inputs
 
     busy = session_queue_stats.utilization(conv.id) or {}
     state = busy.get("utilization_state")
@@ -255,7 +261,7 @@ async def delivery_note(
     ):
         return None
     saved = None
-    if STARTUP_LABEL in conv.labels:
+    if counts_saved_inputs(conv):
         saved = await asyncio.to_thread(conversations.list_pending_inputs, conv.id)
     waiting = count_waiting(conv, saved, excluding=delivering)
     # The message being handed over holds its place against the caps until its echo,

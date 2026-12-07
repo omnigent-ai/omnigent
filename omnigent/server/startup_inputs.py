@@ -63,6 +63,9 @@ _WITHDRAWN_INPUT_NOTE = (
 _FAILED_INPUT_NOTE = (
     "The message could not be delivered: the sandbox it was waiting for failed to launch."
 )
+_STOPPED_INPUT_NOTE = (
+    "The message wasn't sent: it was still waiting when the session was stopped. Send it again."
+)
 # How long a submitted native input waits for its transcript echo before it stops
 # holding back the messages behind it. The CLI can take a message without ever
 # recording it (e.g. a slash command Claude Code answers only in its TUI), and then
@@ -182,6 +185,11 @@ def _settled_startup(conv: Conversation) -> str | None:
         if not is_move_claim(conv.runner_id) or conv.runner_id == settled_by:
             return state
     return None
+
+
+def counts_saved_inputs(conv: Conversation) -> bool:
+    """Whether the session's saved inputs wait for it: not once its startup was stopped."""
+    return conv.labels.get(STARTUP_LABEL) not in (None, "cancelled")
 
 
 def initial_input_id(session_id: str) -> str:
@@ -421,6 +429,16 @@ class ManagedStartupInputs:
                         _WITHDRAWN_INPUT_NOTE if withdrawn else _FAILED_INPUT_NOTE,
                         publish_status=False,
                     )
+            elif conv is not None and conv.labels.get(STARTUP_LABEL) == "cancelled":
+                # Arrived after a stop: settle what the stop left, so this one is delivered.
+                await self._settle_stopped(
+                    session_id,
+                    await asyncio.to_thread(self.conversations.list_pending_inputs, session_id),
+                    keep=saved[0].id,
+                )
+                await asyncio.to_thread(
+                    self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
+                )
             elif conv is not None and STARTUP_LABEL not in conv.labels:
                 # The startup finished as this was saved; keep later messages behind it.
                 await asyncio.to_thread(
@@ -694,10 +712,16 @@ class ManagedStartupInputs:
                             self.conversations.get_conversation, session_id
                         )
                         if (
+                            current is not None
+                            and not current.archived
+                            and current.labels.get(STARTUP_LABEL) == "cancelled"
+                        ):
+                            await self._close_stopped(session_id)
+                            continue
+                        if (
                             current is None
                             or current.archived
                             or current.host_id is not None
-                            or current.labels.get(STARTUP_LABEL) == "cancelled"
                             or current.runner_id is None
                             or app.state.tunnel_registry.get(current.runner_id) is None
                         ):
@@ -761,8 +785,7 @@ class ManagedStartupInputs:
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         _note_saved_depth(session_id, items)
         if state == "cancelled":
-            if not items:
-                await self._finish(session_id)
+            await self._close_stopped(session_id, items)
             return False
         # A refused input waits for an explicit retry without holding back the
         # ones behind it. One submitted to a native harness and awaiting its
@@ -1371,18 +1394,73 @@ class ManagedStartupInputs:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        # Stop discards what hasn't gone out; what has may have reached the agent.
         for item in items:
-            if item.status == "incomplete":
-                pending_inputs.mark_interrupted(
-                    session_id, [pending_inputs.make_pending_id(session_id, item.id)]
-                )
-            else:
+            if item.status != "incomplete":
                 await asyncio.to_thread(
                     self.conversations.transition_pending_input,
                     session_id,
                     item.id,
                     expected=item.status,
                     status=None,
+                )
+        await self._close_stopped(
+            session_id, [item for item in items if item.status == "incomplete"]
+        )
+
+    async def _close_stopped(
+        self, session_id: str, items: list[ConversationItem] | None = None
+    ) -> None:
+        """Settle what a stopped startup still holds, then close its queue."""
+        if items is None:
+            items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        await self._settle_stopped(session_id, items)
+        await self._finish(session_id)
+
+    async def _settle_stopped(
+        self, session_id: str, items: list[ConversationItem], *, keep: str | None = None
+    ) -> None:
+        """
+        Settle the saved inputs a stopped startup holds, so nothing waits on it.
+
+        A person's or another session's message shows as undelivered instead of
+        being dropped; a late echo still settles one the agent did get. An
+        automatic one expires, into the catch-up note unless it was already sent.
+
+        :param keep: An input to leave queued, e.g. one saved after the stop.
+        """
+        unsent: str | None = None
+        unconfirmed: str | None = None
+        for item in items:
+            if item.id == keep or item.status not in ("in_progress", "incomplete"):
+                continue
+            sent = item.status == "incomplete"
+            if automatic_kind(item, session_id) is not None:
+                await self._expire_automatic(
+                    session_id, item, expected=item.status, counted=not sent
+                )
+                continue
+            if not await asyncio.to_thread(
+                self.conversations.transition_pending_input,
+                session_id,
+                item.id,
+                expected=item.status,
+                status="failed",
+            ):
+                continue
+            # Its queued bubble now renders from the failed row instead.
+            pending_inputs.resolve(session_id, pending_inputs.make_pending_id(session_id, item.id))
+            if sent:
+                unconfirmed = unconfirmed or item.id
+            else:
+                unsent = unsent or item.id
+        for failure_id, note in (
+            (unsent, _STOPPED_INPUT_NOTE),
+            (unconfirmed, _UNCONFIRMED_INPUT_NOTE),
+        ):
+            if failure_id is not None:
+                await self._report_failure(
+                    session_id, f"stopped_{failure_id}", note, publish_status=False
                 )
 
     async def _report_failure(

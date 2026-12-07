@@ -30,14 +30,18 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import parse_sandbox_config
+from omnigent.server.routes._sessions.common import _session_status_cache
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
 from omnigent.server.routes.sessions import routes_core
 from omnigent.server.scheduled.telemetry import scheduled_run_scope
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.session_delivery import deliver_to_session
+from omnigent.server.session_queue_limits import check_room
 from omnigent.server.startup_inputs import (
     _RECEIPT_HOLD_S,
     _RECEIPT_TIMEOUT_S,
+    _STOPPED_INPUT_NOTE,
+    _UNCONFIRMED_INPUT_NOTE,
     AUTOMATIC_TTL_ENV,
     EXPIRED_AUTOMATIC_LABEL,
     SENT_AT_LABEL,
@@ -517,6 +521,16 @@ async def test_a_person_message_over_the_cap_is_refused_and_nothing_is_queued(
     assert (person["queued"], person["refused_15m"]) == (cap, 1)
     assert (person["cap"], person["cap_per_person"]) == (all_people, per_person)
     assert person["oldest_queued_at"] is not None
+    if limit == "per_person":
+        # Only a session mid-turn is told it can be stopped.
+        assert "stop its current turn" not in error["message"]
+        _session_status_cache[session_id] = "running"
+        try:
+            busy = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+        finally:
+            _session_status_cache.pop(session_id, None)
+        assert busy.status_code == 409, busy.text
+        assert "stop its current turn" in busy.json()["error"]["message"]
 
 
 @pytest.mark.parametrize("control", ["interrupt", "stop_session"])
@@ -545,6 +559,88 @@ async def test_stop_before_host_ready_cancels_all_saved_inputs(
     finally:
         await runner.aclose()
     assert forwarded == []
+
+
+@pytest.mark.parametrize("settled_by", ["next_message", "host_scan"])
+async def test_a_stopped_startups_leftovers_fill_no_cap_and_settle(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, settled_by: str
+) -> None:
+    env = startup_env
+    monkeypatch.setattr("omnigent.server.session_queue_limits.PERSON_CAP_PER_PERSON", 2)
+    session_id = await _create(env)
+    startup = env.app.state.startup_inputs
+    for text, automatic in (("Routed comment", None), ("Digest A", "ticket_update")):
+        await deliver_to_session(
+            env.app,
+            startup,
+            session_id,
+            text,
+            user_id=None,
+            stable_id=uuid4().hex,
+            automatic=automatic,
+        )
+    # What a stop used to leave: the input it had handed over still awaiting its
+    # echo, and later ones nothing would deliver.
+    first = env.conv_store.list_pending_inputs(session_id)[0]
+    assert env.conv_store.transition_pending_input(
+        session_id, first.id, expected="in_progress", status="incomplete"
+    )
+    env.conv_store.set_labels(session_id, {STARTUP_LABEL: "cancelled"})
+    conv = env.conv_store.get_conversation(session_id)
+
+    # The session view shows none of them waiting, and the send check agrees.
+    await check_room(env.app, conv, input_class="person", user_id=None)
+
+    if settled_by == "next_message":
+        await deliver_to_session(
+            env.app,
+            startup,
+            session_id,
+            "Digest B",
+            user_id=None,
+            stable_id=uuid4().hex,
+            automatic="ticket_update",
+        )
+    else:
+        host_id = uuid4().hex
+        env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
+        await startup._recover_session(env.app, session_id, _connect_host(env, host_id))
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv.labels.get(STARTUP_LABEL) != "cancelled"
+    assert conv.labels[EXPIRED_AUTOMATIC_LABEL].endswith(":1")
+    _, failed, saved = await startup.snapshot(conv)
+    # Words someone sent show as undelivered; the automatic one expired; a new one waits.
+    assert [entry["content"][-1]["text"] for entry in failed] == [_TEXT, "Routed comment"]
+    assert [
+        (item.data.content[-1]["text"], item.status) for item in saved if item.status != "failed"
+    ] == ([("Digest B", "in_progress")] if settled_by == "next_message" else [])
+    errors = {
+        item.data.message
+        for item in env.conv_store.list_items(session_id).data
+        if item.type == "error"
+    }
+    assert {_STOPPED_INPUT_NOTE, _UNCONFIRMED_INPUT_NOTE} <= errors
+
+
+async def test_stop_shows_a_handed_over_input_as_undelivered_and_closes_the_queue(
+    startup_env: _Env,
+) -> None:
+    env = startup_env
+    session_id = await _create(env)
+    first = env.conv_store.list_pending_inputs(session_id)[0]
+    assert env.conv_store.transition_pending_input(
+        session_id, first.id, expected="in_progress", status="incomplete"
+    )
+    followup = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+    assert followup.status_code == 202, followup.text
+    response = await env.client.post(
+        f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+    )
+    assert response.status_code == 202, response.text
+    # The unsent follow-up is discarded as before; the one the agent may have got stays visible.
+    [kept] = env.conv_store.list_pending_inputs(session_id)
+    assert (kept.id, kept.status) == (first.id, "failed")
+    assert env.conv_store.get_conversation(session_id).labels.get(STARTUP_LABEL) != "cancelled"
 
 
 async def test_stop_cancels_local_dispatch_and_clears_saved_input(
