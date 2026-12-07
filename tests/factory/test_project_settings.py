@@ -1082,6 +1082,10 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
         # Saving compatibility defaults must preserve human sign-offs and all ask bytes.
         saved = read(labels, options, question, saved_defaults)
         assert row == saved
+        # Invalid stored policy must not drop human gates while landing remains blocked.
+        invalid = read(labels, options, question, {"work_rules": {"format": 99, "kinds": []}})
+        assert [invalid[index] for index in (0, 2, 3)] == [row[index] for index in (0, 2, 3)]
+        assert not invalid[1]["may_land"]
         rows.append(row)
     rows.append(
         [

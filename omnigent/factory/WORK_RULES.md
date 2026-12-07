@@ -83,10 +83,11 @@ leave the stored document unchanged.
 ## Invalid stored policy and repair
 
 Version 1 retains its original nine required IDs even if later versions add new
-built-ins. Unknown versions and malformed stored documents never use permissive
-defaults. Settings reads still succeed, with `work_rules: null` and an actionable
+built-ins. Unknown versions and malformed stored documents block landing.
+Settings reads still succeed, with `work_rules: null` and an actionable
 `work_rules_error`. Landing advice stays blocked and reports the problem. Pending sign-offs contain
-only human sign-off labels, so landing diagnostics never reroute questions or
+the existing human sign-off requirements from before work rules, so an invalid
+document cannot drop product approval. Landing diagnostics never reroute questions or
 prevent an ordinary reply from answering them.
 The condition is logged once per document fingerprint, with a bounded cache.
 

@@ -26,7 +26,12 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.stages import Stage
 from omnigent.factory.ticket_kinds import DEFAULT_LANDING_KINDS, normalize_kind
-from omnigent.factory.work_rules import WORK_RULES_SETTING, has_default_landing, landing_policy
+from omnigent.factory.work_rules import (
+    WORK_RULES_SETTING,
+    has_default_landing,
+    landing_policy,
+    project_work_rules,
+)
 from omnigent.server.auth import LEVEL_MANAGE
 
 NEEDS_HUMAN_LABEL = "needs-human"
@@ -66,7 +71,11 @@ def pending_sign_offs(
 ) -> list[str]:
     """The sign-offs a ticket still owes, in :data:`GATE_LABELS` order."""
     values = label_values(labels)
-    profile, _ = landing_policy(values.get(KIND_LABEL, ""), requested_by, owner, settings or {})
+    policy_settings = settings or {}
+    # Unreadable policy cannot remove the human gates that predate work rules.
+    if project_work_rules(policy_settings).error:
+        policy_settings = {}
+    profile, _ = landing_policy(values.get(KIND_LABEL, ""), requested_by, owner, policy_settings)
     required = set(profile.requires)
     if RISK_LABEL in values:
         required.add(RISK_OK_LABEL)

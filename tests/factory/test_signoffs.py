@@ -259,6 +259,12 @@ def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
     ) == ["risk-ok", "product-ok", "owner-ok"]
 
     for bad in (None, {}, {"format": 99, "kinds": []}):
+        assert pending_sign_offs(
+            [{"key": "kind", "value": "feature"}],
+            requested_by=EDITOR,
+            owner=OWNER,
+            settings={"work_rules": bad},
+        ) == ["product-ok"]
         for requester in (OWNER, EDITOR):
             labels = [
                 {"key": "kind", "value": "fix"},
