@@ -4,7 +4,9 @@ Version 1 stores up to SEEN_MARKERS_MAX read markers and a floor timestamp. Tick
 without a marker count as read when their update time is at or below the floor.
 Old cc and asks fields are ignored when loading a row. Writes lock the row and
 bound the serialized value by dropping its oldest markers first, never the one the
-write just made.
+write just made. Evicted import markers keep their incarnation and position in one
+additional private preference row, capped at IMPORTED_MARKERS_MAX entries. Their
+insertion order bounds oldest-first eviction; page reads lazily prune stale entries.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from omnigent.db.compression import encode
 from omnigent.db.db_models import SqlPreference, current_workspace_id
 from omnigent.db.utils import (
     get_or_create_engine,
@@ -31,6 +34,11 @@ from omnigent.factory.ticket_store import DELETE_BATCH, parse_id
 
 SEEN_KEY_PREFIX = "factory_seen:"
 SEEN_VERSION = 1
+IMPORTED_MARKERS_MAX = 1000
+IMPORT_OVERFLOW_STORED_MAX_BYTES = 65_535
+IMPORT_PRUNE_PAGE_MAX = 100
+IMPORT_OVERFLOW_PREFIX = "factory_seen_overflow:"
+
 SEEN_MARKERS_MAX = 200
 SEEN_VALUE_MAX_BYTES = 32 * 1024
 #: Most rows one listing of a person's boards returns.
@@ -39,6 +47,11 @@ SEEN_ROWS_PAGE_MAX = 100
 
 def seen_key(project_id: str) -> str:
     return f"{SEEN_KEY_PREFIX}{project_id}"
+
+
+def seen_keys(project_id: str) -> tuple[str, str]:
+    """The hot and overflow preference keys that share the board's access lifetime."""
+    return seen_key(project_id), IMPORT_OVERFLOW_PREFIX + project_id
 
 
 def board_cursor_key(cursor: str) -> str:
@@ -56,6 +69,7 @@ class SeenState:
 
     seen: dict[str, tuple[int, int]] = field(default_factory=dict)
     floor: int = 0
+    overflow: bool = False
 
     @classmethod
     def parse(cls, raw: str | None) -> SeenState:
@@ -78,11 +92,13 @@ class SeenState:
         return cls(
             seen=markers,
             floor=floor if type(floor) is int else 0,
+            overflow=value.get("overflow") is True,
         )
 
     def document(self) -> dict[str, Any]:
         return {
             "v": SEEN_VERSION,
+            **({"overflow": True} if self.overflow else {}),
             "seen": {ticket: list(marker) for ticket, marker in self.seen.items()},
             "floor": self.floor,
         }
@@ -129,6 +145,69 @@ class SeenState:
         for ticket, (_position, seen_at) in markers:
             del self.seen[ticket]
             self.floor = max(self.floor, seen_at)
+
+
+def _import_marker(key: str) -> bool:
+    parts = key.split(":")
+    return (
+        len(parts) == 2
+        and parse_id(parts[0]) == parts[0]
+        and (parts[1] == "legacy" or parse_id(parts[1]) == parts[1])
+    )
+
+
+def _overflow(row: SqlPreference | None) -> tuple[dict[str, int], str]:
+    try:
+        value = json.loads(row.value) if row is not None else {}
+        if not isinstance(value, dict) or value.get("v") != 1:
+            return {}, ""
+        markers = value.get("seen", {})
+        if not isinstance(markers, dict):
+            return {}, ""
+        return (
+            {
+                key: position
+                for key, position in list(markers.items())[-IMPORTED_MARKERS_MAX:]
+                if _import_marker(key) and type(position) is int and 0 <= position < 2**32
+            },
+            value.get("after", "") if isinstance(value.get("after"), str) else "",
+        )
+    except (TypeError, ValueError):
+        return {}, ""
+
+
+def _save_overflow(
+    session: Session,
+    user: str,
+    project: str,
+    row: SqlPreference | None,
+    markers: dict[str, int],
+    after: str,
+) -> None:
+    if not markers:
+        if row is not None:
+            session.delete(row)
+        return
+    while len(markers) > IMPORTED_MARKERS_MAX:
+        del markers[next(iter(markers))]
+    while True:
+        value = json.dumps({"v": 1, "seen": markers, "after": after}, separators=(",", ":"))
+        stored = encode(value)
+        assert stored is not None
+        if len(stored) <= IMPORT_OVERFLOW_STORED_MAX_BYTES:
+            break
+        del markers[next(iter(markers))]
+    if row is None:
+        session.add(
+            SqlPreference(
+                workspace_id=current_workspace_id(),
+                user_id=user,
+                key=IMPORT_OVERFLOW_PREFIX + project,
+                value=value,
+            )
+        )
+    else:
+        row.value = value
 
 
 def _insert_if_missing(session: Session, user_id: str, key: str) -> None:
@@ -214,11 +293,84 @@ class SqlAlchemyFactorySeenStore:
             state = SeenState.parse(row.value)
             now = now_epoch()
             change(state, now)
+            has_import = any(_import_marker(marker) for marker in state.seen)
+            overflow_row = (
+                session.get(
+                    SqlPreference,
+                    (current_workspace_id(), user_id, IMPORT_OVERFLOW_PREFIX + project_id),
+                    with_for_update=True,
+                )
+                if state.overflow or has_import or (keep is not None and _import_marker(keep))
+                else None
+            )
+            overflow, after = _overflow(overflow_row)
+            if keep is not None and keep in overflow:
+                previous = state.seen.get(keep, (-1, 0))
+                state.seen[keep] = (max(previous[0], overflow.pop(keep)), previous[1])
+            before = state.seen.copy()
             state.fit(now, keep=keep)
+            for marker, (position, _) in sorted(before.items(), key=lambda item: item[1][1]):
+                if marker not in state.seen and _import_marker(marker):
+                    position = max(position, overflow.pop(marker, -1))
+                    overflow[marker] = position
+            if overflow or overflow_row is not None:
+                _save_overflow(session, user_id, project_id, overflow_row, overflow, after)
+            state.overflow = bool(overflow)
             row.value = state.serialized()
             return state
 
         return run_write_transaction(self._session_immediate, "update_factory_seen", write)
+
+    def read_imports(
+        self,
+        user_id: str,
+        project_id: str,
+        ticket_ids: Sequence[str],
+        lookup: Callable[[Sequence[str]], dict[str, str]],
+    ) -> tuple[SeenState, dict[str, str]]:
+        """Load one private overflow row and lazily prune one bounded incarnation page."""
+        if len(ticket_ids) > SEEN_ROWS_PAGE_MAX:
+            raise ValueError("invalid import marker page")
+
+        def write(session: Session) -> tuple[SeenState, dict[str, str]]:
+            row = session.get(
+                SqlPreference,
+                (current_workspace_id(), user_id, seen_key(project_id)),
+                with_for_update=True,
+            )
+            state = SeenState.parse(row.value if row is not None else None)
+            overflow_row = session.get(
+                SqlPreference,
+                (current_workspace_id(), user_id, IMPORT_OVERFLOW_PREFIX + project_id),
+                with_for_update=True,
+            )
+            markers, after = _overflow(overflow_row)
+            keys = sorted(markers)
+            pruning = [key for key in keys if key > after][:IMPORT_PRUNE_PAGE_MAX] or keys[
+                :IMPORT_PRUNE_PAGE_MAX
+            ]
+            checked = list(dict.fromkeys([*ticket_ids, *(key.split(":")[0] for key in pruning)]))
+            incarnations = lookup(checked)
+            for marker in list(markers):
+                ticket, incarnation = marker.split(":")
+                if ticket in checked and incarnations.get(ticket) != incarnation:
+                    del markers[marker]
+            _save_overflow(
+                session, user_id, project_id, overflow_row, markers, pruning[-1] if pruning else ""
+            )
+            state.overflow = bool(markers)
+            if row is not None:
+                row.value = state.serialized()
+            # Merge only this page into the returned view; never enlarge the hot document.
+            for ticket in ticket_ids:
+                incarnation = incarnations.get(ticket)
+                key = f"{ticket}:{incarnation}"
+                if key in markers:
+                    previous = state.seen.get(key, (-1, 0))
+                    state.seen[key] = (max(previous[0], markers[key]), previous[1])
+            return state, incarnations
+
+        return run_write_transaction(self._session_immediate, "read_imported_seen_page", write)
 
     def boards(
         self, user_id: str, *, after: str | None = None, limit: int = SEEN_ROWS_PAGE_MAX
@@ -260,7 +412,6 @@ class SqlAlchemyFactorySeenStore:
 
     def delete_project(self, project_id: str, user_ids: Sequence[str]) -> int:
         """Delete the board's rows for *user_ids*, in batches of :data:`DELETE_BATCH`."""
-        key = seen_key(project_id)
         deleted = 0
         users = list(dict.fromkeys(user_ids))
         for start in range(0, len(users), DELETE_BATCH):
@@ -270,7 +421,7 @@ class SqlAlchemyFactorySeenStore:
                 result = session.execute(
                     delete(SqlPreference).where(
                         SqlPreference.workspace_id == current_workspace_id(),
-                        SqlPreference.key == key,
+                        SqlPreference.key.in_(seen_keys(project_id)),
                         SqlPreference.user_id.in_(batch),
                     )
                 )

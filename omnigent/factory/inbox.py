@@ -83,9 +83,17 @@ def read_state(
     except ValueError as exc:
         raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
     state = factory.seen.get(_reader(caller), caller.project.id)
-    incarnations = factory.tickets.ticket_incarnations(
-        caller.project.id, [ticket.id for ticket in page.items]
-    )
+    ids = [ticket.id for ticket in page.items]
+    incarnations = factory.tickets.ticket_incarnations(caller.project.id, ids)
+    if state.overflow or incarnations:
+        # Revalidate incarnations under the seen lock before pruning retained markers.
+        # Older writers can remove the optional hint, so import pages check the row.
+        state, incarnations = factory.seen.read_imports(
+            _reader(caller),
+            caller.project.id,
+            ids,
+            lambda checked: factory.tickets.ticket_incarnations(caller.project.id, checked),
+        )
     return {
         "data": [_read_view(ticket, state, incarnations.get(ticket.id)) for ticket in page.items],
         "next_cursor": page.next_cursor,

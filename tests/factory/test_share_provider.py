@@ -11,6 +11,7 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.db.db_models import (
+    SqlPreference,
     SqlProject,
     SqlProjectIdentity,
     SqlProjectShare,
@@ -276,3 +277,44 @@ def test_manager_uses_the_write_connection(
     assert provider.level(project, VIEWER) == (
         LEVEL_EDIT if has_lead and operation == "grant" else None
     )
+
+
+@pytest.mark.parametrize("cleanup", ["revoke", "share-batch", "project"])
+def test_read_marker_cleanup_includes_import_overflow(
+    db_uri: str,
+    provider: SqlProjectShareProvider,
+    make_project: Any,
+    cleanup: str,
+) -> None:
+    """Grant cleanup removes both documents so a later grant cannot revive old read state."""
+    from omnigent.factory.seen import (
+        IMPORT_OVERFLOW_PREFIX,
+        SEEN_MARKERS_MAX,
+        SqlAlchemyFactorySeenStore,
+    )
+
+    project = make_project()
+    user = OWNER if cleanup == "project" else VIEWER
+    provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
+    seen = SqlAlchemyFactorySeenStore(db_uri)
+
+    def fill(state, now):
+        for index in range(SEEN_MARKERS_MAX + 1):
+            state.mark(f"{index:032x}:{uuid.uuid4().hex}", 1, now + index)
+
+    seen.update(user, project.id, fill)
+    if cleanup == "revoke":
+        provider.revoke(project, user, actor=OWNER)
+    elif cleanup == "share-batch":
+        with provider._session_immediate("cleanup_test_grants") as session:
+            assert share_provider.delete_project_shares_batch(session, project.id) == 1
+    else:
+        assert SqlAlchemyProjectStore(db_uri).delete(project.id, user_id=OWNER)
+    with seen._session("inspect_revoked_read_markers") as session:
+        assert (
+            session.get(
+                SqlPreference, (current_workspace_id(), user, IMPORT_OVERFLOW_PREFIX + project.id)
+            )
+            is None
+        )
+    assert seen.get(user, project.id).seen == {}

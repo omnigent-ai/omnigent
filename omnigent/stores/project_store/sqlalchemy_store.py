@@ -424,7 +424,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 return False
             if FACTORY_CONFIG_KEY in decode_config(row.config) and self.factory_tables_ready():
                 from omnigent.factory.identity_store import delete_project_identities_batch
-                from omnigent.factory.seen import seen_key
+                from omnigent.factory.seen import seen_keys
                 from omnigent.factory.share_provider import (
                     DELETE_BATCH as SHARE_DELETE_BATCH,
                 )
@@ -457,7 +457,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                     delete(SqlPreference).where(
                         SqlPreference.workspace_id == current_workspace_id(),
                         SqlPreference.user_id == (user_id or RESERVED_USER_LOCAL),
-                        SqlPreference.key == seen_key(project_id),
+                        SqlPreference.key.in_(seen_keys(project_id)),
                     )
                 )
             session.delete(row)

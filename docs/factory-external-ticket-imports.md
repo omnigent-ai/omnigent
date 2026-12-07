@@ -92,6 +92,20 @@ metadata. Read markers and live history caches distinguish incarnations, so
 same-second deletion and recreation cannot reuse the previous ticket's read state
 or cached activity. This does not change ordinary tickets or their read markers.
 
+Compaction retains up to 1,000 overflow read markers per user and project in one
+private preference row, evicting the oldest overflow entries first. These rows
+contain only ticket IDs, incarnations, read positions and format/pruning metadata,
+never ticket text. They can outlive ticket or project deletion. Later reads of
+that project's pages lazily remove deleted or replaced incarnations in bounded
+pages; account deletion removes the user's preferences. After the overflow cap is
+reached, an evicted imported ticket can show unread until it is read again.
+
+Frozen notification batches settle the members they still own, even if bulk
+cleanup deletes another member. Older manifests without incarnation metadata are
+recovered from their surviving creation events without changing their delivery
+input IDs. A stale pending scan cannot reopen an event that another worker has
+already settled.
+
 Scoped deterministic IDs permit someone with raw database access to test guesses
 about a ticket's source identity. They do not expose the reference through
 unauthorized APIs. The existing event content envelope protects reference and

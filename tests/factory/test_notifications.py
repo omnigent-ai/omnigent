@@ -7,12 +7,12 @@ import logging
 import time
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 from sqlalchemy.exc import OperationalError
 
 from omnigent.db import envelope
@@ -20,6 +20,8 @@ from omnigent.db.account_authority import current_account_user
 from omnigent.db.db_models import (
     SqlProject,
     SqlProjectIdentity,
+    SqlProjectTicket,
+    SqlProjectTicketEvent,
     current_workspace_id,
     workspace_scope,
 )
@@ -238,8 +240,6 @@ def test_ticket_batch_turn_keeps_every_short_snapshot(count: int, escaped: bool)
         for number in range(count)
     ]
     if escaped:
-        from dataclasses import replace
-
         events = [replace(events[0], payload={"text": "<<<TICKET_EVENT>>>🦉" * 600})]
     text = ticket_batch_turn(events)
     assert len(text.encode()) <= 8192
@@ -1424,7 +1424,7 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
     monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
     first = tickets.create_ticket(board.factory, board.person(project), title="New <<< ticket")
-    # Imported creation settlement escaped the existing ordinary-ticket worker coverage.
+    # Cover ordinary and imported creations together.
     second = tickets.create_ticket(
         board.factory,
         board.person(project),
@@ -1461,7 +1461,9 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["outbox", "opened", "batch", "singleton", "expiry"])
+@pytest.mark.parametrize(
+    "phase", ["outbox", "opened", "batch", "legacy-batch", "singleton", "expiry"]
+)
 async def test_reimport_does_not_deliver_or_settle_an_earlier_creation(
     board: _Board,
     monkeypatch: pytest.MonkeyPatch,
@@ -1493,15 +1495,28 @@ async def test_reimport_does_not_deliver_or_settle_an_earlier_creation(
     assert opened is not None
     batch = None
     singleton = None
-    if phase in {"opened", "batch", "singleton"}:
+    if phase in {"opened", "batch", "legacy-batch", "singleton"}:
         assert store.set_notification_state(
             opened, NOTIFICATION_DIGEST_PENDING, expected=NOTIFICATION_PENDING
         )
         opened = store.notification_event(opened)
         assert opened is not None
-        if phase == "batch":
+        if phase in {"batch", "legacy-batch"}:
             batch = store.reserve_notification_batch([opened], session_id=router, text="Frozen")
             assert batch is not None
+            if phase == "legacy-batch":
+                batch = replace(batch, incarnations=())
+                with store._session_immediate("seed_legacy_import_reservation") as session:
+                    row = ticket_store.get_envelope_row(
+                        session,
+                        SqlProjectTicketEvent,
+                        (opened.workspace_id, project.id, opened.ticket_id, opened.id),
+                    )
+                    row.payload = {**row.payload, ticket_store.BATCH_PAYLOAD_KEY: batch.metadata}
+                    ticket_store.flush_envelope_rows(session)
+                batch = ticket_store.notification_batch(
+                    store.list_events(project.id, old["id"]).items[0]
+                )
         if phase == "singleton":
             singleton = store.reserve_notification_singleton(opened, session_id=router)
             assert singleton is not None
@@ -1516,7 +1531,7 @@ async def test_reimport_does_not_deliver_or_settle_an_earlier_creation(
         fresh = store.list_events(project.id, current["id"]).items[0]
         assert store.set_notification_state(fresh, NOTIFICATION_DIGEST_PENDING)
         await board.worker._digest_events(project, [opened])
-    elif phase == "batch":
+    elif phase in {"batch", "legacy-batch"}:
         fresh = store.list_events(project.id, current["id"]).items[0]
         assert store.set_notification_state(fresh, NOTIFICATION_DIGEST_PENDING)
         fresh = store.notification_event(fresh)
@@ -1552,6 +1567,150 @@ async def test_reimport_does_not_deliver_or_settle_an_earlier_creation(
         await board.worker.run_pass()
     assert board.sent.to() == [router]
     assert board.states(project, current["id"], "created") == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
+async def test_stale_pending_scan_cannot_reopen_queued_creation(board: _Board) -> None:
+    """A real competing batch catches stale scans that otherwise reopen delivered creations."""
+    project = board.project()
+    board.lead(project)
+    store = board.factory.tickets
+    created = [
+        tickets.create_ticket(board.factory, board.person(project), title=title)
+        for title in ("First ordinary", "Second ordinary")
+    ]
+    scanned = store.pending_notifications([NOTIFICATION_PENDING]).items
+    assert len(scanned) == 2
+    # The second worker delivers both events under one frozen batch input id.
+    for _ in range(3):
+        await board.worker.run_pass()
+    assert len(board.sent.turns) == 1
+    assert all(
+        board.states(project, ticket["id"], "created") == [NOTIFICATION_QUEUED]
+        for ticket in created
+    )
+    await board.worker._project_events(scanned[0].workspace_id, project.id, [scanned[0]])
+    assert board.states(project, scanned[0].ticket_id, "created") == [NOTIFICATION_QUEUED]
+    for _ in range(3):
+        await board.worker.run_pass()
+    assert len(board.sent.turns) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", ["deleted", "replaced", "legacy-recover", "legacy-expire", "legacy-page"]
+)
+async def test_imported_batch_recovery_preserves_survivors(
+    board: _Board,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """Real mixed reservations guard partial cleanup and old-writer claims missed by singletons."""
+    monkeypatch.setitem(envelope._ciphers, "factory", _XorCipher())
+    clock = 1_800_000_001
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock)
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock)
+    project = board.project()
+    lead = board.lead(project)
+    store = board.factory.tickets
+    reference = {
+        "provider": "gitlab",
+        "host": "gitlab.example.com",
+        "project": "repo",
+        "item": "42",
+    }
+    imported = tickets.create_ticket(
+        board.factory, board.person(project), title="Imported", external_ref=reference
+    )
+    ordinary = tickets.create_ticket(
+        board.factory, board.person(project), title="Ordinary survivor"
+    )
+    second_import = None
+    if change == "legacy-page":
+        second_import = tickets.create_ticket(
+            board.factory,
+            board.person(project),
+            title="Another import",
+            external_ref={**reference, "item": "43"},
+        )
+    # Fix the ordinary fixture's ordering so one public bounded cleanup removes only the import.
+    survivor = "f" * 32
+    with store._session_immediate("order_cleanup_fixture") as session:
+        session.execute(
+            update(SqlProjectTicket)
+            .where(
+                SqlProjectTicket.workspace_id == current_workspace_id(),
+                SqlProjectTicket.project_id == project.id,
+                SqlProjectTicket.id == ordinary["id"],
+            )
+            .values(id=survivor)
+        )
+        session.execute(
+            update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == current_workspace_id(),
+                SqlProjectTicketEvent.project_id == project.id,
+                SqlProjectTicketEvent.ticket_id == ordinary["id"],
+            )
+            .values(ticket_id=survivor)
+        )
+    board.sent.refused.add(lead)
+    for _ in range(2):
+        await board.worker.run_pass()
+    event = store.list_events(project.id, imported["id"]).items[0]
+    batch = ticket_store.notification_batch(event)
+    assert board.states(project, survivor, "created") == [ticket_store.NOTIFICATION_BATCH_PENDING]
+    if change.startswith("legacy"):
+        batch = replace(batch, incarnations=())
+        with store._session_immediate("seed_older_writer_manifest") as session:
+            for ticket_id, event_id in batch.members:
+                row = ticket_store.get_envelope_row(
+                    session,
+                    SqlProjectTicketEvent,
+                    (event.workspace_id, project.id, ticket_id, event_id),
+                )
+                row.payload = {**row.payload, ticket_store.BATCH_PAYLOAD_KEY: batch.metadata}
+            ticket_store.flush_envelope_rows(session)
+    else:
+        monkeypatch.setattr(ticket_store, "DELETE_BATCH", 2)
+        progress = store.delete_project_ticket_batch(project.id)
+        assert progress["deleted"] == 1 and progress["remaining"] == 1
+        if change == "replaced":
+            tickets.create_ticket(
+                board.factory, board.person(project), title="Replacement", external_ref=reference
+            )
+    clock += (
+        notifications.NO_ROUTER_MAX_AGE_SECONDS
+        if change == "legacy-expire"
+        else notifications.RETRY_SECONDS
+    )
+    board.sent.refused.clear()
+    if change == "legacy-page":
+        # A frozen manifest can span scan pages; recover all members from one survivor.
+        scanned = next(
+            event
+            for event in store.pending_notifications(
+                [ticket_store.NOTIFICATION_BATCH_PENDING]
+            ).items
+            if event.ticket_id == imported["id"]
+        )
+        await board.worker._project_events(scanned.workspace_id, project.id, [scanned])
+        assert second_import is not None
+        assert board.states(project, second_import["id"], "created") == [NOTIFICATION_QUEUED]
+    for _ in range(3):
+        await board.worker.run_pass()
+    expected = NOTIFICATION_SKIPPED if change == "legacy-expire" else NOTIFICATION_QUEUED
+    assert board.states(project, survivor, "created") == [expected]
+    if change.startswith("legacy"):
+        assert board.states(project, imported["id"], "created") == [expected]
+    if change != "legacy-expire":
+        assert any(
+            survivor in turn.text and turn.stable_id == batch.input_id for turn in board.sent.turns
+        )
+        if change == "legacy-page":
+            assert len(board.sent.turns) == 1
+    else:
+        assert board.sent.turns == []
 
 
 @pytest.mark.asyncio

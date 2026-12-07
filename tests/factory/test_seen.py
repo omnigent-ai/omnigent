@@ -10,10 +10,13 @@ from collections.abc import Iterator
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import SqlPreference, current_workspace_id, workspace_scope
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.factory.seen import (
+    IMPORT_OVERFLOW_PREFIX,
+    IMPORT_PRUNE_PAGE_MAX,
+    IMPORTED_MARKERS_MAX,
     SEEN_MARKERS_MAX,
     SeenState,
     SqlAlchemyFactorySeenStore,
@@ -173,3 +176,66 @@ def test_rows_are_read_by_key_prefix_and_written_under_their_lock(
     assert "x" in store.get("other@example.com", projects[0]).seen
     assert [project for project, _ in store.boards(PERSON)[0]] == projects[1:]
     assert seen_key(projects[0]) == f"factory_seen:{projects[0]}"
+
+
+def test_import_overflow_is_private_capped_and_lazily_pruned(
+    db_uri: str,
+    store: SqlAlchemyFactorySeenStore,
+) -> None:
+    """A real preference grid guards spill retention bounds and cleanup across private scopes."""
+    from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
+
+    project = uuid.uuid4().hex
+    incarnation = uuid.uuid4().hex
+    markers = [
+        f"{_ticket(i)}:{incarnation}" for i in range(IMPORTED_MARKERS_MAX + SEEN_MARKERS_MAX + 1)
+    ]
+
+    def fill(state, now):
+        for index, marker in enumerate(markers):
+            state.mark(marker, index, now + index)
+
+    for workspace, user in ((0, PERSON), (0, "other@example.com"), (1, PERSON)):
+        with workspace_scope(workspace):
+            store.update(user, project, fill)
+    key = IMPORT_OVERFLOW_PREFIX + project
+
+    def stored(user=PERSON):
+        with store._session("inspect_private_overflow") as session:
+            row = session.get(SqlPreference, (current_workspace_id(), user, key))
+            return json.loads(row.value)["seen"] if row else {}
+
+    spill = stored()
+    assert len(spill) == IMPORTED_MARKERS_MAX
+    assert markers[0] not in spill and list(spill) == markers[1 : IMPORTED_MARKERS_MAX + 1]
+    assert all(type(position) is int for position in spill.values())
+    tickets = SqlAlchemyProjectTicketStore(db_uri)
+    from tests._helpers.statements import recorded_statements
+
+    with recorded_statements(db_uri) as statements:
+        store.read_imports(
+            PERSON, project, [], lambda ids: tickets.ticket_incarnations(project, ids)
+        )
+    assert len(stored()) == IMPORTED_MARKERS_MAX - IMPORT_PRUNE_PAGE_MAX
+    # The hot row and single overflow row both use the complete preference primary key.
+    preference_reads = [
+        statement.replace('"', "").replace("`", "")
+        for statement in statements
+        if "SELECT" in statement.upper() and "preferences" in statement
+    ]
+    assert len(preference_reads) == 2
+    assert all(
+        all(
+            column + " =" in statement
+            for column in ("preferences.workspace_id", "preferences.user_id", "preferences.key")
+        )
+        for statement in preference_reads
+    )
+    for _ in range(IMPORTED_MARKERS_MAX // IMPORT_PRUNE_PAGE_MAX):
+        store.read_imports(
+            PERSON, project, [], lambda ids: tickets.ticket_incarnations(project, ids)
+        )
+    assert stored() == {} and not store.get(PERSON, project).overflow
+    assert len(stored("other@example.com")) == IMPORTED_MARKERS_MAX
+    with workspace_scope(1):
+        assert len(stored()) == IMPORTED_MARKERS_MAX

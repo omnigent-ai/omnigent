@@ -13,7 +13,13 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, workspace_scope
+from omnigent.db.db_models import (
+    SqlPreference,
+    SqlProjectTicket,
+    SqlProjectTicketEvent,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import inbox, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
@@ -800,6 +806,35 @@ def test_external_reference_round_trip_and_lifetime(
     )
     factory.tickets.link_session(owner.project.id, first["id"], uuid.uuid4().hex)
     inbox.mark_seen(factory, owner, first["id"], 2)
+    assert not next(
+        row for row in inbox.read_state(factory, owner)["data"] if row["ticket_id"] == first["id"]
+    )["unread"]
+    # Compaction must retain this incarnation's read state without trusting an older floor.
+    from omnigent.factory.seen import SEEN_MARKERS_MAX
+
+    def compact(state, now):
+        for index in range(SEEN_MARKERS_MAX + 1):
+            state.mark(uuid.uuid4().hex, 0, now + index + 1)
+
+    compacted = factory.seen.update(ALICE, owner.project.id, compact)
+    incarnation = factory.tickets.ticket_incarnations(owner.project.id, [first["id"]])[first["id"]]
+    assert f"{first['id']}:{incarnation}" not in compacted.seen
+    # A staged old writer drops unknown hot-document fields but leaves private spill storage.
+    import json
+
+    from omnigent.factory.seen import seen_key
+
+    with factory.seen._session_immediate("seed_old_seen_writer") as session:
+        row = session.get(
+            SqlPreference, (current_workspace_id(), ALICE, seen_key(owner.project.id))
+        )
+        document = json.loads(row.value)
+        document.pop("overflow", None)
+        row.value = json.dumps(document)
+    assert not next(
+        row for row in inbox.read_state(factory, owner)["data"] if row["ticket_id"] == first["id"]
+    )["unread"]
+    inbox.mark_seen(factory, owner, first["id"], 1)
     assert not next(
         row for row in inbox.read_state(factory, owner)["data"] if row["ticket_id"] == first["id"]
     )["unread"]

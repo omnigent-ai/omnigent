@@ -42,7 +42,7 @@ from omnigent.factory.project_settings import (
     factory_settings,
     factory_turned_on,
 )
-from omnigent.factory.seen import seen_key
+from omnigent.factory.seen import seen_keys
 from omnigent.factory.ticket_store import DELETE_BATCH
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
@@ -95,7 +95,7 @@ def delete_project_shares_batch(session: Session, project_id: str) -> int:
             delete(SqlPreference).where(
                 SqlPreference.workspace_id == current_workspace_id(),
                 SqlPreference.user_id.in_(users),
-                SqlPreference.key == seen_key(project_id),
+                SqlPreference.key.in_(seen_keys(project_id)),
             )
         )
         session.execute(
@@ -309,7 +309,7 @@ class SqlProjectShareProvider:
                 delete(SqlPreference).where(
                     SqlPreference.workspace_id == current_workspace_id(),
                     SqlPreference.user_id == user_id,
-                    SqlPreference.key == seen_key(row.id),
+                    SqlPreference.key.in_(seen_keys(row.id)),
                 )
             )
 

@@ -394,6 +394,9 @@ class FactoryNotifications:
                     )
                     await self._settle_all([event], NOTIFICATION_SKIPPED)
                     continue
+                # Hydration must not advance the scan's compare-and-set expectation.
+                if opened.notification_state != event.notification_state:
+                    continue
                 if opened.notification_state in DIGEST_STATES:
                     digests.append(opened)
                     continue
@@ -468,6 +471,9 @@ class FactoryNotifications:
             if event.notification_state == NOTIFICATION_BATCH_PENDING:
                 try:
                     batch = notification_batch(event)
+                    batch = await asyncio.to_thread(
+                        self._runtime.tickets.recover_notification_batch, batch
+                    )
                 except EnvelopeDecodeError:
                     await self._settle_all([event], NOTIFICATION_SKIPPED)
                     continue
@@ -634,7 +640,9 @@ class FactoryNotifications:
         if input_id in self._attempted_batches:
             return False
         self._attempted_batches.add(input_id)
-        if not await asyncio.to_thread(self._runtime.tickets.notification_batch_current, batch):
+        if not await asyncio.to_thread(
+            self._runtime.tickets.notification_batch_current, batch, singleton=singleton
+        ):
             await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
             self._retry_at.pop(input_id, None)
             return False

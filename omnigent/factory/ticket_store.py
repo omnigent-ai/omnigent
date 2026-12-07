@@ -17,7 +17,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Generic, TypeVar, cast
 
 from sqlalchemy import (
@@ -362,6 +362,10 @@ class NotificationBatch:
     text: str
     created_at: int
     incarnations: tuple[tuple[str, str], ...] = ()
+    # Hydrated legacy evidence must not change the frozen manifest or delivery ID.
+    observed_incarnations: tuple[tuple[str, str], ...] = field(
+        default=(), compare=False, repr=False
+    )
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -422,6 +426,9 @@ def notification_batch(event: TicketEvent) -> NotificationBatch:
             manifest["text"],
             manifest["created_at"],
             incarnations,
+            ((event.id, creation_incarnation(event.payload) or "legacy"),)
+            if event.id == event.ticket_id and event.id not in dict(incarnations)
+            else (),
         )
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise EnvelopeDecodeError("invalid notification reservation") from exc
@@ -855,7 +862,8 @@ class SqlAlchemyProjectTicketStore:
     def ticket_incarnations(self, project_id: str, ticket_ids: Sequence[str]) -> dict[str, str]:
         """Read a bounded page of imported generations through complete event primary keys."""
         project_id = _require_id(project_id, "project")
-        if len(ticket_ids) > TICKET_PAGE_MAX:
+        # One current page plus one bounded page of compacted-marker cleanup.
+        if len(ticket_ids) > 2 * TICKET_PAGE_MAX:
             raise TicketStoreError("Too many tickets")
         ids = [_require_id(ticket, "ticket") for ticket in ticket_ids]
         if not ids:
@@ -2107,30 +2115,79 @@ class SqlAlchemyProjectTicketStore:
 
     @staticmethod
     def _batch_incarnation_matches(batch: NotificationBatch, row: SqlProjectTicketEvent) -> bool:
-        return row.id != row.ticket_id or creation_incarnation(row.payload) == dict(
-            batch.incarnations
-        ).get(row.id, "legacy")
+        if row.id != row.ticket_id:
+            return True
+        expected = dict(batch.incarnations).get(
+            row.id, dict(batch.observed_incarnations).get(row.id)
+        )
+        return expected is not None and creation_incarnation(row.payload) == expected
 
-    def notification_batch_current(self, batch: NotificationBatch) -> bool:
-        """Reject a frozen import delivery after any member has been replaced or removed."""
+    def _batch_snapshots(
+        self, session: Session, batch: NotificationBatch, *, lock: bool = False
+    ) -> list[SqlProjectTicketEvent]:
+        statement = self._batch_rows(batch)
+        if lock:
+            statement = statement.with_for_update()
+        stored_rows = list(session.execute(envelope_row_query(statement, SqlProjectTicketEvent)))
+        payloads = open_json_envelope_page(
+            batch.workspace_id,
+            [stored for _, stored in stored_rows],
+            max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+            domain=FACTORY_ENVELOPE_DOMAIN,
+        )
+        owned = []
+        for (row, _), payload in zip(stored_rows, payloads, strict=True):
+            if not isinstance(payload, dict):
+                continue
+            set_committed_value(row, "payload", payload)
+            if (
+                row.notification_state == NOTIFICATION_BATCH_PENDING
+                and payload.get(BATCH_PAYLOAD_KEY) == batch.metadata
+            ):
+                owned.append(row)
+        return owned
+
+    def _owned_batch_rows(
+        self, session: Session, batch: NotificationBatch, *, lock: bool = False
+    ) -> list[SqlProjectTicketEvent]:
+        return [
+            row
+            for row in self._batch_snapshots(session, batch, lock=lock)
+            if self._batch_incarnation_matches(batch, row)
+        ]
+
+    def recover_notification_batch(self, batch: NotificationBatch) -> NotificationBatch:
+        """Hydrate missing legacy evidence for the whole frozen batch before delivery."""
         if current_workspace_id() != batch.workspace_id:
             raise EnvelopeWorkspaceError("notification batch requires its workspace scope")
         if not 0 < len(batch.members) <= OUTBOX_PAGE_MAX:
             raise TicketStoreError("notification batch exceeds its bound")
-        imports = {event for ticket, event in batch.members if ticket == event}
-        if not imports:
+        observed = dict(batch.observed_incarnations)
+        missing = {event for ticket, event in batch.members if ticket == event} - (
+            dict(batch.incarnations).keys() | observed.keys()
+        )
+        if not missing:
+            return batch
+        with self._session("recover_ticket_notification_batch") as session:
+            for row in self._batch_snapshots(session, batch):
+                if row.id in missing:
+                    observed[row.id] = creation_incarnation(row.payload) or "legacy"
+        return replace(batch, observed_incarnations=tuple(sorted(observed.items())))
+
+    def notification_batch_current(
+        self, batch: NotificationBatch, *, singleton: TicketEvent | None = None
+    ) -> bool:
+        """Whether any surviving row still owns this frozen import reservation."""
+        if current_workspace_id() != batch.workspace_id:
+            raise EnvelopeWorkspaceError("notification batch requires its workspace scope")
+        if not 0 < len(batch.members) <= OUTBOX_PAGE_MAX:
+            raise TicketStoreError("notification batch exceeds its bound")
+        if not any(ticket == event for ticket, event in batch.members):
             return True
         with self._session("check_ticket_notification_batch_incarnations") as session:
-            rows = select_envelope_rows(
-                session,
-                self._batch_rows(batch).where(
-                    SqlProjectTicketEvent.id == SqlProjectTicketEvent.ticket_id
-                ),
-                SqlProjectTicketEvent,
-            )
-            return imports <= {row.id for row in rows} and all(
-                self._batch_incarnation_matches(batch, row) for row in rows
-            )
+            if singleton is not None:
+                return self._notification_matches(session, singleton)
+            return bool(self._owned_batch_rows(session, batch))
 
     def settle_notification_batch(self, batch: NotificationBatch, state: int) -> bool:
         """Settle all surviving members together; stale replicas cannot settle them twice."""
@@ -2142,30 +2199,17 @@ class SqlAlchemyProjectTicketStore:
             raise TicketStoreError("notification batch exceeds its bound")
 
         def write(session: Session) -> bool:
-            rows = list(
-                session.execute(
+            if any(ticket == event for ticket, event in batch.members):
+                pending = self._owned_batch_rows(session, batch, lock=True)
+            else:
+                rows = session.execute(
                     self._batch_rows(batch)
                     .options(defer(SqlProjectTicketEvent.payload, raiseload=True))
                     .with_for_update()
                 ).scalars()
-            )
-            pending = []
-            for row in rows:
-                if row.notification_state != NOTIFICATION_BATCH_PENDING:
-                    continue
-                if row.id == row.ticket_id:
-                    opened = get_envelope_row(
-                        session,
-                        SqlProjectTicketEvent,
-                        (row.workspace_id, row.project_id, row.ticket_id, row.id),
-                    )
-                    if (
-                        opened is None
-                        or not self._batch_incarnation_matches(batch, opened)
-                        or opened.payload.get(BATCH_PAYLOAD_KEY) != batch.metadata
-                    ):
-                        continue
-                pending.append(row)
+                pending = [
+                    row for row in rows if row.notification_state == NOTIFICATION_BATCH_PENDING
+                ]
             if not pending:
                 return False
             # An unreadable or expired member may already be skipped. Do not strand
