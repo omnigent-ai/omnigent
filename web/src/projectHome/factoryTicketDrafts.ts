@@ -486,15 +486,18 @@ export function useFactoryDraftValue(
 }
 
 /** A refusal starts a fresh media queue as well as dropping the text draft. */
+export function factoryDraftRevision(projectId: string, ticketId: string | null, owner: string) {
+  return Math.max(
+    droppedAt.get(JSON.stringify([owner, projectId])) ?? 0,
+    droppedAt.get(JSON.stringify([owner, projectId, ticketId ?? NEW_TICKET])) ?? 0,
+  );
+}
+
 export function useFactoryDraftRevision(projectId: string, ticketId: string | null) {
   const owner = useWorkspaceDraftOwner();
   return useSyncExternalStore(
     subscribeDrafts,
-    () =>
-      Math.max(
-        droppedAt.get(JSON.stringify([owner, projectId])) ?? 0,
-        droppedAt.get(JSON.stringify([owner, projectId, ticketId ?? NEW_TICKET])) ?? 0,
-      ),
+    () => factoryDraftRevision(projectId, ticketId, owner),
     noDrops,
   );
 }

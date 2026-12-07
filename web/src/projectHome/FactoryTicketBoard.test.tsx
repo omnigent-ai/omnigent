@@ -22,6 +22,8 @@ import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
+import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
+import { dropFactoryDrafts } from "./factoryTicketDrafts";
 import {
   ProjectHomeHeaderActions,
   useProjectBoardSearchStore,
@@ -5900,6 +5902,7 @@ describe("Factory ticket inline media", () => {
     "retains %s media through upload/save failures and panel navigation",
     async (surface) => {
       identity.known = false;
+      dropFactoryDrafts(PROJECT_ID, undefined, SIGNED_OUT_DRAFT_OWNER);
       vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ticket-media");
       vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
       const fileId = "11111111222222223333333344444444";

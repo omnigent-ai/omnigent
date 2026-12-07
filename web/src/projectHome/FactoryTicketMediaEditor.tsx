@@ -8,7 +8,11 @@ import { clipboardFiles } from "@/lib/attachments";
 import { factoryKeys, uploadProjectFile, writeErrorMessage } from "@/lib/factoryApi";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { subscribeIdentity } from "@/lib/identity";
-import { factoryDraftSender, useFactoryDraftRevision } from "./factoryTicketDrafts";
+import {
+  factoryDraftRevision,
+  factoryDraftSender,
+  useFactoryDraftRevision,
+} from "./factoryTicketDrafts";
 import {
   appendTicketMedia,
   FACTORY_MEDIA_ACCEPT,
@@ -137,7 +141,12 @@ export function useFactoryTicketMedia(
       selection.stopSettling = subscribeIdentity(() => {
         const settled = factoryDraftSender();
         if (!settled.known) return;
-        selection.sender = settled;
+        if (
+          selection.revision === factoryDraftRevision(projectId, ticketId, selection.sender.owner)
+        ) {
+          selection.sender = settled;
+          selection.revision = factoryDraftRevision(projectId, ticketId, settled.owner);
+        }
         selection.stopSettling?.();
       });
     upload.mutate(selection);
