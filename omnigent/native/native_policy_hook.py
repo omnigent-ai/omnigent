@@ -36,11 +36,10 @@ import httpx
 from omnigent.util.http_retry import bounded_retry_after_seconds
 
 # How long to keep retrying transient 429 / 499 / 5xx / connect errors on the
-# policy evaluate POST before failing closed. Keeps the pre-execution
-# gate from blocking long on a sick server while still absorbing brief
-# hosted-deployment failures. A gateway-severed held poll resets
-# it — see :func:`post_evaluate_with_retry`.
-_EVALUATE_POLICY_RETRY_BUDGET_S = 30.0
+# policy evaluate POST before asking a person or blocking the request.
+# A gateway-severed held poll resets this continuous-outage budget; see
+# :func:`post_evaluate_with_retry`.
+_EVALUATE_POLICY_RETRY_BUDGET_S = 180.0
 _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S = 1.0
 _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S = 10.0
 _EVALUATE_POLICY_MAX_RETRY_AFTER_S = 10.0
@@ -57,6 +56,14 @@ _EVALUATE_POLICY_HELD_POLL_FLOOR_S = 10.0
 # mid-poll. A timeout is deliberately absent: a ReadTimeout fires only
 # after the server held the poll for the whole read budget.
 _HELD_POLL_SEVER_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError)
+# A restart or network interruption can tear down an established connection.
+_UNREACHABLE_OR_TORN_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.RemoteProtocolError,
+)
 
 # Hook event names that gate tool execution and therefore carry policy
 # meaning. ``PreToolUse`` fires before the tool runs (can block);
@@ -647,7 +654,7 @@ def post_evaluate_with_retry(
     POST to the Omnigent policy evaluate endpoint, retrying on transient errors.
 
     Retries on explicit 429, 499 and 5xx HTTP responses and connection-level
-    errors (:class:`httpx.ConnectError`, :class:`httpx.ConnectTimeout`) within
+    errors (:data:`_UNREACHABLE_OR_TORN_ERRORS`) within
     :data:`_EVALUATE_POLICY_RETRY_BUDGET_S`. Returns the successful response,
     or ``None`` if the budget is exhausted or a non-retryable error occurs.
     A 429 ``Retry-After`` hint takes precedence over exponential backoff but
@@ -810,23 +817,27 @@ def post_evaluate_with_retry(
             )
         except httpx.HTTPError as exc:
             last_error = f"request error: {exc}"
-            # A connection the gateway tore down after holding the poll is a
-            # sever: the same id re-parks the elicitation. Anything else
-            # mid-stream (a ReadTimeout means the ask itself timed out) is final.
+            # A held poll can be re-parked immediately; a fast drop spends the budget.
             held_poll_severed = (
                 isinstance(exc, _HELD_POLL_SEVER_ERRORS)
                 and time.monotonic() - attempt_started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
             )
-            if not held_poll_severed:
+            if held_poll_severed:
+                print(
+                    f"omnigent {hook_label}: held poll severed by the gateway; re-parking: {exc}",
+                    file=sys.stderr,
+                )
+            elif isinstance(exc, _UNREACHABLE_OR_TORN_ERRORS):
+                print(
+                    f"omnigent {hook_label}: Omnigent connection dropped; retrying: {exc}",
+                    file=sys.stderr,
+                )
+            else:
                 print(
                     f"omnigent {hook_label}: Omnigent request failed: {exc}",
                     file=sys.stderr,
                 )
                 return None, last_error
-            print(
-                f"omnigent {hook_label}: held poll severed by the gateway; re-parking: {exc}",
-                file=sys.stderr,
-            )
         if held_poll_severed:
             # The re-park mechanism working as intended, not a transient fault:
             # the budget and backoff are for fast failures, and the accepted
@@ -834,7 +845,6 @@ def post_evaluate_with_retry(
             deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
             reauthed = False
-            time.sleep(backoff_s)
             continue
         if time.monotonic() + retry_delay_s >= deadline:
             print(

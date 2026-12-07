@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import socket
 import subprocess
 import sys
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -681,8 +684,9 @@ def test_post_evaluate_with_retry_fails_closed_after_repeated_429(
     assert error is not None
     assert "retry budget exhausted" in error
     assert "server returned 429" in error
-    assert sleeps == [1.0, 2.0, 4.0, 8.0, 10.0]
-    assert len(request_bodies) == 6
+    assert sleeps[:5] == [1.0, 2.0, 4.0, 8.0, 10.0]
+    assert 170.0 <= now <= 180.0
+    assert len(request_bodies) == len(sleeps) + 1
     assert len({body["_omnigent_elicitation_id"] for body in request_bodies}) == 1
 
 
@@ -1017,8 +1021,7 @@ def test_post_evaluate_with_retry_reparks_a_held_ask_poll_the_gateway_severed(
     assert len({body["_omnigent_elicitation_id"] for body in bodies}) == 1, (
         "every re-POST must re-park the same elicitation"
     )
-    initial = native_policy_hook._EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
-    assert sleeps == [initial, initial], "a severed held poll re-POSTs inside the re-park grace"
+    assert sleeps == [], "a severed held poll re-POSTs immediately"
 
 
 def test_post_evaluate_with_retry_slow_429_spends_the_budget(
@@ -1117,7 +1120,7 @@ def test_post_evaluate_with_retry_fast_5xx_still_exhausts_the_budget(
 
     assert resp is None
     assert error is not None and "retry budget exhausted" in error
-    assert 2 <= len(posts) <= 8, "retried within the budget, then gave up"
+    assert 170.0 <= clock["t"] <= 180.0, "retried within the budget, then gave up"
 
 
 def test_post_evaluate_with_retry_reauths_on_403_invalid_token(
@@ -1378,3 +1381,103 @@ def test_documented_tool_response_takes_precedence() -> None:
     )
     assert result is not None
     assert result["event"]["data"]["result"] == "actual result"
+
+
+@pytest.mark.parametrize("failure", ["drop", "503"])
+@pytest.mark.parametrize(
+    ("hook_kind", "scenario"),
+    [
+        ("policy", "short"),
+        ("policy", "exhausted"),
+        ("permission", "long"),
+        ("policy", "held"),
+        ("permission", "held"),
+    ],
+)
+def test_hook_outage_grid(
+    monkeypatch: pytest.MonkeyPatch, failure: str, hook_kind: str, scenario: str
+) -> None:
+    # Real HTTP faults guard retry timing and stable decisions that isolated client stubs miss.
+    from omnigent.harnesses.claude_native import hook as permission_hook
+
+    now = 0.0
+    attempts: list[tuple[float, dict[str, object]]] = []
+    held_ended_at: float | None = None
+    recovery_at = {"short": 60.0, "exhausted": 200.0, "long": 1800.0, "held": 120.0}[scenario]
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    monkeypatch.setattr(native_policy_hook, "time", clock)
+    monkeypatch.setattr(permission_hook, "time", clock)
+    verdict = (
+        {"result": "POLICY_ACTION_DENY"}
+        if hook_kind == "policy"
+        else {
+            "hookSpecificOutput": {
+                "hookEventName": "PermissionRequest",
+                "decision": {"behavior": "deny"},
+            }
+        }
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            nonlocal now, held_ended_at, recovery_at
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            attempts.append((now, body))
+            if scenario == "held" and held_ended_at is None:
+                # A healthy hold outlives the policy outage budget before the proxy cuts it.
+                now += 300.0
+                held_ended_at = now
+                recovery_at += now
+                failed = True
+            else:
+                failed = now < recovery_at
+            if failed and failure == "drop":
+                self.connection.shutdown(socket.SHUT_RDWR)
+                self.connection.close()
+                return
+            encoded = json.dumps(verdict).encode() if not failed else b"unavailable"
+            self.send_response(503 if failed else 200)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/hook"
+        if hook_kind == "policy":
+            response, error = post_evaluate_with_retry(url, {}, {"event": {}}, 86400.0, "policy")
+        else:
+            response = permission_hook._post_hook_with_reattach(
+                url, {}, {"hook_event_name": "PermissionRequest"}, "permission"
+            )
+            error = None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    if scenario == "exhausted":
+        assert response is None
+        assert error and "retry budget exhausted" in error
+        assert 170.0 <= now <= 180.0
+        output = fail_ask_hook_output("PreToolUse", error)
+        assert output is not None
+        assert output["hookSpecificOutput"]["permissionDecision"] == "ask"
+    else:
+        assert response is not None, "the hook lost the server's decision during the outage"
+        assert response.json() == verdict
+        assert error is None
+        assert now >= recovery_at
+    assert len({body["_omnigent_elicitation_id"] for _, body in attempts}) == 1
+    if scenario == "held":
+        assert attempts[1][0] == held_ended_at, "a healthy hold must reattach without a backoff"

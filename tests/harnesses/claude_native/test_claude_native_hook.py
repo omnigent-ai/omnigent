@@ -1574,8 +1574,8 @@ def _assert_chat_fallback(stdout: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "delivered"),
-    [("AskUserQuestion", True), ("Bash", False)],
+    "tool_name",
+    ["AskUserQuestion", "Bash"],
     ids=["question", "approval"],
 )
 def test_permission_request_hook_question_answer_survives_a_server_outage(
@@ -1583,20 +1583,18 @@ def test_permission_request_hook_question_answer_survives_a_server_outage(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tool_name: str,
-    delivered: bool,
 ) -> None:
     """
     An answer submitted while the server returns 503s for ~150s reaches Claude.
 
     The web form shows "Submitted" once the server stores the answer for the
-    lost poll, so the hook must keep re-POSTing until it can claim it. Other
-    prompts still give up after the hard-failure cap.
+    lost poll, so both questions and approvals keep retrying until recovery.
     """
     floor = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S
-    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    cap = 40
     held = floor + 290.0
-    # Nine 503s span about 150 s; other prompts get one more than their cap.
-    failures = 9 if delivered else cap + 1
+    # Nine 503s span about 150 seconds; approvals also survive longer outages.
+    failures = 9 if tool_name == "AskUserQuestion" else cap + 1
     script = [("severed", held)] + [("5xx", 0.0)] * failures + [("ok", 0.0)]
 
     client = _run_scripted_permission_hook(
@@ -1604,14 +1602,10 @@ def test_permission_request_hook_question_answer_survives_a_server_outage(
     )
 
     stdout = capsys.readouterr().out
-    if delivered:
-        assert stdout, "the submitted answer never reached Claude"
-        assert json.loads(stdout) == {"ok": True}
-        assert len(client.calls) == failures + 2
-        assert client.calls[-1] - held >= 150.0
-    else:
-        assert stdout == ""
-        assert len(client.calls) == cap + 1, "other prompts keep the hard-failure cap"
+    assert stdout, "the submitted answer never reached Claude"
+    assert json.loads(stdout) == {"ok": True}
+    assert len(client.calls) == failures + 2
+    assert client.calls[-1] - held >= 150.0
 
 
 @pytest.mark.parametrize("failure", ["5xx", "connect"])
@@ -1625,49 +1619,41 @@ def test_permission_request_hook_never_approves_a_prompt_the_server_never_took(
     A tool approval raised while the server fails ends with no decision.
 
     The hook must not fail open: once it stops retrying, Claude Code keeps its
-    own prompt rather than running the tool, and it stops at the cap.
+    own prompt rather than running the tool when the request deadline ends.
     """
-    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
-    script = [(failure, 0.0)] * cap + [("ok", 0.0)]
+    script = [(failure, 0.0)]
 
     client = _run_scripted_permission_hook(tmp_path, monkeypatch, tool_name="Bash", script=script)
 
     assert capsys.readouterr().out == "", "a prompt the server never took must not get a verdict"
-    assert len(client.calls) == cap
+    assert client.clock["t"] == pytest.approx(
+        claude_native_hook._PERMISSION_TIMEOUT_S - claude_native_hook._PERMISSION_DEADLINE_MARGIN_S
+    )
 
 
-@pytest.mark.parametrize(
-    ("last_retry", "max_retries"),
-    [("5xx", None), ("5xx", 20), ("ok", None)],
-    ids=["outage-continues", "outage-continues-raised-cap", "answer-claimed"],
-)
+@pytest.mark.parametrize("last_retry", ["5xx", "ok"], ids=["outage-continues", "answer-claimed"])
 def test_permission_request_hook_moves_a_question_to_chat_after_its_answer_window(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     last_retry: str,
-    max_retries: int | None,
 ) -> None:
     """
     An outage that outlasts the server's stored answer moves the question to chat.
 
     The last re-POST still lands before the server drops an answer submitted
     when the poll was lost and can claim it; after that the hook denies instead
-    of exiting silently, even when operators raise the retry cap.
+    of exiting silently.
     """
-    if max_retries is not None:
-        monkeypatch.setattr(
-            claude_native_hook, "_PERMISSION_MAX_CONSECUTIVE_FAILURES", max_retries
-        )
     held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 290.0
     window_s = PRE_RESOLVED_ELICITATION_TTL_S - claude_native_hook._QUESTION_ANSWER_WINDOW_MARGIN_S
-    # Retries back off 1, 2, 4 ... capped at 30 s; the last one lands as the window closes.
+    # A healthy sever retries immediately; later failures back off to the window boundary.
     retries_in_window, since_loss, backoff = 0, 0.0, 1.0
     while since_loss < window_s:
         since_loss = min(since_loss + backoff, window_s)
         backoff = min(backoff * 2, claude_native_hook._PERMISSION_RETRY_MAX_BACKOFF_S)
         retries_in_window += 1
-    script = [("severed", held)] + [("5xx", 0.0)] * (retries_in_window - 1) + [(last_retry, 0.0)]
+    script = [("severed", held)] + [("5xx", 0.0)] * retries_in_window + [(last_retry, 0.0)]
 
     client = _run_scripted_permission_hook(
         tmp_path, monkeypatch, tool_name="AskUserQuestion", script=script
@@ -1678,7 +1664,7 @@ def test_permission_request_hook_moves_a_question_to_chat_after_its_answer_windo
         assert json.loads(stdout) == {"ok": True}
     else:
         _assert_chat_fallback(stdout)
-    assert len(client.calls) == 1 + retries_in_window
+    assert len(client.calls) == 2 + retries_in_window
     last_retry_after_loss = client.calls[-1] - held
     assert last_retry_after_loss < PRE_RESOLVED_ELICITATION_TTL_S
     assert last_retry_after_loss == pytest.approx(
@@ -2838,19 +2824,6 @@ def test_policy_hook_fast_exit_finalizes_in_interpreter_order() -> None:
     assert result.stdout.splitlines() == ["non-daemon thread finished", "exit handler ran"]
 
 
-# ── #1782: bound the reattach spin-loop ────────────────────────────────────
-#
-# Before the fix, ``_post_hook_with_reattach`` re-POSTed on every 5xx/transport
-# failure until a one-day wall-clock deadline. Against a persistently down
-# server that meant re-driving the turn (and respawning harness/tool
-# subprocesses) every <=30s for 24h — the spin half of the zombie pileup. The
-# fix bounds CONSECUTIVE HARD failures (server down/sick), classified by
-# EXCEPTION KIND + held time, while leaving a proxy-severed HELD poll (a slow
-# human waiting) untouched. The Polly review flagged that a pure wall-clock
-# threshold couldn't tell a 60s proxy-severed parked poll from a 60s connect
-# failure — hence the kind-based classification exercised below.
-
-
 def _scripted_client(
     *,
     script: list[tuple[str, float]],
@@ -2935,144 +2908,6 @@ def _scripted_client(
     return _ScriptedClient
 
 
-def test_reattach_bounds_consecutive_hard_failures(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A down server no longer re-POSTs for a day (#1782 spin-loop).
-
-    Every attempt is an unreachable-server ``ConnectError``, so the loop must
-    give up after ``_PERMISSION_MAX_CONSECUTIVE_FAILURES`` attempts and return
-    ``None`` (caller fails-ask) — not spin until the day-long budget.
-    """
-    client = _scripted_client(script=[("connect", 0.0)], monkeypatch=monkeypatch)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
-
-    resp = claude_native_hook._post_hook_with_reattach(
-        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
-        headers={},
-        payload={"hook_event_name": "PreToolUse"},
-        hook_label="permission",
-    )
-
-    assert resp is None
-    assert len(client.calls) == claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES, (
-        "reattach must stop after the consecutive-hard-failure cap, not spin"
-    )
-
-
-@pytest.mark.parametrize("answer_window_s", [None, 270.0], ids=["approval", "question"])
-def test_reattach_5xx_counts_as_hard_failure(
-    monkeypatch: pytest.MonkeyPatch, answer_window_s: float | None
-) -> None:
-    """A server stuck returning 5xx is a hard failure and is bounded (#1782).
-
-    A sick server that keeps 500-ing is the spin just as much as an
-    unreachable one, so it must hit the same cap. A question gets no answer
-    window before a held poll, since the server holds no answer for it yet.
-    """
-    client = _scripted_client(script=[("5xx", 0.0)], monkeypatch=monkeypatch)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
-
-    resp = claude_native_hook._post_hook_with_reattach(
-        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
-        headers={},
-        payload={"hook_event_name": "PreToolUse"},
-        hook_label="permission",
-        answer_window_s=answer_window_s,
-    )
-
-    assert resp is None
-    assert len(client.calls) == claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
-
-
-def test_reattach_rides_out_a_brief_5xx_outage(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A prompt raised during an 11-minute run of 502s reaches Omnigent once it recovers.
-
-    Giving up sooner leaves only Claude's terminal prompt, which a web-driven
-    session never shows, so the session stays stuck after the server is back.
-    """
-    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
-    client = _scripted_client(
-        script=[("5xx", 0.0)] * (cap - 1) + [("ok", 0.0)],
-        monkeypatch=monkeypatch,
-        sleep_advances_clock=True,
-    )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
-
-    resp = claude_native_hook._post_hook_with_reattach(
-        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
-        headers={},
-        payload={"hook_event_name": "PermissionRequest"},
-        hook_label="permission",
-    )
-
-    assert resp is not None and resp.status_code == 200
-    assert client.calls[-1] >= 11 * 60, "the last retry must land after an 11-minute outage"
-
-
-def test_reattach_5xx_retries_stay_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A server that never recovers still ends the retries within 20 minutes."""
-    client = _scripted_client(
-        script=[("5xx", 0.0)], monkeypatch=monkeypatch, sleep_advances_clock=True
-    )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
-
-    resp = claude_native_hook._post_hook_with_reattach(
-        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
-        headers={},
-        payload={"hook_event_name": "PermissionRequest"},
-        hook_label="permission",
-    )
-
-    assert resp is None
-    assert client.clock["t"] <= 20 * 60
-
-
-def test_reattach_cap_is_env_overridable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``OMNIGENT_HOOK_MAX_RETRIES`` tunes the hard-failure cap.
-
-    Operators fronting a flaky proxy can widen the budget. Re-import the
-    module under the env override so the module-level constant is recomputed.
-    """
-    import importlib
-
-    monkeypatch.setenv("OMNIGENT_HOOK_MAX_RETRIES", "3")
-    reloaded = importlib.reload(claude_native_hook)
-    try:
-        client = _scripted_client(script=[("connect", 0.0)], monkeypatch=monkeypatch)
-        monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
-
-        resp = reloaded._post_hook_with_reattach(
-            url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
-            headers={},
-            payload={"hook_event_name": "PreToolUse"},
-            hook_label="permission",
-        )
-        assert resp is None
-        assert reloaded._PERMISSION_MAX_CONSECUTIVE_FAILURES == 3
-        assert len(client.calls) == 3
-    finally:
-        # Restore the module for other tests (monkeypatch unsets the env var,
-        # but the reloaded constant would persist without this).
-        monkeypatch.delenv("OMNIGENT_HOOK_MAX_RETRIES", raising=False)
-        importlib.reload(claude_native_hook)
-
-
-def test_reattach_bad_env_max_retries_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A non-integer ``OMNIGENT_HOOK_MAX_RETRIES`` must not crash the hook.
-
-    ``int("banana")`` at import time would raise and defeat the terminal
-    fallback; the guarded parse keeps the default instead (#1782 review note).
-    """
-    import importlib
-
-    monkeypatch.setenv("OMNIGENT_HOOK_MAX_RETRIES", "banana")
-    reloaded = importlib.reload(claude_native_hook)
-    try:
-        assert reloaded._PERMISSION_MAX_CONSECUTIVE_FAILURES == 40  # default preserved
-    finally:
-        monkeypatch.delenv("OMNIGENT_HOOK_MAX_RETRIES", raising=False)
-        importlib.reload(claude_native_hook)
-
-
 def test_reattach_proxy_severed_held_poll_never_caps(monkeypatch: pytest.MonkeyPatch) -> None:
     """A proxy severing a HELD poll must never cap a slow human (#1782 review).
 
@@ -3083,7 +2918,7 @@ def test_reattach_proxy_severed_held_poll_never_caps(monkeypatch: pytest.MonkeyP
     the human is never fail-asked. We script far more severs than the cap and
     assert the loop keeps retrying, then a real 2xx (the human answers) returns.
     """
-    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    cap = 40
     held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 50.0  # ~60s proxy idle
     # 3x the cap in held-poll severs, then a success — if severs counted, it
     # would have fail-asked long before reaching the success.
@@ -3138,7 +2973,7 @@ def test_reattach_gateway_5xx_after_held_poll_never_caps(
     unwatched TUI after ``cap`` severs (40 minutes). Held past the floor, a
     5xx must reset the counter exactly like a torn connection does.
     """
-    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    cap = 40
     held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 290.0
     client = _scripted_client(
         script=[("5xx", held)] * (cap * 3) + [("ok", 0.0)],
@@ -3160,7 +2995,7 @@ def test_reattach_gateway_5xx_after_held_poll_never_caps(
 
 
 def test_reattach_held_poll_sever_resets_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    """After a held-poll sever the next re-POST waits only the initial backoff.
+    """After a held-poll sever the next re-POST happens immediately.
 
     The server clears the approval card ``_HARNESS_ELICITATION_REPARK_GRACE_S``
     (30s) after a severed wait unless the same id re-parks first, so a
@@ -3186,8 +3021,8 @@ def test_reattach_held_poll_sever_resets_backoff(monkeypatch: pytest.MonkeyPatch
 
     assert resp is not None and resp.status_code == 200
     initial = claude_native_hook._PERMISSION_RETRY_INITIAL_BACKOFF_S
-    # Three hard failures double the wait; each held-poll sever resets it.
-    assert sleeps == [initial, initial * 2, initial * 4, initial, initial]
+    # Only the three fast failures sleep; healthy held severs retry immediately.
+    assert sleeps == [initial, initial * 2, initial * 4]
 
 
 @pytest.mark.parametrize("answer_window_s", [None, 270.0], ids=["approval", "question"])
@@ -3201,7 +3036,7 @@ def test_reattach_parked_wait_rides_out_a_host_network_outage(
     so web messages stayed buffered until the turn failed. A question's answer
     window doesn't end this wait, since reconnecting re-publishes its card.
     """
-    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    cap = 40
     held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 290.0
     client = _scripted_client(
         script=[("5xx", held)] + [("connect", 30.0)] * (cap * 3) + [("ok", 0.0)],
@@ -3232,7 +3067,7 @@ def test_reattach_question_rides_out_a_network_outage_after_failures_in_its_wind
     host that can no longer reach the server must keep riding out the outage
     like any parked wait, since reconnecting re-publishes the card.
     """
-    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    cap = 40
     held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 290.0
     window_s = PRE_RESOLVED_ELICITATION_TTL_S - claude_native_hook._QUESTION_ANSWER_WINDOW_MARGIN_S
     connects_past_window = int(window_s // 30.0) + cap
@@ -3643,32 +3478,6 @@ def test_reattach_auth_lapse_retry_stops_at_deadline(
     assert max(sleeps) == claude_native_hook._PERMISSION_RETRY_MAX_BACKOFF_S
 
 
-def test_reattach_fast_flapping_connection_is_hard_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An established connection that drops instantly is a flap, not a poll.
-
-    A crash-looping server that accepts then immediately resets the connection
-    raises the same ``RemoteProtocolError`` as a real held-poll sever — but
-    held for ~0s. The held-time floor classifies it as a hard failure so this
-    tight loop is still bounded (it must not masquerade as a parked poll).
-    """
-    client = _scripted_client(script=[("severed", 0.0)], monkeypatch=monkeypatch)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
-
-    resp = claude_native_hook._post_hook_with_reattach(
-        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
-        headers={},
-        payload={"hook_event_name": "PreToolUse"},
-        hook_label="permission",
-    )
-
-    assert resp is None
-    assert len(client.calls) == claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES, (
-        "an instant establish-drop flap must be bounded like any hard failure"
-    )
-
-
 def test_held_poll_floor_is_env_overridable(monkeypatch: pytest.MonkeyPatch) -> None:
     """``OMNIGENT_HOOK_HELD_POLL_FLOOR_S`` tunes the flap-vs-held boundary.
 
@@ -3733,7 +3542,7 @@ def test_reattach_never_resolving_severs_are_bounded_by_deadline(
     assert resp is None, "a never-resolving held-sever spin must fail-ask, not loop forever"
     # It resets the counter every time (never hits the cap of 8), so it ran far
     # more than the cap and stopped only when the ~1-day deadline elapsed.
-    assert len(client.calls) > claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES, (
+    assert len(client.calls) > 40, (
         "held severs must reset the cap; the deadline (not the cap) bounds this path"
     )
     # And it is genuinely bounded by the deadline. In this harness only post()
