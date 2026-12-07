@@ -402,6 +402,7 @@ export interface ServerInfo {
   comment_anchor_metadata?: boolean;
   /** File comments support user and agent reply threads. */
   comment_replies?: boolean;
+  comment_send_cards?: boolean;
   /**
    * True when the server keeps session journals (``/v1/sessions/{id}/journal`` and
    * ``session.journal.appended``), which the Tasks tab shows; absent on older servers (off).
@@ -659,6 +660,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   move_to_managed_sandbox: false,
   comment_anchor_metadata: false,
   comment_replies: false,
+  comment_send_cards: false,
   branding: null,
   picker: UNRESTRICTED_PICKER,
 };
@@ -904,6 +906,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           admin_view: data.admin_view === true,
           comment_anchor_metadata: data.comment_anchor_metadata === true,
           comment_replies: data.comment_replies === true,
+          comment_send_cards: data.comment_send_cards === true,
           filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),
           scheduled_task_projects: data.scheduled_task_projects === true,
           scheduled_task_inbox: data.scheduled_task_inbox === true,

@@ -233,7 +233,11 @@ export function useSendCommentsToAgent(sessionId: string, agentId: string) {
   const gridEnabled = isFeatureEnabled(useServerInfo(), "grid_sessions_display_ui");
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (payload: { comment_ids: string[]; instruction?: string }) => {
+    mutationFn: async (payload: {
+      comment_ids: string[];
+      instruction?: string;
+      mark_addressed?: boolean;
+    }) => {
       const res = await authenticatedFetch(
         `/v1/sessions/${encodeURIComponent(sessionId)}/comments/send`,
         {
@@ -248,12 +252,12 @@ export function useSendCommentsToAgent(sessionId: string, agentId: string) {
         sent_comment_ids: string[];
       };
     },
-    onSuccess: (data) => {
+    onSuccess: async (data) => {
       if (gridEnabled)
-        void useChatStore
+        await useChatStore
           .getState()
           .send(data.formatted_message, agentId, undefined, { pinnedConversationId: sessionId });
-      else void useChatStore.getState().send(data.formatted_message, agentId);
+      else await useChatStore.getState().send(data.formatted_message, agentId);
       void queryClient.invalidateQueries({
         queryKey: ["comments", sessionId],
       });

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { isMacPlatform } from "@/lib/hotkeys";
 import type { Comment } from "@/hooks/useComments";
 import type { CommentReply } from "@/hooks/useCommentReplies";
+import type { ConversationState } from "@/store/chatStore";
 import { CommentThread } from "./CommentThread";
 
 const mocks = vi.hoisted(() => ({
@@ -18,6 +19,11 @@ const mocks = vi.hoisted(() => ({
   loadError: false,
   refetch: vi.fn(),
   deleting: null as string | null,
+  cards: false,
+  turn: { status: "idle", sessionStatus: "idle", activeResponse: null } as Pick<
+    ConversationState,
+    "status" | "sessionStatus" | "activeResponse"
+  >,
 }));
 vi.mock("@/hooks/useCommentReplies", () => ({
   useCommentReplies: (...args: unknown[]) => {
@@ -34,6 +40,13 @@ vi.mock("@/hooks/useCommentReplies", () => ({
 vi.mock("@/hooks/CommentSenderContext", () => ({
   useOptionalCommentSender: () =>
     mocks.sender ? { mutateAsync: mocks.send, isPending: mocks.senderPending } : null,
+}));
+vi.mock("@/lib/CapabilitiesContext", () => ({
+  useServerInfo: () => ({ comment_send_cards: mocks.cards }),
+}));
+vi.mock("@/hooks/useConversationEntryState", () => ({
+  useConversationEntryValue: (_id: string, select: (state: typeof mocks.turn) => unknown) =>
+    select(mocks.turn),
 }));
 vi.mock("@/lib/identity", () => ({ getCurrentAuthorId: () => "viewer@example.com" }));
 const comment = {
@@ -58,6 +71,8 @@ function reply(id: string, author_kind: "user" | "agent", created_by: string | n
   };
 }
 beforeEach(() => {
+  mocks.cards = false;
+  mocks.turn = { status: "idle", sessionStatus: "idle", activeResponse: null };
   mocks.query.mockClear();
   mocks.loadError = false;
   mocks.refetch.mockReset();
@@ -381,4 +396,88 @@ it("recovers a failed reply load with Retry", async () => {
   expect(mocks.refetch).toHaveBeenCalledOnce();
   expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.getByText("Body recovered")).toBeTruthy();
+});
+
+async function askAgent() {
+  const input = screen.getByRole("textbox");
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value: "Explain this" } });
+  fireEvent.click(screen.getByText("Ask agent"));
+  await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+}
+it("keeps Ask agent comments Open only on capable servers", async () => {
+  mocks.cards = true;
+  render(panel());
+  await askAgent();
+  expect(mocks.send).toHaveBeenCalledWith({ comment_ids: ["comment"], mark_addressed: false });
+});
+it.each(["completed", "failed", "cancelled", "incomplete"] as const)(
+  "retains replying across selection and clears when the turn is %s",
+  async (state) => {
+    mocks.turn = {
+      status: "streaming",
+      sessionStatus: "running",
+      activeResponse: { responseId: "turn", state: "streaming", error: null },
+    };
+    const view = render(panel());
+    await askAgent();
+    expect(await screen.findByText("Agent is replying…")).toBeTruthy();
+    view.rerender(panel({ selected: false }));
+    expect(screen.queryByText("Agent is replying…")).toBeNull();
+    view.rerender(panel());
+    expect(screen.getByText("Agent is replying…")).toBeTruthy();
+    mocks.turn.activeResponse = { responseId: "turn", state, error: null };
+    view.rerender(panel());
+    expect(screen.queryByText("Agent is replying…")).toBeNull();
+    view.unmount();
+    render(panel());
+    expect(screen.queryByText("Agent is replying…")).toBeNull();
+  },
+);
+it.each(["summary", "loaded replies"])(
+  "clears replying on a newer agent reply from %s",
+  async (source) => {
+    mocks.turn.status = "streaming";
+    const view = render(panel());
+    await askAgent();
+    await screen.findByText("Agent is replying…");
+    const created_at = Date.now() * 1000 + 1000000;
+    if (source === "summary")
+      view.rerender(
+        panel({
+          comment: {
+            ...comment,
+            last_reply: { author_kind: "agent", created_by: null, created_at },
+          },
+        }),
+      );
+    else {
+      mocks.replies = [...mocks.replies, { ...reply("new", "agent", null), created_at }];
+      view.rerender(panel());
+    }
+    expect(screen.queryByText("Agent is replying…")).toBeNull();
+  },
+);
+it("clears deselected requests on idle and keeps another comment independent", async () => {
+  mocks.turn.status = "streaming";
+  const view = render(panel());
+  await askAgent();
+  await screen.findByText("Agent is replying…");
+  const other = render(panel({ comment: { ...comment, id: "other" } }));
+  expect(screen.getAllByText("Agent is replying…")).toHaveLength(1);
+  other.unmount();
+  view.rerender(panel({ selected: false }));
+  mocks.turn.status = "idle";
+  view.rerender(panel({ selected: false }));
+  mocks.turn.status = "streaming";
+  view.rerender(panel());
+  expect(screen.queryByText("Agent is replying…")).toBeNull();
+});
+it("does not show replying after a failed Ask agent", async () => {
+  mocks.turn.status = "streaming";
+  mocks.send.mockRejectedValue(new Error("Unavailable"));
+  render(panel());
+  await askAgent();
+  await screen.findByRole("alert");
+  expect(screen.queryByText("Agent is replying…")).toBeNull();
 });
