@@ -62,13 +62,23 @@ def _always() -> bool:
 def register(runtime: FactoryRuntime) -> Callable[[], None]:
     """Join the listed callbacks to *runtime*'s session hooks; returns a function that stops them.
 
-    Registers nothing for an event no feature listed a callback for. Usage checks
-    its background gate on each call; each event also passes its scoped gate.
+    Registers nothing for an event no feature listed a callback for. Turn-end
+    capture skips reads when no listed callback is eligible. Usage checks its
+    background gate on each call; each event also passes its scoped gate.
     """
     stops = [runtime.register_working_state_guidance(partial(working_state_guidance, runtime))]
     turn_callbacks = list(TURN_END)
     if turn_callbacks:
-        stops.append(runtime.on_turn_end(_dispatcher(runtime, turn_callbacks), enabled=_always))
+        stops.append(
+            runtime.on_turn_end(
+                _dispatcher(runtime, turn_callbacks),
+                enabled=_always,
+                eligible=lambda: any(
+                    callback is not record_turn_end or runtime.background_enabled()
+                    for callback in turn_callbacks
+                ),
+            )
+        )
     if COST_DELTA:
         stops.append(runtime.on_cost_delta(_dispatcher(runtime, COST_DELTA), enabled=_always))
 

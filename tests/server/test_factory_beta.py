@@ -359,9 +359,14 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
     with account_authority_scope(owner, None):
         with recorded_statements(engines=[sa.Engine]) as statements:
             usage.record_turn_end(runtime, event)
+            # Output-free terminals capture on the request path, before callback delivery.
+            await session_hooks.notify_stored_turn_end(
+                session_id, "completed", conversations, owner_id=owner
+            )
+            session_hooks.notify_turn_end(conversation, owner, "completed")
+            runtime.stored_turn_end(conversation, owner, "completed", conversations)
+            assert session_hooks.flush_session_hooks()
         assert statements == []
-        session_hooks.notify_turn_end(conversation, owner, "completed")
-        assert session_hooks.flush_session_hooks()
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended", 0) == 0
 
     if not pilot:
@@ -369,7 +374,9 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
     app.state.factory_background_gate = True
     for _ in range(2):
         with account_authority_scope(owner, None):
-            session_hooks.notify_turn_end(conversation, owner, "completed")
+            await session_hooks.notify_stored_turn_end(
+                session_id, "completed", conversations, owner_id=owner
+            )
         assert session_hooks.flush_session_hooks()
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended") == 1
 
@@ -378,6 +385,10 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
     with account_authority_scope(owner, None):
         with recorded_statements(engines=[sa.Engine]) as statements:
             usage.record_turn_end(runtime, event)
+            await session_hooks.notify_stored_turn_end(
+                session_id, "completed", conversations, owner_id=owner
+            )
+            assert session_hooks.flush_session_hooks()
         assert statements == []
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended") == 1
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
