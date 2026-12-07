@@ -20,6 +20,8 @@ import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { saveScrollTop } from "@/shell/useScrollRestore";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
+import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
+import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import {
   ProjectHomeHeaderActions,
   useProjectBoardSearchStore,
@@ -383,6 +385,8 @@ afterEach(() => {
   useProjectBoardSearchStore.setState({ query: "" });
   // Ticket drafts outlive a render, so each test starts without another's.
   sessionStorage.clear();
+  localStorage.clear();
+  resetSharedWidthStoreForTesting();
 });
 
 describe("Expanded Factory ticket", () => {
@@ -622,6 +626,7 @@ describe("Expanded Factory ticket", () => {
   });
 
   it("preserves description and comment drafts and keeps property errors in the main column", async () => {
+    vi.stubGlobal("omnigentDesktop", { kind: "electron" });
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900);
     const pullRequestsPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/pull-requests`;
     serve({
@@ -660,12 +665,28 @@ describe("Expanded Factory ticket", () => {
       pullRequestUrl.setSelectionRange(8, 26);
     });
     const board = screen.getByTestId("factory-ticket-board");
+    const aside = screen.getByRole("complementary", { name: "Ticket" });
+    const separator = screen.getByRole("separator", { name: "Resize ticket panel" });
+    const initialWidth = Number(separator.getAttribute("aria-valuenow"));
+    description.focus();
+    fireEvent.keyDown(separator, { key: "ArrowLeft" });
+    expect(separator).toHaveAttribute("aria-valuenow", String(initialWidth + 20));
+    expect(aside).toHaveStyle({ width: `${initialWidth + 20}px` });
+    expect(description).toHaveFocus();
+    expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(initialWidth + 20);
+    board.scrollLeft = 123;
+    act(() => {
+      pullRequestUrl.focus();
+      pullRequestUrl.setSelectionRange(8, 26);
+    });
     fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
     expect(within(panel).getByRole("textbox", { name: "Pull request URL" })).toBe(pullRequestUrl);
     expect(pullRequestUrl).toHaveValue("https://github.com/example/repo/pull/7");
     expect(pullRequestUrl).toHaveFocus();
     expect(pullRequestUrl).toHaveProperty("selectionStart", 8);
     expect(pullRequestUrl).toHaveProperty("selectionEnd", 26);
+    expect(screen.queryByRole("separator", { name: "Resize ticket panel" })).toBeNull();
+    expect(aside.style.width).toBe("");
     const properties = within(panel).getByRole("complementary", { name: "Ticket properties" });
     expect(within(properties).getByText("Requested by")).toBeInTheDocument();
     expect(within(properties).queryByText("Owner")).toBeNull();
@@ -689,6 +710,8 @@ describe("Expanded Factory ticket", () => {
     expect(pullRequestUrl).toHaveFocus();
     expect(pullRequestUrl).toHaveProperty("selectionStart", 8);
     expect(pullRequestUrl).toHaveProperty("selectionEnd", 26);
+    expect(board.scrollLeft).toBe(123);
+    expect(aside).toHaveStyle({ width: `${initialWidth + 20}px` });
     expect(within(panel).getByRole("textbox", { name: "Description" })).toBe(description);
     expect(description).toHaveValue("Unsaved description");
     expect(within(panel).getByRole("textbox", { name: "Title" })).toBe(title);
