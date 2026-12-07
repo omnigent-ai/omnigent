@@ -24,7 +24,16 @@ export function ticketMediaMarkdown(filename: string, url: string): string {
   return `![${alt}](${url})`;
 }
 export function appendTicketMedia(text: string, markdown: string): string {
-  return text ? `${text}\n\n${markdown}` : markdown;
+  const joined = text ? `${text}\n\n${markdown}` : markdown;
+  const project = /\/v1\/projects\/([0-9a-f]{32})\/files\//.exec(markdown)?.[1];
+  if (!project || !text) return joined;
+  const documents = ticketMediaDocuments(text, project);
+  if (documents.length === 2) return text + "\n\n" + markdown;
+  const expected = parsedMediaReferences(markdown, project);
+  const actual = parsedMediaReferences(joined, project).filter(
+    (ref) => ref.start >= text.length + 2,
+  );
+  return expected.length === actual.length ? joined : text + MEDIA_BOUNDARY + markdown;
 }
 
 interface MarkdownNode {
@@ -43,7 +52,7 @@ export interface TicketMediaReference {
 const parser = unified().use(remarkParse);
 
 /** Only this project's Factory file images become authenticated previews. Code stays code. */
-export function ticketMediaReferences(text: string, projectId: string): TicketMediaReference[] {
+function parsedMediaReferences(text: string, projectId: string): TicketMediaReference[] {
   const found: TicketMediaReference[] = [];
   const visit = (node: MarkdownNode) => {
     if (node.type === "image" && node.url) {
@@ -61,9 +70,39 @@ export function ticketMediaReferences(text: string, projectId: string): TicketMe
   return found;
 }
 
+// A separate Markdown boundary keeps unfinished prose from consuming owned attachments.
+const MEDIA_BOUNDARY = "\n\n<!-- factory:ticket-media -->\n\n";
+
+export function ticketMediaDocuments(text: string, projectId: string): string[] {
+  const boundary = text.lastIndexOf(MEDIA_BOUNDARY);
+  if (boundary < 0) return [text];
+  const media = text.slice(boundary + MEDIA_BOUNDARY.length);
+  const refs = parsedMediaReferences(media, projectId);
+  let end = 0;
+  for (const ref of refs) {
+    if (media.slice(end, ref.start).trim()) return [text];
+    end = ref.end;
+  }
+  return refs.length && !media.slice(end).trim() ? [text.slice(0, boundary), media] : [text];
+}
+
+export function ticketMediaReferences(text: string, projectId: string): TicketMediaReference[] {
+  const documents = ticketMediaDocuments(text, projectId);
+  const first = parsedMediaReferences(documents[0], projectId);
+  if (documents.length === 1) return first;
+  const offset = documents[0].length + MEDIA_BOUNDARY.length;
+  return first.concat(
+    parsedMediaReferences(documents[1], projectId).map((ref) => ({
+      ...ref,
+      start: ref.start + offset,
+      end: ref.end + offset,
+    })),
+  );
+}
+
 /** Hide only a trailing attachment group; existing inline Markdown stays in place. */
 function trailingMediaStart(text: string, projectId: string): number | null {
-  const references = ticketMediaReferences(text, projectId);
+  const references = parsedMediaReferences(text, projectId);
   let index = references.length - 1;
   if (index < 0 || references[index].end !== text.length) return null;
   while (index > 0) {
@@ -77,12 +116,22 @@ function trailingMediaStart(text: string, projectId: string): number | null {
 
 /** Remove exactly the attachment separator, preserving every character of typed prose. */
 export function ticketMediaEditorText(text: string, projectId: string): string {
+  const documents = ticketMediaDocuments(text, projectId);
+  if (documents.length === 2) return documents[0];
   const start = trailingMediaStart(text, projectId);
   return start === null ? text : text.slice(0, Math.max(0, start - 2));
 }
 export function replaceTicketMediaText(current: string, prose: string, projectId: string): string {
+  const documents = ticketMediaDocuments(current, projectId);
   const start = trailingMediaStart(current, projectId);
-  return start === null ? prose : appendTicketMedia(prose, current.slice(start));
+  const media =
+    documents.length === 2 ? documents[1] : start === null ? null : current.slice(start);
+  if (media === null) return prose;
+  const joined = appendTicketMedia(prose, media);
+  const offset = prose ? prose.length + 2 : 0;
+  const expected = parsedMediaReferences(media, projectId);
+  const actual = parsedMediaReferences(joined, projectId).filter((ref) => ref.start >= offset);
+  return expected.length === actual.length ? joined : prose + MEDIA_BOUNDARY + media;
 }
 
 export function removeTicketMedia(
@@ -96,7 +145,13 @@ export function removeTicketMedia(
   ];
   if (!reference) return text;
   let { start, end } = reference;
-  if (start >= 2 && text.slice(start - 2, start) === "\n\n") start -= 2;
+  const standalone = end === text.length || text.slice(end, end + 2) === "\n\n";
+  if (standalone && start >= 2 && text.slice(start - 2, start) === "\n\n") start -= 2;
   else if (start === 0 && text.slice(end, end + 2) === "\n\n") end += 2;
-  return text.slice(0, start) + text.slice(end);
+  const result = text.slice(0, start) + text.slice(end);
+  const documents = ticketMediaDocuments(text, projectId);
+  return documents.length === 2 &&
+    result.slice(documents[0].length).trim() === MEDIA_BOUNDARY.trim()
+    ? documents[0]
+    : result;
 }

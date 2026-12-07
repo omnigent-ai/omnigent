@@ -8,6 +8,7 @@ import {
   ticketMediaEditorText,
   replaceTicketMediaText,
   removeTicketMedia,
+  ticketMediaDocuments,
 } from "./factoryTicketMediaFormat";
 
 const project = "a".repeat(32),
@@ -58,6 +59,27 @@ describe("Factory ticket media", () => {
       const changed = replaceTicketMediaText(attached, prose + "more ", project);
       expect(ticketMediaEditorText(changed, project)).toBe(prose + "more ");
     }
+    for (const prose of ["```", "```ts\nconst value = 1;", "~~~md\nwork in progress"]) {
+      expect(ticketMediaEditorText(appendTicketMedia(prose, markdown), project)).toBe(prose);
+      const unfinished = replaceTicketMediaText(text, prose, project);
+      expect(ticketMediaEditorText(unfinished, project)).toBe(prose);
+      expect(ticketMediaReferences(unfinished, project).map((ref) => ref.alt)).toEqual([
+        "shot 1  .png",
+      ]);
+      expect(ticketMediaDocuments(unfinished, project)).toEqual([prose, markdown]);
+      const another = appendTicketMedia(unfinished, markdown);
+      expect(ticketMediaEditorText(another, project)).toBe(prose);
+      expect(ticketMediaReferences(another, project)).toHaveLength(2);
+      expect(removeTicketMedia(unfinished, project, fileId, 0)).toBe(prose);
+      const completed = prose + "\n" + (prose.startsWith("~") ? "~~~" : "```");
+      const finished = replaceTicketMediaText(unfinished, completed, project);
+      expect(finished).toBe(appendTicketMedia(completed, markdown));
+      expect(ticketMediaEditorText(finished, project)).toBe(completed);
+      expect(ticketMediaReferences(finished, project)).toHaveLength(1);
+    }
+    expect(
+      removeTicketMedia(`First paragraph.\n\n${markdown} Second paragraph.`, project, fileId, 0),
+    ).toBe("First paragraph.\n\n Second paragraph.");
     const inline = `See ${markdown} here.\n\nAfterward.`;
     expect(ticketMediaEditorText(inline, project)).toBe(inline);
     expect(replaceTicketMediaText(inline, inline + " ", project)).toBe(inline + " ");

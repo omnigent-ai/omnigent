@@ -23,6 +23,7 @@ import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerConte
 import { citedFilePosition } from "@/shell/filePositionState";
 
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
+import { ticketMediaDocuments } from "./factoryTicketMediaFormat";
 
 const NEVER_CHANGED = () => false;
 /** Text longer than either bound folds to an excerpt behind "Show more". */
@@ -101,13 +102,18 @@ export function TicketMarkdown({
   return (
     <TicketMediaProjectContext.Provider value={projectId}>
       <TicketFileLinks sessionId={sessionId}>
-        <ProseMarkdown
-          className={cn("text-sm wrap-anywhere", className)}
-          components={projectId ? TICKET_MEDIA_COMPONENTS : undefined}
-          allowWorkspaceImages={Boolean(projectId)}
-        >
-          {children}
-        </ProseMarkdown>
+        {(projectId ? ticketMediaDocuments(children, projectId) : [children]).map(
+          (document, index) => (
+            <ProseMarkdown
+              key={index === 0 ? "prose" : "attachments"}
+              className={cn("text-sm wrap-anywhere", className)}
+              components={projectId ? TICKET_MEDIA_COMPONENTS : undefined}
+              allowWorkspaceImages={Boolean(projectId)}
+            >
+              {document}
+            </ProseMarkdown>
+          ),
+        )}
       </TicketFileLinks>
     </TicketMediaProjectContext.Provider>
   );
