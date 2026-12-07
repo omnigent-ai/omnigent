@@ -1406,6 +1406,100 @@ def test_read_transcript_items_since_unwraps_pasted_content_in_list_blocks(
     }
 
 
+@pytest.mark.parametrize(
+    ("text", "expected_text"),
+    [
+        ("[Image #7] [Image #8]look at this", "look at this"),
+        ("[Image #7] [Image #8]", ""),
+        ("[Image #7] [Image #8] [Image #9]typed", "[Image #9]typed"),
+        ("Look at [Image #7]", "Look at [Image #7]"),
+    ],
+)
+def test_image_echo_removes_only_native_leading_markers(
+    text: str, expected_text: str, tmp_path: Path
+) -> None:
+    image = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+    }
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "image-echo",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": text}, image, image],
+                },
+            }
+        )
+        + "\n"
+    )
+    _, _, items = read_transcript_items_since(transcript, 0, agent_name="claude-native-ui")
+    assert len(items) == 1
+    content = items[0].data["content"]
+    assert sum(block["type"] == "input_image" for block in content) == 2
+    assert [block["text"] for block in content if block["type"] == "input_text"] == (
+        [expected_text] if expected_text else []
+    )
+
+
+@pytest.mark.parametrize("with_text", [False, True])
+@pytest.mark.parametrize(
+    ("source", "expected_image"),
+    [
+        (
+            {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+        ),
+        (None, None),
+        ({"type": "url", "url": "https://example.test/image.png"}, None),
+        ({"type": "base64", "media_type": "text/plain", "data": "AAAA"}, None),
+        ({"type": "base64", "media_type": "image/png", "data": ""}, None),
+        ({"type": "base64", "media_type": "image/png", "data": 3}, None),
+    ],
+)
+def test_read_transcript_items_since_preserves_user_images(
+    tmp_path: Path, with_text: bool, source: object, expected_image: dict[str, str] | None
+) -> None:
+    content: list[dict[str, object]] = []
+    expected_content: list[dict[str, str]] = []
+    if with_text:
+        content.append({"type": "text", "text": "Before [Image #1]"})
+        expected_content.append({"type": "input_text", "text": "Before [Image #1]"})
+    content.append({"type": "image", "source": source})
+    if expected_image is not None:
+        expected_content.append(expected_image)
+    if with_text:
+        content.append({"type": "text", "text": "After"})
+        expected_content.append({"type": "input_text", "text": "After"})
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        json.dumps(
+            {"type": "user", "uuid": "user-image", "message": {"role": "user", "content": content}}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    _, current_response_id, items = read_transcript_items_since(
+        transcript_path,
+        0,
+        agent_name="claude-native-ui",
+        current_response_id="previous-response",
+    )
+
+    if expected_content:
+        assert len(items) == 1
+        assert items[0].item_type == "message"
+        assert items[0].data == {"role": "user", "content": expected_content}
+        assert current_response_id is None
+    else:
+        assert items == []
+        assert current_response_id == "previous-response"
+
+
 def test_read_transcript_items_since_strips_inline_image_data(tmp_path: Path) -> None:
     """
     Reading an image file must not replay its base64 data as prompt text.
@@ -6132,6 +6226,65 @@ def test_inject_user_message_pastes_content_then_submits(
         "Enter",
     ]
     assert not list(bridge_dir.glob("paste_*.bin"))
+
+
+@pytest.mark.parametrize("text", ["Inspect both", ""])
+@pytest.mark.parametrize("attached_count", [1, 2])
+def test_image_input_uses_shared_paste_after_clear_before_text_and_enter(
+    text: str, attached_count: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.inner import terminal_paste
+
+    calls: list[object] = []
+    pane = {"text": _composer_pane()}
+    paths = ("/cache/one.png", "/cache/two.png")
+    monkeypatch.setattr(bridge, "has_pending_user_prompt", lambda _: False)
+    monkeypatch.setattr(bridge, "_clear_composer", lambda *a, **k: calls.append("clear"))
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *a: pane["text"])
+    monkeypatch.setattr(bridge, "_verify_submit_accepted", lambda *a, **k: True)
+    monkeypatch.setattr(bridge, "_run_tmux", lambda *a, **k: calls.append(a[-1]))
+    monkeypatch.setattr(bridge.time, "sleep", lambda _: None)
+    monkeypatch.setattr(bridge, "_PASTE_COMMIT_TIMEOUT_S", 0.01)
+
+    def paste_images(socket_path: str, target: str, images: tuple[str, ...]) -> None:
+        assert (socket_path, target) == ("/tmp/tmux.sock", "main")
+        calls.append(tuple(images))
+        pane["text"] = _composer_pane(
+            " ".join(f"[Image #{index + 1}]" for index in range(attached_count))
+        )
+
+    def paste_text(*args: object, **kwargs: object) -> tuple[bool, str, int, int, float]:
+        calls.append(kwargs["payload"])
+        return True, _composer_pane(text), 1, 0, 0.0
+
+    monkeypatch.setattr(terminal_paste, "paste_image_paths", paste_images)
+    monkeypatch.setattr(bridge, "_paste_and_await_draft", paste_text)
+    with (
+        pytest.raises(bridge.ClaudeMessageNotAccepted, match="did not attach")
+        if attached_count < len(paths)
+        else nullcontext()
+    ):
+        bridge._paste_and_submit(
+            tmp_path,
+            "/tmp/tmux.sock",
+            "main",
+            text=text,
+            needle=text or "[Image #",
+            image_paths=paths,
+        )
+    assert calls == (
+        ["clear", paths]
+        if attached_count < len(paths)
+        else [
+            "clear",
+            paths,
+            *([text.encode()] if text else []),
+            "Enter",
+        ]
+    )
 
 
 @pytest.mark.parametrize("failure_phase", ["write", "close"])

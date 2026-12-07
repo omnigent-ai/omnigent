@@ -45,6 +45,7 @@ from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
+from omnigent.native.image_content import IMAGE_REFERENCE_HEADER, image_file_id
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
@@ -2401,6 +2402,11 @@ def register_resources_routes(
             file.content_type,
             file.filename,
         )
+        reuse_image = (
+            not initial_input
+            and request.headers.get(IMAGE_REFERENCE_HEADER) == "1"
+            and content_type.startswith("image/")
+        )
         # Listed extensions are checked by name first so a misleading MIME cannot
         # skip the harness requirement or the quotas for files that need local tools.
         policy = _filesystem_attachment_policy(request.app.state)
@@ -2425,7 +2431,7 @@ def register_resources_routes(
         # all spend the same remaining allowance.
         attachment_lock = (
             _attachment_upload_lock(session_id)
-            if filesystem_required
+            if filesystem_required or reuse_image
             else contextlib.nullcontext()
         )
         async with attachment_lock:
@@ -2497,13 +2503,20 @@ def register_resources_routes(
                 source_metadata = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
 
             def _write_upload(files: FileStore, blobs: ArtifactStore) -> StoredFile:
+                shared_blob = image_file_id(session_id, content) if reuse_image else None
+                if shared_blob is not None and not blobs.exists(shared_blob):
+                    # A published reference must already have readable image bytes.
+                    blobs.put(shared_blob, content)
                 stored = files.create(
                     session_id=session_id,
                     filename=filename,
                     bytes=len(content),
                     content_type=content_type,
                     source_metadata=source_metadata,
+                    blob_key=shared_blob,
                 )
+                if shared_blob is not None:
+                    return stored
                 try:
                     blobs.put(stored.id, content)
                 except Exception as exc:
@@ -2558,6 +2571,26 @@ def register_resources_routes(
 
     if register_initial_file_upload is not None:
         register_initial_file_upload(_upload_initial_file)
+
+    @router.post(
+        "/sessions/{session_id}/resources/files/{file_id}/reference",
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def reference_session_image(
+        request: Request, session_id: str, file_id: str
+    ) -> dict[str, Any]:
+        await _validate_session(session_id, request, LEVEL_EDIT)
+        if file_store is None:
+            raise HTTPException(status_code=501, detail="file store not configured")
+        if re.fullmatch(r"[0-9a-f]{32}", file_id) is None:
+            raise HTTPException(status_code=400, detail="Invalid image reference")
+        uploaded = await asyncio.to_thread(file_store.get, file_id, session_id=session_id)
+        blob_key = uploaded.blob_key or uploaded.id if uploaded is not None else file_id
+        stored = await asyncio.to_thread(file_store.reference_image, session_id, blob_key)
+        if stored is None:
+            raise HTTPException(status_code=404, detail="Image not found")
+        return _stored_file_to_resource(session_id, stored)
 
     @router.get(
         "/sessions/{session_id}/resources/files/{file_id}",

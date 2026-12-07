@@ -62,6 +62,42 @@ def test_create_with_caller_chosen_id(file_store: SqlAlchemyFileStore) -> None:
     assert fetched.filename == "copy.png"
 
 
+def test_image_reference_reuses_bytes_and_survives_upload_cleanup(
+    file_store: SqlAlchemyFileStore,
+) -> None:
+    blob_key = "5b2f8f0f36cd08e10b2f3a89ab6a41d7"
+    uploaded = file_store.create(
+        filename="image.png",
+        bytes=32,
+        content_type="image/png",
+        session_id=_SID,
+        blob_key=blob_key,
+    )
+
+    referenced = file_store.reference_image(_SID, blob_key)
+
+    assert referenced is not None
+    assert referenced.id == blob_key
+    assert referenced.blob_key == uploaded.blob_key
+    assert file_store.reference_image(_SID, blob_key) == referenced
+    assert file_store.delete(uploaded.id, session_id=_SID)
+    assert not file_store.is_blob_key_orphaned(blob_key)
+    assert file_store.get(referenced.id, session_id=_SID) == referenced
+
+
+def test_image_reference_requires_session_ownership(file_store: SqlAlchemyFileStore) -> None:
+    blob_key = "5b2f8f0f36cd08e10b2f3a89ab6a41d7"
+    file_store.create(
+        filename="image.png",
+        bytes=32,
+        content_type="image/png",
+        session_id=_SID,
+        blob_key=blob_key,
+    )
+
+    assert file_store.reference_image("405bfe154d5c0e795a2b87021bc897bf", blob_key) is None
+
+
 def test_source_metadata_round_trips(file_store: SqlAlchemyFileStore) -> None:
     """source_metadata is persisted as JSON and read back as a dict."""
     f = file_store.create(

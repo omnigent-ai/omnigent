@@ -3624,10 +3624,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         throw new RateLimitBudgetSpentError();
       }
 
-      // Promote "pending:<filename>" to real file_ids. Claude-native's
-      // session.input.consumed is text-only (transcript round-trip
-      // drops input_image blocks), so the consumed handler falls back
-      // to the pending file blocks — they must already carry real ids.
+      // Promote "pending:<filename>" to real file_ids. A native echo cannot
+      // restore upload ids, so the consumed handler falls back to the
+      // pending file blocks — they must already carry real ids.
       //
       // Targets the session this send posted to, not the visible one: the
       // upload can outlive a switch away, and leaving the bubble on
@@ -9945,14 +9944,13 @@ function withoutDeliveredSendFailureCards(
 
 /**
  * Build the committed user-message content from a consumed event,
- * preserving optimistic file blocks the native transcript drops.
+ * preserving optimistic file blocks the native echo lacks.
  *
- * Native sessions' `session.input.consumed` round-trips through the
- * transcript forwarder, which carries only text — no input_image /
- * input_file. When the server content has no file blocks, prepend the
- * ones from the matched optimistic bubble so the thumbnail stays
- * visible. Falls back to the pending content when the event carries no
- * user-message payload at all.
+ * A native session's `session.input.consumed` echo can omit the uploads its
+ * optimistic bubble shows. When the server content has no file blocks,
+ * prepend the ones from the matched optimistic bubble so the thumbnail
+ * stays visible. Falls back to the pending content when the event carries
+ * no user-message payload at all.
  *
  * @param event - The consumed event.
  * @param pendingContent - Content of the optimistic bubble being promoted, or null when none matched.

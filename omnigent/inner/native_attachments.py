@@ -6,9 +6,9 @@ image/file content blocks carry resolved base64 data URIs. Inlining that
 base64 into the text sent to the native CLI is wrong: Claude Code cannot
 view it, and the Codex app-server rejects any turn whose input text
 exceeds 1 MiB (``input_too_large``). Instead each executor decodes the
-data URI to a file on disk and references it by path — Claude Code via
-its Read tool, Codex via a ``localImage`` input item. This module owns
-that shared decode-and-write step.
+data URI to a file on disk and references it by path — Claude Code attaches
+a pasted image path and reads other files with its Read tool, Codex uses a
+``localImage`` input item. This module owns that shared decode-and-write step.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ import shutil
 import stat
 import urllib.parse
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Any, Literal
@@ -35,9 +35,12 @@ from typing import Any, Literal
 import httpx
 
 from omnigent.debug_logging import debug_event
+from omnigent.native.image_content import IMAGE_REFERENCE_HEADER, image_file_id
 from omnigent.process_logging import data_dir
 
 _logger = logging.getLogger(__name__)
+# Image types Claude Code attaches from a pasted path. Others stay file references.
+_CLAUDE_IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 _ATTACHMENT_READ_ATTEMPTS = 3
 _ATTACHMENT_RESOLVE_TIMEOUT_S = 60.0
 _ATTACHMENT_RETRY_STATUSES = frozenset({408, 500, 502, 503, 504})
@@ -107,6 +110,95 @@ def decode_data_uri(uri: str) -> tuple[bytes, str] | None:
         return base64.b64decode(parsed.base64_payload), parsed.mime_type
     except (ValueError, binascii.Error):
         return None
+
+
+def claude_image_data(block: Mapping[str, object]) -> DataUri | None:
+    """Return the data URI of an image Claude Code attaches natively, or ``None``."""
+    image_url = block.get("image_url")
+    if (
+        block.get("type") != "input_image"
+        or not isinstance(image_url, str)
+        or not image_url.startswith("data:")
+    ):
+        return None
+    try:
+        image = parse_data_uri(image_url)
+    except ValueError:
+        return None
+    return image if image.mime_type in _CLAUDE_IMAGE_MEDIA_TYPES else None
+
+
+def _file_resource_response(response: httpx.Response) -> dict[str, Any]:
+    response.raise_for_status()
+    try:
+        resource = response.json()
+    except ValueError as exc:
+        raise httpx.HTTPError("The image upload returned invalid file metadata.") from exc
+    file_id = resource.get("id") if isinstance(resource, dict) else None
+    if not isinstance(file_id, str) or not file_id:
+        raise httpx.HTTPError("The image upload returned no file ID.")
+    return resource
+
+
+async def reference_inline_images(
+    client: httpx.AsyncClient, *, session_id: str, content: Sequence[object]
+) -> list[object]:
+    """Keep image bytes out of conversation events and reuse session uploads across retries."""
+    files_path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/resources/files"
+    referenced: list[object] = []
+    for block in content:
+        image_url = block.get("image_url") if isinstance(block, dict) else None
+        if (
+            not isinstance(block, dict)
+            or block.get("type") != "input_image"
+            or not isinstance(image_url, str)
+            or not image_url.startswith("data:image/")
+        ):
+            referenced.append(block)
+            continue
+        try:
+            parsed = parse_data_uri(image_url)
+            image = base64.b64decode(parsed.base64_payload, validate=True)
+        except ValueError:
+            referenced.append(block)
+            continue
+        filename = block.get("filename")
+        if not isinstance(filename, str) or not filename:
+            filename = f"image{_extension_for_mime(parsed.mime_type)}"
+        file_id = image_file_id(session_id, image)
+        reference_path = f"{files_path}/{file_id}/reference"
+        response = await client.post(reference_path, json={}, timeout=10.0)
+        if response.status_code in (404, 405):
+            uploaded = await client.post(
+                files_path,
+                files={"file": (filename, image, parsed.mime_type)},
+                headers={IMAGE_REFERENCE_HEADER: "1"},
+                timeout=60.0,
+            )
+            uploaded_resource = _file_resource_response(uploaded)
+            uploaded_id = urllib.parse.quote(uploaded_resource["id"], safe="")
+            response = await client.post(
+                f"{files_path}/{uploaded_id}/reference", json={}, timeout=10.0
+            )
+            resource = (
+                uploaded_resource
+                if response.status_code in (404, 405)
+                else _file_resource_response(response)
+            )
+        else:
+            resource = _file_resource_response(response)
+        stored_id = resource["id"]
+        stored_name = resource.get("name")
+        referenced.append(
+            {
+                "type": "input_image",
+                "file_id": stored_id,
+                "filename": stored_name
+                if isinstance(stored_name, str) and stored_name
+                else filename,
+            }
+        )
+    return referenced
 
 
 # Upload limits for files that the harness opens with filesystem tools.
@@ -300,6 +392,23 @@ def attachment_cache_dir(bridge_dir: Path) -> Path:
     """
     key = hashlib.sha256(os.fsencode(bridge_dir.resolve())).hexdigest()[:32]
     return data_dir().resolve() / "attachments" / key
+
+
+def _terminal_attachment_context_path(session_id: str) -> Path:
+    return data_dir() / "terminal-pastes" / session_id
+
+
+def terminal_attachment_cache_dir(session_id: str) -> Path:
+    return attachment_cache_dir(_terminal_attachment_context_path(session_id))
+
+
+def cache_terminal_attachment(block: Mapping[str, object], session_id: str) -> Path | None:
+    """Keep pasted image paths valid across terminal reconnects until session deletion."""
+    mime_type = _data_uri_mime(block.get("image_url") or block.get("file_data"))
+    if mime_type is not None and mime_type.startswith("image/"):
+        # Claude's image-path parser does not accept shell-escaped quotes.
+        block = {**block, "filename": f"image{_extension_for_mime(mime_type)}"}
+    return materialize_attachment(block, _terminal_attachment_context_path(session_id))
 
 
 def materialize_attachment(block: Mapping[str, object], bridge_dir: Path) -> Path | None:

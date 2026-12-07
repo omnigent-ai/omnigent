@@ -71,6 +71,7 @@ from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundar
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
 from omnigent.harnesses.claude_native.status import sync_raw_status_context
 from omnigent.inner.hook_scripts.subagent_router import AGENT_TOOL_NAMES
+from omnigent.inner.native_attachments import reference_inline_images
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native._native_post_delivery import (
     append_dead_letter,
@@ -2304,6 +2305,8 @@ def _truncated_batch_field(
 
 def _fit_subagent_item(entry: _PendingSubagentItem) -> _PendingSubagentItem:
     """Truncate a pathological item, or mark it for local dead-lettering."""
+    if entry.drop_reason is not None:
+        return entry
     if len(_encoded_subagent_batch([entry])) <= MAX_SUBAGENT_EVENT_BATCH_BYTES:
         return entry
 
@@ -2562,6 +2565,22 @@ async def _forward_one_subagent(
     if safe_offset != entry.byte_offset:
         new_entry = replace(new_entry, byte_offset=safe_offset)
         await checkpoint.put(new_entry)
+
+    for index, pending_item in enumerate(pending):
+        retry_key = f"subagent_item:{entry.child_conversation_id}:{pending_item.item.source_id}"
+        try:
+            referenced = await _reference_user_images(
+                client, session_id=entry.child_conversation_id, item=pending_item.item
+            )
+        except httpx.HTTPError as exc:
+            decision = item_retry_tracker.record_failure(
+                retry_key, exc, session_id=entry.child_conversation_id
+            )
+            if not decision.exhausted:
+                return
+            pending[index] = replace(pending_item, drop_reason="image reference request rejected")
+        else:
+            pending[index] = replace(pending_item, item=referenced)
 
     batches = await asyncio.to_thread(_partition_subagent_batches, pending)
     now = time.time()
@@ -6460,6 +6479,26 @@ def _validated_transcript_state(
     )
 
 
+async def _reference_user_images(
+    client: httpx.AsyncClient, *, session_id: str, item: ClaudeTranscriptItem
+) -> ClaudeTranscriptItem:
+    content = item.data.get("content")
+    if (
+        item.item_type != "message"
+        or item.data.get("role") != "user"
+        or not isinstance(content, list)
+        or not any(
+            isinstance(block, dict)
+            and block.get("type") == "input_image"
+            and isinstance(block.get("image_url"), str)
+            for block in content
+        )
+    ):
+        return item
+    referenced = await reference_inline_images(client, session_id=session_id, content=content)
+    return replace(item, data={**item.data, "content": referenced})
+
+
 async def _post_external_conversation_item(
     client: httpx.AsyncClient,
     *,
@@ -6479,6 +6518,7 @@ async def _post_external_conversation_item(
     from omnigent.runtime import telemetry
 
     _log_transcript_failure(session_id, item)
+    item = await _reference_user_images(client, session_id=session_id, item=item)
     item_data = item.data
     receipt = None
     if (

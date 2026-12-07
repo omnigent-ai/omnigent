@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from omnigent.inner.native_attachments import (
@@ -27,12 +28,14 @@ from omnigent.inner.native_attachments import (
     inline_filesystem_attachment_name,
     materialize_attachment,
     parse_data_uri,
+    reference_inline_images,
     requires_filesystem,
     resize_notice,
     resolve_file_id_block,
     unresolved_attachment_marker,
     uses_filesystem_delivery,
 )
+from omnigent.native.image_content import IMAGE_REFERENCE_HEADER, image_file_id
 
 # A 1x1 transparent PNG, base64-encoded — small but a real decodable image.
 _PNG_B64 = (
@@ -60,6 +63,86 @@ def test_resize_alias_copy_failure_leaves_no_partial_cache(
     assert alias != path
     assert alias.read_bytes() == path.read_bytes()
     assert codex_resize_metadata_path(path, dimensions) == alias
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [False, True])
+async def test_inline_images_use_session_file_references(stored: bool) -> None:
+    image_bytes = base64.b64decode(_PNG_B64)
+    file_id = image_file_id("session/one", image_bytes)
+    content = [
+        {"type": "input_text", "text": "before"},
+        {"type": "input_image", "image_url": _PNG_DATA_URI},
+        {"type": "input_text", "text": "after"},
+    ]
+    requests: list[httpx.Request] = []
+    available = stored
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal available
+        requests.append(request)
+        resource = {"id": file_id, "name": "stored.png"}
+        assert request.method == "POST"
+        if request.url.path.endswith("/reference"):
+            assert str(request.url).endswith(f"/session%2Fone/resources/files/{file_id}/reference")
+            return httpx.Response(200, json=resource) if available else httpx.Response(404)
+        assert request.headers[IMAGE_REFERENCE_HEADER] == "1"
+        assert image_bytes in request.content
+        available = True
+        return httpx.Response(201, json=resource)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        referenced = await reference_inline_images(
+            client, session_id="session/one", content=content
+        )
+
+    assert referenced == [
+        content[0],
+        {"type": "input_image", "file_id": file_id, "filename": "stored.png"},
+        content[2],
+    ]
+    assert content[1]["image_url"] == _PNG_DATA_URI
+    assert [request.url.path.endswith("/reference") for request in requests] == (
+        [True] if stored else [True, False, True]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image_url", ["data:image/png;base64,???", "https://example.test/image.png", None]
+)
+async def test_unusable_inline_images_keep_their_existing_representation(
+    image_url: object,
+) -> None:
+    content = [{"type": "input_image", "image_url": image_url}]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Unexpected attachment request: {request.method}")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        assert (
+            await reference_inline_images(client, session_id="session", content=content) == content
+        )
+
+
+@pytest.mark.parametrize("filename", ["screen's hot.png", "../../.bashrc", None])
+def test_terminal_image_cache_uses_a_native_image_filename(filename: str | None) -> None:
+    from omnigent.inner.native_attachments import (
+        cache_terminal_attachment,
+        terminal_attachment_cache_dir,
+    )
+
+    block = {"type": "input_image", "image_url": _PNG_DATA_URI, "filename": filename}
+    path = cache_terminal_attachment(block, "native-image-cache")
+    assert path is not None
+    assert path.parent == terminal_attachment_cache_dir("native-image-cache")
+    assert path.name == "image.png"
+    assert path.read_bytes() == base64.b64decode(_PNG_B64)
+    assert block["filename"] == filename
 
 
 def test_parse_data_uri_splits_mime_and_payload() -> None:

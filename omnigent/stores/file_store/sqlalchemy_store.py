@@ -195,6 +195,44 @@ class SqlAlchemyFileStore(FileStore):
 
         return run_write_transaction(self._session_immediate, "insert_file", write)
 
+    def reference_image(self, session_id: str, blob_key: str) -> StoredFile | None:
+        def write(session: Session) -> StoredFile | None:
+            existing = session.get(SqlFile, (current_workspace_id(), blob_key))
+            if existing is not None:
+                if (
+                    existing.session_id != normalize_uuid(session_id)
+                    or not existing.content_type
+                    or not existing.content_type.startswith("image/")
+                ):
+                    return None
+                return _to_entity(existing)
+            source = session.scalar(
+                select(SqlFile)
+                .where(
+                    SqlFile.workspace_id == current_workspace_id(),
+                    SqlFile.session_id == normalize_uuid(session_id),
+                    SqlFile.blob_key == normalize_uuid(blob_key),
+                    SqlFile.content_type.startswith("image/"),
+                )
+                .limit(1)
+            )
+            if source is None:
+                return None
+            referenced = SqlFile(
+                id=blob_key,
+                created_at=now_epoch(),
+                filename=source.filename,
+                bytes=source.bytes,
+                content_type=source.content_type,
+                session_id=source.session_id,
+                blob_key=source.blob_key,
+                source_metadata=source.source_metadata,
+            )
+            session.add(referenced)
+            return _to_entity(referenced)
+
+        return run_write_transaction(self._session_immediate, "reference_image", write)
+
     def is_blob_key_orphaned(self, blob_key: str) -> bool:
         """
         Whether no file row references *blob_key* any more.

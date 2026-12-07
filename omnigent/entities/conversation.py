@@ -19,7 +19,7 @@ from omnigent.inner.native_attachments import (
 from omnigent.llms.adapters._content import redact_binary_payloads
 
 # Attachment markers the native executors prepend to prompt text
-# ("[Attached: /tmp/.../x.png]" from claude-native's _content_to_text,
+# ("[Attached: /tmp/.../x.pdf]" from claude-native's _content_to_input,
 # "[Attached file: /tmp/...]" from codex-native's _file_block_to_input_item,
 # "[Attachment <name> could not be loaded]" from native_attachments'
 # unresolved_attachment_marker).

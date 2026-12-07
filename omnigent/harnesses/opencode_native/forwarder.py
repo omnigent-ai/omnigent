@@ -41,6 +41,7 @@ from omnigent.harnesses.opencode_native.permissions import (
     normalize_for_policy,
     parse_permission_request,
 )
+from omnigent.native.image_content import input_image_from_base64
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -240,9 +241,9 @@ def _int_or_zero(value: object) -> int:
 def _user_file_block(file: Mapping[str, Any]) -> _JsonObject:
     """Render a v2 ``Prompt.FileAttachment`` as a user content block."""
     mime = file.get("mime")
-    data = file.get("data")
-    if isinstance(mime, str) and mime.startswith("image/") and isinstance(data, str) and data:
-        return {"type": "input_image", "image_url": f"data:{mime};base64,{data}"}
+    image = input_image_from_base64(mime, file.get("data"))
+    if image is not None:
+        return image
     name = file.get("name")
     label = name if isinstance(name, str) and name else (mime or "attachment")
     return {"type": "input_text", "text": f"[attachment: {label}]"}

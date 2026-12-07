@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 from collections.abc import Generator
@@ -58,6 +59,98 @@ async def test_handback_provenance_is_transported_outside_message_content(candid
     assert "subagent_return_id" not in captured[0]["data"]["item_data"]
     assert "agent_message_candidate" not in captured[0]["data"]["item_data"]
     assert forwarder._external_conversation_item_event(item) == captured[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_large_user_images_reference_existing_uploads(retry: bool) -> None:
+    image_url = "data:image/png;base64," + base64.b64encode(b"image" * 300_000).decode("ascii")
+    item = ClaudeTranscriptItem(
+        source_id="image-prompt",
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "compare these images"},
+                *[{"type": "input_image", "image_url": image_url} for _ in range(6)],
+            ],
+        },
+    )
+    delivered: list[dict[str, Any]] = []
+    attempts = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if request.url.path.endswith("/reference"):
+            return httpx.Response(200, json={"id": "stored-image", "name": "image.png"})
+        assert request.url.path.endswith("/events")
+        assert len(request.content) < MAX_SESSION_EVENT_REQUEST_BYTES
+        attempts += 1
+        if retry and attempts == 1:
+            raise httpx.ReadTimeout("reply lost", request=request)
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        if retry:
+            with pytest.raises(httpx.ReadTimeout):
+                await forwarder._post_external_conversation_item(
+                    client, session_id="parent", item=item
+                )
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+
+    content = delivered[0]["data"]["item_data"]["content"]
+    assert content[0] == item.data["content"][0]
+    assert (
+        content[1:]
+        == [{"type": "input_image", "file_id": "stored-image", "filename": "image.png"}] * 6
+    )
+    assert item.data["content"][1]["image_url"] == image_url
+    assert attempts == (2 if retry else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsupported", [404, 405])
+async def test_image_message_survives_server_without_reference_route(unsupported: int) -> None:
+    item = ClaudeTranscriptItem(
+        source_id="legacy-image",
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "describe this image"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ],
+        },
+    )
+    uploads = 0
+    delivered: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal uploads
+        if request.url.path.endswith("/reference"):
+            return httpx.Response(unsupported)
+        if request.url.path.endswith("/resources/files"):
+            uploads += 1
+            return httpx.Response(201, json={"id": "legacy-upload", "name": "image.png"})
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+
+    assert uploads == 1
+    assert len(delivered) == 1
+    assert delivered[0]["data"]["item_data"]["content"] == [
+        item.data["content"][0],
+        {"type": "input_image", "file_id": "legacy-upload", "filename": "image.png"},
+    ]
 
 
 @pytest.mark.asyncio

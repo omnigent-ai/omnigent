@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import threading
@@ -29,8 +30,9 @@ from tests.harnesses.claude_native.forwarder._support import (
 )
 
 
+@pytest.mark.parametrize("image_count", [0, 4])
 async def test_subagent_watcher_forwards_transcript_items_to_child_session(
-    tmp_path: Path,
+    tmp_path: Path, image_count: int
 ) -> None:
     """
     After registering a sub-agent, the forwarder tails its
@@ -40,6 +42,19 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
     bridge_dir = tmp_path / "bridge"
     transcript_path = tmp_path / "session.jsonl"
     transcript_path.write_text("", encoding="utf-8")
+    user_content: Any = "go"
+    if image_count:
+        image_data = base64.b64encode(b"image" * 300_000).decode("ascii")
+        user_content = [
+            {"type": "text", "text": "go"},
+            *[
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": image_data},
+                }
+                for _ in range(image_count)
+            ],
+        ]
     _seed_subagent_on_disk(
         transcript_path=transcript_path,
         subagent_id="b6d8fff",
@@ -57,7 +72,7 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
                 "isSidechain": True,
                 "type": "user",
                 "uuid": "sa-user-1",
-                "message": {"role": "user", "content": "go"},
+                "message": {"role": "user", "content": user_content},
             },
             {
                 "isSidechain": True,
@@ -91,6 +106,8 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
             ]
         if isinstance(body, dict) and body.get("type") == "external_subagent_start":
             return {"queued": False, "child_session_id": "conv_child_beta"}
+        if body == {} and image_count:
+            return {"id": "stored-image", "name": "image.png"}
         return {}
 
     server, _thread, base_url = _start_recording_server_with_responses(response_for)
@@ -117,6 +134,12 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
         assert batch is not None
         assert len(batch) == 2
         assert all(event["type"] == "external_conversation_item" for event in batch)
+        if image_count:
+            assert (
+                batch[0]["data"]["item_data"]["content"][1:]
+                == [{"type": "input_image", "file_id": "stored-image", "filename": "image.png"}]
+                * image_count
+            )
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

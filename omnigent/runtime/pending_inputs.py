@@ -41,12 +41,15 @@ drain the wrong entry — the receipt names the previous message, clients
 settle the wrong bubble, and the new message renders twice. So the
 persist site drains the oldest entry whose text equals the mirror
 (whitespace collapsed; for a message with attachments, the executor's
-generated marker lines — one per file block — are dropped from the mirror
-first) and reports the older entries it skipped, which the caller
-persists as undelivered. Two queued messages with identical text drain in
-queue order: text alone cannot tell them apart, so if the older one was
-lost the receipt names it and the later one is surfaced as undelivered
-at the next match — the only ambiguity this scheme accepts. When
+generated marker lines — one per attachment it did not deliver as a native
+image — are dropped from the mirror first) and reports the older entries it
+skipped, which the caller persists as undelivered. A Claude mirror also
+counts its native images (:class:`InputEcho`): a candidate needs at least
+that many images, and each of its other attachments must match a removed
+marker line. A mirror with only attachments matches only a unique candidate.
+Two queued messages with identical text and attachments drain in queue
+order: nothing tells them apart, so if the older one was lost the receipt
+names it and the later one is surfaced as undelivered at the next match. When
 no entry matches — the transcript may still reformat text in ways not
 normalized here — the oldest entry is drained, as before, and every entry
 still queued is marked uncertain (:func:`mark_uncertain`): the drained
@@ -87,10 +90,9 @@ Limitations (identical to :mod:`pending_elicitations`):
   the queue never exceeds twice the cap. A drain reports at most a cap's
   worth of skipped entries, so the persist site's append stays bounded
   even right after a rolled-back drain left the queue over the cap.
-* An image-only message has no text to match, so it drains by position;
-  behind a stale head
-  entry its image can land on the wrong message. This is the positional
-  behavior that predates text matching, kept as a known limitation.
+* An attachment-only message drains by position when its mirror reports no
+  native images or more than one queued entry fits; behind a stale head
+  entry its attachments can land on the wrong message.
 
 A forwarded message the vendor TUI never accepts (runner crash, dropped
 keystrokes) is never persisted, so no mirror drains its entry. The next
@@ -136,8 +138,8 @@ _MAX_ENTRIES_PER_CONVERSATION = 64
 
 # One attachment reference line a native executor prepends to a pasted message
 # ("[Attached: /tmp/x.png]", "[Attached file: …]", "[Attachment x could not be
-# loaded]"), anchored to the start of the text. The matcher removes exactly as
-# many of these as the queued message has file blocks, so a marker-like phrase
+# loaded]"), anchored to the start of the text. The matcher removes at most one
+# per queued attachment not delivered as a native image, so a marker-like phrase
 # the person typed is never mistaken for a generated one.
 _ONE_LEADING_ATTACHMENT_MARKER_RE = re.compile(rf"^\s*(?:{ATTACHMENT_MARKER_STRIP_PATTERN})\s*")
 _ATTACHMENT_BLOCK_TYPES = frozenset({"input_image", "input_file"})
@@ -258,6 +260,17 @@ class DrainedInput:
     uncertain: bool = False
     created_at: float | None = None
     retired: bool = False
+
+
+@dataclass(frozen=True)
+class InputEcho:
+    """Mirror text with images delivered outside the text channel."""
+
+    text: str
+    native_image_count: int = 0
+
+    def with_native_images(self, count: int) -> InputEcho:
+        return replace(self, native_image_count=count)
 
 
 @dataclass
@@ -945,7 +958,7 @@ def release(conversation_id: str, drained: DrainedInput) -> None:
 
 def resolve_matching_text(
     conversation_id: str,
-    text: str,
+    text: str | InputEcho,
     *,
     hold: bool = False,
     shell_command: bool = False,
@@ -971,7 +984,7 @@ def resolve_matching_text(
     retired correlation is a fallback only when no such match exists.
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
-    :param text: User-message text mirrored from the native transcript.
+    :param text: Mirrored text, optionally paired with native image evidence in InputEcho.
     :param shell_command: Match a command without its ``!`` prefix and leave
         all older inputs queued; shell mirrors cannot establish prompt loss.
     :param claude_commands: The session runs Claude Code, so its own commands
@@ -991,8 +1004,12 @@ def resolve_matching_text(
         nothing carries this text (e.g. it was typed directly in the TUI).
         The matched entry is reported as such even when it was interrupted.
     """
+    native_images = 0
+    if isinstance(text, InputEcho):
+        native_images = text.native_image_count
+        text = text.text
     exact_needle = _collapse_whitespace(text)
-    if not exact_needle:
+    if not exact_needle and not native_images:
         return MatchedDrain(matched=None, skipped=[])
     with _lock:
         now = _now()
@@ -1014,39 +1031,43 @@ def resolve_matching_text(
             else _collapse_whitespace(_content_text(entry.content))
             for _pid, entry in ordered
         ]
-        # Two passes. An exact (whitespace-collapsed) match first, so two
-        # messages that differ only in a marker-like phrase the person typed
-        # at the front stay distinct. Then, for entries carrying attachments:
-        # the executor pastes one generated marker line per file block ahead
-        # of the text, so drop exactly that many from the mirror and compare
-        # with the entry's own text — typed marker-like text still counts.
+        shapes = [_attachment_shape(entry.content) for _pid, entry in ordered]
+        # Two passes: an exact match first, so two messages that differ only in
+        # a marker-like phrase the person typed at the front stay distinct.
         interrupted = [entry.interrupted for _pid, entry in ordered]
-        match_index = _first_match(texts, exact_needle, interrupted)
+        match_index = _prefer_live(
+            [
+                index
+                for index, value in enumerate(texts)
+                if _exact_match(value, shapes[index], exact_needle, native_images)
+            ],
+            interrupted,
+        )
         match_method = "normalized_text"
         if match_index is None:
             match_method = "attachment_normalized_text"
-            marker_matches: list[int] = []
-            for index, (_pid, entry) in enumerate(ordered):
-                attachments = 0 if shell_command else _attachment_count(entry.content)
-                if attachments == 0 or not texts[index]:
-                    continue
-                if (
-                    _collapse_whitespace(_strip_generated_markers(text, attachments))
-                    == texts[index]
-                ):
-                    marker_matches.append(index)
-            match_index = _prefer_live(marker_matches, interrupted)
+            marker_matches = (
+                []
+                if shell_command
+                else [
+                    index
+                    for index, value in enumerate(texts)
+                    if _marker_match(value, shapes[index], text, native_images)
+                ]
+            )
+            if native_images and any(not texts[index] for index in marker_matches):
+                match_index = marker_matches[0] if len(marker_matches) == 1 else None
+            else:
+                match_index = _prefer_live(marker_matches, interrupted)
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
         if report_ambiguity:
             matches = 0
             for _pid, entry in candidates:
-                plain = _collapse_whitespace(_content_text(entry.content))
-                attachments = _attachment_count(entry.content)
-                if plain == exact_needle or (
-                    attachments
-                    and plain
-                    and _collapse_whitespace(_strip_generated_markers(text, attachments)) == plain
+                value = _collapse_whitespace(_content_text(entry.content))
+                shape = _attachment_shape(entry.content)
+                if _exact_match(value, shape, exact_needle, native_images) or _marker_match(
+                    value, shape, text, native_images
                 ):
                     matches += 1
             if matches > 1:
@@ -1191,24 +1212,26 @@ def _content_text(content: list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
-def _first_match(texts: list[str], needle: str, interrupted: list[bool]) -> int | None:
+def _exact_match(value: str, shape: tuple[int, int], needle: str, native_images: int) -> bool:
     """
-    Index of the first non-empty text equal to ``needle``, preferring a live one.
+    Whether a queued entry's text equals the mirrored text.
 
     Equality only: an unanchored suffix check (``"noyes".endswith("yes")``)
     can pick an unrelated queued entry whenever its text happens to trail a
     different accepted prompt, handing that entry's file attachments to the
-    wrong persisted message.
+    wrong persisted message. With native images, the entry must hold exactly
+    that many attachments, all images: a file would have added a marker line.
 
-    :param texts: Whitespace-collapsed queued entry texts in queue order.
+    :param value: The entry's whitespace-collapsed text.
+    :param shape: The entry's attachment and image counts, from :func:`_attachment_shape`.
     :param needle: The whitespace-collapsed mirrored text.
-    :param interrupted: Per entry, whether the person cancelled it by interrupting.
-    :returns: The matching index (see :func:`_prefer_live`), or ``None``.
+    :param native_images: Images Claude Code attached natively to the mirrored message.
+    :returns: Whether the entry matches.
     """
-    if not needle:
-        return None
-    return _prefer_live(
-        [index for index, text in enumerate(texts) if text and text == needle], interrupted
+    return (
+        bool(needle)
+        and value == needle
+        and (not native_images or shape == (native_images, native_images))
     )
 
 
@@ -1260,16 +1283,17 @@ def _is_command_entry(entry: _Entry, *, claude_commands: bool) -> bool:
     return claude_commands and (text.startswith("!") or text.lower() in _CLAUDE_EXIT_WORDS)
 
 
-def _attachment_count(content: list[dict[str, Any]]) -> int:
-    """Number of file blocks in queued content — one generated marker line each."""
-    return sum(
-        1
+def _attachment_shape(content: list[dict[str, Any]]) -> tuple[int, int]:
+    """Count queued image and file blocks, and how many of them are images."""
+    blocks = [
+        block
         for block in content
         if isinstance(block, dict) and block.get("type") in _ATTACHMENT_BLOCK_TYPES
-    )
+    ]
+    return len(blocks), sum(block["type"] == "input_image" for block in blocks)
 
 
-def _strip_generated_markers(text: str, count: int) -> str:
+def _strip_generated_markers(text: str, count: int) -> tuple[str, int]:
     """
     Drop up to ``count`` generated attachment marker lines from the front of a mirror.
 
@@ -1278,15 +1302,41 @@ def _strip_generated_markers(text: str, count: int) -> str:
 
     :param text: Mirrored transcript text, e.g.
         ``"[Attached: /tmp/x.png]\\n\\nlook at this"``.
-    :param count: File blocks on the queued message the mirror is compared to.
-    :returns: The text behind the generated markers, e.g. ``"look at this"``.
+    :param count: Maximum generated prefix markers to consume.
+    :returns: The remaining text and the number of removed markers.
     """
+    removed_count = 0
     for _ in range(count):
         stripped, removed = _ONE_LEADING_ATTACHMENT_MARKER_RE.subn("", text, count=1)
         if not removed:
             break
         text = stripped
-    return text
+        removed_count += removed
+    return text, removed_count
+
+
+def _marker_match(value: str, shape: tuple[int, int], text: str, native_images: int) -> bool:
+    """
+    Whether the mirror is the entry's text behind its generated marker lines.
+
+    The executor pastes one marker line per attachment it did not deliver as a
+    native image, so that many are dropped before comparing; typed marker-like
+    text still counts. An entry without text matches only alongside native images.
+
+    :param value: The entry's whitespace-collapsed text.
+    :param shape: The entry's attachment and image counts, from :func:`_attachment_shape`.
+    :param text: The mirrored text, e.g. ``"[Attached: /tmp/x.pdf]\\n\\nlook"``.
+    :param native_images: Images Claude Code attached natively to the mirrored message.
+    :returns: Whether the entry matches.
+    """
+    attachments, images = shape
+    if attachments == 0 or images < native_images or (not native_images and not value):
+        return False
+    markers = attachments - native_images
+    stripped, removed = _strip_generated_markers(text, markers)
+    if native_images and removed != markers:
+        return False
+    return _collapse_whitespace(stripped) == value
 
 
 def _shell_command_text(content: list[dict[str, Any]]) -> str:

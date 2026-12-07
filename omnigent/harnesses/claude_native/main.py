@@ -9,6 +9,7 @@ local TTY to the existing terminal WebSocket protocol.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import functools
 import importlib.resources
@@ -7155,11 +7156,8 @@ def _claude_user_content_from_api_blocks(
     """
     Convert Omnigent user message blocks into Claude message content.
 
-    Attachment blocks (``input_image`` / ``input_file``) cannot ride the
-    transcript as bytes; resolved ones are re-materialized in the
-    session attachment cache and referenced by an ``[Attached: <path>]`` line, and
-    unresolved ones surface as a visible could-not-load marker — never a
-    silent drop.
+    Images retain native image blocks. Files use cached filesystem references.
+    Missing attachments remain visible as could-not-load markers.
 
     Historical resize notices are not replayed; live submissions supply hook context.
 
@@ -7170,32 +7168,22 @@ def _claude_user_content_from_api_blocks(
     :returns: A string for simple text prompts, a Claude content block
         list for multi-block prompts, or ``None`` when no text exists.
     """
-    blocks = _claude_attachment_text_blocks_from_api_content(content, bridge_dir)
+    blocks = _claude_attachment_blocks_from_api_content(content, bridge_dir)
     blocks += _claude_text_blocks_from_api_content(content, api_type="input_text")
     if not blocks:
         return None
-    if len(blocks) == 1:
+    if len(blocks) == 1 and blocks[0].get("type") == "text":
         text = blocks[0].get("text")
         return text if isinstance(text, str) else None
     return blocks
 
 
-def _claude_attachment_text_blocks_from_api_content(
+def _claude_attachment_blocks_from_api_content(
     content: object,
     bridge_dir: Path,
 ) -> list[_JsonObject]:
-    """
-    Re-materialize attachment blocks as transcript text references.
-
-    Uses the same session attachment cache as live turns. Missing bytes yield
-    a visible could-not-load placeholder instead of disappearing from history.
-
-    :param content: Omnigent content array, e.g.
-        ``[{"type": "input_image", "image_url": "data:image/png;..."}]``.
-    :param bridge_dir: Session bridge path identifying the attachment cache.
-    :returns: Claude ``{"type": "text", "text": ...}`` blocks.
-    """
-    from omnigent.inner.native_attachments import attachment_reference_line
+    """Restore native images and filesystem references; keep missing attachments visible."""
+    from omnigent.inner.native_attachments import attachment_reference_line, claude_image_data
 
     if not isinstance(content, list):
         return []
@@ -7204,6 +7192,24 @@ def _claude_attachment_text_blocks_from_api_content(
         block = _json_object(value)
         if block is None or block.get("type") not in ("input_image", "input_file"):
             continue
+        image = claude_image_data(block)
+        if image is not None:
+            try:
+                valid = bool(base64.b64decode(image.base64_payload, validate=True))
+                if valid:
+                    blocks.append(
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": image.mime_type,
+                                "data": image.base64_payload,
+                            },
+                        }
+                    )
+                    continue
+            except ValueError:
+                pass
         line = attachment_reference_line(block, bridge_dir)
         blocks.append({"type": "text", "text": line})
     return blocks
