@@ -481,18 +481,21 @@ export const SPACE_INTERACTION_HELPERS = `
     return map;
   }
 
-  // Why an interrupted action stopped, in the viewer's words. A reason not listed here is not shown.
+  // Why an interrupted action stopped, in the viewer's words. Only the reasons listed here are shown;
+  // any other reason, including an inherited property name, shows no text.
   var ACTION_REASON_TEXT = {
-    no_runner: "Not sent (no host)",
     not_delivered: "Not sent",
     not_started: "Didn't start",
     runner_offline: "Lost its session's host",
     session_unavailable: "Its session is gone",
   };
+  function actionReasonText(action) {
+    if (action.status !== "interrupted" || !Object.prototype.hasOwnProperty.call(ACTION_REASON_TEXT, action.reason)) return "";
+    return ACTION_REASON_TEXT[action.reason];
+  }
   // A finished action's status line: interrupted actions say why, in those words.
   function actionEndedText(action) {
-    const reason = action.status === "interrupted" ? ACTION_REASON_TEXT[action.reason] : undefined;
-    return reason || "Ended: " + String(action.status || "unknown").replace(/_/g, " ");
+    return actionReasonText(action) || "Ended: " + String(action.status || "unknown").replace(/_/g, " ");
   }
 
   function createActionTools(options) {

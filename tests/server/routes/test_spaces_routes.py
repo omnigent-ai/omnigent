@@ -1710,34 +1710,6 @@ async def test_an_agent_call_is_marked_and_bound_to_its_source_session(
     assert row["session_id"] == normalize_uuid(session.id)
 
 
-async def test_an_action_the_session_could_not_take_reads_as_not_sent(
-    client: httpx.AsyncClient,
-) -> None:
-    space = await _published(client, actions=[_ACTION])
-    body = {"action": "run_card", "params": {"cardId": "card-1"}, "operation_id": "action-1"}
-    requested = await client.post(
-        f"/v1/spaces/{space['id']}/actions", json=body, headers=_as(ALICE)
-    )
-    assert requested.status_code == 201, requested.text
-    action_id = requested.json()["id"]
-
-    refused = await client.post(
-        f"/v1/spaces/{space['id']}/actions/{action_id}/refusal",
-        json={"reason": "no_runner"},
-        headers=_as(ALICE),
-    )
-    assert refused.status_code == 200, refused.text
-    assert refused.json()["items"][0]["status"] == "interrupted"
-    assert refused.json()["items"][0]["reason"] == "no_runner"
-
-    unknown_reason = await client.post(
-        f"/v1/spaces/{space['id']}/actions/{action_id}/refusal",
-        json={"reason": "because"},
-        headers=_as(ALICE),
-    )
-    assert unknown_reason.status_code == 400, unknown_reason.text
-
-
 async def test_a_new_action_is_counted_once_and_its_states_are_recorded(
     client: httpx.AsyncClient,
     audit: _AuditRows,

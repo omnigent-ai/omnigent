@@ -449,29 +449,6 @@ def test_a_question_open_on_the_action_session_is_needs_input_whatever_its_runne
     assert status(service, app, action_id) == ("needs_input", None)
 
 
-def test_a_refused_delivery_is_not_sent_and_a_redelivery_clears_it(
-    spaces: Fixture, clock: dict
-) -> None:
-    conversations = FakeConversations()
-    conversations.add("s_space")
-    service = progress_service(spaces, conversations)
-    app = publish_actions_board(service)
-    service.set_space_session(app["id"], {"session_id": "s_space"})
-    action = service.request_action(
-        app["id"], {"action": "run_card", "params": {"cardId": "c1"}, "operation_id": "r1"}
-    )
-
-    # The session has no runner, so the web app could not post the action into it.
-    item = service.record_refusal(app["id"], action["id"], {"reason": "no_runner"})["items"][0]
-    assert (item["status"], item["reason"]) == ("interrupted", "no_runner")
-    with pytest.raises(InvalidInput):
-        service.record_refusal(app["id"], action["id"], {"reason": "anything else"})
-
-    # Asking again with the same operation ID sends it, and the refusal no longer applies.
-    service.record_delivery(app["id"], action["id"], {"session_id": "s_space"})
-    assert status(service, app, action["id"]) == ("queued", None)
-
-
 def test_deliveries_go_only_to_the_callers_own_space_session_and_unreadable_sessions_stay_private(
     spaces: Fixture, clock: dict
 ) -> None:

@@ -51,9 +51,6 @@ RUNNER_START_GRACE_S = 10 * 60
 MAX_CHILD_SESSIONS = 100
 
 REPORTED_TERMINAL = ("done", "failed", "cancelled")
-# Why the web app could not post an action into the viewer's space session. The action then
-# records the reason instead of staying pending: no runner is bound to the session.
-REFUSAL_REASONS = ("no_runner",)
 # Reported states that say the space session took the action up.
 _STARTED = ("running", "needs_input", *REPORTED_TERMINAL)
 OPEN_STATUSES = ("pending", "queued", "running", "needs_input")

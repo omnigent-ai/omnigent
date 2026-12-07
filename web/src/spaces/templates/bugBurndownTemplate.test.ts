@@ -740,22 +740,29 @@ describe("bug burndown page", () => {
     expect(document.querySelector('a[target="_blank"]')).toBeNull();
     expect(url?.closest("a")).toBeNull();
   });
-  it("says an action its session could not take is not sent, without the server's text", async () => {
+  it("says why an interrupted action stopped in words, and shows no text for other reasons", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));
     await page.load();
     page.progress({
-      id: "refused",
+      id: "stopped",
       action: "scan_queues",
       status: "interrupted",
-      reason: "no_runner",
+      reason: "not_started",
+      params: {},
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Find queues: Didn't start"));
+    page.progress({
+      id: "stopped-2",
+      action: "scan_queues",
+      status: "interrupted",
+      reason: "some_unlisted_reason",
       params: {},
     });
     await waitFor(() =>
-      expect(document.body.textContent).toContain("Find queues: Not sent (no host)"),
+      expect(document.body.textContent).toContain("Find queues ended: interrupted"),
     );
-    expect(document.body.textContent).not.toContain("No runner bound");
-    expect(document.body.textContent).not.toContain("no_runner");
+    expect(document.body.textContent).not.toContain("unlisted");
   });
 
   it("shows progress and failure restored by the initial action watcher", async () => {

@@ -23,7 +23,6 @@ import {
   getSpaceSession,
   linkSpaceToSession,
   recordSpaceActionDelivery,
-  recordSpaceActionRefusal,
   requestSpaceAction as queueSpaceAction,
 } from "../api/spaceApi";
 
@@ -265,17 +264,9 @@ async function deliverMessage(
  */
 export class DeliveryFailed extends BridgeError {
   readonly notSent: boolean;
-  /** Why the session refused the message before taking it, when it said so. */
-  readonly refusal: "no_runner" | null;
-  constructor(
-    code: BridgeError["code"],
-    message: string,
-    notSent: boolean,
-    refusal: "no_runner" | null = null,
-  ) {
+  constructor(code: BridgeError["code"], message: string, notSent: boolean) {
     super(code, message);
     this.notSent = notSent;
-    this.refusal = refusal;
   }
 }
 
@@ -290,14 +281,11 @@ function deliveryError(target: string, error: unknown): DeliveryFailed {
   }
   const status = (error as { status?: unknown })?.status;
   const notSent = typeof status === "number" && status >= 400 && status < 500;
-  // The session has no runner bound: it refused before taking the message.
-  const refused = status === 503 && (error as { code?: unknown })?.code === "runner_unavailable";
   const detail = error instanceof Error ? error.message : String(error);
   return new DeliveryFailed(
     "UNAVAILABLE",
-    `${target} ${notSent || refused ? "did not get" : "may not have got"} the request: ${detail}`,
-    notSent || refused,
-    refused ? "no_runner" : null,
+    `${target} ${notSent ? "did not get" : "may not have got"} the request: ${detail}`,
+    notSent,
   );
 }
 
@@ -581,22 +569,13 @@ export async function requestSpaceAction(
   // A new entry, or an open one that never reached a session (for example its New session was
   // abandoned): send its message, so the session that starts or gets it can carry it out.
   // The session works without the viewer watching; the page marks where it can be opened instead.
-  let delivery: string;
-  try {
-    delivery = await openSpaceSession(app, spaceActionMessage(entry), navigate, {
-      deliver: true,
-      actionId: entry.id,
-      reveal: false,
-      railSessionId,
-      signal,
-    });
-  } catch (error) {
-    if (!(error instanceof DeliveryFailed) || error.refusal === null) throw error;
-    // The session took no message, so the action is not sent. Recording that ends it now,
-    // rather than leaving it pending until it expires.
-    await recordSpaceActionRefusal(app.id, entry.id, error.refusal);
-    return { actionId: entry.id, delivery: "not_sent" };
-  }
+  const delivery = await openSpaceSession(app, spaceActionMessage(entry), navigate, {
+    deliver: true,
+    actionId: entry.id,
+    reveal: false,
+    railSessionId,
+    signal,
+  });
   return { actionId: entry.id, delivery };
 }
 

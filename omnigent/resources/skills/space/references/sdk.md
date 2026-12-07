@@ -155,7 +155,7 @@ type OmnigentWatchListener = (snapshot: OmnigentActionWatchSnapshot) => void;
 export interface OmnigentActionReceipt {
   actionId: string;
   id: string;
-  delivery: "sent" | "starting" | "merged" | "not_sent";
+  delivery: "sent" | "starting" | "merged";
   watch: (
     listener: (snapshot: OmnigentActionWatchSnapshot) => void,
     options?: { intervalMs?: number },
@@ -316,11 +316,9 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   original result instead of applying the change twice. A fresh key is used per call by default.
 - **Requesting an action.** `agent.request(action, params)` asks the viewer's space session to carry out an action
   the revision declares. It needs a click inside the app and Can edit access (`PERMISSION_DENIED` otherwise). It
-  resolves with a receipt: `delivery` is `sent`, `starting` (the viewer is starting their space session),
-  `merged` (the same action with the same params was still open, and `actionId` is that one), or `not_sent` (the
-  space session has no runner, so it was not sent; the action then reads as interrupted with reason `no_runner`).
-  Retry an unknown outcome with `idempotencyKey: error.operationId`; the first receipt comes back even after the
-  action finished.
+  resolves with a receipt: `delivery` is `sent`, `starting` (the viewer is starting their space session), or
+  `merged` (the same action with the same params was still open, and `actionId` is that one). Retry an unknown
+  outcome with `idempotencyKey: error.operationId`; the first receipt comes back even after the action finished.
 - **Following actions.** `agent.progress(actionIds?)` reads up to 20 actions, or the viewer's 10 most recent when
   none are named. `agent.watch` polls progress (default `intervalMs` 3000) and calls its listener with each
   snapshot, starting with `loading`. Name the actions to follow in options (`{ actionIds: [...] }` or

@@ -851,18 +851,6 @@ def create_spaces_router(
             await run(request, lambda service: service.record_delivery(app_id, action_id, body))
         )
 
-    @router.post(
-        "/spaces/{app_id}/actions/{action_id}/refusal",
-        openapi_extra=_json_body({"reason": _STRING}, ["reason"]),
-    )
-    async def record_refusal(app_id: str, action_id: str, request: Request) -> Response:
-        """Record that the web app could not post the action into the viewer's space session."""
-        body = await _body(request, MAX_RPC_BYTES)
-        note(space_action_id=action_id)
-        return _json(
-            await run(request, lambda service: service.record_refusal(app_id, action_id, body))
-        )
-
     @router.get("/spaces/{app_id}/content")
     async def content(app_id: str, request: Request) -> Response:
         """The published revision's HTML and the capabilities granted to the caller."""

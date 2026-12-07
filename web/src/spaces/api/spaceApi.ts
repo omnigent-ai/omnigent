@@ -772,21 +772,6 @@ export async function recordSpaceActionDelivery(
 }
 
 /**
- * Records that the viewer's action could not be posted into their space session, so it reads as
- * not sent. `reason` is why: `no_runner` when no runner is bound to the session.
- */
-export async function recordSpaceActionRefusal(
-  appId: string,
-  actionId: string,
-  reason: "no_runner",
-): Promise<void> {
-  await spaceRequest(appPath(appId, `/actions/${encodeURIComponent(actionId)}/refusal`), {
-    method: "POST",
-    body: JSON.stringify({ reason }),
-  });
-}
-
-/**
  * Sends one in-frame error report for the space. Only enumerated values go out; the server
  * accepts nothing else and records the report with no content.
  */
