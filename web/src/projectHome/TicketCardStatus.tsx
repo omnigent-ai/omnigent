@@ -1,6 +1,6 @@
 import {
   BadgeCheckIcon,
-  CirclePauseIcon,
+  HandIcon,
   HourglassIcon,
   MessageCircleQuestionMarkIcon,
 } from "lucide-react";
@@ -12,7 +12,6 @@ import { relativeTime } from "@/lib/relativeTime";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 import { cn } from "@/lib/utils";
 import { useProjectRecord } from "./useProjectAgentSession";
-import { InstantTooltip } from "./TicketControls";
 import { useTicketActions } from "./useProjectTickets";
 import {
   routerLabel,
@@ -50,6 +49,19 @@ interface StuckStatus {
 
 /** What a card's status says: stuck, else what it waits on. */
 export type CardStatus = StuckStatus | WaitMark;
+
+/**
+ * The one mark after a card's number: `you` when the ask is the viewer's, `blocked` when a
+ * person other than the viewer has to act, `stuck` when the work stalled or a wait ran too long.
+ * A blocked mark that also ran too long carries its `stuck` status, for Wake the Lead.
+ */
+export interface CardMark {
+  kind: "you" | "blocked" | "stuck";
+  icon: "hand" | "question" | "sign_off" | "hourglass";
+  label: string;
+  detail: string;
+  stuck: StuckStatus | null;
+}
 
 const WAIT_ICONS: Record<ProjectTicketWait["kind"], WaitIcon> = {
   person: "question",
@@ -148,121 +160,166 @@ export function cardStatus(
   };
 }
 
-function stuckStatus(ticket: ProjectTicket, nowMs: number): StuckStatus | null {
-  const status = cardStatus(ticket, nowMs, getCurrentUserId());
-  return status?.kind === "stalled" || status?.kind === "long_wait" ? status : null;
+/** The card's one mark, or null for an expected wait or nothing at all. */
+export function cardMark(
+  ticket: ProjectTicket,
+  nowMs: number,
+  viewer: string | null,
+): CardMark | null {
+  if (needsWhom(ticket.waiting_on, viewer)?.kind === "you")
+    return {
+      kind: "you",
+      icon: "hand",
+      label: "Needs your input",
+      detail: "The ticket's question is for you. Answer it on the ticket.",
+      stuck: null,
+    };
+  const status = cardStatus(ticket, nowMs, viewer);
+  if (!status) return null;
+  const blocked =
+    status.kind === "attention"
+      ? status
+      : status.kind === "long_wait"
+        ? cardWait(ticket, nowMs, viewer)
+        : null;
+  if (blocked?.kind === "attention")
+    return {
+      kind: "blocked",
+      icon: blocked.icon === "sign_off" ? "sign_off" : "question",
+      label: blocked.label,
+      detail: blocked.detail,
+      stuck: status.kind === "long_wait" ? status : null,
+    };
+  if (status.kind === "stalled" || status.kind === "long_wait")
+    return {
+      kind: "stuck",
+      icon: "hourglass",
+      label: status.label,
+      detail: status.detail,
+      stuck: status,
+    };
+  return null;
 }
 
 function hasOpenAsk(ticket: ProjectTicket): boolean {
   return (ticket.labels ?? []).some((label) => label.key === "needs-human");
 }
 
-/** Holds the card footer's room for the stuck mark, which is drawn over it. */
-export function TicketCardStatusSpace({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: number }) {
-  if (!stuckStatus(ticket, nowMs)) return null;
-  // Width only: the icon is drawn over the row, so the row and card keep their height.
-  return <span aria-hidden className="h-0 w-6 shrink-0" />;
-}
-
-// Muted toward the text colour, so it reads as yellow without shouting, in both themes.
-const ATTENTION_ICON_CLASS = "text-[color-mix(in_srgb,var(--warning)_70%,var(--foreground))]";
-
-/**
- * The mark after a card's number: muted yellow when a person other than the viewer has to
- * act, grey for an expected wait. Its tooltip says what it waits on and why.
- */
-export function TicketWaitMark({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: number }) {
-  const mark = cardWait(ticket, nowMs, getCurrentUserId());
-  if (!mark) return null;
-  const Icon =
-    mark.icon === "question"
-      ? MessageCircleQuestionMarkIcon
-      : mark.icon === "sign_off"
-        ? BadgeCheckIcon
-        : HourglassIcon;
-  return (
-    <InstantTooltip
-      content={
-        <span className="flex flex-col gap-0.5">
-          <span className="font-medium">{mark.label}</span>
-          <span className="text-muted-foreground">{mark.detail}</span>
-        </span>
-      }
-    >
-      <span
-        role="img"
-        tabIndex={0}
-        aria-label={`${mark.label}. ${mark.detail}`}
-        data-testid={mark.kind === "attention" ? "ticket-waiting-on-person" : "ticket-waiting"}
-        data-status={mark.kind}
-        className={cn(
-          "inline-flex size-5 shrink-0 items-center justify-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          mark.kind === "attention" ? ATTENTION_ICON_CLASS : "text-muted-foreground",
-        )}
-      >
-        <Icon aria-hidden className={mark.icon === "time" ? "size-3.5" : "size-4"} />
-      </span>
-    </InstantTooltip>
-  );
-}
-
 const HOVER_CLOSE_MS = 150;
 
+const MARK_STYLES: Record<CardMark["kind"], string> = {
+  // The sidebar's highlight: a pale tint with the glyph in the accent.
+  you: "bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)]",
+  // The same, in yellow; the glyph is darkened a little so it holds 3:1 on its tint.
+  blocked:
+    "bg-[color-mix(in_srgb,var(--warning)_18%,transparent)] text-[color-mix(in_srgb,var(--warning)_75%,var(--foreground))]",
+  stuck: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+};
+
+const MARK_TEST_IDS: Record<CardMark["kind"], string> = {
+  you: "needs-you",
+  blocked: "ticket-waiting-on-person",
+  stuck: "ticket-stalled",
+};
+
 /**
- * A small outlined amber icon in the card's footer when the work stalled or a wait ran too
- * long. Hovering, or tapping on a phone, opens the reason and Wake the Lead, which posts the
- * viewer's comment @mentioning the router.
+ * The card's one mark, after its number: what it needs and from whom. Hovering or focusing it
+ * opens why; for stuck work the same panel offers Wake the Lead, reached with Enter.
  */
-export function TicketCardStatus({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: number }) {
-  const status = stuckStatus(ticket, nowMs);
-  if (!status) return null;
-  return <StatusPopover ticket={ticket} status={status} />;
+export function TicketCardMark({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: number }) {
+  const mark = cardMark(ticket, nowMs, getCurrentUserId());
+  if (!mark) return null;
+  return <MarkPopover ticket={ticket} mark={mark} />;
 }
 
-function StatusPopover({ ticket, status }: { ticket: ProjectTicket; status: StuckStatus }) {
+function MarkPopover({ ticket, mark }: { ticket: ProjectTicket; mark: CardMark }) {
   const [open, setOpen] = useState(false);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const content = useRef<HTMLDivElement>(null);
+  // Hover and focus show the panel; a press opens it with focus inside, for Wake the Lead.
+  const pressed = useRef(false);
   useEffect(() => () => clearTimeout(closeTimer.current ?? undefined), []);
-  const hover = {
-    onMouseEnter: () => {
-      clearTimeout(closeTimer.current ?? undefined);
-      setOpen(true);
-    },
-    onMouseLeave: () => {
-      closeTimer.current = setTimeout(() => setOpen(false), HOVER_CLOSE_MS);
-    },
+  const show = () => {
+    clearTimeout(closeTimer.current ?? undefined);
+    setOpen(true);
   };
+  const hideSoon = () => {
+    closeTimer.current = setTimeout(() => setOpen(false), HOVER_CLOSE_MS);
+  };
+  const Icon =
+    mark.icon === "hand"
+      ? HandIcon
+      : mark.icon === "question"
+        ? MessageCircleQuestionMarkIcon
+        : mark.icon === "sign_off"
+          ? BadgeCheckIcon
+          : HourglassIcon;
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) pressed.current = false;
+        setOpen(next);
+      }}
+    >
       <PopoverTrigger asChild>
         <button
           type="button"
-          {...hover}
-          data-testid="ticket-stalled"
-          data-status={status.kind}
-          aria-label={status.label}
+          onMouseEnter={show}
+          onMouseLeave={hideSoon}
+          onFocus={show}
+          onBlur={(event) => {
+            if (!content.current?.contains(event.relatedTarget as Node | null)) setOpen(false);
+          }}
+          onClick={(event) => {
+            // Already shown by hover or focus: keep it open and move into it.
+            if (open && !pressed.current) {
+              event.preventDefault();
+              pressed.current = true;
+              content.current?.querySelector<HTMLElement>("button")?.focus();
+            } else pressed.current = true;
+          }}
+          data-testid={MARK_TEST_IDS[mark.kind]}
+          data-status={mark.stuck ? `${mark.kind}-stuck` : mark.kind}
+          aria-label={mark.stuck?.label ?? mark.label}
           className={cn(
-            // A 40px touch area around the 24px icon, without moving anything.
-            "relative inline-flex size-6 shrink-0 items-center justify-center rounded-full outline-none after:absolute after:-inset-2 after:content-[''] focus-visible:ring-2 focus-visible:ring-ring pointer-fine:after:hidden",
-            "bg-amber-500/15 text-amber-700 ring-1 ring-amber-600/50 ring-inset hover:bg-amber-500/25 dark:text-amber-300 dark:ring-amber-400/50",
+            // A 40px touch area around the 24px mark, without moving anything; lifted to the
+            // digits' centre, which sits high in the number's line.
+            "relative inline-flex size-6 shrink-0 -translate-y-0.5 items-center justify-center rounded-full outline-none after:absolute after:-inset-2 after:content-[''] focus-visible:ring-2 focus-visible:ring-ring pointer-fine:after:hidden",
+            MARK_STYLES[mark.kind],
           )}
         >
-          {status.kind === "stalled" ? (
-            <CirclePauseIcon aria-hidden className="size-4" />
-          ) : (
-            <HourglassIcon aria-hidden className="size-3.5" />
-          )}
+          <Icon
+            aria-hidden
+            className={cn(
+              mark.icon === "hourglass" ? "size-3.5" : "size-[15px]",
+              mark.icon === "hand" && "ticket-input-hand",
+            )}
+          />
         </button>
       </PopoverTrigger>
       <PopoverContent
-        {...hover}
-        align="end"
+        onMouseEnter={show}
+        onMouseLeave={hideSoon}
+        align="start"
         side="top"
         className="w-64"
         data-testid="ticket-status-popover"
-        onOpenAutoFocus={(event) => event.preventDefault()}
+        onOpenAutoFocus={(event) => {
+          if (!pressed.current) event.preventDefault();
+        }}
       >
-        <StuckDetail ticket={ticket} status={status} />
+        {/* The shared popover doesn't pass a ref through, so the panel's body holds it. */}
+        <div ref={content}>
+          {mark.stuck ? (
+            <StuckDetail ticket={ticket} status={mark.stuck} />
+          ) : (
+            <div className="space-y-1 text-sm">
+              <p className="font-medium">{mark.label}</p>
+              <p className="text-muted-foreground">{mark.detail}</p>
+            </div>
+          )}
+        </div>
       </PopoverContent>
     </Popover>
   );

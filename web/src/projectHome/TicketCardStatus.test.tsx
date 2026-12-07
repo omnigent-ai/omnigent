@@ -5,7 +5,7 @@ import type * as identity from "@/lib/identity";
 import * as api from "@/lib/projectTicketsApi";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 import { workingFor } from "./ProjectTicketBoard";
-import { cardStatus, cardWait, TicketCardStatus, TicketWaitMark } from "./TicketCardStatus";
+import { cardMark, cardStatus, cardWait, TicketCardMark } from "./TicketCardStatus";
 import { ticketStalled } from "./ticketStall";
 
 vi.mock("@/lib/CapabilitiesContext", () => ({
@@ -51,7 +51,7 @@ function renderStatus(card: ProjectTicket) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <TicketCardStatus ticket={card} nowMs={NOW_MS} />
+      <TicketCardMark ticket={card} nowMs={NOW_MS} />
     </QueryClientProvider>,
   );
 }
@@ -141,15 +141,68 @@ describe("stalled cards", () => {
       wait: { kind: "sign_off" as const, on: ["product-ok"] },
     };
     renderStatus(signOff);
-    // Only stuck work gets the footer's Wake control; a wait is the mark after the number.
     expect(screen.queryByTestId("ticket-stalled")).toBeNull();
-    render(<TicketWaitMark ticket={signOff} nowMs={NOW_MS} />);
     const mark = screen.getByTestId("ticket-waiting-on-person");
-    expect(mark).toHaveAccessibleName(
-      "Waiting on product-ok. Reviewed and approved; it lands once a person adds the sign-off.",
-    );
+    expect(mark).toHaveAccessibleName("Waiting on product-ok");
+    // Focus opens the same panel as hover, saying why.
     fireEvent.focus(mark);
-    expect((await screen.findByRole("tooltip")).textContent).toContain("Waiting on product-ok");
+    expect((await screen.findByTestId("ticket-status-popover")).textContent).toContain(
+      "it lands once a person adds the sign-off",
+    );
+  });
+
+  it("show one mark: needs you, else blocked, else stuck; an expected wait shows none", async () => {
+    const threeDaysAgo = NOW_MS / 1000 - 3 * 24 * 3600;
+    const mark = (extra: Partial<ProjectTicket>) =>
+      cardMark({ ...ticket, stall: null, wait: null, ...extra }, NOW_MS, "viewer@example.com");
+    const askOf = (responder: string) => ({
+      labels: [{ key: "needs-human", value: "Which countries?" }],
+      waiting_on: { reason: "ask", responders: [responder], raised_by_user_id: null },
+    });
+    const longPerson = { kind: "person" as const, on: [], since: threeDaysAgo, after_s: 48 * 3600 };
+    // An ask of the viewer is the hand, even once it ran long: waking the Lead won't answer it.
+    expect(mark({ ...askOf("viewer@example.com"), wait: longPerson })).toMatchObject({
+      kind: "you",
+      stuck: null,
+    });
+    expect(
+      mark({ ...askOf("ann.lee@example.com"), wait: { kind: "person", on: [] } }),
+    ).toMatchObject({
+      kind: "blocked",
+      icon: "question",
+      label: "Waiting on Ann Lee",
+      stuck: null,
+    });
+    // Blocked and stuck: the bubble, carrying Wake the Lead.
+    expect(mark({ ...askOf("ann.lee@example.com"), wait: longPerson })).toMatchObject({
+      kind: "blocked",
+      icon: "question",
+      stuck: { kind: "long_wait", label: "Waiting on Ann Lee · for 3d" },
+    });
+    expect(mark({ stall: { idle_since: TWO_HOURS_AGO, after_s: 3600 } })).toMatchObject({
+      kind: "stuck",
+      icon: "hourglass",
+    });
+    // A set time or the landing queue needs no one: no mark.
+    expect(mark({ wait: { kind: "until", on: ["2026-11-27T10:00Z release"] } })).toBeNull();
+    expect(mark({ wait: { kind: "land", on: [] } })).toBeNull();
+
+    vi.mocked(api.commentOnTicket).mockResolvedValue(ticket);
+    renderStatus({ ...ticket, ...askOf("ann.lee@example.com"), stall: null, wait: longPerson });
+    const bubble = screen.getByTestId("ticket-waiting-on-person");
+    // Focus shows the panel; Enter (a click) then moves into it, to Wake the Lead.
+    fireEvent.focus(bubble);
+    const wake = await screen.findByRole("button", { name: "Wake the Lead" });
+    fireEvent.click(bubble);
+    expect(wake).toHaveFocus();
+    expect(screen.getByTestId("ticket-status-popover")).toBeInTheDocument();
+    fireEvent.click(wake);
+    await waitFor(() =>
+      expect(api.commentOnTicket).toHaveBeenCalledWith("project", "stuck", {
+        text: "@Lead this ticket has been waiting on Ann Lee for 3d. Please find out why and get it moving.",
+        kind: "comment",
+      }),
+    );
   });
 
   it("flag a wait that ran too long, count it as stuck and offer Wake", async () => {

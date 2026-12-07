@@ -23,7 +23,6 @@ import {
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  HandIcon,
   MessageSquareIcon,
   PlusIcon,
   XIcon,
@@ -68,10 +67,9 @@ import { usePlayfulTouches } from "@/lib/playfulTouchesPreferences";
 import { TicketBoardRequesterFilter, useBoardRequesterFilter } from "./TicketBoardRequesterFilter";
 import { type BoardCardFilter, matchesCardFilter, NEEDS_INPUT_PARAM } from "./boardCardFilter";
 import { STALLED_PARAM } from "./ticketStall";
-import { TicketCardStatus, TicketCardStatusSpace, TicketWaitMark } from "./TicketCardStatus";
+import { cardMark, TicketCardMark } from "./TicketCardStatus";
 import { ticketPanelSearch } from "./projectHomeNavigation";
 import { usePhoneLaneStore } from "./phoneLaneStore";
-import { needsWhom } from "./ticketWaitingOn";
 import { collapsedLanes, useContentWidth, useLanePreferences } from "./boardLaneLayout";
 import {
   useRelatedTickets,
@@ -1283,13 +1281,24 @@ function TicketCard({
   );
 }
 
-/** The card's footer corner: its stuck mark, then its agents. */
+/** The card's own controls, over it: its mark after the number, its agents in the footer. */
 function TicketCardCorner({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: number }) {
   return (
-    <div className="absolute right-3 bottom-3 z-10 flex items-center gap-2">
-      <TicketCardStatus ticket={ticket} nowMs={nowMs} />
-      <TicketAgentIcons ticket={ticket} />
-    </div>
+    <>
+      {cardMark(ticket, nowMs, getCurrentUserId()) && (
+        // Over the card's first line: an unseen copy of the number places the mark after it,
+        // on the room the line holds, and lets clicks on the number through to the card.
+        <div className="pointer-events-none absolute top-[13px] left-[13px] z-10 flex items-center gap-2">
+          <TicketNumberLabel number={ticket.number} className="invisible text-sm" />
+          <span className="pointer-events-auto flex">
+            <TicketCardMark ticket={ticket} nowMs={nowMs} />
+          </span>
+        </div>
+      )}
+      <div className="absolute right-3 bottom-3 z-10 flex items-center gap-2">
+        <TicketAgentIcons ticket={ticket} />
+      </div>
+    </>
   );
 }
 
@@ -1304,42 +1313,17 @@ function TicketCardContent({
   const playful = usePlayfulTouches();
   const showDone = playful && delivered && isRecentlyFinishedForViewer(ticket, now.getTime());
   const isNew = useContext(NewTicketContext)(ticket);
-  const needsYourInput = needsWhom(ticket.waiting_on, getCurrentUserId())?.kind === "you";
-  // The hand before the number, or the mark after it, says what the ticket waits on.
-  const plannedWait = ticket.wait?.kind === "until";
-  const cardLabels = ticket.labels.filter(
-    (label) => label.key !== "needs-human" && !(plannedWait && label.key === "waiting"),
-  );
+  // The mark after the number says what the ticket needs; a planned wait keeps its label.
+  const cardLabels = ticket.labels.filter((label) => label.key !== "needs-human");
+  const hasMark = cardMark(ticket, now.getTime(), getCurrentUserId()) !== null;
   return (
     <>
       <div className="flex items-start gap-2">
         <div className="min-w-0 flex-1">
           <div className="mb-0.5 flex items-center gap-2">
-            {needsYourInput && (
-              <InstantTooltip
-                content={
-                  <span className="flex flex-col gap-0.5">
-                    <span className="font-medium">Needs your input</span>
-                    <span className="text-muted-foreground">
-                      The ticket's question is for you. Answer it on the ticket.
-                    </span>
-                  </span>
-                }
-              >
-                {/* The sidebar's highlight: a pale tint with the glyph in the accent. */}
-                <span
-                  role="img"
-                  tabIndex={0}
-                  data-testid="needs-you"
-                  aria-label="Needs your input"
-                  className="grid size-6 shrink-0 place-items-center rounded-full bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)] outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <HandIcon aria-hidden className="ticket-input-hand size-[15px]" />
-                </span>
-              </InstantTooltip>
-            )}
             <TicketNumberLabel number={ticket.number} className="text-sm" />
-            <TicketWaitMark ticket={ticket} nowMs={now.getTime()} />
+            {/* Room for the mark drawn over this line. */}
+            {hasMark && <span aria-hidden className="size-6 shrink-0" />}
           </div>
           <h3 className="line-clamp-2 text-ui leading-snug font-medium wrap-anywhere">
             {ticket.title}
@@ -1377,8 +1361,7 @@ function TicketCardContent({
         <div className="flex shrink-0 items-center gap-2">
           {showDone && <OttoDoneMark />}
           <TicketCommentCount ticket={ticket} />
-          {/* Room for the stuck and agent icons drawn over this corner. */}
-          <TicketCardStatusSpace ticket={ticket} nowMs={now.getTime()} />
+          {/* Room for the agent icons drawn over this corner. */}
           <TicketAgentIconsSpace ticket={ticket} />
         </div>
       </div>
