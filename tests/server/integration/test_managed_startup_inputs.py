@@ -17,6 +17,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from sqlalchemy import event
 from starlette.datastructures import Headers
 
 from omnigent.db.db_models import current_workspace_id
@@ -158,12 +159,13 @@ async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> 
     return response.json()["id"]
 
 
-@pytest.mark.parametrize("cancelled,settle", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("case", ["failed", "cancelled", "settle", "retry", "ceiling", "snapshot"])
 async def test_saved_queue_admission_matches_visible_waiting_inputs(
-    teardown_env: _Env, cancelled: bool, settle: bool
+    teardown_env: _Env, case: str
 ) -> None:
     # This real-store journey guards hidden leftovers filling admission while the view is empty.
     env = teardown_env
+    cancelled = case in {"cancelled", "settle"}
     agent = await create_test_agent(env.client)
     session_id = env.conv_store.create_conversation(
         agent_id=agent["id"],
@@ -179,6 +181,51 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
             stable_id=uuid4().hex,
             data=MessageData(**_INPUT["data"]),
         )
+
+    startup = env.app.state.startup_inputs
+    if case == "retry":
+        # Concurrent retries must not overfill admission or strand settlement after failures.
+        failures = env.conv_store.append(session_id, [saved("failed") for _ in range(300)])
+        env.conv_store.append(
+            session_id, [saved("in_progress") for _ in range(MAX_PENDING_INPUTS - 1)]
+        )
+        await asyncio.gather(startup.retry(session_id), startup.retry(session_id))
+        items = env.conv_store.list_pending_inputs(session_id)
+        assert sum(item.status == "in_progress" for item in items) == MAX_PENDING_INPUTS
+        assert env.conv_store.get_item(session_id, failures[0].id).status == "in_progress"
+        assert sum(item.status == "failed" for item in items) == 299
+        assert env.conv_store.settle_pending_inputs(session_id) == []
+        return
+    if case == "ceiling":
+        # A separate storage ceiling must refuse a send without losing failed user messages.
+        failures = env.conv_store.append(
+            session_id, [saved("failed") for _ in range(10 * MAX_PENDING_INPUTS)]
+        )
+        response = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+        assert response.status_code == 409, response.text
+        assert "Undelivered messages are piling up" in response.text
+        assert env.conv_store.list_pending_inputs(session_id) == failures
+        return
+    if case == "snapshot":
+        # Failure history must not turn a session snapshot into a per-message query loop.
+        failures = env.conv_store.append(session_id, [saved("failed") for _ in range(3)])
+        budgets = []
+        for extra in (0, 297):
+            if extra:
+                failures += env.conv_store.append(
+                    session_id, [saved("failed") for _ in range(extra)]
+                )
+            with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
+                response = await env.client.get(f"/v1/sessions/{session_id}")
+            assert response.status_code == 200, response.text
+            budgets.append(sum(sql.lstrip().upper().startswith("SELECT") for sql in statements))
+            shown = response.json()["failed_inputs"]
+            assert shown[-1]["pending_id"] == pending_inputs.make_pending_id(
+                session_id, failures[-1].id
+            )
+        assert budgets[0] == budgets[1], budgets
+        assert len(shown) <= MAX_PENDING_INPUTS
+        return
 
     leftovers = env.conv_store.append(
         session_id,
@@ -202,7 +249,7 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
     assert refused.status_code == 409, refused.text
     assert "Too many messages waiting for startup" in refused.text
     assert len(env.conv_store.list_pending_inputs(session_id)) == MAX_PENDING_INPUTS * 2
-    if settle:
+    if case == "settle":
         # Settlement must page past hidden rows without weakening its waiting-row guard.
         with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
             submitted = env.conv_store.settle_pending_inputs(session_id, cancel=True)
@@ -1646,7 +1693,7 @@ async def test_failed_create_launch_is_visible_to_every_replica(
 
 
 async def test_undelivered_inputs_name_the_transcript_items_around_them(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+    startup_env: _Env, db_uri: str
 ) -> None:
     """Clients place each undelivered message next to the items saved around it, not last."""
     env = startup_env
@@ -1695,19 +1742,30 @@ async def test_undelivered_inputs_name_the_transcript_items_around_them(
 
     # An input resolved while its neighbors are read drops out; the read still succeeds.
     first_input, _ = env.conv_store.list_pending_inputs(session_id)
-    list_items = env.conv_store.list_items
+    observer = SqlAlchemyConversationStore(db_uri)
     resolved: list[str] = []
 
-    def resolve_before_neighbor_lookup(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
-        if kwargs.get("after") == first_input.id and not resolved:
-            assert env.conv_store.transition_pending_input(
-                conversation_id, first_input.id, expected="failed", status=None
-            )
+    def resolve_before_neighbor_lookup(
+        _connection: Any, _cursor: Any, statement: str, *_args: Any
+    ) -> None:
+        if (
+            statement.startswith("SELECT conversation_items.id, conversation_items.position")
+            and not resolved
+        ):
             resolved.append(first_input.id)
-        return list_items(conversation_id, *args, **kwargs)
+            assert observer.transition_pending_input(
+                session_id, first_input.id, expected="failed", status=None
+            )
 
-    monkeypatch.setattr(env.conv_store, "list_items", resolve_before_neighbor_lookup)
-    response = await env.client.get(f"/v1/sessions/{session_id}")
+    event.listen(
+        env.conv_store._conv_engine, "before_cursor_execute", resolve_before_neighbor_lookup
+    )
+    try:
+        response = await env.client.get(f"/v1/sessions/{session_id}")
+    finally:
+        event.remove(
+            env.conv_store._conv_engine, "before_cursor_execute", resolve_before_neighbor_lookup
+        )
     assert response.status_code == 200, response.text
     assert resolved == [first_input.id]
     assert response.json()["failed_inputs"] == [second]

@@ -30,6 +30,7 @@ from sqlalchemy import (
     select,
     text,
     tuple_,
+    union_all,
     update,
 )
 from sqlalchemy.engine import CursorResult
@@ -126,6 +127,7 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     MAX_PENDING_INPUTS,
     MAX_SESSION_FAMILY_MEMBERS,
+    MAX_STORED_PENDING_INPUTS,
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
@@ -977,6 +979,33 @@ def _fetch_search_snippets(
         if snippet is not None:
             out[conv_id] = snippet
     return out
+
+
+def _waiting_input_status_codes(startup_state: str | None) -> list[int]:
+    return [
+        code
+        for status, code in ITEM_STATUS.items()
+        if pending_input_is_waiting(status, startup_state)
+    ]
+
+
+def _count_waiting_inputs(
+    session: Session, conversation_id: str, startup_state: str | None
+) -> int:
+    return len(
+        list(
+            session.scalars(
+                select(SqlConversationItem.id)
+                .where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                    SqlConversationItem.status.in_(_waiting_input_status_codes(startup_state)),
+                )
+                .limit(MAX_PENDING_INPUTS)
+            )
+        )
+    )
 
 
 def _to_item(row: SqlConversationItem, data_json: str) -> ConversationItem:
@@ -3322,6 +3351,122 @@ class SqlAlchemyConversationStore(ConversationStore):
         items = [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
         return items, rows[-1].position if more else None
 
+    def pending_input_snapshot(
+        self, conversation_id: str, startup_state: str | None
+    ) -> tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]:
+        neighbor_limit = 20
+        # Five failures keep their two sets of neighbors within the existing row budget.
+        failed_limit = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT // (2 * neighbor_limit)
+        failed_status = encode_item_status("failed")
+        scope = (
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id == conversation_id,
+        )
+        with self._conv_session("pending_input_snapshot") as session:
+            candidates = list(
+                session.scalars(
+                    select(SqlConversationItem)
+                    .where(
+                        *scope,
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        SqlConversationItem.status.in_(
+                            [*_waiting_input_status_codes(startup_state), failed_status]
+                        ),
+                    )
+                    .order_by(
+                        case((SqlConversationItem.status == failed_status, 1), else_=0),
+                        SqlConversationItem.position.desc(),
+                    )
+                    .limit(MAX_PENDING_INPUTS + failed_limit)
+                )
+            )
+        failures = [row for row in candidates if row.status == failed_status][:failed_limit]
+        rows = sorted(
+            [row for row in candidates if row.status != failed_status] + failures,
+            key=lambda row: row.position,
+        )
+        decoded = self._decode_item_data_batch([row.data for row in rows])
+        items = [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
+        neighbors: dict[str, tuple[list[str], list[str]]] = {}
+        if failures:
+            with self._conv_session("pending_input_neighbors") as session:
+                anchors = session.execute(
+                    select(SqlConversationItem.id, SqlConversationItem.position).where(
+                        *scope,
+                        SqlConversationItem.id.in_([row.id for row in failures]),
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        SqlConversationItem.status == failed_status,
+                    )
+                ).all()
+                parts = []
+                for item_id, position in anchors:
+                    neighbors[item_id] = ([], [])
+                    for direction in (0, 1):
+                        part = (
+                            select(
+                                literal(item_id).label("anchor_id"),
+                                SqlConversationItem.id.label("neighbor_id"),
+                                literal(direction).label("direction"),
+                                SqlConversationItem.position.label("neighbor_position"),
+                            )
+                            .where(
+                                *scope,
+                                SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+                                SqlConversationItem.position < position
+                                if direction == 0
+                                else SqlConversationItem.position > position,
+                            )
+                            .order_by(
+                                SqlConversationItem.position.desc()
+                                if direction == 0
+                                else SqlConversationItem.position.asc()
+                            )
+                            .limit(neighbor_limit)
+                            .subquery()
+                        )
+                        parts.append(select(part))
+                if parts:
+                    combined = union_all(*parts).subquery()
+                    query = select(combined).order_by(
+                        combined.c.anchor_id,
+                        combined.c.direction,
+                        case(
+                            (combined.c.direction == 0, -combined.c.neighbor_position),
+                            else_=combined.c.neighbor_position,
+                        ),
+                    )
+                    for item_id, neighbor_id, direction, _position in session.execute(query):
+                        neighbors[item_id][direction].append(neighbor_id)
+        return items, neighbors
+
+    def retry_pending_inputs(self, conversation_id: str) -> int:
+        def write(session: Session) -> int:
+            self._lock_conversation(session, conversation_id)
+            label = session.get(
+                SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
+            )
+            room = MAX_PENDING_INPUTS - _count_waiting_inputs(
+                session, conversation_id, label.value if label is not None else None
+            )
+            rows = list(
+                session.scalars(
+                    select(SqlConversationItem)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == conversation_id,
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        SqlConversationItem.status == encode_item_status("failed"),
+                    )
+                    .order_by(SqlConversationItem.position)
+                    .limit(room)
+                )
+            )
+            for row in rows:
+                row.status = encode_item_status("in_progress")
+            return len(rows)
+
+        return run_write_transaction(self._conv_session_immediate, "retry_pending_inputs", write)
+
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
         """Settle startup and queued inputs under the same lock as claims and appends."""
 
@@ -3962,28 +4107,29 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationLabel, (workspace_id, conversation_id, STARTUP_LABEL)
                 )
                 startup_state = startup.value if startup is not None else None
-                waiting_statuses = [
-                    code
-                    for status, code in ITEM_STATUS.items()
-                    if pending_input_is_waiting(status, startup_state)
-                ]
-                queued = list(
-                    session.scalars(
+                stored = session.scalar(
+                    select(func.count()).select_from(
                         select(SqlConversationItem.id)
                         .where(
                             SqlConversationItem.workspace_id == workspace_id,
                             SqlConversationItem.conversation_id == conversation_id,
                             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-                            SqlConversationItem.status.in_(waiting_statuses),
                         )
-                        .limit(MAX_PENDING_INPUTS)
+                        .limit(MAX_STORED_PENDING_INPUTS)
+                        .subquery()
                     )
                 )
+                if (stored or 0) + len(new_pending) > MAX_STORED_PENDING_INPUTS:
+                    raise OmnigentError(
+                        "Undelivered messages are piling up. Resend them or start a new session.",
+                        code=ErrorCode.CONFLICT,
+                    )
+                queued = _count_waiting_inputs(session, conversation_id, startup_state)
                 new_waiting = sum(
                     pending_input_is_waiting(status, startup_state)
                     for status in new_pending.values()
                 )
-                if len(queued) + new_waiting > MAX_PENDING_INPUTS:
+                if queued + new_waiting > MAX_PENDING_INPUTS:
                     raise OmnigentError(
                         "Too many messages waiting for startup", code=ErrorCode.CONFLICT
                     )

@@ -25,7 +25,7 @@ from omnigent.entities.conversation import (
     SlashCommandData,
     StartupInputOptions,
 )
-from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
@@ -77,9 +77,6 @@ _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
     "if the agent didn't act on it, send it again."
 )
-# How many transcript items on each side of an undelivered input its snapshot names.
-# Not every item renders, so clients place the message next to the nearest one they show.
-_NEIGHBOR_ITEM_LIMIT = 20
 
 
 def _feature_enabled(app: Any, feature: Feature) -> bool:
@@ -747,7 +744,10 @@ class ManagedStartupInputs:
             return [], []
         queued: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
-        for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+        items, neighbor_ids = await asyncio.to_thread(
+            self.conversations.pending_input_snapshot, session_id, conv.labels.get(STARTUP_LABEL)
+        )
+        for item in items:
             waiting = pending_input_is_waiting(item.status, conv.labels.get(STARTUP_LABEL))
             if not waiting and item.status != "failed":
                 continue
@@ -761,28 +761,13 @@ class ManagedStartupInputs:
             if waiting:
                 queued.append(entry)
                 continue
-            neighbors = await asyncio.to_thread(self._neighbor_item_ids, session_id, item.id)
+            neighbors = neighbor_ids.get(item.id)
             if neighbors is not None:
                 preceding, following = neighbors
                 failed.append(
                     {**entry, "preceding_item_ids": preceding, "following_item_ids": following}
                 )
         return queued, failed
-
-    def _neighbor_item_ids(
-        self, session_id: str, item_id: str
-    ) -> tuple[list[str], list[str]] | None:
-        """The ids of the items saved just before and after an input, or None once it is gone."""
-        try:
-            preceding = self.conversations.list_items(
-                session_id, limit=_NEIGHBOR_ITEM_LIMIT, after=item_id, order="desc"
-            )
-            following = self.conversations.list_items(
-                session_id, limit=_NEIGHBOR_ITEM_LIMIT, after=item_id, order="asc"
-            )
-        except StaleCursorError:
-            return None
-        return [item.id for item in preceding.data], [item.id for item in following.data]
 
     def host_changed(self, app: Any, host_id: str) -> None:
         if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
@@ -1359,17 +1344,7 @@ class ManagedStartupInputs:
             drain[1].set()
 
     async def retry(self, session_id: str) -> bool:
-        changed = False
-        for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
-            if item.status == "failed":
-                changed |= await asyncio.to_thread(
-                    self.conversations.transition_pending_input,
-                    session_id,
-                    item.id,
-                    expected="failed",
-                    status="in_progress",
-                )
-        return changed
+        return bool(await asyncio.to_thread(self.conversations.retry_pending_inputs, session_id))
 
     async def cancel(self, session_id: str) -> None:
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)

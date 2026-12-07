@@ -41,6 +41,7 @@ class DeliveryClaim:
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
 MAX_PENDING_INPUTS = 100
+MAX_STORED_PENDING_INPUTS = 10 * MAX_PENDING_INPUTS
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
 # tree is read in pages or not at all, depending on the reader.
 SPAWN_TREE_READ_CAP = 2000
@@ -662,6 +663,16 @@ class ConversationStore(ABC):
             items.extend(page)
             if after is None:
                 return items
+
+    def pending_input_snapshot(
+        self, conversation_id: str, startup_state: str | None
+    ) -> tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]:
+        """Read waiting inputs and recent failures with bounded transcript neighbors."""
+        raise NotImplementedError
+
+    def retry_pending_inputs(self, conversation_id: str) -> int:
+        """Re-admit the oldest failed inputs atomically, up to the waiting capacity."""
+        raise NotImplementedError
 
     def transition_pending_input(
         self,
