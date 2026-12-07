@@ -427,7 +427,7 @@ def test_answer_sheet_returns_focus_to_its_card(page: Page, spaces_server: str) 
     # Escape is not an answer: the question still waits.
     assert _pending(base, question_id), "Escape should not answer the question"
 
-    # The space opens at most one answer sheet a second, so the second open waits out that interval.
+    # The space opens at most one answer sheet a second; wait out that interval.
     page.wait_for_timeout(1_100)
     answer.click()
     expect(popover).to_be_visible(timeout=_UI_MS)
