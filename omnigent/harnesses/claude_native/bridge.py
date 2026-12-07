@@ -9382,12 +9382,14 @@ def _tool_relay_handler_factory(
             # Heavy policy imports stay off this module's import path (hook
             # subprocesses import it); the relay runs inside the runner
             # process where these modules are already loaded.
-            import httpx
 
             from omnigent.native.native_policy_hook import (
+                _EVALUATE_POLICY_HELD_POLL_FLOOR_S,
                 _EVALUATE_POLICY_RETRY_BUDGET_S,
                 _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S,
                 _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                _HELD_POLL_SEVER_ERRORS,
+                _UNREACHABLE_OR_TORN_ERRORS,
                 evaluation_response_to_hook_output,
                 fail_ask_hook_output,
                 hook_payload_to_evaluation_request,
@@ -9429,15 +9431,18 @@ def _tool_relay_handler_factory(
             verdict: object = None
             last_error: str | None = None
             attempts = 0
-            non_connect_failures = 0
+            from omnigent.util.http_retry import (
+                bounded_retry_after_seconds,
+                jittered_retry_delay,
+            )
+
             deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
-            retry_delay = 0.4
-            while non_connect_failures < 3:
-                if attempts:
-                    time.sleep(retry_delay)
+            while True:
                 attempts += 1
-                retry_delay = 0.4
+                attempt_started = time.monotonic()
+                held_poll_severed = False
+                retry_delay = backoff_s
                 future = asyncio.run_coroutine_threadsafe(
                     policy_client.post(url, json=request_body), loop
                 )
@@ -9445,24 +9450,50 @@ def _tool_relay_handler_factory(
                     resp = future.result(timeout=86400.0)
                 except Exception as exc:  # noqa: BLE001 — shaped fail-closed below
                     last_error = str(exc).strip() or type(exc).__name__
-                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                        # Resolver failures can outlast three quick attempts.
-                        if time.monotonic() + backoff_s >= deadline:
-                            break
-                        retry_delay = backoff_s
-                        backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
-                    else:
-                        non_connect_failures += 1
-                    continue
-                if resp.status_code != HTTPStatus.OK:
+                    held_poll_severed = (
+                        isinstance(exc, _HELD_POLL_SEVER_ERRORS)
+                        and time.monotonic() - attempt_started
+                        >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
+                    )
+                    if not isinstance(exc, _UNREACHABLE_OR_TORN_ERRORS):
+                        break
+                else:
+                    if resp.status_code == HTTPStatus.OK:
+                        try:
+                            verdict = json.loads(resp.content)
+                        except (ValueError, TypeError):
+                            last_error = "malformed EvaluationResponse body"
+                        break
                     last_error = f"server returned HTTP {resp.status_code}"
-                    non_connect_failures += 1
+                    if resp.status_code == 429:
+                        retry_delay = bounded_retry_after_seconds(
+                            resp,
+                            fallback=backoff_s,
+                            max_delay=_EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                        )
+                    elif resp.status_code >= 500 or resp.status_code == 499:
+                        held_poll_severed = (
+                            time.monotonic() - attempt_started
+                            >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
+                        )
+                    else:
+                        break
+                if held_poll_severed:
+                    deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
+                    backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
                     continue
-                try:
-                    verdict = json.loads(resp.content)
-                except (ValueError, TypeError):
-                    last_error = "malformed EvaluationResponse body"
-                break
+                retry_delay = (
+                    jittered_retry_delay(
+                        None,
+                        backoff=retry_delay,
+                        max_delay=_EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                    )
+                    or backoff_s
+                )
+                if time.monotonic() + retry_delay >= deadline:
+                    break
+                time.sleep(retry_delay)
+                backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
             if not isinstance(verdict, dict) or not verdict.get("result"):
                 _logger.warning(
                     "policy_eval_relay_failure: session=%s hook_event=%s "

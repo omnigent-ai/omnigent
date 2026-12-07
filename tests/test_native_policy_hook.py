@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1383,21 +1385,30 @@ def test_documented_tool_response_takes_precedence() -> None:
     assert result["event"]["data"]["result"] == "actual result"
 
 
-@pytest.mark.parametrize("failure", ["drop", "503"])
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("hook_kind", "scenario"),
+    ("hook_kind", "scenario", "failure"),
     [
-        ("policy", "short"),
-        ("policy", "exhausted"),
-        ("permission", "long"),
-        ("policy", "held"),
-        ("permission", "held"),
-    ],
+        (kind, scenario, fault)
+        for kind, scenario in [
+            ("policy", "short"),
+            ("policy", "exhausted"),
+            ("permission", "long"),
+            ("policy", "held"),
+            ("permission", "held"),
+            ("relay", "short"),
+            ("relay", "exhausted"),
+            ("relay", "held"),
+        ]
+        for fault in ["drop", "503"]
+    ]
+    + [("policy", "exhausted", "proxy")],
 )
-def test_hook_outage_grid(
-    monkeypatch: pytest.MonkeyPatch, failure: str, hook_kind: str, scenario: str
+async def test_hook_outage_grid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str, hook_kind: str, scenario: str
 ) -> None:
     # Real HTTP faults guard retry timing and stable decisions that isolated client stubs miss.
+    from omnigent.harnesses.claude_native import bridge as relay_bridge
     from omnigent.harnesses.claude_native import hook as permission_hook
 
     now = 0.0
@@ -1409,12 +1420,13 @@ def test_hook_outage_grid(
         nonlocal now
         now += seconds
 
-    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep, time=time.time)
     monkeypatch.setattr(native_policy_hook, "time", clock)
     monkeypatch.setattr(permission_hook, "time", clock)
+    monkeypatch.setattr(relay_bridge, "time", clock)
     verdict = (
         {"result": "POLICY_ACTION_DENY"}
-        if hook_kind == "policy"
+        if hook_kind in {"policy", "relay"}
         else {
             "hookSpecificOutput": {
                 "hookEventName": "PermissionRequest",
@@ -1426,6 +1438,10 @@ def test_hook_outage_grid(
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args: object) -> None:
             pass
+
+        def do_CONNECT(self) -> None:
+            attempts.append((now, {}))
+            self.send_error(503)
 
         def do_POST(self) -> None:
             nonlocal now, held_ended_at, recovery_at
@@ -1454,7 +1470,47 @@ def test_hook_outage_grid(
     thread.start()
     try:
         url = f"http://127.0.0.1:{server.server_port}/hook"
-        if hook_kind == "policy":
+        if failure == "proxy":
+            _point_proxy_env_at(monkeypatch, url)
+            url = "https://policy.example.test/hook"
+        if hook_kind == "relay":
+            from omnigent.harnesses.pi_native import bridge as pi_bridge
+
+            monkeypatch.setattr(pi_bridge, "_BRIDGE_ROOT", tmp_path / "pi-native")
+            bridge_dir = pi_bridge.prepare_bridge_dir("conv_outage")
+
+            async def unused_executor(
+                name: str, arguments: dict[str, object]
+            ) -> dict[str, object]:
+                raise AssertionError("the policy relay must not execute tools")
+
+            async with httpx.AsyncClient(base_url=url, trust_env=False) as client:
+                relay = relay_bridge.start_tool_relay(
+                    bridge_dir=bridge_dir,
+                    tools=[],
+                    tool_executor=unused_executor,
+                    loop=asyncio.get_running_loop(),
+                    policy_client=client,
+                    session_id="conv_outage",
+                )
+                try:
+                    info = json.loads((bridge_dir / "tool_relay.json").read_text())
+                    response = await asyncio.to_thread(
+                        httpx.post,
+                        info["url"] + "/hook/claude/evaluate-policy",
+                        headers={"Authorization": "Bearer " + info["token"]},
+                        json={
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "Read",
+                            "tool_input": {},
+                        },
+                    )
+                    error = None
+                finally:
+                    relay.close()
+            if scenario != "exhausted":
+                verdict = evaluation_response_to_hook_output("PreToolUse", verdict)
+        elif hook_kind == "policy":
             response, error = post_evaluate_with_retry(url, {}, {"event": {}}, 86400.0, "policy")
         else:
             response = permission_hook._post_hook_with_reattach(
@@ -1466,7 +1522,11 @@ def test_hook_outage_grid(
         server.server_close()
         thread.join(timeout=5)
 
-    if scenario == "exhausted":
+    if scenario == "exhausted" and hook_kind == "relay":
+        assert response is not None
+        assert response.json()["hookSpecificOutput"]["permissionDecision"] == "ask"
+        assert 170.0 <= now <= 180.0
+    elif scenario == "exhausted":
         assert response is None
         assert error and "retry budget exhausted" in error
         assert 170.0 <= now <= 180.0
@@ -1478,6 +1538,9 @@ def test_hook_outage_grid(
         assert response.json() == verdict
         assert error is None
         assert now >= recovery_at
-    assert len({body["_omnigent_elicitation_id"] for _, body in attempts}) == 1
+    if failure == "proxy":
+        assert len(attempts) > 1, "a refused CONNECT must retry within the outage budget"
+    else:
+        assert len({body["_omnigent_elicitation_id"] for _, body in attempts}) == 1
     if scenario == "held":
         assert attempts[1][0] == held_ended_at, "a healthy hold must reattach without a backoff"

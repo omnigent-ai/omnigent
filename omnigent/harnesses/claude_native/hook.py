@@ -127,9 +127,8 @@ def _never_connected_errors() -> tuple[type[Exception], ...]:
 # an unusually aggressive proxy/LB whose idle timeout is under 10s can lower
 # this via OMNIGENT_HOOK_HELD_POLL_FLOOR_S so their legitimate slow-human severs
 # reattach immediately instead of backing off; the default
-# suits typical proxies. Floored at 0 (a negative would make every sever a
-# held poll, disabling flap detection).
-_PERMISSION_HELD_POLL_FLOOR_S = max(0.0, _env_float("OMNIGENT_HOOK_HELD_POLL_FLOOR_S", 10.0))
+# suits typical proxies. A positive floor keeps instant failures from spinning.
+_PERMISSION_HELD_POLL_FLOOR_S = max(0.1, _env_float("OMNIGENT_HOOK_HELD_POLL_FLOOR_S", 10.0))
 # Fail-fast budget for the synchronous ``/clear`` and ``/fork`` session
 # rotations that run inside the SessionStart hook to gate Claude's
 # welcome banner. Unlike the permission long-poll these are quick

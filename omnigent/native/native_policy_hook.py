@@ -60,6 +60,8 @@ _HELD_POLL_SEVER_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError)
 _UNREACHABLE_OR_TORN_ERRORS = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
+    # ProxyError is a failed proxy handshake; no origin request has been sent.
+    httpx.ProxyError,
     httpx.ReadError,
     httpx.WriteError,
     httpx.RemoteProtocolError,

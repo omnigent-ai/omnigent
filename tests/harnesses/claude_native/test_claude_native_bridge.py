@@ -16528,6 +16528,7 @@ def _policy_retry_clock(monkeypatch: pytest.MonkeyPatch) -> Mock:
 
     clock.sleep.side_effect = advance
     monkeypatch.setattr(claude_native_bridge, "time", clock)
+    monkeypatch.setattr("omnigent.util.http_retry.random.uniform", lambda lower, _upper: lower)
     return clock
 
 
@@ -16974,13 +16975,13 @@ async def test_hook_evaluate_endpoint_exhausts_connect_retry_budget(
             assert json.loads(body)["hookSpecificOutput"]["permissionDecision"] == "ask"
         else:
             assert body == "", "PostToolUse must still fail open"
-        assert client.calls == 6
+        assert client.calls == 21
         assert [call.args[0] for call in _policy_retry_clock.sleep.call_args_list] == [
             1,
             2,
             4,
             8,
-            10,
+            *([10] * 16),
         ]
     finally:
         relay.close()
@@ -16997,7 +16998,7 @@ async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
     _policy_retry_clock: Mock,
     failure: int | Exception,
 ) -> None:
-    """HTTP, auth, and held-poll failures retain the existing three attempts."""
+    """Transient faults use the outage budget; permanent rejections stop immediately."""
     client = _ScriptedPolicyClient(failure)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -17009,8 +17010,11 @@ async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
         )
         output = json.loads(body)
         assert output["hookSpecificOutput"]["permissionDecision"] == "ask"
-        assert client.calls == 3
-        assert [call.args[0] for call in _policy_retry_clock.sleep.call_args_list] == [0.4, 0.4]
+        transient = failure == 504 or isinstance(failure, httpx.ReadError)
+        assert client.calls == (21 if transient else 1)
+        assert [call.args[0] for call in _policy_retry_clock.sleep.call_args_list] == (
+            [1, 2, 4, 8, *([10] * 16)] if transient else []
+        )
     finally:
         relay.close()
 

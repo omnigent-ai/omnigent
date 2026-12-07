@@ -94,14 +94,14 @@ from the stale card in that gap was accepted with `202` but had no effect, and
 the turn stayed blocked until the user answered the returned card. Codex keeps
 retrying for up to a day, so for Codex this is also the 120 s outcome.
 
-### R2: Long outage moves the approval to the terminal
+### R2: Hooks wait through a server outage
 
-Claude only. After `OMNIGENT_HOOK_MAX_RETRIES` (40) consecutive failed re-POSTs, about 17 minutes
-of backoff, the hook gives up and Claude Code falls back to its own terminal
-prompt. When the link returns, the web never shows the card again, and an
-approval the user already gave while the host was offline never reaches
-Claude. The session stays `running`, and new messages queue behind a prompt
-that only the terminal can answer.
+Policy checks retry transient failures for about three minutes of continuous
+outage, then ask a person or block according to the hook event. Claude permission
+requests keep retrying within their day-long human-answer window, with backoff;
+`OMNIGENT_HOOK_MAX_RETRIES` no longer caps that wait. A healthy held poll cut by a
+proxy reattaches immediately with the same approval identity. Hooks never approve
+without a server decision.
 
 ### R4: Stop reports success while the host is unreachable
 

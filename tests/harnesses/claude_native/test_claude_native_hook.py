@@ -3478,37 +3478,30 @@ def test_reattach_auth_lapse_retry_stops_at_deadline(
     assert max(sleeps) == claude_native_hook._PERMISSION_RETRY_MAX_BACKOFF_S
 
 
-def test_held_poll_floor_is_env_overridable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``OMNIGENT_HOOK_HELD_POLL_FLOOR_S`` tunes the flap-vs-held boundary.
-
-    Operators behind an aggressive proxy whose idle timeout is under the 10s
-    default can lower the floor so their legitimate slow-human severs stay
-    classified as held polls (reset), not flaps (counted) — closing the one
-    narrow human-capping edge. A malformed value falls back to the default.
-    """
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("3.5", 3.5),
+        ("0", 0.1),
+        ("not-a-number", 10.0),
+        ("inf", 10.0),
+        ("nan", 10.0),
+        ("-inf", 10.0),
+    ],
+)
+def test_held_poll_floor_is_env_overridable(
+    monkeypatch: pytest.MonkeyPatch, raw: str, expected: float
+) -> None:
+    # A zero floor must not classify instant failures as healthy and spin without backoff.
     import importlib
 
-    monkeypatch.setenv("OMNIGENT_HOOK_HELD_POLL_FLOOR_S", "3.5")
+    monkeypatch.setenv("OMNIGENT_HOOK_HELD_POLL_FLOOR_S", raw)
     reloaded = importlib.reload(claude_native_hook)
     try:
-        assert reloaded._PERMISSION_HELD_POLL_FLOOR_S == 3.5
+        assert expected == reloaded._PERMISSION_HELD_POLL_FLOOR_S
     finally:
         monkeypatch.delenv("OMNIGENT_HOOK_HELD_POLL_FLOOR_S", raising=False)
         importlib.reload(claude_native_hook)
-
-    # Malformed / non-finite overrides must not crash the hook or silently
-    # disable flap detection — each falls back to the 10s default. "inf" would
-    # make every sever a held poll; "nan" makes held_s < floor always False.
-    for bad in ("not-a-number", "inf", "nan", "-inf"):
-        monkeypatch.setenv("OMNIGENT_HOOK_HELD_POLL_FLOOR_S", bad)
-        reloaded = importlib.reload(claude_native_hook)
-        try:
-            assert reloaded._PERMISSION_HELD_POLL_FLOOR_S == 10.0, (
-                f"bad floor {bad!r} not rejected"
-            )
-        finally:
-            monkeypatch.delenv("OMNIGENT_HOOK_HELD_POLL_FLOOR_S", raising=False)
-            importlib.reload(claude_native_hook)
 
 
 def test_reattach_never_resolving_severs_are_bounded_by_deadline(
