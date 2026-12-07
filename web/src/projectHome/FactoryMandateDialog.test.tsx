@@ -45,27 +45,47 @@ interface Recorded {
   body: unknown;
 }
 
-/** Serves a project whose mandate saves change what later reads return. */
+interface Proposal {
+  id: string;
+  text: string;
+  source_session_id: string | null;
+  updated_at: number;
+}
+
+/**
+ * Serves a project whose mandate saves change what later reads return. With beta on, it
+ * also keeps the mandate proposals that agents post and people accept or dismiss.
+ */
 function serve({
   mandate,
   level,
   refuseSave = false,
   saveGate,
+  betaAvailable = false,
 }: {
   mandate: string;
   level: number;
   refuseSave?: boolean;
   /** Holds the save's response until it settles. */
   saveGate?: Promise<void>;
+  betaAvailable?: boolean;
 }) {
   // Tests change these to refuse saves or fail the next settings reads.
-  const state = { mandate, refuseSave, failSettingsReads: 0, recorded: [] as Recorded[] };
+  const state = {
+    mandate,
+    refuseSave,
+    failSettingsReads: 0,
+    recorded: [] as Recorded[],
+    proposals: [] as Proposal[],
+  };
   const settings = () => ({
     enabled: true,
+    beta_available: betaAvailable,
     mandate: state.mandate,
     stages: { stages: [{ id: "open", name: "Open" }] },
     permission_level: level,
   });
+  const proposals = `${PROJECT}/factory/mandate-proposals`;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -84,6 +104,25 @@ function serve({
         reply = [500, { error: { code: "internal", message: "Settings unavailable" } }];
       } else if (url.pathname === `${PROJECT}/factory`) {
         reply = [200, settings()];
+      } else if (betaAvailable && url.pathname === proposals && method === "POST") {
+        const proposal = {
+          id: `proposal-${state.proposals.length + 1}`,
+          text: (body as { text: string }).text,
+          source_session_id: "agent-session",
+          updated_at: 1,
+        };
+        state.proposals.push(proposal);
+        reply = [200, proposal];
+      } else if (betaAvailable && url.pathname === proposals) {
+        reply = [200, { items: state.proposals, next_cursor: null }];
+      } else if (betaAvailable && url.pathname.startsWith(`${proposals}/`) && method === "POST") {
+        const [id, action] = url.pathname.slice(proposals.length + 1).split("/");
+        const proposal = state.proposals.find((item) => item.id === id);
+        if (proposal) {
+          state.proposals = state.proposals.filter((item) => item !== proposal);
+          if (action === "accept") state.mandate = proposal.text;
+          reply = [200, action === "accept" ? { accepted: true } : { dismissed: true }];
+        }
       } else if (url.pathname === `${PROJECT}/factory/settings` && method === "PATCH") {
         await saveGate;
         if (state.refuseSave)
@@ -343,5 +382,99 @@ describe("Factory mandate dialog", () => {
     expect(await screen.findByRole("menuitem", { name: "Rename project" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: /mandate/ })).toBeNull();
     expect(server.recorded.filter((request) => request.path.includes("/factory"))).toEqual([]);
+  });
+});
+
+describe("mandate proposals", () => {
+  /** An agent proposes a whole new mandate, as its `mandate_propose` tool does. */
+  async function propose(text: string) {
+    await fetch(`${PROJECT}/factory/mandate-proposals`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+  }
+
+  it("shows an agent's proposal as a diff; accepting makes it the mandate and dismissing leaves it", async () => {
+    const server = serve({
+      mandate: "Keep payments safe.\nShip weekly.",
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+    });
+    await propose("Keep payments safe.\nShip daily.");
+    await propose("Ship whenever.");
+    renderHeader();
+    const { dialog, field } = await openMandateEditor();
+
+    const section = await within(dialog).findByRole("region", { name: "Proposed changes" });
+    const cards = within(section).getAllByRole("group", { name: "Proposed mandate" });
+    expect(cards).toHaveLength(2);
+    const diff = within(cards[0]).getByTestId("factory-mandate-proposal-diff");
+    expect(diff.querySelector('[data-kind="removed"]')).toHaveTextContent("Ship weekly.");
+    expect(diff.querySelector('[data-kind="added"]')).toHaveTextContent("Ship daily.");
+
+    fireEvent.click(within(cards[0]).getByRole("button", { name: "Accept" }));
+    await waitFor(() =>
+      expect(within(section).getAllByRole("group", { name: "Proposed mandate" })).toHaveLength(1),
+    );
+    expect(server.mandate).toBe("Keep payments safe.\nShip daily.");
+    // The draft follows the accepted mandate, so nothing is left unsaved.
+    expect(field).toHaveValue("Keep payments safe.\nShip daily.");
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+
+    const remaining = within(section).getByRole("group", { name: "Proposed mandate" });
+    fireEvent.click(within(remaining).getByRole("button", { name: "Dismiss" }));
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull(),
+    );
+    expect(server.mandate).toBe("Keep payments safe.\nShip daily.");
+    expect(writes(server.recorded).map(({ method, path }) => `${method} ${path}`)).toEqual([
+      `POST ${PROJECT}/factory/mandate-proposals`,
+      `POST ${PROJECT}/factory/mandate-proposals`,
+      `POST ${PROJECT}/factory/mandate-proposals/proposal-1/accept`,
+      `POST ${PROJECT}/factory/mandate-proposals/proposal-2/dismiss`,
+    ]);
+  });
+
+  it("waits for unsaved edits before accepting a replacement", async () => {
+    serve({ mandate: "Keep payments safe.", level: LEVEL_MANAGE, betaAvailable: true });
+    await propose("Keep payments fast.");
+    renderHeader();
+    const { dialog, field } = await openMandateEditor();
+    const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
+    fireEvent.change(field, { target: { value: "Keep payments safe and small." } });
+    expect(within(card).getByRole("button", { name: "Accept" })).toBeDisabled();
+    expect(card).toHaveTextContent("Save or cancel your edits before accepting a replacement.");
+    expect(within(card).getByRole("button", { name: "Dismiss" })).toBeEnabled();
+  });
+
+  it("shows proposals without Accept or Dismiss to a shared Editor", async () => {
+    ownership.owned = false;
+    const server = serve({
+      mandate: "Keep payments safe.",
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+    });
+    await propose("Keep payments fast.");
+    renderHeader();
+    await openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "View mandate" }));
+    const dialog = await screen.findByRole("dialog", { name: "Mandate" });
+    const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
+    expect(within(dialog).getByRole("region", { name: "Proposed changes" })).toHaveTextContent(
+      "They apply only once a Manager or the project owner accepts them.",
+    );
+    expect(within(card).queryByRole("button")).toBeNull();
+    expect(writes(server.recorded)).toHaveLength(1);
+  });
+
+  it("asks for no proposals where beta features are off", async () => {
+    const server = serve({ mandate: "Keep payments safe.", level: LEVEL_MANAGE });
+    renderHeader();
+    const { dialog } = await openMandateEditor();
+    expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull();
+    expect(server.recorded.filter((request) => request.path.includes("mandate-proposals"))).toEqual(
+      [],
+    );
   });
 });
