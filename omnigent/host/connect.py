@@ -1664,6 +1664,10 @@ class HostProcess:
         chrome_pid = self._chrome_browser.child_pid if self._chrome_browser is not None else None
         if chrome_pid is not None:
             pids.add(chrome_pid)
+        # Likewise the visible setup Chrome; setup waits on its exit.
+        setup = self._chrome_profile_setup
+        if setup is not None and (setup_pid := setup.child_pid) is not None:
+            pids.add(setup_pid)
         pids.update(
             pid
             for active in self._active_harness_logins.values()

@@ -1108,10 +1108,14 @@ async def bridge_chrome_browser_to_websocket(
             state = await asyncio.to_thread(read_state, state_path)
             if state.setup.state == SETUP_RUNNING:
                 # Setup holds Chrome, and reopens and records each session's tabs
-                # before it ends; attaching earlier would claim them.
-                await websocket.send_text(
-                    json.dumps(profile_status("", profile_setup, state).to_message())
+                # before it ends; attaching earlier would claim them. The host may
+                # run setup on the server's setting, which this runner may lack.
+                setting_up = ProfileStatus(
+                    "setting_up",
+                    message=state.setup.message,
+                    started_by_session=state.setup.started_by_session,
                 )
+                await websocket.send_text(json.dumps(setting_up.to_message()))
                 raise ChromeBrowserError(
                     "Chrome browser setup is running",
                     close_code=WS_CLOSE_CHROME_BROWSER_SETTING_UP,

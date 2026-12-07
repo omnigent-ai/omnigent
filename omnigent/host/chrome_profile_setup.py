@@ -375,8 +375,15 @@ class ChromeProfileSetup:
         self._setup_id: str | None = None
         self._cancel = asyncio.Event()
         self._resetting = False
+        self._setup_process: asyncio.subprocess.Process | None = None
         # Set by close(): the host is stopping, so setup doesn't relaunch Chrome.
         self._stopping = False
+
+    @property
+    def child_pid(self) -> int | None:
+        """The setup Chrome's pid until asyncio has collected its exit status."""
+        process = self._setup_process
+        return process.pid if process is not None and process.returncode is None else None
 
     @property
     def running_setup_id(self) -> str | None:
@@ -601,6 +608,7 @@ class ChromeProfileSetup:
         except OSError:
             _logger.exception("Could not start the Chrome browser setup window")
             return REASON_LAUNCH_FAILED
+        self._setup_process = process
         try:
             ended = await self._follow(cdp, setting, already_set_up)
         except (ConnectionError, TimeoutError):
