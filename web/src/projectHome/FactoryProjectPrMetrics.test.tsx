@@ -197,9 +197,7 @@ it.each([200, 400])(
     fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
     expect(await screen.findByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Load more PRs" }));
-    expect(
-      await screen.findByText(/The recorded PR list changed while loading/),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/This PR list needs to be reloaded/)).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /example\/repo/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "Load more PRs" })).toBeNull();
     const reads = requested.length;
@@ -232,15 +230,17 @@ it.each([null, { complete: false, generation: "A" }, { complete: true }])(
 );
 
 it.each([
-  [401, "prs"],
-  [403, "prs"],
-  [404, "prs"],
-  [403, "stats"],
-  [403, "rebuild"],
+  [401, "prs", 200],
+  [403, "prs", 200],
+  [404, "prs", 200],
+  [403, "stats", 200],
+  [403, "rebuild", 200],
+  [404, "rebuild", 200],
+  [404, "rebuild", 503],
 ] as const)(
-  "hides cached content and the trigger after a %i refusal from %s",
-  async (status, source) => {
-    let rebuilding = false;
+  "hides cached content across remount after a %i refusal from %s (late read: %i)",
+  async (status, source, lateStatus) => {
+    let checkingStats = false;
     let finishMarker: (reply: Reply) => void = () => {};
     const marker = new Promise<Reply>((resolve) => {
       finishMarker = resolve;
@@ -251,10 +251,9 @@ it.each([
         if (source === "prs") refused = url.pathname === PR;
         if (method === "POST") refused = source === "rebuild";
         if (refused) {
-          if (source === "rebuild") rebuilding = true;
           return [status, { error: { code: "forbidden", message: "Unavailable" } }];
         }
-        if (rebuilding && url.pathname === PR) return marker;
+        if (checkingStats && url.pathname === STATS) return marker;
         return url.pathname === PR ? [200, page([FIRST])] : emptyStats;
       },
       source === "rebuild" ? LEVEL_EDIT : LEVEL_READ,
@@ -276,6 +275,9 @@ it.each([
     expect(await screen.findByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
     expect(screen.getByRole("row", { name: /aaaaaaaaaaaa 3 2 13 12 4/ })).toBeInTheDocument();
     if (source === "rebuild") {
+      checkingStats = true;
+      void client.invalidateQueries({ queryKey: factoryKeys.lineStats(PROJECT), exact: true });
+      await waitFor(() => expect(requested).toHaveLength(1));
       fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
     } else {
       await act(async () => {
@@ -294,12 +296,24 @@ it.each([
       if (source === "rebuild") {
         expect(
           requested.filter(({ path, method }) => path.startsWith(PR) && method === "GET"),
-        ).toEqual([{ path: `${PR}?limit=50`, method: "GET" }]);
+        ).toEqual([]);
       }
+      cleanup();
+      render(
+        <QueryClientProvider client={client}>
+          <FactoryProjectPrMetrics projectId={PROJECT} permissionLevel={LEVEL_EDIT} />
+        </QueryClientProvider>,
+      );
+      expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
     } finally {
-      await act(async () => finishMarker([200, page([FIRST])]));
+      await act(async () =>
+        finishMarker(
+          lateStatus === 200 ? emptyStats : [503, { error: { message: "Retry later" } }],
+        ),
+      );
     }
     expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
+    expect(screen.queryByRole("table", { name: "Commit line counts" })).toBeNull();
   },
 );
 
@@ -410,6 +424,7 @@ it.each([false, true])(
   "rechecks a refused rebuild and explicitly continues each build step (first build: %s)",
   async (firstBuild) => {
     let attempts = 0;
+    let failRecheck = !firstBuild;
     const { requested } = setup((url, method) => {
       if (method === "POST") {
         attempts += 1;
@@ -422,6 +437,8 @@ it.each([false, true])(
         return [200, { ...page([], "B").refresh, building: false, progress: null }];
       }
       if (url.pathname !== PR) return emptyStats;
+      if (attempts === 1 && failRecheck)
+        return [503, { error: { message: "Recheck interrupted" } }];
       if (attempts >= 3) return [200, page([SECOND], "B")];
       if (firstBuild)
         return [
@@ -446,6 +463,12 @@ it.each([false, true])(
     }
     fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
     expect(await screen.findByText(/Could not rebuild the PR list/)).toBeInTheDocument();
+    if (!firstBuild) {
+      expect(await screen.findByText(/Could not update the PR list/)).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+      failRecheck = false;
+      fireEvent.click(screen.getByRole("button", { name: "Retry PR list" }));
+    }
     const retryName = firstBuild ? "Rebuild PR list" : "Continue rebuild";
     await waitFor(() => expect(screen.getByRole("button", { name: retryName })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: retryName }));

@@ -1,5 +1,11 @@
 import { useEffect, useState } from "react";
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  skipToken,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -55,23 +61,57 @@ export function FactoryProjectPrMetrics({
   const [build, setBuild] = useState<FactoryPrBuild | null>(null);
   const client = useQueryClient();
   const mergedKey = factoryKeys.mergedPrs(projectId);
+  const statsKey = factoryKeys.lineStats(projectId);
+  const refusalKey = factoryKeys.prMetricsRefusal(projectId);
+  const refusal = useQuery({
+    queryKey: refusalKey,
+    queryFn: skipToken,
+    initialData: false,
+    gcTime: Infinity,
+  });
+  function refuse(currentKey?: readonly unknown[]) {
+    client.setQueryData(refusalKey, true);
+    const current = currentKey
+      ? client.getQueryCache().find({ queryKey: currentKey, exact: true })
+      : undefined;
+    // Older reads of either list cannot restore availability after a refusal.
+    for (const queryKey of [mergedKey, statsKey]) {
+      void client.cancelQueries({ queryKey, exact: true, predicate: (query) => query !== current });
+    }
+  }
+  async function readMetrics<T>(
+    key: readonly unknown[],
+    signal: AbortSignal,
+    read: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      const data = await read();
+      if (!signal.aborted) client.setQueryData(refusalKey, false);
+      return data;
+    } catch (error) {
+      if (denied(error) && !signal.aborted) refuse(key);
+      throw error;
+    }
+  }
   const merged = useInfiniteQuery({
     queryKey: mergedKey,
-    queryFn: ({ pageParam, signal }) => listFactoryMergedPrs(projectId, pageParam, signal),
+    queryFn: ({ pageParam, signal }) =>
+      readMetrics(mergedKey, signal, () => listFactoryMergedPrs(projectId, pageParam, signal)),
     initialPageParam: null as string | null,
     getNextPageParam: (last, pages) => (sameSnapshot(pages) ? last.next_cursor : undefined),
-    enabled: open,
+    enabled: open && !refusal.data,
     retry: false,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
   const stats = useInfiniteQuery({
-    queryKey: factoryKeys.lineStats(projectId),
-    queryFn: ({ pageParam, signal }) => listFactoryLineStats(projectId, pageParam, signal),
+    queryKey: statsKey,
+    queryFn: ({ pageParam, signal }) =>
+      readMetrics(statsKey, signal, () => listFactoryLineStats(projectId, pageParam, signal)),
     initialPageParam: null as string | null,
     getNextPageParam: (last) => last.next_cursor,
-    enabled: open,
+    enabled: open && !refusal.data,
     retry: false,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
@@ -81,12 +121,16 @@ export function FactoryProjectPrMetrics({
     mutationFn: () => rebuildFactoryMergedPrs(projectId),
     onMutate: () => client.cancelQueries({ queryKey: mergedKey, exact: true }),
     onSuccess: setBuild,
-    // Recheck an interrupted marker without delaying publication of a refusal.
-    onSettled: () => {
-      void client.resetQueries({ queryKey: mergedKey, exact: true });
+    onError: (error) => {
+      if (denied(error)) refuse();
+    },
+    // Keep the last successful snapshot until its replacement can be read.
+    onSettled: (_data, error) => {
+      if (!denied(error)) void client.invalidateQueries({ queryKey: mergedKey, exact: true });
     },
   });
-  const refused = denied(merged.error) || denied(stats.error) || denied(rebuild.error);
+  const refused =
+    refusal.data || denied(merged.error) || denied(stats.error) || denied(rebuild.error);
   useEffect(() => {
     if (refused) setOpen(false);
   }, [refused]);
@@ -140,7 +184,7 @@ export function FactoryProjectPrMetrics({
       return (
         <div role="status" className="text-sm">
           {changed
-            ? "The recorded PR list changed while loading. Reload it to start again."
+            ? "This PR list needs to be reloaded. Reload it to start again."
             : "The recorded PR list is incomplete or unavailable. Reload it or ask an Editor to rebuild it."}
           <Button
             variant="outline"
@@ -240,7 +284,10 @@ export function FactoryProjectPrMetrics({
           )}
           {merged.isError && !cursorRefused && (
             <div role="alert" className="text-sm">
-              Could not update the PR list. Any entries below are from the previous successful read.
+              Could not update the PR list.
+              {!readConflict && consistent
+                ? " Any entries below are from the previous successful read."
+                : ""}
               <Button
                 variant="ghost"
                 size="sm"
