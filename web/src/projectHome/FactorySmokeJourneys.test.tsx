@@ -132,6 +132,8 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     editGate: null as Promise<void> | null,
     commentGate: null as Promise<void> | null,
     refuseComment: false,
+    shareGate: null as Promise<void> | null,
+    refuseShare: false,
     requests: [] as string[],
   };
   const settings = () => ({
@@ -270,6 +272,9 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
       return json(page([]));
     if (path === `${PROJECT}/factory/shares`) return json(page(state.shares));
     if (path.startsWith(`${PROJECT}/factory/shares/`)) {
+      await state.shareGate;
+      if (state.refuseShare)
+        return json({ error: { code: "conflict", message: "Sharing did not finish" } }, 409);
       const user_id = decodeURIComponent(path.slice(`${PROJECT}/factory/shares/`.length));
       state.shares = state.shares.filter((share) => share.user_id !== user_id);
       if (method === "DELETE") return new Response(null, { status: 204 });
@@ -600,6 +605,34 @@ it("searches the board, opens a result and saves a stage name", async () => {
   fireEvent.click(link);
   expect(await screen.findByRole("region", { name: "Fix the login redirect" })).toBeVisible();
   expect(screen.getByLabelText("Current route")).toHaveTextContent(`ticket=${TICKET_ID}`);
+});
+
+// A delayed refusal must remain visible when a user attempts to dismiss Share mid-write.
+it("keeps pending sharing open until its error is visible", async () => {
+  const server = serve();
+  let finish!: () => void;
+  server.shareGate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  server.refuseShare = true;
+  await resolveIdentity();
+  mount(<SettingsView />);
+  fireEvent.click(screen.getByRole("button", { name: "Share" }));
+  const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
+  const person = within(dialog).getByRole("combobox", { name: "User ID" });
+  fireEvent.change(person, { target: { value: PERSON } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Share" }));
+  await waitFor(() => expect(person).toBeDisabled());
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+  fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+  fireEvent.click(document.body);
+  finish();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Sharing did not finish");
+  expect(dialog).toBeVisible();
+  expect(server.shares).toEqual([]);
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
 
 it.each([false, true])(

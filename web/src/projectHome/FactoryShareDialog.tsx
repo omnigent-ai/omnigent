@@ -255,8 +255,12 @@ export function FactoryShareDialog({
   );
   if (shares.data === undefined && sharingUnsupported(shares.error)) {
     return (
-      <Dialog open onOpenChange={(next) => !next && onClose()}>
-        <DialogContent className="sm:max-w-lg" data-testid="factory-share-dialog">
+      <Dialog open onOpenChange={(next) => !next && !busy && onClose()}>
+        <DialogContent
+          className="sm:max-w-lg"
+          data-testid="factory-share-dialog"
+          showCloseButton={!busy}
+        >
           {header}
           <p role="status" className="text-sm text-muted-foreground">
             This server can’t share Factory projects yet. Update Omnigent to manage who has access
@@ -268,10 +272,11 @@ export function FactoryShareDialog({
   }
 
   return (
-    <Dialog open onOpenChange={(next) => !next && onClose()}>
+    <Dialog open onOpenChange={(next) => !next && !busy && onClose()}>
       <DialogContent
         className="flex max-h-[85dvh] flex-col sm:max-w-lg"
         data-testid="factory-share-dialog"
+        showCloseButton={!busy}
       >
         {header}
         <form onSubmit={submit} className="flex items-end gap-2">

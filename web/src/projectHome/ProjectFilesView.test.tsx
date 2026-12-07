@@ -119,10 +119,12 @@ function serve(
   });
 }
 
-function show(ui: React.ReactNode) {
-  const client = new QueryClient({
+function show(
+  ui: React.ReactNode,
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
+  }),
+) {
   render(
     <QueryClientProvider client={client}>
       <MemoryRouter>{ui}</MemoryRouter>
@@ -471,15 +473,8 @@ describe("Factory files", () => {
       }
       return json(stored);
     });
-    show(
-      <ProjectFileViewer
-        projectId="project"
-        fileId="file"
-        level={LEVEL_EDIT}
-        onClose={() => {}}
-        onDeleted={() => {}}
-      />,
-    );
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
     const move = await screen.findByRole("button", { name: "Move" });
     expect(move).toBeDisabled();
     const destination = screen.getByRole("textbox", { name: "Move to folder" });
@@ -490,6 +485,10 @@ describe("Factory files", () => {
     fireEvent.change(destination, { target: { value: " archive " } });
     fireEvent.click(move);
     await waitFor(() => expect(move).toBeDisabled());
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.click(document.body);
     release();
     expect(await screen.findByRole("alert")).toHaveTextContent("Try the move again");
     expect(destination).toHaveValue(" archive ");
@@ -515,6 +514,47 @@ describe("Factory files", () => {
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Moved to root"));
     expect(stored.folder).toBe("");
   });
+
+  // A deferred HTTP refusal guards against hiding errors during modal dismissal.
+  it.each([409, 500])(
+    "keeps a pending delete open through dismissal attempts (%s)",
+    async (status) => {
+      let finish!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      serve((path, init) =>
+        path === `${base}/files/file` && init?.method === "DELETE" ? pending : undefined,
+      );
+      show(
+        <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+      );
+      fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+      fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
+      const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+      fireEvent.click(within(confirmation).getByRole("button", { name: "Delete permanently" }));
+      await waitFor(() =>
+        expect(
+          within(confirmation).getByRole("button", { name: "Delete permanently" }),
+        ).toBeDisabled(),
+      );
+      expect(within(confirmation).getByRole("button", { name: "Cancel" })).toBeDisabled();
+      expect(
+        within(confirmation).getByRole("button", { name: "Delete permanently" }),
+      ).toHaveAttribute("aria-busy", "true");
+      fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+      fireEvent.keyDown(confirmation, { key: "Escape" });
+      fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+      fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+      fireEvent.click(document.body);
+      finish(json({ error: { code: "conflict", message: "Deletion did not finish" } }, status));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Deletion did not finish");
+      expect(confirmation).toBeVisible();
+      expect(within(confirmation).getByRole("alert")).toBeVisible();
+      fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+      expect(await screen.findByRole("heading", { name: "Design notes" })).toBeVisible();
+    },
+  );
 
   it("cancels and confirms file deletion, then refreshes retained attachment history", async () => {
     let removed = false;
@@ -558,7 +598,7 @@ describe("Factory files", () => {
       if (path === `${base}/files/other`) return json(other);
       return undefined;
     });
-    show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />);
+    const client = show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />);
     fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
     const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
@@ -584,8 +624,8 @@ describe("Factory files", () => {
         vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
       ).toHaveLength(2),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    cleanup();
+    show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />, client);
     fireEvent.click(await screen.findByRole("button", { name: /Other notes/ }));
     const newerDraft = await screen.findByRole("textbox", { name: "File comment" });
     fireEvent.change(newerDraft, { target: { value: "Keep the second file draft" } });
@@ -633,7 +673,9 @@ describe("Factory files", () => {
       }
       return undefined;
     });
-    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    const client = show(
+      <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+    );
     fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
@@ -642,8 +684,11 @@ describe("Factory files", () => {
         vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
       ).toHaveLength(1),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    cleanup();
+    show(
+      <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+      client,
+    );
     fireEvent.click(await screen.findByRole("button", { name: /Other notes/ }));
     const newerDraft = await screen.findByRole("textbox", { name: "File comment" });
     fireEvent.change(newerDraft, { target: { value: "Keep the project file draft" } });

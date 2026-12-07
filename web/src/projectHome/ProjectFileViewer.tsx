@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   useInfiniteQuery,
+  useIsMutating,
   useMutation,
   useQuery,
   useQueryClient,
@@ -103,14 +104,22 @@ export function ProjectFileViewer({
     retry: false,
   });
   const accessLost = fileReadDenied(file.error);
+  const writePending =
+    useIsMutating({
+      mutationKey: [...factoryKeys.file(projectId, fileId), "write"],
+      exact: true,
+    }) > 0;
   return (
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open) onClose();
+        if (!open && !writePending) onClose();
       }}
     >
-      <DialogContent className="flex h-[85vh] max-w-[95vw] flex-col sm:max-w-6xl">
+      <DialogContent
+        className="flex h-[85vh] max-w-[95vw] flex-col sm:max-w-6xl"
+        showCloseButton={!writePending}
+      >
         <DialogHeader>
           <DialogTitle>
             {!accessLost && (file.data?.title || file.data?.filename)
@@ -258,6 +267,7 @@ function FileBody({
     setPostedComments((current) => current.filter((comment) => !loadedIds.has(comment.id)));
   }, [comments.data]);
   const change = useMutation({
+    mutationKey: [...factoryKeys.file(projectId, file.id), "write"],
     mutationFn: async (edit: { kind: "move" } | { kind: "delete" }) => {
       if (edit.kind === "move") return moveProjectFile(projectId, file.id, destination);
       await deleteProjectFile(projectId, file.id);
@@ -365,16 +375,16 @@ function FileBody({
   );
   const renderPreview = () => {
     if (isLink) {
-      const destination = file.link_url;
-      const parsed = destination ? parseHttpUrl(destination) : null;
+      const linkDestination = file.link_url;
+      const parsed = linkDestination ? parseHttpUrl(linkDestination) : null;
       const safe =
-        destination &&
+        linkDestination &&
         parsed &&
         !parsed.username &&
         !parsed.password &&
-        /^https?:\/\//i.test(destination) &&
-        !/[\s\\]/.test(destination) &&
-        !Array.from(destination).some(
+        /^https?:\/\//i.test(linkDestination) &&
+        !/[\s\\]/.test(linkDestination) &&
+        !Array.from(linkDestination).some(
           (character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
         );
       return (
@@ -389,12 +399,12 @@ function FileBody({
             <>
               {safe ? (
                 <a
-                  href={destination}
+                  href={linkDestination}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="break-all text-sm underline"
                 >
-                  Open link: {destination}
+                  Open link: {linkDestination}
                 </a>
               ) : (
                 <p role="alert">This link cannot be opened safely.</p>
@@ -522,13 +532,18 @@ function FileBody({
             >
               Move
             </Button>
-            <Dialog open={confirmDelete} onOpenChange={setConfirmDelete}>
+            <Dialog
+              open={confirmDelete}
+              onOpenChange={(open) => {
+                if (open || !change.isPending) setConfirmDelete(open);
+              }}
+            >
               <DialogTrigger asChild>
                 <Button size="sm" variant="destructive" disabled={change.isPending}>
                   <Trash2Icon /> Delete file…
                 </Button>
               </DialogTrigger>
-              <DialogContent>
+              <DialogContent showCloseButton={!change.isPending}>
                 <DialogHeader>
                   <DialogTitle>Permanently delete this file?</DialogTitle>
                   <DialogDescription>
@@ -540,11 +555,14 @@ function FileBody({
                 )}
                 <DialogFooter>
                   <DialogClose asChild>
-                    <Button variant="outline">Cancel</Button>
+                    <Button variant="outline" disabled={change.isPending}>
+                      Cancel
+                    </Button>
                   </DialogClose>
                   <Button
                     variant="destructive"
-                    disabled={change.isPending}
+                    aria-label="Delete permanently"
+                    loading={change.isPending}
                     onClick={() => change.mutate({ kind: "delete" })}
                   >
                     Delete permanently
