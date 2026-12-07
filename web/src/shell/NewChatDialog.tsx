@@ -2567,13 +2567,8 @@ function NewChatLandingContent({
       restoredPickedAgentId,
     ].filter((id): id is string => id != null && id !== "" && id !== PENDING_AGENT_ID),
   });
-  // A slow or failing session list must not hold the composer: the catalog and the
-  // caller's own agents suffice when the agent this visit starts from is already
-  // known. Only the highest-priority stored agent counts, so a stale lower-priority
-  // id can't hold it; while that one is unresolved the partial list stays unjudged.
-  // Walk those in priority order: a hint the lists and the lookup both lack (a stale draft,
-  // last start or preference) is skipped, but the project's explicit agent stays the one
-  // that applies, so a missing one is reported rather than replaced.
+  // Wait only for the highest-priority unresolved choice, skipping absent hints. An absent
+  // explicit project agent remains unavailable instead of being replaced.
   const startingAgentIds = [
     restoredPickedAgentId,
     prefillConfig?.launchAgentId,

@@ -799,8 +799,9 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
     serverInfo !== "loading" &&
     (!includeUserAgents || userAgentsQuery.isSuccess || userAgentsQuery.isError);
   const lookupPinnedAgents = serverInfo !== "loading" && serverInfo.agent_detail === true;
-  // Stored ids the catalog and the caller's agents don't list: a one-off upload
-  // that only a session shows. Look them up by id instead of waiting for the list.
+  // Stored ids the catalog and the caller's agents don't list. The detail route returns
+  // only operator-authored and the caller's own agents, so a miss still waits for the
+  // session list, which can show agents that route won't.
   const unlistedPinnedIds = useMemo(() => {
     if (catalog === undefined || !userAgentsSettled || pinnedKey === "") return [];
     return pinnedKey

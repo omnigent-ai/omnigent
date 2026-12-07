@@ -2184,9 +2184,14 @@ describe("useAvailableAgents without waiting for the session list", () => {
     expect(result.current.isPlaceholderData).toBe(true);
   });
 
-  it("looks a stored session-only agent up by id while the session list hangs", async () => {
+  it("looks an owned agent missing from the loaded list up by id while the session list hangs", async () => {
     routeWithSessionList(() => new Promise<Response>(() => {}), {
-      [AGENT_URL]: mockResponse({ id: "ag_upload", name: "one-off", harness: "claude-sdk" }),
+      [AGENT_URL]: mockResponse({
+        id: "ag_upload",
+        name: "one-off",
+        harness: "claude-sdk",
+        user_owned: true,
+      }),
     });
     const { result } = renderHook(
       () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),

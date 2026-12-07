@@ -2447,12 +2447,12 @@ describe("NewChatLandingScreen initial picker loading", () => {
   });
 
   it("does not let a draft another project discarded stand in for the project's own agent", () => {
-    localStorage.setItem(LAST_AGENT_KEY, "a2");
+    localStorage.setItem(LAST_AGENT_KEY, "a1");
     landingDrafts.set(null, {
       draft: { project: "Beta", message: "", pickedAgentId: "a1", mcpRegistryServices: [] },
       revision: 0,
     } as unknown as ReturnType<typeof landingDrafts.get> & object);
-    writeProjectLaunchDefaults("proj_beta", { agentId: "a_beta_start" }, { host_id: "host_1" });
+    writeProjectLaunchDefaults("proj_beta", { agentId: "a2" }, { host_id: "host_1" });
     openProject();
     useProjectsMock.mockReturnValue({
       ...SUCCESS_QUERY_STATE,
@@ -2461,14 +2461,19 @@ describe("NewChatLandingScreen initial picker loading", () => {
         { id: "proj_beta", name: "Beta" },
       ],
     });
-    mockPendingListWith({ a1: "found", a2: "found", a_beta_start: "pending" });
+    mockPendingListWith({ a1: "found", a2: "pending" });
     try {
-      renderLanding({}, "/?project=Alpha");
+      const { rerenderWith } = renderLanding({}, "/?project=Alpha");
       // Moving to Beta without remounting discards the draft's agent, so Beta's own
-      // last start is still the one waited on.
+      // last start is the one waited on, not the listed agent the draft named.
       fireEvent.click(screen.getByText("Open project Beta"));
-
       expectLoading();
+
+      mockPendingListWith({ a1: "found", a2: "found" });
+      rerenderWith({});
+      expect(expectReadyPicker()).toHaveAccessibleName(
+        new RegExp(DEFAULT_LANDING_AGENTS.find((agent) => agent.id === "a2")!.display_name),
+      );
     } finally {
       landingDrafts.delete(null);
     }

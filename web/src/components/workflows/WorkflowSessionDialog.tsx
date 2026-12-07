@@ -413,8 +413,8 @@ export function WorkflowSessionForm({
   );
 
   const [lastAgentId] = useState(readLastAgentId);
-  // Remembered agents that only a session shows are looked up by id, so they don't
-  // wait for the session list and a different agent doesn't run in their place.
+  // Remembered agents missing from the loaded lists are looked up by id, so a readable
+  // one doesn't wait for the session list and a different agent doesn't run in its place.
   const { data: agents, pinnedAgentStatus } = useAvailableAgents({
     pinnedAgentIds: [choices.agentId, lastAgentId].filter(
       (id): id is string => id != null && id !== "",
