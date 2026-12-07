@@ -398,28 +398,18 @@ async function fetchAgentById(id: string): Promise<AvailableAgent | null> {
 }
 
 /**
- * Resolve stored agent ids directly, so a remembered agent that only a session
- * list shows doesn't wait on that list. Ids the route doesn't return, and hidden
- * ones, are omitted; a failed request rejects.
+ * Add the agents looked up by id to a list, replacing a session-derived row of the
+ * same id, which carries no harness, description, skills or ownership.
  */
-async function lookupAgentsById(
-  ids: string[],
-  queryClient: QueryClient,
-  suppressedNames: ReadonlySet<string>,
-): Promise<AvailableAgent[]> {
-  const found = await Promise.all(
-    ids.map((id) =>
-      queryClient.fetchQuery({
-        queryKey: agentByIdQueryKey(id),
-        queryFn: () => fetchAgentById(id),
-        staleTime: AVAILABLE_AGENTS_STALE_MS,
-      }),
-    ),
-  );
-  return found.filter(
-    (agent): agent is AvailableAgent =>
-      agent !== null && !suppressedNames.has(agentRootName(agent.name)),
-  );
+function withLookedUpAgents(agents: AvailableAgent[], lookedUp: AvailableAgent[]) {
+  if (lookedUp.length === 0) return agents;
+  const rows = [...agents];
+  for (const agent of lookedUp) {
+    const index = rows.findIndex((row) => row.id === agent.id);
+    if (index < 0) rows.push(agent);
+    else if (rows[index]!.sessionId !== undefined) rows[index] = agent;
+  }
+  return rows;
 }
 
 /**
@@ -434,10 +424,9 @@ function restorePinnedAgents(
     catalog: AgentCatalog;
     userAgents: AvailableAgent[];
     sessionAgents: AvailableAgent[];
-    lookedUp: AvailableAgent[];
   },
 ): AvailableAgent[] {
-  const { catalog, userAgents, sessionAgents, lookedUp } = sources;
+  const { catalog, userAgents, sessionAgents } = sources;
   for (const id of pinnedAgentIds) {
     if (merged.some((agent) => agent.id === id)) continue;
     const sessionAgent = sessionAgents.find((a) => a.id === id);
@@ -446,8 +435,7 @@ function restorePinnedAgents(
         ? sessionAgent
         : undefined) ??
       catalog.agents.find((a) => a.id === id) ??
-      userAgents.find((a) => a.id === id) ??
-      lookedUp.find((a) => a.id === id);
+      userAgents.find((a) => a.id === id);
     if (agent) merged.push(agent);
   }
   return merged;
@@ -459,7 +447,6 @@ async function fetchAvailableAgents(
   queryClient: QueryClient,
   sessionAgents: AvailableAgent[],
   includeUserAgents = false,
-  lookupPinnedAgents = false,
 ): Promise<AvailableAgent[]> {
   // In parallel, so the caller's agents add no latency to the picker.
   const [catalog, userAgents] = await Promise.all([
@@ -491,28 +478,10 @@ async function fetchAvailableAgents(
     userAgents,
     catalog.suppressedNames,
   );
-  // Pins no other source lists are looked up by id; a failed lookup only leaves that pin out.
-  const unlistedIds = lookupPinnedAgents
-    ? pinnedAgentIds.filter(
-        (id) =>
-          !merged.some((a) => a.id === id) &&
-          !catalog.agents.some((a) => a.id === id) &&
-          !userAgents.some((a) => a.id === id) &&
-          !sessionAgents.some((a) => a.id === id),
-      )
-    : [];
-  const lookedUp = (
-    await Promise.all(
-      unlistedIds.map((id) =>
-        lookupAgentsById([id], queryClient, catalog.suppressedNames).catch(() => []),
-      ),
-    )
-  ).flat();
   return restorePinnedAgents(merged, pinnedAgentIds, {
     catalog,
     userAgents,
     sessionAgents,
-    lookedUp,
   });
 }
 
@@ -798,11 +767,6 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
   // stable identity and TanStack doesn't hand consumers a fresh array per render.
   const acpHarnessIds = useAcpHarnessIds(enabled);
   const harnessLabels = useHarnessLabels(enabled);
-  const select = useMemo(
-    () => (agents: AvailableAgent[]) =>
-      applyAcpHarnessCatalog(agents, acpHarnessIds, harnessLabels),
-    [acpHarnessIds, harnessLabels],
-  );
   const queryClient = useQueryClient();
   // The harness/built-in rows come entirely from GET /v1/agents, so they must
   // not wait for a slow Mine session load (managed deployments with
@@ -865,6 +829,17 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
     (unlistedPinnedIds.length === 0 ||
       (lookupPinnedAgents &&
         unlistedPinnedIds.every((id) => pinnedLookupAgents.some((agent) => agent.id === id))));
+  // Looked-up agents join whichever list is showing, so a lookup that recovers later
+  // reaches consumers without waiting for the cached merged list to refetch.
+  const select = useMemo(
+    () => (agents: AvailableAgent[]) =>
+      applyAcpHarnessCatalog(
+        withLookedUpAgents(agents, pinnedLookupAgents),
+        acpHarnessIds,
+        harnessLabels,
+      ),
+    [pinnedLookupAgents, acpHarnessIds, harnessLabels],
+  );
   // Render catalog, owned, and resolved pinned agents while session discovery loads.
   // Consumers check `pinnedAgentsResolved` before judging stored ids.
   const placeholderData = useMemo(() => {
@@ -875,22 +850,20 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
       userAgents ?? [],
       catalog.suppressedNames,
     );
-    return restorePinnedAgents(rows, pinnedKey === "" ? [] : pinnedKey.split(","), {
-      catalog,
-      userAgents: userAgents ?? [],
-      sessionAgents: [],
-      lookedUp: pinnedLookupAgents ?? [],
-    });
+    // The observer keeps a placeholder's selected value while this reference holds,
+    // so a lookup that lands later has to change it, not only `select`.
+    return withLookedUpAgents(
+      restorePinnedAgents(rows, pinnedKey === "" ? [] : pinnedKey.split(","), {
+        catalog,
+        userAgents: userAgents ?? [],
+        sessionAgents: [],
+      }),
+      pinnedLookupAgents,
+    );
   }, [catalog, userAgents, pinnedLookupAgents, pinnedKey]);
   const query = useQuery({
     // Recompute when the first 30 Mine sessions change; hover patches match the prefix.
-    queryKey: [
-      "available-agents",
-      pinnedKey,
-      sessionAgents.data ?? null,
-      includeUserAgents,
-      lookupPinnedAgents,
-    ],
+    queryKey: ["available-agents", pinnedKey, sessionAgents.data ?? null, includeUserAgents],
     // fetchQuery dedupes with the catalog query's in-flight fetch, so the
     // merged fetch reuses (not repeats) the catalog request.
     queryFn: () =>
@@ -899,7 +872,6 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
         queryClient,
         sessionAgents.data ?? [],
         includeUserAgents,
-        lookupPinnedAgents,
       ),
     enabled: enabled && (sessionAgents.data !== undefined || sessionAgents.isError),
     staleTime: AVAILABLE_AGENTS_STALE_MS,

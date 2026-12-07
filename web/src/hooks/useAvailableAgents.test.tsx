@@ -1,5 +1,5 @@
 import { testAgent } from "@/test/agentFixtures";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -2263,6 +2263,79 @@ describe("useAvailableAgents without waiting for the session list", () => {
     expect(fetchMock.mock.calls.some((call) => call[0] === "/v1/agents/ag_other")).toBe(true);
     expect(result.current.isPlaceholderData).toBe(true);
     expect(result.current.pinnedAgentsResolved).toBe(false);
+  });
+
+  it("keeps the detail record when a session lists the same agent with less metadata", async () => {
+    routeWithSessionList(
+      () =>
+        Promise.resolve(
+          sessionResponse({
+            object: "list",
+            data: [{ id: "ag_upload", name: "one-off", created_at: 5 }],
+            has_more: false,
+          }),
+        ),
+      {
+        [AGENT_URL]: mockResponse({
+          id: "ag_upload",
+          name: "one-off",
+          description: "from the detail route",
+          harness: "claude-native",
+          user_owned: true,
+        }),
+      },
+    );
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.isPlaceholderData).toBe(false);
+    });
+    expect(result.current.data?.find((a) => a.id === "ag_upload")).toMatchObject({
+      harness: "claude-native",
+      description: "from the detail route",
+      mine: true,
+    });
+  });
+
+  it("shows a stored agent whose lookup recovers after the list was cached without it", async () => {
+    let lookupWorks = false;
+    fetchMock.mockImplementation((url: string) => {
+      if (url === MINE_URL) return Promise.resolve(EMPTY_MINE);
+      if (url === AGENT_URL)
+        return Promise.resolve(
+          lookupWorks
+            ? mockResponse({ id: "ag_upload", name: "one-off", harness: "claude-sdk" })
+            : mockResponse({}, { ok: false, status: 500 }),
+        );
+      if (url === BUILTINS_URL) return Promise.resolve(catalog());
+      if (url === USER_AGENTS_URL)
+        return Promise.resolve(mockResponse({ data: [], has_more: false }));
+      return Promise.reject(new Error(`unrouted fetch: ${url}`));
+    });
+    const { result } = renderHook(
+      () => ({
+        ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }),
+        client: useQueryClient(),
+      }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.isPlaceholderData).toBe(false);
+    });
+    expect(result.current.data?.map((a) => a.id)).not.toContain("ag_upload");
+
+    lookupWorks = true;
+    await act(async () => {
+      await result.current.client.invalidateQueries({ queryKey: ["available-agent-by-id"] });
+    });
+    await waitFor(() => expect(result.current.data?.map((a) => a.id)).toContain("ag_upload"));
+    expect(result.current.pinnedAgentsResolved).toBe(true);
   });
 
   it("keeps the caller's ownership of an agent found only by id", async () => {
