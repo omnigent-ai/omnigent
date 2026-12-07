@@ -1,7 +1,7 @@
 // A workspace sidebar hosted with no chat session: the shared frame, tab model and tab
 // actions on their own, as a page that only opens links hosts them.
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { GitPullRequestIcon } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -314,7 +314,8 @@ describe("a workspace sidebar without a session", () => {
     expect(tabActionCommandFor(actions!.commands, "switch-app").availability).toEqual({
       available: true,
     });
-    fireEvent.contextMenu(stripTab(1));
+    const firstEntry = screen.getByText("#1").closest<HTMLElement>("[data-tab-strip-entry]")!;
+    fireEvent.contextMenu(within(firstEntry).getByRole("tab", { name: "#1" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: SWITCH_APP_LABEL }));
     await waitFor(() => expect(store.findTab("p1")).toBeUndefined());
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS - 1);
