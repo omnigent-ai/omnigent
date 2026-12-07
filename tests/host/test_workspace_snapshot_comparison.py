@@ -431,3 +431,17 @@ async def test_a_snapshot_module_that_cant_import_is_logged_and_shutdown_goes_on
     await connect._close_working_copy_snapshots()
 
     assert "Couldn't remove the working-copy snapshot stores" in caplog.text
+
+
+async def test_a_checkout_under_a_path_with_a_colon_is_listed_from_its_snapshot(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "work:tree")
+    (root / "a.txt").write_text("edited\n")
+    (root / "new.txt").write_text("new\n")
+    _no_live_listing(monkeypatch)
+
+    response = await _captured(root)
+
+    assert response.base.snapshot.commit
+    assert sorted(file.path for file in response.files) == ["a.txt", "new.txt"]
