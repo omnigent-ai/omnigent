@@ -29,6 +29,10 @@ describe("hidden characters", () => {
     ["a Hangul filler", 0x3164],
     ["a halfwidth Hangul filler", 0xffa0],
     ["a braille blank", 0x2800],
+    ["a combining grapheme joiner", 0x034f],
+    ["a Khmer inherent vowel", 0x17b4],
+    ["a second Khmer inherent vowel", 0x17b5],
+    ["a soft hyphen", 0x00ad],
   ])("shows %s as its code point", (_name, codePoint) => {
     const shown = `⟨U+${codePoint.toString(16).toUpperCase().padStart(4, "0")}⟩`;
     expect(countHiddenCharacters(`a${char(codePoint)}b`)).toBe(1);

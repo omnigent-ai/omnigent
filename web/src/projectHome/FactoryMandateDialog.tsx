@@ -335,8 +335,10 @@ function MandateForm({
                 {hidden > 0 && (
                   <p className="text-sm text-amber-700 dark:text-amber-400">
                     Contains {hidden.toLocaleString()} hidden{" "}
-                    {hidden === 1 ? "character" : "characters"}, shown below as ⟨U+…⟩. Agents read
-                    them even though they don’t display.
+                    {hidden === 1 ? "character" : "characters"}, which agents read even though
+                    {hidden === 1 ? " it doesn’t" : " they don’t"} display.
+                    {/* Folded unchanged lines, or no diff at all, can hold some of them. */}
+                    {!unchanged && " Lines shown below spell them out as ⟨U+…⟩."}
                   </p>
                 )}
                 {unchanged ? (

@@ -1,9 +1,9 @@
-// Characters a person can't see but a model reads: format characters (zero-width,
-// bidi controls, Unicode tags), controls other than tab and newline, unassigned code
-// points, variation selectors, which can carry text inside other characters, and
-// letters and symbols that render blank (Hangul fillers, the braille blank).
+// Characters a person can't see but a model reads: Unicode's default-ignorables (zero-width
+// and bidi marks, variation selectors, which can carry text inside other characters, Hangul
+// fillers, tags), other format characters, controls but tab and newline, unassigned code
+// points, and the braille blank.
 const HIDDEN_CHARACTER =
-  /^(?:[\p{Cf}\p{Cn}\p{Variation_Selector}\u{115F}\u{1160}\u{3164}\u{FFA0}\u{2800}]|(?![\t\n])\p{Cc})$/u;
+  /^(?:[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cn}\u{2800}]|(?![\t\n])\p{Cc})$/u;
 const EMOJI = /^[\p{Extended_Pictographic}\p{Emoji_Modifier}]$/u;
 const KEYCAP_BASE = /^[#*0-9]$/;
 const TEXT_PRESENTATION = String.fromCodePoint(0xfe0e);

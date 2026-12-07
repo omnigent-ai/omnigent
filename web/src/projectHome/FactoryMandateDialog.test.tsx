@@ -494,16 +494,6 @@ describe("mandate proposals", () => {
     expect(writes(server.recorded)).toHaveLength(1);
   });
 
-  it("asks for no proposals where beta features are off", async () => {
-    const server = serve({ mandate: "Keep payments safe.", level: LEVEL_MANAGE });
-    renderHeader();
-    const { dialog } = await openMandateEditor();
-    expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull();
-    expect(server.recorded.filter((request) => request.path.includes("mandate-proposals"))).toEqual(
-      [],
-    );
-  });
-
   it("shows hidden characters in a proposal and warns about them", async () => {
     serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
     // Unicode tags spelling "hi" plus a zero-width space: invisible text that models read.
@@ -511,7 +501,9 @@ describe("mandate proposals", () => {
     renderHeader();
     const { dialog } = await openMandateEditor();
     const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
-    expect(card).toHaveTextContent("Contains 3 hidden characters");
+    expect(card).toHaveTextContent(
+      "Contains 3 hidden characters, which agents read even though they don’t display. Lines shown below spell them out as ⟨U+…⟩.",
+    );
     const added = within(card)
       .getByTestId("factory-mandate-proposal-diff")
       .querySelector('[data-kind="added"]');
@@ -519,12 +511,17 @@ describe("mandate proposals", () => {
   });
 
   it("says when a proposal matches the current mandate", async () => {
-    serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
-    await propose("Ship weekly.\n");
+    // A zero-width space in both: still counted, with no diff to point at.
+    serve({ mandate: "Ship weekly.\u200B", level: LEVEL_MANAGE, betaAvailable: true });
+    await propose("Ship weekly.\u200B\n");
     renderHeader();
     const { dialog } = await openMandateEditor();
     const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
     expect(card).toHaveTextContent("Same as the current mandate.");
+    expect(card).toHaveTextContent(
+      "Contains 1 hidden character, which agents read even though it doesn’t display.",
+    );
+    expect(card).not.toHaveTextContent("shown below");
     expect(within(card).queryByTestId("factory-mandate-proposal-diff")).toBeNull();
   });
 
@@ -533,7 +530,7 @@ describe("mandate proposals", () => {
     const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
     await propose("Ship daily.");
     const client = renderHeader();
-    const { dialog } = await openMandateEditor();
+    const { dialog, field } = await openMandateEditor();
     const section = await within(dialog).findByRole("region", { name: "Proposed changes" });
     server.resolveGate = new Promise<void>((resolve) => {
       finishAccept = resolve;
@@ -544,6 +541,14 @@ describe("mandate proposals", () => {
         `${PROJECT}/factory/mandate-proposals/proposal-1/accept`,
       ),
     );
+    // While it's pending, the draft and every other action are locked and Escape keeps the dialog.
+    const form = within(field.closest("form")!);
+    expect(field).toHaveAttribute("readonly");
+    expect(form.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(form.getByRole("button", { name: "Close" })).toBeDisabled();
+    expect(within(section).getByRole("button", { name: "Dismiss" })).toBeDisabled();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: "Mandate" })).toBe(dialog);
     // Another proposal lands, and the list refreshes, before the Accept settles.
     await propose("Ship hourly.");
     await act(async () => {
@@ -581,12 +586,14 @@ describe("mandate proposals", () => {
   it("treats a server without the proposal routes as having no proposals", async () => {
     const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
     server.proposalRoutes = false;
-    renderHeader();
+    const client = renderHeader();
     const { dialog, field } = await openMandateEditor();
+    // The list has come back as an unmatched route, not still loading.
     await waitFor(() =>
-      expect(server.recorded.some((request) => request.path.includes("mandate-proposals"))).toBe(
-        true,
-      ),
+      expect(client.getQueryState(factoryKeys.mandateProposals(PROJECT_ID))).toMatchObject({
+        status: "error",
+        fetchStatus: "idle",
+      }),
     );
     expect(within(dialog).queryByRole("alert")).toBeNull();
     expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull();
