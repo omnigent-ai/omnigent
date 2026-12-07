@@ -218,6 +218,43 @@ describe("useTerminalPaneHotkeys", () => {
     },
   );
 
+  it("splits the surviving lone chat when the remembered pane leaves the layout during reconnect", async () => {
+    const view = setup({
+      chatPane: { key: "a", sessionId: "session-a" },
+      actions: {
+        canSplit: true,
+        splitting: false,
+        closingSplit: false,
+        canClosePane: () => false,
+        closePane: () => {},
+        splitPane: (sourceKey, axis) => {
+          insertSplitPane(view.target, {
+            sourceKey,
+            newKey: "new",
+            axis,
+            unsplitKey: "a",
+            takeFocus: true,
+          });
+        },
+      },
+    });
+    act(() => view.byTestId("terminal-b").focus());
+    await act(async () => view.byTestId("terminal-b").remove());
+    act(() => {
+      // Reconnecting a has no input to receive focus when b closes.
+      view.byTestId("terminal-a").remove();
+      view.panes.querySelector('[data-terminal-pane="b"]')!.remove();
+      view.target.update(() => undefined);
+    });
+    view.hook.rerender({ split: undefined });
+    expect(document.activeElement).toBe(document.body);
+    press(document.body, SPLIT_RIGHT);
+    expect(view.read()).toEqual({
+      layout: { axis: "columns", ratio: 0.5, children: ["a", "new"] },
+      focusedKey: "new",
+    });
+  });
+
   it("leaves the chord to fields, editors and everything outside the panes", () => {
     const { byTestId, outside, actions } = setup();
     expect(press(byTestId("editor"), SPLIT_RIGHT).claimed).toBe(false);
