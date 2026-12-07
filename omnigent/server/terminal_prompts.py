@@ -1,10 +1,11 @@
 """Publish a dialog an agent's terminal waits on as a pending elicitation.
 
 A runner reports such a dialog with each status edge as ``blocked_on``. Once a
-reason holds for :data:`TERMINAL_PROMPT_GRACE_S` and no other elicitation is
-pending for the session, a ``terminal_prompt`` elicitation is published; it is
-answered in the terminal, so verdicts for it are refused. It is resolved when
-the reason changes or clears, and re-checked while another one is pending.
+reason holds for :data:`TERMINAL_PROMPT_GRACE_S` and no other elicitation of the
+session's own is pending, a ``terminal_prompt`` elicitation is published, and a
+sub-agent's is mirrored to its ancestors; it is answered in the terminal, so
+verdicts for it are refused. It is resolved when the reason changes or clears,
+and re-checked while another one is pending.
 """
 
 from __future__ import annotations
@@ -16,10 +17,11 @@ import secrets
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.runtime import pending_elicitations, session_stream
+from omnigent.server import session_live_state
 from omnigent.server.schemas import ElicitationRequestEvent, ElicitationRequestParams
 
 # Long enough for the harness's own permission card to publish first.
@@ -41,6 +43,44 @@ def is_terminal_prompt_id(elicitation_id: str) -> bool:
 
 def _is_prompt(reason: str | None) -> bool:
     return bool(reason) and reason not in _NOT_A_PROMPT and not PROVIDER_RETRY_REASON.match(reason)
+
+
+def _has_own_pending_card(session_id: str) -> bool:
+    """Whether the session has a pending card of its own, not one mirrored from a sub-agent."""
+    return pending_elicitations.count_for(session_id) > 0 and any(
+        not (event.get("params") or {}).get("target_session_id")
+        for event in pending_elicitations.snapshot_for(session_id)
+    )
+
+
+def _publish(session_id: str, event: dict[str, Any]) -> None:
+    """Publish to the session, and mirror it to its ancestors' chats and Inbox."""
+    session_stream.publish(session_id, event)
+    store = session_live_state.conversation_store()
+    if store is None:
+        return
+    from omnigent.server.routes._sessions.helpers import (
+        _publish_elicitation_request_to_ancestors,
+        _publish_elicitation_resolved_to_ancestors,
+    )
+
+    # The ordered worker keeps a prompt's mirror ahead of its clearing's mirror.
+    if event["type"] == "response.elicitation_request":
+        session_live_state.submit(
+            "terminal_prompt_ancestors",
+            _publish_elicitation_request_to_ancestors,
+            store,
+            session_id,
+            event,
+        )
+    else:
+        session_live_state.submit(
+            "terminal_prompt_ancestors",
+            _publish_elicitation_resolved_to_ancestors,
+            store,
+            session_id,
+            event["elicitation_id"],
+        )
 
 
 class _Timer(Protocol):
@@ -131,8 +171,8 @@ class TerminalPromptTracker:
         with self._lock:
             if self._prompts.get(key) is not prompt:
                 return
-            # Another card is pending, perhaps the harness's own: look again later.
-            if pending_elicitations.count_for(session_id):
+            # Another card of the session's is pending, perhaps the harness's: look again later.
+            if _has_own_pending_card(session_id):
                 self._schedule(key, prompt)
                 return
             params = ElicitationRequestParams(
@@ -150,7 +190,7 @@ class TerminalPromptTracker:
                 elicitation_id=prompt.elicitation_id,
                 params=params,
             )
-            session_stream.publish(session_id, event.model_dump())
+            _publish(session_id, event.model_dump())
             prompt.published = True
 
     def reset_for_tests(self) -> None:
@@ -167,7 +207,7 @@ class TerminalPromptTracker:
         if prompt.timer is not None:
             prompt.timer.cancel()
         if prompt.published:
-            session_stream.publish(
+            _publish(
                 session_id,
                 {"type": "response.elicitation_resolved", "elicitation_id": prompt.elicitation_id},
             )

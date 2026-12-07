@@ -2954,4 +2954,32 @@ describe("ApprovalCard — a prompt only the terminal shows", () => {
     expect(screen.getByText("Waiting for an answer in the terminal")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Open terminal" })).toBeNull();
   });
+
+  it("offers no Open terminal on a pending-list copy, which may be another session's prompt", () => {
+    // A pending-input popover inside session A's terminal view can list session B's prompt.
+    render(
+      <TooltipProvider>
+        <TerminalFirstContextProvider
+          value={
+            { isTerminalFirst: true, setView: vi.fn() } as unknown as TerminalFirstContextValue
+          }
+        >
+          <ApprovalCard
+            elicitationId="elicit_terminal_other"
+            message="The agent is waiting for an answer in its terminal"
+            phase="tool_call"
+            policyName="terminal_prompt"
+            contentPreview="Hook PreToolUse:Bash requires confirmation"
+            requestedSchema={{}}
+            terminalPrompt
+            status="pending"
+            response={null}
+            onSubmit={vi.fn()}
+          />
+        </TerminalFirstContextProvider>
+      </TooltipProvider>,
+    );
+    expect(screen.getByText("Waiting for an answer in the terminal")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open terminal" })).toBeNull();
+  });
 });

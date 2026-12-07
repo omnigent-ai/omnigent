@@ -155,5 +155,7 @@ async def test_a_terminal_prompt_links_to_the_session_and_never_posts_a_verdict(
     assert len(replies) == 1
     assert "waiting for an answer in its terminal" in replies[0]
     assert "Hook PreToolUse:Bash requires confirmation" in replies[0]
-    assert "http://omnigent.test" in replies[0]
+    # The session page, which can open the terminal, not the standalone approve page.
+    assert "http://omnigent.test/c/conv_1" in replies[0]
+    assert "/approve/" not in replies[0]
     assert state.pending == {} and omnigent.resolve_calls == []

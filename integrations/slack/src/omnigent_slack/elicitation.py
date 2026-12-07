@@ -32,6 +32,7 @@ from omnigent_slack.approvals import (
     resolved_card_blocks,
 )
 from omnigent_slack.models import SlackTurn, ThreadKey
+from omnigent_slack.notifications import session_web_link
 from omnigent_slack.omnigent import ElicitationRequest, OmnigentClient
 
 if TYPE_CHECKING:
@@ -185,14 +186,17 @@ class ElicitationController:
             )
             return
         if not request.is_supported:
-            link = self._approve_link(request.session_id, request.elicitation_id)
             if request.terminal_prompt:
+                # The session page, not the approve page: only the session can open the
+                # agent's terminal, which is where this is answered.
+                link = session_web_link(self._server_url, request.session_id)
                 waiting_on = f" ({request.content_preview})" if request.content_preview else ""
                 text = (
                     f":computer: The agent is waiting for an answer in its terminal{waiting_on}. "
                     f"Open the session to answer it there:\n{link}"
                 )
             else:
+                link = self._approve_link(request.session_id, request.elicitation_id)
                 text = (
                     ":link: Omnigent needs input I can't collect here "
                     f"({request.message}). Open the session to respond:\n{link}"
