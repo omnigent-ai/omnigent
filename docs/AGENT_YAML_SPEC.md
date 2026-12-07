@@ -75,7 +75,7 @@ Canonical `executor.harness` ids:
 | Goose | `goose` | `goose-native` |
 | Kiro | — | `kiro-native` |
 | Antigravity | `antigravity` | `antigravity-native` |
-| GitHub Copilot | `copilot` | — |
+| GitHub Copilot | `copilot` | `copilot-native` |
 | Devin | — | `devin-native` |
 | Qwen Code | `qwen` | `qwen-native` |
 | Kimi Code | `kimi` | `kimi-native` |
@@ -88,7 +88,8 @@ Canonical `executor.harness` ids:
 | Custom ACP agent | `acp:<slug>` | — |
 
 Aliases such as `claude`, `opencode`, `devin`, `agy`, `github-copilot`,
-`kimi-code`, `qwen-code`, `grok-build`, `qodercli` and `native-goose` resolve to these ids.
+`kimi-code`, `qwen-code`, `grok-build`, `qodercli`, `native-goose`,
+`native-copilot` and `github-copilot-native` resolve to these ids.
 
 Set the Databricks profile under `executor.auth`. The older top-level
 `executor.profile` shorthand is legacy and should not be used in new specs.
@@ -317,6 +318,13 @@ executor:
     type: api_key
     api_key: ${GH_TOKEN}       # a GitHub token with Copilot access
 ```
+
+`harness: copilot-native` instead embeds the live interactive `copilot` TUI
+(`npm i -g @github/copilot`, or `EXTRA_HARNESS_CLIS=copilot` on Docker hosts) in
+a runner-owned tmux terminal — the Copilot analog of `qwen-native`. Web-UI turns
+are injected via tmux paste and the transcript mirrors off copilot's
+`session-state/<id>/events.jsonl`; tool approval stays in the embedded pane.
+See `docs/COPILOT_NATIVE_DESIGN.md`.
 
 To route through OpenRouter / a gateway, declare a key/gateway provider in
 `~/.omnigent/config.yaml` and reference it (`auth: {type: provider, name: …}`),

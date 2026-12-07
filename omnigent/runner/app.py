@@ -400,6 +400,7 @@ for _builder_name in (
     "_auto_create_antigravity_terminal",
     "_auto_create_claude_terminal",
     "_auto_create_codex_terminal",
+    "_auto_create_copilot_terminal",
     "_auto_create_cursor_terminal",
     "_auto_create_devin_terminal",
     "_auto_create_goose_terminal",

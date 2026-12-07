@@ -104,6 +104,7 @@ from omnigent.runner.resource_registry import (
     ANTIGRAVITY_NATIVE_TERMINAL_ROLE,
     CLAUDE_NATIVE_TERMINAL_ROLE,
     CODEX_NATIVE_TERMINAL_ROLE,
+    COPILOT_NATIVE_TERMINAL_ROLE,
     CURSOR_NATIVE_TERMINAL_ROLE,
     DEVIN_NATIVE_TERMINAL_ROLE,
     GOOSE_NATIVE_TERMINAL_ROLE,
@@ -4618,6 +4619,48 @@ async def _persist_qwen_external_session_id(
         )
 
 
+async def _persist_copilot_external_session_id(
+    server_client: httpx.AsyncClient | None,
+    session_id: str,
+    copilot_session_id: str,
+) -> None:
+    """Record the copilot session id on the Omnigent session as ``external_session_id``.
+
+    Same convention as qwen-native (see :func:`_persist_qwen_external_session_id`):
+    the persisted id is what a later resume reads back from the session snapshot
+    and what ``fork_conversation`` stamps as
+    ``omnigent.fork.source_external_session_id``. Best-effort — the deterministic
+    ``--session-id`` derivation makes a missed persist self-heal.
+
+    :param server_client: Runner Omnigent server client (``None`` skips the write).
+    :param session_id: Omnigent session/conversation id.
+    :param copilot_session_id: The copilot ``--session-id`` to persist.
+    """
+    if server_client is None:
+        return
+    try:
+        resp = await server_client.patch(
+            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+            json={"external_session_id": copilot_session_id},
+            params={"include_usage": "false"},
+            timeout=10.0,
+        )
+    except httpx.HTTPError:
+        _logger.warning(
+            "Could not record copilot external_session_id for %s; resume will start fresh",
+            session_id,
+            exc_info=True,
+        )
+        return
+    if resp.status_code >= 400:
+        _logger.warning(
+            "AP rejected copilot external_session_id PATCH (%s); session=%s",
+            resp.status_code,
+            session_id,
+            extra={"session_id": session_id},
+        )
+
+
 async def _build_qwen_fork_recording(
     server_client: httpx.AsyncClient,
     *,
@@ -4975,6 +5018,230 @@ async def _auto_create_qwen_terminal(
     _register_auto_forwarder_task(session_id, _forwarder_task)
     _logger.info(
         "Auto-created qwen terminal + forwarder/approval-mirror for session %s; task=%s",
+        session_id,
+        _forwarder_task.get_name(),
+    )
+    return terminal_view
+
+
+async def _auto_create_copilot_terminal(
+    session_id: str,
+    resource_registry: SessionResourceRegistry,
+    publish_event: Callable[[str, _JsonObject], None],
+    *,
+    server_client: httpx.AsyncClient | None,
+    ensure_comment_relay: _EnsureCommentRelay | None = None,
+    agent_spec: AgentSpec | ResolvedSpec | None = None,
+) -> SessionResourceView:
+    """
+    Auto-create the copilot TUI terminal for a copilot-native session.
+
+    Launches the interactive ``copilot`` CLI in a runner-owned tmux pane with a
+    deterministic ``--session-id`` (or ``--resume`` on a recorded session).
+    Web-UI turns are injected via tmux paste (see
+    :mod:`omnigent.harnesses.copilot_native.bridge`); the transcript mirrors off
+    copilot's ``$COPILOT_HOME/session-state/<id>/events.jsonl`` (see
+    :mod:`omnigent.harnesses.copilot_native.forwarder`). Mirrors
+    :func:`_auto_create_qwen_terminal`, minus the input-file bridge and the
+    approval/compaction mirrors (approval stays in-pane in v1; compaction rides
+    the same event stream and is folded into the forwarder).
+
+    :param session_id: Session/conversation identifier.
+    :param resource_registry: Session resource registry for launching the terminal.
+    :param publish_event: Runner session event publisher.
+    :param server_client: Runner Omnigent server client.
+    :param ensure_comment_relay: Relay starter for the Omnigent MCP wiring.
+    :param agent_spec: The session's resolved agent spec; its ``os_env`` is
+        inherited by the terminal.
+    :returns: Created terminal resource view.
+    """
+    from omnigent.harnesses.copilot_native.main import resolve_copilot_executable
+    from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+
+    # Tear down any forwarder left from a prior terminal for this session before
+    # re-creating, so old and new tasks can't both mirror (double-posting), and
+    # drop the prior terminal's stale forward cursor.
+    await _cancel_auto_forwarder_task(session_id)
+    from omnigent.harnesses.copilot_native.bridge import (
+        bridge_dir_for_session_id,
+        copilot_events_file,
+        copilot_session_id_for_conversation,
+        copilot_session_recording_exists,
+        prepare_bridge_files,
+        write_mcp_config,
+        write_tmux_target,
+    )
+    from omnigent.harnesses.copilot_native.forwarder import clear_copilot_bridge_state
+
+    bridge_dir = bridge_dir_for_session_id(session_id)
+    clear_copilot_bridge_state(bridge_dir)
+    prepare_bridge_files(bridge_dir)
+
+    # ``_pi_native_launch_config`` is a generic session-snapshot reader
+    # (workspace + terminal_launch_args); reused here, not Pi-specific.
+    launch_config = await _pi_native_launch_config(
+        harness="copilot-native",
+        session_id=session_id,
+        server_client=server_client,
+    )
+    workspace = os.path.realpath(str(launch_config.workspace))
+    copilot_command = resolve_copilot_executable()
+
+    # Resume the copilot TUI's own history on re-launch (resume / runner
+    # restart) so the embedded pane shows the prior conversation, not a blank
+    # prompt. Same ``external_session_id`` convention as claude-/codex-/qwen-
+    # native, and like qwen copilot lets us *assign* the id via ``--session-id``,
+    # so we mint a deterministic per-conversation one up front (a failed persist
+    # self-heals — the id is recomputable). ``--resume`` is gated on the on-disk
+    # session-state dir existing; copilot's events.jsonl is append-only across
+    # launches so the forwarder's cursor stays valid and prior turns are never
+    # re-mirrored. Forked clones get a fresh copilot session in v1 (no
+    # synthesized recording — the transcript lives in the clone's Omnigent
+    # items; rebuilding a resumable copilot session-state dir is a follow-up).
+    existing_session_id = launch_config.external_session_id
+    copilot_session_id = existing_session_id or copilot_session_id_for_conversation(session_id)
+    if copilot_session_recording_exists(copilot_session_id):
+        resume_args = ["--resume", copilot_session_id]
+    else:
+        resume_args = ["--session-id", copilot_session_id]
+    if existing_session_id != copilot_session_id:
+        # First launch (or a prior persist that didn't land): record the id so
+        # the next resume reads it from the snapshot.
+        await _persist_copilot_external_session_id(server_client, session_id, copilot_session_id)
+
+    # Expose Omnigent's builtin tools (sys_*, load_skill, web_fetch, …) to
+    # copilot via the shared MCP relay, passed through copilot's
+    # ``--additional-mcp-config @<path>`` flag (the claude-/qwen-native model).
+    # The config lives in the bridge dir — never the workspace — and augments
+    # the user's ``~/.copilot/mcp-config.json`` for this session only. Written
+    # before launch so the relay's ``bridge.json`` token exists when copilot
+    # spawns ``serve-mcp``. Only when the relay will actually start
+    # (``ensure_comment_relay`` present), else the registered server would be
+    # dead — mirrors the qwen-/opencode-native gating.
+    mcp_enabled = server_client is not None and ensure_comment_relay is not None
+    mcp_args: list[str] = []
+    if mcp_enabled:
+        try:
+            mcp_config = write_mcp_config(bridge_dir)
+        except RuntimeError:
+            # The bridge dir failed owner-only validation — degrade to no MCP
+            # rather than crash the session.
+            mcp_enabled = False
+            _logger.warning(
+                "copilot-native: bridge dir failed secure validation; skipping "
+                "Omnigent MCP wiring for session %s.",
+                session_id,
+                exc_info=True,
+            )
+        else:
+            mcp_args = ["--additional-mcp-config", f"@{mcp_config}"]
+
+    # Any user ``terminal_launch_args`` (e.g. ``--model <id>``,
+    # ``--reasoning-effort high``) precede the bridge flags. Approval stays the
+    # default in-terminal prompt (the embedded pane shows it) — Omnigent-side
+    # gating is a follow-up.
+    copilot_args = [
+        *(launch_config.terminal_launch_args or []),
+        *resume_args,
+        *mcp_args,
+    ]
+    # Inherit the agent's os_env so its declared sandbox (e.g. ``type: none``),
+    # egress_rules and env_passthrough are honoured.
+    agent_os_env = _agent_os_env_from_spec(agent_spec)
+    terminal_view = await resource_registry.launch_required_terminal(
+        session_id=session_id,
+        terminal_name="copilot",
+        session_key="main",
+        resource_role=COPILOT_NATIVE_TERMINAL_ROLE,
+        parent_os_env=agent_os_env,
+        spec=TerminalEnvSpec(
+            os_env=OSEnvSpec(
+                type="caller_process",
+                cwd=workspace,
+                sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
+            ),
+            command=copilot_command,
+            args=copilot_args,
+            scrollback=100_000,
+            tmux_allow_passthrough=True,
+            tmux_start_on_attach=False,
+        ),
+    )
+    # Advertise the tmux socket+target so injection / interrupt (Escape) / stop
+    # (kill) can reach this pane.
+    terminal_registry = resource_registry.terminal_registry
+    if terminal_registry is not None:
+        instance = terminal_registry.get(session_id, "copilot", "main")
+        if instance is not None and instance.running:
+            write_tmux_target(
+                bridge_dir,
+                socket_path=instance.socket_path,
+                tmux_target=instance.tmux_target,
+            )
+    publish_event(
+        session_id,
+        {
+            "type": "session.resource.created",
+            "resource": session_resource_view_to_dict(terminal_view),
+        },
+    )
+
+    # Mirror the copilot TUI's conversation back into the Omnigent session so
+    # the chat view tracks the embedded terminal. Host-spawned sessions have no
+    # CLI client to start this, so the runner owns it — reusing the runner's
+    # own server URL + refresh-capable auth.
+    from omnigent.runner._entry import _make_auth_token_factory, _RunnerDatabricksAuth
+
+    server_url = _required_runner_env("RUNNER_SERVER_URL")
+    _runner_auth = _RunnerDatabricksAuth(await asyncio.to_thread(_make_auth_token_factory))
+
+    from omnigent.harnesses.copilot_native.forwarder import supervise_copilot_forwarder
+
+    if server_client is not None and ensure_comment_relay is not None:
+        await ensure_comment_relay(
+            session_id,
+            explicit_bridge_dir=bridge_dir,
+            await_notify=False,
+        )
+
+    async def _warm_copilot_composer() -> None:
+        """Answer the folder-trust dialog and let the composer settle.
+
+        A fresh workspace opens on copilot's "Confirm folder trust" modal;
+        without a warm-up it sits until the first web turn (or a keypress). Runs
+        under the same registration handle as the forwarder for teardown.
+        """
+        from omnigent.harnesses.copilot_native.bridge import wait_for_ready
+
+        await asyncio.to_thread(wait_for_ready, bridge_dir)
+
+    async def _supervise_copilot_native_bridges() -> None:
+        """Run the transcript forwarder and the composer warm-up together.
+
+        Gathered under one task so a single registration/cancellation handle
+        (:func:`_register_auto_forwarder_task`) covers teardown — the pattern
+        :func:`_auto_create_qwen_terminal` uses for its bridge tasks.
+        """
+        await asyncio.gather(
+            supervise_copilot_forwarder(
+                base_url=server_url,
+                headers={},
+                session_id=session_id,
+                bridge_dir=bridge_dir,
+                agent_name="copilot-native-ui",
+                events_file=copilot_events_file(copilot_session_id),
+                auth=_runner_auth,
+            ),
+            _warm_copilot_composer(),
+        )
+
+    _forwarder_task = asyncio.create_task(
+        _supervise_copilot_native_bridges(),
+        name=f"copilot-bridges-{session_id}",
+    )
+    _register_auto_forwarder_task(session_id, _forwarder_task)
+    _logger.info(
+        "Auto-created copilot terminal + forwarder for session %s; task=%s",
         session_id,
         _forwarder_task.get_name(),
     )
@@ -11311,6 +11578,18 @@ async def _launch_pi(ctx: NativeLaunchContext) -> SessionResourceView:
         server_client=ctx.server_client,
         agent_spec=ctx.agent_spec,
         ensure_comment_relay=ctx.ensure_comment_relay,
+    )
+
+
+async def _launch_copilot(ctx: NativeLaunchContext) -> SessionResourceView:
+    """Adapter: build the copilot-native terminal from a launch context."""
+    return await _auto_create_copilot_terminal(
+        ctx.session_id,
+        ctx.resource_registry,
+        ctx.publish_event,
+        server_client=ctx.server_client,
+        ensure_comment_relay=ctx.ensure_comment_relay,
+        agent_spec=ctx.agent_spec,
     )
 
 
