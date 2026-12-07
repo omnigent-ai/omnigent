@@ -423,20 +423,21 @@ describe("Expanded Factory ticket", () => {
     fireEvent.change(comment, { target: { value: "Keep ticket draft" } });
     fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
     const board = screen.getByTestId("factory-ticket-board");
-    expect(board.parentElement?.parentElement).toHaveAttribute("hidden");
+    const boardAndComposer = board.closest("[hidden]");
+    expect(boardAndComposer).toHaveAttribute("hidden");
 
     act(() => useProjectComposerStore.getState().setOpen(true));
     const composer = screen.getByTestId("project-floating-composer");
-    expect(board.parentElement?.parentElement).not.toHaveAttribute("hidden");
+    expect(boardAndComposer).not.toHaveAttribute("hidden");
     expect(within(panel).getByRole("button", { name: "Expand ticket" })).toBeInTheDocument();
-    expect(board.parentElement?.parentElement).toContainElement(composer);
+    expect(boardAndComposer).toContainElement(composer);
 
     fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
-    expect(board.parentElement?.parentElement).toHaveAttribute("hidden");
+    expect(boardAndComposer).toHaveAttribute("hidden");
     expect(screen.queryByTestId("project-floating-composer")).toBeNull();
     expect(useProjectComposerStore.getState().open).toBe(false);
     act(() => useProjectComposerStore.getState().setOpen(true));
-    expect(board.parentElement?.parentElement).not.toHaveAttribute("hidden");
+    expect(boardAndComposer).not.toHaveAttribute("hidden");
     expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(comment);
     expect(comment).toHaveValue("Keep ticket draft");
   });
@@ -762,6 +763,7 @@ describe("Factory project spend", () => {
       expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
       expect(recorded.some(({ path }) => path.includes("/kpis/values"))).toBe(false);
       expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
+      expect(screen.queryByRole("link", { name: "Summary" })).toBeNull();
     },
   );
 
@@ -952,15 +954,13 @@ describe("Factory project insights", () => {
       betaAvailable: true,
       override: (_method, path) => (path === telemetryPath ? [200, telemetry] : undefined),
     });
-    renderHome(false, undefined, { factoryAvailable: true });
-    const button = await screen.findByRole("button", { name: "Insights · Beta" });
-    expect(screen.getByRole("button", { name: "KPI values · Beta" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "PR metrics · Beta" })).toBeInTheDocument();
+    renderHome(false, "/projects/Payments?section=insights", { factoryAvailable: true });
+    const button = await screen.findByRole("link", { name: "Summary" });
+    expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
     expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
     fireEvent.click(button);
-    const dialog = await screen.findByRole("dialog", {
-      name: "Project insights · last 7 days · Beta",
-    });
+    const dialog = await screen.findByRole("region", { name: "Insights" });
     const work = await within(dialog).findByRole("region", { name: "Work started" });
     expect(work).toHaveTextContent("Tickets filed12");
     expect(work).toHaveTextContent("Sessions started5");
@@ -1004,13 +1004,13 @@ describe("Factory project insights", () => {
               ]
             : undefined,
       });
-      renderHome(true);
-      fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
+      renderHome(true, "/projects/Payments?section=insights");
+      fireEvent.click(await screen.findByRole("link", { name: "Summary" }));
       await screen.findByRole("region", { name: "Work started" });
       expect(screen.queryByText("No activity recorded for these metrics.") !== null).toBe(
         partial === undefined,
       );
-      const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" });
+      const dialog = screen.getByRole("region", { name: "Insights" });
       expect(
         within(dialog)
           .getAllByRole("definition")
@@ -1044,8 +1044,8 @@ describe("Factory project insights", () => {
               : [200, telemetry]
             : undefined,
       });
-      const client = renderHome(true);
-      fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
+      const client = renderHome(true, "/projects/Payments?section=insights");
+      fireEvent.click(await screen.findByRole("link", { name: "Summary" }));
       if (!initial) {
         await screen.findByRole("region", { name: "Work started" });
         failed = true;
@@ -1054,12 +1054,10 @@ describe("Factory project insights", () => {
         });
       }
       await waitFor(() =>
-        expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull(),
+        expect(screen.queryByRole("region", { name: "Work started" })).toBeNull(),
       );
       expect(screen.queryByRole("region", { name: "Work started" })).toBeNull();
-      expect(
-        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
-      ).toBeNull();
+
       const reads = recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
       failed = false;
       await act(async () => {
@@ -1070,12 +1068,12 @@ describe("Factory project insights", () => {
       await act(async () => {
         client.setQueryData(factoryKeys.telemetry(PROJECT_ID, 7), telemetry);
       });
-      const button = await screen.findByRole("button", { name: "Insights · Beta" });
-      expect(
-        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
-      ).toBeNull();
+      const button = await screen.findByRole("link", { name: "Summary" });
+
+      fireEvent.click(screen.getByRole("link", { name: "Board" }));
       fireEvent.click(button);
-      await screen.findByRole("region", { name: "Work started" });
+      expect(screen.queryByRole("region", { name: "Work started" })).toBeNull();
+      expect(recorded.filter(({ path }) => path.startsWith(telemetryPath))).toHaveLength(reads);
     },
   );
 
@@ -1093,17 +1091,13 @@ describe("Factory project insights", () => {
             : [200, telemetry]
           : undefined,
     });
-    renderHome(true);
-    fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
+    renderHome(true, "/projects/Payments?section=insights");
+    fireEvent.click(await screen.findByRole("link", { name: "Summary" }));
     await screen.findByRole("region", { name: "Work started" });
     const reads = () => recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
-    fireEvent.click(
-      within(
-        screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
-      ).getByRole("button", { name: "Close" }),
-    );
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
     await waitFor(() => expect(screen.queryByRole("region", { name: "Work started" })).toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: "Insights · Beta" }));
+    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
     await screen.findByRole("region", { name: "Work started" });
     expect(reads()).toBe(1);
     await act(async () => {
@@ -1133,18 +1127,153 @@ describe("Factory project insights", () => {
       await vi.advanceTimersByTimeAsync(60_000);
     });
     expect(reads()).toBe(5);
-    const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
-      ).toBeNull(),
-    );
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Insights" })).toBeNull());
     await act(async () => {
       await vi.advanceTimersByTimeAsync(120_000);
     });
     expect(reads()).toBe(5);
   });
+});
+
+describe("Factory Summary navigation", () => {
+  const valuesPath = `/v1/projects/${PROJECT_ID}/kpis/values`;
+  const prsPath = `/v1/projects/${PROJECT_ID}/factory/beta/merged-prs`;
+  const statsPath = `/v1/projects/${PROJECT_ID}/factory/beta/line-stats`;
+  const telemetryPath = `/v1/projects/${PROJECT_ID}/telemetry`;
+  const kpis = {
+    revision: 1,
+    first_day: 20000,
+    last_day: 20006,
+    approximate: false,
+    approximation_reasons: [],
+    partial: false,
+    skipped: 0,
+    skipped_by_source: {},
+    kpis: [
+      {
+        name: "Shipped",
+        why: "Deliver useful work",
+        metric: "tickets_shipped",
+        target: 10,
+        direction: "at_least",
+        value: 8,
+        status: "missed",
+        sample_size: null,
+        not_measured_reason: null,
+        unavailable_reason: null,
+        trend: null,
+        by_day: [{ day: 20000, value: 8 }],
+      },
+    ],
+  };
+  const reply = (_method: string, path: string): Reply | undefined => {
+    if (path === valuesPath) return [200, kpis];
+    if (path === prsPath)
+      return [
+        200,
+        {
+          items: [],
+          next_cursor: null,
+          unreadable: 0,
+          refresh: {
+            generation: "snapshot",
+            complete: true,
+            building: false,
+            refreshed_at: 1_700_000_000,
+          },
+        },
+      ];
+    if (path === statsPath) return [200, { items: [], next_cursor: null, unreadable: 0 }];
+    if (path === telemetryPath)
+      return [
+        200,
+        {
+          first_day: 20000,
+          last_day: 20006,
+          counts: { "ticket.filed": 12 },
+          by_day: [],
+          approximate: false,
+          reasons: [],
+        },
+      ];
+    return undefined;
+  };
+
+  it.each([LEVEL_READ, LEVEL_EDIT])(
+    "keeps section state, reads lazily and respects access level %s",
+    async (level) => {
+      const recorded = serve({ owned: false, level, betaAvailable: true, override: reply });
+      renderHome(false, undefined, { factoryAvailable: true });
+      const summary = await screen.findByRole("link", { name: "Summary" });
+      const reads = () =>
+        recorded.filter(({ path }) =>
+          [valuesPath, prsPath, statsPath, telemetryPath].some((prefix) => path.startsWith(prefix)),
+        );
+      expect(reads()).toEqual([]);
+      fireEvent.click(summary);
+      await screen.findByRole("region", { name: "Shipped" });
+      expect(reads().map(({ path }) => path)).toEqual([`${valuesPath}?days=7`]);
+      fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+      await waitFor(() => expect(reads()).toHaveLength(2));
+      await screen.findByRole("region", { name: "Shipped" });
+      const detail = screen.getByText("Daily values").closest("details")!;
+      detail.open = true;
+      fireEvent.click(screen.getByRole("link", { name: "Insights" }));
+      await screen.findByRole("region", { name: "Work started" });
+      expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+      fireEvent.click(screen.getByRole("link", { name: "Pull requests" }));
+      await screen.findByText("No commit reports loaded.");
+      expect(screen.queryByRole("button", { name: "Rebuild PR list" }) !== null).toBe(
+        level === LEVEL_EDIT,
+      );
+      expect(
+        recorded.some(({ method, path }) => method === "POST" && path.startsWith(prsPath)),
+      ).toBe(false);
+      fireEvent.click(screen.getByRole("link", { name: "Board" }));
+      expect(screen.queryByRole("navigation", { name: "Summary sections" })).toBeNull();
+      const summaryUrl = new URL(
+        screen.getByRole("link", { name: "Summary" }).getAttribute("href")!,
+        "https://example.test",
+      );
+      expect(Object.fromEntries(summaryUrl.searchParams)).toEqual({
+        view: "summary",
+        section: "prs",
+      });
+      fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+      expect(screen.getByRole("link", { name: "Pull requests" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
+      expect(screen.getByLabelText("Window")).toHaveValue("30");
+      expect(screen.getByText("Daily values").closest("details")).toHaveAttribute("open");
+      expect(reads()).toHaveLength(5);
+    },
+  );
+
+  it.each(["prs", "unknown"])(
+    "opens section %s directly and preserves unrelated URL state",
+    async (section) => {
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: reply,
+      });
+      renderHome(true, `/projects/Payments?view=summary&section=${section}&folder=notes`);
+      if (section === "prs") await screen.findByText("No commit reports loaded.");
+      else await screen.findByRole("region", { name: "Shipped" });
+      const chosen = section === "prs" ? "Pull requests" : "KPIs";
+      expect(screen.getByRole("link", { name: chosen })).toHaveAttribute("aria-current", "page");
+      expect(screen.getByRole("link", { name: "Insights" }).getAttribute("href")).toContain(
+        "folder=notes",
+      );
+      expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
+      expect(recorded.some(({ path }) => path.startsWith(valuesPath))).toBe(section !== "prs");
+      expect(recorded.some(({ path }) => path.startsWith(prsPath))).toBe(section === "prs");
+    },
+  );
 });
 
 describe("Factory ticket board levels", () => {

@@ -41,12 +41,21 @@ const GROUPS = [
 ] as const;
 
 /** Read-only usage insights, offered only after the project's beta gate passes. */
-export function FactoryProjectInsights({ projectId }: { projectId: string }) {
+export function FactoryProjectInsights({
+  projectId,
+  embedded = false,
+  active = true,
+}: {
+  projectId: string;
+  embedded?: boolean;
+  active?: boolean;
+}) {
   const [open, setOpen] = useState(false);
+  const [refused, setRefused] = useState(false);
   const telemetry = useQuery({
     queryKey: factoryKeys.telemetry(projectId, DAYS),
     queryFn: () => getFactoryTelemetry(projectId, DAYS),
-    enabled: open,
+    enabled: (embedded ? active : open) && !refused,
     retry: false,
     staleTime: REFRESH_MS,
     refetchInterval: (query) => (query.state.error ? false : REFRESH_MS),
@@ -57,7 +66,8 @@ export function FactoryProjectInsights({ projectId }: { projectId: string }) {
     telemetry.error instanceof ApiError && [401, 403, 404].includes(telemetry.error.status);
   // Keep a restored permission or cache refresh from reopening a refused dialog.
   if (open && denied) setOpen(false);
-  if (denied) return null;
+  if (embedded && denied && !refused) setRefused(true);
+  if (denied || (embedded && refused)) return null;
   const data = telemetry.data;
   const empty =
     data &&
@@ -115,6 +125,7 @@ export function FactoryProjectInsights({ projectId }: { projectId: string }) {
       </>
     );
   }
+  if (embedded) return renderBody();
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
