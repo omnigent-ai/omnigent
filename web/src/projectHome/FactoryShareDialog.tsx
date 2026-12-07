@@ -285,6 +285,7 @@ export function FactoryShareDialog({
               User ID
             </label>
             <UserSuggestionCombobox
+              requireSuggestionSelection
               id={userFieldId}
               suggestions={suggestions}
               isLoading={userSearch.isLoading}

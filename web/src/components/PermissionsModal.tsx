@@ -974,7 +974,13 @@ export function UserSuggestionCombobox({
   id,
   suggestions,
   isLoading = false,
-}: AddUserFieldProps & { suggestions: UserSuggestion[]; isLoading?: boolean }) {
+  requireSuggestionSelection = false,
+}: AddUserFieldProps & {
+  suggestions: UserSuggestion[];
+  isLoading?: boolean;
+  /** Keep Enter in the open list until a suggestion is selected or no matches remain. */
+  requireSuggestionSelection?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const hasQuery = value.trim().length > 0;
@@ -1020,10 +1026,12 @@ export function UserSuggestionCombobox({
       e.preventDefault();
       setActiveIndex((i) => Math.max(i - 1, 0));
     } else if (e.key === "Enter") {
-      // An open result list must not submit a prefix as a free-form recipient.
-      if (isOpen && (isLoading || suggestions.length > 0)) {
+      // Ordinary sharing permits typed IDs; callers can opt into stricter selection.
+      if (isOpen && activeIndex >= 0) {
         e.preventDefault();
-        if (!isLoading && activeIndex >= 0) commit(activeIndex);
+        if (!requireSuggestionSelection || !isLoading) commit(activeIndex);
+      } else if (isOpen && requireSuggestionSelection && (isLoading || suggestions.length > 0)) {
+        e.preventDefault();
       }
     } else if (e.key === "Escape") {
       // When the dropdown is open, Escape dismisses only the suggestions.
