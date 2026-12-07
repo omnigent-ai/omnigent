@@ -130,6 +130,18 @@ it("reads lazily and displays server target results, UTC daily values and collec
   expect(screen.getByText("PRs without a recorded merge date are excluded.")).toBeInTheDocument();
   await act(async () => {});
   expect(requests).toEqual([`${PATH}?days=7`]);
+  data.kpis[0].value = 21;
+  data.kpis[0].by_day[0].value = 3;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh values" }));
+  await waitFor(() =>
+    expect(screen.getByRole("region", { name: "Shipped (KPI 1)" })).toHaveTextContent("21"),
+  );
+  const refreshed = screen.getByRole("region", { name: "Shipped (KPI 1)" });
+  expect(refreshed.querySelector("details")).toHaveAttribute("open");
+  expect(
+    within(refreshed).getByRole("table", { name: "Shipped (KPI 1) daily values" }),
+  ).toHaveTextContent("2024-10-043");
+  expect(screen.getByRole("region", { name: "Shipped (KPI 4)" })).toHaveTextContent("Target met");
 });
 
 it("keeps unavailable and unmeasured metrics distinct from zero and reports partial sources", async () => {
@@ -363,23 +375,24 @@ it("shows a lifetime-history refusal distinctly and hides cached metrics", async
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("preserves a successful read during a transient failure and permits an explicit retry", async () => {
+it.each([false, true])("recovers from a transient failure (cached values: %s)", async (cached) => {
   let failed = true;
   const { client } = setup(
     () =>
       failed
         ? [503, { error: { message: "Retry later" } }]
         : [200, { ...values([metric({ name: "Recovered" })]), approximation_reasons: [] }],
-    values(),
+    cached ? values() : undefined,
   );
   fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
   await act(async () => {
     await client.invalidateQueries({ queryKey: factoryKeys.kpiValues(PROJECT, 7), exact: true });
   });
   expect(await screen.findByRole("alert")).toHaveTextContent(
-    "Previously loaded values remain below",
+    cached ? "Previously loaded values remain below" : "Try Refresh values again",
   );
-  expect(screen.getByRole("region", { name: "Shipped" })).toBeInTheDocument();
+  if (cached) expect(screen.getByRole("region", { name: "Shipped" })).toBeInTheDocument();
+  else expect(screen.queryByRole("region")).toBeNull();
   failed = false;
   fireEvent.click(screen.getByRole("button", { name: "Refresh values" }));
   expect(await screen.findByRole("region", { name: "Recovered" })).toBeInTheDocument();

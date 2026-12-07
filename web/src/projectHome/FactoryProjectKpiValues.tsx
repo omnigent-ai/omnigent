@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -19,7 +19,6 @@ import {
 } from "@/lib/factoryApi";
 import { formatSessionCostUsd } from "@/lib/formatCost";
 import { ApiError } from "@/lib/sessionsApi";
-import { randomUUID } from "@/lib/randomUUID";
 
 const STATUS: Record<FactoryKpiValueStatus, string> = {
   met: "Target met",
@@ -104,7 +103,13 @@ function ValueCard({ kpi, label }: { kpi: FactoryKpiValue; label: string }) {
 }
 
 function ValuesBody({ data }: { data: FactoryKpiValues }) {
-  const cards = useMemo(() => data.kpis.map((kpi) => ({ kpi, key: randomUUID() })), [data.kpis]);
+  const occurrences = new Map<string, number>();
+  const cards = data.kpis.map((kpi) => {
+    const identity = JSON.stringify([kpi.name, kpi.metric]);
+    const occurrence = occurrences.get(identity) ?? 0;
+    occurrences.set(identity, occurrence + 1);
+    return { kpi, key: `${identity}:${occurrence}` };
+  });
   if (data.readable === false) {
     return (
       <p role="alert">
