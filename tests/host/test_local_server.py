@@ -785,6 +785,8 @@ def test_spawn_local_server_preserves_runtime_and_workspace(
         "pair",
         "wrong-child",
         "wrong-parent",
+        "stale-pair-single",
+        "stale-pair-single-survivor",
         "dead-parent",
         "zombie-parent",
         "recovery-drain",
@@ -843,9 +845,15 @@ def test_managed_stop_respects_recorded_pair_identities(
         child_identity = _identity(child.pid)
         if record_kind == "wrong-child":
             child_identity["started"] -= 1
-        if record_kind == "wrong-parent":
+        if record_kind == "wrong-parent" or record_kind.startswith("stale-pair-single"):
             parent_identity["started"] -= 1
-        record = {"parent": parent_identity, "children": [child_identity], "shutdown_grace_s": 0}
+        pair_signature = local_server.server_config_signature(two_process=True)
+        record = {
+            "parent": parent_identity,
+            "children": [child_identity],
+            "shutdown_grace_s": 0,
+            "local_signature": pair_signature,
+        }
         if record_kind.startswith("legacy-wall-clock"):
             record["parent"] = {
                 "pid": parent.pid,
@@ -862,21 +870,38 @@ def test_managed_stop_respects_recorded_pair_identities(
             del record["shutdown_grace_s"]
         if record_kind not in ("absent", "retain-live"):
             (tmp_path / "plane-pair.json").write_text(json.dumps(record))
-        (tmp_path / "local_server.pid").write_text(f"{parent.pid}\n8000\n")
+        # The current managed registration, not stale metadata, determines ordinary-stop ownership.
+        local_server._write_local_server_record(
+            parent.pid,
+            8123,
+            local_server.server_config_signature()
+            if record_kind.startswith("stale-pair-single")
+            else pair_signature,
+            "",
+        )
 
-        if record_kind == "survivor":
+        if record_kind in {"survivor", "stale-pair-single-survivor"}:
             real_kill = os.kill
 
             # Model the OS accepting signals while owned processes remain uninterruptible.
             def delayed_signal(pid, signum):
-                if pid not in (parent.pid, child.pid):
+                protected = (
+                    (child.pid,)
+                    if record_kind.startswith("stale-pair-single")
+                    else (parent.pid, child.pid)
+                )
+                if pid not in protected:
                     return real_kill(pid, signum)
                 return None
 
             with monkeypatch.context() as boundary:
                 boundary.setattr(os, "kill", delayed_signal)
                 local_server.stop_local_omnigent_server()
-            assert parent.poll() is None and child.poll() is None
+            if record_kind.startswith("stale-pair-single"):
+                assert parent.wait(timeout=2) is not None
+            else:
+                assert parent.poll() is None
+            assert child.poll() is None
             assert (tmp_path / "plane-pair.json").exists()
             assert not (tmp_path / "local_server.pid").exists()
             assert str(child.pid) in caplog.text and "survived SIGKILL" in caplog.text
@@ -962,6 +987,7 @@ def test_managed_stop_respects_recorded_pair_identities(
             "recovery-drain",
             "clock-shift",
             "wrong-parent",
+            "stale-pair-single",
         ):
             assert child.wait(timeout=2) is not None
         else:

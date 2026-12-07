@@ -218,6 +218,10 @@ def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: s
         "cwd-conversations",
         "cwd-artifacts",
         "cwd-equivalent",
+        "ipv6-signature-bare",
+        "ipv6-signature-bracketed",
+        "ipv6-cli-bare",
+        "ipv6-cli-bracketed",
     ],
 )
 def test_identical_base_path_invocation_reuses_recorded_pair(
@@ -270,6 +274,12 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
     if case in {"runner-token-replaced", "runner-token-removed"}:
         monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "runner-policy-before")
     host = "0.0.0.0" if case == "non-loopback" else "127.0.0.1"
+    if case.startswith("ipv6-"):
+        host = "[::1]" if case.endswith("bracketed") else "::1"
+        monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "accounts")
+        monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
+        monkeypatch.setenv("OMNIGENT_ACCOUNTS_COOKIE_SECRET", "ab" * 32)
+        monkeypatch.setenv("OMNIGENT_ACCOUNTS_BASE_URL", "http://[::1]:6767")
     if host == "0.0.0.0":
         monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
     if case in {"background-equivalent", "background-config-differs"}:
@@ -303,6 +313,12 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
         "/proxy",
         "--no-open",
     ]
+    if case.startswith("ipv6-signature-"):
+        # Accounts policy parses the listener authority while comparing the configured base URL.
+        effective = _resolve_server_configuration(str(config), None, None, None)
+        with cli.commands["server"].make_context("server", list(arguments)) as ctx:
+            assert signature(ctx.params, configuration=effective).startswith("hmac-sha256:")
+        return
     if case.startswith("cwd-"):
         monkeypatch.setenv("OMNIGENT_PLANE_LOCAL_PAIR", "1")
         for directory in ("a", "b"):
@@ -323,12 +339,12 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
             "cwd-artifacts": ["--artifact-location", "./artifacts"],
             "cwd-equivalent": ["--agent", str(tmp_path / "a" / "x")],
         }[case]
-    if case in {"environment-config", "foreground-config-parity"}:
+    if case in {"environment-config", "foreground-config-parity"} or case.startswith("ipv6-cli-"):
         monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "user"))
         user = tmp_path / "user" / "config.yaml"
         user.parent.mkdir()
         user.write_text("admins: [global-admin]\n")
-        if case == "foreground-config-parity":
+        if case == "foreground-config-parity" or case.startswith("ipv6-cli-"):
             monkeypatch.delenv("OMNIGENT_CONFIG", raising=False)
             data_config = tmp_path / "config.yaml"
             data_config.write_text("admins: [server-admin]\n")
@@ -392,6 +408,8 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
                         cli,
                         [
                             "server",
+                            "--host",
+                            host,
                             "--no-open",
                             "--port",
                             "0",

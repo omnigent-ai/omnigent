@@ -27,6 +27,7 @@ import httpx
 import psutil
 
 from omnigent.inner import _proc
+from omnigent.util.server_url import format_host_port
 
 PARENT_FD = "OMNIGENT_PLANE_PARENT_FD"
 TOKEN = "OMNIGENT_PLANE_TOKEN"
@@ -42,6 +43,7 @@ _logger = logging.getLogger(__name__)
 class PairSurvivors(click.ClickException):
     def __init__(self, pids: list[int]) -> None:
         self.pids = pids
+        self.managed_pair = False
         super().__init__(
             f"Server processes survived SIGKILL (PIDs {', '.join(map(str, pids))}); "
             "their pair record is retained."
@@ -496,6 +498,7 @@ def signature(
     config["memory_backend"] = (
         options.get("memory_backend") or memory.get("backend") or "sqlalchemy"
     )
+    listener = format_host_port(options.get("host", "127.0.0.1"), options.get("port", 6767))
     payload = json.dumps(
         _canonical_json(
             {
@@ -504,7 +507,7 @@ def signature(
                 "policy": _startup_policy(
                     root,
                     local_server=local_server,
-                    url=f"http://{options.get('host', '127.0.0.1')}:{options.get('port', 6767)}",
+                    url=f"http://{listener}",
                 ),
             }
         ),
@@ -806,13 +809,14 @@ def clear_stopped_record(root: Path, record: dict[str, Any]) -> None:
                 (root / name).unlink(missing_ok=True)
 
 
-def stop_recorded_pair(root: Path, pid: int) -> bool:
-    """Stop a matching pair, falling back to legacy stop for older records."""
+def stop_recorded_pair(root: Path, pid: int, *, managed_signature: str | None) -> bool:
+    """Clean up a recorded pair; claim managed stop only for its saved registration."""
     record = _read(root / "plane-pair.json")
     grace = recorded_shutdown_grace(record)
     parent_entry = record.get("parent")
     if not isinstance(parent_entry, dict) or parent_entry.get("pid") != pid:
         return False
+    managed_pair = bool(managed_signature) and managed_signature == record.get("local_signature")
     _reject_live_legacy([parent_entry, *record.get("children", [])])
     if grace is None:
         if _process(parent_entry) is None and psutil.pid_exists(pid):
@@ -837,13 +841,17 @@ def stop_recorded_pair(root: Path, pid: int) -> bool:
         with contextlib.suppress(psutil.Error):
             parent.terminate()
         _wait_recorded([parent_entry], grace + PAIR_REAP_S + PAIR_STOP_MARGIN_S)
-    terminate_recorded(record.get("children", []), grace_s=grace if parent is None else 0)
+    try:
+        terminate_recorded(record.get("children", []), grace_s=grace if parent is None else 0)
+    except PairSurvivors as exc:
+        exc.managed_pair = managed_pair
+        raise
     if parent is not None and (parent := _process(parent_entry)) is not None:
         with contextlib.suppress(psutil.Error):
             parent.kill()
         _wait_recorded([parent_entry], PAIR_REAP_S)
     clear_stopped_record(root, record)
-    return True
+    return managed_pair
 
 
 def stop_untracked_pair(root: Path) -> int | None:
@@ -862,7 +870,12 @@ def stop_untracked_pair(root: Path) -> int | None:
     elif not children:
         return None
     pid = entry.get("pid")
-    return pid if isinstance(pid, int) and stop_recorded_pair(root, pid) else None
+    return (
+        pid
+        if isinstance(pid, int)
+        and stop_recorded_pair(root, pid, managed_signature=record.get("local_signature"))
+        else None
+    )
 
 
 def validate_socket_paths(root: Path) -> None:
@@ -904,8 +917,7 @@ def run_pair(
         PARENT_FD: str(read_fd),
     }
     env.pop(PUBLIC_FD, None)
-    url_host = f"[{host}]" if ":" in host else host
-    url = f"http://{url_host}:{port}"
+    url = f"http://{format_host_port(host, port)}"
     try:
         for plane in ("project", "session"):
             child_env = dict(env)

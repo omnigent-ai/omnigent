@@ -533,10 +533,12 @@ def stop_local_omnigent_server() -> None:
         from omnigent.planes.supervisor import PairSurvivors, stop_recorded_pair
 
         try:
-            pair_handled = stop_recorded_pair(_local_data_dir(), pid)
+            pair_handled = stop_recorded_pair(
+                _local_data_dir(), pid, managed_signature=_read_local_server_sig()
+            )
         except PairSurvivors as exc:
             _logger.warning("%s", exc.format_message())
-            pair_handled = True
+            pair_handled = exc.managed_pair
         if not pair_handled:
             _terminate_pid(pid)
     with contextlib.suppress(OSError):
@@ -624,9 +626,14 @@ def _local_server_endpoint(url: str) -> str:
     """Compare the supported IPv4 loopback hostname aliases as the same endpoint."""
     from urllib.parse import urlsplit
 
+    from omnigent.util.server_url import format_host_port
+
     parsed = urlsplit(url)
     host = "127.0.0.1" if parsed.hostname == "localhost" else parsed.hostname
-    return parsed._replace(netloc=f"{host}:{parsed.port}").geturl()
+    authority = f"{host}:{parsed.port}"
+    if host is not None and parsed.port is not None:
+        authority = format_host_port(host, parsed.port)
+    return parsed._replace(netloc=authority).geturl()
 
 
 def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerStartup:

@@ -131,7 +131,7 @@ from omnigent.process_logging import (
     process_log_dir_reference,
 )
 from omnigent.util.json_types import JsonObject as _JsonObject
-from omnigent.util.server_url import ServerUrl
+from omnigent.util.server_url import ServerUrl, format_host_port
 from omnigent.util.server_url import org_id_from_url as _org_id_from_url
 from omnigent.util.uuid import normalize_uuid
 
@@ -173,7 +173,6 @@ def _resolve_server_configuration(
         load_server_config,
     )
 
-    # Process isolation does not change foreground configuration selection.
     cfg = _load_config(config_path)
     authority_id = cfg.get("shared_preferences_authority_id")
     if authority_id is not None:
@@ -5154,7 +5153,9 @@ def server(
             return
         pair_lease = ctx.with_resource(supervisor.PairLease(_local_data_dir(), pair_signature))
         pair_lease.policy_signature = supervisor.policy_signature(
-            _local_data_dir(), local_server=pair_local, url=f"http://{host}:{port}"
+            _local_data_dir(),
+            local_server=pair_local,
+            url=f"http://{format_host_port(host, port)}",
         )
 
     if _is_canonical_local_server:
@@ -5463,8 +5464,6 @@ def server(
             "OMNIGENT_ACCOUNTS_COOKIE_SECRET",
             load_or_generate_cookie_secret(art_loc),
         )
-        from omnigent.util.server_url import format_host_port
-
         os.environ.setdefault(
             "OMNIGENT_ACCOUNTS_BASE_URL", f"http://{format_host_port(host, port)}"
         )
