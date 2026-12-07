@@ -1,3 +1,5 @@
+// Guards pane shortcuts, focus ownership, and the layouts their actions change.
+
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -5,6 +7,7 @@ import { writeSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import type { TerminalSplitState } from "@/lib/paneSplitLayout";
 import { TERMINAL_SURFACE_ATTRIBUTE } from "@/lib/paneSurfaces";
 import { paneShortcutChords } from "@/shell/paneShortcuts";
+import { insertSplitPane } from "@/shell/splitTargetActions";
 import type { PaneCommands } from "@/shell/terminalPaneActions";
 import { toggleZoomedPane, zoomedPaneKey } from "@/shell/terminalPaneZoom";
 import type { SplitTarget } from "@/shell/terminalSplitTarget";
@@ -130,6 +133,65 @@ describe("useTerminalPaneHotkeys", () => {
     expect(press(byTestId("terminal-b"), SPLIT_RIGHT).claimed).toBe(true);
     expect(actions.splitPane).toHaveBeenCalledExactlyOnceWith("b", "columns");
   });
+
+  it.each([false, true])(
+    "routes body-focus split keys after a sidebar input loses focus (input removed: %s)",
+    async (removed) => {
+      let main: ReturnType<typeof setup>;
+      let sidebar: ReturnType<typeof setup>;
+      const actionsFor = (view: () => ReturnType<typeof setup>, newKey: string): PaneCommands => ({
+        canSplit: true,
+        splitting: false,
+        closingSplit: false,
+        canClosePane: () => false,
+        closePane: () => {},
+        splitPane: (sourceKey, axis) => {
+          insertSplitPane(view().target, {
+            sourceKey,
+            newKey,
+            axis,
+            unsplitKey: "a",
+            takeFocus: true,
+          });
+        },
+      });
+      // Register the main listener first so it gets the first chance to claim body focus.
+      main = setup({
+        lone: true,
+        chatPane: { key: "a", sessionId: "session-a" },
+        actions: actionsFor(() => main, "main-new"),
+      });
+      sidebar = setup({
+        lone: true,
+        defaultForPalette: false,
+        actions: actionsFor(() => sidebar, "sidebar-new"),
+      });
+      act(() => {
+        // Match the stores to the hooks' lone-pane state.
+        main.target.update(() => undefined);
+        sidebar.target.update(() => undefined);
+        sidebar.byTestId("terminal-a").focus();
+      });
+      // TerminalView replaces xterm's children during a reattach. Keep the pane, remove its input.
+      await act(async () => {
+        const input = sidebar.byTestId("terminal-a");
+        if (removed) input.remove();
+        else input.blur();
+      });
+      expect(document.activeElement).toBe(document.body);
+      act(() => {
+        document.body.dispatchEvent(
+          new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...SPLIT_RIGHT }),
+        );
+      });
+      const expected = (key: string) => ({
+        layout: { axis: "columns", ratio: 0.5, children: ["a", key] },
+        focusedKey: key,
+      });
+      expect(main.read()).toEqual(removed ? undefined : expected("main-new"));
+      expect(sidebar.read()).toEqual(removed ? expected("sidebar-new") : undefined);
+    },
+  );
 
   it("leaves the chord to fields, editors and everything outside the panes", () => {
     const { byTestId, outside, actions } = setup();
