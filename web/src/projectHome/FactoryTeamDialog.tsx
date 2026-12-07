@@ -62,8 +62,14 @@ const INSTRUCTIONS_BYTES_SHOWN_FROM = Math.floor(INSTRUCTIONS_MAX_BYTES * 0.8);
 
 const encoder = new TextEncoder();
 
+// The whitespace Python's str.strip() removes, which the server strips before counting.
+// It differs from String.trim(): it includes U+001C–U+001F and U+0085 but not U+FEFF.
+const SERVER_WHITESPACE =
+  "[\\t\\n\\v\\f\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
+const SERVER_TRIM = new RegExp(`^${SERVER_WHITESPACE}+|${SERVER_WHITESPACE}+$`, "g");
+
 function instructionBytes(text: string): number {
-  return encoder.encode(text.trim()).length;
+  return encoder.encode(text.replace(SERVER_TRIM, "")).length;
 }
 
 /** Whether the server refuses *text* as a role's instructions: too many trimmed bytes or characters. */
@@ -281,24 +287,27 @@ export function FactoryTeamDialog({
               </div>
             </nav>
             <div className="flex min-w-0 flex-1 flex-col gap-3">
-              {pane === ROUTING && (
-                <section aria-labelledby={routingLabel} className="flex flex-col gap-2">
-                  <h3 id={routingLabel} className="text-base font-medium">
-                    Routing
-                  </h3>
-                  <p className="text-sm text-muted-foreground">
-                    Who receives the board’s routed events, and who reviews changes.
-                  </p>
-                  <RoutingChoices
-                    projectId={projectId}
-                    identities={all}
-                    access={access}
-                    reviewerSupported={reviewerSupported}
-                    reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
-                    reviewerIdentityIds={identities.data.reviewer_identity_ids}
-                  />
-                </section>
-              )}
+              {/* Kept mounted while hidden, so a write's error outlives a visit elsewhere. */}
+              <section
+                aria-labelledby={routingLabel}
+                hidden={pane !== ROUTING}
+                className={cn("flex flex-col gap-2", pane !== ROUTING && "hidden")}
+              >
+                <h3 id={routingLabel} className="text-base font-medium">
+                  Routing
+                </h3>
+                <p className="text-sm text-muted-foreground">
+                  Who receives the board’s routed events, and who reviews changes.
+                </p>
+                <RoutingChoices
+                  projectId={projectId}
+                  identities={all}
+                  access={access}
+                  reviewerSupported={reviewerSupported}
+                  reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
+                  reviewerIdentityIds={identities.data.reviewer_identity_ids}
+                />
+              </section>
               {pane === NEW_ROLE && (
                 <NewMemberForm
                   projectId={projectId}
