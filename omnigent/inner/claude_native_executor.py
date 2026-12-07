@@ -62,9 +62,13 @@ from omnigent.inner.executor import (
 from omnigent.inner.native_attachments import (
     FRAMEWORK_NOTICE_BLOCK_TYPE,
     attachment_reference_line,
+    cache_terminal_attachment,
+    claude_image_data,
     framework_notices,
+    unresolved_attachment_marker,
 )
 from omnigent.models.claude_model_vocabulary import claude_model_command_arg, normalized_model_id
+from omnigent.native.image_content import NativeUserInput
 
 _logger = logging.getLogger(__name__)
 
@@ -171,10 +175,10 @@ class ClaudeNativeExecutor(Executor):
         if self._holding_message:
             # Refused, it follows as the next turn, behind the held message.
             return False
-        text = _content_to_text(content, self._bridge_dir)
-        if not text:
+        prompt = _content_to_input(content, self._bridge_dir)
+        if not prompt:
             return False
-        if is_auth_slash_command(text):
+        if is_auth_slash_command(prompt.text):
             # Same dead end as in run_turn(): /login and /logout must
             # never be typed into the pane. Refusing the live injection
             # keeps the runner's buffered copy (no injection.consumed is
@@ -186,14 +190,14 @@ class ClaudeNativeExecutor(Executor):
             async with self._inject_lock:
                 # Claude queues a live message mid-turn and runs its prompt hook later,
                 # after other messages, so a sender named now could attach to another.
-                await self._inject_prompt(text, framework_notices(content, written=False))
+                await self._inject_prompt(prompt, framework_notices(content, written=False))
         except RuntimeError:
             return False
         return True
 
     async def _inject_turn(
         self,
-        text: str,
+        prompt: NativeUserInput,
         notices: list[str],
         wanted_model: str | None,
         wanted_model_arg: str | None,
@@ -221,7 +225,7 @@ class ClaudeNativeExecutor(Executor):
                 # Track the routed id, not the alias: the next turn's
                 # comparison is against what routing asked for.
                 self._applied_model = wanted_model
-            await self._inject_prompt(text, notices)
+            await self._inject_prompt(prompt, notices)
 
     async def _hold_message(self, refusal: RuntimeError, deadline: float) -> bool:
         """
@@ -351,8 +355,8 @@ class ClaudeNativeExecutor(Executor):
             ),
         )
 
-    async def _inject_prompt(self, text: str, notices: list[str]) -> None:
-        """Inject user text with one-shot context while holding the injection lock."""
+    async def _inject_prompt(self, prompt: NativeUserInput, notices: list[str]) -> None:
+        """Inject user input with one-shot context while holding the injection lock."""
         self._require_active_session()
         context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
         prompt_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
@@ -362,8 +366,10 @@ class ClaudeNativeExecutor(Executor):
             # Written first: the hook only starts once the context file exists.
             prompt_path.write_text(text, encoding="utf-8")
             context_path.write_text("\n\n".join(notices), encoding="utf-8")
+        # Text-only prompts keep the bridge's original string input.
+        content = prompt if prompt.image_paths else prompt.text
         try:
-            await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
+            await self._inject(partial(inject_user_message, self._bridge_dir, content=content))
         except BaseException:
             context_path.unlink(missing_ok=True)
             prompt_path.unlink(missing_ok=True)
@@ -415,12 +421,12 @@ class ClaudeNativeExecutor(Executor):
         if not _session_is_active(self._bridge_dir, self._request_session_id):
             yield ExecutorError(message=_STALE_SESSION_MESSAGE, undelivered=True)
             return
-        text = _latest_user_text(messages, self._bridge_dir)
+        prompt = _latest_user_input(messages, self._bridge_dir)
         notices = _latest_framework_notices(messages)
-        if not text:
+        if not prompt:
             yield ExecutorError(message="Claude native turn had no user text to send")
             return
-        if is_auth_slash_command(text):
+        if is_auth_slash_command(prompt.text):
             # Claude Code's sign-in is an interactive TUI handoff the bridge
             # cannot drive; typed as prose, /login only gets the same expired
             # login answer back. Answer with a reachable remedy, typing nothing.
@@ -468,7 +474,7 @@ class ClaudeNativeExecutor(Executor):
                 hold_deadline: float | None = None
                 while True:
                     try:
-                        await self._inject_turn(text, notices, wanted_model, wanted_model_arg)
+                        await self._inject_turn(prompt, notices, wanted_model, wanted_model_arg)
                         break
                     except (
                         ClaudeUserPromptPending,
@@ -782,47 +788,29 @@ def _delivery_disk_full(bridge_dir: Path) -> bool:
     return False
 
 
-def _latest_user_text(messages: list[Message], bridge_dir: Path) -> str:
-    """
-    Return the latest user text from executor messages.
-
-    Multimodal content blocks (images, files) are materialized to the
-    session attachment cache and referenced by path in the returned text so
-    Claude Code can read them via its Read tool.
-
-    :param messages: Conversation history in executor message shape.
-    :param bridge_dir: Session bridge path identifying the attachment cache.
-    :returns: Concatenated latest user message text, or ``""`` when
-        no user text is present.
-    """
+def _latest_user_input(messages: list[Message], bridge_dir: Path) -> NativeUserInput:
+    """Return the latest user message as prompt text plus cached image paths."""
     for message in reversed(messages):
         if message.get("role") == "user":
-            return _content_to_text(message.get("content"), bridge_dir)
-    return ""
+            return _content_to_input(message.get("content"), bridge_dir)
+    return NativeUserInput()
 
 
-def _content_to_text(content: EnqueuedContent, bridge_dir: Path) -> str:
+def _content_to_input(content: EnqueuedContent, bridge_dir: Path) -> NativeUserInput:
     """
-    Normalize executor content into plain text.
+    Split executor content into prompt text and images Claude Code attaches natively.
 
-    Text blocks are extracted directly. Multimodal blocks
-    (``input_image``, ``input_file``) that carry resolved base64 data
-    URIs are decoded to files in the session attachment cache and referenced
-    by path so Claude Code can view them with its Read tool.
-
-    :param content: Message content, e.g. a string or a list of
-        ``{"type": "input_text", "text": "..."}`` blocks. May also
-        contain ``input_image`` blocks with an ``image_url`` data URI
-        or ``input_file`` blocks with a ``file_data`` data URI.
-    :param bridge_dir: Session bridge path identifying the attachment cache.
-    :returns: Plain text content with file-path references prepended
-        for any materialized attachments.
+    Other attachments become file references in the text.
     """
     if isinstance(content, str):
-        return content
+        return NativeUserInput(text=content)
+    attachment_lines: list[str] = []
+    text_parts: list[str] = []
+    image_paths: list[str] = []
     if isinstance(content, list):
-        attachment_lines: list[str] = []
-        text_parts: list[str] = []
+        session_id = (
+            _request_session_id_from_env() or read_active_session_id(bridge_dir) or bridge_dir.name
+        )
         for block in content:
             if not isinstance(block, dict):
                 continue
@@ -833,11 +821,17 @@ def _content_to_text(content: EnqueuedContent, bridge_dir: Path) -> str:
                 text = block.get("text")
                 if isinstance(text, str):
                     text_parts.append(text)
+            elif block_type == "input_image" and claude_image_data(block) is not None:
+                path = cache_terminal_attachment(block, session_id)
+                if path is None:
+                    attachment_lines.append(unresolved_attachment_marker(block))
+                else:
+                    image_paths.append(str(path))
             elif block_type in ("input_image", "input_file"):
                 attachment_lines.append(attachment_reference_line(block, bridge_dir))
-        parts = attachment_lines + text_parts
-        return "\n\n".join(parts)
-    return ""
+    return NativeUserInput(
+        text="\n\n".join(attachment_lines + text_parts), image_paths=tuple(image_paths)
+    )
 
 
 def _latest_framework_notices(messages: list[Message]) -> list[str]:

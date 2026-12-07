@@ -69,7 +69,11 @@ from omnigent.harnesses.pi_native.bridge import (
 from omnigent.harnesses.qwen_native.bridge import (
     bridge_dir_for_session_id as qwen_bridge_dir,
 )
-from omnigent.inner.native_attachments import attachment_cache_dir, materialize_attachment
+from omnigent.inner.native_attachments import (
+    attachment_cache_dir,
+    cache_terminal_attachment,
+    materialize_attachment,
+)
 from omnigent.runner import create_runner_app
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests._helpers.native_bridge import isolate_native_bridge_roots
@@ -113,6 +117,33 @@ async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
         yield c
+
+
+@pytest.mark.parametrize("suffix", ["", "/resources"])
+async def test_delete_session_removes_only_its_pasted_terminal_images(
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    session_id = f"conv_{uuid.uuid4().hex}"
+    block = {
+        "type": "input_image",
+        "filename": "screenshot.png",
+        "image_url": "data:image/png;base64,aGk=",
+    }
+    cached = cache_terminal_attachment(block, session_id)
+    other = cache_terminal_attachment(block, "conv_other")
+    assert cached is not None and other is not None
+    assert cached.read_bytes() == b"hi"
+    assert other.read_bytes() == b"hi"
+
+    response = await client.delete(f"/v1/sessions/{session_id}{suffix}")
+
+    assert response.status_code == 200, response.text
+    assert not cached.exists()
+    assert other.read_bytes() == b"hi"
 
 
 async def test_delete_session_removes_native_bridge_dir(

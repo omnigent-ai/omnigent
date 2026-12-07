@@ -83,6 +83,11 @@ class FileStore(ABC):
         ...
 
     @abstractmethod
+    def reference_image(self, session_id: str, blob_key: str) -> StoredFile | None:
+        """Retain shared image bytes independently of the upload that introduced them."""
+        ...
+
+    @abstractmethod
     def is_blob_key_orphaned(self, blob_key: str) -> bool:
         """
         Whether no file row references *blob_key* any more.

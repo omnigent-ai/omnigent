@@ -4012,17 +4012,6 @@ async def test_ensure_local_claude_resume_transcript_rematerializes_image_blocks
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """
-    A prior-turn image survives the resume-transcript rebuild.
-
-    Items are persisted with unresolved ``file_id`` blocks and the old
-    converter kept only ``input_text`` blocks, so every relaunch silently
-    dropped the image from Claude's rebuilt transcript — the only
-    survivor was a machine-local tmp path that is dead after a
-    cross-machine resume or tmp cleanup. The rebuild must fetch the bytes
-    back, re-materialize them under the session bridge dir, and reference
-    the fresh file with a live ``[Attached: <path>]`` line.
-    """
     from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 
     projects = tmp_path / "projects"
@@ -4045,20 +4034,32 @@ async def test_ensure_local_claude_resume_transcript_rematerializes_image_blocks
     assert written is not None
     records = [json.loads(line) for line in written.read_text(encoding="utf-8").splitlines()]
     user_content = records[0]["message"]["content"]
-    # A lone surviving block collapses to a plain string.
-    texts = (
-        [user_content]
-        if isinstance(user_content, str)
-        else [block["text"] for block in user_content]
-    )
-    attached_lines = [t for t in texts if t.startswith("[Attached: ")]
-    assert attached_lines, f"image block was silently dropped from the rebuild: {texts}"
-    attached_path = Path(attached_lines[0].removeprefix("[Attached: ").removesuffix("]"))
-    # The referenced file is live on THIS machine with the fetched bytes.
-    assert attached_path.parent == attachment_cache_dir(bridge_dir)
-    assert attached_path.read_bytes() == b"png-bytes"
+    assert isinstance(user_content, list)
+    images = [block for block in user_content if block["type"] == "image"]
+    assert len(images) == 1
+    assert images[0]["source"] == {
+        "type": "base64",
+        "media_type": "image/png",
+        "data": base64.b64encode(b"png-bytes").decode(),
+    }
+    texts = [block["text"] for block in user_content if block["type"] == "text"]
     assert "look at this image" in " ".join(texts)
+    assert "[Attached:" not in " ".join(texts)
     assert "file_id" not in written.read_text(encoding="utf-8")
+
+
+def test_resume_keeps_an_image_only_user_message(tmp_path: Path) -> None:
+    content = [{"type": "input_image", "image_url": f"data:image/png;base64,{_TINY_PNG_BASE64}"}]
+    assert claude_native._claude_user_content_from_api_blocks(content, tmp_path) == [
+        {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": _TINY_PNG_BASE64,
+            },
+        }
+    ]
 
 
 def test_resume_rebuild_delivers_a_zip_to_the_attachment_cache(tmp_path: Path) -> None:
@@ -4080,7 +4081,7 @@ def test_resume_rebuild_delivers_a_zip_to_the_attachment_cache(tmp_path: Path) -
         }
     ]
 
-    blocks = claude_native._claude_attachment_text_blocks_from_api_content(content, bridge_dir)
+    blocks = claude_native._claude_attachment_blocks_from_api_content(content, bridge_dir)
 
     expected = attachment_cache_dir(bridge_dir) / "bundle.zip"
     assert blocks == [{"type": "text", "text": f"[Attached: {expected}]"}]
@@ -4212,7 +4213,7 @@ def test_resume_rebuild_ignores_a_stale_bridge_workspace(tmp_path: Path) -> None
         }
     ]
 
-    blocks = claude_native._claude_attachment_text_blocks_from_api_content(content, bridge_dir)
+    blocks = claude_native._claude_attachment_blocks_from_api_content(content, bridge_dir)
 
     expected = attachment_cache_dir(bridge_dir) / "bundle.zip"
     assert blocks == [{"type": "text", "text": f"[Attached: {expected}]"}]
@@ -4299,17 +4300,17 @@ async def test_ensure_local_claude_resume_transcript_survives_malformed_file_met
     assert written is not None
     records = [json.loads(line) for line in written.read_text(encoding="utf-8").splitlines()]
     user_content = records[0]["message"]["content"]
-    texts = (
-        [user_content]
-        if isinstance(user_content, str)
-        else [block["text"] for block in user_content]
-    )
-    attached_lines = [t for t in texts if t.startswith("[Attached: ")]
-    assert attached_lines, f"attachment was dropped on malformed metadata: {texts}"
-    attached_path = Path(attached_lines[0].removeprefix("[Attached: ").removesuffix("]"))
+    assert isinstance(user_content, list)
+    images = [block for block in user_content if block["type"] == "image"]
+    assert images, f"attachment was dropped on malformed metadata: {user_content}"
     # Bytes came from the content response; the media type came from its
     # Content-Type header, not the unparseable metadata body.
-    assert attached_path.read_bytes() == b"png-bytes"
+    assert images[0]["source"] == {
+        "type": "base64",
+        "media_type": "image/png",
+        "data": base64.b64encode(b"png-bytes").decode(),
+    }
+    texts = [block["text"] for block in user_content if block["type"] == "text"]
     assert "look at this image" in " ".join(texts)
 
 
