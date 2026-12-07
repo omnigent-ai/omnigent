@@ -284,7 +284,9 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
     is compared in SQL, so a variant the column's collation matches is refused too.
     """
     row = session.execute(
-        select(SqlScheduledTask.state, SqlScheduledTask.user_id == grantee)
+        select(
+            SqlScheduledTask.state, SqlScheduledTask.user_id == grantee, SqlScheduledTask.prompt
+        )
         .where(
             SqlScheduledTask.workspace_id == current_workspace_id(),
             SqlScheduledTask.id == scheduled_task_id,
@@ -298,6 +300,10 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
             "An automation's owner cannot be granted access to it.",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.factory.slack_trigger import factory_target
+
+    if factory_target(row[2]) is not None:
+        raise OmnigentError("Slack managers must remain private", code=ErrorCode.FORBIDDEN)
 
 
 def _lock_workflow(session: Session, workflow_id: str, grantee: str) -> None:

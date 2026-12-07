@@ -9,6 +9,7 @@ from typing import Any
 import sqlalchemy as sa
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.db_models import SqlScheduledTaskShare, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
@@ -170,3 +171,16 @@ def _damage(db_uri: str, scope: str, kind: str, payload: dict[str, Any] | None =
             .values(payload=damaged)
         )
         assert changed.rowcount
+
+
+def seed_legacy_manager_grant(permissions: Any, task_id: str, user_id: str, level: int) -> None:
+    """Seed persisted legacy grants: the current grant API refuses to share managers."""
+    with permissions._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlScheduledTaskShare).values(
+                workspace_id=current_workspace_id(),
+                scheduled_task_id=task_id,
+                user_id=user_id,
+                level=level,
+            )
+        )

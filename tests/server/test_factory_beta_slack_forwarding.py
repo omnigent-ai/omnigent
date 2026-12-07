@@ -30,6 +30,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.statements import recorded_statements
+from tests.factory._beta_helpers import seed_legacy_manager_grant
 from tests.server.helpers import create_test_session
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.test_factory_beta import ALICE, BOB
@@ -484,7 +485,7 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
         )
         task_id = automatic["manager_task_id"]
         env.app.state.permission_store.ensure_user(BOB)
-        env.app.state.permission_store.grant_for_scheduled_task(BOB, task_id, LEVEL_READ)
+        seed_legacy_manager_grant(env.app.state.permission_store, task_id, BOB, LEVEL_READ)
     if replacement not in ("active_manual", "lost_binding"):
         env.tasks.update(task_id, state="paused")
     original = env.tasks.get(task_id)
@@ -498,7 +499,7 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
 
             created = create(*args, **kwargs)
             created_before_error.append(created.id)
-            env.app.state.permission_store.grant_for_scheduled_task(BOB, created.id, LEVEL_READ)
+            seed_legacy_manager_grant(env.app.state.permission_store, created.id, BOB, LEVEL_READ)
         raise OmnigentError("Replacement failed", code=ErrorCode.CONFLICT)
 
     cleanup = env.app.state.factory.beta.cleanup_claim_metadata
@@ -707,7 +708,7 @@ async def test_manual_association_stops_displaced_automatic_manager(
     env.tasks.update(automatic_id, session_id=old_session)
     env.tasks.create_run(uuid.uuid4().hex, automatic_id, "succeeded", 1)
     permissions = env.app.state.permission_store
-    permissions.grant_for_scheduled_task(BOB, automatic_id, LEVEL_READ)
+    seed_legacy_manager_grant(permissions, automatic_id, BOB, LEVEL_READ)
     assert automatic_id in permissions.list_scheduled_tasks_shared_with([BOB])[0]
     removed_timers: list[str] = []
     env.app.state.scheduled_task_scheduler = SimpleNamespace(
@@ -954,7 +955,7 @@ async def test_manual_manager_bootstraps_then_association_resumes_it(
     if shared:
         from omnigent.server.auth import LEVEL_READ
 
-        env.app.state.permission_store.grant_for_scheduled_task(BOB, task_id, LEVEL_READ)
+        seed_legacy_manager_grant(env.app.state.permission_store, task_id, BOB, LEVEL_READ)
     env.app.state.scheduled_task_run_now = fire.build_run_now(deps, launch_dispatch=launch)
     response = await env.client.post(f"/v1/scheduled-tasks/{task_id}/run")
     assert response.status_code == 202, response.text

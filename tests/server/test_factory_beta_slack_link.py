@@ -30,7 +30,7 @@ from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
-from tests.factory._beta_helpers import _docs
+from tests.factory._beta_helpers import _docs, seed_legacy_manager_grant
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta import make as _beta_make
 
@@ -502,6 +502,7 @@ async def test_link_provisions_one_private_continuing_manager(
         "missing-session",
         "moved-continuation",
         "context-full",
+        "archived-worktree",
         "offline-host",
         "failed-update",
         "lost-binding",
@@ -546,7 +547,7 @@ async def test_manager_drift_is_visible_and_repairable(
 
         _mount_automations(app)
         # Real deletion can purge the task before best-effort grant cleanup runs.
-        app.state.permission_store.grant_for_scheduled_task(BOB, task_id, LEVEL_READ)
+        seed_legacy_manager_grant(app.state.permission_store, task_id, BOB, LEVEL_READ)
         tasks.delete(task_id)
         assert tasks.get(task_id) is None
         assert app.state.permission_store.list_for_scheduled_task(task_id)[0]
@@ -582,6 +583,19 @@ async def test_manager_drift_is_visible_and_repairable(
         app.state.factory.conversation_store.set_host_id(
             before_move.session_id, uuid.uuid4().hex, workspace="/moved/workspace"
         )
+    elif drift == "archived-worktree":
+        # Repairing session health must retain the owner's repository on the same host.
+        from omnigent.server.routes import _host_worktree
+
+        before_repair = tasks.update(task_id, workspace="/repo", base_branch="HEAD")
+        app.state.factory.conversation_store.update_conversation(
+            before_repair.session_id, archived=True
+        )
+
+        async def host_worktree(**_fields: Any) -> Any:
+            return _host_worktree.CreatedWorktree("/repo-worktrees/repaired", "repaired")
+
+        monkeypatch.setattr(_host_worktree, "create_worktree_on_host", host_worktree)
     elif drift == "context-full":
         # Durable failure labels must agree with manager health; dispatch already refuses them.
         exhausted = tasks.get(task_id)
@@ -707,6 +721,15 @@ async def test_manager_drift_is_visible_and_repairable(
     if drift == "moved-continuation":
         assert task.session_id != before_move.session_id
         assert task.host_id == before_move.host_id
+    if drift == "archived-worktree":
+        assert (task.host_id, task.workspace, task.base_branch) == (
+            before_repair.host_id,
+            "/repo",
+            "HEAD",
+        )
+        assert task.session_id not in (None, before_repair.session_id)
+        continued = app.state.factory.conversation_store.get_conversation(task.session_id)
+        assert continued.workspace == "/repo-worktrees/repaired"
     if drift == "context-full":
         assert task.id == exhausted.id and task.state == exhausted.state
         assert task.session_id != exhausted.session_id
@@ -792,7 +815,7 @@ async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
         return
     tasks.create_run(uuid.uuid4().hex, task_id, "succeeded", 1)
     permissions = app.state.permission_store
-    permissions.grant_for_scheduled_task(BOB, task_id, LEVEL_READ)
+    seed_legacy_manager_grant(permissions, task_id, BOB, LEVEL_READ)
 
     def refuse(*args: Any, **kwargs: Any) -> Any:
         raise OmnigentError("Operation failed", code=ErrorCode.CONFLICT)
@@ -936,7 +959,7 @@ async def test_deleted_project_sweep_stops_manager_before_discarding_link(
         for index in range(9):
             grantee = f"viewer{index}@example.com"
             app.state.permission_store.ensure_user(grantee)
-            app.state.permission_store.grant_for_scheduled_task(grantee, task_id, LEVEL_READ)
+            seed_legacy_manager_grant(app.state.permission_store, task_id, grantee, LEVEL_READ)
         original_stop = slack_manager.stop_manager
 
         def bounded_stop(*args: Any, **kwargs: Any) -> Any:
@@ -1443,11 +1466,16 @@ def _mount_automations(app: FastAPI) -> None:
         "replacement-pause",
         "replacement-edit",
         "replacement-name",
+        "replacement-retarget-expired",
+        "new-retarget",
         "shared-pause-intent-failure",
         "shared-pause-beta-down",
         "manual-pause",
         "move-before-lease",
         "fire-before-lease",
+        "attach-pause",
+        "attach-edit",
+        "attach-delete",
     ],
 )
 async def test_owner_pause_wins_during_repair(
@@ -1456,6 +1484,7 @@ async def test_owner_pause_wins_during_repair(
     """Owner changes survive Repair, including retirement of a shared automatic task."""
     import asyncio
 
+    from omnigent.factory.beta.slack_manager import manager_configuration
     from omnigent.server.routes import _workspace_validation
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
@@ -1464,6 +1493,88 @@ async def test_owner_pause_wins_during_repair(
     tasks = app.state.scheduled_task_store
     original = tasks.get(binding["manager_task_id"])
     app.state.factory.conversation_store.update_conversation(original.session_id, archived=True)
+    if owner_action.startswith("attach-"):
+        # A stalled final beta validation must not hold a core task lock.
+        import threading
+
+        reached, release = threading.Event(), threading.Event()
+        armed, blocked = False, False
+        locked_threads: set[int] = set()
+        stat = _workspace_validation._ask_host_stat
+
+        async def arm_after_host(**fields: Any) -> Any:
+            nonlocal armed
+            result = await stat(**fields)
+            armed = True
+            return result
+
+        def core_lock(
+            _conn: Any, _cursor: Any, sql: str, _params: Any, context: Any, *_args: Any
+        ) -> None:
+            if not threading.current_thread().name.startswith("factory-slack-manager"):
+                return
+            statement = context.compiled.statement if context.compiled is not None else None
+            if sql.strip().upper() == "BEGIN IMMEDIATE" or (
+                "scheduled_tasks" in sql
+                and getattr(statement, "_for_update_arg", None) is not None
+            ):
+                locked_threads.add(threading.get_ident())
+
+        def core_finished(_conn: Any) -> None:
+            locked_threads.discard(threading.get_ident())
+
+        def stall_validation(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+            nonlocal blocked
+            assert threading.get_ident() not in locked_threads, "Beta I/O held a core task lock"
+            if (
+                armed
+                and not blocked
+                and sql.lstrip().upper().startswith("SELECT")
+                and "beta_factory_docs" in sql
+            ):
+                blocked = True
+                reached.set()
+                assert release.wait(30)
+
+        monkeypatch.setattr(_workspace_validation, "_ask_host_stat", arm_after_host)
+        engine = app.state.factory.beta._engine
+        core = tasks._engine
+        sa.event.listen(core, "before_cursor_execute", core_lock)
+        sa.event.listen(core, "commit", core_finished)
+        sa.event.listen(core, "rollback", core_finished)
+        sa.event.listen(engine, "before_cursor_execute", stall_validation)
+        repairing = asyncio.create_task(client.post(f"{_links(project)}/{binding['id']}/repair"))
+        try:
+            assert await asyncio.to_thread(reached.wait, 30)
+            path = f"/v1/scheduled-tasks/{original.id}"
+            action = (
+                client.delete(path)
+                if owner_action == "attach-delete"
+                else client.patch(path, json={"state": "paused"})
+                if owner_action == "attach-pause"
+                else client.patch(path, json={"name": "Owner edit during beta stall"})
+            )
+            changed = await asyncio.wait_for(action, 5)
+            assert changed.status_code == 200, changed.text
+            winner = tasks.get(original.id)
+        finally:
+            release.set()
+            try:
+                result = await repairing
+            finally:
+                sa.event.remove(engine, "before_cursor_execute", stall_validation)
+                sa.event.remove(core, "before_cursor_execute", core_lock)
+                sa.event.remove(core, "commit", core_finished)
+                sa.event.remove(core, "rollback", core_finished)
+        saved = tasks.get(original.id)
+        if owner_action == "attach-pause":
+            assert saved.state == "paused"
+        else:
+            assert result.status_code == 409, result.text
+            assert saved == winner
+        return
+    if owner_action == "new-retarget":
+        tasks.delete(original.id)
     if owner_action == "manual-pause":
         assert app.state.factory.beta.update_claim_metadata(
             project,
@@ -1475,7 +1586,10 @@ async def test_owner_pause_wins_during_repair(
     if owner_action.startswith(("shared-", "replacement-")):
         from omnigent.server.auth import LEVEL_READ
 
-        app.state.permission_store.grant_for_scheduled_task(BOB, original.id, LEVEL_READ)
+        seed_legacy_manager_grant(app.state.permission_store, original.id, BOB, LEVEL_READ)
+    other = None
+    if owner_action in ("replacement-retarget-expired", "new-retarget"):
+        other = (await _link(client, project, "C0OTHER")).json()
     before_grants = {
         grant.conversation_id for grant in app.state.permission_store.list_for_user(ALICE)
     }
@@ -1506,6 +1620,30 @@ async def test_owner_pause_wins_during_repair(
             loop.call_soon_threadsafe(reached.set)
             assert release_database.wait(30)
 
+    expired = False
+    clock = app.state.factory.beta._clock
+
+    def expire_during_rollback(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        nonlocal expired
+        if "beta_factory_docs" not in sql or not sql.lstrip().upper().startswith("SELECT"):
+            return
+        # Expire after rollback's binding snapshot, before its destructive cleanup check.
+        import inspect
+
+        frame = inspect.currentframe()
+        while frame is not None:
+            if frame.f_code.co_name == "_require_repair_operation":
+                return
+            if frame.f_code.co_name == "_rollback_repair":
+                expired = True
+                return
+            frame = frame.f_back
+
+    if owner_action == "replacement-retarget-expired":
+        monkeypatch.setattr(
+            app.state.factory.beta, "_clock", lambda: clock() + (601 if expired else 0)
+        )
+        sa.event.listen(beta_engine, "after_cursor_execute", expire_during_rollback)
     before_lease = owner_action in ("move-before-lease", "fire-before-lease")
     if before_lease:
         # The pool boundary holds Repair after placement, without holding a database lock.
@@ -1523,7 +1661,7 @@ async def test_owner_pause_wins_during_repair(
             app.state.host_store.upsert_on_connect(host_b, "owner-second-host", ALICE)
             app.state.host_registry.online.add(host_b)
             move = {"host_id": host_b, "workspace": "/owner-moved"}
-        if owner_action.startswith("replacement-"):
+        if owner_action.startswith("replacement-") or owner_action == "new-retarget":
             selected = app.state.factory.beta.get_doc(
                 project, slack_link.BINDING_KIND, binding["id"]
             ).payload["manager_task_id"]
@@ -1548,7 +1686,13 @@ async def test_owner_pause_wins_during_repair(
                 changed = await client.patch(
                     f"/v1/scheduled-tasks/{selected}",
                     json=(
-                        move
+                        {
+                            "prompt": manager_configuration(project, other["id"], "C0OTHER")[
+                                "prompt"
+                            ]
+                        }
+                        if owner_action in ("replacement-retarget-expired", "new-retarget")
+                        else move
                         if move is not None
                         else {"name": "Owner's replacement name"}
                         if owner_action == "replacement-name"
@@ -1582,6 +1726,8 @@ async def test_owner_pause_wins_during_repair(
                 sa.event.remove(engine, "before_cursor_execute", refuse_intent)
         if before_lease:
             sa.event.remove(beta_engine, "checkout", hold_lease_checkout)
+        if owner_action == "replacement-retarget-expired":
+            sa.event.remove(beta_engine, "after_cursor_execute", expire_during_rollback)
     saved = tasks.get(original.id)
     if owner_action == "shared-pause-beta-down":
         assert all(row.state != "active" for row in tasks.list(owner_user_id=ALICE))
@@ -1589,7 +1735,35 @@ async def test_owner_pause_wins_during_repair(
         assert held["manager_state"] == "needs_repair" and "held" in held["manager_reason"]
         return
     assert result is not None
-    if owner_action == "fire-before-lease":
+    if owner_action == "new-retarget":
+        assert result.status_code == 409, result.text
+        assert tasks.get(replacement_winner.id) == replacement_winner
+        assert replacement_winner.state == "active"
+        restored = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+        assert restored.payload["manager_task_id"] is None
+        assert restored.payload["created_manager_task_id"] is None
+        assert restored.payload["manager_creation_pending"] is False
+        audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
+        assert any(
+            row["action"] == "manager_reference_cleared"
+            and row.get("manager_task_id") == replacement_winner.id
+            for row in audit
+        )
+    elif owner_action == "replacement-retarget-expired":
+        assert expired
+        assert result.status_code == 409, result.text
+        assert tasks.get(replacement_winner.id) == replacement_winner
+        assert tasks.get(replacement_winner.id).state == "active"
+        restored = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+        assert restored.payload["manager_task_id"] == original.id
+        assert restored.payload["created_manager_task_id"] == original.id
+        audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
+        assert any(
+            row["action"] == "manager_reference_cleared"
+            and row.get("manager_task_id") == replacement_winner.id
+            for row in audit
+        )
+    elif owner_action == "fire-before-lease":
         assert result.status_code == 200, result.text
         assert saved.last_run_at == winner.last_run_at
         assert saved.session_id not in (None, original.session_id)
@@ -1727,8 +1901,12 @@ async def test_privacy_repair_keeps_paused_until_owner_resumes(make: Any) -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("activation", ["sessionless-resume", "explicit-reset"])
-async def test_shared_automation_cannot_resume_as_manager(make: Any, activation: str) -> None:
+@pytest.mark.parametrize(
+    "activation", ["sessionless-resume", "explicit-reset", "share-conversion", "conversion-share"]
+)
+async def test_shared_automation_cannot_resume_as_manager(
+    make: Any, monkeypatch: pytest.MonkeyPatch, activation: str
+) -> None:
     """Shared managers cannot prepare private continuations through Reset or Resume."""
     from omnigent.server.auth import LEVEL_READ
 
@@ -1752,6 +1930,88 @@ async def test_shared_automation_cannot_resume_as_manager(make: Any, activation:
     task_id = response.json()["id"]
     tasks.update(task_id, state="paused" if activation == "sessionless-resume" else "active")
     permissions = app.state.permission_store
+    if activation == "conversion-share":
+        # A share committed during preparation must also prevent manager conversion.
+        import asyncio
+
+        from omnigent.server.routes import _workspace_validation
+
+        reached, release = asyncio.Event(), asyncio.Event()
+        stat = _workspace_validation._ask_host_stat
+
+        async def hold_preparation(**fields: Any) -> Any:
+            reached.set()
+            await asyncio.wait_for(release.wait(), 30)
+            return await stat(**fields)
+
+        monkeypatch.setattr(_workspace_validation, "_ask_host_stat", hold_preparation)
+        before = tasks.get(task_id)
+        converting = asyncio.create_task(
+            client.patch(
+                f"/v1/scheduled-tasks/{task_id}",
+                json={"prompt": manager.prompt, "session_id": None, "state": "active"},
+            )
+        )
+        try:
+            await asyncio.wait_for(reached.wait(), 30)
+            shared = await client.put(
+                f"/v1/scheduled-tasks/{task_id}/permissions",
+                json={"user_id": BOB, "level": LEVEL_READ},
+            )
+            assert shared.status_code == 200, shared.text
+        finally:
+            release.set()
+            converted = await converting
+        assert converted.status_code == 409, converted.text
+        assert tasks.get(task_id) == before
+        assert [grant.user_id for grant in permissions.list_for_scheduled_task(task_id)[0]] == [
+            BOB
+        ]
+        return
+    if activation == "share-conversion":
+        # Grant admission must see conversion after the share's early task read.
+        import asyncio
+        import threading
+
+        reached, release = threading.Event(), threading.Event()
+        blocked = False
+
+        def before_grantee(
+            _conn: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any
+        ) -> None:
+            nonlocal blocked
+            if not blocked and "FROM users" in sql and BOB in str(parameters):
+                blocked = True
+                reached.set()
+                assert release.wait(30)
+
+        sa.event.listen(permissions._engine, "before_cursor_execute", before_grantee)
+        sharing = asyncio.create_task(
+            client.put(
+                f"/v1/scheduled-tasks/{task_id}/permissions",
+                json={"user_id": BOB, "level": LEVEL_READ},
+            )
+        )
+        try:
+            assert await asyncio.to_thread(reached.wait, 30)
+            converted = await client.patch(
+                f"/v1/scheduled-tasks/{task_id}",
+                json={"prompt": manager.prompt, "session_id": None, "state": "active"},
+            )
+            assert converted.status_code == 200, converted.text
+            associated = await client.put(
+                f"{_links(project)}/{binding['id']}/manager", json={"task_id": task_id}
+            )
+            assert associated.status_code == 200, associated.text
+        finally:
+            release.set()
+            shared = await sharing
+            sa.event.remove(permissions._engine, "before_cursor_execute", before_grantee)
+        assert shared.status_code == 403, shared.text
+        assert permissions.list_for_scheduled_task(task_id) == ([], None)
+        saved = tasks.get(task_id)
+        assert permissions.get_permission_level(BOB, saved.session_id) is None
+        return
     permissions.grant_for_scheduled_task(BOB, task_id, LEVEL_READ)
     before = tasks.get(task_id)
     grants = permissions.list_for_scheduled_task(task_id)
