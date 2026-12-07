@@ -21,20 +21,22 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-// A real cache journey catches missed refreshes and double-counted failures across layers.
+// A real cache journey catches missed refreshes, double-counted failures and rewritten errors.
 it("shows sustained restart failures and refreshes cached data after recovery", async () => {
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
   let response: "before" | "unrelated" | "gateway" | "network" | "after" = "before";
+  const networkError = new TypeError("Failed to fetch");
   vi.stubGlobal("fetch", async () => {
-    if (response === "network") throw new TypeError("Failed to fetch");
+    if (response === "network") throw networkError;
     if (response === "unrelated") {
       return new Response('{"error":{"code":"runner_unavailable","message":"Runner offline"}}', {
         status: 503,
         headers: { "content-type": "application/json" },
       });
     }
-    if (response === "gateway") return new Response("Bad gateway", { status: 502 });
+    if (response === "gateway")
+      return new Response("Bad gateway", { status: 502, statusText: "Bad Gateway" });
     return new Response(response === "before" ? "Before restart" : "After restart");
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -57,7 +59,7 @@ it("shows sustained restart failures and refreshes cached data after recovery", 
     await Promise.all(
       Array.from({ length: 2 }, async () => {
         const error = await apiErrorFromResponse(await authenticatedFetch("/v1/example"));
-        expect(error.message).toMatch(/restarting/);
+        expect(error.message).toBe("502 Bad Gateway");
       }),
     );
   });
@@ -69,14 +71,20 @@ it("shows sustained restart failures and refreshes cached data after recovery", 
   await act(async () => {
     await Promise.all(
       Array.from({ length: 2 }, () =>
-        expect(authenticatedFetch("/v1/example")).rejects.toThrow(TypeError),
+        expect(authenticatedFetch("/v1/example")).rejects.toBe(networkError),
       ),
     );
   });
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
   response = "gateway";
   await act(async () => {
-    await authenticatedFetch("/v1/example");
+    const error = await apiErrorFromResponse(await authenticatedFetch("/v1/example"));
+    expect(error.message).toBe("502 Bad Gateway");
+  });
+  expect(screen.getByRole("status")).toHaveTextContent("Omnigent is restarting");
+  response = "network";
+  await act(async () => {
+    await expect(authenticatedFetch("/v1/example")).rejects.toBe(networkError);
   });
   expect(screen.getByRole("status")).toHaveTextContent("Omnigent is restarting");
 

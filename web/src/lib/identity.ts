@@ -15,12 +15,7 @@
  * into a login redirect.
  */
 
-import {
-  isNetworkFailure,
-  isRestartResponse,
-  notifyServerAnswer,
-  SERVER_RESTART_MESSAGE,
-} from "./serverRestart";
+import { isNetworkFailure, isRestartResponse, notifyServerAnswer } from "./serverRestart";
 import { stripBasePath, withBasePath } from "./basePath";
 import { isAdminViewEnabled } from "./adminView";
 import { getCachedServerInfo } from "./capabilities";
@@ -703,7 +698,6 @@ export async function authenticatedFetch(
   } catch (error) {
     if (!options?.signal?.aborted && isNetworkFailure(error)) {
       notifyServerAnswer(true);
-      throw new TypeError(SERVER_RESTART_MESSAGE, { cause: error });
     }
     throw error;
   }
