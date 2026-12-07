@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import threading
 import uuid
 from collections.abc import AsyncIterator, Collection
 from contextvars import ContextVar
 from dataclasses import replace
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -280,6 +282,71 @@ async def test_with_the_flag_off_the_identity_is_ignored_without_a_factory_query
     ]
     identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id is None
+
+    # Pin ordinary append and claim SQL: a small label subquery can hide in unchanged results.
+    from omnigent.entities.conversation import NewConversationItem
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+    store = client._transport.app.state.factory.conversation_store
+
+    def append_and_claim(store: Any) -> list[str]:
+        from omnigent.db.db_models import SqlConversation, current_workspace_id
+
+        # Both writes must advance updated_at, regardless of a wall-clock second boundary.
+        with store._conv_engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlConversation)
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == session["id"],
+                )
+                .values(updated_at=0)
+            )
+        with recorded_statements(engines=[store._conv_engine]) as pending_sql:
+            [saved] = store.append(
+                session["id"],
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id=PENDING_INPUT_RESPONSE_ID,
+                        status="in_progress",
+                        stable_id=uuid.uuid4().hex,
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": "Queued"}]
+                        ),
+                    )
+                ],
+            )
+            assert store.transition_pending_input(
+                session["id"], saved.id, expected="in_progress", status="incomplete"
+            )
+        return pending_sql
+
+    pending_sql = append_and_claim(store)
+    # Digests pin the mainline methods' statement lists, excluding bound parameter values.
+    expected = {
+        "sqlite": "48bdc2f7d259535ccf25964421ae75b0b0d902e99e8771019fb9573d8139e7bc",
+        "postgresql": "9dd553b80476949e8119550009f603ab9d02dd3afed5b4adb4eb6e8fc88e58b8",
+    }
+    dialect = store._conv_engine.dialect.name
+    if dialect in expected:
+        assert hashlib.sha256(json.dumps(pending_sql).encode()).hexdigest() == expected[dialect]
+    assert not any("SELECT conversation_labels.value" in sql for sql in pending_sql)
+
+    # With Factory on, only the two bounded label probes may differ for an ordinary session.
+    enabled_store = client_for("factory")._transport.app.state.factory.conversation_store
+    enabled_sql = append_and_claim(enabled_store)
+    probes = []
+    for tag, _a, _b, start, end in SequenceMatcher(a=pending_sql, b=enabled_sql).get_opcodes():
+        assert tag in {"equal", "insert"}
+        if tag == "insert":
+            probes.extend(enabled_sql[start:end])
+    assert len(probes) == 2 and probes[0] == probes[1]
+    probe = probes[0].replace('"', "").replace("`", "")
+    assert "SELECT conversation_labels.key, conversation_labels.value" in probe
+    assert "conversation_labels.key IN (" in probe
+    # The project process holds a read-only store wrapper and never installs a write fence.
+    client_for("factory", plane="project")
 
 
 async def test_a_project_without_factory_refuses_an_identity_session_without_a_factory_query(
@@ -3860,6 +3927,14 @@ async def test_lead_rollover_crash_and_delivery_contract(
             headers=Headers(),
             first=False,
         )
+        if phase == "submitted":
+            waiting = await session_inputs(app).enqueue(
+                old.id,
+                SessionEventInput.model_validate(_message("Wait behind the receipt")),
+                user_id=ALICE,
+                headers=Headers(),
+                first=False,
+            )
         if phase in {"submitted", "unconfirmed-timeout", "confirmed"}:
             assert store.transition_pending_input(
                 old.id, pending.id, expected="in_progress", status="incomplete"
@@ -3982,6 +4057,11 @@ async def test_lead_rollover_crash_and_delivery_contract(
         assert not await recovered.check(old.id, ALICE)
         assert not store.get_conversation(old.id).archived
         assert store.get_item(old.id, pending.id).status == "incomplete"
+        if phase == "submitted":
+            # A closed transfer waiting on one receipt must fence the next claim too.
+            assert not store.transition_pending_input(
+                old.id, waiting.id, expected="in_progress", status="incomplete"
+            )
         assert not any(
             "Durably accepted request" in str(item.data)
             for item in store.list_pending_inputs(active)
@@ -4036,7 +4116,9 @@ async def test_lead_rollover_crash_and_delivery_contract(
     elif phase in {"items", "ratio"}:
         assert len(queued) == 1
     elif phase in {"pending", "retried-before-transfer", "submitted", "attachment", "confirmed"}:
-        assert len(queued) == 3
+        assert len(queued) == (4 if phase == "submitted" else 3)
+        if phase == "submitted":
+            assert store.get_item(active, waiting.id).status == "in_progress"
         assert sum("Durably accepted request" in str(item.data) for item in queued) == 1
         assert store.list_pending_inputs(old.id) == []
         if phase == "attachment":

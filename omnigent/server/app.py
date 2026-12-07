@@ -3214,6 +3214,8 @@ def create_app(
         if plane == "project"
         else app.state.role_session_create
     )
+    if app.state.factory is not None and plane != "project":
+        conversation_store.pending_input_closed = app.state.factory.pending_input_closed
     app.state.factory_rollover = (
         LeadRollover(app, factory_inputs)
         if app.state.factory is not None and plane != "project"

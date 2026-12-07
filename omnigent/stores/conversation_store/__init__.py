@@ -605,6 +605,9 @@ class ConversationStore(ABC):
     updates, and deletion.
     """
 
+    # Invoked under the conversation lock; the guard uses only memory and this label loader.
+    pending_input_closed: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None
+
     def list_pending_inputs_page(
         self,
         conversation_id: str,  # noqa: ARG002

@@ -3452,6 +3452,32 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._conv_session_immediate, "transfer_pending_inputs", write
         )
 
+    def _pending_input_closed(self, session: Session, conversation_id: str) -> bool:
+        """Let Factory opt into one label read while the conversation remains locked."""
+        guard = self.pending_input_closed
+        if guard is None:
+            return False
+
+        def load_labels() -> Mapping[str, str]:
+            return dict(
+                session.execute(
+                    select(SqlConversationLabel.key, SqlConversationLabel.value).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key.in_(
+                            [
+                                PROJECT_IDENTITY_LABEL_KEY,
+                                PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed",
+                            ]
+                        ),
+                    )
+                )
+                .tuples()
+                .all()
+            )
+
+        return guard(load_labels)
+
     def transition_pending_input(
         self,
         conversation_id: str,
@@ -3466,28 +3492,18 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> bool:
             self._lock_conversation(session, conversation_id)
-            closed = (
-                select(SqlConversationLabel.value)
-                .where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id == conversation_id,
-                    SqlConversationLabel.key == PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed",
-                )
-                .scalar_subquery()
+            closed = self._pending_input_closed(session, conversation_id)
+            if status in {"in_progress", "incomplete"} and closed:
+                return False
+            row = session.get(
+                SqlConversationItem,
+                (
+                    current_workspace_id(),
+                    conversation_id,
+                    item_id,
+                    item.created_at,
+                ),
             )
-            found = session.execute(
-                select(SqlConversationItem, closed).where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == conversation_id,
-                    SqlConversationItem.id == item_id,
-                    SqlConversationItem.created_at == item.created_at,
-                )
-            ).first()
-            if found is None:
-                return False
-            row, destination = found
-            if status in {"in_progress", "incomplete"} and destination:
-                return False
             if (
                 row is None
                 or row.response_id != PENDING_INPUT_RESPONSE_ID
@@ -4016,36 +4032,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and item.stable_id not in existing_by_id
             }
             if new_pending:
-                pending_rows = (
-                    select(SqlConversationItem.id)
-                    .where(
-                        SqlConversationItem.workspace_id == workspace_id,
-                        SqlConversationItem.conversation_id == conversation_id,
-                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-                    )
-                    .limit(MAX_PENDING_INPUTS)
-                    .subquery()
-                )
-                closed = (
-                    select(SqlConversationLabel.value)
-                    .where(
-                        SqlConversationLabel.workspace_id == workspace_id,
-                        SqlConversationLabel.conversation_id == conversation_id,
-                        SqlConversationLabel.key
-                        == PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed",
-                    )
-                    .scalar_subquery()
-                )
-                queued, destination = session.execute(
-                    select(
-                        select(func.count()).select_from(pending_rows).scalar_subquery(), closed
-                    )
-                ).one()
-                if destination:
+                if self._pending_input_closed(session, conversation_id):
                     raise OmnigentError(
                         "This role's input queue moved to its successor", code=ErrorCode.CONFLICT
                     )
-                if queued + len(new_pending) > MAX_PENDING_INPUTS:
+                queued = list(
+                    session.scalars(
+                        select(SqlConversationItem.id)
+                        .where(
+                            SqlConversationItem.workspace_id == workspace_id,
+                            SqlConversationItem.conversation_id == conversation_id,
+                            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        )
+                        .limit(MAX_PENDING_INPUTS)
+                    )
+                )
+                if len(queued) + len(new_pending) > MAX_PENDING_INPUTS:
                     raise OmnigentError(
                         "Too many messages waiting for startup", code=ErrorCode.CONFLICT
                     )

@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import batched
@@ -68,6 +68,7 @@ from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    PROJECT_IDENTITY_ROLLOVER_PREFIX,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     DeletedConversation,
 )
@@ -417,6 +418,16 @@ class FactoryRuntime:
                     self._working_state_provider = None
 
         return stop
+
+    def pending_input_closed(self, load_labels: Callable[[], Mapping[str, str]]) -> bool:
+        """Fence only rollover role queues; a disabled deployment reads nothing."""
+        if not self.may_be_enabled():
+            return False
+        labels = load_labels()
+        return bool(
+            labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            and labels.get(PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed")
+        )
 
     def register_before_role_delivery(
         self, provider: Callable[[Conversation], Awaitable[bool]]
