@@ -26,7 +26,7 @@ it.each([
 ] as const)(
   "fetches and clears only available, already-listed sessions (Factory=%s)",
   async (mode) => {
-    if (mode === "unsupported" || mode === "continuation")
+    if (mode === "unsupported" || mode === "continuation" || mode === "clear-fails")
       vi.useFakeTimers({ shouldAdvanceTime: true });
     const deployment = mode !== "off" && mode !== "deployment-off";
     const viewerEnabled = mode !== "off" && mode !== "viewer-off";
@@ -42,6 +42,8 @@ it.each([
       updated_at: 100,
     };
     let pending = true;
+    let clearFailed = false;
+    let refetchFails = true;
     const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
       if (mode === "unsupported") return new Response("Not found", { status: 404 });
       if (mode === "continuation" && _url.includes("after="))
@@ -49,10 +51,14 @@ it.each([
       if (init?.method === "POST") {
         if (mode === "bulk-rate-limit")
           return new Response("Slow down", { status: 429, headers: { "Retry-After": "60" } });
-        if (mode === "clear-fails") return new Response("unavailable", { status: 503 });
+        if (mode === "clear-fails") {
+          clearFailed = true;
+          return new Response("unavailable", { status: 503 });
+        }
         pending = false;
         return new Response(JSON.stringify({ cleared: true }));
       }
+      if (clearFailed && refetchFails) return new Response("unavailable", { status: 503 });
       return new Response(
         JSON.stringify({
           data: pending ? [item] : [],
@@ -137,12 +143,17 @@ it.each([
       expect(writes).toHaveLength(1);
       expect(JSON.parse(writes[0]![1]!.body as string)).toEqual({ message_id: "m1" });
       if (mode === "clear-fails") {
-        await waitFor(() => expect(result.current.feed.items).toHaveLength(1));
-        await act(async () => {
-          await new Promise((resolve) => {
-            setTimeout(resolve, 50);
-          });
-        });
+        // A failed POST plus failed refresh must preserve the shared unread marker and recover.
+        await waitFor(() => expect(result.current.feed.isError).toBe(true), { timeout: 3000 });
+        expect(result.current.feed.items).toEqual([item]);
+        expect(result.current.opened.items).toEqual([item]);
+        const failedReads = fetcher.mock.calls.filter(([, init]) => init?.method !== "POST");
+        expect(failedReads).toHaveLength(3);
+        refetchFails = false;
+        await act(() => vi.advanceTimersByTimeAsync(15_001));
+        await waitFor(() => expect(result.current.feed.isSuccess).toBe(true));
+        expect(result.current.feed.items).toEqual([item]);
+        expect(fetcher.mock.calls.filter(([, init]) => init?.method !== "POST")).toHaveLength(4);
         expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
       }
     }

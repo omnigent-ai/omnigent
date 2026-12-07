@@ -53,8 +53,12 @@ export function useFactoryAttention(
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     enabled: enabled && !observeOnly,
     staleTime: 10_000,
-    refetchInterval: (state) =>
-      !enabled || observeOnly || state.state.status === "error" ? false : 15_000,
+    refetchInterval: (state) => {
+      const complete = state.state.data?.pages.at(-1)?.next_cursor === null;
+      return !enabled || observeOnly || (state.state.status === "error" && !complete)
+        ? false
+        : 15_000;
+    },
     retry: 1,
   });
   const pending = useRef(new Set<string>());
@@ -62,8 +66,10 @@ export function useFactoryAttention(
   const clear = useMutation({
     mutationKey: ["factory-attention-clear", scope],
     mutationFn: clearFactoryAttention,
-    onMutate: async (item) => {
+    onMutate: (item) => {
       pending.current.add(item.message_id);
+    },
+    onSuccess: async (_result, item) => {
       await client.cancelQueries({ queryKey: key });
       client.setQueryData<Pages>(
         key,
