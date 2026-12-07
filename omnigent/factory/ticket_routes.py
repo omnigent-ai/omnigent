@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from omnigent.factory import gitlab_status, inbox, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
+from omnigent.factory.ticket_card_status import enrich_ticket_page
 from omnigent.factory.ticket_outputs import OUTPUT_URL_MAX_CHARS, OUTPUTS_MAX
 from omnigent.factory.ticket_store import (
     DELETE_BATCH,
@@ -262,6 +263,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             limit=limit,
             completed_since=completed_since,
         )
+        factory = factory_for(request, caller.project.user_id)
+        page = await asyncio.to_thread(enrich_ticket_page, factory, caller, access, page)
         return _listing(page)
 
     @router.post(tickets_path)
