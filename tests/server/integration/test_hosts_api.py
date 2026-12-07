@@ -272,6 +272,7 @@ async def test_list_hosts_wire_shape_is_the_documented_host_summary(
                 "configured_harnesses": {"claude-sdk": True, "codex": "needs-auth"},
                 "gateway_inference": {"claude-native": True},
                 "interactive_shells": None,
+                "long_session_messages_supported": False,
             }
         ]
     }
