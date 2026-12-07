@@ -217,6 +217,10 @@ EVENT_INGEST_CAPABILITY = "session-event-ingest-v1"
 # active work, so the server settles the runner's sessions instead of failing them.
 RUNNER_IDLE_SHUTDOWN_CLOSE_REASON = "runner idle shutdown"
 
+# Close reason (with code 1000) a runner sends before exiting because the server
+# kept refusing its credentials, so the server fails its turns with sign-in steps.
+RUNNER_CREDENTIALS_REJECTED_CLOSE_REASON = "runner credentials rejected"
+
 
 @dataclass
 class EventReadyFrame:

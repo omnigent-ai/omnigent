@@ -405,6 +405,7 @@ async def serve_tunnel(
     report_keep_warm: Callable[[], bool] | None = None,
     shutdown_event: asyncio.Event | None = None,
     on_graceful_shutdown: Callable[[], None] | None = None,
+    shutdown_close_reason: Callable[[], str | None] | None = None,
     direct_attach_port: int | None = None,
     direct_attach_token: str | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
@@ -460,6 +461,9 @@ async def serve_tunnel(
         active connection, just before the graceful drain begins. Used to
         enqueue the ``[DONE]`` sentinel onto every session stream so the
         awaited dispatch tasks actually complete.
+    :param shutdown_close_reason: Optional callable read when *shutdown_event*
+        fires. A returned reason closes the connection with it at once, without
+        the drain, because that shutdown is not an idle exit.
     :returns: Returns when *shutdown_event* triggers a graceful shutdown;
         otherwise never returns during normal operation.
     """
@@ -656,6 +660,7 @@ async def serve_tunnel(
                 tunnel_token=tunnel_token,
                 shutdown_event=shutdown_event,
                 on_graceful_shutdown=on_graceful_shutdown,
+                shutdown_close_reason=shutdown_close_reason,
                 on_connected=_mark_connected,
                 on_ready=_notify_reconnected if reconnecting else None,
                 on_resume_note=_note_resume_from_suspend,
@@ -1143,6 +1148,7 @@ async def _serve_tunnel_once(
     report_keep_warm: Callable[[], bool] | None = None,
     shutdown_event: asyncio.Event | None = None,
     on_graceful_shutdown: Callable[[], None] | None = None,
+    shutdown_close_reason: Callable[[], str | None] | None = None,
     on_connected: Callable[[], None] | None = None,
     on_ready: Callable[[], Awaitable[None]] | None = None,
     on_resume_note: Callable[[], None] | None = None,
@@ -1182,6 +1188,8 @@ async def _serve_tunnel_once(
         loop and triggers the graceful drain (see ``_graceful_drain``).
     :param on_graceful_shutdown: Optional sync callback fired once, before
         the drain, to enqueue end-of-stream sentinels onto session streams.
+    :param shutdown_close_reason: Optional close reason for a shutdown that
+        skips the drain; see :func:`serve_tunnel`.
     :param on_connected: Optional sync callback fired once the WS
         upgrade is accepted. ``serve_tunnel`` uses it to distinguish a
         runner that has authenticated from one that never has.
@@ -1523,13 +1531,20 @@ async def _serve_tunnel_once(
                                     exc_info=True,
                                     extra={"session_id": runner_primary_session_id()},
                                 )
-                            await _graceful_drain(
-                                dispatch_tasks,
-                                on_graceful_shutdown,
+                            close_reason = (
+                                shutdown_close_reason()
+                                if shutdown_close_reason is not None
+                                else None
                             )
-                            # Only idle exits (idle watchdog, or a hung-up host's
-                            # finished work) set shutdown_event: attest no active work.
-                            await ws.close(code=1000, reason=RUNNER_IDLE_SHUTDOWN_CLOSE_REASON)
+                            if close_reason is None:
+                                await _graceful_drain(
+                                    dispatch_tasks,
+                                    on_graceful_shutdown,
+                                )
+                                # Only idle exits (idle watchdog, or a hung-up host's
+                                # finished work) drain: attest no active work.
+                                close_reason = RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+                            await ws.close(code=1000, reason=close_reason)
                             break
                         try:
                             recv_task.result()

@@ -73,6 +73,11 @@ class RunnerEventDispatcher:
         return self._outstanding > 0
 
     @property
+    def tunnel_connected(self) -> bool:
+        """Whether a tunnel connection to the server is open."""
+        return self._state != "disconnected"
+
+    @property
     def last_dispatch_at(self) -> float | None:
         """Loop time of the last server-acknowledged batch, if any.
 

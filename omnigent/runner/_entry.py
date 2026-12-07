@@ -33,13 +33,21 @@ from fastapi import FastAPI
 from omnigent._platform import IS_WINDOWS, normalize_interactive_shells
 from omnigent.debug_logging import debug_event, runner_primary_session_id
 from omnigent.inner import _proc
+from omnigent.runner import credential_rejections
 from omnigent.runner.busy_check import RunnerBusyCheck
+from omnigent.runner.credential_rejections import (
+    CREDENTIAL_REJECTION_WINDOW_S,
+    CallOutcome,
+    classify_response,
+)
 from omnigent.runner.identity import RUNNER_AUTH_REJECTED_EXIT_CODE, RUNNER_SLICE_KEY_ENV_VAR
 from omnigent.runner.session_requests import remember_session_host
+from omnigent.runner.transports.ws_tunnel.frames import RUNNER_CREDENTIALS_REJECTED_CLOSE_REASON
 from omnigent.runner.transports.ws_tunnel.serve import (
     RUNNER_TUNNEL_NO_CREDENTIAL_PREFIX,
     RUNNER_TUNNEL_REJECTION_PREFIX,
     RunnerTunnelAuthRejectedError,
+    _reauth_hint,
     _reset_recoverable_decline,
 )
 from omnigent.util.event_loop_watchdog import monitor_event_loop
@@ -452,11 +460,31 @@ class _RunnerDatabricksAuth(ThreadedAuth):
           the caller treats as a hard error (e.g. MCP-proxy tool
           calls hang and "never resolve").
 
+        Each completed call is recorded in
+        :data:`omnigent.runner.credential_rejections.tracker`.
+
         :param request: The outgoing httpx request.
         :yields: The request with the auth header set, or
             unmodified when no factory is configured.
         :raises httpx.RequestError: When the factory is configured
             but returns no token.
+        """
+        try:
+            outcome = yield from self._send_with_fresh_token(request)
+        except Exception:
+            # httpx closes the flow on transport errors, so only a failed mint lands here.
+            credential_rejections.tracker.record(CallOutcome.NO_TOKEN)
+            raise
+        if outcome is not None:
+            credential_rejections.tracker.record(outcome)
+
+    def _send_with_fresh_token(
+        self, request: httpx.Request
+    ) -> Generator[httpx.Request, httpx.Response, CallOutcome | None]:
+        """Run the auth flow described in :meth:`auth_flow`.
+
+        :returns: What the call showed about the credential, or ``None``
+            when no factory is configured.
         """
         # Workspace routing: name the workspace or the request routes to the
         # account (the forwarder's POST /events otherwise 403s). Empty when
@@ -470,36 +498,36 @@ class _RunnerDatabricksAuth(ThreadedAuth):
                     self._server_url, host_id=request.extensions.get(REQUEST_HOST_EXTENSION)
                 )
             )
-        if self._factory is not None:
-            token, declined = _call_factory_with_declined(self._factory)
-            if not token:
-                if declined:
-                    # The mint declined (400/404 no-auth, intermediary 5xx, or a
-                    # pre-bearer 401/403): send bare, since failing closed here
-                    # would brick every callback on a no-auth server.
-                    response = yield request
-                    if not _is_login_redirect_or_unauthorized(response):
-                        return
-                    # Rejected bare: the server needs auth, so re-mint after a
-                    # recoverable decline; a 400/404 refusal must not re-probe.
-                    if not _reset_recoverable_decline(self._factory):
-                        return
-                    token = self._factory()
-                    if token:
-                        request.headers["Authorization"] = f"Bearer {token}"
-                        yield request
-                    return
-                raise httpx.RequestError("Databricks token refresh returned no token")
-            request.headers["Authorization"] = f"Bearer {token}"
-        response = yield request
         if self._factory is None:
-            return
-        if _is_login_redirect_or_unauthorized(response):
+            yield request
+            return None
+        token, declined = _call_factory_with_declined(self._factory)
+        if not token:
+            if not declined:
+                raise httpx.RequestError("Databricks token refresh returned no token")
+            # The mint declined (400/404 no-auth, intermediary 5xx, or a
+            # pre-bearer 401/403): send bare, since failing closed here
+            # would brick every callback on a no-auth server.
+            response = yield request
+            # Rejected bare: the server needs auth, so re-mint after a
+            # recoverable decline; a 400/404 refusal must not re-probe.
+            if not _is_login_redirect_or_unauthorized(response) or not _reset_recoverable_decline(
+                self._factory
+            ):
+                return classify_response(response)
+        else:
+            request.headers["Authorization"] = f"Bearer {token}"
+            response = yield request
+            if not _is_login_redirect_or_unauthorized(response):
+                return classify_response(response)
             _invalidate_auth_token_factory(self._factory)
-            token = self._factory()
-            if token:
-                request.headers["Authorization"] = f"Bearer {token}"
-                yield request
+        token = self._factory()
+        if not token:
+            outcome = classify_response(response)
+            return outcome if outcome is CallOutcome.REFUSED else CallOutcome.NO_TOKEN
+        request.headers["Authorization"] = f"Bearer {token}"
+        response = yield request
+        return classify_response(response)
 
 
 def _is_login_redirect_or_unauthorized(response: httpx.Response) -> bool:
@@ -520,18 +548,9 @@ def _is_login_redirect_or_unauthorized(response: httpx.Response) -> bool:
     :returns: ``True`` when the response indicates the request should
         be retried with a fresh token, ``False`` otherwise.
     """
-    if response.status_code in (401, 403):
-        # Databricks Apps returns 403 "Invalid Token" for an expired bearer
-        # in addition to the 302→/oidc/ bounce; treat both as re-auth signals.
-        return True
-    if not response.is_redirect:
-        return False
-    location = response.headers.get("location", "")
-    # Match the Apps front-door OAuth flow specifically. ``/oidc/`` is
-    # the OAuth provider mount; ``/.auth/`` covers the callback path
-    # (e.g. ``/.auth/callback``) the Apps proxy uses when stitching the
-    # browser-style flow back together.
-    return "/oidc/" in location or "/.auth/" in location
+    # Databricks Apps returns 403 "Invalid Token" for an expired bearer
+    # in addition to the 302→/oidc/ bounce; treat both as re-auth signals.
+    return classify_response(response) is not CallOutcome.ACCEPTED
 
 
 def _call_factory_with_declined(
@@ -2295,6 +2314,7 @@ async def _run_tunnel_from_env() -> None:
     # drains its session streams and closes cleanly — the server then sees an
     # end-of-stream, not an abrupt drop that renders a scary error banner.
     tunnel_shutdown_event = asyncio.Event()
+    credentials_rejected = asyncio.Event()
     # Loopback direct-attach listener: lets a browser on this machine attach
     # to terminals with zero relay legs. Best-effort — any failure keeps the
     # runner relay-only. Windows never runs the web terminal bridges, so the
@@ -2360,6 +2380,9 @@ async def _run_tunnel_from_env() -> None:
             report_keep_warm=lambda: sandbox_busy.keep_warm(keep_warm_grace_s),
             shutdown_event=tunnel_shutdown_event,
             on_graceful_shutdown=getattr(app.state, "drain_session_streams", None),
+            shutdown_close_reason=lambda: (
+                RUNNER_CREDENTIALS_REJECTED_CLOSE_REASON if credentials_rejected.is_set() else None
+            ),
             direct_attach_port=(
                 direct_attach_listener.port if direct_attach_listener is not None else None
             ),
@@ -2370,6 +2393,9 @@ async def _run_tunnel_from_env() -> None:
         name=f"runner-ws-tunnel:{runner_id}",
     )
     stop_task = asyncio.create_task(stop_event.wait(), name="runner-signal-wait")
+    rejected_task = asyncio.create_task(
+        credentials_rejected.wait(), name="runner-credentials-rejected"
+    )
     idle_task: asyncio.Task[None] | None = None
     if idle_timeout_s > 0:
 
@@ -2434,14 +2460,32 @@ async def _run_tunnel_from_env() -> None:
             name=f"runner-parent-killer:{parent_pid}",
             daemon=True,
         ).start()
-    wait_tasks = {tunnel_task, stop_task}
+    wait_tasks = {tunnel_task, stop_task, rejected_task}
     if idle_task is not None:
         wait_tasks.add(idle_task)
+
+    def _report_credentials_rejected() -> None:
+        loop.call_soon_threadsafe(credentials_rejected.set)
+
+    credential_rejections.tracker.watch(
+        on_rejected=_report_credentials_rejected,
+        tunnel_connected=lambda: event_dispatcher.tunnel_connected,
+    )
     try:
         done, _ = await asyncio.wait(
             wait_tasks,
             return_when=asyncio.FIRST_COMPLETED,
         )
+        if rejected_task in done:
+            # Close with a reason the server turns into sign-in steps on the
+            # interrupted turns, then exit with the sign-in code.
+            tunnel_shutdown_event.set()
+            await asyncio.wait({tunnel_task}, timeout=_GRACEFUL_SHUTDOWN_TUNNEL_TIMEOUT_S)
+            raise RunnerTunnelAuthRejectedError(
+                f"{RUNNER_TUNNEL_REJECTION_PREFIX}(every call to the server failed on this "
+                f"runner's credentials for {CREDENTIAL_REJECTION_WINDOW_S:.0f}s); "
+                f"{_reauth_hint(server_url)}"
+            )
         if tunnel_task in done:
             # The tunnel returning first means the WS connection ended on its
             # own rather than a signal/idle/parent-death shutdown request.
@@ -2466,10 +2510,13 @@ async def _run_tunnel_from_env() -> None:
                 exit_reason or "shutdown requested",
                 extra={"session_id": runner_primary_session_id()},
             )
+        credential_rejections.tracker.unwatch()
         for task in wait_tasks:
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await stop_task
+        with contextlib.suppress(asyncio.CancelledError):
+            await rejected_task
         with contextlib.suppress(asyncio.CancelledError):
             await tunnel_task
         if idle_task is not None:

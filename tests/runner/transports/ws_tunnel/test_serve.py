@@ -33,6 +33,7 @@ from omnigent.runner.identity import (
 from omnigent.runner.transports.ws_tunnel import serve as serve_module
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.frames import (
+    RUNNER_CREDENTIALS_REJECTED_CLOSE_REASON,
     RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
     PingFrame,
     PongFrame,
@@ -1850,6 +1851,36 @@ async def test_serve_tunnel_once_graceful_shutdown_returns_and_closes(
     assert admitted == []
     assert dispatched == []
     assert asyncio.all_tasks() == tasks_before
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_once_shutdown_close_reason_skips_the_idle_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shutdown with its own close reason closes at once with that reason."""
+    shutdown_event = asyncio.Event()
+    drain_calls: list[str] = []
+    ws = _install_shutdown_fake_ws(monkeypatch)
+    shutdown_event.set()
+
+    await asyncio.wait_for(
+        _serve_tunnel_once(
+            _noop_app,
+            tunnel_url="wss://omnigent.example.com/v1/runners/r/tunnel",
+            server_url="https://omnigent.example.com",
+            runner_id="r",
+            runner_version="0.1.0",
+            auth_token="tok",
+            shutdown_event=shutdown_event,
+            on_graceful_shutdown=lambda: drain_calls.append("drained"),
+            shutdown_close_reason=lambda: RUNNER_CREDENTIALS_REJECTED_CLOSE_REASON,
+        ),
+        timeout=5.0,
+    )
+
+    assert drain_calls == []
+    assert ws.close_frames == [(1000, RUNNER_CREDENTIALS_REJECTED_CLOSE_REASON)]
+    assert ws.closed is True
 
 
 @pytest.mark.asyncio
