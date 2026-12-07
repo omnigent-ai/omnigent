@@ -1014,6 +1014,8 @@ describe("Factory project KPI definitions", () => {
           if (edit.base_revision === 1) {
             revision = 2;
             kpis = [{ ...measured, name: "A newer definition" }];
+          }
+          if (edit.base_revision !== revision) {
             return [409, { error: { message: "KPI revision changed", code: "conflict" } }];
           }
           kpis = edit.kpis;
@@ -1137,6 +1139,26 @@ describe("Factory project KPI definitions", () => {
       { base_revision: 1, kpis: [{ ...initial, name: "My unsaved target" }] },
       { base_revision: 2, kpis: [{ ...measured, name: "My next draft", target: 0 }] },
     ]);
+    deferRead = false;
+    revision += 1;
+    kpis = [{ ...measured, name: "Changed by another Editor" }];
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("KPI revision changed");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await screen.findByRole("heading", { name: "Changed by another Editor" });
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue(
+      "Changed by another Editor",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await waitFor(() => expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(5));
+    expect(recorded.filter(({ method }) => method === "PUT").at(-1)?.body).toEqual({
+      base_revision: 4,
+      kpis: [{ ...measured, name: "Changed by another Editor" }],
+    });
+    await act(async () => finishSave([200, { revision, kpis }]));
+    await screen.findByRole("heading", { name: "Changed by another Editor" });
   });
 
   it("creates an unmeasured definition and can explicitly clear the complete set", async () => {
@@ -1341,13 +1363,19 @@ describe("Factory project KPI definitions", () => {
   );
 
   it.each([
-    { revision: 4, kpis: [], readable: false },
-    { revision: null, kpis: [], readable: false, unreadable_reason: "unsupported_head" },
-    { revision: null, kpis: [] },
+    { revision: 4, kpis: [], readable: false, retryFirstRead: true },
+    {
+      revision: null,
+      kpis: [],
+      readable: false,
+      unreadable_reason: "unsupported_head",
+      retryFirstRead: false,
+    },
+    { revision: null, kpis: [], retryFirstRead: false },
   ])(
-    "retries an unavailable read and preserves unreadable definitions without offering replacement ($revision)",
-    async (definitions) => {
-      let failed = true;
+    "preserves unreadable definitions without offering replacement ($revision)",
+    async ({ retryFirstRead, ...definitions }) => {
+      let failed = retryFirstRead;
       const recorded = serve({
         owned: true,
         level: LEVEL_MANAGE,
@@ -1357,9 +1385,11 @@ describe("Factory project KPI definitions", () => {
       });
       renderHome(true);
       fireEvent.click(await screen.findByRole("button", { name: "KPIs · Beta" }));
-      expect(await screen.findByRole("alert")).toHaveTextContent("KPI definitions unavailable");
-      failed = false;
-      fireEvent.click(screen.getByRole("button", { name: "Retry KPIs" }));
+      if (retryFirstRead) {
+        expect(await screen.findByRole("alert")).toHaveTextContent("KPI definitions unavailable");
+        failed = false;
+        fireEvent.click(screen.getByRole("button", { name: "Retry KPIs" }));
+      }
       await screen.findByText(
         definitions.readable === false
           ? "These saved KPI definitions cannot be read. They have been preserved."

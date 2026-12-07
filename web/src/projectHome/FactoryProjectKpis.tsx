@@ -296,7 +296,7 @@ function KpiEditor({
           variant="ghost"
           disabled={busy}
           onClick={() => {
-            if (unreadable)
+            if (refused)
               void client.resetQueries({ queryKey: factoryKeys.kpis(projectId), exact: true });
             onClose();
           }}
