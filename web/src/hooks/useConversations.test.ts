@@ -26,6 +26,7 @@ import {
   useBulkStopSessions,
   undoArchiveConversations,
   retryListFetch,
+  nextSessionPageParam,
   useConversations,
   useLeaveSession,
   useSessionSearch,
@@ -530,6 +531,22 @@ describe("session-list retry policy", () => {
       .map((query) => (query.options as { retry?: unknown }).retry);
     expect(retries).toHaveLength(5);
     for (const retry of retries) expect(retry).toBe(retryListFetch);
+  });
+});
+
+describe("session-list page cursor", () => {
+  const page = {
+    data: [],
+    first_id: "a",
+    last_id: "a",
+    has_more: true,
+  };
+
+  it("stops when a partial page repeats an earlier cursor", () => {
+    expect(nextSessionPageParam(page, [undefined])).toBe("a");
+    expect(nextSessionPageParam(page, [undefined, "a"])).toBeUndefined();
+    expect(nextSessionPageParam({ ...page, last_id: null }, [undefined])).toBeUndefined();
+    expect(nextSessionPageParam({ ...page, has_more: false }, [undefined])).toBeUndefined();
   });
 });
 

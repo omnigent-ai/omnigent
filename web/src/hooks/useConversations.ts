@@ -358,6 +358,15 @@ export interface ConversationsPage {
   page_boundary?: Pick<Conversation, "id" | "created_at" | "updated_at"> | null;
 }
 
+/** Stop an infinite list walk when a degraded server repeats a page cursor. */
+export function nextSessionPageParam(
+  lastPage: ConversationsPage,
+  pageParams: unknown[],
+): string | undefined {
+  const cursor = lastPage.has_more ? lastPage.last_id : null;
+  return cursor && !pageParams.includes(cursor) ? cursor : undefined;
+}
+
 // ── Deleting-session tombstones ───────────────────────────────────────
 //
 // Delete paints optimistically: the row leaves the sidebar the moment the
@@ -847,8 +856,8 @@ export function useConversations(
     },
 
     initialPageParam: undefined as string | undefined,
-    getNextPageParam: (lastPage) =>
-      lastPage.has_more ? (lastPage.last_id ?? undefined) : undefined,
+    getNextPageParam: (lastPage, _pages, _lastPageParam, pageParams) =>
+      nextSessionPageParam(lastPage, pageParams),
     // Data is kept fresh for 30 s so components that mount in quick
     // succession after the initial fetch (AppShell, Sidebar, ChatPage)
     // share the cache instead of each triggering a background refetch.
@@ -921,8 +930,8 @@ export function useSessionSearch(
         limit,
       }),
     initialPageParam: undefined as string | undefined,
-    getNextPageParam: (lastPage) =>
-      lastPage.has_more ? (lastPage.last_id ?? undefined) : undefined,
+    getNextPageParam: (lastPage, _pages, _lastPageParam, pageParams) =>
+      nextSessionPageParam(lastPage, pageParams),
     staleTime: 0,
     gcTime: 0,
     retry: retryListFetch,
@@ -3110,8 +3119,8 @@ export function useProjectSessions(
         signal,
       ),
     initialPageParam: undefined as string | undefined,
-    getNextPageParam: (lastPage) =>
-      lastPage.has_more ? (lastPage.last_id ?? undefined) : undefined,
+    getNextPageParam: (lastPage, _pages, _lastPageParam, pageParams) =>
+      nextSessionPageParam(lastPage, pageParams),
     retry: retryListFetch,
     enabled,
   });
