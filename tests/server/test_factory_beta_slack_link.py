@@ -311,27 +311,37 @@ async def test_link_changes_are_audited_oldest_first(make: Any) -> None:
 async def test_gated_off_link_routes_run_no_beta_statement(
     make: Any, db_uri: str, features: str, opted_in: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import asyncio
+    import contextlib
+
     entered = []
     monkeypatch.setattr(background, "_provider", lambda workspace: entered.append(workspace))
     app, client, project, _ = await make(features, opted_in=opted_in, people=True)
+    retention = None
     if not features:
-        assert (
-            app.state.factory.start_beta_retention(enabled=app.state.factory_background_gate)
-            is None
+        retention = app.state.factory.start_beta_retention(
+            enabled=app.state.factory_background_gate
         )
-    with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
-        responses = [
-            await _link(client, project),
-            await client.get(_links(project)),
-            await client.delete(f"{_links(project)}/{uuid.uuid4().hex}"),
-            await client.get(f"/v1/projects/{project}/slack/audit"),
-            await client.post(f"{_links(project)}/{uuid.uuid4().hex}/repair"),
-        ]
-    assert [response.status_code for response in responses] == [404] * 5
-    assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == []
-    assert not any("beta_factory_" in statement for statement in statements)
-    assert "beta" not in app.state.factory._stores
-    assert entered == []
+    try:
+        with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
+            responses = [
+                await _link(client, project),
+                await client.get(_links(project)),
+                await client.delete(f"{_links(project)}/{uuid.uuid4().hex}"),
+                await client.get(f"/v1/projects/{project}/slack/audit"),
+                await client.post(f"{_links(project)}/{uuid.uuid4().hex}/repair"),
+            ]
+        assert [response.status_code for response in responses] == [404] * 5
+        assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == []
+        assert not any("beta_factory_" in statement for statement in statements)
+        assert "beta" not in app.state.factory._stores
+        assert entered == []
+
+    finally:
+        if retention is not None:
+            retention.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await retention
 
 
 @pytest.mark.asyncio

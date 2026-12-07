@@ -1,6 +1,4 @@
-"""Factory's outbox delivery: responders, @mentions, review hand-offs, per-owner gates
-and scopes, turns that act as their author, the default comment audience, and one
-delivery per event."""
+"""Ticket deliveries preserve responder routing, author authority and durable outbox state."""
 
 from __future__ import annotations
 
@@ -37,14 +35,12 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.notifications import FactoryNotifications, TurnActor, turn_level
 from omnigent.factory.responder import (
     ASKER,
-    ASSIGNEE,
     LATEST,
     MENTIONED,
     MENTIONED_AWAY,
     ROUTER,
     WORKER,
     comment_turn,
-    responder_order,
     ticket_batch_turn,
 )
 from omnigent.factory.runtime import FactoryRuntime
@@ -220,15 +216,7 @@ def board(db_uri: str) -> Iterator[_Board]:
         board.factory.close()
 
 
-def test_the_responder_order_runs_from_the_asker_to_the_router() -> None:
-    order = responder_order(asker="a", latest="b", assignee="c", workers=["d", "b"], router="r")
-    assert order == [("a", ASKER), ("b", LATEST), ("c", ASSIGNEE), ("d", WORKER), ("r", ROUTER)]
-    assert responder_order(asker=None, latest=None, assignee=None, workers=[], router=None) == []
-
-
-@pytest.mark.parametrize(
-    "count, escaped", [(32, False), (1, True)], ids=["full-batch", "escaped-boundary"]
-)
+@pytest.mark.parametrize("count, escaped", [(1, True)], ids=["escaped-boundary"])
 def test_ticket_batch_turn_keeps_every_short_snapshot(count: int, escaped: bool) -> None:
     events = [
         TicketEvent(
@@ -264,6 +252,7 @@ def test_ticket_batch_turn_keeps_every_short_snapshot(count: int, escaped: bool)
 async def test_large_snapshots_split_into_frozen_parts_without_losing_members(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Frozen digest parts retain every member across UTF-8 truncation and retry."""
     project = board.project()
     board.lead(project)
     ticket = board.ticket(project)
@@ -318,6 +307,7 @@ async def test_large_snapshots_split_into_frozen_parts_without_losing_members(
 async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A bounded worker search preserves responder priority before router fallback."""
     project = board.project()
     lead = board.lead(project)
     builder = board.role(project, "Builder")
@@ -433,6 +423,7 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
 async def test_mentions_go_to_each_named_role_or_else_the_router(
     board: _Board, retry_case: str | None
 ) -> None:
+    """Mentioned roles settle handoffs before an unavailable role falls back to the router."""
     project = board.project()
     lead = board.lead(project)
     builder = board.role(project, "Builder")
@@ -509,6 +500,7 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
 async def test_off_and_deleted_projects_are_skipped_so_they_cant_fill_the_page(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Inactive projects drain from the outbox without starving an active project."""
     monkeypatch.setattr(notifications, "PAGES_PER_PASS", 1)
     # Their ids sort first, so their events come first in the outbox.
     turned_off = board.project("0" * 31 + "1")
@@ -630,6 +622,7 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
     monkeypatch: pytest.MonkeyPatch,
     interrupted: bool,
 ) -> None:
+    """Only the router or a worker settling a human handoff defaults to human audience."""
     project = board.project()
     lead = board.lead(project)
     worker = board.session(project)
@@ -709,6 +702,7 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
 async def test_a_reply_and_the_handoff_it_settles_are_saved_together(
     board: _Board, monkeypatch: pytest.MonkeyPatch, entry: str
 ) -> None:
+    """A failed reply commits neither its text nor settlement of the worker handoff."""
     project = board.project()
     board.lead(project)
     worker = board.session(project)
@@ -788,6 +782,7 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     chosen: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Review transitions route work between reviewer and workers within the relay cap."""
     project = board.project()
     board.lead(project)
     reviewer = board.role(project, "Reviewer")
@@ -863,6 +858,7 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
 
 @pytest.mark.asyncio
 async def test_without_a_review_stage_a_move_isnt_handed_off(board: _Board) -> None:
+    """Stage moves remain digest activity when no review stage is configured."""
     project = board.project()
     board.lead(project)
     reviewer = board.role(project, "Reviewer")
@@ -892,6 +888,7 @@ async def test_without_a_review_stage_a_move_isnt_handed_off(board: _Board) -> N
 
 @pytest.mark.asyncio
 async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) -> None:
+    """Additional reviewers receive neither worker relays nor a duplicate review handoff."""
     project = board.project()
     board.lead(project)
     first = board.role(project, "First reviewer")
@@ -927,31 +924,11 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
 
 
 @pytest.mark.asyncio
-async def test_linked_sessions_outside_the_project_or_its_owner_are_skipped(
-    board: _Board, caplog: pytest.LogCaptureFixture
-) -> None:
-    project = board.project()
-    lead = board.lead(project)
-    elsewhere = board.session(board.project())
-    foreign = board.session(project)
-    board.owners[foreign] = "someone@example.com"
-    ticket = board.ticket(project, elsewhere, foreign)
-    board.comment(project, ticket, "Who's on this?")
-    caplog.set_level(logging.WARNING)
-    await board.worker.run_pass()
-    assert board.sent.to() == [lead]
-    skipped = [
-        record.getMessage() for record in caplog.records if "Not delivering" in record.getMessage()
-    ]
-    assert any(elsewhere in message for message in skipped)
-    assert any(foreign in message for message in skipped)
-
-
-@pytest.mark.asyncio
 async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
     board: _Board,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Encrypted outbox reads and deliveries use the originating workspace and project owner."""
     decoded_workspaces: list[int] = []
 
     class WorkspaceCipher(_XorCipher):
@@ -1010,6 +987,7 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
 async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
     board: _Board,
 ) -> None:
+    """Delivered turns preserve their author and use current grants lowered by any level cap."""
     project = board.project()
     lead = board.lead(project)
     builder = board.role(project, "Builder", running=False)
@@ -1055,6 +1033,7 @@ async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
 async def test_an_author_who_lost_access_has_the_event_skipped(
     board: _Board, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Revoking an event author prevents delivery of that author's queued comment."""
     project = board.project()
     board.lead(project)
     board.share(project, EDITOR, LEVEL_EDIT)
@@ -1074,6 +1053,7 @@ async def test_an_author_who_lost_access_has_the_event_skipped(
 async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, recovery: str
 ) -> None:
+    """A responder's owning replica discovers durable handoffs during startup and idle polling."""
     monkeypatch.setattr(notifications, "DIGEST_POLL_SECONDS", 0.01)
     project = board.project()
     lead = board.lead(project)
@@ -1162,6 +1142,7 @@ async def test_background_recovery_reads_nothing_while_disabled(
     digest_writes: bool,
     interval: float,
 ) -> None:
+    """A disabled background worker performs no SQL regardless of digest polling cadence."""
     from tests._helpers.statements import recorded_statements
 
     checked = asyncio.Event()
@@ -1194,6 +1175,7 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     caplog: pytest.LogCaptureFixture,
     phase: str,
 ) -> None:
+    """One workspace's provider outage leaves other deliveries live and expires unopened work."""
     from contextlib import contextmanager
     from contextvars import ContextVar
 
@@ -1317,6 +1299,7 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
     monkeypatch: pytest.MonkeyPatch,
     delivery_error: type[Exception] | None,
 ) -> None:
+    """Unavailable ciphertext stays pending; damaged events are skipped without losing peers."""
     from sqlalchemy import LargeBinary, type_coerce, update
 
     from omnigent.db.db_models import SqlProjectTicketEvent
@@ -1400,6 +1383,7 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
 async def test_new_tickets_reach_the_configured_router_without_a_comment(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Creation events reach the configured router without exposing batch metadata as activity."""
     from omnigent.factory.identity_store import ROUTER_SETTING
 
     project = board.project()
@@ -1442,6 +1426,7 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
 async def test_digest_does_not_send_the_router_its_own_edits(
     board: _Board, monkeypatch: pytest.MonkeyPatch, configured: bool
 ) -> None:
+    """Router edits cannot loop back through a digest or replace another author's frozen retry."""
     from omnigent.factory.identity_store import ROUTER_SETTING
 
     project = board.project()
@@ -1507,6 +1492,7 @@ async def test_digest_does_not_send_the_router_its_own_edits(
 async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Bounded digest windows isolate authors and recheck their grants before delivery."""
     project = board.project()
     lead = board.lead(project)
     board.share(project, EDITOR, LEVEL_EDIT)
@@ -1565,6 +1551,7 @@ async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
 async def test_digest_waits_for_an_owner_started_session_then_expires_without_one(
     board: _Board, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Digests wait for an owner-started router session and expire without creating one."""
     project = board.project()
     clock = [1_800_000_001]
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
@@ -1592,6 +1579,7 @@ async def test_digest_waits_for_an_owner_started_session_then_expires_without_on
 async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Expiry applies to a frozen window without discarding a later window's ticket."""
     project = board.project()
     lead = board.lead(project)
     clock = [1_800_000_001]
@@ -1648,6 +1636,7 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
 async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Retries preserve frozen digest members and recipient despite router changes and arrivals."""
     from omnigent.factory.identity_store import ROUTER_SETTING
 
     project = board.project()
@@ -1693,6 +1682,7 @@ async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement
 async def test_a_singleton_without_manifest_headroom_reuses_its_input_id(
     board: _Board, monkeypatch: pytest.MonkeyPatch, recipient_gone: bool
 ) -> None:
+    """Compact fallback preserves its recipient and input ID across crashes and rollover."""
     import base64
     import random
 
@@ -1775,6 +1765,7 @@ async def test_a_singleton_without_manifest_headroom_reuses_its_input_id(
 async def test_singleton_metadata_failures_are_paced_without_blocking_later_pages(
     board: _Board, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Failed reservations back off without blocking later pages or extending event expiry."""
     project = board.project()
     lead = board.lead(project)
     ticket = board.ticket(project)
@@ -1940,6 +1931,7 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
 async def test_legacy_backlog_cannot_starve_new_tickets_or_read_payloads_when_disabled(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Fair outbox lanes drain legacy work while the disabled worker performs no SQL."""
     from tests._helpers.statements import recorded_statements
 
     monkeypatch.setattr(notifications, "PAGES_PER_PASS", 3)

@@ -2652,8 +2652,8 @@ def create_app(
             except Exception:
                 _logger.exception("Space cleanup of deleted accounts deferred at startup")
 
-        # Beta hooks always join; each event passes its own scoped gate. Beta retention
-        # runs only while the background gate is open, asked again before each run.
+        # Beta hooks always join; each event passes its own scoped gate. The retention
+        # loop always starts; each ten-minute tick does nothing unless its gate is open.
         def factory_background_open() -> bool:
             return deployment_gate_enabled(
                 app.state.factory_background_gate, "factory_background_gate"
