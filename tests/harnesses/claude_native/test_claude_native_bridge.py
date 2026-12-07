@@ -17115,12 +17115,19 @@ async def test_curl_evaluate_policy_command_round_trips(
     )
     settings = _load_invocation_settings(args)
     pre_entries = [entry for entry in settings["hooks"]["PreToolUse"] if "matcher" not in entry]
+    # Leave only a second of the hook's deadline for the refused-connection wait.
+    clock_dir = tmp_path / "clock"
+    clock_dir.mkdir()
+    date = clock_dir / "date"
+    date.write_text(f"#!/bin/sh\necho {int(time.time()) - 539}\n", encoding="utf-8")
+    date.chmod(0o755)
     result = subprocess.run(
         ["/bin/sh", "-c", pre_entries[0]["hooks"][0]["command"]],
         input=json.dumps(_PRE_TOOL_USE_PAYLOAD),
         capture_output=True,
         text=True,
         timeout=60,
+        env={**os.environ, "PATH": f"{clock_dir}{os.pathsep}{os.environ['PATH']}"},
     )
     assert result.returncode == 0, result.stderr
     output = json.loads(result.stdout)
