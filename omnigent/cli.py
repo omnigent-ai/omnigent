@@ -10043,7 +10043,8 @@ def _background_registration_timeout(
             f"{target} within {_BACKGROUND_HOST_REGISTRATION_GRACE_S:.0f}s. The server "
             "answered HTTP requests, but the tunnel's WebSocket upgrade failed "
             f"({tunnel_failure}). The server or a gateway in front of it is failing "
-            "WebSocket connections; contact the server's administrator if this persists."
+            "WebSocket connections; contact the server's administrator if this persists. "
+            "Meanwhile the host daemon keeps retrying."
         )
     redacted_stop_command = redact_secrets(stop_command)
     redaction_hint = (
