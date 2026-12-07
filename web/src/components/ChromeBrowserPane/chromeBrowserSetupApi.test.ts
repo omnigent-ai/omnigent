@@ -7,7 +7,10 @@ import {
   startChromeBrowserSetup,
 } from "./chromeBrowserSetupApi";
 
-vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
+vi.mock("@/lib/identity", () => ({
+  authenticatedFetch: vi.fn(),
+  WRONG_REPLICA_CODE: "wrong_replica",
+}));
 
 function answer(status: number, body: unknown) {
   vi.mocked(authenticatedFetch).mockResolvedValue(
@@ -64,12 +67,44 @@ describe("chromeBrowserSetupApi", () => {
   });
 
   it("turns an answer without a status into an error with the server's detail", async () => {
-    answer(403, { detail: "Only the session owner can do this." });
-
+    answer(404, { error: { code: "NOT_FOUND", message: "Session not found." } });
     expect(await resetChromeBrowser("conv_1")).toEqual({
       status: "error",
-      error: "Only the session owner can do this.",
+      error: "Session not found.",
     });
+
+    answer(500, { detail: "Internal error." });
+    expect(await resetChromeBrowser("conv_1")).toEqual({
+      status: "error",
+      error: "Internal error.",
+    });
+  });
+
+  it("says only the owner can act when the server refuses a non-owner", async () => {
+    answer(403, { error: { code: "FORBIDDEN", message: "Forbidden" } });
+
+    expect(await startChromeBrowserSetup("conv_1")).toEqual({
+      status: "error",
+      error: "Only the session owner can set up or reset this browser.",
+    });
+  });
+
+  it("explains a wrong-replica answer the fetch layer couldn't re-address", async () => {
+    answer(400, {
+      error: { code: "wrong_replica", message: "Host is on another replica; resend with header" },
+    });
+
+    expect(await getChromeBrowserSetup("conv_1")).toEqual({
+      status: "error",
+      error:
+        "This session's host is connected to another server replica right now. Try again in a moment.",
+    });
+  });
+
+  it("reads a running setup's progress message as no error", async () => {
+    answer(200, { status: "running", message: "Finish signing in in the Chrome window." });
+
+    expect(await getChromeBrowserSetup("conv_1")).toEqual({ status: "running" });
   });
 
   it("says the server is unreachable when the request fails", async () => {

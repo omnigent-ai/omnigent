@@ -1,6 +1,6 @@
 /** Calls to the server's Chrome browser setup routes; `chrome_browser_setup.py` is their other end. */
 
-import { authenticatedFetch } from "@/lib/identity";
+import { authenticatedFetch, WRONG_REPLICA_CODE } from "@/lib/identity";
 
 /** The `status` a setup route answers, or `error` when the call itself failed. */
 export type ChromeBrowserSetupStatus =
@@ -28,6 +28,24 @@ export interface ChromeBrowserSetupResult {
 }
 
 const UNREACHABLE = "Couldn't reach the server. Try again.";
+const OWNER_ONLY = "Only the session owner can set up or reset this browser.";
+const WRONG_REPLICA =
+  "This session's host is connected to another server replica right now. Try again in a moment.";
+
+/** Text for a failed call: the route's own reason, or one for the server's error object. */
+function errorText(fields: Record<string, unknown>, httpStatus: number): string {
+  if (typeof fields.error === "string" && fields.error) return fields.error;
+  const nested =
+    typeof fields.error === "object" && fields.error !== null
+      ? (fields.error as Record<string, unknown>)
+      : {};
+  // The fetch layer already re-addressed it; a second miss means the host just moved.
+  if (nested.code === WRONG_REPLICA_CODE) return WRONG_REPLICA;
+  if (httpStatus === 403) return OWNER_ONLY;
+  if (typeof nested.message === "string" && nested.message) return nested.message;
+  if (typeof fields.detail === "string" && fields.detail) return fields.detail;
+  return `The server answered ${httpStatus}.`;
+}
 
 function setupPath(sessionId: string, action: string): string {
   return `/v1/sessions/${encodeURIComponent(sessionId)}/resources/chrome_browser/${action}`;
@@ -51,9 +69,10 @@ async function callSetupRoute(
     status:
       typeof fields.status === "string" ? (fields.status as ChromeBrowserSetupStatus) : "error",
   };
-  if (typeof fields.error === "string" && fields.error) result.error = fields.error;
-  else if (typeof fields.detail === "string" && fields.detail) result.error = fields.detail;
-  else if (result.status === "error") result.error = `The server answered ${response.status}.`;
+  // A running setup's `message` is progress, not a refusal, so only `error` is read here.
+  if (result.status === "error" || (typeof fields.error === "string" && fields.error)) {
+    result.error = errorText(fields, response.status);
+  }
   if (typeof fields.started_by_session === "string" && fields.started_by_session) {
     result.startedBySession = fields.started_by_session;
   }
