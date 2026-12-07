@@ -104,7 +104,11 @@ def require_owned_session(
         if current.parent_conversation_id is not None:
             current = get(current.parent_conversation_id)
             continue
-        grant = permissions.get(user_id, current.id)
+        grant = (
+            permissions.get(user_id, current.id)
+            if min_level == LEVEL_OWNER
+            else permissions.get_direct(user_id, current.id)
+        )
         if grant is None or grant.level < min_level:
             break
         if private:

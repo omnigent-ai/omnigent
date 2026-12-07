@@ -1,7 +1,8 @@
 # Session orchestration
 
 An agent in a session that is private or shared read-only can send work to
-another session owned by the same user, then read its status/history. It can also create private sibling
+another session the user owns or has a direct grant to edit. Reads of status/history
+keep their existing access checks. The agent can also create private sibling
 workers grouped in the left sidebar on its host or a new managed sandbox by
 default. Set `OMNIGENT_FEATURES=-sibling_sessions` for standalone workers instead.
 Peer messaging is enabled
@@ -312,7 +313,8 @@ updates. Coverage is in `tests/runner/test_session_orchestration.py`,
 
 Preconditions: use an isolated test server with default settings for nested
 creation and peer messaging; set `OMNIGENT_FEATURES=-sibling_sessions` for standalone creation.
-Own both sessions. Same-host creation requires a connected
+Own the sending session. For peer messaging, own the destination or have a direct
+edit grant on it or its root. Same-host creation requires a connected
 owned host/workspace. Managed creation requires a launch-capable provider in the
 server's sandbox configuration (for example, Modal or Daytona). Other deployments
 can supply their own provider through the existing launcher interface.

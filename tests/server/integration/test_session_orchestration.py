@@ -127,6 +127,7 @@ async def test_private_sender_can_message_shared_receiver(
     [
         pytest.param("edit", True, None, id="edit"),
         pytest.param("manage", True, None, id="manage"),
+        pytest.param("inherited_only", False, "not owned or available", id="inherited-only"),
         pytest.param("read", False, "needs edit permission", id="read"),
         pytest.param("none", False, "Conversation not found", id="none"),
         pytest.param("public_edit", False, "needs edit permission", id="public_edit"),
@@ -143,7 +144,7 @@ async def test_private_sender_can_message_shared_receiver(
     ],
 )
 async def test_edit_granted_destination_accepts_messages(
-    case, accepted, expected, auth_client, peers, db_uri
+    case, accepted, expected, auth_client, peers, db_uri, monkeypatch
 ):
     source, _, captured = peers
     permissions = SqlAlchemyPermissionStore(db_uri)
@@ -153,6 +154,16 @@ async def test_edit_granted_destination_accepts_messages(
     destination = target
     if case == "manage":
         permissions.grant("alice", target["id"], LEVEL_MANAGE)
+    elif case == "inherited_only":
+        permissions.grant("alice", target["id"], LEVEL_EDIT)
+        get_direct = SqlAlchemyPermissionStore.get_direct
+
+        def direct_grant(store, user_id, conversation_id):
+            if user_id == "alice" and conversation_id == target["id"]:
+                return None
+            return get_direct(store, user_id, conversation_id)
+
+        monkeypatch.setattr(SqlAlchemyPermissionStore, "get_direct", direct_grant)
     elif case == "read":
         permissions.grant("alice", target["id"], LEVEL_READ)
     elif case == "public_edit":

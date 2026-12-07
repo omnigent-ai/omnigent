@@ -40,6 +40,8 @@ _SOURCE_IDS = {
 
 
 class _ShellPermissionStore(_StubPermissionStore):
+    get_direct = _StubPermissionStore.get
+
     def list_for_session(
         self, session_id: str, *, limit: int = 100, after_user_id: str | None = None
     ) -> tuple[list[SessionPermission], str | None]:
