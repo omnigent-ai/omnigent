@@ -3500,6 +3500,8 @@ async def test_capability_probe_timeout_preserves_unknown_registration_fallback(
     tunnel = _FakeTunnel()
     with pytest.raises(ConnectionError, match="test disconnect"):
         await host._serve_frames(tunnel)  # type: ignore[arg-type]
+    assert host._capability_init_task is not None
+    await host._capability_init_task
 
     hello = decode_host_frame(tunnel.sent[0])
     assert isinstance(hello, HostHelloFrame)
@@ -3511,10 +3513,10 @@ async def test_capability_probe_timeout_preserves_unknown_registration_fallback(
     assert "capability discovery timed out" in capsys.readouterr().err
 
 
-async def test_fast_capability_discovery_is_included_in_hello(
+async def test_completed_capability_discovery_is_included_in_hello(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The first hello carries both readiness and gateway backing."""
+    """A hello after discovery finished carries both readiness and gateway backing."""
     host = _make_host_process()
 
     async def _discover() -> None:
@@ -3523,6 +3525,9 @@ async def test_fast_capability_discovery_is_included_in_hello(
         host._capabilities_initialized = True
 
     monkeypatch.setattr(host, "_initialize_capabilities", _discover)
+    host._start_capability_discovery()
+    assert host._capability_init_task is not None
+    await host._capability_init_task
     tunnel = _BlockingTunnel()
     serve_task = asyncio.create_task(host._serve_frames(tunnel))  # type: ignore[arg-type]
     try:
@@ -3601,10 +3606,10 @@ async def test_installed_workspace_extra_starts_the_socket_without_a_host_flag(
     assert started_for == ["host_test_connect"]
 
 
-async def test_slow_capability_discovery_blocks_registration_and_frame_dispatch(
+async def test_slow_capability_discovery_does_not_delay_registration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No host registration or launch handling occurs until discovery finishes."""
+    """The hello goes out at once and discovery follows as a readiness frame."""
     host = _make_host_process()
     discovery_release = asyncio.Event()
     discovery_started = asyncio.Event()
@@ -3620,23 +3625,25 @@ async def test_slow_capability_discovery_blocks_registration_and_frame_dispatch(
     tunnel = _BlockingTunnel()
     serve_task = asyncio.create_task(host._serve_frames(tunnel))  # type: ignore[arg-type]
     try:
-        await asyncio.wait_for(discovery_started.wait(), timeout=1.0)
-        assert tunnel.sent == []
-        assert host._ws is None
-        assert host._frame_tasks == set()
+        await asyncio.wait_for(tunnel.first_send.wait(), timeout=1.0)
+        assert discovery_started.is_set()
+        assert host._ws is tunnel
+        hello = decode_host_frame(tunnel.sent[0])
+        assert isinstance(hello, HostHelloFrame)
+        assert hello.configured_harnesses is None
+        assert hello.gateway_inference is None
 
         discovery_release.set()
-        await asyncio.wait_for(tunnel.first_send.wait(), timeout=1.0)
+        await asyncio.wait_for(tunnel.second_send.wait(), timeout=1.0)
     finally:
         await _cancel(serve_task)
         if host._capability_init_task is not None:
             await _cancel(host._capability_init_task)
 
-    assert discovery_started.is_set()
-    hello = decode_host_frame(tunnel.sent[0])
-    assert isinstance(hello, HostHelloFrame)
-    assert hello.configured_harnesses == {"claude-native": True}
-    assert hello.gateway_inference == {"claude-native": True}
+    readiness = decode_host_frame(tunnel.sent[1])
+    assert isinstance(readiness, HostHarnessReadinessFrame)
+    assert readiness.configured_harnesses == {"claude-native": True}
+    assert readiness.gateway_inference == {"claude-native": True}
 
 
 async def test_connection_auth_overlaps_capability_discovery(
@@ -3780,10 +3787,74 @@ async def test_cancelled_account_probe_request_does_not_block_disconnect(
     assert errors == []
 
 
-async def test_owner_lookup_overlaps_capability_discovery_after_websocket_upgrade(
+async def test_discovery_finished_during_hello_is_published_without_waiting_a_tick(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Owner attribution adds no serial wait before host registration."""
+    """Discovery that lands before the readiness loop starts is still sent at once."""
+    host = _make_host_process()
+
+    async def _discover() -> None:
+        host._configured_harnesses = {"codex-native": True}
+        host._gateway_inference = {"codex-native": True}
+        host._capabilities_initialized = True
+
+    monkeypatch.setattr(host, "_initialize_capabilities", _discover)
+    tunnel = _BlockingTunnel()
+    serve_task = asyncio.create_task(host._serve_frames(tunnel))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(tunnel.second_send.wait(), timeout=1.0)
+    finally:
+        await _cancel(serve_task)
+
+    hello = decode_host_frame(tunnel.sent[0])
+    assert isinstance(hello, HostHelloFrame)
+    assert hello.configured_harnesses is None
+    readiness = decode_host_frame(tunnel.sent[1])
+    assert isinstance(readiness, HostHarnessReadinessFrame)
+    assert readiness.configured_harnesses == {"codex-native": True}
+
+
+async def test_gateway_backing_without_readiness_keeps_the_tunnel_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gateway-only discovery never interrupts the tunnel; the next hello carries it."""
+    host = _make_host_process()
+    release = asyncio.Event()
+
+    async def _discover() -> None:
+        await release.wait()
+        host._gateway_inference = {"codex-native": False}
+        host._capabilities_initialized = True
+
+    monkeypatch.setattr(host, "_initialize_capabilities", _discover)
+    first = _BlockingTunnel()
+    serve = asyncio.create_task(host._serve_frames(first))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(first.first_send.wait(), timeout=1.0)
+        release.set()
+        assert host._capability_init_task is not None
+        await host._capability_init_task
+        # Absence check: give the readiness loop a window in which it must not close.
+        await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- absence
+        assert not serve.done()
+        assert not first.disconnect.is_set()
+        assert len(first.sent) == 1
+    finally:
+        await _cancel(serve)
+
+    second = _FakeTunnel()
+    with pytest.raises(ConnectionError, match="test disconnect"):
+        await host._serve_frames(second)  # type: ignore[arg-type]
+    hello = decode_host_frame(second.sent[0])
+    assert isinstance(hello, HostHelloFrame)
+    assert hello.configured_harnesses is None
+    assert hello.gateway_inference == {"codex-native": False}
+
+
+async def test_owner_lookup_and_capability_discovery_do_not_delay_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Owner attribution starts after the upgrade and the hello does not wait for it."""
     host = _make_host_process()
     capability_started = asyncio.Event()
     capability_release = asyncio.Event()
@@ -3828,19 +3899,67 @@ async def test_owner_lookup_overlaps_capability_discovery_after_websocket_upgrad
         await asyncio.wait_for(websocket_accepted.wait(), timeout=1.0)
         await asyncio.wait_for(owner_started.wait(), timeout=1.0)
         await asyncio.wait_for(capability_started.wait(), timeout=1.0)
-        assert tunnel.sent == []
-
-        owner_release.set()
-        await asyncio.sleep(0)
-        assert tunnel.sent == []
-
-        capability_release.set()
         await asyncio.wait_for(tunnel.first_send.wait(), timeout=1.0)
         assert isinstance(decode_host_frame(tunnel.sent[0]), HostHelloFrame)
+        assert not owner_release.is_set()
+        assert not capability_release.is_set()
     finally:
         await _cancel(connect_task)
+        if host._owner_lookup_task is not None:
+            await _cancel(host._owner_lookup_task)
         if host._capability_init_task is not None:
             await _cancel(host._capability_init_task)
+
+
+async def test_launch_waits_for_a_pending_owner_lookup(
+    tmp_path: Path,
+) -> None:
+    """A launch racing the background owner lookup still attributes its runner."""
+    from omnigent.host.connect import USER_ID_ENV_VAR
+
+    host = _make_host_process()
+    launch_waiting = asyncio.Event()
+
+    class _ObservedLookup(asyncio.Future[None]):
+        """Pending owner lookup that reports when a launch starts waiting on it."""
+
+        def add_done_callback(self, fn, *, context=None):  # type: ignore[no-untyped-def]
+            launch_waiting.set()
+            return super().add_done_callback(fn, context=context)
+
+    owner_lookup = _ObservedLookup()
+    host._owner_lookup_task = owner_lookup  # type: ignore[assignment]
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    spawned_envs: list[dict[str, str]] = []
+    original_popen = subprocess.Popen
+
+    def _fake_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        spawned_envs.append(dict(kwargs["env"]))  # type: ignore[call-overload]
+        return original_popen(
+            ["sleep", "10"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+    try:
+        with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
+            launch = asyncio.create_task(
+                host._handle_launch(
+                    HostLaunchRunnerFrame(
+                        request_id="req_owner",
+                        binding_token="token_owner",
+                        workspace=str(workspace),
+                    )
+                )
+            )
+            await asyncio.wait_for(launch_waiting.wait(), timeout=2.0)
+            assert spawned_envs == []
+            host._owner_user_id = "owner@example.com"
+            owner_lookup.set_result(None)
+            result = await asyncio.wait_for(launch, timeout=2.0)
+        assert result.status == "launched"
+        assert spawned_envs[0][USER_ID_ENV_VAR] == "owner@example.com"
+    finally:
+        _cleanup_host(host)
 
 
 async def test_rejected_websocket_upgrade_skips_owner_lookup(
@@ -3895,6 +4014,9 @@ async def test_incomplete_startup_capabilities_preserve_registration_fallback(
         "_probe_gateway_inference",
         lambda *, startup: asyncio.sleep(0, result=gateway),
     )
+    host._start_capability_discovery()
+    assert host._capability_init_task is not None
+    await host._capability_init_task
     tunnel = _FakeTunnel()
 
     with pytest.raises(ConnectionError, match="test disconnect"):
@@ -3927,6 +4049,9 @@ async def test_incomplete_startup_discovery_is_reused_across_reconnects(
         lambda *, startup: asyncio.sleep(0, result={"codex-native": True}),
     )
     monkeypatch.setattr(host, "_probe_gateway_inference", _gateway)
+    host._start_capability_discovery()
+    assert host._capability_init_task is not None
+    await host._capability_init_task
     first = _FakeTunnel()
     with pytest.raises(ConnectionError, match="test disconnect"):
         await host._serve_frames(first)  # type: ignore[arg-type]
@@ -4126,10 +4251,11 @@ async def test_capability_result_publishes_without_full_refresh(
             await _cancel(host._capability_init_task)
 
 
-async def test_failed_startup_discovery_can_retry_before_registration(
+async def test_failed_startup_discovery_retries_on_the_next_connection(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Failed startup discovery retries without advertising an incomplete host."""
+    """An unexpected discovery failure registers as unknown and retries on reconnect."""
     host = _make_host_process()
     calls = 0
 
@@ -4144,16 +4270,24 @@ async def test_failed_startup_discovery_can_retry_before_registration(
 
     monkeypatch.setattr(host, "_initialize_capabilities", _discover)
     first = _FakeTunnel()
-    with pytest.raises(RuntimeError, match="probe exploded"):
+    with pytest.raises(ConnectionError, match="test disconnect"):
         await host._serve_frames(first)  # type: ignore[arg-type]
-    assert first.sent == []
+    first_hello = decode_host_frame(first.sent[0])
+    assert isinstance(first_hello, HostHelloFrame)
+    assert first_hello.configured_harnesses is None
+    failed = host._capability_init_task
+    assert failed is not None
+    with pytest.raises(RuntimeError, match="probe exploded"):
+        await failed
+    assert "Host startup capability discovery failed" in caplog.text
 
     second = _FakeTunnel()
     with pytest.raises(ConnectionError, match="test disconnect"):
         await host._serve_frames(second)  # type: ignore[arg-type]
-    hello = decode_host_frame(second.sent[0])
-    assert isinstance(hello, HostHelloFrame)
-    assert hello.configured_harnesses == {"codex-native": True}
+    assert host._capability_init_task is not failed
+    assert host._capability_init_task is not None
+    await host._capability_init_task
+    assert host._configured_harnesses == {"codex-native": True}
     assert calls == 2
 
 
@@ -4207,11 +4341,14 @@ async def test_reconnect_does_not_cancel_or_repeat_startup_capability_discovery(
         host._capabilities_initialized = True
 
     monkeypatch.setattr(host, "_initialize_capabilities", _discover)
-    first = _FakeTunnel()
+    first = _BlockingTunnel()
     serve_task = asyncio.create_task(host._serve_frames(first))  # type: ignore[arg-type]
     await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.wait_for(first.first_send.wait(), timeout=1.0)
     await _cancel(serve_task)
-    assert first.sent == []
+    first_hello = decode_host_frame(first.sent[0])
+    assert isinstance(first_hello, HostHelloFrame)
+    assert first_hello.configured_harnesses is None
 
     task = host._capability_init_task
     assert task is not None
@@ -8411,6 +8548,9 @@ async def test_host_diagnostics_correlate_real_socket_closes_and_reset_on_reconn
         host = _host(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
         host._owner_user_id = "test-owner"
         monkeypatch.setattr(host, "_build_connect_headers", dict)
+        host._start_capability_discovery()
+        assert host._capability_init_task is not None
+        await host._capability_init_task
         try:
             for _ in range(2):
                 with pytest.raises(ConnectionClosed):
