@@ -924,6 +924,27 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
 
 
 @pytest.mark.asyncio
+async def test_linked_sessions_outside_the_project_or_its_owner_are_skipped(
+    board: _Board, caplog: pytest.LogCaptureFixture
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    elsewhere = board.session(board.project())
+    foreign = board.session(project)
+    board.owners[foreign] = "someone@example.com"
+    ticket = board.ticket(project, elsewhere, foreign)
+    board.comment(project, ticket, "Who's on this?")
+    caplog.set_level(logging.WARNING)
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+    skipped = [
+        record.getMessage() for record in caplog.records if "Not delivering" in record.getMessage()
+    ]
+    assert any(elsewhere in message for message in skipped)
+    assert any(foreign in message for message in skipped)
+
+
+@pytest.mark.asyncio
 async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
     board: _Board,
     monkeypatch: pytest.MonkeyPatch,
