@@ -423,10 +423,13 @@ async def test_a_stalled_body_times_out_and_frees_its_slot(
 
 
 def test_the_read_deadline_scales_with_the_size() -> None:
-    from omnigent.server.terminal_file_upload import read_deadline_s
+    from omnigent.server.terminal_file_upload import read_deadline_s, runner_stage_deadline_s
 
     assert read_deadline_s(10) == terminal_file_upload.MIN_READ_DEADLINE_S
     assert read_deadline_s(TERMINAL_FILE_MAX_BYTES) == pytest.approx(200, abs=1)
+    # The runner gets the same rate for the base64 the tunnel carries.
+    assert runner_stage_deadline_s(10) == terminal_file_upload.MIN_RUNNER_STAGE_DEADLINE_S
+    assert runner_stage_deadline_s(TERMINAL_FILE_MAX_BYTES) == pytest.approx(267, abs=1)
 
 
 @pytest.mark.asyncio
