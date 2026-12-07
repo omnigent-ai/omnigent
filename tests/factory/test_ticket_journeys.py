@@ -738,7 +738,7 @@ async def test_list_card_status_preserves_session_privacy(
         sessions.update_conversation(linked[3], archived=True)
     board.app.state.factory_sharing_mode = lambda: SharingMode.OFF
     listed = (await board.request("GET"))["data"][0]["card_status"]
-    assert listed["agents_total"] == 4
+    assert listed["agents_total"] == 4 and listed["agents_total_capped"] is False
     agents = listed["agents"]
     assert [agent["session_id"] for agent in agents] == linked[:0:-1]
     assert [agent["state"] for agent in agents] == [
@@ -761,6 +761,27 @@ async def test_list_card_status_preserves_session_privacy(
     await board.request("PATCH", f"/{ticket['id']}", remove_labels=["needs-human"])
     answered = (await board.request("GET"))["data"][0]["card_status"]["agents"]
     assert not any(agent["raised_ask"] or agent["can_respond"] for agent in answered)
+
+    if ask_reason == "question" and not archived:
+        for count in (500, 501):
+            with board.factory.tickets._engine.begin() as connection:
+                connection.execute(
+                    sa.insert(SqlProjectTicketSession),
+                    [
+                        {
+                            "workspace_id": 0,
+                            "project_id": board.project,
+                            "ticket_id": ticket["id"],
+                            "session_id": uuid.uuid4().hex,
+                            "created_at": 0,
+                        }
+                        for _ in range(count - (4 if count == 500 else 500))
+                    ],
+                )
+            capped = (await board.request("GET"))["data"][0]["card_status"]
+            assert capped["agents_total"] == 500
+            assert capped["agents_total_capped"] is (count > 500)
+            assert capped["agents"] == answered
 
 
 @pytest.mark.parametrize(
@@ -799,6 +820,7 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
     assert listed["ask"] == detail["ask"]
     status = listed["card_status"]
     assert status["agents"] == [] and status["agents_total"] == 0
+    assert status["agents_total_capped"] is False
     until = {
         "2030-01-01T10:00Z Later": 1893492000,
         "2020-01-01T10:00Z Past": 1577872800,

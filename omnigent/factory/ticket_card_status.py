@@ -13,7 +13,7 @@ from omnigent.factory.access import FactoryAccess, FactoryCaller
 from omnigent.factory.asks import needs_human, open_ask
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.ticket_store import CARD_SESSIONS_MAX, parse_id
+from omnigent.factory.ticket_store import CARD_AGENTS_TOTAL_MAX, CARD_SESSIONS_MAX, parse_id
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC, effective_admin
 from omnigent.server.permissions import project_session_levels, resolved_allows
 from omnigent.stores.conversation_store import runner_seen_is_fresh
@@ -150,6 +150,7 @@ def _agent(
         "state": state,
         "last_update": session.updated_at,
         "raised_ask": raised_ask,
+        # This is a session-state hint, not the viewer's permission to submit a response.
         "can_respond": not session.archived and (raised_ask or state == "waiting for approval"),
     }
 
@@ -242,6 +243,11 @@ def enrich_ticket_page(
             ]
             if row["id"] in links
             else None,
-            "agents_total": totals.get(row["id"], 0) if totals is not None else None,
+            "agents_total": min(totals.get(row["id"], 0), CARD_AGENTS_TOTAL_MAX)
+            if totals is not None
+            else None,
+            "agents_total_capped": totals.get(row["id"], 0) > CARD_AGENTS_TOTAL_MAX
+            if totals is not None
+            else None,
         }
     return page

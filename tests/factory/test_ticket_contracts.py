@@ -358,6 +358,106 @@ def test_mysql_range_plans(store: Any, project: str, ticket: Any, outbox: bool) 
     assert all("filesort" not in (plan["Extra"] or "").lower() for plan in plans)
 
 
+def test_card_session_total_has_bounded_work(store: Any, project: str, ticket: Any) -> None:
+    """Guards examined link work as history grows; constant SELECT counts miss full scans."""
+    import re
+
+    from omnigent.db.db_models import SqlProjectTicketSession
+
+    cap = 500
+    work = []
+    steps = [0]
+
+    def tick() -> int:
+        steps[0] += 1
+        return 0
+
+    def measure(conn: Any, _cursor: Any, sql: str, args: Any, *_rest: Any) -> None:
+        if not sql.lstrip().upper().startswith("SELECT") or "project_ticket_sessions" not in sql:
+            return
+        driver = conn.connection
+        with contextlib.closing(driver.cursor()) as probe:
+            if store._dialect == "postgresql":
+                probe.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, args)
+                pending = [probe.fetchone()[0][0]["Plan"]]
+                examined = 0
+                while pending:
+                    node = pending.pop()
+                    pending.extend(node.get("Plans", []))
+                    if node.get("Relation Name") == "project_ticket_sessions":
+                        examined += (
+                            node["Actual Rows"] + node.get("Rows Removed by Filter", 0)
+                        ) * node["Actual Loops"]
+                work.append(examined)
+            elif store._dialect == "mysql":
+                probe.execute("EXPLAIN ANALYZE " + sql, args)
+                plan = probe.fetchone()[0]
+                scans = [
+                    line for line in plan.splitlines() if " on project_ticket_sessions " in line
+                ]
+                assert scans, plan
+                work.append(
+                    sum(
+                        float(rows) * int(loops)
+                        for line in scans
+                        for rows, loops in re.findall(
+                            r"actual time=[^)]* rows=([0-9.e+]+) loops=(\d+)", line
+                        )
+                    )
+                )
+            else:
+                probe.execute("EXPLAIN QUERY PLAN " + sql, args)
+                assert any(
+                    "SEARCH project_ticket_sessions USING COVERING INDEX" in row[-1]
+                    for row in probe.fetchall()
+                )
+                steps[0] = 0
+                driver.set_progress_handler(tick, 1)
+
+    def finish(conn: Any, _cursor: Any, sql: str, *_rest: Any) -> None:
+        if (
+            store._dialect == "sqlite"
+            and sql.lstrip().upper().startswith("SELECT")
+            and "project_ticket_sessions" in sql
+        ):
+            conn.connection.set_progress_handler(None, 0)
+            work.append(steps[0])
+
+    for count in (0, 500, 501, 5000):
+        with store._engine.begin() as connection:
+            connection.execute(
+                sa.delete(SqlProjectTicketSession).where(
+                    SqlProjectTicketSession.ticket_id == ticket.id
+                )
+            )
+            if count:
+                connection.execute(
+                    sa.insert(SqlProjectTicketSession),
+                    [
+                        {
+                            "workspace_id": 0,
+                            "project_id": project,
+                            "ticket_id": ticket.id,
+                            "session_id": uuid.uuid4().hex,
+                            "created_at": 1,
+                        }
+                        for _ in range(count)
+                    ],
+                )
+        sa.event.listen(store._engine, "before_cursor_execute", measure)
+        sa.event.listen(store._engine, "after_cursor_execute", finish)
+        try:
+            total = store.card_session_totals(project, [ticket.id]).get(ticket.id, 0)
+        finally:
+            sa.event.remove(store._engine, "before_cursor_execute", measure)
+            sa.event.remove(store._engine, "after_cursor_execute", finish)
+        if count > cap + 1:
+            assert work[-1] <= work[-2] + (32 if store._dialect == "sqlite" else 0), work
+        if store._dialect != "sqlite":
+            assert work[-1] <= cap + 1, work
+        assert total == min(count, cap + 1)
+
+
 def _create(store: Any, project: str, title: str = "Contract", **fields: Any) -> Any:
     return store.create_ticket(
         project, title=title, description="", stage_id="open", actor=ACTOR, **fields
