@@ -59,7 +59,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { SHARING_OFF_REASON } from "@/lib/capabilities";
 import { copyText } from "@/lib/clipboard";
 import { updateSession } from "@/lib/sessionsApi";
-import { getOmnigentUserSearch } from "@/lib/host";
+import { getOmnigentUserSearch, type UserSuggestion } from "@/lib/host";
 import { getSessionSharePath, getShareableSessionLink } from "@/lib/shareLink";
 import { workspaceSharingBlocked } from "@/lib/permissionsApi";
 import { useRebasePath } from "@/lib/routing";
@@ -961,10 +961,31 @@ export function AddUserField({ value, onChange, disabled, id = "perm-user" }: Ad
 // Rendering the list as an absolutely-positioned descendant of the dialog keeps
 // it inside the scroll-lock's allow-list (wheel works) and lets us own the
 // combobox a11y roles + keyboard handling directly.
-function AddUserCombobox({ value, onChange, disabled, id }: AddUserFieldProps) {
+function AddUserCombobox(props: AddUserFieldProps) {
+  const results = useUserSearch(props.value);
+  return <UserSuggestionCombobox {...props} {...results} />;
+}
+
+/** Suggests only the people supplied by the caller, without performing a directory search. */
+export function UserSuggestionCombobox({
+  value,
+  onChange,
+  disabled,
+  id,
+  suggestions,
+  isLoading = false,
+  isSearchSettled = true,
+  requireSuggestionSelection = false,
+}: AddUserFieldProps & {
+  suggestions: UserSuggestion[];
+  isLoading?: boolean;
+  /** Factory waits through debounce and lookup before Enter can submit a typed ID. */
+  isSearchSettled?: boolean;
+  /** Keep Enter in the open list until a suggestion is selected or no matches remain. */
+  requireSuggestionSelection?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
-  const { suggestions, isLoading } = useUserSearch(value);
   const hasQuery = value.trim().length > 0;
   // `disabled` can flip on while the list is open (the sharing policy resolves
   // after the dialog mounts), so close it rather than leave it clickable.
@@ -1006,13 +1027,17 @@ function AddUserCombobox({ value, onChange, disabled, id }: AddUserFieldProps) {
     } else if (e.key === "ArrowUp") {
       if (!isOpen) return;
       e.preventDefault();
-      setActiveIndex((i) => Math.max(i - 1, 0));
+      setActiveIndex((i) => (suggestions.length > 0 ? Math.max(i - 1, 0) : -1));
     } else if (e.key === "Enter") {
-      // Only intercept Enter to pick a highlighted suggestion; otherwise let it
-      // fall through to submit the grant form with the typed value.
-      if (isOpen && activeIndex >= 0) {
+      // Ordinary sharing permits typed IDs; callers can opt into stricter selection.
+      if (isOpen && suggestions[activeIndex]) {
         e.preventDefault();
-        commit(activeIndex);
+        if (!requireSuggestionSelection || !isLoading) commit(activeIndex);
+      } else if (
+        requireSuggestionSelection &&
+        (!isSearchSettled || (isOpen && (isLoading || suggestions.length > 0)))
+      ) {
+        e.preventDefault();
       }
     } else if (e.key === "Escape") {
       // When the dropdown is open, Escape dismisses only the suggestions.
@@ -1034,10 +1059,11 @@ function AddUserCombobox({ value, onChange, disabled, id }: AddUserFieldProps) {
         aria-expanded={isOpen}
         aria-controls={listId}
         aria-autocomplete="list"
-        aria-activedescendant={activeId}
+        aria-activedescendant={isOpen ? activeId : undefined}
         value={value}
         onChange={(e) => {
           onChange(e.target.value);
+          if (requireSuggestionSelection) setActiveIndex(-1);
           setOpen(true);
         }}
         onFocus={() => setOpen(true)}

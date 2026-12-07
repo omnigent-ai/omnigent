@@ -26,7 +26,7 @@ import os
 import shutil
 import socket
 import tempfile
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
@@ -599,7 +599,7 @@ async def _call(service: WorkspaceService, method: str, request: bytes) -> Async
 
 async def serve_tunnel_call(
     reader_for_workspace: Callable[[str], WorkspaceReader], frame: HostWorkspaceCallFrame
-) -> AsyncIterator[HostWorkspaceReplyFrame]:
+) -> AsyncGenerator[HostWorkspaceReplyFrame, None]:
     """Answer a workspace call the server forwarded over the host tunnel.
 
     The server has already authorized the caller and chosen the workspace.

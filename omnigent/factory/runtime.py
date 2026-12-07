@@ -671,6 +671,8 @@ class FactoryRuntime:
         request: Request,
         conversation: Conversation | None = None,
         actor: dict[str, str] | None = None,
+        *,
+        gate_only: bool = False,
     ) -> str | None:
         """Check foreign board gates and target access before tool policies run."""
         from omnigent.factory.access import project_access
@@ -694,6 +696,8 @@ class FactoryRuntime:
         ):
             return None
         require_open(self)
+        if gate_only:
+            return None  # Target checks wait until the caller's runner binding is verified.
         arguments = params.get("arguments")
         target = arguments.get("project_id") if isinstance(arguments, dict) else None
         if conversation is None:

@@ -673,6 +673,23 @@ def _error(message: str) -> dict[str, Any]:
     return {"result": {"output": message}, "isError": True}
 
 
+def parse_tool_arguments(name: str, arguments: dict[str, Any]) -> BaseModel | None:
+    """Validate a core Factory tool without reading session or project storage."""
+    tool = _BY_NAME.get(name)
+    if tool is None:
+        return None
+    try:
+        return tool.arguments.model_validate(arguments)
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(map(str, error['loc'])) or 'arguments'}: {error['msg']}"
+            for error in exc.errors(include_context=False)
+        )
+        raise OmnigentError(
+            f"Invalid arguments: {problems}", code=ErrorCode.INVALID_INPUT
+        ) from exc
+
+
 class FactoryTools:
     """The board's ticket and identity tools, served to Factory sessions.
 
@@ -706,13 +723,10 @@ class FactoryTools:
         if tool is None:
             return _error(f"Unknown Factory tool {name!r}")
         try:
-            parsed = tool.arguments.model_validate(arguments)
-        except ValidationError as exc:
-            problems = "; ".join(
-                f"{'.'.join(map(str, error['loc'])) or 'arguments'}: {error['msg']}"
-                for error in exc.errors(include_context=False)
-            )
-            return _error(f"Invalid arguments: {problems}")
+            parsed = parse_tool_arguments(name, arguments)
+        except OmnigentError as exc:
+            return _error(exc.message)
+        assert parsed is not None
         try:
             if isinstance(parsed, (BoardRead, FileTicket)):
                 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
