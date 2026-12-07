@@ -73,7 +73,7 @@ interface Recorded {
   body: unknown;
 }
 
-type Reply = [status: number, body: unknown];
+type Reply = [status: number, body: unknown, headers?: Record<string, string>];
 
 function ticket(overrides: Record<string, unknown> = {}) {
   return {
@@ -233,10 +233,10 @@ function serve({
       const method = init?.method ?? "GET";
       const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
       recorded.push({ method, path: `${url.pathname}${url.search}`, body });
-      const [status, reply] = await answer(method, url, body);
+      const [status, reply, headers] = await answer(method, url, body);
       return new Response(JSON.stringify(reply), {
         status,
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...headers },
       });
     }),
   );
@@ -5839,4 +5839,287 @@ describe("Factory board controls", () => {
     expect(await within(openPanel).findByText("Nothing new right now.")).toBeVisible();
     expect(within(openPanel).queryByRole("button", { name: "New ticket" })).toBeNull();
   });
+});
+
+describe("Pinned final result", () => {
+  // Guards stale authorized text, lifecycle races and draft preservation through real query hooks.
+  it.each(["ticket-reopen", "stage-reclassification"])(
+    "keeps the ask and draft while final-result reads refresh, fail, reopen and lose access (%s)",
+    async (change) => {
+      const path = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+      const key = factoryKeys.ticket(PROJECT_ID, TICKET_ID);
+      const resultKey = [...key, "final-result"];
+      let current = ticket({
+        stage_id: "done",
+        ask: {
+          reason: "question",
+          question: "Choose a release window.",
+          responders: [],
+        },
+      });
+      let doneComplete = true;
+      let reviewComplete = false;
+      // Canonical SHA-256 vectors from the backend's compact normalized JSON contract.
+      const fingerprint = () =>
+        !doneComplete
+          ? "df69098f9f1b309142e5f6be12368d0c55434580317b9270da19275ecfacde1f"
+          : reviewComplete
+            ? "1d6f22b876bed57af63c8ea09500e396b499a8eadc1e3591f45109d3bf0a544f"
+            : "a17bad78507a681f0d1770939f7acae65e34a56fe30aa5aa07c563273241b240";
+      const stages = () => [
+        { id: "open", name: "Open", is_complete: false },
+        { id: "review", name: "Review", is_complete: reviewComplete },
+        { id: "done", name: "Done", is_complete: doneComplete },
+        { id: "archived", name: "Archived", is_complete: true },
+      ];
+      let mode = "present";
+      let activity = events;
+      let denied = false;
+      let metadataFailed = false;
+      let release: ((reply: Reply) => void) | undefined;
+      const present = () => ({
+        stage_id: current.stage_id,
+        last_position: current.last_position,
+        stage_settings_fingerprint: fingerprint(),
+        state: "present",
+        result: {
+          event_id: "final-1",
+          position: 1,
+          text: "The **login fix** is ready to use. [Implementation](/workspace/login.py)",
+          user_id: "owner@example.com",
+          session_id: "author-session",
+          created_at: 1_700_000_100,
+        },
+      });
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        extraSettings: () => ({ stages: { stages: stages() } }),
+        override: (method, url, body) => {
+          if (url === path) {
+            if (metadataFailed && method === "GET")
+              return [503, { error: { code: "storage_unavailable", message: "Try later" } }];
+            if (denied) return [403, { error: { code: "forbidden", message: "Access refused" } }];
+            if (method === "PATCH")
+              current = {
+                ...current,
+                ...(body as object),
+                last_position: current.last_position + 1,
+              };
+            return [200, current];
+          }
+          if (url === `${path}/events`) return [200, { data: activity, next_cursor: null }];
+          if (url === `${path}/final-result`) {
+            if (mode === "ahead") {
+              metadataFailed = true;
+              return [200, { ...present(), last_position: current.last_position + 1 }];
+            }
+            if (mode === "held")
+              return new Promise<Reply>((resolve) => {
+                release = resolve;
+              });
+            if (mode === "refused") {
+              denied = true;
+              return [403, { error: { code: "forbidden", message: "Access refused" } }];
+            }
+            if (mode === "unsupported") return [404, { detail: "Not Found" }];
+            if (mode === "outage")
+              return [
+                503,
+                { error: { code: "storage_unavailable", message: "Try later" } },
+                { "Retry-After": "1" },
+              ];
+            return [
+              200,
+              mode === "present"
+                ? present()
+                : {
+                    stage_id: current.stage_id,
+                    last_position: current.last_position,
+                    stage_settings_fingerprint: fingerprint(),
+                    state: mode,
+                    result: null,
+                  },
+            ];
+          }
+          return undefined;
+        },
+      });
+      const client = renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      const pin = await within(panel).findByRole("region", { name: "Final update" });
+      await within(pin).findByText("is ready to use.", { exact: false });
+      expect(pin).toHaveTextContent("The login fix is ready to use.");
+      expect(
+        recorded.filter((request) => request.path.startsWith("/v1/sessions/author-session/")),
+      ).toEqual([]);
+      expect(within(panel).getByText(/Choose a release window/)).toBeInTheDocument();
+      fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
+      const title = within(panel).getByRole("textbox", { name: "Title" });
+      const description = within(panel).getByRole("textbox", { name: "Description" });
+      fireEvent.change(title, { target: { value: "Unsaved title" } });
+      fireEvent.change(description, { target: { value: "Unsaved description" } });
+      const comment = within(panel).getByRole("textbox", { name: "Comment" });
+      fireEvent.change(comment, { target: { value: "Keep my unsent reply" } });
+      comment.focus();
+      async function refresh() {
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: resultKey });
+        });
+      }
+      current = { ...current, last_position: 2 };
+      activity = [
+        ...events,
+        {
+          ...events[1],
+          id: "event-2",
+          position: 2,
+          payload: {
+            text: "A newer ordinary comment",
+            audience: "human",
+          },
+        },
+      ];
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: [...key, "events"] });
+      });
+      await waitFor(() =>
+        expect(client.getQueryData<{ last_position: number }>(key)?.last_position).toBe(2),
+      );
+      await within(panel).findByText("is ready to use.", { exact: false });
+      mode = "ahead";
+      await refresh();
+      await waitFor(() => expect(client.getQueryState(key)?.status).toBe("error"));
+      await within(panel).findByText("Final update unavailable. Check ticket activity.");
+      metadataFailed = false;
+      current = { ...current, last_position: current.last_position + 1 };
+      mode = "present";
+      fireEvent.click(within(panel).getByRole("button", { name: "Try final update again" }));
+      await waitFor(() =>
+        expect(client.getQueryData<{ last_position: number }>(key)?.last_position).toBe(3),
+      );
+      await within(panel).findByText("is ready to use.", { exact: false });
+      mode = "unavailable";
+      await refresh();
+      expect(
+        await within(panel).findByText("Final update unavailable. Check ticket activity."),
+      ).toBeInTheDocument();
+      expect(comment).toHaveValue("Keep my unsent reply");
+      expect(comment).toHaveFocus();
+      mode = "present";
+      fireEvent.click(within(panel).getByRole("button", { name: "Try final update again" }));
+      await within(panel).findByText("is ready to use.", { exact: false });
+      mode = "outage";
+      await refresh();
+      expect(
+        await within(panel).findByText("Final update temporarily unavailable. Try again."),
+      ).toBeInTheDocument();
+      const retry = within(panel).getByRole("button", { name: "Try final update again" });
+      expect(retry).toBeDisabled();
+      await waitFor(() => expect(retry).toBeEnabled(), { timeout: 2500 });
+      mode = "present";
+      fireEvent.click(retry);
+      await within(panel).findByText("is ready to use.", { exact: false });
+      mode = "absent";
+      await refresh();
+      await within(panel).findByText("No final update has been posted for this completion.");
+      mode = "unsupported";
+      await refresh();
+      await waitFor(() =>
+        expect(within(panel).queryByRole("region", { name: "Final update" })).toBeNull(),
+      );
+      if (change === "stage-reclassification") {
+        mode = "held";
+        await act(async () => {
+          void client.invalidateQueries({ queryKey: resultKey });
+        });
+        await waitFor(() => expect(release).toBeTypeOf("function"));
+        const oldAnswer = present();
+        const releaseOld = release!;
+        // This change keeps the ticket completed and its coordinates identical.
+        reviewComplete = true;
+        await act(async () => {
+          await client.invalidateQueries({
+            queryKey: factoryKeys.settings(PROJECT_ID),
+            exact: true,
+          });
+        });
+        await waitFor(() => expect(release).not.toBe(releaseOld));
+        await act(async () => {
+          releaseOld([200, oldAnswer]);
+          release!([200, oldAnswer]);
+        });
+        await within(panel).findByText("Final update unavailable. Check ticket activity.");
+        expect(within(panel).queryByText("is ready to use.", { exact: false })).toBeNull();
+        mode = "present";
+        fireEvent.click(within(panel).getByRole("button", { name: "Try final update again" }));
+        await within(panel).findByText("is ready to use.", { exact: false });
+      }
+      mode = "held";
+      release = undefined;
+      await act(async () => {
+        void client.invalidateQueries({ queryKey: resultKey });
+      });
+      await waitFor(() => expect(release).toBeTypeOf("function"));
+      const old = present();
+      if (change === "stage-reclassification") {
+        reviewComplete = false;
+        doneComplete = false;
+        await act(async () => {
+          await client.invalidateQueries({
+            queryKey: factoryKeys.settings(PROJECT_ID),
+            exact: true,
+          });
+        });
+      } else {
+        fireEvent.click(within(panel).getByRole("button", { name: /Reopen/ }));
+      }
+      await waitFor(() =>
+        expect(within(panel).queryByRole("button", { name: /Reopen/ })).toBeNull(),
+      );
+      await act(async () => {
+        release!([200, old]);
+      });
+      expect(within(panel).queryByRole("region", { name: "Final update" })).toBeNull();
+      expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(comment);
+      expect(comment).toHaveValue("Keep my unsent reply");
+      expect(title).toHaveValue("Unsaved title");
+      expect(description).toHaveValue("Unsaved description");
+      const reads = () =>
+        recorded.filter((request) => request.path === `${path}/final-result`).length;
+      const before = reads();
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: key });
+      });
+      expect(reads()).toBe(before);
+      mode = "present";
+      if (change === "stage-reclassification") {
+        doneComplete = true;
+        await act(async () => {
+          await client.invalidateQueries({
+            queryKey: factoryKeys.settings(PROJECT_ID),
+            exact: true,
+          });
+        });
+      } else {
+        current = { ...current, stage_id: "done", last_position: current.last_position + 1 };
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: key, exact: true });
+        });
+      }
+      await within(panel).findByRole("region", { name: "Final update" });
+      mode = "refused";
+      await refresh();
+      await within(panel).findByText("Couldn’t load this ticket.");
+      expect(within(panel).queryByText("The login fix is ready to use.")).toBeNull();
+      expect(
+        client.getQueriesData({ queryKey: resultKey }).every(([, value]) => value == null),
+      ).toBe(true);
+      cleanup();
+      const after = reads();
+      renderHome(false, `/projects/Payments?ticket=${TICKET_ID}`);
+      await screen.findByTestId("sessions-board");
+      expect(reads()).toBe(after);
+    },
+  );
 });
