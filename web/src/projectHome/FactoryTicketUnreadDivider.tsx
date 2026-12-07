@@ -8,8 +8,9 @@ function cachedTicketReadState(
   client: QueryClient,
   projectId: string,
   ticketId: string,
+  viewerId: string | null,
 ): TicketReadState | undefined {
-  const laneKey = [...factoryKeys.board(projectId), "lane"];
+  const laneKey = [...factoryKeys.boardView(projectId, viewerId, {}), "lane"];
   const rows: TicketReadState[] = [];
   for (const lane of client.getQueryCache().findAll({ queryKey: laneKey })) {
     const data = lane.state.data as InfiniteData<LanePage> | undefined;
@@ -56,7 +57,7 @@ export function useInitialUnreadPosition(
     hasKnownViewer: viewerId !== null,
     position: paused
       ? undefined
-      : getFirstUnreadPosition(cachedTicketReadState(client, projectId, ticketId)),
+      : getFirstUnreadPosition(cachedTicketReadState(client, projectId, ticketId, viewerId)),
   });
   const [captured, setCaptured] = useState<{
     projectId: string;
@@ -87,7 +88,9 @@ export function useInitialUnreadPosition(
   } else if (current.position === undefined && !paused) {
     current = {
       ...current,
-      position: getFirstUnreadPosition(cachedTicketReadState(client, projectId, ticketId)),
+      position: getFirstUnreadPosition(
+        cachedTicketReadState(client, projectId, ticketId, viewerId),
+      ),
     };
     setCaptured(current);
   }

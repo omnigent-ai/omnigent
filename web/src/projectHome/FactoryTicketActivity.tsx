@@ -164,7 +164,7 @@ export function FactoryTicketActivity({
   const recordAdjustment = useCallback((scroller: HTMLElement) => {
     programmaticScroll.current = { scroller, top: scroller.scrollTop };
   }, []);
-  useMarkSeen(projectId, ticketId, entries.at(-1)?.position);
+  useMarkSeen(projectId, ticketId, entries.at(-1)?.position, viewerId);
   const keepPlace = useKeepPlaceWhenEarlierLoads(
     listRef,
     entries[0]?.position,
@@ -452,11 +452,16 @@ function ActivityPageLoader({
 }
 
 /** Mark only the rendered boundary read; a partial legacy page keeps the unread dot. */
-function useMarkSeen(projectId: string, ticketId: string, lastPosition: number | undefined) {
+function useMarkSeen(
+  projectId: string,
+  ticketId: string,
+  lastPosition: number | undefined,
+  viewerId: string | null,
+) {
   const queryClient = useQueryClient();
   useEffect(() => {
     if (lastPosition === undefined) return;
-    const laneKey = [...factoryKeys.board(projectId), "lane"];
+    const laneKey = [...factoryKeys.boardView(projectId, viewerId, {}), "lane"];
     markTicketSeen(projectId, ticketId, lastPosition)
       .then(async ({ seen_position }) => {
         // A stale lane response must not restore a marker the server acknowledged.
@@ -513,5 +518,5 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
       })
       // A read marker that doesn't stick leaves the dot; the ticket still reads fine.
       .catch(() => undefined);
-  }, [projectId, ticketId, lastPosition, queryClient]);
+  }, [projectId, ticketId, lastPosition, queryClient, viewerId]);
 }

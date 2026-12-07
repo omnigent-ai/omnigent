@@ -20,6 +20,7 @@ import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { saveScrollTop } from "@/shell/useScrollRestore";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
+import { FactoryTicketBoard } from "./FactoryTicketBoard";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import {
@@ -165,6 +166,7 @@ function serve({
     const path = url.pathname;
     const fromOverride = await override?.(method, path, body, url);
     if (fromOverride) return fromOverride;
+    if (path === "/v1/me") return [200, { user_id: "owner@example.com" }];
     const project = `/v1/projects/${PROJECT_ID}`;
     const stage = url.searchParams.get("stage_id");
     if (path === "/v1/sessions/projects") {
@@ -864,6 +866,7 @@ describe("Factory project home gate", () => {
       });
       expect(factoryRequests(recorded)).toEqual([]);
       expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+      expect(screen.queryByRole("group", { name: "Filter tickets" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Files" })).toBeNull();
       expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
@@ -2732,7 +2735,7 @@ describe("Factory ticket board levels", () => {
   });
 
   it("drops Share and keeps the board once a Manager gives up Manager", async () => {
-    // The caller's id is unknown here, so their own downgrade asks first.
+    // Downgrading the signed-in viewer's own grant asks first.
     const project = `/v1/projects/${PROJECT_ID}`;
     let level = LEVEL_MANAGE;
     serve({
@@ -2741,13 +2744,13 @@ describe("Factory ticket board levels", () => {
       override: (method, path, body) => {
         if (path === `${project}/factory/shares` && method === "GET") {
           const own = level === LEVEL_MANAGE ? "manager" : "viewer";
-          const share = { user_id: "me@example.com", level: own, factory_enabled: true };
+          const share = { user_id: "owner@example.com", level: own, factory_enabled: true };
           return [200, { object: "list", data: [share], next_cursor: null }];
         }
-        if (path === `${project}/factory/shares/me%40example.com` && method === "PUT") {
+        if (path === `${project}/factory/shares/owner%40example.com` && method === "PUT") {
           level = LEVEL_READ;
           const granted = (body as { level: string }).level;
-          return [200, { user_id: "me@example.com", level: granted, factory_enabled: true }];
+          return [200, { user_id: "owner@example.com", level: granted, factory_enabled: true }];
         }
         if (path === `${project}/factory` && level !== LEVEL_MANAGE) {
           const stages = [{ id: "open", name: "Open" }];
@@ -2769,11 +2772,11 @@ describe("Factory ticket board levels", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Share" }));
     const dialog = await screen.findByTestId("factory-share-dialog");
     fireEvent.pointerDown(
-      await within(dialog).findByRole("combobox", { name: "Level for me@example.com" }),
+      await within(dialog).findByRole("combobox", { name: "Level for owner@example.com" }),
       { button: 0, pointerType: "mouse" },
     );
     fireEvent.click(await screen.findByRole("option", { name: "Viewer" }));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Change access" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Give up Manager" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Share" })).toBeNull());
     expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
     expect(screen.getByTestId("factory-ticket-board")).toBeInTheDocument();
@@ -4008,6 +4011,227 @@ describe("Factory board groups", () => {
       .map((lane) => lane.getAttribute("aria-label"));
   }
 
+  // Guards viewer changes and returning filters: cached pages and totals must restart together.
+  it("isolates viewer pages and exact capped unknown totals", async () => {
+    let viewer = "first@example.com";
+    let visits = 0;
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path, _body, url) => {
+        const after = url.searchParams.get("after");
+        if (path.endsWith("/tickets/summary"))
+          return [
+            200,
+            {
+              stages: [
+                {
+                  id: "open",
+                  count: viewer === "second@example.com" ? null : visits ? 100 : 1,
+                  more: viewer !== "second@example.com" && visits > 0,
+                  complete: viewer !== "second@example.com" && visits === 0,
+                },
+                { id: "done", count: 0, more: false },
+              ],
+            },
+          ];
+        if (path.endsWith("/tickets"))
+          return [
+            200,
+            {
+              data:
+                url.searchParams.get("stage_id") === "open"
+                  ? [ticket({ title: `${viewer} ${after ? "later" : "first"}` })]
+                  : [],
+              next_cursor: !after && url.searchParams.get("stage_id") === "open" ? "more" : null,
+            },
+          ];
+        return undefined;
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const subject = () => (
+      <QueryClientProvider client={client}>
+        <TooltipProvider>
+          <MemoryRouter>
+            <FactoryTicketBoard
+              projectId={PROJECT_ID}
+              projectName="Payments"
+              viewerId={viewer}
+              actionFiltersSupported
+              stages={[
+                { id: "open", name: "Open" },
+                { id: "done", name: "Done", is_complete: true },
+              ]}
+              initialStageId="open"
+              canEdit={false}
+              groupings={["owner"]}
+              groupingsReported
+              teamButton={null}
+              filesButton={null}
+              shareButton={null}
+              betaViews={null}
+              viewNavigation={null}
+              summaryOpen={false}
+              summaryView={null}
+              searchQuery=""
+              selectedTicketId={null}
+              scrollPaused={false}
+            />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>
+    );
+    const rendered = render(subject());
+    fireEvent.click(await screen.findByRole("button", { name: "Needs you" }));
+    await screen.findByRole("link", { name: /first@example.com first/ });
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    await screen.findByRole("link", { name: /first@example.com later/ });
+    viewer = "second@example.com";
+    rendered.rerender(subject());
+    expect(screen.queryByRole("link", { name: /first@example.com/ })).toBeNull();
+    await screen.findByRole("link", { name: /second@example.com first/ });
+    expect(await screen.findByText("Count unavailable")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /second@example.com later/ })).toBeNull();
+    viewer = "first@example.com";
+    visits += 1;
+    rendered.rerender(subject());
+    await screen.findByText("100+");
+    await screen.findByRole("link", { name: /first@example.com first/ });
+    expect(screen.queryByRole("link", { name: /first@example.com later/ })).toBeNull();
+  });
+
+  // Guards filtering across HTTP paging, count proof and real comment invalidation.
+  it("keeps action filters and truthful totals through the board journey", async () => {
+    let cleared = false;
+    const row = ticket({ title: "Needle decision" });
+    const next = ticket({ id: NEW_TICKET_ID, title: "Needle later decision" });
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      extraSettings: () => ({
+        ticket_filters: true,
+        ticket_filter_groups: ["owner"],
+        ticket_action_filters: { needs: ["you", "input"], mine: true, unknown_counts: true },
+      }),
+      override: (method, path, _body, url) => {
+        if (path === "/v1/me") return [200, { user_id: "owner@example.com" }];
+        const needs = url.searchParams.get("needs");
+        const mine = url.searchParams.get("mine") === "true";
+        const after = url.searchParams.get("after");
+        const count = {
+          count: cleared ? 0 : mine ? null : 1,
+          more: false,
+          complete: !mine || cleared,
+        };
+        const stages = [
+          { id: "open", ...count },
+          { id: "done", count: 0, more: false, complete: true },
+        ];
+        if (path.endsWith("/tickets/summary"))
+          return [
+            200,
+            {
+              stages:
+                url.searchParams.has("q") && !cleared
+                  ? [{ id: "open", count: 100, more: true, complete: false }]
+                  : stages,
+            },
+          ];
+        if (path.endsWith("/tickets/lanes"))
+          return [
+            200,
+            { group: "owner", lanes: [{ value: "owner@example.com" }], next_cursor: null },
+          ];
+        if (path.endsWith("/tickets/counts"))
+          return [200, { group: "owner", lanes: [{ value: "owner@example.com", stages }] }];
+        if (path.endsWith("/tickets/search"))
+          return [
+            200,
+            {
+              data:
+                cleared || !after
+                  ? []
+                  : [
+                      {
+                        ...(after === "scan" ? row : next),
+                        match: { field: "title", snippet: "" },
+                      },
+                    ],
+              next_cursor: cleared ? null : !after ? "scan" : after === "scan" ? "last" : null,
+            },
+          ];
+        if (path.endsWith("/tickets") && method === "GET")
+          return [
+            200,
+            {
+              data:
+                needs && !cleared && (mine || after) && url.searchParams.get("stage_id") === "open"
+                  ? [row]
+                  : [],
+              next_cursor:
+                needs && !mine && !after && !cleared && url.searchParams.get("stage_id") === "open"
+                  ? "scan"
+                  : null,
+            },
+          ];
+        if (path.endsWith("/comments") && method === "POST") {
+          cleared = true;
+          return [200, { ticket: row, comment: { ...events[1], position: 2 } }];
+        }
+        if (path === `${PROJECT}/tickets/${TICKET_ID}`) return [200, row];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: "Needs you" }));
+    let open = await screen.findByRole("region", { name: "Open" });
+    fireEvent.click(await within(open).findByRole("button", { name: "Load more" }));
+    expect(await within(open).findByRole("link", { name: /Needle decision/ })).toBeInTheDocument();
+    expect(within(open).getByRole("heading")).toHaveTextContent("1");
+    fireEvent.click(screen.getByRole("button", { name: "Yours" }));
+    open = await screen.findByRole("region", { name: "Open" });
+    expect(await within(open).findByText("Count unavailable")).toBeInTheDocument();
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const cell = await laneCell("owner@example.com");
+    expect(await within(cell).findByRole("link", { name: /Needle decision/ })).toBeInTheDocument();
+    expect(within(cell).getByText("Count unavailable")).toBeInTheDocument();
+    act(() => useProjectBoardSearchStore.getState().setQuery("needle"));
+    const results = await screen.findByRole("region", { name: "Ticket search results" });
+    expect(await within(results).findByText("100+ matching tickets")).toBeInTheDocument();
+    fireEvent.click(await within(results).findByRole("button", { name: "Search more tickets" }));
+    expect(
+      await within(results).findByRole("link", { name: /Needle decision/ }),
+    ).toBeInTheDocument();
+    fireEvent.click(await within(results).findByRole("button", { name: "Search more tickets" }));
+    expect(
+      await within(results).findByRole("link", { name: /Needle later decision/ }),
+    ).toBeInTheDocument();
+    fireEvent.click(within(results).getByRole("link", { name: /Needle decision/ }));
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
+      target: { value: "Answer the open question" },
+    });
+    fireEvent.click(within(panel).getByRole("button", { name: "Comment" }));
+    expect(await within(results).findByText("0 matching tickets")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(within(results).queryByRole("link", { name: /Needle decision/ })).toBeNull(),
+    );
+    act(() => useProjectBoardSearchStore.getState().setQuery(""));
+    fireEvent.click(await screen.findByRole("button", { name: "Needs input" }));
+    expect(screen.getByRole("button", { name: "Needs you" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByRole("button", { name: "Yours" })).toHaveAttribute("aria-pressed", "true");
+    expect(
+      recorded.some(({ path }) => path.includes("needs=you") && path.includes("after=scan")),
+    ).toBe(true);
+    expect(
+      recorded.some(({ path }) => path.includes("/tickets/counts") && path.includes("mine=true")),
+    ).toBe(true);
+  });
+
   it("groups by the server's owner lanes and filters each cell by its exact owner and stage", async () => {
     let releaseCounts = () => {};
     const countsHeld = new Promise<void>((resolve) => {
@@ -4467,7 +4691,8 @@ describe("Factory board groups", () => {
       renderHome(true);
       await screen.findByRole("link", { name: /Fix the login redirect/ });
       expect(screen.queryByRole("button", { name: "Group tickets into lanes" })).toBeNull();
-      const grouped = /\/tickets\/(lanes|counts)|[?&]owner=/;
+      expect(screen.queryByRole("group", { name: "Filter tickets" })).toBeNull();
+      const grouped = /\/tickets\/(lanes|counts)|[?&](owner|needs|mine)=/;
       expect(recorded.filter(({ path }) => grouped.test(path))).toEqual([]);
     },
   );
