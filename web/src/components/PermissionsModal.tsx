@@ -59,7 +59,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { SHARING_OFF_REASON } from "@/lib/capabilities";
 import { copyText } from "@/lib/clipboard";
 import { updateSession } from "@/lib/sessionsApi";
-import { getOmnigentUserSearch } from "@/lib/host";
+import { getOmnigentUserSearch, type UserSuggestion } from "@/lib/host";
 import { getSessionSharePath, getShareableSessionLink } from "@/lib/shareLink";
 import { workspaceSharingBlocked } from "@/lib/permissionsApi";
 import { useRebasePath } from "@/lib/routing";
@@ -961,10 +961,22 @@ export function AddUserField({ value, onChange, disabled, id = "perm-user" }: Ad
 // Rendering the list as an absolutely-positioned descendant of the dialog keeps
 // it inside the scroll-lock's allow-list (wheel works) and lets us own the
 // combobox a11y roles + keyboard handling directly.
-function AddUserCombobox({ value, onChange, disabled, id }: AddUserFieldProps) {
+function AddUserCombobox(props: AddUserFieldProps) {
+  const results = useUserSearch(props.value);
+  return <UserSuggestionCombobox {...props} {...results} />;
+}
+
+/** Suggests only the people supplied by the caller, without performing a directory search. */
+export function UserSuggestionCombobox({
+  value,
+  onChange,
+  disabled,
+  id,
+  suggestions,
+  isLoading = false,
+}: AddUserFieldProps & { suggestions: UserSuggestion[]; isLoading?: boolean }) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
-  const { suggestions, isLoading } = useUserSearch(value);
   const hasQuery = value.trim().length > 0;
   // `disabled` can flip on while the list is open (the sharing policy resolves
   // after the dialog mounts), so close it rather than leave it clickable.
@@ -1034,7 +1046,7 @@ function AddUserCombobox({ value, onChange, disabled, id }: AddUserFieldProps) {
         aria-expanded={isOpen}
         aria-controls={listId}
         aria-autocomplete="list"
-        aria-activedescendant={activeId}
+        aria-activedescendant={isOpen ? activeId : undefined}
         value={value}
         onChange={(e) => {
           onChange(e.target.value);

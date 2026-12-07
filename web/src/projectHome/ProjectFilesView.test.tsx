@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+// Guards file permissions, previews, mutations and navigation through the HTTP adapters.
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -453,6 +454,51 @@ describe("Factory files", () => {
     expect(screen.queryByLabelText("File comment")).toBeNull();
   });
 
+  // This journey guards normalized destinations and failed retries through the HTTP adapter.
+  it("moves a file, reports failures, and retries without losing the destination", async () => {
+    let stored = { ...file };
+    let fail = true;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    serve(async (path, init) => {
+      if (path !== `${base}/files/file`) return undefined;
+      if (init?.method === "PATCH") {
+        await pending;
+        if (fail) return json({ error: { code: "conflict", message: "Try the move again" } }, 409);
+        stored = { ...stored, folder: JSON.parse(String(init.body)).folder.trim() };
+      }
+      return json(stored);
+    });
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    const move = await screen.findByRole("button", { name: "Move" });
+    expect(move).toBeDisabled();
+    const destination = screen.getByRole("textbox", { name: "Move to folder" });
+    fireEvent.change(destination, { target: { value: " archive " } });
+    fireEvent.click(move);
+    await waitFor(() => expect(move).toBeDisabled());
+    release();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Try the move again");
+    expect(destination).toHaveValue(" archive ");
+    fail = false;
+    fireEvent.click(move);
+    expect(await screen.findByRole("status")).toHaveTextContent("Moved to archive");
+    expect(move).toBeDisabled();
+    fireEvent.change(destination, { target: { value: "" } });
+    fireEvent.click(move);
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Moved to root"));
+    expect(stored.folder).toBe("");
+  });
+
   it("cancels and confirms file deletion, then refreshes retained attachment history", async () => {
     let removed = false;
     let finishDelete!: () => void;
@@ -493,7 +539,10 @@ describe("Factory files", () => {
     show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />);
     fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    expect(confirmation).toHaveTextContent(file.filename);
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete file…" })).toHaveFocus());
     expect(screen.queryByRole("button", { name: "Delete permanently" })).toBeNull();
     expect(
       vi.mocked(authenticatedFetch).mock.calls.some(([, init]) => init?.method === "DELETE"),
@@ -505,6 +554,7 @@ describe("Factory files", () => {
         vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
       ).toHaveLength(1),
     );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     fireEvent.click(await screen.findByRole("button", { name: /Other notes/ }));
     const newerDraft = await screen.findByRole("textbox", { name: "File comment" });
@@ -562,6 +612,7 @@ describe("Factory files", () => {
         vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
       ).toHaveLength(1),
     );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     fireEvent.click(await screen.findByRole("button", { name: /Other notes/ }));
     const newerDraft = await screen.findByRole("textbox", { name: "File comment" });

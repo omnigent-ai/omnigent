@@ -6,10 +6,14 @@ import {
   useQueryClient,
   type InfiniteData,
 } from "@tanstack/react-query";
+import { Trash2Icon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
+  DialogClose,
+  DialogFooter,
+  DialogTrigger,
   DialogDescription,
   DialogHeader,
   DialogTitle,
@@ -144,6 +148,7 @@ function FileBody({
   const canEdit = canEditBoard(level);
   const [folder, setFolder] = useState(file.folder);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [moveResult, setMoveResult] = useState<string | null>(null);
   const [selection, setSelection] = useState<FileSelection | null>(null);
   const selectionTooLong = (selection?.anchor_content?.length ?? 0) > COMMENT_ANCHOR_MAX_CHARS;
   const [body, setBody] = useState("");
@@ -227,15 +232,19 @@ function FileBody({
   }, [comments.data]);
   const change = useMutation({
     mutationFn: async (edit: { kind: "move" } | { kind: "delete" }) => {
-      if (edit.kind === "move") return moveProjectFile(projectId, file.id, folder);
+      if (edit.kind === "move") return moveProjectFile(projectId, file.id, folder.trim());
       await deleteProjectFile(projectId, file.id);
       return null;
     },
+    onMutate: () => setMoveResult(null),
     onSuccess: (result, edit) => {
       if (edit.kind === "delete") {
         onDeleted(file.id);
         client.removeQueries({ queryKey: factoryKeys.file(projectId, file.id) });
-      } else if (result) client.setQueryData(factoryKeys.file(projectId, file.id), result);
+      } else if (result) {
+        client.setQueryData(factoryKeys.file(projectId, file.id), result);
+        setMoveResult(result.folder ? `Moved to ${result.folder}` : "Moved to root");
+      }
       void refreshProjectFileLists(client, projectId);
       if (file.ticket_id)
         void client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, file.ticket_id) });
@@ -418,46 +427,61 @@ function FileBody({
             <Input
               aria-label="Move to folder"
               value={folder}
-              onChange={(event) => setFolder(event.target.value)}
+              onChange={(event) => {
+                setFolder(event.target.value);
+                setMoveResult(null);
+              }}
+              disabled={change.isPending}
               placeholder="Folder path (empty for root)"
               className="max-w-xs"
             />
             <Button
               size="sm"
               variant="outline"
-              disabled={change.isPending}
-              onClick={() => change.mutate({ kind: "move" })}
+              disabled={change.isPending || folder.trim() === file.folder}
+              onClick={() => {
+                if (folder.trim() !== file.folder) change.mutate({ kind: "move" });
+              }}
             >
               Move
             </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={change.isPending}
-              onClick={() => setConfirmDelete(true)}
-            >
-              Delete file…
-            </Button>
-            {confirmDelete && (
-              <>
-                <span className="text-sm">Permanently delete this file?</span>
-                <Button
-                  size="sm"
-                  variant="destructive"
-                  disabled={change.isPending}
-                  onClick={() => change.mutate({ kind: "delete" })}
-                >
-                  Delete permanently
+            <Dialog open={confirmDelete} onOpenChange={setConfirmDelete}>
+              <DialogTrigger asChild>
+                <Button size="sm" variant="destructive" disabled={change.isPending}>
+                  <Trash2Icon /> Delete file…
                 </Button>
-                <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(false)}>
-                  Cancel
-                </Button>
-              </>
-            )}
+              </DialogTrigger>
+              <DialogContent>
+                <DialogHeader>
+                  <DialogTitle>Permanently delete this file?</DialogTitle>
+                  <DialogDescription>
+                    {file.filename} will be permanently deleted. This cannot be undone.
+                  </DialogDescription>
+                </DialogHeader>
+                {change.isError && <FileError error={change.error} />}
+                <DialogFooter>
+                  <DialogClose asChild>
+                    <Button variant="outline">Cancel</Button>
+                  </DialogClose>
+                  <Button
+                    variant="destructive"
+                    disabled={change.isPending}
+                    onClick={() => change.mutate({ kind: "delete" })}
+                  >
+                    Delete permanently
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
           </>
         )}
       </div>
-      {change.isError && <FileError error={change.error} />}
+      {moveResult && (
+        <p role="status" className="text-sm text-muted-foreground">
+          {moveResult}
+        </p>
+      )}
+      {change.isError && !confirmDelete && <FileError error={change.error} />}
       {download.isError && <FileError error={download.error} />}
       {imageError !== null && <FileError error={imageError} />}
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto md:flex-row">

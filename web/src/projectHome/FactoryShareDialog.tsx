@@ -1,7 +1,7 @@
 // Who a Factory project is shared with, and at which level. Only a Manager, the owner
 // included, may see or change it; the server enforces every level and sharing mode.
 
-import { type FormEvent, useId, useState, useSyncExternalStore } from "react";
+import { type FormEvent, useId, useMemo, useState, useSyncExternalStore } from "react";
 import {
   useInfiniteQuery,
   useIsMutating,
@@ -9,7 +9,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { InfoIcon, ShareIcon, Trash2Icon } from "lucide-react";
-import { AddUserField } from "@/components/PermissionsModal";
+import { UserSuggestionCombobox } from "@/components/PermissionsModal";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -27,6 +27,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { useUserSearch } from "@/hooks/useUserSearch";
 import {
   FACTORY_SHARE_LEVELS,
   type FactoryShareLevel,
@@ -143,6 +144,19 @@ export function FactoryShareDialog({
   });
   const listed = shares.data?.pages.flatMap((page) => page.data) ?? [];
   const [newUserId, setNewUserId] = useState("");
+  const userSearch = useUserSearch(newUserId);
+  const suggestions = useMemo(() => {
+    const query = newUserId.trim().toLowerCase();
+    const visibleIds =
+      shares.data?.pages.flatMap((page) => page.data.map((share) => share.user_id)) ?? [];
+    const people = new Map<string, { userId: string; displayName?: string }>(
+      visibleIds
+        .filter((userId) => userId.toLowerCase().includes(query))
+        .map((userId) => [userId, { userId }]),
+    );
+    for (const person of userSearch.suggestions) people.set(person.userId, person);
+    return [...people.values()];
+  }, [shares.data, newUserId, userSearch.suggestions]);
   const [newLevel, setNewLevel] = useState<FactoryShareLevel>("viewer");
   const [error, setError] = useState<string | null>(null);
   // A change that may end the caller's own Manager access waits for them to confirm it.
@@ -265,8 +279,10 @@ export function FactoryShareDialog({
             <label htmlFor={userFieldId} className="text-sm font-medium text-muted-foreground">
               User ID
             </label>
-            <AddUserField
+            <UserSuggestionCombobox
               id={userFieldId}
+              suggestions={suggestions}
+              isLoading={userSearch.isLoading}
               value={newUserId}
               onChange={setNewUserId}
               disabled={busy}
