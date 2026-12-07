@@ -36,8 +36,10 @@ from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.kpi_models import ProjectKpi
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, _refusal
 from omnigent.factory.beta.store import PAGE_MAX, BetaCapError, BetaStoreError, day_of
+from omnigent.factory.external_refs import creation_incarnation
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import project_stages
+from omnigent.factory.ticket_store import TICKET_PAGE_MAX
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -73,7 +75,7 @@ def _history_size(events: list[Any]) -> int:
 
 
 def _new_history_cache() -> WorkspaceScopedCache[
-    tuple[object, str, str, int], tuple[int, list[Any]]
+    tuple[object, str, str, int, str | None], tuple[int, list[Any]]
 ]:
     return WorkspaceScopedCache(
         lambda: TTLCache(
@@ -186,11 +188,24 @@ def _tickets(
             project_id=project,
         )
     )
+    incarnations = {}
+    for start in range(0, len(tickets), TICKET_PAGE_MAX):
+        incarnations.update(
+            runtime.tickets.ticket_incarnations(
+                project, [ticket.id for ticket in tickets[start : start + TICKET_PAGE_MAX]]
+            )
+        )
     histories = {}
     remaining = EVENT_MAX
     for ticket in tickets:
         before = skipped["ticket_events"]
-        key = (runtime.tickets, project, ticket.id, ticket.next_event_position)
+        key = (
+            runtime.tickets,
+            project,
+            ticket.id,
+            ticket.next_event_position,
+            incarnations.get(ticket.id),
+        )
         cached = _ticket_history_cache.get(key)
         events = cached[1] if cached is not None else None
         if events is None:
@@ -335,6 +350,14 @@ def _ticket_series(
     result: dict[str, list[tuple[int, str, float | None]]] = {name: [] for name in TICKET_METRICS}
     for ticket in tickets:
         history = []
+        incarnation = next(
+            (
+                creation_incarnation(event.payload)
+                for event in events[ticket.id]
+                if event.position == 0
+            ),
+            None,
+        )
         for event in events[ticket.id]:
             if event.kind not in {"created", "updated"}:
                 continue
@@ -345,6 +368,13 @@ def _ticket_series(
                     saved.get("v") == 1
                     and saved.get("created_at") == event.created_at
                     and saved.get("kind") == event.kind
+                    and (
+                        incarnation is None
+                        or (
+                            saved.get("incarnation") == incarnation
+                            and saved.get("source_event_id") == event.id
+                        )
+                    )
                 ):
                     stage = _stage(saved)
             if stage is not None:

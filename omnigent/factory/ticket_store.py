@@ -70,7 +70,12 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.entities import Project
-from omnigent.factory.external_refs import EXTERNAL_CREATE_KEY, ExternalRef, ExternalTicketCreate
+from omnigent.factory.external_refs import (
+    EXTERNAL_CREATE_KEY,
+    ExternalRef,
+    ExternalTicketCreate,
+    creation_incarnation,
+)
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.stages import STAGES_MAX
 from omnigent.factory.ticket_kinds import project_kinds
@@ -750,7 +755,7 @@ class SqlAlchemyProjectTicketStore:
         session.add(row)
         payload = dict(draft.payload)
         if external is not None:
-            payload[EXTERNAL_CREATE_KEY] = external.metadata()
+            payload[EXTERNAL_CREATE_KEY] = {**external.metadata(), "incarnation": uuid.uuid4().hex}
         first = _event_row(row, 0, "created", payload, draft.actor, now, self._session_ids)
         if external is not None:
             # The initial import event is reachable by its complete primary key.
@@ -821,7 +826,11 @@ class SqlAlchemyProjectTicketStore:
             or metadata.get("reference") != reference.model_dump()
             or not isinstance(metadata.get("fingerprint"), str)
             or re.fullmatch(r"[0-9a-f]{64}", metadata["fingerprint"]) is None
-            or (external is not None and metadata != external.metadata())
+            or (
+                external is not None
+                and {key: value for key, value in metadata.items() if key != "incarnation"}
+                != external.metadata()
+            )
         ):
             raise ExternalTicketConflict(f"External reference conflicts with ticket {ticket_id}")
         return _ticket(row)
@@ -830,6 +839,50 @@ class SqlAlchemyProjectTicketStore:
         project_id = _require_id(project_id, "project")
         with self._session("lookup_external_ticket") as session:
             return self._external_ticket(session, project_id, reference)
+
+    def ticket_incarnations(self, project_id: str, ticket_ids: Sequence[str]) -> dict[str, str]:
+        """Read a bounded page of imported generations through complete event primary keys."""
+        project_id = _require_id(project_id, "project")
+        if len(ticket_ids) > TICKET_PAGE_MAX:
+            raise TicketStoreError("Too many tickets")
+        ids = [_require_id(ticket, "ticket") for ticket in ticket_ids]
+        if not ids:
+            return {}
+        model = SqlProjectTicketEvent
+        with self._session("read_ticket_incarnations") as session:
+            events = select_envelope_rows(
+                session,
+                select(model).where(
+                    model.workspace_id == current_workspace_id(),
+                    model.project_id == project_id,
+                    tuple_(model.ticket_id, model.id).in_([(ticket, ticket) for ticket in ids]),
+                    model.position == 0,
+                    model.kind == EVENT_KINDS["created"],
+                ),
+                model,
+            )
+            return {
+                event.ticket_id: incarnation
+                for event in events
+                if (incarnation := creation_incarnation(event.payload)) is not None
+            }
+
+    def ticket_for_read_marker(
+        self, project_id: str, ticket_id: str
+    ) -> tuple[Ticket | None, str | None]:
+        """Freeze a ticket and its incarnation together before recording a person's read."""
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None:
+            return None, None
+
+        def read(session: Session) -> tuple[Ticket | None, str | None]:
+            row = get_envelope_row(session, SqlProjectTicket, key, with_for_update=True)
+            if row is None:
+                return None, None
+            event = get_envelope_row(session, SqlProjectTicketEvent, (*key, key[2]))
+            return _ticket(row), creation_incarnation(event.payload) if event is not None else None
+
+        return run_write_transaction(self._session_immediate, "read_ticket_marker_target", read)
 
     def external_reference(self, project_id: str, ticket_id: str) -> dict[str, Any] | None:
         """Read import metadata by primary key; ordinary tickets have no such event."""
@@ -1798,6 +1851,8 @@ class SqlAlchemyProjectTicketStore:
 
         Ordinary state changes are payload-free compare-and-set updates. Handoff
         changes also inspect recipients and require the event's workspace scope.
+        Imported creation events match their incarnation under the row lock so
+        an old delivery cannot settle a replacement ticket's notification.
 
         :raises TicketStoreError: When *state* or *expected* is not in :data:`NOTIFICATION_STATES`.
         """
@@ -1816,6 +1871,22 @@ class SqlAlchemyProjectTicketStore:
             )
 
         def write(session: Session) -> bool:
+            if event.id == event.ticket_id:
+                if (
+                    not isinstance(event, TicketEvent)
+                    or current_workspace_id() != event.workspace_id
+                ):
+                    return False
+                row = get_envelope_row(
+                    session,
+                    SqlProjectTicketEvent,
+                    (event.workspace_id, event.project_id, event.ticket_id, event.id),
+                    with_for_update=True,
+                )
+                if row is None or creation_incarnation(row.payload) != creation_incarnation(
+                    event.payload
+                ):
+                    return False
             statement = (
                 update(SqlProjectTicketEvent)
                 .prefix_with(
@@ -2073,8 +2144,16 @@ class SqlAlchemyProjectTicketStore:
                 (event.workspace_id, event.project_id, event.ticket_id, event.id),
                 with_for_update=True,
             )
-            if row is None or (
-                expected_states is not None and row.notification_state not in expected_states
+            if (
+                row is None
+                or (
+                    event.id == event.ticket_id
+                    and (
+                        not isinstance(event, TicketEvent)
+                        or creation_incarnation(row.payload) != creation_incarnation(event.payload)
+                    )
+                )
+                or (expected_states is not None and row.notification_state not in expected_states)
             ):
                 return False
             if worker_session_ids is not None:

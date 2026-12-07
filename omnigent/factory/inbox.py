@@ -31,27 +31,35 @@ def mark_seen(
     _require_reader(caller)
     if caller.source_session_id is not None:
         raise OmnigentError("Only a person can mark a ticket read", code=ErrorCode.FORBIDDEN)
-    ticket = factory.tickets.get_ticket(caller.project.id, ticket_id)
+    ticket, incarnation = factory.tickets.ticket_for_read_marker(caller.project.id, ticket_id)
     if ticket is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
     seen_to = min(max(position, 0), ticket.next_event_position - 1)
+    marker_key = f"{ticket.id}:{incarnation}" if incarnation is not None else ticket.id
     state = factory.seen.update(
         _reader(caller),
         caller.project.id,
-        lambda state, now: state.mark(ticket.id, seen_to, now),
-        keep=ticket.id,
+        lambda state, now: state.mark(marker_key, seen_to, now),
+        keep=marker_key,
     )
-    return {"ticket_id": ticket.id, "seen_position": state.seen[ticket.id][0]}
+    return {"ticket_id": ticket.id, "seen_position": state.seen[marker_key][0]}
 
 
-def _read_view(ticket: Ticket, state: SeenState) -> dict[str, Any]:
+def _read_view(ticket: Ticket, state: SeenState, incarnation: str | None = None) -> dict[str, Any]:
     last = ticket.next_event_position - 1
-    marker = state.seen.get(ticket.id)
+    marker_key = f"{ticket.id}:{incarnation}" if incarnation is not None else ticket.id
+    marker = state.seen.get(marker_key)
+    # An old board floor cannot mark a same-second replacement import read.
+    read = (
+        marker is not None and marker[0] >= last
+        if incarnation is not None
+        else state.is_read(ticket.id, last, ticket.updated_at)
+    )
     return {
         "ticket_id": ticket.id,
         "last_position": last,
         "seen_position": marker[0] if marker is not None else None,
-        "unread": not state.is_read(ticket.id, last, ticket.updated_at),
+        "unread": not read,
     }
 
 
@@ -75,7 +83,10 @@ def read_state(
     except ValueError as exc:
         raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
     state = factory.seen.get(_reader(caller), caller.project.id)
+    incarnations = factory.tickets.ticket_incarnations(
+        caller.project.id, [ticket.id for ticket in page.items]
+    )
     return {
-        "data": [_read_view(ticket, state) for ticket in page.items],
+        "data": [_read_view(ticket, state, incarnations.get(ticket.id)) for ticket in page.items],
         "next_cursor": page.next_cursor,
     }

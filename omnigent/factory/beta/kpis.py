@@ -177,6 +177,7 @@ def rebuild_stage_moves(
         raise BetaStoreError("Stage rebuild pages must contain between 1 and 20 events")
     if not runtime.beta_open(project):
         return {"written": 0, "next_cursor": None}
+    incarnation = runtime.tickets.ticket_incarnations(project, [ticket_id]).get(ticket_id)
     page = runtime.tickets.list_events(project, ticket_id, after=after, limit=limit)
     written = 0
     for event in page.items:
@@ -190,6 +191,11 @@ def rebuild_stage_moves(
             "kind": event.kind,
             "created_at": event.created_at,
             "previous_stage": event.payload.get("previous_stage"),
+            **(
+                {"incarnation": incarnation, "source_event_id": event.id}
+                if incarnation is not None
+                else {}
+            ),
         }
         doc = runtime.beta.get_doc(project, "stage_moves", key)
         if doc is None:

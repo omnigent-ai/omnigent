@@ -32,9 +32,12 @@ Lookup and single-ticket GET include `external_ref` for imported tickets. Ticket
 lists and creation responses omit it. Inaccessible projects and absent references
 return 404. Creation still requires Editor, even when its result already exists.
 A missing initial import event returns 503 on create or lookup: retry after the
-temporary storage unavailability is resolved. References stay reserved while their
-tickets exist, including completed tickets. Tickets currently have no delete
-action, so in practice references are not released.
+temporary storage unavailability is resolved. If it persists, the ticket's import
+record may be damaged. References stay reserved while their tickets exist,
+including completed tickets. The authorized `POST /v1/projects/<project_id>/tickets:delete-all`
+bulk cleanup releases references when it removes their tickets. Reimporting one
+then creates a fresh ticket with the same deterministic ID and a new incarnation;
+it inherits no old read markers, session links or attachment events.
 
 ## Identity and retry rules
 
@@ -83,6 +86,11 @@ reference array. Ordinary tickets keep their random IDs. The full reference and
 a versioned original-create fingerprint live in the encrypted initial event,
 whose event ID equals the ticket ID. Full-reference comparison rejects hash
 collisions; a matching ID alone never establishes a successful retry.
+
+Each newly created import also stores a random incarnation in that private event
+metadata. Read markers and live history caches distinguish incarnations, so
+same-second deletion and recreation cannot reuse the previous ticket's read state
+or cached activity. This does not change ordinary tickets or their read markers.
 
 Scoped deterministic IDs permit someone with raw database access to test guesses
 about a ticket's source identity. They do not expose the reference through

@@ -2,7 +2,9 @@
 
 import contextlib
 import threading
+import time
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
@@ -13,7 +15,7 @@ import sqlalchemy as sa
 
 from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import ticket_store, tickets
+from omnigent.factory import inbox, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.external_refs import EXTERNAL_CREATE_KEY, ExternalRef
 from omnigent.factory.runtime import FactoryRuntime
@@ -729,8 +731,9 @@ def test_creation_retries_the_whole_transaction(
 def test_external_reference_round_trip_and_lifetime(
     service: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, encrypted: bool
 ) -> None:
-    """Guards encrypted import identity, canonical retries, scoped keys and deletion lifetime."""
+    """Guards same-second reuse against read markers, detached links and stale live history."""
     from omnigent.db import envelope
+    from omnigent.factory.beta import kpi_values, kpis
     from tests.db.test_envelope import _BatchCipher
 
     if encrypted:
@@ -786,12 +789,68 @@ def test_external_reference_round_trip_and_lifetime(
             factory.tickets.lookup_external_ticket(owner.project.id, ExternalRef(**reference))
             is None
         )
-    assert factory.tickets.delete_ticket(owner.project.id, first["id"])
+    monkeypatch.setattr(time, "time", lambda: float(first["created_at"]))
+    tickets.comment_on_ticket(factory, owner, first["id"], text="Old incarnation")
+    factory.tickets.append_event(
+        owner.project.id,
+        first["id"],
+        kind="output",
+        actor=ACTOR,
+        payload={"type": "artifact", "file_id": uuid.uuid4().hex},
+    )
+    factory.tickets.link_session(owner.project.id, first["id"], uuid.uuid4().hex)
+    inbox.mark_seen(factory, owner, first["id"], 2)
+    assert not next(
+        row for row in inbox.read_state(factory, owner)["data"] if row["ticket_id"] == first["id"]
+    )["unread"]
+    old = factory.tickets.get_ticket(owner.project.id, first["id"])
+
+    def legacy_marker(state: Any, now: int) -> None:
+        state.mark(first["id"], 99, now)
+        state.floor = now + 100
+
+    factory.seen.update(ALICE, owner.project.id, legacy_marker)
+    kpi_values._tickets(factory, owner.project.id, Counter(), tickets=[old])
+    kpis.rebuild_stage_moves(factory, owner.project.id, first["id"])
+    while factory.tickets.delete_project_ticket_batch(owner.project.id)["remaining"]:
+        pass
     assert (
         factory.tickets.lookup_external_ticket(owner.project.id, ExternalRef(**REFERENCE)) is None
     )
     recreated = tickets.create_ticket(factory, owner, title="Fresh import", external_ref=REFERENCE)
     assert recreated["id"] == first["id"] and recreated["title"] == "Fresh import"
+    assert not factory.tickets.set_notification_state(
+        stored[0], ticket_store.NOTIFICATION_SKIPPED, expected=ticket_store.NOTIFICATION_PENDING
+    )
+    assert next(
+        row
+        for row in inbox.read_state(factory, owner)["data"]
+        if row["ticket_id"] == recreated["id"]
+    )["unread"]
+    assert factory.tickets.ticket_sessions(owner.project.id, recreated["id"]).items == []
+    assert (
+        factory.tickets.list_events_of_kind(owner.project.id, recreated["id"], "output").items
+        == []
+    )
+    tickets.comment_on_ticket(factory, owner, recreated["id"], text="New incarnation one")
+    tickets.comment_on_ticket(factory, owner, recreated["id"], text="New incarnation two")
+    current = factory.tickets.get_ticket(owner.project.id, recreated["id"])
+    _, histories = kpi_values._tickets(factory, owner.project.id, Counter(), tickets=[current])
+    assert histories[current.id][0].payload["title"] == "Fresh import"
+    kpis.rebuild_stage_moves(factory, owner.project.id, current.id)
+    cached_stage = factory.beta.get_doc(owner.project.id, "stage_moves", f"{current.id}:0")
+    current_incarnation = factory.tickets.ticket_incarnations(owner.project.id, [current.id])[
+        current.id
+    ]
+    assert cached_stage.payload["incarnation"] == current_incarnation
+    inbox.mark_seen(factory, owner, current.id, 1)
+    assert next(
+        row for row in inbox.read_state(factory, owner)["data"] if row["ticket_id"] == current.id
+    )["unread"]
+    inbox.mark_seen(factory, owner, current.id, 2)
+    assert not next(
+        row for row in inbox.read_state(factory, owner)["data"] if row["ticket_id"] == current.id
+    )["unread"]
     ordinary = [
         tickets.create_ticket(factory, owner, title="Ordinary", external_ref=value)
         for value in (None, None)

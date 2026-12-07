@@ -7,6 +7,7 @@ import ipaddress
 import json
 import re
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Self
 
@@ -15,6 +16,19 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from omnigent.db.db_models import current_workspace_id
 
 EXTERNAL_CREATE_KEY = "external_ref_create"
+
+
+def creation_incarnation(payload: Mapping[str, Any]) -> str | None:
+    """An import's generation; legacy imports never share a new random incarnation."""
+    metadata = payload.get(EXTERNAL_CREATE_KEY)
+    if not isinstance(metadata, dict):
+        return None
+    incarnation = metadata.get("incarnation")
+    return (
+        incarnation
+        if isinstance(incarnation, str) and re.fullmatch(r"[0-9a-f]{32}", incarnation)
+        else "legacy"
+    )
 
 
 def _encoded(value: Any) -> bytes:
