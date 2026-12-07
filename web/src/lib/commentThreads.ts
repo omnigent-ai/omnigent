@@ -62,7 +62,26 @@ export function parseCommentThread(code: string): CommentThreadSnapshot | null {
       })
     )
       return null;
-    return { v: 1, comment, replies: value.replies, omitted: value.omitted };
+    return {
+      v: 1,
+      comment: {
+        id: comment.id,
+        path: comment.path,
+        anchor_content: comment.anchor_content,
+        start_index: comment.start_index,
+        end_index: comment.end_index,
+        body: comment.body,
+        created_by: comment.created_by,
+        status: comment.status,
+      },
+      replies: value.replies.map((reply: CommentThreadSnapshot["replies"][number]) => ({
+        author_kind: reply.author_kind,
+        created_by: reply.created_by,
+        created_at: reply.created_at,
+        body: reply.body,
+      })),
+      omitted: value.omitted,
+    };
   } catch {
     return null;
   }

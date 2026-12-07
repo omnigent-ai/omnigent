@@ -749,20 +749,12 @@ export function ChatCodeBlockPre({
     </div>
   );
 
-  if (
-    renderLocalReviewComment &&
-    isValidElement<{ className?: string }>(children) &&
-    children.props.className?.split(/\s+/).includes(`language-${LOCAL_REVIEW_COMMENT_LANGUAGE}`)
-  ) {
+  if (renderLocalReviewComment && language === LOCAL_REVIEW_COMMENT_LANGUAGE) {
     const comment = parseLocalReviewComment(code);
     if (comment) return renderLocalReviewComment(comment);
   }
 
-  if (
-    renderCommentThread &&
-    isValidElement<{ className?: string }>(children) &&
-    children.props.className?.split(/\s+/).includes(`language-${COMMENT_THREAD_LANGUAGE}`)
-  ) {
+  if (renderCommentThread && language === COMMENT_THREAD_LANGUAGE) {
     const thread = parseCommentThread(code);
     if (thread) return renderCommentThread(thread);
   }

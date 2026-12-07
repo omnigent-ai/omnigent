@@ -35,11 +35,10 @@ export function CommentThreadPreview({ thread }: { thread: CommentThreadSnapshot
               {earlier} earlier {earlier === 1 ? "reply" : "replies"}
             </p>
           )}
-          {replies.slice(-3).map((reply) => (
-            <div
-              key={`${reply.created_at}:${reply.author_kind}:${reply.created_by}:${reply.body}`}
-              className="flex gap-2"
-            >
+          {replies.slice(-3).map((reply, index) => (
+            // Snapshot replies have no IDs and never reorder; identical content is valid.
+            // eslint-disable-next-line react/no-array-index-key
+            <div key={Math.max(0, replies.length - 3) + index} className="flex gap-2">
               <span
                 className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[8px] font-semibold uppercase"
                 style={reply.author_kind === "agent" ? undefined : avatarStyle(replyName(reply))}

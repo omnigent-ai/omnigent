@@ -19,7 +19,17 @@ describe("parseCommentThread", () => {
       ],
       omitted: 3,
     });
-    const parsed = parseCommentThread(JSON.stringify(snapshot));
+    const parsed = parseCommentThread(
+      JSON.stringify({
+        ...snapshot,
+        extra: "Non-display metadata",
+        comment: { ...snapshot.comment, instruction: "Hidden comment instruction" },
+        replies: snapshot.replies.map((reply) => ({
+          ...reply,
+          instruction: "Hidden reply instruction",
+        })),
+      }),
+    );
     expect(parsed).toEqual({
       v: 1,
       comment: snapshot.comment,

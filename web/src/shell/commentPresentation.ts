@@ -20,7 +20,9 @@ export function formatCommentTime(createdAt: number, now: Date): string {
 export function ownsReply(reply: Pick<CommentReply, "author_kind" | "created_by">) {
   return (
     reply.author_kind === "user" &&
-    (reply.created_by == null || reply.created_by === getCurrentAuthorId())
+    (reply.created_by === null ||
+      reply.created_by === undefined ||
+      reply.created_by === getCurrentAuthorId())
   );
 }
 

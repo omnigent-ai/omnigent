@@ -556,6 +556,7 @@ describe("UserBubble literal text", () => {
   });
 
   it("renders Address All as thread cards with bounded replies and scoped comment links", () => {
+    const consoleError = vi.spyOn(console, "error");
     const snapshot = commentThreadSnapshot({
       replies: [
         { author_kind: "user", created_by: null, created_at: 1, body: "Older reply" },
@@ -577,6 +578,12 @@ describe("UserBubble literal text", () => {
         path: "docs/你好.md",
         body: "**Unicode** and `code`\n\n```ts\nconst greeting = '你好';\n```",
       },
+      replies: Array.from({ length: 3 }, () => ({
+        author_kind: "user" as const,
+        created_by: null,
+        created_at: 5,
+        body: "Repeated follow-up",
+      })),
     });
     const text = `Please address the following review comments.\n\n${commentThreadFence(snapshot)}\n\n${commentThreadFence(second)}`;
     render(
@@ -606,12 +613,14 @@ describe("UserBubble literal text", () => {
       "You",
       "reader@example.test",
       "Helper",
-      "Agent",
       "My follow-up",
       "Another question",
       "Agent answer",
     ])
       expect(cards[0]).toHaveTextContent(label);
+    expect(within(cards[0]).getByText("Agent", { exact: true })).toBeVisible();
+    expect(within(cards[1]).getAllByText("Repeated follow-up")).toHaveLength(3);
+    expect(consoleError.mock.calls.flat().join(" ")).not.toContain("same key");
     expect(within(cards[0]).getByRole("link", { name: "Open comment" })).toHaveAttribute(
       "href",
       "/c/thread-session?file=src%2Fexample.ts&comment=comment-1",
