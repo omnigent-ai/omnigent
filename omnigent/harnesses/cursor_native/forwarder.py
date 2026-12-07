@@ -392,6 +392,17 @@ def _workspace_hash(workspace: str) -> str:
     return hashlib.md5(workspace.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
+def _persisted_store_for_workspace(store_path: str | None, workspace: str) -> Path | None:
+    """Accept a saved binding only within this workspace's chat directory."""
+    if not store_path:
+        return None
+    store = Path(store_path)
+    workspace_dir = _cursor_chats_root() / _workspace_hash(workspace)
+    if store.name != "store.db" or store.parent.parent != workspace_dir:
+        return None
+    return store if store.is_file() else None
+
+
 def _chat_created_ms(chat_dir: Path) -> int:
     """Return ``meta.json``'s ``createdAtMs`` for *chat_dir* (0 if unreadable)."""
     try:
@@ -408,11 +419,9 @@ def _discover_store(workspace: str, launch_epoch_ms: int) -> Path | None:
     cursor names each workspace's chat dir ``md5(<cwd>)`` and each chat
     ``<chat-id>`` with a ``meta.json`` carrying ``createdAtMs``. The TUI creates
     the dir lazily on the first message, so we pick the newest chat created at or
-    after this session's launch under the exact ``md5(workspace)`` dir. If that
-    dir has nothing (a path-hash mismatch), we fall back to other workspace dirs
-    but bind ONLY when exactly one chat across them qualifies — never guessing
-    among multiple, so a concurrent session or unrelated workspace can't be
-    mirrored by mistake.
+    after this session's launch under the exact ``md5(workspace)`` dir. Other
+    workspace directories are never candidates, even if they contain the only
+    recent chat: creation time does not establish session ownership.
 
     :param workspace: The session's working directory, exactly as passed to the
         cursor TUI.
@@ -426,25 +435,7 @@ def _discover_store(workspace: str, launch_epoch_ms: int) -> Path | None:
     # The reliable case: the workspace is realpath-normalized on both the launch
     # and forwarder sides, so cursor's own ``md5(cwd)`` dir == ``exact_dir``.
     best, _best_created = _scan_hash_dir(exact_dir, floor_ms, None, -1)
-    if best is not None:
-        return best
-    # Fallback ONLY for a path-hash mismatch: scan the other workspace dirs, but
-    # bind only when EXACTLY ONE chat across them qualifies. With two candidates
-    # we can't tell which session owns which (concurrent sessions, or an
-    # unrelated workspace), so we return None and retry rather than risk
-    # mirroring the wrong conversation — silent cross-talk is worse than a brief
-    # delay.
-    if not root.is_dir():
-        return None
-    matches: list[Path] = []
-    for hash_dir in sorted(root.iterdir()):
-        if hash_dir == exact_dir or not hash_dir.is_dir():
-            continue
-        for chat_dir in hash_dir.iterdir():
-            store = chat_dir / "store.db"
-            if store.is_file() and _chat_created_ms(chat_dir) >= floor_ms:
-                matches.append(store)
-    return matches[0] if len(matches) == 1 else None
+    return best
 
 
 def _scan_hash_dir(
@@ -987,8 +978,11 @@ async def forward_cursor_store_to_session(
                     # launch-recency filter would miss a store created before this
                     # launch. For a normal fresh start the persisted path is absent
                     # (bridge state was cleared) and we fall through to discovery.
-                    if persisted.store_path and Path(persisted.store_path).exists():
-                        store_path = Path(persisted.store_path)
+                    persisted_store = _persisted_store_for_workspace(
+                        persisted.store_path, workspace
+                    )
+                    if persisted_store is not None:
+                        store_path = persisted_store
                         last_rowid = persisted.last_rowid
                         _write_state(
                             bridge_dir,
