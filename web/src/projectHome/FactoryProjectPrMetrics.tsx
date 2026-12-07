@@ -142,11 +142,7 @@ export function FactoryProjectPrMetrics({
           {merged.isError && !cursorRefused && (
             <div role="alert" className="text-sm">
               Could not update the PR list. Any entries below are from the previous successful read.
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => void client.resetQueries({ queryKey: mergedKey, exact: true })}
-              >
+              <Button variant="ghost" size="sm" onClick={() => void merged.refetch()}>
                 Retry PR list
               </Button>
             </div>

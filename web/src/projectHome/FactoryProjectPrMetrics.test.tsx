@@ -310,13 +310,13 @@ it.each([
 
 it("retains a successful list on a transient failure and reloads explicitly", async () => {
   let failed = true;
+  let attempts = 0;
   const { client } = setup(
-    (url) =>
-      url.pathname === PR
-        ? failed
-          ? [503, { error: { message: "Retry later" } }]
-          : [200, page([SECOND])]
-        : emptyStats,
+    (url) => {
+      if (url.pathname !== PR) return emptyStats;
+      attempts += 1;
+      return failed ? [503, { error: { message: "Retry later" } }] : [200, page([SECOND])];
+    },
     LEVEL_READ,
     true,
   );
@@ -326,6 +326,14 @@ it("retains a successful list on a transient failure and reloads explicitly", as
   });
   expect(await screen.findByText(/Could not update the PR list/)).toBeInTheDocument();
   expect(screen.getByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Retry PR list" }));
+  expect(screen.getByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+  await waitFor(() => {
+    expect(attempts).toBe(2);
+    expect(client.getQueryState(factoryKeys.mergedPrs(PROJECT))?.fetchStatus).toBe("idle");
+  });
+  expect(screen.getByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+  expect(screen.getByText(/Could not update the PR list/)).toBeInTheDocument();
   failed = false;
   fireEvent.click(screen.getByRole("button", { name: "Retry PR list" }));
   expect(await screen.findByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
