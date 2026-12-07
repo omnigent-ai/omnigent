@@ -788,7 +788,7 @@ export function ApprovalCard({
               : "This request stays pending until Kiro confirms your decision."}
           </span>
           {formattedPreview && (
-            <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
+            <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
               {formattedPreview}
             </pre>
           )}
@@ -1086,7 +1086,7 @@ export function ApprovalCard({
               </span>
             )}
             {formattedPreview && (
-              <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
+              <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
                 {formattedPreview}
               </pre>
             )}

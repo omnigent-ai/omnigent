@@ -364,7 +364,8 @@ export function useResizablePanel(
       "aria-label": bounds?.label ?? "Resize panel",
       "aria-valuemin": bounds ? Math.round(minimum) : undefined,
       "aria-valuemax": bounds ? Math.round(maximum) : undefined,
-      "aria-valuenow": bounds ? Math.round(resolvedWidth) : undefined,
+      // The current width is always known, even before the bounds are measured.
+      "aria-valuenow": Math.round(resolvedWidth),
       tabIndex: 0,
     },
     /** Whether the resize handle should be visible (desktop only). */

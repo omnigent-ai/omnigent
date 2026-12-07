@@ -138,7 +138,7 @@ export interface SpaceBridge {
   /** Tells a frame that subscribed which sessions wait for the viewer's answer, when that changed. */
   setPendingInput: (items: SpacePendingInputItem[]) => void;
   /** Tells the frame that the answer UI `token` names closed. */
-  pendingInputClosed: (token: string, answered: boolean) => void;
+  pendingInputClosed: (token: string, answered: boolean, returnFocus?: boolean) => void;
   /** Tells the frame the app's look changed, when it did. */
   setTheme: (theme: SpaceTheme) => void;
 }
@@ -1141,7 +1141,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         theme,
       });
     },
-    pendingInputClosed: (token, answered) => {
+    pendingInputClosed: (token, answered, returnFocus) => {
       if (closed) return;
       port.postMessage({
         v: SPACE_PROTOCOL_VERSION,
@@ -1149,6 +1149,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         event: "sessions.pendingInputClosed",
         token,
         answered,
+        ...(returnFocus ? { returnFocus: true } : {}),
       });
     },
   };

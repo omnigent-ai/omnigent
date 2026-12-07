@@ -397,3 +397,47 @@ def test_space_card_follows_a_question_asked_again_within_one_tick(
     verdict = _answered(again, again_sink)["hookSpecificOutput"]["decision"]
     assert verdict["behavior"] == "allow", verdict
     assert verdict["updatedInput"]["answers"] == {_FLAG_QUESTION: "CSV"}, verdict
+
+
+@pytest.mark.timeout(300)
+def test_answer_sheet_returns_focus_to_its_card(page: Page, spaces_server: str) -> None:
+    """Escape closes the answer sheet without answering and puts focus back on its Answer button;
+    answering it hands focus to the space frame, since the button leaves with the question."""
+    base = spaces_server
+    question_id = _session(base)
+    space_id = _create_where_was_i(page, base)
+    _seed_scan(base, space_id, question_id, _session(base))
+    page.goto(f"{base}/space/{space_id}")
+    frame = page.frame_locator("iframe[sandbox]").frame_locator("iframe[sandbox]")
+    expect(frame.get_by_text(_QUESTION_TITLE).first).to_be_visible(timeout=_UI_MS)
+    frame.get_by_role("button", name="Show live status").click()
+    page.get_by_role("button", name="Allow", exact=True).click()
+    expect(frame.get_by_role("button", name="Live status on")).to_be_visible(timeout=_UI_MS)
+
+    question, question_sink = _park(base, question_id, _question(_FORMAT_QUESTION, "call_focus_1"))
+    answer = _card(frame, _QUESTION_TITLE).get_by_role("button", name="Answer")
+    expect(answer).to_be_visible(timeout=_UI_MS)
+    answer.click()
+    popover = page.locator(_POPOVER)
+    expect(popover).to_be_visible(timeout=_UI_MS)
+
+    page.keyboard.press("Escape")
+    expect(popover).to_be_hidden(timeout=10_000)
+    expect(answer).to_be_focused(timeout=10_000)
+    # Escape is not an answer: the question still waits.
+    assert _pending(base, question_id), "Escape should not answer the question"
+
+    # The space opens at most one answer sheet a second, so the second open waits out that interval.
+    page.wait_for_timeout(1_100)
+    answer.click()
+    expect(popover).to_be_visible(timeout=_UI_MS)
+    form = popover.locator(_FORM)
+    expect(form.get_by_text(_FORMAT_QUESTION)).to_be_visible(timeout=_UI_MS)
+    _when_armed(popover)
+    form.get_by_role("radio", name="Parquet").check()
+    _when_armed(popover)
+    form.locator(_SUBMIT).click()
+    verdict = _answered(question, question_sink)["hookSpecificOutput"]["decision"]
+    assert verdict["behavior"] == "allow", verdict
+    expect(popover).to_be_hidden(timeout=10_000)
+    expect(page.locator("iframe[sandbox]").first).to_be_focused(timeout=10_000)

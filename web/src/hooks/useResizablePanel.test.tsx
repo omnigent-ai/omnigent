@@ -248,3 +248,12 @@ describe("useResizablePanel persistence", () => {
     restored.unmount();
   });
 });
+
+describe("useResizablePanel separator", () => {
+  it("reports its current width as the separator value before its bounds are measured", () => {
+    const { result } = renderHook(() => useResizablePanel(true, 50, 200, "pushPanelWidthPx"));
+
+    expect(result.current.handleProps["aria-valuenow"]).toBe(result.current.panelWidth);
+    expect(result.current.handleProps["aria-valuenow"]).toEqual(expect.any(Number));
+  });
+});

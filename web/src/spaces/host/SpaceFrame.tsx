@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type MutableRefObject,
   type RefObject,
 } from "react";
 
@@ -781,18 +782,25 @@ export function SpaceFrame({
 
   const [shownPendingInput, setShownPendingInput] = useState<ShownPendingInput | null>(null);
   const shownPendingInputRef = useRef<ShownPendingInput | null>(null);
-  const closePendingInput = useCallback(() => {
-    const shown = shownPendingInputRef.current;
-    if (!shown) return;
-    shownPendingInputRef.current = null;
-    setShownPendingInput(null);
-    // Answered only once the server's count says so: a failed answer still waits, and a session
-    // no longer loaded may still wait.
-    bridgeRef.current?.pendingInputClosed(
-      shown.token,
-      sessionState(shown.sessionId, { confirmed: true }) === "answered",
-    );
-  }, [sessionState]);
+  // Whether keyboard focus is inside the answer UI, kept current by the popover.
+  const pendingInputFocusWithinRef = useRef(false);
+  // `returnFocus` asks the space to focus the element that opened the answer UI again.
+  const closePendingInput = useCallback(
+    (returnFocus = false) => {
+      const shown = shownPendingInputRef.current;
+      if (!shown) return;
+      shownPendingInputRef.current = null;
+      setShownPendingInput(null);
+      // Answered only once the server's count says so: a failed answer still waits, and a session
+      // no longer loaded may still wait.
+      bridgeRef.current?.pendingInputClosed(
+        shown.token,
+        sessionState(shown.sessionId, { confirmed: true }) === "answered",
+        returnFocus,
+      );
+    },
+    [sessionState],
+  );
 
   const showPendingInput = useCallback(
     async (request: SpacePendingInputShowRequest, signal: AbortSignal) => {
@@ -835,7 +843,9 @@ export function SpaceFrame({
     shownPendingInput !== null &&
     sessionState(shownPendingInput.sessionId, { confirmed: true }) === "waiting";
   useEffect(() => {
-    if (shownPendingInput !== null && !shownSessionWaits) closePendingInput();
+    if (shownPendingInput !== null && !shownSessionWaits) {
+      closePendingInput(pendingInputFocusWithinRef.current);
+    }
   }, [closePendingInput, shownPendingInput, shownSessionWaits]);
 
   // The open card follows the server's counts, so an answer in flight keeps its card until confirmed.
@@ -1113,6 +1123,7 @@ export function SpaceFrame({
           failed={pendingApprovals.failed}
           snapshotVersionKey={snapshotVersionKey}
           areaRef={frameHostRef}
+          focusWithinRef={pendingInputFocusWithinRef}
           onClose={closePendingInput}
         />
       )}
@@ -1250,6 +1261,7 @@ function ShownPendingInputPopover({
   failed,
   snapshotVersionKey,
   areaRef,
+  focusWithinRef,
   onClose,
 }: {
   shown: ShownPendingInput;
@@ -1260,7 +1272,8 @@ function ShownPendingInputPopover({
   failed: readonly string[];
   snapshotVersionKey: string;
   areaRef: RefObject<HTMLElement | null>;
-  onClose: () => void;
+  focusWithinRef: MutableRefObject<boolean>;
+  onClose: (returnFocus: boolean) => void;
 }) {
   // A child session is titled by the row that mirrors its prompts.
   const row =
@@ -1275,6 +1288,7 @@ function ShownPendingInputPopover({
       snapshotVersionKey={snapshotVersionKey}
       anchor={shown.rect}
       areaRef={areaRef}
+      focusWithinRef={focusWithinRef}
       onClose={onClose}
     />
   );

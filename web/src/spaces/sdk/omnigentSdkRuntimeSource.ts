@@ -194,7 +194,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       return;
     }
     if (data.kind === 'event' && data.event === 'sessions.pendingInputClosed' && typeof data.token === 'string') {
-      settlePendingInputShown(data.token, data.answered === true);
+      settlePendingInputShown(data.token, data.answered === true, data.returnFocus === true);
       return;
     }
     if (data.kind !== 'response' || typeof data.id !== 'string') {
@@ -1182,13 +1182,30 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       if (index !== -1) pendingInputListeners.splice(index, 1);
     };
   }
-  // The answer UI Omnigent opened for showPendingInput, by token, until it closes.
+  // The answer UI Omnigent opened for showPendingInput, by token, until it closes. Its trigger is the
+  // element that had focus when it was asked for; it takes focus back when the host asks.
   var pendingInputShown = new Map();
-  function settlePendingInputShown(token, answered) {
-    var resolve = pendingInputShown.get(token);
-    if (!resolve) return;
+  function settlePendingInputShown(token, answered, returnFocus) {
+    var shown = pendingInputShown.get(token);
+    if (!shown) return;
     pendingInputShown.delete(token);
-    resolve(Object.freeze({ answered: answered }));
+    shown.resolve(Object.freeze({ answered: answered }));
+    if (returnFocus) {
+      // The space re-renders the control when its answer resolves; focus once that has settled.
+      setTimeout(function () {
+        var target = focusReturnTarget(shown);
+        if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+      }, 100);
+    }
+  }
+  // The space can re-render the control that opened the answer UI, so its old node may be gone; the
+  // interactive element now at the same spot is the control the viewer used.
+  function focusReturnTarget(shown) {
+    if (shown.trigger && shown.trigger.isConnected) return shown.trigger;
+    var rect = shown.rect;
+    if (!rect || typeof document.elementFromPoint !== 'function') return null;
+    var at = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    return at && at.closest ? at.closest('button, a[href], input, select, textarea, [tabindex]') : null;
   }
   function showPendingInput(sessionId, options) {
     options = options || {};
@@ -1196,12 +1213,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (!anchor || typeof anchor.getBoundingClientRect !== 'function') {
       return rejected('INVALID_ARGUMENT', 'showPendingInput needs an anchor element');
     }
-    return call('sessions.v1.showPendingInput', { sessionId: sessionId, rect: rectOf(anchor) }, options).then(function (result) {
+    var trigger = document.activeElement;
+    var rect = rectOf(anchor);
+    return call('sessions.v1.showPendingInput', { sessionId: sessionId, rect: rect }, options).then(function (result) {
       var token = result && result.token;
       if (typeof token !== 'string') {
         throw new OmnigentError('INTERNAL', 'The host answered without a token', false);
       }
-      return new Promise(function (resolve) { pendingInputShown.set(token, resolve); });
+      return new Promise(function (resolve) { pendingInputShown.set(token, { resolve: resolve, trigger: trigger, rect: rect }); });
     });
   }
 
@@ -1211,7 +1230,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     disposed = true;
     Array.from(pendingInputShown.keys()).forEach(function (token) {
-      settlePendingInputShown(token, false);
+      settlePendingInputShown(token, false, false);
     });
     pendingInputListeners = [];
     Array.from(watches).forEach(function (watch) {

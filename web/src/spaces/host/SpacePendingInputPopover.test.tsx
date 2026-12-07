@@ -74,6 +74,35 @@ function Harness({
   );
 }
 
+/** The space's area stays mounted while the popover opens and closes inside it. */
+function ToggledPopover({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: (returnFocus: boolean) => void;
+}) {
+  const areaRef = useRef<HTMLDivElement>(null);
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return (
+    <QueryClientProvider client={queryClient}>
+      <div ref={areaRef}>
+        <iframe data-testid="space-frame" title="space" sandbox="allow-scripts" />
+        {open && (
+          <SpacePendingInputPopover
+            title="Deploy check"
+            items={items(conversation(), ["eli_1", "Deploy to staging?"])}
+            snapshotVersionKey="1"
+            anchor={{ x: 10, y: 10, width: 40, height: 20 }}
+            areaRef={areaRef}
+            onClose={onClose}
+          />
+        )}
+      </div>
+    </QueryClientProvider>
+  );
+}
+
 function AnsweredIds() {
   const { answeredElicitationIds } = useLocalElicitationResolutions();
   return <output data-testid="answered">{[...answeredElicitationIds].join(",")}</output>;
@@ -332,6 +361,45 @@ describe("SpacePendingInputPopover", () => {
     fireEvent.pointerDown(document.body);
 
     expect(onClose).toHaveBeenCalledTimes(3);
+  });
+
+  it("asks for focus back on Escape and Close, but not after a click outside", () => {
+    const { onClose } = renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.pointerDown(document.body);
+
+    expect(onClose.mock.calls).toEqual([[true], [true], [false]]);
+  });
+
+  it("hands focus to the space's frame when an answer removes it while focus is inside it", () => {
+    const onClose = vi.fn();
+    const { rerender } = render(<ToggledPopover open onClose={onClose} />);
+    const frame = screen.getByTestId("space-frame") as HTMLIFrameElement;
+    const focusSpy = vi.spyOn(frame, "focus");
+
+    // The popover takes focus on mount; removing it (as an answer does) must not strand that focus.
+    rerender(<ToggledPopover open={false} onClose={onClose} />);
+
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves focus where a click outside put it when the popover is removed", () => {
+    const onClose = vi.fn();
+    const { rerender } = render(<ToggledPopover open onClose={onClose} />);
+    const frame = screen.getByTestId("space-frame") as HTMLIFrameElement;
+    const focusSpy = vi.spyOn(frame, "focus");
+    const elsewhere = document.createElement("input");
+    document.body.append(elsewhere);
+    act(() => elsewhere.focus());
+
+    // The viewer clicked elsewhere, which closes the popover and leaves focus on that element.
+    rerender(<ToggledPopover open={false} onClose={onClose} />);
+
+    expect(focusSpy).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(elsewhere);
+    elsewhere.remove();
   });
 
   it("says so when the session's prompts couldn't be loaded, instead of loading forever", () => {

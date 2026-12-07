@@ -352,7 +352,8 @@ export interface SpacePendingInputEventMessage {
 
 /**
  * The answer UI that `sessions.v1.showPendingInput` opened (named by its `token`) closed;
- * `answered` says whether the session no longer waits for the viewer.
+ * `answered` says whether the session no longer waits for the viewer. `returnFocus` (sent only when
+ * true) says the viewer's focus was in the answer UI, so the element that opened it takes focus back.
  */
 export interface SpacePendingInputClosedMessage {
   v: typeof SPACE_PROTOCOL_VERSION;
@@ -360,6 +361,7 @@ export interface SpacePendingInputClosedMessage {
   event: "sessions.pendingInputClosed";
   token: string;
   answered: boolean;
+  returnFocus?: boolean;
 }
 
 export type SpaceFrameMessage = SpaceRequestMessage | SpaceCancelMessage;

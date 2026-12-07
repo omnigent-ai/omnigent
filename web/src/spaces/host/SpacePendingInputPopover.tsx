@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type MutableRefObject,
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
@@ -44,6 +45,7 @@ export function SpacePendingInputPopover({
   snapshotVersionKey,
   anchor,
   areaRef,
+  focusWithinRef,
   onClose,
 }: {
   /** The session's name, as the sidebar shows it. */
@@ -58,8 +60,16 @@ export function SpacePendingInputPopover({
   anchor: SpaceSelectionRect;
   /** The space's area, which the popover stays inside. */
   areaRef: RefObject<HTMLElement | null>;
-  onClose: () => void;
+  /**
+   * Whether keyboard focus is inside the popover. Kept current here so the owner can ask the space
+   * to take focus back when an answer closes the popover.
+   */
+  focusWithinRef?: MutableRefObject<boolean>;
+  /** Closes the popover; `returnFocus` says whether focus should go back to the space's element. */
+  onClose: (returnFocus: boolean) => void;
 }) {
+  const localFocusWithinRef = useRef(false);
+  const holdsFocusRef = focusWithinRef ?? localFocusWithinRef;
   const isMobile = useIsMobileViewport();
   const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
   const frameRef = useRef<HTMLDivElement>(null);
@@ -90,12 +100,14 @@ export function SpacePendingInputPopover({
       const clicked = event.target;
       if (clicked instanceof Node && frameRef.current?.contains(clicked)) return;
       if (clicked instanceof Element && clicked.closest(CARD_LAYERS)) return;
-      onCloseRef.current();
+      // A click elsewhere keeps focus where the viewer put it.
+      holdsFocusRef.current = false;
+      onCloseRef.current(false);
     };
     const closeOnFrameFocus = () => {
       // The window blurs when focus moves into the space's frame.
       window.setTimeout(() => {
-        if (document.activeElement?.tagName === "IFRAME") onCloseRef.current();
+        if (document.activeElement?.tagName === "IFRAME") onCloseRef.current(false);
       }, 0);
     };
     document.addEventListener("pointerdown", closeOutside, true);
@@ -104,7 +116,17 @@ export function SpacePendingInputPopover({
       document.removeEventListener("pointerdown", closeOutside, true);
       window.removeEventListener("blur", closeOnFrameFocus);
     };
-  }, []);
+  }, [holdsFocusRef]);
+
+  // Focus inside the popover is lost when it unmounts (an answer removes it too). Hand it to the
+  // space's frame, which then returns focus to the element that opened the popover.
+  useEffect(
+    () => () => {
+      if (holdsFocusRef.current)
+        areaRef.current?.querySelector("iframe")?.focus({ preventScroll: true });
+    },
+    [areaRef, holdsFocusRef],
+  );
 
   // It takes focus, so Escape closes it from wherever the click that opened it left focus.
   useEffect(() => {
@@ -155,7 +177,7 @@ export function SpacePendingInputPopover({
   // A click outside keeps focus where the viewer put it.
   const closeToSpace = () => {
     areaRef.current?.querySelector("iframe")?.focus({ preventScroll: true });
-    onCloseRef.current();
+    onCloseRef.current(true);
   };
   const placement = isMobile ? "sheet" : `${position.left},${position.top}`;
   useLayoutEffect(rearm, [placement, rearm]);
@@ -196,6 +218,15 @@ export function SpacePendingInputPopover({
       ref={frameRef}
       role="dialog"
       tabIndex={-1}
+      onFocus={() => {
+        holdsFocusRef.current = true;
+      }}
+      onBlur={(event) => {
+        // Focus moving to an element outside the popover (not a blur to nothing) releases it.
+        const next = event.relatedTarget;
+        if (next instanceof Node && !frameRef.current?.contains(next))
+          holdsFocusRef.current = false;
+      }}
       // The shell's Cmd/Ctrl+Enter would answer the open chat's prompt while this is open.
       {...{ [OWNS_COMMAND_ENTER_ATTRIBUTE]: "" }}
       aria-label={`Answer ${title}`}
