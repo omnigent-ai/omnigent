@@ -19,6 +19,7 @@ import {
   type TicketPullRequestRead,
 } from "@/lib/factoryApi";
 import { resolveIdentity } from "@/lib/identity";
+import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { FactoryOptInField } from "./FactoryOptInField";
 import { FactoryShareButton } from "./FactoryShareDialog";
@@ -128,6 +129,8 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     seen: -1,
     refuseEdit: false,
     editGate: null as Promise<void> | null,
+    commentGate: null as Promise<void> | null,
+    refuseComment: false,
     requests: [] as string[],
   };
   const settings = () => ({
@@ -228,6 +231,8 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
       );
     }
     if (path === `${TICKET}/comments` && method === "POST") {
+      if (state.commentGate) await state.commentGate;
+      if (state.refuseComment) return json({ detail: "Comment unavailable" }, 503);
       const entry = comment(state.events.length, body.text);
       state.events.push(entry);
       state.ticket.last_position = entry.position;
@@ -381,6 +386,7 @@ afterEach(() => {
   cleanup();
   clients.splice(0).forEach((client) => client.clear());
   clearFactoryDraftsForTests();
+  localStorage.removeItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY);
   vi.unstubAllGlobals();
   expect(unhandled).toEqual([]);
 });
@@ -448,7 +454,7 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   await screen.findByRole("option", { name: "Engineer" });
   fireEvent.keyDown(box, { key: "Enter" });
   expect(box).toHaveValue("Ask @Engineer ");
-  fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+  fireEvent.keyDown(box, { key: "Enter" });
   expect(await screen.findByText("Ask @Engineer", { selector: "p" })).toBeVisible();
   expect(box).toHaveValue("");
 
@@ -467,6 +473,76 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   expect(await screen.findByRole("heading", { name: "Fix the redirect loop" })).toBeVisible();
   expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("");
 });
+
+it.each([
+  { submitWithModEnter: false, mobile: false },
+  { submitWithModEnter: true, mobile: false },
+  { submitWithModEnter: false, mobile: true },
+  { submitWithModEnter: true, mobile: true },
+])(
+  "sends ticket comments with the composer preference ($submitWithModEnter, mobile=$mobile)",
+  async ({ submitWithModEnter, mobile }) => {
+    // The real textarea, mention menu and mutation guard must agree on who handles Enter.
+    localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, String(submitWithModEnter));
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: mobile && query.startsWith("(max-width:"),
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    const server = serve();
+    await resolveIdentity();
+    mount(<TicketView />);
+    const box = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Comment" });
+    const sendKey = { key: "Enter", ctrlKey: submitWithModEnter };
+    fireEvent.keyDown(box, sendKey);
+    expect(server.ticket.comment_count).toBe(0);
+    fireEvent.change(box, { target: { value: "x".repeat(2000) } });
+    fireEvent.keyDown(box, { key: "Enter", altKey: true });
+    expect(box.value).toHaveLength(2000);
+    box.setSelectionRange(1999, 2000);
+    fireEvent.keyDown(box, { key: "Enter", altKey: true });
+    expect(box.value).toBe("x".repeat(1999) + "\n");
+    fireEvent.change(box, { target: { value: "Ask @eng" } });
+    await screen.findByRole("option", { name: "Engineer" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box).toHaveValue("Ask @Engineer ");
+    if (!submitWithModEnter && !mobile) {
+      for (const modifiers of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+        expect(fireEvent.keyDown(box, { ...sendKey, ...modifiers })).toBe(true);
+      }
+    }
+    expect(fireEvent.keyDown(box, { ...sendKey, repeat: true })).toBe(mobile);
+    if (submitWithModEnter || mobile) expect(fireEvent.keyDown(box, { key: "Enter" })).toBe(true);
+    if (mobile) expect(fireEvent.keyDown(box, { key: "Enter", ctrlKey: true })).toBe(true);
+    fireEvent.keyDown(box, { key: "Enter", altKey: true });
+    expect(box).toHaveValue("Ask @Engineer \n");
+    expect(server.ticket.comment_count).toBe(0);
+
+    let release!: () => void;
+    server.commentGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (mobile) fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    else fireEvent.keyDown(box, sendKey);
+    await screen.findByRole("button", { name: "Posting…" });
+    fireEvent.change(box, { target: { value: "Next draft" } });
+    fireEvent.keyDown(box, sendKey);
+    expect(server.requests.filter((request) => request === `POST ${TICKET}/comments`)).toHaveLength(
+      1,
+    );
+    await act(async () => release());
+    expect(await screen.findByText("Ask @Engineer", { selector: "p" })).toBeVisible();
+    expect(box).toHaveValue("Next draft");
+    expect(server.ticket.comment_count).toBe(1);
+
+    server.commentGate = null;
+    server.refuseComment = true;
+    if (mobile) fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    else fireEvent.keyDown(box, sendKey);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Comment unavailable");
+    expect(box).toHaveValue("Next draft");
+  },
+);
 
 it("reads activity, loads earlier history and follows an output link", async () => {
   // Paging through rendered Markdown and outputs exercises the real activity/query composition.
