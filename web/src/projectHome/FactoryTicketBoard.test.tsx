@@ -1009,14 +1009,14 @@ describe("Factory project KPI definitions", () => {
       owned: true,
       level: LEVEL_MANAGE,
       betaAvailable: true,
-      override: (method, path, body) => {
+      override: (method, path, body, url) => {
         if (path === `${kpisPath}/values`)
           return [
             200,
             {
               revision,
               first_day: 20000,
-              last_day: 20006,
+              last_day: 20000 + Number(url.searchParams.get("days")) - 1,
               approximate: false,
               approximation_reasons: [],
               partial: false,
@@ -1066,6 +1066,13 @@ describe("Factory project KPI definitions", () => {
       },
     });
     const client = renderHome(true, "/projects/Payments?tab=summary");
+    fireEvent.change(await screen.findByLabelText("Window"), { target: { value: "30" } });
+    await screen.findByRole("region", { name: initial.name });
+    const boardLink = screen.getByRole("link", { name: "Board" });
+    const valuesReads = () =>
+      recorded.filter(
+        ({ method, path }) => method === "GET" && path.startsWith(`${kpisPath}/values`),
+      );
     fireEvent.click(await screen.findByRole("button", { name: "KPI definitions" }));
     fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
     expect(screen.getByRole("combobox", { name: "KPI 1 metric" })).toHaveTextContent(
@@ -1080,17 +1087,20 @@ describe("Factory project KPI definitions", () => {
         kpis: [{ ...measured, name: "A newer definition" }],
       }),
     );
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    fireEvent.click(boardLink);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    fireEvent.click(screen.getByRole("link", { name: "Board" }));
     expect(screen.queryByRole("button", { name: "KPI definitions" })).toBeNull();
     fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
     fireEvent.click(screen.getByRole("button", { name: "KPI definitions" }));
     expect(await screen.findByRole("textbox", { name: "KPI 1 name" })).toHaveValue(
       "My unsaved target",
     );
     fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("KPI revision changed");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "KPI definitions could not be saved",
+    );
     expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My unsaved target");
     refuseReload = true;
     fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
@@ -1100,11 +1110,13 @@ describe("Factory project KPI definitions", () => {
     expect(
       screen
         .getAllByRole("alert")
-        .some((alert) => alert.textContent?.includes("KPI revision changed")),
+        .some((alert) => alert.textContent?.includes("KPI definitions could not be saved")),
     ).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
     await waitFor(() => expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(2));
-    expect(await screen.findByRole("alert")).toHaveTextContent("KPI revision changed");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "KPI definitions could not be saved",
+    );
     expect(screen.queryByText("Reload temporarily unavailable")).toBeNull();
     expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My unsaved target");
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
@@ -1117,6 +1129,7 @@ describe("Factory project KPI definitions", () => {
     expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(2);
     refuseReload = false;
     deferReload = true;
+    const beforeReload = valuesReads().length;
     fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
     await waitFor(() => expect(finishReload).toBeTypeOf("function"));
     expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
@@ -1127,7 +1140,11 @@ describe("Factory project KPI definitions", () => {
       finishReload([200, { revision, kpis }]);
     });
     await screen.findByRole("heading", { name: "A newer definition" });
+    await waitFor(() => expect(valuesReads()).toHaveLength(beforeReload + 1));
+    expect(valuesReads().at(-1)?.path).toBe(`${kpisPath}/values?days=30`);
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    expect(await screen.findByRole("region", { name: "A newer definition" })).toBeInTheDocument();
     deferReload = false;
     deferRead = true;
     await client.invalidateQueries({ queryKey: factoryKeys.kpis(PROJECT_ID), refetchType: "none" });
@@ -1140,6 +1157,7 @@ describe("Factory project KPI definitions", () => {
     fireEvent.change(screen.getByRole("spinbutton", { name: "KPI 1 target" }), {
       target: { value: "0" },
     });
+    const beforeSave = valuesReads().length;
     fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
     await waitFor(() => expect(finishSave).toBeTypeOf("function"));
     expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
@@ -1152,6 +1170,8 @@ describe("Factory project KPI definitions", () => {
       finishSave([200, { revision, kpis }]);
     });
     await screen.findByText("Target: At least 0 count");
+    await waitFor(() => expect(valuesReads()).toHaveLength(beforeSave + 1));
+    expect(valuesReads().at(-1)?.path).toBe(`${kpisPath}/values?days=30`);
     await act(async () => {
       finishRead([200, { revision: 2, kpis: [{ ...measured, name: "A newer definition" }] }]);
     });
@@ -1168,6 +1188,7 @@ describe("Factory project KPI definitions", () => {
       { base_revision: 2, kpis: [{ ...measured, name: "My next draft", target: 0 }] },
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
     expect(await screen.findByRole("region", { name: "My next draft" })).toHaveTextContent(
       "Target: At least 0",
     );
@@ -1177,7 +1198,9 @@ describe("Factory project KPI definitions", () => {
     kpis = [{ ...measured, name: "Changed by another Editor" }];
     fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
     fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("KPI revision changed");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "KPI definitions could not be saved",
+    );
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await screen.findByRole("heading", { name: "Changed by another Editor" });
     fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
@@ -1279,6 +1302,8 @@ describe("Factory project KPI definitions", () => {
     [409, "refused", "retry"],
     [409, "kpi_definitions_unreadable", "reload"],
     [409, "kpi_definitions_unreadable", "cancel"],
+    [409, "conflict", "reload"],
+    [409, "conflict", "cancel"],
     [422, "refused", "retry"],
     [503, "kpi_definitions_unreadable", "keep"],
   ] as const)(
@@ -1287,13 +1312,15 @@ describe("Factory project KPI definitions", () => {
       const message =
         code === "kpi_definitions_unreadable"
           ? "Saved KPI definitions cannot be read; restore via PUT /kpis with base_revision"
-          : status === 400
-            ? "KPI stored payload is at most 16,383 bytes; shorten the definitions before saving"
-            : status === 409
-              ? "KPI document cap reached"
-              : status === 422
-                ? "Value error, KPI names must be unique"
-                : "Cannot save these definitions";
+          : code === "conflict"
+            ? "The current KPI definitions cannot be read; set replace_unreadable=true with base_revision equal to the current revision to replace them"
+            : status === 400
+              ? "KPI stored payload is at most 16,383 bytes; shorten the definitions before saving"
+              : status === 409
+                ? "KPI document cap reached"
+                : status === 422
+                  ? "Value error, KPI names must be unique"
+                  : "Cannot save these definitions";
       let refused = true;
       let headUnreadable = false;
       const definitions =
@@ -1308,16 +1335,19 @@ describe("Factory project KPI definitions", () => {
             return [
               200,
               headUnreadable
-                ? {
-                    revision: null,
-                    kpis: [],
-                    readable: false,
-                    unreadable_reason: "unsupported_head",
-                  }
+                ? code === "conflict"
+                  ? { revision: 1, kpis: [], readable: false }
+                  : {
+                      revision: null,
+                      kpis: [],
+                      readable: false,
+                      unreadable_reason: "unsupported_head",
+                    }
                 : { revision: 1, kpis: definitions },
             ];
           if (refused) {
-            headUnreadable = status === 409 && code === "kpi_definitions_unreadable";
+            headUnreadable =
+              status === 409 && ["kpi_definitions_unreadable", "conflict"].includes(code);
             return [
               status,
               status === 422
@@ -1342,16 +1372,19 @@ describe("Factory project KPI definitions", () => {
       expect(await screen.findByRole("alert")).toHaveTextContent(
         status === 409 && code === "kpi_definitions_unreadable"
           ? "Saved KPI definitions cannot be read."
-          : status === 403
-            ? `You can't do this: ${message}`
-            : message,
+          : code === "conflict"
+            ? "KPI definitions could not be saved."
+            : status === 403
+              ? `You can't do this: ${message}`
+              : message,
       );
       expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("Keep this draft");
       expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(1);
-      if (status === 409 && code === "kpi_definitions_unreadable") {
-        expect(screen.getByRole("alert")).toHaveTextContent("your draft is kept");
+      if (status === 409 && ["kpi_definitions_unreadable", "conflict"].includes(code)) {
+        expect(screen.getByRole("alert")).toHaveTextContent(/your draft is kept/i);
         expect(screen.getByRole("alert")).toHaveTextContent("Copy any changes you want to keep");
         expect(screen.getByRole("alert")).not.toHaveTextContent("PUT /kpis");
+        expect(screen.getByRole("alert")).not.toHaveTextContent("replace_unreadable");
         if (recovery === "cancel") {
           fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
           await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

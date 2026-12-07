@@ -239,12 +239,13 @@ function KpiEditor({
     saveError instanceof ApiError &&
     saveError.status === 409 &&
     saveError.code === "kpi_definitions_unreadable";
+  const conflict = refused && saveError.code === "conflict";
   const busy = save.isPending || reload.isPending;
   function conflictHint() {
     if (unreadable)
       return " Saved definitions are preserved, and your draft is kept. Copy any changes you want to keep before choosing Discard draft and reload.";
     if (refused)
-      return " If definitions changed, discard this draft and reload before saving again. Otherwise retry when the reported limit is resolved.";
+      return " Your draft is kept. Copy any changes you want to keep before choosing Discard draft and reload. If a storage limit was reached, retry after it is resolved.";
     return null;
   }
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -295,7 +296,11 @@ function KpiEditor({
       </p>
       {saveError && (
         <p role="alert" className="text-sm text-destructive">
-          {unreadable ? "Saved KPI definitions cannot be read." : writeErrorMessage(saveError)}
+          {unreadable
+            ? "Saved KPI definitions cannot be read."
+            : conflict
+              ? "KPI definitions could not be saved. The saved definitions may have changed, be unreadable, or have reached a storage limit."
+              : writeErrorMessage(saveError)}
           {conflictHint()}
         </p>
       )}
