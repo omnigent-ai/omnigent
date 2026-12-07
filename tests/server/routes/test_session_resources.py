@@ -2467,13 +2467,25 @@ async def file_client(
 @pytest.mark.asyncio
 async def test_upload_and_list_session_files(
     file_client: httpx.AsyncClient,
+    artifact_store: _InMemoryArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """POST + GET /resources/files round-trips through server."""
+    original_put = artifact_store.put
+    put_threads: list[int] = []
+
+    def record_put(key: str, data: bytes) -> None:
+        put_threads.append(threading.get_ident())
+        original_put(key, data)
+
+    monkeypatch.setattr(artifact_store, "put", record_put)
+    event_loop_thread = threading.get_ident()
     resp = await file_client.post(
         "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         files={"file": ("report.txt", b"hello world", "text/plain")},
     )
     assert resp.status_code == 201
+    assert put_threads and all(thread_id != event_loop_thread for thread_id in put_threads)
     body = resp.json()
     assert body["object"] == "session.resource"
     assert body["type"] == "file"
@@ -2487,6 +2499,44 @@ async def test_upload_and_list_session_files(
     assert list_resp.status_code == 200
     ids = [f["id"] for f in list_resp.json()["data"]]
     assert file_id in ids
+
+
+@pytest.mark.asyncio
+async def test_upload_cancellation_waits_for_blob_write_and_rolls_back(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+) -> None:
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    before = file_store.list(session_id=session_id).data
+    started = threading.Event()
+    release = threading.Event()
+    real_put = artifact_store.put
+
+    def blocked_put(key: str, data: bytes) -> None:
+        started.set()
+        assert release.wait(5)
+        real_put(key, data)
+
+    artifact_store.put = blocked_put  # type: ignore[assignment]
+    request_task = asyncio.create_task(
+        file_client.post(
+            f"/v1/sessions/{session_id}/resources/files",
+            files={"file": ("cancel.txt", b"hello", "text/plain")},
+        )
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        request_task.cancel()
+        await asyncio.sleep(0)
+        assert not request_task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(request_task, 5)
+        assert file_store.list(session_id=session_id).data == before
+        assert artifact_store._blobs == {}
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio

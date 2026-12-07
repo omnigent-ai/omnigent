@@ -131,6 +131,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     ensure_runner_connected,
 )
+from omnigent.server.request_work import request_scoped_thread
 from omnigent.server.schemas import (
     CopiedFile,
     CopyFilesRequest,
@@ -2392,35 +2393,50 @@ def register_resources_routes(
             # Record the decision so delivery doesn't change if the policy does.
             if filesystem_required:
                 source_metadata = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
-            stored = file_store.create(
-                session_id=session_id,
-                filename=filename,
-                bytes=len(content),
-                content_type=content_type,
-                source_metadata=source_metadata,
-            )
+            created: list[StoredFile] = []
+
+            def create_file() -> StoredFile:
+                new = file_store.create(
+                    session_id=session_id,
+                    filename=filename,
+                    bytes=len(content),
+                    content_type=content_type,
+                    source_metadata=source_metadata,
+                )
+                created.append(new)
+                return new
+
             try:
-                artifact_store.put(stored.id, content)
-            except Exception as exc:
+                stored = await request_scoped_thread(create_file)
+                await request_scoped_thread(artifact_store.put, stored.id, content)
+            except (Exception, asyncio.CancelledError) as exc:
                 # Release quota before another upload can acquire the session lock.
-                try:
-                    file_store.delete(stored.id, session_id=session_id)
-                except Exception:
-                    _logger.warning(
-                        "Failed to delete uploaded file row during rollback: session=%s file_id=%s",
-                        session_id,
-                        stored.id,
-                        exc_info=True,
-                    )
-                try:
-                    artifact_store.delete(stored.id)
-                except Exception:
-                    _logger.warning(
-                        "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
-                        session_id,
-                        stored.id,
-                        exc_info=True,
-                    )
+                def rollback() -> None:
+                    for new in created:
+                        try:
+                            file_store.delete(new.id, session_id=session_id)
+                        except Exception:
+                            _logger.warning(
+                                "Failed to delete uploaded file row during rollback: "
+                                "session=%s file_id=%s",
+                                session_id,
+                                new.id,
+                                exc_info=True,
+                            )
+                        try:
+                            artifact_store.delete(new.id)
+                        except Exception:
+                            _logger.warning(
+                                "Failed to delete uploaded file blob during rollback: "
+                                "session=%s file_id=%s",
+                                session_id,
+                                new.id,
+                                exc_info=True,
+                            )
+
+                await request_scoped_thread(rollback)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 raise OmnigentError(
                     "Failed to upload file. Please try again.",
                     code=ErrorCode.INTERNAL_ERROR,
