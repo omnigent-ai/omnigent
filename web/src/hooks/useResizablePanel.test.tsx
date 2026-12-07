@@ -253,7 +253,15 @@ describe("useResizablePanel separator", () => {
   it("reports its current width as the separator value before its bounds are measured", () => {
     const { result } = renderHook(() => useResizablePanel(true, 50, 200, "pushPanelWidthPx"));
 
-    expect(result.current.handleProps["aria-valuenow"]).toBe(result.current.panelWidth);
-    expect(result.current.handleProps["aria-valuenow"]).toEqual(expect.any(Number));
+    const {
+      "aria-valuemin": min,
+      "aria-valuenow": now,
+      "aria-valuemax": max,
+    } = result.current.handleProps;
+    expect(now).toBe(result.current.panelWidth);
+    expect(min).toEqual(expect.any(Number));
+    expect(max).toEqual(expect.any(Number));
+    expect(Number(min)).toBeLessThanOrEqual(Number(now));
+    expect(Number(now)).toBeLessThanOrEqual(Number(max));
   });
 });

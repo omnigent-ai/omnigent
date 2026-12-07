@@ -362,9 +362,9 @@ export function useResizablePanel(
       role: "separator" as const,
       "aria-orientation": "vertical" as const,
       "aria-label": bounds?.label ?? "Resize panel",
-      "aria-valuemin": bounds ? Math.round(minimum) : undefined,
-      "aria-valuemax": bounds ? Math.round(maximum) : undefined,
-      // The current width is always known, even before the bounds are measured.
+      "aria-valuemin": Math.round(minimum),
+      // Unbounded outside a window, so there is no finite maximum to report.
+      "aria-valuemax": Number.isFinite(maximum) ? Math.round(maximum) : undefined,
       "aria-valuenow": Math.round(resolvedWidth),
       tabIndex: 0,
     },

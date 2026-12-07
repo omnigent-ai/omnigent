@@ -434,6 +434,9 @@ describe("InboxPage approval items", () => {
     fireEvent.click(toggle);
     await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
     expect(toggle).toHaveAccessibleName(expect.stringContaining("wants to call Bash"));
+    const timeText = toggle.querySelector(".min-w-8")?.textContent ?? "";
+    expect(timeText).not.toBe("");
+    expect(toggle).toHaveAccessibleName(expect.stringContaining(timeText));
   });
 
   it("does not point the filter tabs at panels that are not rendered", async () => {

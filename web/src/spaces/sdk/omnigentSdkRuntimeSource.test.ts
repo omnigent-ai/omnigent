@@ -1890,7 +1890,7 @@ describe("omnigent SDK pending input", () => {
     } as unknown as Element;
 
     async function showFrom(trigger: ReturnType<typeof focusableTrigger> | null) {
-      const document = { visibilityState: "visible", activeElement: trigger };
+      const document = { visibilityState: "visible", activeElement: trigger as unknown };
       const runtime = loadRuntime({ document: document as unknown as Document });
       const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
       const shown = client.sessions.showPendingInput("s1", { anchor });
@@ -1903,7 +1903,7 @@ describe("omnigent SDK pending input", () => {
       await new Promise((resolve) => {
         setTimeout(resolve, 0);
       });
-      return { hostPort, client, shown };
+      return { hostPort, client, shown, document };
     }
 
     it("focuses the element that opened it when the host asks for focus back", async () => {
@@ -1992,6 +1992,53 @@ describe("omnigent SDK pending input", () => {
         answered: true,
         returnFocus: true,
       });
+
+      await expect(shown).resolves.toEqual({ answered: true });
+      await new Promise((resolve) => {
+        setTimeout(resolve, FOCUS_SETTLE_MS);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+    });
+
+    it("leaves focus where the viewer moved it before the restore runs", async () => {
+      const trigger = focusableTrigger();
+      const other = focusableTrigger();
+      const { hostPort, document, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+        returnFocus: true,
+      });
+      document.activeElement = other;
+
+      await expect(shown).resolves.toEqual({ answered: false });
+      await new Promise((resolve) => {
+        setTimeout(resolve, FOCUS_SETTLE_MS);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+      expect(other.focus).not.toHaveBeenCalled();
+    });
+
+    it("does not restore focus when the client is disposed before the restore runs", async () => {
+      const trigger = focusableTrigger();
+      const { hostPort, client, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: true,
+        returnFocus: true,
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      client.dispose();
 
       await expect(shown).resolves.toEqual({ answered: true });
       await new Promise((resolve) => {

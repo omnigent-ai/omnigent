@@ -1192,12 +1192,19 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     shown.resolve(Object.freeze({ answered: answered }));
     if (returnFocus) {
       // The space re-renders the control when its answer resolves; focus once that has settled.
-      setTimeout(function () {
+      if (restoreFocusTimer !== null) clearTimeout(restoreFocusTimer);
+      restoreFocusTimer = setTimeout(function () {
+        restoreFocusTimer = null;
+        // Leave focus alone once the viewer has moved it somewhere else, or the client is gone.
+        var active = document.activeElement;
+        var stillWhereSheetLeftIt = !active || active === document.body || active === shown.trigger;
+        if (disposed || !stillWhereSheetLeftIt) return;
         var target = focusReturnTarget(shown);
         if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
       }, 100);
     }
   }
+  var restoreFocusTimer = null;
   // The space can re-render the control that opened the answer UI, so its old node may be gone; the
   // interactive element now at the same spot is the control the viewer used.
   function focusReturnTarget(shown) {
@@ -1232,6 +1239,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     Array.from(pendingInputShown.keys()).forEach(function (token) {
       settlePendingInputShown(token, false, false);
     });
+    if (restoreFocusTimer !== null) clearTimeout(restoreFocusTimer);
     pendingInputListeners = [];
     Array.from(watches).forEach(function (watch) {
       watch.dispose();
