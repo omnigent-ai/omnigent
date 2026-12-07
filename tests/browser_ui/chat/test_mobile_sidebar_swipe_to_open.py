@@ -8,6 +8,10 @@ chat instead of over it.
 
 from __future__ import annotations
 
+import json
+import time
+from functools import wraps
+
 import pytest
 from playwright.sync_api import CDPSession, Page, expect
 
@@ -15,6 +19,58 @@ from tests.browser_ui.chat.session_contract import ChatSessionContract
 
 _DRAWER = 'aside[aria-label="Conversations"]'
 _COMPOSER = "Message the agent"
+
+
+def _dump_input_on_failure(test):
+    @wraps(test)
+    def run(**kwargs):
+        try:
+            return test(**kwargs)
+        except Exception as error:
+            try:
+                events = kwargs["page"].evaluate("() => window.__swipeEvents ?? []")
+                error.add_note("Swipe input events:\n" + json.dumps(events, indent=2))
+            except Exception as diagnostic_error:
+                error.add_note(f"Could not read swipe input events: {diagnostic_error}")
+            raise
+
+    return run
+
+
+def _record_input(page: Page) -> None:
+    page.evaluate(
+        """() => {
+          if (window.__swipeEvents) return;
+          const events = window.__swipeEvents = [];
+          for (const type of [
+            'touchstart', 'touchmove', 'touchend', 'touchcancel',
+            'pointerdown', 'pointermove', 'pointerup', 'pointercancel',
+          ]) {
+            window.addEventListener(type, event => {
+              const point = event.touches?.[0] ?? event.changedTouches?.[0] ?? event;
+              const target = event.target instanceof Element ? event.target : null;
+              const record = {
+                type: event.type,
+                timeStamp: event.timeStamp,
+                wallTimeMs: Date.now(),
+                clientX: point.clientX ?? null,
+                clientY: point.clientY ?? null,
+                targetTag: target?.tagName ?? null,
+                targetTestId: target?.getAttribute('data-testid') ?? null,
+                defaultPrevented: event.defaultPrevented,
+                drawerLeft: document.querySelector('aside[aria-label="Conversations"]')
+                  ?.getBoundingClientRect().left ?? null,
+              };
+              events.push(record);
+            }, { capture: true, passive: true });
+          }
+        }"""
+    )
+
+
+def _send_touch(cdp: CDPSession, params: dict) -> None:
+    print("Swipe CDP send: " + json.dumps({"wallTimeMs": time.time() * 1000, **params}))
+    cdp.send("Input.dispatchTouchEvent", params)
 
 
 @pytest.fixture(scope="session")
@@ -69,16 +125,18 @@ def _drag(
     step_ms: int,
 ) -> dict[str, float]:
     """Drag one finger by (dx, dy); return the drawer's box just before lifting."""
-    cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
+    _record_input(page)
+    _send_touch(cdp, {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
     for step in range(1, steps + 1):
         point = {"x": x + dx * step / steps, "y": y + dy * step / steps}
-        cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [point]})
+        _send_touch(cdp, {"type": "touchMove", "touchPoints": [point]})
         page.wait_for_timeout(step_ms)
     box_before_lift = _drawer_box(page)
-    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    _send_touch(cdp, {"type": "touchEnd", "touchPoints": []})
     return box_before_lift
 
 
+@_dump_input_on_failure
 def test_swipe_right_opens_drawer(page: Page, chat_session_contract) -> None:
     """CUJ-1: a right swipe across the chat slides the drawer open under the finger."""
     chat = chat_session_contract
@@ -103,6 +161,7 @@ def test_swipe_right_opens_drawer(page: Page, chat_session_contract) -> None:
     _expect_drawer_closed(page)
 
 
+@_dump_input_on_failure
 def test_short_vertical_and_edge_drags_leave_drawer_closed(
     page: Page, chat_session_contract
 ) -> None:
@@ -122,6 +181,7 @@ def test_short_vertical_and_edge_drags_leave_drawer_closed(
     _expect_drawer_closed(page)
 
 
+@_dump_input_on_failure
 def test_wide_phone_docks_sidebar_beside_chat(page: Page, chat_session_contract) -> None:
     """CUJ-3: on an unfolded foldable the open sidebar pushes the chat instead of covering it."""
     chat = chat_session_contract
