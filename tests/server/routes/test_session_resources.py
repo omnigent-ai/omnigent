@@ -2685,17 +2685,31 @@ def test_ancestor_session_ids_stops_on_parent_cycle(
 async def test_copy_files_from_direct_parent(
     file_client: httpx.AsyncClient,
     file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A child copies one parent-owned file into its own namespace."""
     parent_file = await _upload_file(
         file_client, "b460374fc8e697b296708f52dc9d8179", "doc.txt", b"parent bytes"
     )
+    event_loop_thread = threading.get_ident()
+    storage_threads: list[int] = []
+    for operation in ("exists", "get", "put"):
+        original = getattr(artifact_store, operation)
+
+        def record_thread(*args: Any, _original: Any = original) -> Any:
+            storage_threads.append(threading.get_ident())
+            return _original(*args)
+
+        monkeypatch.setattr(artifact_store, operation, record_thread)
 
     resp = await file_client.post(
         "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
         json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [parent_file]},
     )
     assert resp.status_code == 200, resp.text
+    assert len(storage_threads) == 3
+    assert all(thread_id != event_loop_thread for thread_id in storage_threads)
     body = resp.json()
     assert body["object"] == "session.files.copied"
     assert body["session_id"] == "405bfe154d5c0e795a2b87021bc897bf"
@@ -3160,6 +3174,54 @@ async def test_copy_files_midbatch_write_failure_persists_no_resource_events(
     # No phantom resource event persisted for the rolled-back first file.
     events = [i for i in file_conv_store.appended_items if i.type == "resource_event"]
     assert events == [], f"rolled-back copy must persist no resource events, got {events}"
+
+
+@pytest.mark.asyncio
+async def test_copy_files_cancellation_waits_for_write_and_rolls_back(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    file_conv_store: _ConversationStore,
+) -> None:
+    source = "b460374fc8e697b296708f52dc9d8179"
+    destination = "405bfe154d5c0e795a2b87021bc897bf"
+    first = await _upload_file(file_client, source, "a.txt", b"aa")
+    second = await _upload_file(file_client, source, "b.txt", b"bb")
+    file_conv_store.appended_items.clear()
+    before = file_store.list(session_id=destination).data
+    started = threading.Event()
+    release = threading.Event()
+    real_put = artifact_store.put
+    writes = 0
+
+    def blocked_second_put(key: str, data: bytes) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            started.set()
+            assert release.wait(5)
+        real_put(key, data)
+
+    artifact_store.put = blocked_second_put  # type: ignore[assignment]
+    request_task = asyncio.create_task(
+        file_client.post(
+            f"/v1/sessions/{destination}/resources/files:copy",
+            json={"source_session_id": source, "file_ids": [first, second]},
+        )
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        request_task.cancel()
+        await asyncio.sleep(0)
+        assert not request_task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(request_task, 5)
+        assert file_store.list(session_id=destination).data == before
+        events = [i for i in file_conv_store.appended_items if i.type == "resource_event"]
+        assert events == []
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio

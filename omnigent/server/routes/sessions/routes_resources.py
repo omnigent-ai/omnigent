@@ -131,6 +131,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     ensure_runner_connected,
 )
+from omnigent.server.request_work import request_scoped_thread
 from omnigent.server.schemas import (
     CopiedFile,
     CopyFilesRequest,
@@ -2682,10 +2683,14 @@ def register_resources_routes(
         sources: list[StoredFile] = []
         total_bytes = 0
         for file_id in body.file_ids:
-            stored = file_store.get(file_id, session_id=body.source_session_id)
+            stored = await asyncio.to_thread(
+                file_store.get, file_id, session_id=body.source_session_id
+            )
             # The source row may itself share a blob (blob_key != id), so probe
             # existence under the effective blob key, not the row id.
-            if stored is None or not artifact_store.exists(stored.blob_key or stored.id):
+            if stored is None or not await asyncio.to_thread(
+                artifact_store.exists, stored.blob_key or stored.id
+            ):
                 raise OmnigentError(
                     f"File '{file_id}' not found in source session",
                     code=ErrorCode.NOT_FOUND,
@@ -2733,21 +2738,28 @@ def register_resources_routes(
             # memory is a single blob, not the whole batch. If any step fails
             # mid-batch, roll back the rows/blobs already created.
             mapping: dict[str, CopiedFile] = {}
-            created: list[str] = []
+            created: list[StoredFile] = []
             copied: list[StoredFile] = []
             try:
                 for stored in sources:
-                    content = artifact_store.get(stored.blob_key or stored.id)
-                    new = file_store.create(
-                        session_id=session_id,
-                        filename=stored.filename,
-                        bytes=stored.bytes,
-                        content_type=stored.content_type,
-                        # Preserve transform metadata on copies.
-                        source_metadata=stored.source_metadata,
+                    content = await request_scoped_thread(
+                        artifact_store.get, stored.blob_key or stored.id
                     )
-                    created.append(new.id)
-                    artifact_store.put(new.id, content)
+
+                    def create_copy(source: StoredFile = stored) -> StoredFile:
+                        new = file_store.create(
+                            session_id=session_id,
+                            filename=source.filename,
+                            bytes=source.bytes,
+                            content_type=source.content_type,
+                            # Preserve transform metadata on copies.
+                            source_metadata=source.source_metadata,
+                        )
+                        created.append(new)
+                        return new
+
+                    new = await request_scoped_thread(create_copy)
+                    await request_scoped_thread(artifact_store.put, new.id, content)
                     # Carry the preserved filename + content_type back so the
                     # caller can attach the copy without a follow-up metadata GET.
                     mapping[stored.id] = CopiedFile(
@@ -2756,26 +2768,34 @@ def register_resources_routes(
                         content_type=new.content_type,
                     )
                     copied.append(new)
-            except Exception as exc:
-                for new_id in created:
-                    try:
-                        file_store.delete(new_id, session_id=session_id)
-                    except Exception:
-                        _logger.warning(
-                            "Failed to delete copied file row during rollback: session=%s file_id=%s",
-                            session_id,
-                            new_id,
-                            exc_info=True,
-                        )
-                    try:
-                        artifact_store.delete(new_id)
-                    except Exception:
-                        _logger.warning(
-                            "Failed to delete copied file blob during rollback: session=%s file_id=%s",
-                            session_id,
-                            new_id,
-                            exc_info=True,
-                        )
+            except (Exception, asyncio.CancelledError) as exc:
+
+                def rollback() -> None:
+                    for new in created:
+                        try:
+                            file_store.delete(new.id, session_id=session_id)
+                        except Exception:
+                            _logger.warning(
+                                "Failed to delete copied file row during rollback: "
+                                "session=%s file_id=%s",
+                                session_id,
+                                new.id,
+                                exc_info=True,
+                            )
+                        try:
+                            artifact_store.delete(new.id)
+                        except Exception:
+                            _logger.warning(
+                                "Failed to delete copied file blob during rollback: "
+                                "session=%s file_id=%s",
+                                session_id,
+                                new.id,
+                                exc_info=True,
+                            )
+
+                await request_scoped_thread(rollback)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 raise OmnigentError(
                     "Failed to copy files into destination session",
                     code=ErrorCode.INTERNAL_ERROR,
