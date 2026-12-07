@@ -478,3 +478,6 @@ def test_side_chat_boundary_leaves_the_parents_running_work_to_it() -> None:
     assert "tool calls" in SIDE_REFERENCE_ONLY_INSTRUCTIONS
     assert "had not finished answering" in SIDE_REFERENCE_ONLY_INSTRUCTIONS
     assert "same workspace" in SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    assert "do not investigate or finish them unless the user asks" in (
+        SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    )
