@@ -3546,9 +3546,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         return pending is None
 
-    def _pending_input_closed(self, session: Session, conversation_id: str) -> bool:
+    def _pending_input_closed(
+        self, session: Session, conversation_id: str, *, ordinary: bool = False
+    ) -> bool:
         """Let Factory opt into one label read while the conversation remains locked."""
-        guard = self.pending_input_closed
+        guard = self.ordinary_input_closed if ordinary else self.pending_input_closed
         if guard is None:
             return False
 
@@ -4121,6 +4123,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     )
 
+            if any(
+                item.admit_input
+                and item.response_id != PENDING_INPUT_RESPONSE_ID
+                and item.stable_id not in existing_by_id
+                and item.replaces_pending_id is None
+                for item in items
+            ) and self._pending_input_closed(session, conversation_id, ordinary=True):
+                raise OmnigentError(
+                    "This role's input queue moved to its successor", code=ErrorCode.CONFLICT
+                )
             new_pending = {
                 cast(str, values["id"])
                 for item, values, _ in prepared_rows

@@ -993,6 +993,8 @@ class NewConversationItem(BaseModel):
     stable_id: str | None = None
     status: Literal["completed", "in_progress", "incomplete", "failed"] = "completed"
     replaces_pending_id: str | None = Field(default=None, exclude=True)
+    # Server-side input admission; transcript echoes and output leave this unset.
+    admit_input: bool = Field(default=False, exclude=True)
 
     @model_validator(mode="after")
     def check_type_matches_data(self) -> NewConversationItem:

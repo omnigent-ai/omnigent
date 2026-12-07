@@ -8786,6 +8786,7 @@ def _build_new_item(
         data=data,
         created_by=created_by,
         stable_id=_web_send_stable_id(body) if adopt_stable_id else None,
+        admit_input=body.type == "message" and body.data.get("role") == "user",
     )
 
 

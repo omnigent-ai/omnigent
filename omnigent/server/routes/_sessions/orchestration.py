@@ -27,6 +27,7 @@ from fastapi import (
 from fastapi.responses import Response
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.datastructures import Headers
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.utils import (
@@ -444,6 +445,7 @@ from omnigent.server.session_mcp_selection import (
 )
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
+    ManagedStartupInputs,
     StartupInputContext,
     restore_pending_inputs,
     session_inputs,
@@ -465,6 +467,7 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     MUTED_LABEL_KEY,
+    PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -9541,6 +9544,7 @@ async def _dispatch_session_event_to_runner_impl(
     background_titles_enabled: bool = True,
     agent_revision: str | None = None,
     startup_input: StartupInputContext | None = None,
+    native_admission: tuple[ManagedStartupInputs, Headers] | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -9573,11 +9577,12 @@ async def _dispatch_session_event_to_runner_impl(
 
     The pending-input entry recorded on the native path bridges the
     transcript round-trip: until the forwarder mirrors the message
-    back, it lives nowhere durable, so a client that navigates away /
+    back, it normally lives nowhere durable, so a client that navigates away /
     rebinds would lose the optimistic bubble. The entry is replayed
     into the snapshot and drained when the message persists (see
     :mod:`omnigent.runtime.pending_inputs`). It is rolled back if the
-    forward fails, so a never-delivered message leaves no ghost.
+    forward fails, so a never-delivered message leaves no ghost. Gated Factory
+    Lead sends also persist an admission until the echo or receipt deadline.
 
     :param session_id: Session/conversation identifier.
     :param conv: Conversation row for *session_id*.
@@ -9692,6 +9697,9 @@ async def _dispatch_session_event_to_runner_impl(
             if isinstance(raw_stable_id, str) and re.fullmatch(r"[0-9a-f]{32}", raw_stable_id)
             else None
         )
+        if native_admission is not None and web_stable_id is None:
+            web_stable_id = uuid.uuid4().hex
+            body = body.model_copy(update={"data": {**body.data, "stable_id": web_stable_id}})
         # A codex /side command never reaches the main thread — the executor
         # forks it into a side chat — so the transcript forwarder never mirrors
         # it back and this bubble would sit in the parent chat forever.
@@ -9892,7 +9900,44 @@ async def _dispatch_session_event_to_runner_impl(
         # at spawn, so the in-band switch is what makes routing take on an
         # already-running pane.
         forwarded = False
+        admitted: ConversationItem | None = None
         try:
+            if native_admission is not None and queues_message:
+                admission_inputs, admission_headers = native_admission
+                admission = asyncio.create_task(
+                    admission_inputs.enqueue(
+                        session_id,
+                        body,
+                        user_id=created_by,
+                        headers=admission_headers,
+                        first=False,
+                        submitted=True,
+                    )
+                )
+                try:
+                    admitted = await asyncio.shield(admission)
+                except asyncio.CancelledError:
+                    from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+
+                    try:
+                        await await_cleanup_task(admission)
+                    finally:
+                        if (
+                            admission.done()
+                            and not admission.cancelled()
+                            and admission.exception() is None
+                        ):
+                            admitted = admission.result()
+                    raise
+                if admitted.deduplicated:
+                    # A retry never executes a previously admitted native send again.
+                    forwarded = admitted.status == "incomplete"
+                    return _SessionEventDispatchResult(
+                        item_id=admitted.id
+                        if admitted.response_id != PENDING_INPUT_RESPONSE_ID
+                        else None,
+                        pending_id=pending_id if forwarded else None,
+                    )
             # Native initialization or model routing may outlast the run shown by the UI.
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
@@ -9936,8 +9981,21 @@ async def _dispatch_session_event_to_runner_impl(
             )
             raise
         finally:
-            if not forwarded and pending_id is not None:
-                pending_inputs.resolve(session_id, pending_id)
+            if not forwarded:
+                if (
+                    admitted is not None
+                    and not admitted.deduplicated
+                    and native_admission is not None
+                ):
+                    from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+
+                    await await_cleanup_task(
+                        asyncio.create_task(
+                            native_admission[0].fail_native_admission(session_id, admitted.id)
+                        )
+                    )
+                if pending_id is not None:
+                    pending_inputs.resolve(session_id, pending_id)
         # Emit the routing chip AFTER forwarding the message to the
         # terminal so the live SSE stream delivers the user bubble
         # (echoed back by the CLI) before the chip.

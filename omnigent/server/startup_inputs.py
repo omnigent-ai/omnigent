@@ -321,9 +321,13 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
+        submitted: bool = False,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
+        :param submitted: Persist an already claimed direct native admission, without
+            queueing it for dispatch or changing startup labels. Its receipt deadline
+            is armed here; the caller performs the direct forward after commit.
         :param automatic: What sends an input nobody typed, e.g. ``"ticket_update"``.
             Set it only when what the input says is kept elsewhere: such an input that
             can't be delivered is dropped quietly instead of shown as undelivered.
@@ -353,7 +357,7 @@ class ManagedStartupInputs:
                 update={"data": {"agent": "pending", "arguments": "", **event.data}}
             )
         item = _build_new_item(event, PENDING_INPUT_RESPONSE_ID, created_by=user_id).model_copy(
-            update={"stable_id": input_id, "status": "in_progress"}
+            update={"stable_id": input_id, "status": "incomplete" if submitted else "in_progress"}
         )
         item.data = item.data.model_copy(
             update={
@@ -372,6 +376,13 @@ class ManagedStartupInputs:
             raise OmnigentError(
                 "This input id already belongs to a different message", code=ErrorCode.CONFLICT
             )
+        if submitted:
+            if (
+                saved[0].response_id == PENDING_INPUT_RESPONSE_ID
+                and saved[0].status == "incomplete"
+            ):
+                self._watch_receipt(session_id, saved[0].id)
+            return saved[0]
         if first:
             await to_thread_joined(
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
@@ -402,6 +413,23 @@ class ManagedStartupInputs:
                     self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
                 )
         return saved[0]
+
+    async def fail_native_admission(self, session_id: str, item_id: str) -> None:
+        """Settle a failed direct native forward without replaying it through the queue."""
+        if await to_thread_joined(
+            self.conversations.transition_pending_input,
+            session_id,
+            item_id,
+            expected="incomplete",
+            status="failed",
+        ):
+            await self._report_failure(
+                session_id,
+                f"native_forward_{item_id}",
+                "Delivery could not be confirmed. Check the previous Lead and its results "
+                "before resubmitting to the active Lead.",
+                publish_status=False,
+            )
 
     async def record_launch_failure(
         self,

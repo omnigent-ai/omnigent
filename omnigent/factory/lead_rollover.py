@@ -13,9 +13,12 @@ from omnigent.factory.instructions import fenced_data
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
 from omnigent.factory.stages import project_stages
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task, to_thread_joined
+from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
+    PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_ROLLOVER_PREFIX,
     TRANSFERRED_INPUT_RESPONSE_ID,
 )
@@ -120,6 +123,16 @@ RESERVATION = ROLLOVER_PREFIX + "reservation"
 PREDECESSOR = ROLLOVER_PREFIX + "predecessor"
 SUCCESSOR = ROLLOVER_PREFIX + "successor"
 FINISHED = ROLLOVER_PREFIX + "finished"
+CHECK_LABEL_KEYS = (
+    PROJECT_IDENTITY_LABEL_KEY,
+    RESERVATION,
+    PREDECESSOR,
+    SUCCESSOR,
+    FINISHED,
+    "omnigent.last_context_tokens",
+    "omnigent.last_context_window",
+    *ROUTING_LABEL_KEYS,
+)
 RESERVATION_SECONDS = 120
 ROLLOVER_FINISH_DEADLINE_SECONDS = 60
 # Leave space in the durable input queue for the take-over, overflow notice and new work.
@@ -153,6 +166,38 @@ class LeadRollover:
         self._tasks: dict[tuple[int, str], asyncio.Task[None]] = {}
         self._stop: Callable[[], None] | None = None
         self._stop_delivery: Callable[[], None] | None = None
+
+    def ordinary_input_closed(self, load_labels: Callable[[], Mapping[str, str]]) -> bool:
+        """Use the existing closure fence for ordinary sends only while writes are enabled."""
+        return self.writes_enabled() and self.factory.pending_input_closed(load_labels)
+
+    async def needs_native_admission(self, conversation: Conversation) -> bool:
+        """Only an enabled, retirable Lead needs a durable in-flight receipt."""
+        from omnigent.errors import OmnigentError
+        from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+        from omnigent.factory.project_settings import validate_orchestrator_rollover
+
+        if (
+            not self.writes_enabled()
+            or not self.factory.may_be_enabled()
+            or conversation.project_id is None
+            or conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY) != LEAD_IDENTITY_UUID
+        ):
+            return False
+        project = await asyncio.to_thread(
+            self.factory.project, conversation.project_id, refresh_gate=False
+        )
+        if project is None or not self.factory.enabled_for(project.user_id):
+            return False
+        settings = factory_settings(project.config)
+        if settings.get("enabled") is not True:
+            return False
+        try:
+            return validate_orchestrator_rollover(settings.get("orchestrator_rollover", {}))[
+                "enabled"
+            ]
+        except OmnigentError:
+            return False
 
     def register_delivery(self) -> None:
         """Install the handoff check without scheduling work or reading storage."""
@@ -192,7 +237,9 @@ class LeadRollover:
                 return True
         except OmnigentError:
             return True
-        previous = await asyncio.to_thread(store.get_conversation, labels[PREDECESSOR])
+        previous = await asyncio.to_thread(
+            store.get_conversation, labels[PREDECESSOR], label_keys=(RESERVATION,)
+        )
         return await self._finish(project, previous, session.id)
 
     def start(self, enabled: Callable[[], bool]) -> None:
@@ -266,7 +313,6 @@ class LeadRollover:
         from omnigent.factory.role_launch import require_role_launch_flags
         from omnigent.planes.api import RoleSessionAuthority, RoleSessionRequest
         from omnigent.planes.http_client import HttpRoleSessions
-        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
         factory = self.factory
         if (
@@ -285,7 +331,9 @@ class LeadRollover:
                 key.startswith(ROLLOVER_PREFIX) for key in snapshot.labels
             ):
                 return True
-        old = await asyncio.to_thread(store.get_conversation, session_id)
+        old = await asyncio.to_thread(
+            store.get_conversation, session_id, label_keys=CHECK_LABEL_KEYS
+        )
         if old is None or old.project_id is None:
             return True
         if not self.writes_enabled() and not any(
@@ -315,13 +363,15 @@ class LeadRollover:
             logging.getLogger(__name__).info("Skipping Factory Lead rollover over HTTP")
             return True
         if old.labels.get(PREDECESSOR) and not old.labels.get(FINISHED):
-            previous = await asyncio.to_thread(store.get_conversation, old.labels[PREDECESSOR])
+            previous = await asyncio.to_thread(
+                store.get_conversation, old.labels[PREDECESSOR], label_keys=(RESERVATION,)
+            )
             if identity.active_session_id == old.id:
                 return await self._finish(project, previous, old.id)
         if identity.active_session_id != old.id:
             if identity.active_session_id:
                 active = await asyncio.to_thread(
-                    store.get_conversation, identity.active_session_id
+                    store.get_conversation, identity.active_session_id, label_keys=(PREDECESSOR,)
                 )
                 if active is not None and active.labels.get(PREDECESSOR) == old.id:
                     return await self._finish(project, old, active.id)
@@ -360,6 +410,7 @@ class LeadRollover:
             store.replace_label_if, old.id, RESERVATION, expected=previous_claim, value=claim
         ):
             return False
+        ready = None
         try:
             start, agent = await asyncio.to_thread(
                 factory.identity_session_settings,
@@ -380,7 +431,7 @@ class LeadRollover:
                     fields[field] = project.config[field]
             inherited_placement = "host_id" not in fields
             if inherited_placement:
-                from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
+                from omnigent.runner.routing import routing_host_session
 
                 placement = await asyncio.to_thread(
                     routing_host_session,
@@ -414,7 +465,20 @@ class LeadRollover:
                 fields=fields,
                 authority=RoleSessionAuthority.capture(),
             )
-            ready = await self.app.state.role_sessions.create(request)
+            creation = asyncio.create_task(self.app.state.role_sessions.create(request))
+            try:
+                ready = await asyncio.shield(creation)
+            except asyncio.CancelledError:
+                try:
+                    await await_cleanup_task(creation)
+                finally:
+                    if (
+                        creation.done()
+                        and not creation.cancelled()
+                        and creation.exception() is None
+                    ):
+                        ready = creation.result()
+                raise
             if not await asyncio.to_thread(
                 store.replace_label_if, old.id, RESERVATION, expected=claim, value=claim
             ):
@@ -446,7 +510,9 @@ class LeadRollover:
                 if not ready.joined:
                     await self.app.state.role_sessions.discard(ready.session_id)
                 return True
-            current_old = await asyncio.to_thread(store.get_conversation, old.id)
+            current_old = await asyncio.to_thread(
+                store.get_conversation, old.id, label_keys=(RESERVATION,)
+            )
             if current_old is None or current_old.archived:
                 if not ready.joined:
                     await self.app.state.role_sessions.discard(ready.session_id)
@@ -464,7 +530,7 @@ class LeadRollover:
                     await self.app.state.role_sessions.discard(ready.session_id)
                 return False
             await asyncio.to_thread(store.set_labels, ready.session_id, {PREDECESSOR: old.id})
-            if not await asyncio.to_thread(
+            if not await to_thread_joined(
                 factory.identities.set_active_session,
                 project.id,
                 identity.id,
@@ -482,6 +548,25 @@ class LeadRollover:
                     await self.app.state.role_sessions.discard(ready.session_id)
                 return True
             return await self._finish(project, current_old, ready.session_id)
+        except BaseException:
+            if ready is not None and not ready.joined:
+
+                async def discard_unbound() -> None:
+                    try:
+                        current = await asyncio.to_thread(
+                            factory.identities.get_identity, project.id, identity.id
+                        )
+                        if current is None or current.active_session_id != ready.session_id:
+                            await self.app.state.role_sessions.discard(ready.session_id)
+                    except Exception:
+                        logging.getLogger(__name__).warning(
+                            "Could not discard unbound rollover candidate %s",
+                            ready.session_id,
+                            exc_info=True,
+                        )
+
+                await await_cleanup_task(asyncio.create_task(discard_unbound()))
+            raise
         finally:
             await asyncio.to_thread(
                 store.replace_label_if,
@@ -510,7 +595,9 @@ class LeadRollover:
         )
         if identity is None or identity.active_session_id != successor_id:
             return False
-        successor = await asyncio.to_thread(store.get_conversation, successor_id)
+        successor = await asyncio.to_thread(
+            store.get_conversation, successor_id, label_keys=(PREDECESSOR, FINISHED)
+        )
         if successor is None:
             return False
         if successor.labels.get(FINISHED):
@@ -522,7 +609,9 @@ class LeadRollover:
         if old is not None:
             state = _claim_state(old.labels.get(RESERVATION))
             if state is None:
-                old = await asyncio.to_thread(store.get_conversation, old.id)
+                old = await asyncio.to_thread(
+                    store.get_conversation, old.id, label_keys=(RESERVATION,)
+                )
                 state = _claim_state(old.labels.get(RESERVATION)) if old is not None else None
                 if old is not None and state is None:
                     return False
@@ -597,6 +686,8 @@ class LeadRollover:
                 ):
                     return False
                 inputs = self.inputs
+                if inputs is not None:
+                    await inputs.resume_receipt_watches(old_id)
                 file_ids, expected_input_ids = await self._copy_pending_files(old_id, successor_id)
                 if not await asyncio.to_thread(
                     store.transfer_pending_inputs,
@@ -606,8 +697,6 @@ class LeadRollover:
                     attempt_id=attempt_id,
                     expected_input_ids=expected_input_ids,
                 ):
-                    if inputs is not None:
-                        await inputs.resume_receipt_watches(old_id)
                     return False
                 if not self.writes_enabled():
                     return await reopen()
@@ -652,7 +741,7 @@ class LeadRollover:
             )
             if not await deliver(item.id, text, item.created_by):
                 return False
-        current = await asyncio.to_thread(store.get_conversation, old.id)
+        current = await asyncio.to_thread(store.get_conversation, old.id, label_keys=())
         count = (current.next_position or 0) - state["position"] if current else 0
         if count > LATE_ITEMS and not await deliver(
             "overflow",

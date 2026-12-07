@@ -3234,6 +3234,7 @@ def create_app(
         else None
     )
     if app.state.factory_rollover is not None:
+        conversation_store.ordinary_input_closed = app.state.factory_rollover.ordinary_input_closed
         app.state.factory_rollover.register_delivery()
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
