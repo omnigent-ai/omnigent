@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { resolveIdentity } from "@/lib/identity";
 import { getOmnigentServerIdentity } from "@/lib/host";
-import { fetchPullRequestInfo, type PullRequest } from "@/hooks/usePullRequests";
+import { fetchSessionPullRequestInfo, type PullRequest } from "@/hooks/usePullRequests";
 import {
   fetchSessionPullRequests,
   sessionPullRequestsKey,
@@ -191,7 +191,7 @@ export function useExtensionHostServices(extension: ExtensionCatalogItem) {
             // Shares the GitHub panel's cache so the runner is asked at most every 30s per session.
             const info = await queryClient.fetchQuery({
               queryKey: ["github-info", sessionId],
-              queryFn: () => fetchPullRequestInfo(sessionId),
+              queryFn: (context) => fetchSessionPullRequestInfo(sessionId, context),
               staleTime: 30_000,
             });
             pr = info.available ? info.pr : null;

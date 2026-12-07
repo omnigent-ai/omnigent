@@ -56,7 +56,7 @@ function latestRateLimited(state: PolledQuery["state"]): boolean {
 }
 
 /** The wait after `failures` failed reads in a row: 60 s doubling to 15 min. */
-function failureBackoff(failures: number): number {
+export function failureBackoff(failures: number): number {
   return Math.min(FAILED_READ_POLL_MS * 2 ** (Math.max(failures, 1) - 1), MAX_FAILED_READ_POLL_MS);
 }
 
