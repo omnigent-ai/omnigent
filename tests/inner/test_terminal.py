@@ -2854,6 +2854,95 @@ async def test_launch_failure_names_silent_exit(
     assert message == "tmux launch failed (rc=2): <tmux produced no output>"
 
 
+@pytest.mark.parametrize("failure", ["thread_refused", "other_runtime", "os_error"])
+async def test_clipboard_worker_refusal_preserves_terminal_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+) -> None:
+    """A refused copy worker must not prevent text work or expose the host clipboard."""
+    bridge = terminal_mod.TerminalClipboardBridge(tmp_path, tmp_path / "tmux.sock")
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+    )
+    instance._clipboard_bridge = bridge
+    instance.lifecycle_trace.transfer_session("conv_clipboard_refusal")
+    start = threading.Thread.start
+    find = shutil.which
+
+    def find_tmux(command: str, mode: int = os.F_OK | os.X_OK, path: str | None = None):
+        return "/test/tmux" if command == "tmux" else find(command, mode, path)
+
+    def start_worker(thread: threading.Thread) -> None:
+        if thread is bridge._thread:
+            if failure == "thread_refused":
+                raise RuntimeError("can't start new thread")
+            if failure == "other_runtime":
+                raise RuntimeError("threads can only be started once")
+            raise OSError(errno.EIO, "clipboard initialization failed")
+        start(thread)
+
+    spawn = AsyncMock(return_value=_SuccessfulProcess())
+    monkeypatch.setattr(threading.Thread, "start", start_worker)
+    monkeypatch.setattr(terminal_mod.shutil, "which", find_tmux)
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"create_subprocess_exec": spawn})),
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger=terminal_mod.logger.name):
+            if failure == "thread_refused":
+                await instance.launch(cwd=tmp_path)
+            else:
+                error = RuntimeError if failure == "other_runtime" else OSError
+                with pytest.raises(error):
+                    await instance.launch(cwd=tmp_path)
+        assert bridge._thread is None
+        assert not bridge.socket_path.exists()
+        degraded = [
+            r
+            for r in caplog.records
+            if getattr(r, "event_name", None) == "terminal_clipboard_unavailable"
+        ]
+        if failure != "thread_refused":
+            spawn.assert_not_awaited()
+            assert not degraded
+            return
+        assert instance.running is True
+        spawn.assert_awaited_once()
+        [record] = degraded
+        assert getattr(record, "session_id", None) == "conv_clipboard_refusal"
+        attributes = getattr(record, "attributes", None)
+        assert isinstance(attributes, dict)
+        assert attributes["clipboard_available"] is False
+        assert attributes["reason"] == "thread_start_refused"
+        assert attributes["terminal_launch_id"] == instance.lifecycle_trace.launch_id
+        env = spawn.call_args.kwargs["env"]
+        assert env["PATH"].split(os.pathsep)[0] == str(bridge.bin_dir)
+
+        def copy_with_private_helper() -> subprocess.CompletedProcess[bytes]:
+            return subprocess.run(
+                [str(bridge.bin_dir / "pbcopy")],
+                input=b"private text",
+                capture_output=True,
+                env=env,
+                check=False,
+                timeout=5,
+            )
+
+        copied = await asyncio.to_thread(copy_with_private_helper)
+        assert copied.returncode == 1
+        assert copied.stdout == b""
+        assert b"Could not send text to the terminal clipboard bridge" in copied.stderr
+    finally:
+        await instance.close()
+
+
 @pytest.mark.parametrize("launch_fails", [False, True])
 async def test_launch_discards_previous_exit_diagnostics_before_starting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_fails: bool
