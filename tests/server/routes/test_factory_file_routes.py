@@ -192,6 +192,26 @@ async def test_uploads_take_the_session_attachment_types_and_limits(
     url = f"/v1/projects/{project_id}/files"
     archive = await _upload(client, url, "build.zip", b"PK", "application/zip")
     assert archive.status_code == 400 and "images, PDFs or text" in archive.text
+    for name, content_type in [
+        ("clip.mp4", "video/mp4"),
+        ("clip.webm", "video/webm"),
+        ("clip.mov", "video/quicktime"),
+        ("clip.ogv", "video/ogg"),
+        ("clip.m4v", "video/x-m4v"),
+    ]:
+        clip = _created(await _upload(client, url, name, b"video", content_type))
+        content = await client.get(clip["url"], headers=AS_ALICE)
+        assert content.status_code == 200 and content.content == b"video"
+        assert content.headers["content-disposition"].startswith("attachment;")
+        assert content.headers["x-content-type-options"] == "nosniff"
+        assert content.headers["content-security-policy"] == "sandbox"
+        assert (await client.get(clip["url"], headers=AS_BOB)).status_code == 404
+        assert (
+            await _upload(client, url, name, b"video", content_type, headers=AS_BOB)
+        ).status_code in (403, 404)
+        assert (await client.delete(f"{url}/{clip['id']}", headers=AS_ALICE)).status_code == 200
+    for declared in ("video/x-unknown", "application/zip"):
+        assert (await _upload(client, url, "clip.mp4", b"video", declared)).status_code == 400
     long_type = await _upload(client, url, content_type="text/" + "x" * 252)
     assert long_type.status_code == 400 and "Content type" in long_type.text
     assert (await _upload(client, url, "empty.txt", b"", "text/plain")).status_code == 400
@@ -221,6 +241,8 @@ async def test_uploads_take_the_session_attachment_types_and_limits(
     )
     monkeypatch.setattr(files, "attachment_upload_limit", lambda _content_type: 4)
     assert (await _upload(client, url, "big.txt", b"12345", "text/plain")).status_code == 413
+    monkeypatch.setattr(files, "MAX_ATTACHMENT_UPLOAD_BYTES", 4)
+    assert (await _upload(client, url, "big.mp4", b"12345", "video/mp4")).status_code == 413
     # A cross-site page can't post a file, since multipart skips the JSON guard.
     foreign = {**AS_ALICE, "Origin": "https://attacker.example.com"}
     assert (await _upload(client, url, headers=foreign)).status_code == 403
