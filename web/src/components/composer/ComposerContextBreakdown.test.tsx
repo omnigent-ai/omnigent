@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -105,6 +105,14 @@ function withAttachments(): SessionContextBreakdown {
   });
 }
 
+function segmentsOf(bar: HTMLElement): HTMLElement[] {
+  return Array.from(bar.querySelectorAll<HTMLElement>('[data-testid^="context-segment-"]'));
+}
+
+function usedSpan(bar: HTMLElement): HTMLElement {
+  return bar.firstElementChild as HTMLElement;
+}
+
 afterEach(cleanup);
 
 describe("ComposerContextBreakdown", () => {
@@ -147,8 +155,10 @@ describe("ComposerContextBreakdown", () => {
       }),
     );
 
-    expect(screen.getByText("30% used")).toBeInTheDocument();
-    expect(screen.getByText(/60K \/ 200K tokens, measured on the last turn/)).toBeInTheDocument();
+    expect(screen.getByText("30% full")).toBeInTheDocument();
+    // The total is the provider's report, so it carries no "~".
+    expect(screen.getByText("60K / 200K tokens")).toBeInTheDocument();
+    expect(screen.getByText(/Total measured on the last turn/)).toBeInTheDocument();
     // The remainder is shown as sent: nothing is subtracted or clamped here.
     const other = screen.getByTestId("context-row-other");
     expect(other).toHaveTextContent("~0");
@@ -170,11 +180,12 @@ describe("ComposerContextBreakdown", () => {
       }),
     );
 
-    // The ring's own figures still head the popover.
-    expect(screen.getByText("20% used")).toBeInTheDocument();
+    // The ring's own figures still head the tray.
+    expect(screen.getByText("20% full")).toBeInTheDocument();
     const prompt = screen.getByTestId("context-row-system-prompt");
     expect(prompt).toHaveAttribute("data-source", "unknown");
     expect(prompt).toHaveTextContent("Not delivered by this harness");
+    expect(prompt).not.toHaveTextContent("Not measured");
     expect(screen.getByTestId("context-row-skills")).toHaveTextContent("Skill listing (3)");
     expect(screen.getByTestId("context-row-message")).toHaveTextContent("Current message");
     expect(screen.getByTestId("context-row-cache-overhead")).toHaveTextContent("cache overhead");
@@ -251,6 +262,74 @@ describe("ComposerContextBreakdown", () => {
 
     renderBreakdown(undefined, "error");
     expect(screen.getByText("A breakdown isn't available for this session.")).toBeInTheDocument();
-    expect(screen.getByText("20% used")).toBeInTheDocument();
+    expect(screen.getByText("20% full")).toBeInTheDocument();
+    expect(segmentsOf(screen.getByTestId("context-usage-bar"))).toHaveLength(0);
+  });
+
+  it("splits the bar into a segment per row with a figure, sized against the window", () => {
+    renderBreakdown(
+      breakdown({
+        categories: [
+          row("system_prompt", 2_000),
+          row("tools", null, { detail: "MCP: github" }),
+          row("attachments", 0, { count: 1 }),
+          row("history", 10_000, { detail: "8 messages and tool calls" }),
+          row("other", 8_000),
+          row("free", 80_000, { source: "measured" }),
+        ],
+      }),
+    );
+
+    const bar = screen.getByTestId("context-usage-bar");
+    expect(bar).toHaveAttribute("aria-hidden", "true");
+    const segments = segmentsOf(bar);
+    // Rows without a figure, empty rows and the free space take no segment.
+    expect(segments.map((segment) => segment.dataset.testid)).toEqual([
+      "context-segment-system-prompt",
+      "context-segment-history",
+      "context-segment-other",
+    ]);
+    // The used span is the measured share; each segment takes its own share of it.
+    expect(usedSpan(bar).style.width).toBe("20%");
+    expect(segments.map((segment) => segment.style.flexGrow)).toEqual(["2", "10", "8"]);
+    // Each segment shares its colour with its legend swatch, from the theme palette.
+    const swatch = (testId: string) =>
+      within(screen.getByTestId(testId)).queryByTestId("context-swatch");
+    expect(segments[1]).toHaveClass("bg-chart-1");
+    // An empty row still has a figure, so its swatch keeps its colour.
+    expect(swatch("context-row-attachments")).toHaveClass("bg-chart-4");
+    expect(swatch("context-row-history")).toHaveClass("bg-chart-1");
+    expect(swatch("context-row-system-prompt")).toHaveClass("bg-chart-5");
+    // No figure: a neutral outline and its state in muted text instead of a number.
+    expect(swatch("context-row-tools")?.className).not.toMatch(/\bbg-/);
+    expect(swatch("context-row-tools")).toHaveClass("ring-1");
+    const toolsValue = within(screen.getByTestId("context-row-tools")).getByText("Not measured");
+    expect(toolsValue).toHaveClass("text-muted-foreground");
+    // The free space is the empty track.
+    expect(swatch("context-row-free")).toHaveClass("bg-muted");
+  });
+
+  it("keeps the bar inside the window when the estimates run past it", () => {
+    renderBreakdown(
+      breakdown({
+        measured: { totalTokens: 90_000, contextWindow: 100_000 },
+        categories: [row("history", 70_000), row("attachments", 60_000, { count: 2 })],
+      }),
+    );
+
+    const bar = screen.getByTestId("context-usage-bar");
+    expect(usedSpan(bar).style.width).toBe("100%");
+    expect(segmentsOf(bar).map((segment) => segment.style.flexGrow)).toEqual(["70", "30"]);
+  });
+
+  it("marks estimates with ~ and keeps each row's detail secondary", () => {
+    renderBreakdown(breakdown());
+
+    const history = screen.getByTestId("context-row-history");
+    expect(within(history).getByText("~10K")).toHaveClass("text-foreground");
+    const detail = within(history).getByText("8 messages and tool calls");
+    expect(detail).toHaveClass("text-muted-foreground", "truncate");
+    expect(history).toHaveAttribute("title", "8 messages and tool calls");
+    expect(within(screen.getByTestId("context-row-free")).getByText("80K")).toBeInTheDocument();
   });
 });

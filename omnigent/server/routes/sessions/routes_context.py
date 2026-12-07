@@ -114,10 +114,11 @@ def register_context_routes(
         """Yield the session's items newest first, a page at a time."""
         cursor: str | None = None
         scanned = 0
-        while scanned <= MAX_SCANNED_ITEMS:
+        # One item past the cap is enough to tell the scan it stopped short.
+        while (remaining := MAX_SCANNED_ITEMS + 1 - scanned) > 0:
             try:
                 page = conversation_store.list_items(
-                    session_id, limit=_SCAN_PAGE_SIZE, after=cursor, order="desc"
+                    session_id, limit=min(_SCAN_PAGE_SIZE, remaining), after=cursor, order="desc"
                 )
             except StaleCursorError:
                 # The cursor item was deleted mid-scan; report what was read.
@@ -152,6 +153,7 @@ def register_context_routes(
             labels=conv.labels,
             items_newest_first=_items_newest_first(conv.id),
             lookup_file=_file_lookup(conv.id),
+            max_items=MAX_SCANNED_ITEMS,
             measured=_measured_usage(conv, spec, harness),
         )
 

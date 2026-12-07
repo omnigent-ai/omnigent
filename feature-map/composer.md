@@ -334,10 +334,17 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   name (the later one gets a suffix such as `@README.md (file)`), Attach to
   agent from the file viewer (adds a token at the end).
 - `context-breakdown`: the context ring in the in-session workspace bar shows
-  the measured share of the window on hover, with a "Click for breakdown" hint
-  in a session; clicking it opens a breakdown of what fills the window. The
+  the measured share of the window in a hover card whose "N% context used"
+  headline is a link; it, or a click on the ring (Enter from the keyboard),
+  opens the Context usage tray docked above the composer in the slash menu's
+  slot (opening one closes the other). The tray shows "N% full" against the
+  token total, a stacked bar with one theme-coloured segment per row that has a
+  figure (free space is the empty track), and a legend row per category with
+  its swatch and value; rows without a figure show their state ("Not measured")
+  instead. Escape and the "—" control close it and return focus to the ring; a
+  click outside closes it. The landing page's ring is a plain tooltip. The
   server resolves every row against the last turn's reported usage it reads in
-  the same request, and the popover only renders them: the header and Free
+  the same request, and the tray only renders them: the total and Free
   space are measured; the system prompt, attachments and conversation history
   are size-based estimates; Other is the measured
   total minus those estimates (tool schemas, harness-added content, the last
@@ -733,7 +740,8 @@ and opens the composer with its prompt`).
 
 **Context breakdown** (open a session with at least one finished turn): hover
 the context ring at the right end of the workspace bar above the composer for
-the measured summary, then click it to open the breakdown.
+the measured summary, then click its headline or the ring to open the Context
+usage tray above the composer.
 
 **Fork dialog** (Fork in the session header menu, or Fork from here on a
 message, with a native target): the same model, effort, and permission mode
@@ -823,14 +831,19 @@ Other connection providers alone do not enable the managed MCP picker.
 composer with its prompt`).
 
 - **`context-breakdown`:** in a session with a finished turn and an attached
-  image or text file, click the context ring. Check that the header matches the
-  hover tooltip, that each row is labelled measured or estimate, and that the
-  attachment rows name the files with their sizes. Cross-check the rows with
+  image or text file, click the context ring (or the hover card's headline).
+  Check that the tray docks above the composer like the "/" menu, that its
+  summary matches the hover card, that the bar's segments match the legend's
+  swatches, that estimates carry "~", and that the attachment rows name the
+  files with their sizes. Typing "/" swaps the tray for the slash menu; Escape
+  and "—" close it back to the ring. Cross-check the rows with
   `measured` and `categories` from `GET /v1/sessions/<id>/context-breakdown`;
   on a harness without an instruction channel (e.g. Cursor's terminal agent)
   the System prompt row reads "Not delivered by this harness". Component coverage:
-  `web/src/components/composer/ComposerContextBreakdown.test.tsx` and
-  `web/src/components/composer/ComposerContextRing.test.tsx`; server
+  `web/src/components/composer/ComposerContextBreakdown.test.tsx`,
+  `web/src/components/composer/ComposerContextTray.test.tsx` and
+  `web/src/components/composer/ComposerContextRing.test.tsx`; slot sharing with
+  the slash menu: `web/src/pages/ChatPage.composer.test.tsx`; server
   rows: `tests/server/test_context_breakdown.py`; instruction delivery:
   `tests/runtime/test_prompt.py`; read access and measured total:
   `tests/server/integration/test_sessions_permissions.py::test_context_breakdown_requires_read_access`.

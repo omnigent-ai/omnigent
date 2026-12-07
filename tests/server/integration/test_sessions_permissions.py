@@ -707,6 +707,52 @@ async def test_context_breakdown_requires_read_access(
     assert rows["free"]["tokens"] == 191000
 
 
+async def test_context_breakdown_reads_one_item_past_the_scan_cap(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The last page is trimmed to the cap plus one item that marks the history partial."""
+    from omnigent.entities import NewConversationItem
+    from omnigent.entities.conversation import MessageData
+    from omnigent.server.routes.sessions import routes_context
+
+    agent = await create_test_agent(auth_client, user="bryan")
+    session_id = (await _create_session_as(auth_client, agent["id"], "user-a"))["id"]
+    monkeypatch.setattr(routes_context, "_SCAN_PAGE_SIZE", 2)
+    monkeypatch.setattr(routes_context, "MAX_SCANNED_ITEMS", 2)
+    SqlAlchemyConversationStore(db_uri).append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_1",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "abcd"}]),
+            )
+            for _ in range(6)
+        ],
+    )
+    limits: list[int] = []
+    list_items = SqlAlchemyConversationStore.list_items
+
+    def recording_list_items(self: SqlAlchemyConversationStore, *args: Any, **kwargs: Any) -> Any:
+        limits.append(kwargs["limit"])
+        return list_items(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_items", recording_list_items)
+
+    resp = await auth_client.get(
+        f"/v1/sessions/{session_id}/context-breakdown",
+        headers={"X-Forwarded-Email": "user-a"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    # A second full page would read four items; the cap needs two plus one sentinel.
+    assert limits == [2, 1]
+    history = {row["kind"]: row for row in resp.json()["categories"]}["history"]
+    assert (history["count"], history["detail"]) == (2, "At least 2 messages and tool calls")
+
+
 async def test_edit_grant_blocked_from_stop_session_requires_owner(
     auth_client: httpx.AsyncClient,
 ) -> None:

@@ -26,7 +26,6 @@ from omnigent.runner.session_history import build_session_history
 from omnigent.runtime.context_breakdown import IMAGE_TOKEN_ESTIMATE, estimate_text_tokens
 from omnigent.runtime.prompt import (
     build_instructions,
-    build_instructions_nullable,
     build_native_startup_instructions,
     dedupe_tool_output_images,
 )
@@ -590,11 +589,8 @@ def test_breakdown_lists_skills_only_when_the_prompt_carries_the_listing() -> No
 @pytest.mark.parametrize(
     ("harness", "tokens_of", "source", "detail"),
     [
-        # composed-per-turn and session-snapshot harnesses get the turn instructions.
-        ("openai-agents", "composed", "estimated", "Agent instructions and Omnigent guidance"),
+        # One harness per delivery mode; the runtime tests own the harness-to-mode dispatch.
         ("claude-sdk", "composed", "estimated", "Agent instructions and Omnigent guidance"),
-        ("opencode-native", "composed", "estimated", "Agent instructions and Omnigent guidance"),
-        # A startup channel carries the native startup form.
         ("codex-native", "startup", "estimated", "Agent instructions and Omnigent guidance"),
         (
             "cursor",
@@ -603,12 +599,9 @@ def test_breakdown_lists_skills_only_when_the_prompt_carries_the_listing() -> No
             "Agent instructions and Omnigent guidance, sent with the first message",
         ),
         ("cursor-native", None, "unknown", "Not delivered by this harness"),
-        ("kimi", None, "unknown", "Not delivered by this harness"),
-        # An in-process harness that declares no mode is still handed the instructions.
-        ("agents_sdk", "composed", "estimated", "Agent instructions and Omnigent guidance"),
     ],
 )
-def test_breakdown_system_prompt_follows_the_harness_instruction_delivery(
+def test_breakdown_system_prompt_sizes_the_delivered_instructions(
     harness: str, tokens_of: str | None, source: str, detail: str
 ) -> None:
     spec = _spec()
@@ -632,30 +625,6 @@ def test_breakdown_system_prompt_follows_the_harness_instruction_delivery(
     assert (prompt.tokens, prompt.source, prompt.detail) == (expected, source, detail)
     # An undelivered prompt is not itemized, so the remainder keeps the whole total.
     assert _category(breakdown, "other").tokens == 10_000 - (expected or 0)
-
-
-def test_breakdown_gated_harness_omits_the_fallback_line_for_an_empty_spec() -> None:
-    bare = AgentSpec(spec_version=1)
-
-    def prompt_tokens(harness: str) -> int | None:
-        breakdown = build_context_breakdown(
-            "conv_1",
-            spec=bare,
-            harness=harness,
-            labels={},
-            items_newest_first=[],
-            lookup_file=lambda _file_id: None,
-        )
-        return _category(breakdown, "system_prompt").tokens
-
-    # A gated harness gets the nullable form; the others get the fallback line too.
-    assert prompt_tokens("opencode-native") == estimate_text_tokens(
-        build_instructions_nullable(bare, None, []) or ""
-    )
-    assert prompt_tokens("openai-agents") == estimate_text_tokens(
-        build_instructions(bare, None, [])
-    )
-    assert prompt_tokens("opencode-native") != prompt_tokens("openai-agents")
 
 
 def _measured_breakdown(

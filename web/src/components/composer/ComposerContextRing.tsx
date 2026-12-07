@@ -1,16 +1,16 @@
-import { useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useCallback, useEffect, useRef, useState, type Ref } from "react";
 
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useFlyoutBoundary } from "@/hooks/useFlyoutBoundary";
 import { formatTokenCount } from "@/lib/formatCost";
-import { getSessionContextBreakdown } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
-import { ComposerContextBreakdown } from "./ComposerContextBreakdown";
 
 /** Circumference of the progress ring (r=5.5). */
 const RING_CIRCUMFERENCE = 2 * Math.PI * 5.5;
+
+/** Id of the context tray, which the ring controls. */
+export const CONTEXT_TRAY_ID = "composer-context-tray";
 
 /**
  * Whole-number percentage of the context window used, clamped to 100, or
@@ -24,6 +24,9 @@ export function contextUsedPercent(
   return Math.round(Math.min(tokensUsed / contextWindow, 1) * 100);
 }
 
+/** Shared look of the ring's hover summary, as a tooltip or as a hover card. */
+const SUMMARY_CLASS = "flex-col items-start gap-0 px-3 py-2 text-left text-sm";
+
 /**
  * Compact context-usage ring for the composer workspace bar.
  *
@@ -35,37 +38,62 @@ export function contextUsedPercent(
  * @param contextWindow - Total context window in tokens; ``<= 0``/``null``
  *   renders nothing (``0/0`` would be ``NaN%``).
  * @param tokensUsed - Tokens consumed so far, or ``null`` when unknown.
- * @param sessionId - The session whose breakdown a click opens; without one
- *   the ring is a plain tooltip.
- * @param turnActive - Whether a turn is running. An open breakdown refreshes
- *   when a turn starts and when it ends, since history can change while the
- *   measured total stays the same. It also refreshes on a new total or window.
+ * @param onToggleBreakdown - Opens or closes the session's context tray. With
+ *   it, a click on the ring or on the hover card's headline toggles the tray;
+ *   without it (no session yet) the ring is a plain tooltip.
+ * @param breakdownOpen - Whether the tray is open; the hover summary stays
+ *   quiet while it is.
+ * @param triggerRef - Receives the ring, so a closing tray can hand focus back.
  */
 export function ComposerContextRing({
   contextWindow,
   tokensUsed,
-  sessionId = null,
-  turnActive = false,
+  onToggleBreakdown,
+  breakdownOpen = false,
+  triggerRef,
   className,
 }: {
   contextWindow: number | null;
   tokensUsed: number | null;
-  sessionId?: string | null;
-  turnActive?: boolean;
+  onToggleBreakdown?: () => void;
+  breakdownOpen?: boolean;
+  triggerRef?: Ref<HTMLButtonElement>;
   className?: string;
 }) {
-  const [open, setOpen] = useState(false);
-  const [tooltipOpen, setTooltipOpen] = useState(false);
-  // The breakdown is session-local: a conversation switch starts closed.
-  useEffect(() => setOpen(false), [sessionId]);
-  const [setTrigger, tooltipBoundary] = useFlyoutBoundary<HTMLButtonElement>();
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const ringElement = useRef<HTMLButtonElement | null>(null);
+  // Focus handed back by a closing tray should not pop the summary straight up again.
+  const quietFocus = useRef(false);
+  const wasBreakdownOpen = useRef(breakdownOpen);
+  useEffect(() => {
+    if (wasBreakdownOpen.current && !breakdownOpen) {
+      // Only a close that handed focus back to the ring arms it; an outside click does not.
+      quietFocus.current = ringElement.current?.matches(":focus") ?? false;
+      setSummaryOpen(false);
+    }
+    wasBreakdownOpen.current = breakdownOpen;
+  }, [breakdownOpen]);
+  const onSummaryOpenChange = useCallback((next: boolean) => {
+    if (!next || !quietFocus.current) setSummaryOpen(next);
+  }, []);
+  const [setBoundaryTrigger, summaryBoundary] = useFlyoutBoundary<HTMLButtonElement>();
+  const setTrigger = useCallback(
+    (element: HTMLButtonElement | null) => {
+      ringElement.current = element;
+      setBoundaryTrigger(element);
+      if (typeof triggerRef === "function") triggerRef(element);
+      else if (triggerRef) (triggerRef as { current: HTMLButtonElement | null }).current = element;
+    },
+    [setBoundaryTrigger, triggerRef],
+  );
 
   const usedPct = contextUsedPercent(contextWindow, tokensUsed);
   if (contextWindow == null || tokensUsed == null || usedPct === null) return null;
 
-  // Arc, %, label, and tooltip all encode context USED: a fresh session
+  // Arc, %, label, and summary all encode context USED: a fresh session
   // shows an empty ring at 0% and the ring fills as context is consumed.
   const usedArc = Math.min(tokensUsed / contextWindow, 1) * RING_CIRCUMFERENCE;
+  const interactive = onToggleBreakdown != null;
 
   const ring = (
     <button
@@ -77,6 +105,22 @@ export function ComposerContextRing({
         className,
       )}
       aria-label={`${usedPct}% of context used`}
+      aria-expanded={interactive ? breakdownOpen : undefined}
+      aria-controls={interactive && breakdownOpen ? CONTEXT_TRAY_ID : undefined}
+      onClick={
+        interactive
+          ? () => {
+              setSummaryOpen(false);
+              onToggleBreakdown();
+            }
+          : undefined
+      }
+      onPointerEnter={() => {
+        quietFocus.current = false;
+      }}
+      onBlur={() => {
+        quietFocus.current = false;
+      }}
     >
       {/* Tight stroke bounds keep the visible icon-to-label gap consistent. */}
       <svg viewBox="1.5 1.5 13 13" width="13" height="13" fill="none" aria-hidden="true">
@@ -98,95 +142,58 @@ export function ComposerContextRing({
       </svg>
     </button>
   );
-  const tooltip = (
-    <TooltipContent
-      side="top"
-      collisionBoundary={tooltipBoundary}
-      className="flex-col items-start gap-0 px-3 py-2 text-left text-sm"
-    >
-      <p className="tabular-nums text-ui leading-tight">{usedPct}% context used</p>
-      <p className="tabular-nums text-neutral-400 leading-tight dark:text-muted-foreground">
-        {formatTokenCount(tokensUsed)} / {formatTokenCount(contextWindow)} tokens
-      </p>
-      {sessionId != null && (
-        <p className="text-neutral-400 leading-tight dark:text-muted-foreground">
-          Click for breakdown
-        </p>
-      )}
-    </TooltipContent>
+  const tokensLine = (
+    <p className="tabular-nums text-neutral-400 leading-tight dark:text-muted-foreground">
+      {formatTokenCount(tokensUsed)} / {formatTokenCount(contextWindow)} tokens
+    </p>
   );
-  if (sessionId == null) {
+
+  if (!interactive) {
     return (
       <Tooltip>
         <TooltipTrigger asChild>{ring}</TooltipTrigger>
-        {tooltip}
+        <TooltipContent side="top" collisionBoundary={summaryBoundary} className={SUMMARY_CLASS}>
+          <p className="tabular-nums text-ui leading-tight">{usedPct}% context used</p>
+          {tokensLine}
+        </TooltipContent>
       </Tooltip>
     );
   }
 
+  // A hover card rather than a tooltip, so the pointer can reach the headline link.
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      {/* The tooltip stays quiet while the breakdown it summarizes is open. */}
-      <Tooltip open={tooltipOpen && !open} onOpenChange={setTooltipOpen}>
-        {/* PopoverTrigger drops refs, so the tooltip anchors through the inner trigger. */}
-        <PopoverTrigger asChild>
-          <TooltipTrigger asChild>{ring}</TooltipTrigger>
-        </PopoverTrigger>
-        {tooltip}
-      </Tooltip>
-      <PopoverContent
+    <HoverCard
+      open={summaryOpen && !breakdownOpen}
+      onOpenChange={onSummaryOpenChange}
+      openDelay={300}
+      closeDelay={150}
+    >
+      <HoverCardTrigger asChild>{ring}</HoverCardTrigger>
+      <HoverCardContent
         side="top"
-        align="end"
-        collisionPadding={8}
-        aria-label="Context window breakdown"
-        className="max-h-[min(28rem,var(--radix-popover-content-available-height))] w-[min(22rem,calc(100vw-2rem))] overflow-y-auto p-3"
+        sideOffset={8}
+        collisionBoundary={summaryBoundary}
+        className={cn(
+          "menu-surface inline-flex w-fit max-w-xs rounded-lg bg-popover shadow-tooltip ring-0",
+          SUMMARY_CLASS,
+        )}
       >
-        <ContextBreakdownLoader
-          sessionId={sessionId}
-          turnActive={turnActive}
-          contextWindow={contextWindow}
-          tokensUsed={tokensUsed}
-        />
-      </PopoverContent>
-    </Popover>
-  );
-}
-
-/** Fetches the breakdown only while the popover body is mounted, i.e. open. */
-function ContextBreakdownLoader({
-  sessionId,
-  turnActive,
-  contextWindow,
-  tokensUsed,
-}: {
-  sessionId: string;
-  turnActive: boolean;
-  contextWindow: number;
-  tokensUsed: number;
-}) {
-  const breakdown = useQuery({
-    // A new measured total or window keys a new breakdown; turn boundaries refetch below.
-    queryKey: ["session-context-breakdown", sessionId, tokensUsed, contextWindow],
-    queryFn: ({ signal }) => getSessionContextBreakdown(sessionId, { signal }),
-    // Keep this session's last breakdown on screen while a new total's one loads.
-    placeholderData: (previous, previousQuery) =>
-      previousQuery?.queryKey[1] === sessionId ? previous : undefined,
-    staleTime: 0,
-    retry: false,
-  });
-  const { refetch } = breakdown;
-  const wasTurnActive = useRef(turnActive);
-  useEffect(() => {
-    // Refresh when a turn starts and once it settles, not per transcript entry.
-    if (wasTurnActive.current !== turnActive) void refetch();
-    wasTurnActive.current = turnActive;
-  }, [turnActive, refetch]);
-  return (
-    <ComposerContextBreakdown
-      contextWindow={contextWindow}
-      tokensUsed={tokensUsed}
-      breakdown={breakdown.data}
-      status={breakdown.status}
-    />
+        {/* Mirrors the ring's own click, which is the keyboard path to the tray. */}
+        <button
+          type="button"
+          tabIndex={-1}
+          className="cursor-pointer rounded-sm tabular-nums text-ui leading-tight underline decoration-current/40 underline-offset-2 hover:decoration-current"
+          onClick={() => {
+            setSummaryOpen(false);
+            onToggleBreakdown();
+            // The card unmounts; keep focus on the ring so Escape still reaches the tray.
+            ringElement.current?.focus();
+          }}
+        >
+          {usedPct}% context used
+        </button>
+        {tokensLine}
+      </HoverCardContent>
+    </HoverCard>
   );
 }
