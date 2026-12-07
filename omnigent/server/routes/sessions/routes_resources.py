@@ -5061,6 +5061,9 @@ def register_resources_routes(
             runner_client = await _get_runner_client_for_resource_access(
                 session_id, conversation=conv
             )
+        except WrongReplicaError:
+            # Its host id tells the client where to resend the file.
+            raise
         except OmnigentError as exc:
             raise refused(503, "runner_unavailable") from exc
         if runner_client is None:

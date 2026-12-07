@@ -8,6 +8,7 @@ import math
 import re
 import stat
 import tracemalloc
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -487,13 +488,6 @@ async def test_a_runner_that_cant_take_files_is_refused_before_the_body(
 # --- One frame on the real tunnel ---
 
 
-def test_one_capped_file_fits_a_tunnel_frame_with_room_for_its_envelope() -> None:
-    envelope_budget = 64 * 1024
-    assert math.ceil(TERMINAL_FILE_MAX_BYTES / 3) * 4 + envelope_budget < (
-        RUNNER_TUNNEL_MAX_MESSAGE_BYTES
-    )
-
-
 class _TunnelSocket:
     """A runner end of the tunnel that answers the probe and the file, keeping frame sizes."""
 
@@ -601,3 +595,97 @@ async def test_a_file_at_the_cap_crosses_the_real_tunnel_framing_under_300_mb(
     assert sent - math.ceil(len(content) / 3) * 4 < 64 * 1024
     # The buffer, its base64 body, and the frame JSON with its escaped copy: ~290 MB at the cap.
     assert peak - baseline < 300 * 1024 * 1024, peak - baseline
+
+
+class _UnroutableRouter:
+    """A router whose session lives on another replica's tunnel."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def client_for_session_resources(self, session_id: str, **_: object) -> _RoutedRunner:
+        raise self.error
+
+    client_for_session_control = client_for_session_resources
+
+
+@pytest.mark.asyncio
+async def test_keeps_the_wrong_replica_signal_for_the_client_to_resend(
+    runner_globals_reset: None,  # noqa: F811
+    data_dir: Path,
+) -> None:
+    from fastapi import Request
+    from fastapi.responses import JSONResponse
+
+    from omnigent.errors import WrongReplicaError
+
+    del runner_globals_reset, data_dir
+    wrong_replica = WrongReplicaError("host is on another replica", host_id=uuid.uuid4().hex)
+    reached: list[WrongReplicaError] = []
+    app = _app()
+
+    async def handle(request: Request, exc: Exception) -> JSONResponse:
+        del request
+        assert isinstance(exc, WrongReplicaError)
+        reached.append(exc)
+        return JSONResponse(status_code=exc.http_status, content={"host_id": exc.host_id})
+
+    app.add_exception_handler(WrongReplicaError, handle)
+    set_runner_router(_UnroutableRouter(wrong_replica))  # type: ignore[arg-type]
+
+    resp = await _post(app, _never_read(), headers={**_headers(), "Content-Length": "3"})
+
+    # The very error, with its host, reaches the handler that tells the client where to resend.
+    assert reached == [wrong_replica]
+    assert resp.status_code == wrong_replica.http_status != 503
+    assert resp.json() == {"host_id": wrong_replica.host_id}
+
+
+@pytest.mark.asyncio
+async def test_says_a_quota_refusal_the_runner_answers_after_its_probe(
+    runner: list[httpx.Request], data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del data_dir
+    monkeypatch.setattr(
+        file_staging, "_process_staging", file_staging.TerminalFileStaging(terminal_quota=1)
+    )
+
+    resp = await _post(_app())
+
+    assert [request.method for request in runner] == ["GET", "POST"]
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == {
+        "code": "terminal_quota",
+        "message": "This terminal holds too many added files. Close it to remove them.",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [{"path": "relative/shot.png"}, {"path": 7}, {}, "not json"],
+    ids=["relative", "not a string", "missing", "not json"],
+)
+async def test_refuses_a_path_the_runner_answers_badly(
+    runner_globals_reset: None,  # noqa: F811
+    data_dir: Path,
+    answer: object,
+) -> None:
+    del runner_globals_reset, data_dir
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"max_bytes": TERMINAL_FILE_MAX_BYTES})
+        if isinstance(answer, str):
+            return httpx.Response(200, text=answer)
+        return httpx.Response(200, json=answer)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://runner")
+    set_runner_router(_Router(client))  # type: ignore[arg-type]
+    try:
+        resp = await _post(_app())
+    finally:
+        await client.aclose()
+
+    assert resp.status_code == 502
+    assert resp.json()["detail"]["code"] == "failed"
