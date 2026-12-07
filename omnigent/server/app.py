@@ -977,6 +977,7 @@ def _wrong_replica_error_body(request: Request, exc: WrongReplicaError) -> dict[
         "message": f"{exc.message}; {remedy}",
         "slice_key_header": OMNIGENT_SLICE_KEY_HEADER,
         "slice_key": resend_slice_key,
+        **({"replay_safe": True} if exc.replay_safe else {}),
     }
 
 

@@ -133,19 +133,8 @@ def forwarding_destination(
         )
     elif task.user_id is not None:
         refuse()
-    if marked is None:
-        # Only an owner-created link may bootstrap its task's first manager session.
-        if binding.get("created_manager_task_id") != task.id:
-            refuse()
-        conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: ":".join(target)})
-        record(
-            factory.beta,
-            project.id,
-            "manager_associated",
-            actor=task.user_id,
-            binding_id=binding_id,
-            manager_task_id=task.id,
-        )
+    if marked is None and binding.get("created_manager_task_id") != task.id:
+        refuse()
     identity = project_router(factory, project)
     router = factory.live_identity_session(project, identity) if identity is not None else None
     if router is None or not input_available:
@@ -158,6 +147,17 @@ def forwarding_destination(
         raise OmnigentError(
             "The project router cannot take input now; retry on a later poll",
             code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
+        )
+    if marked is None:
+        # Only an owner-created link may bootstrap its task's first manager session.
+        conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: ":".join(target)})
+        record(
+            factory.beta,
+            project.id,
+            "manager_associated",
+            actor=task.user_id,
+            binding_id=binding_id,
+            manager_task_id=task.id,
         )
     # Only validated ids from the binding belong outside the untrusted fence.
     context = (

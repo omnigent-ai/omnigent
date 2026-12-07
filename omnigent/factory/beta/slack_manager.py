@@ -202,6 +202,46 @@ def manager_state(
     return "active"
 
 
+def _binding_problem(
+    factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any]
+) -> str | None:
+    if has_scheduled_task_grants(factory.slack_manager_permissions, task.id):
+        return "This Slack manager is shared; remove sharing before resuming it."
+    if payload.get("manager_task_id") == task.id:
+        if task.session_id and _usable_manager_session(factory, task) is not None:
+            return None
+        return (
+            "This Slack manager's session needs repair. Remove sharing first if needed, "
+            "then Repair, then Resume from Automations."
+        )
+    if not task.session_id:
+        # One bootstrap fire creates the session and origin needed for association.
+        return None
+    return "This Slack manager isn't associated with its link; associate it to resume it."
+
+
+def manager_binding_problem(
+    factory: FactoryRuntime, task: ScheduledTask, target: tuple[str, str]
+) -> str | None:
+    """Check Resume without changing the task, using the fire-time binding rules."""
+    project_id, binding_id = target
+    project = factory.project(project_id, refresh_gate=False)
+    if (
+        project is None
+        or factory_settings(project.config).get("enabled") is not True
+        or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
+    ):
+        return "The Slack link or its project is no longer available; the manager is paused."
+    if not factory.beta_ready():
+        raise OmnigentError(
+            "Slack manager storage is temporarily unavailable", code=ErrorCode.CONFLICT
+        )
+    binding = factory.beta.get_doc_after_gate(project_id, BINDING_KIND, binding_id)
+    if binding is None or binding.payload.get("v") != 1:
+        return "The Slack link or its project is no longer available; the manager is paused."
+    return _binding_problem(factory, task, binding.payload)
+
+
 def pause_unbound_manager(
     factory: FactoryRuntime,
     tasks: ScheduledTaskStore,
@@ -225,28 +265,13 @@ def pause_unbound_manager(
             )
         binding = factory.beta.get_doc_after_gate(project_id, BINDING_KIND, binding_id)
 
-        def binding_problem(payload: dict[str, Any]) -> str | None:
-            if has_scheduled_task_grants(factory.slack_manager_permissions, task.id):
-                return "This Slack manager is shared; remove sharing before resuming it."
-            if payload.get("manager_task_id") == task.id:
-                if task.session_id and _usable_manager_session(factory, task) is not None:
-                    return None
-                return (
-                    "This Slack manager's session needs repair. Remove sharing first if needed, "
-                    "then Repair, then Resume from Automations."
-                )
-            if not task.session_id:
-                # One bootstrap fire creates the session and origin needed for association.
-                return None
-            return "This Slack manager isn't associated with its link; associate it to resume it."
-
         if binding is not None and binding.payload.get("v") == 1:
-            if binding_problem(binding.payload) is None:
+            if _binding_problem(factory, task, binding.payload) is None:
                 return None
             # The healthy path costs one read. Recheck a refusal under the same
             # lease as association so a stale read cannot undo its resume.
             with manager_operation(factory.beta, project_id, binding_id) as payload:
-                problem = binding_problem(payload)
+                problem = _binding_problem(factory, task, payload)
                 if problem is None:
                     return None
                 _pause_unbound_task(tasks, task, target)
@@ -462,12 +487,12 @@ def stop_manager(
     permissions: PermissionStore | None = None,
     snapshot: ScheduledTask | None = None,
     guard: Callable[[], None] | None = None,
-) -> None:
+) -> bool:
     """Retire automatic tasks, keeping bounded retention work resumable on the binding."""
     del project_id
     task_id = binding.get("manager_task_id")
     if not task_id:
-        return
+        return True
     task = tasks.get(task_id)
     if task is not None:
         _require_owner(task, actor)
@@ -488,8 +513,10 @@ def stop_manager(
         grants_done = _cleanup_manager_grants(permissions, task_id, bounded=bounded)
         if bounded and (not grants_done or tasks.get(task_id) is not None):
             raise OmnigentError("Slack manager cleanup is pending", code=ErrorCode.CONFLICT)
-    elif task is not None and task.state != "deleted":
+        return grants_done
+    if task is not None and task.state != "deleted":
         tasks.update(task_id, state="paused", guard=lambda current: _require_owner(current, actor))
+    return True
 
 
 def retire_manager(
@@ -501,10 +528,10 @@ def retire_manager(
     permissions: PermissionStore | None,
     snapshot: ScheduledTask | None = None,
     guard: Callable[[], None] | None = None,
-) -> None:
-    """Keep owner edits as conflicts and log other best-effort retirement failures."""
+) -> bool:
+    """Return whether retirement succeeded; keep owner edits as conflicts."""
     try:
-        stop_manager(
+        return stop_manager(
             tasks,
             project_id,
             binding,
@@ -521,6 +548,7 @@ def retire_manager(
             binding.get("manager_task_id"),
             type(error).__name__,
         )
+        return False
 
 
 def record_manager_pause(factory: FactoryRuntime, task: ScheduledTask) -> Callable[[], None]:
@@ -757,6 +785,8 @@ def _ensure_manager(
     binding = _link_json(binding_id, payload)
     task_id = payload.get("manager_task_id")
     task = tasks.get(task_id) if task_id else None
+    if placement.guard is not None:
+        placement.guard(task)
     if task is not None:
         _require_owner(task, project.user_id)
     session_id = _usable_manager_session(factory, task) if task is not None else None

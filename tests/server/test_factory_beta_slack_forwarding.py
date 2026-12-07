@@ -414,6 +414,19 @@ async def test_server_created_manager_associates_on_first_forward(
     assert env.app.state.permission_store.get(ALICE, new_source).level == LEVEL_OWNER
     source = env.conversations.get_conversation(new_source)
     assert forwarding.MANAGER_TARGET_LABEL not in source.labels
+    with pytest.raises(OmnigentError):
+        forwarding.forwarding_destination(
+            env.app.state.factory, env.tasks, source, input_available=False
+        )
+    assert (
+        forwarding.MANAGER_TARGET_LABEL
+        not in env.conversations.get_conversation(new_source).labels
+    )
+    audit = (await env.client.get(f"/v1/projects/{env.project}/slack/audit")).json()["data"]
+    assert not any(
+        row["action"] == "manager_associated" and row.get("manager_task_id") == task_id
+        for row in audit
+    )
     destination = forwarding.forwarding_destination(env.app.state.factory, env.tasks, source)
     assert destination.session_id == env.router
     if purged_manual:
@@ -579,7 +592,9 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["none", "pause", "label", "binding", "delete", "grants"])
+@pytest.mark.parametrize(
+    "failure", ["none", "pause", "label", "binding", "delete", "grants", "resume", "sandbox"]
+)
 async def test_manual_association_stops_displaced_automatic_manager(
     manager: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -641,6 +656,29 @@ async def test_manual_association_stops_displaced_automatic_manager(
             return False
         return metadata(*args, **kwargs)
 
+    if failure in ("resume", "sandbox"):
+        env.tasks.update(
+            env.task_id,
+            state="paused",
+            execution_target="managed_sandbox" if failure == "sandbox" else "connected_host",
+        )
+
+    def refuse_resume(_conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any) -> None:
+        values = list(params.values()) if isinstance(params, dict) else list(params)
+        values = [getattr(value, "obj", value) for value in values]
+        if (
+            sql.lstrip().lower().startswith("update scheduled_tasks ")
+            and 1 in values
+            and (env.task_id in values or bytes.fromhex(env.task_id) in values)
+        ):
+            from sqlalchemy.exc import SQLAlchemyError
+
+            raise SQLAlchemyError("The driver refused the resume")
+
+    engine = get_or_create_engine(env.db_uri)
+    if failure == "resume":
+        # A driver fault after binding commit must not leave the displaced manager behind.
+        sa.event.listen(engine, "before_cursor_execute", refuse_resume)
     with monkeypatch.context() as fault:
         if failure == "pause":
             fault.setattr(env.tasks, "update", pause)
@@ -652,10 +690,25 @@ async def test_manual_association_stops_displaced_automatic_manager(
             fault.setattr(env.tasks, "delete", refuse)
         elif failure == "grants":
             fault.setattr(permissions, "delete_for_scheduled_task", refuse)
-        response = await env.client.put(env.route, json={"task_id": env.task_id})
+        try:
+            if failure == "resume":
+                from sqlalchemy.exc import SQLAlchemyError
+
+                with pytest.raises(SQLAlchemyError, match="driver refused the resume"):
+                    await env.client.put(env.route, json={"task_id": env.task_id})
+            else:
+                response = await env.client.put(env.route, json={"task_id": env.task_id})
+        finally:
+            if failure == "resume":
+                sa.event.remove(engine, "before_cursor_execute", refuse_resume)
     saved = env.app.state.factory.beta.get_doc(env.project, slack_link.BINDING_KIND, env.binding)
-    if failure in ("pause", "label", "binding"):
-        assert response.status_code in (404, 409), response.text
+    if failure == "resume":
+        assert saved.payload["manager_task_id"] == env.task_id
+        assert env.tasks.get(automatic_id) is None
+        assert permissions.list_for_scheduled_task(automatic_id)[0] == []
+        return
+    if failure in ("pause", "label", "binding", "sandbox"):
+        assert response.status_code in (400, 404, 409), response.text
         assert saved.payload["manager_task_id"] == automatic_id
         assert env.tasks.get(automatic_id).state == "active"
         assert len(env.tasks.list_runs(automatic_id)[0]) == 1
@@ -665,6 +718,14 @@ async def test_manual_association_stops_displaced_automatic_manager(
         assert saved.payload["manager_task_id"] == env.task_id
         assert removed_timers == [automatic_id]
         assert _context(env) is not None
+        audit = (await env.client.get(f"/v1/projects/{env.project}/slack/audit")).json()["data"]
+        expected = (
+            "manager_removal_failed" if failure in ("delete", "grants") else "manager_removed"
+        )
+        assert any(
+            row["action"] == expected and row.get("manager_task_id") == automatic_id
+            for row in audit
+        )
         if failure == "delete":
             assert env.tasks.get(automatic_id).state == "paused"
             assert len(env.tasks.list_runs(automatic_id)[0]) == 1
@@ -963,7 +1024,7 @@ async def test_disabled_factory_skips_only_managers_and_can_be_reenabled(
     on_fire = fire.build_on_fire(deps, launch_dispatch=launch)
     gate = "_may_be_enabled" if scope == "deployment" else "_enabled_for"
     setattr(env.app.state.factory, gate, lambda *args: False)
-    # Generic create and clone keep their core API behavior while Factory is off.
+    # Ordinary clones keep core behavior; saved manager markers still forbid duplication.
     from tests.server.test_factory_beta_slack_link import _mount_automations
 
     _mount_automations(env.app)
@@ -983,9 +1044,23 @@ async def test_disabled_factory_skips_only_managers_and_can_be_reenabled(
         )
         assert created.status_code == 200, created.text
         cloned = await env.client.post(f"/v1/scheduled-tasks/{created.json()['id']}/clone")
-        assert cloned.status_code == 200, cloned.text
+        assert cloned.status_code == 400, cloned.text
+        ordinary = await env.client.post(
+            "/v1/scheduled-tasks",
+            json={
+                "name": "Ordinary automation",
+                "prompt": "Ordinary scheduled work",
+                "agent_id": original.agent_id,
+                "rrule": "FREQ=HOURLY",
+            },
+        )
+        assert ordinary.status_code == 200, ordinary.text
+        ordinary_clone = await env.client.post(
+            f"/v1/scheduled-tasks/{ordinary.json()['id']}/clone"
+        )
+        assert ordinary_clone.status_code == 200, ordinary_clone.text
     assert not any("factory_" in sql for sql in creation_statements)
-    for saved_id in (created.json()["id"], cloned.json()["id"]):
+    for saved_id in (created.json()["id"],):
         saved = env.tasks.get(saved_id)
         assert saved.state == "active" and saved.session_id is None
         tasks._rows[saved_id] = replace(task, id=saved_id)

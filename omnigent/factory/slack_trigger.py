@@ -51,6 +51,7 @@ class ManagerPlacement:
 
     host_id: str | None = None
     execution_target: str = "connected_host"
+    guard: Callable[[ScheduledTask | None], None] | None = None
 
 
 def manager_workspace_fields(

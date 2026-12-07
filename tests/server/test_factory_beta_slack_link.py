@@ -380,6 +380,29 @@ async def test_link_provisions_one_private_continuing_manager(
     assert listed.status_code == 200, listed.text
     assert [row["id"] for row in listed.json()["scheduled_tasks"]] == [task.id]
     assert (await client.get(f"/v1/scheduled-tasks/{task.id}")).status_code == 200
+    if durable:
+        # Cloning and sharing must preserve one private poller per link.
+        cloned = await client.post(f"/v1/scheduled-tasks/{task.id}/clone")
+        assert cloned.status_code == 400, cloned.text
+        enabled = app.state.factory._may_be_enabled
+        try:
+            for factory_on in (True, False):
+                app.state.factory._may_be_enabled = lambda factory_on=factory_on: factory_on
+                with recorded_statements(engines=[app.state.factory.beta._engine]) as statements:
+                    shared = await client.put(
+                        f"/v1/scheduled-tasks/{task.id}/permissions",
+                        json={"user_id": BOB, "level": 1},
+                    )
+                assert shared.status_code == 403 and "must remain private" in shared.text, (
+                    shared.text
+                )
+                assert statements == []
+                cloned = await client.post(f"/v1/scheduled-tasks/{task.id}/clone")
+                assert cloned.status_code == 400, cloned.text
+        finally:
+            app.state.factory._may_be_enabled = enabled
+        assert app.state.permission_store.list_for_scheduled_task(task.id)[0] == []
+        assert app.state.permission_store.get(BOB, task.session_id) is None
     assert task.user_id == (ALICE if people else None) and task.project_id is None
     assert app.state.agent_store.get(task.agent_id).name == "slack-default"
     assert task.session_mode == "continue" and task.session_id is not None
@@ -958,11 +981,15 @@ async def test_deleted_project_sweep_stops_manager_before_discarding_link(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("closed", ["beta", "owner", "agent"])
+@pytest.mark.parametrize("closed", ["beta", "owner", "agent", "missing-default"])
 async def test_manager_setup_gate_refuses_before_creating_tasks(make: Any, closed: str) -> None:
     from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
+    if closed == "missing-default":
+        app.state.picker_curation = replace(
+            app.state.picker_curation, default_agent_name="missing"
+        )
     if closed == "beta":
         app.state.factory._beta_ready = lambda: False
     if closed == "owner":
@@ -973,7 +1000,13 @@ async def test_manager_setup_gate_refuses_before_creating_tasks(make: Any, close
         response = await client.post(
             path, json={"channel_id": CHANNEL} if path == paths[0] else {}, headers=headers
         )
-        assert response.status_code == (403 if closed == "agent" else 404)
+        assert response.status_code == (
+            403
+            if closed == "agent"
+            else 400
+            if closed == "missing-default" and path == paths[0]
+            else 404
+        ), response.text
     assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == []
     assert _claim(app) is None
 
@@ -1225,6 +1258,7 @@ def _mount_automations(app: FastAPI) -> None:
         "replacement-pause",
         "shared-pause-intent-failure",
         "manual-pause",
+        "move-before-lease",
     ],
 )
 async def test_owner_pause_wins_during_repair(
@@ -1270,13 +1304,35 @@ async def test_owner_pause_wins_during_repair(
             await asyncio.wait_for(release.wait(), 30)
         return await original_stat(**fields)
 
-    # The external host filesystem reply holds preparation while the owner acts.
-    monkeypatch.setattr(_workspace_validation, "_ask_host_stat", slow_host)
+    import threading
+
+    release_database = threading.Event()
+    beta_engine = app.state.factory.beta._engine
+    loop = asyncio.get_running_loop()
+
+    def hold_lease_checkout(*_args: Any) -> None:
+        nonlocal blocked
+        if not blocked and threading.current_thread().name.startswith("factory-slack-manager"):
+            blocked = True
+            loop.call_soon_threadsafe(reached.set)
+            assert release_database.wait(30)
+
+    if owner_action == "move-before-lease":
+        # The pool boundary holds Repair after placement, without holding a database lock.
+        sa.event.listen(beta_engine, "checkout", hold_lease_checkout)
+    else:
+        monkeypatch.setattr(_workspace_validation, "_ask_host_stat", slow_host)
     repairing = asyncio.create_task(client.post(f"{_links(project)}/{binding['id']}/repair"))
     winner = None
     try:
         await asyncio.wait_for(reached.wait(), 30)
         selected = original.id
+        move = None
+        if owner_action == "move-before-lease":
+            host_b = uuid.uuid4().hex
+            app.state.host_store.upsert_on_connect(host_b, "owner-second-host", ALICE)
+            app.state.host_registry.online.add(host_b)
+            move = {"host_id": host_b, "workspace": "/owner-moved"}
         if owner_action == "replacement-pause":
             selected = app.state.factory.beta.get_doc(
                 project, slack_link.BINDING_KIND, binding["id"]
@@ -1296,7 +1352,9 @@ async def test_owner_pause_wins_during_repair(
             changed = await client.patch(
                 f"/v1/scheduled-tasks/{selected}",
                 json=(
-                    {"state": "paused"}
+                    move
+                    if move is not None
+                    else {"state": "paused"}
                     if owner_action == "pause" or "pause" in owner_action
                     else {"session_id": None}
                     if owner_action == "reset"
@@ -1314,9 +1372,18 @@ async def test_owner_pause_wins_during_repair(
         winner = tasks.get(original.id)
     finally:
         release.set()
+        release_database.set()
         result = await repairing
+        if owner_action == "move-before-lease":
+            sa.event.remove(beta_engine, "checkout", hold_lease_checkout)
     saved = tasks.get(original.id)
-    if owner_action == "shared-pause-intent-failure":
+    if owner_action == "move-before-lease":
+        assert result.status_code == 409, result.text
+        assert saved == winner
+        assert saved.host_id == host_b and saved.workspace == "/owner-moved"
+        after = {row.id for row in conversations.list_conversations(limit=100).data}
+        assert after - before_sessions == {winner.session_id}
+    elif owner_action == "shared-pause-intent-failure":
         assert result.status_code == 200, result.text
         current = (await client.get(_links(project))).json()["data"][0]
         assert tasks.get(current["manager_task_id"]).state == "active"
@@ -1366,6 +1433,9 @@ async def test_privacy_repair_keeps_paused_until_owner_resumes(make: Any) -> Non
     reason = pause_unbound_manager(app.state.factory, tasks, task, (project, binding["id"]))
     assert "Repair, then Resume" in reason
     assert (await client.get(_links(project))).json()["data"][0]["manager_state"] == "needs_repair"
+    refused = await client.patch(f"/v1/scheduled-tasks/{task.id}", json={"state": "active"})
+    assert refused.status_code == 409 and "Repair, then Resume" in refused.text, refused.text
+    assert tasks.get(task.id).state == "paused"
     repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
     assert repaired.status_code == 200, repaired.text
     saved = tasks.get(repaired.json()["manager_task_id"])
@@ -1926,7 +1996,8 @@ async def test_manager_placement_follows_the_lead(
         for operation in ("repair", "reset")
         for pin_state in ("valid", "deleted", "foreign", "sandbox", "revoked")
     ]
-    + [("reset", "deleted", True)],
+    + [("reset", "deleted", True)]
+    + [("patch", pin, False) for pin in ("missing", "foreign", "revoked", "sandbox")],
 )
 async def test_manager_keeps_a_valid_pin_when_the_lead_moves(
     make: Any,
@@ -1950,6 +2021,69 @@ async def test_manager_keeps_a_valid_pin_when_the_lead_moves(
     app.state.host_registry.online.add(other_host)
     lead = app.state.factory.identities.get_identity(project, LEAD_IDENTITY_UUID)
     app.state.factory.conversation_store.set_host_id(lead.active_session_id, other_host)
+    if operation == "patch":
+        from omnigent.server.routes import _workspace_validation
+
+        requested = uuid.uuid4().hex
+        if pin_state != "missing":
+            app.state.host_store.upsert_on_connect(requested, "requested-host", ALICE)
+            app.state.host_registry.online.add(requested)
+            changes = {
+                "foreign": {"user_id": BOB},
+                "sandbox": {"sandbox_provider": "modal", "sandbox_id": uuid.uuid4().hex},
+                "revoked": {"account_generation": uuid.uuid4().hex},
+            }[pin_state]
+            with get_or_create_engine(db_uri).begin() as connection:
+                connection.execute(
+                    sa.update(SqlHost).where(SqlHost.host_id == requested).values(**changes)
+                )
+        ordinary_id = uuid.uuid4().hex
+        tasks.create(
+            ordinary_id,
+            "Ordinary task",
+            "An ordinary prompt",
+            "FREQ=HOURLY",
+            ALICE,
+            previous.agent_id,
+            "UTC",
+            host_id=previous.host_id,
+        )
+        calls = []
+        stat = _workspace_validation._ask_host_stat
+
+        async def observed_stat(**fields: Any) -> Any:
+            calls.append(fields)
+            return await stat(**fields)
+
+        monkeypatch.setattr(_workspace_validation, "_ask_host_stat", observed_stat)
+        body = {"host_id": requested, "workspace": "/owner-chosen"}
+        baseline = await client.patch(f"/v1/scheduled-tasks/{ordinary_id}", json=body)
+        # Ordinary host validation does not check registration generations at this head.
+        assert (
+            baseline.status_code == 200
+            if pin_state == "revoked"
+            else baseline.status_code in (400, 403, 404)
+        ), baseline.text
+        calls.clear()
+        conversations = app.state.factory.conversation_store
+        before = {row.id for row in conversations.list_conversations(limit=100).data}
+        response = await client.patch(f"/v1/scheduled-tasks/{previous.id}", json=body)
+        assert response.status_code == (403 if pin_state == "revoked" else baseline.status_code), (
+            response.text
+        )
+        assert tasks.get(previous.id) == previous
+        assert {row.id for row in conversations.list_conversations(limit=100).data} == before
+        assert calls == []
+        if pin_state == "revoked":
+            # Re-sending the same revoked pin must refuse even without preparing a new session.
+            pinned = tasks.update(previous.id, host_id=requested)
+            response = await client.patch(
+                f"/v1/scheduled-tasks/{previous.id}", json={"host_id": requested}
+            )
+            assert response.status_code == 403, response.text
+            assert tasks.get(previous.id) == pinned
+            assert calls == []
+        return
     if stale_workspace:
         # A host move must discard host-local paths; permissive filesystem fakes hide this.
         from omnigent.server.routes import _workspace_validation
@@ -2063,6 +2197,7 @@ async def test_reset_without_host_preserves_the_private_continuation(
         assert response.status_code == 400, response.text
         assert response.json()["error"]["code"] == "wrong_replica"
         assert response.json()["error"]["slice_key"] == previous.host_id
+        assert response.json()["error"]["replay_safe"] is True
     else:
         assert response.status_code == 409, response.text
         assert "The Lead's host is offline" in response.text

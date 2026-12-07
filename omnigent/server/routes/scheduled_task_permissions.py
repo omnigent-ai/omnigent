@@ -493,6 +493,10 @@ def register_scheduled_task_permissions_routes(
         """
         store = require_sharing(request, granting=True)
         task = await owned_task(request, scheduled_task_id)
+        from omnigent.factory.slack_trigger import factory_target
+
+        if factory_target(task.prompt) is not None:
+            raise OmnigentError("Slack managers must remain private", code=ErrorCode.FORBIDDEN)
         if not body.user_id.strip():
             raise OmnigentError(
                 "Name a user or group to share the automation with",

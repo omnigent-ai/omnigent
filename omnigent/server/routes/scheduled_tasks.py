@@ -855,6 +855,36 @@ def create_scheduled_tasks_router(
         """The live scheduler off app state, or ``None`` if not running."""
         return getattr(request.app.state, "scheduled_task_scheduler", None)
 
+    async def _validate_host(
+        request: Request,
+        *,
+        user_id: str | None,
+        host_id: str | None,
+        require_current_account: bool = False,
+    ) -> None:
+        if host_id is not None:
+            host_store = getattr(request.app.state, "host_store", None)
+            if host_store is not None:
+                host = await asyncio.to_thread(
+                    resolve_host_owner,
+                    user_id=user_id,
+                    host_id=host_id,
+                    host_store=host_store,
+                )
+                if require_current_account and user_id is not None:
+                    from omnigent.db.account_authority import account_generation
+
+                    if host.account_generation != account_generation(user_id):
+                        raise OmnigentError(
+                            "The host's account registration was revoked", code=ErrorCode.FORBIDDEN
+                        )
+                if host.sandbox_provider is not None:
+                    raise OmnigentError(
+                        "automations cannot use an existing sandbox; "
+                        "select a new sandbox for each run",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+
     async def _validate_launch_inputs(
         request: Request,
         *,
@@ -934,21 +964,7 @@ def create_scheduled_tasks_router(
                 except ValueError as exc:
                     raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
             return agent, workspace, validated_model, validated_effort
-        if host_id is not None:
-            host_store = getattr(request.app.state, "host_store", None)
-            if host_store is not None:
-                host = await asyncio.to_thread(
-                    resolve_host_owner,
-                    user_id=user_id,
-                    host_id=host_id,
-                    host_store=host_store,
-                )
-                if host.sandbox_provider is not None:
-                    raise OmnigentError(
-                        "automations cannot use an existing sandbox; "
-                        "select a new sandbox for each run",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
+        await _validate_host(request, user_id=user_id, host_id=host_id)
         if workspace is None:
             # The fire resolves an omitted workspace to the authorized host's HOME.
             return agent, None, validated_model, validated_effort
@@ -1622,6 +1638,10 @@ def create_scheduled_tasks_router(
         task = _require_owned(scheduled_task_id, scheduled_task_owner_id(owner))
         if task.kind != "automation":
             raise OmnigentError("Only an automation can be cloned", code=ErrorCode.INVALID_INPUT)
+        from omnigent.factory.slack_trigger import factory_target
+
+        if factory_target(task.prompt) is not None:
+            raise OmnigentError("Slack managers cannot be cloned", code=ErrorCode.INVALID_INPUT)
         if body is not None and body.host_id is not None and body.host_id != task.host_id:
             raise OmnigentError(
                 "host_id must be the automation's own host", code=ErrorCode.INVALID_INPUT
@@ -2493,6 +2513,19 @@ def create_scheduled_tasks_router(
                 for name in _SESSION_BOUND_FIELDS
             )
         )
+        if manager_target is not None and fields.get("state") == "active" and not resets_manager:
+            from omnigent.factory.beta.slack_manager import manager_binding_problem
+
+            assert factory is not None
+            problem = await asyncio.to_thread(
+                manager_binding_problem, factory, existing, manager_target
+            )
+            if problem is not None:
+                raise OmnigentError(problem, code=ErrorCode.CONFLICT)
+        if manager_target is not None and "host_id" in body.model_fields_set:
+            await _validate_host(
+                request, user_id=owner_id, host_id=body.host_id, require_current_account=True
+            )
         if resets_manager:
             # Only enabled Factory preparation adds a routing check before writes.
             check_host = getattr(factory, "slack_manager_check_host", None)
@@ -2500,12 +2533,19 @@ def create_scheduled_tasks_router(
                 raise OmnigentError(
                     "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
                 )
-            placement = await check_host(
-                existing.user_id,
-                fields.get("host_id", existing.host_id),
-                manager_target[0],
-                fields.get("execution_target", existing.execution_target),
-            )
+            from omnigent.errors import WrongReplicaError
+
+            try:
+                placement = await check_host(
+                    existing.user_id,
+                    fields.get("host_id", existing.host_id),
+                    manager_target[0],
+                    fields.get("execution_target", existing.execution_target),
+                )
+            except WrongReplicaError as error:
+                # Placement has made no writes; later workspace refusals have no such promise.
+                error.replay_safe = True
+                raise
             if placement is None:
                 raise OmnigentError(
                     "Start the Lead, then retry this edit", code=ErrorCode.CONFLICT

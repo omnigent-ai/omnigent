@@ -22,6 +22,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -373,12 +374,18 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         ):
             raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
         host_id = task.host_id if task is not None else None
-        return await check(
+        placement = await check(
             scheduled_task_owner_id(caller.user_id),
             host_id,
             caller.project.id,
             task.execution_target if task is not None else "connected_host",
         )
+
+        def unchanged(current: Any) -> None:
+            if current != task:
+                raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+
+        return replace(placement, guard=unchanged) if placement is not None else None
 
     async def manager_agent(request: Request, caller: BetaCaller) -> str:
         from omnigent.server.bundles import agent_for_user
@@ -395,6 +402,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if curation.default_agent_name
             else None
         )
+        if agent is None and curation.default_agent_name:
+            raise _invalid("The configured default agent is unavailable; choose another default")
         if agent is None:
             page = await asyncio.to_thread(agents.list, limit=100, order="asc")
             agent = next(
@@ -470,6 +479,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         """Link the project to a Slack channel. A channel another project holds is refused
         with 409, unless that project is gone."""
         channel_id, team_id, channel_name = _cleaned(body)
+        default_name = request.app.state.picker_curation.default_agent_name
+        if (
+            default_name
+            and await asyncio.to_thread(request.app.state.agent_store.get_by_name, default_name)
+            is None
+        ):
+            raise _invalid("The configured default agent is unavailable; choose another default")
         from omnigent.factory.beta.slack_manager import ensure_manager, manager_state
 
         found = await asyncio.to_thread(
@@ -568,7 +584,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     )
                     raise
                 if task_id:
-                    retire_manager(
+                    retired = retire_manager(
                         tasks,
                         caller.project.id,
                         payload,
@@ -578,7 +594,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     record(
                         store,
                         caller.project.id,
-                        "manager_removed",
+                        "manager_removed" if retired else "manager_removal_failed",
                         actor=caller.user_id,
                         binding_id=key,
                         manager_task_id=task_id,
@@ -679,6 +695,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 or not caller.user_id
             ):
                 raise _invalid("Choose an owner-private continuing task with this Factory target")
+            if task.execution_target == "managed_sandbox":
+                raise OmnigentError(
+                    "The Slack manager can't run in a managed sandbox yet", code=ErrorCode.CONFLICT
+                )
             source = require_owned_session(
                 task.session_id,
                 caller.user_id,
@@ -747,7 +767,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                             )
 
                     tasks.update(task.id, state="active", guard=unchanged)
-            except Exception as error:
+            except Exception:
                 if not committed:
                     restore_before_commit(
                         request,
@@ -756,29 +776,25 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         old_task,
                         previous.payload.get("manager_operation"),
                     )
-                else:
-                    _logger.warning(
-                        "Slack manager association committed; old manager remains paused (%s)",
-                        type(error).__name__,
-                    )
                 raise
-            if displaced and displaced != task.id:
-                retire_manager(
-                    tasks,
-                    caller.project.id,
-                    {**previous.payload, "manager_task_id": displaced},
-                    actor=caller.user_id,
-                    permissions=state.factory.slack_manager_permissions,
-                )
-                stopped_tasks.append(displaced)
-                record(
-                    store,
-                    caller.project.id,
-                    "manager_removed",
-                    actor=caller.user_id,
-                    binding_id=key,
-                    manager_task_id=displaced,
-                )
+            finally:
+                if committed and displaced and displaced != task.id:
+                    retired = retire_manager(
+                        tasks,
+                        caller.project.id,
+                        {**previous.payload, "manager_task_id": displaced},
+                        actor=caller.user_id,
+                        permissions=state.factory.slack_manager_permissions,
+                    )
+                    stopped_tasks.append(displaced)
+                    record(
+                        store,
+                        caller.project.id,
+                        "manager_removed" if retired else "manager_removal_failed",
+                        actor=caller.user_id,
+                        binding_id=key,
+                        manager_task_id=displaced,
+                    )
             record(
                 store,
                 caller.project.id,

@@ -289,11 +289,12 @@ def test_sync_client_resends_only_a_wrong_replica_miss_once(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "path,method",
+    "path,method,replay_safe",
     [
-        ("/v1/projects/project/slack/links", "POST"),
-        ("/v1/projects/project/slack/links/link/repair", "POST"),
-        ("/v1/scheduled-tasks/task", "PATCH"),
+        ("/v1/projects/project/slack/links", "POST", True),
+        ("/v1/projects/project/slack/links/link/repair", "POST", True),
+        ("/v1/scheduled-tasks/task", "PATCH", True),
+        ("/v1/scheduled-tasks/task", "PATCH", False),
     ],
 )
 @pytest.mark.parametrize(
@@ -310,6 +311,7 @@ def test_sync_client_resends_only_a_wrong_replica_miss_once(
 async def test_manager_setup_retries_a_named_host_only_once(
     path: str,
     method: str,
+    replay_safe: bool,
     refusals: tuple[str | None, ...],
     succeeds: bool,
 ) -> None:
@@ -328,6 +330,7 @@ async def test_manager_setup_retries_a_named_host_only_once(
                     "error": {
                         "code": "wrong_replica",
                         "slice_key": refusals[index],
+                        **({"replay_safe": True} if replay_safe else {}),
                         "message": "Wrong replica",
                     }
                 },
@@ -339,6 +342,12 @@ async def test_manager_setup_retries_a_named_host_only_once(
         base_url="http://localhost",
     ) as client:
         response = await client.request(method, path, json={"session_id": None})
+    if not replay_safe:
+        assert len(requests) == 1
+        assert (
+            response.status_code == 400 and response.json()["error"]["message"] == "Wrong replica"
+        )
+        return
     assert len(requests) == len(refusals) + int(succeeds)
     expected_keys = refusals if succeeds else refusals[:-1]
     assert [key for key, _ in requests[1:]] == list(expected_keys)
