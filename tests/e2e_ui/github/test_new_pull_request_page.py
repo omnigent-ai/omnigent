@@ -6,11 +6,12 @@ real host whose ``gh`` is the stand-in in ``_pull_request_page_gh.py``. A draft 
 marks it ready through the host, and the list's Link a PR button and ⌘K open the link picker,
 which links a pasted PR through the host. The list shows each PR's diff size and last update
 from the host's stats read, newest update first, and a merged PR in the theme's merged
-purple. A PR opened from the list shows full width, and the list shows beside it only once
-shown in that tab, which keeps it. A PR link in the chat opens a menu that shows the PR in a
-sidebar tab. A push while Changes is open keeps the previous push's changes, marked Outdated,
-until the new ones load, its file filters stay across Overview and Back, and a narrow rail
-gathers its toolbar's filters and view toggles into Diff options. With ``pull_requests_v2``
+purple. A PR's Overview names its base branch, then its head (a fork's as ``owner:branch``),
+whose name it copies. A PR opened from the list shows full width, and the list shows beside it
+only once shown in that tab, which keeps it. A PR link in the chat opens a menu that shows the
+PR in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
+Outdated, until the new ones load, its file filters stay across Overview and Back, and a narrow
+rail gathers its toolbar's filters and view toggles into Diff options. With ``pull_requests_v2``
 off, the same host's session shows the classic page in the tabs sidebar, and a checkout with
 no remote says so there instead of pointing at sign-in. On a server with sidebar v2 and Pull
 Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes, and Automatic turns
@@ -110,6 +111,8 @@ def _pull_request_stack(
     other_logins: list[str] | None = None,
     revisions: dict[str, dict[str, object]] = _REVISIONS,
     remote: bool = True,
+    head_owner: str | None = None,
+    head_ref: str | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -123,6 +126,8 @@ def _pull_request_stack(
     :param other_logins: More github.com accounts gh is signed in to, not active.
     :param revisions: The PR's files and patch, by head.
     :param remote: Whether the checkout has its ``origin`` remote on github.com.
+    :param head_owner: The owner of the fork the PR's head branch is in.
+    :param head_ref: The head branch's name as GitHub reports it.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -156,6 +161,8 @@ def _pull_request_stack(
         merged=merged,
         stats=stats,
         other_logins=other_logins,
+        head_owner=head_owner,
+        head_ref=head_ref,
     )
     write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
@@ -422,6 +429,45 @@ def test_a_merged_pull_request_shows_in_the_themes_merged_purple(
         row = merged.locator(f'[data-pull-request-row="https://github.com/{_REPO}/pull/12"]')
         icon = row.get_by_role("img", name=re.compile("merged", re.IGNORECASE))
         expect(icon).to_have_css("color", purple, timeout=60_000)
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_the_overview_names_base_then_head_and_copies_the_head_branch(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """A fork's long head branch reads after its base; Copy branch name copies the branch alone."""
+    page.emulate_media(color_scheme=color_scheme)
+    branch = "teach-the-parser-to-strip-input-before-it-splits-each-line-into-words"
+    with _pull_request_stack(tmp_path, head_owner="alice", head_ref=branch) as session:
+        page.context.grant_permissions(
+            ["clipboard-read", "clipboard-write"], origin=session.base_url
+        )
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        branches = sidebar.get_by_role("group", name=f"Merges alice:{branch} into main")
+        expect(branches.filter(visible=True)).to_have_count(1, timeout=60_000)
+        branches = branches.filter(visible=True)
+        line = branches.locator("xpath=..")
+        # The default rail is narrow: the long head truncates inside the line rather than widen it.
+        assert line.evaluate("el => el.scrollWidth <= el.clientWidth")
+        expect(branches.get_by_text(f"alice:{branch}", exact=True)).to_have_attribute(
+            "title", f"alice:{branch}"
+        )
+
+        branches.get_by_role("button", name="Copy branch name").click()
+        expect(page.get_by_text("Copied the branch name")).to_be_visible()
+        assert page.evaluate("navigator.clipboard.readText()") == branch
+
+        # With room, the branches and the change's size share one line.
+        sidebar.get_by_role("button", name="Full screen").click()
+        size = line.get_by_text(re.compile(r"^\+\d+$"))
+        expect(size).to_be_visible()
+        branches_box, size_box = branches.bounding_box(), size.bounding_box()
+        assert branches_box is not None and size_box is not None
+        middle = branches_box["y"] + branches_box["height"] / 2
+        assert abs(middle - (size_box["y"] + size_box["height"] / 2)) < 4
+        expect(line).not_to_contain_text("files")
         _assert_no_gh_call_failed(session.gh_binary)
 
 
