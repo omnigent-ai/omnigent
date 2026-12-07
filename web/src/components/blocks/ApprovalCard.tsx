@@ -33,7 +33,7 @@
 //   3. rolls back to "pending" on network error.
 
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
-import { type ComponentProps, type ReactNode, useContext, useMemo } from "react";
+import { type ComponentProps, Fragment, type ReactNode, useContext, useMemo } from "react";
 import {
   CheckIcon,
   ChevronRightIcon,
@@ -292,9 +292,29 @@ function ShellCommandView({ subject }: { subject: BashCommandSubject }) {
           {subject.command}
         </pre>
       )}
-      {subject.truncated && (
+      {subject.commandTruncated && (
         <span data-testid="approval-card-command-truncated" className="text-muted-foreground">
-          The rest of this command isn&apos;t in the request, so it isn&apos;t shown here.
+          The command was cut off in the request, so its end isn&apos;t shown here.
+        </span>
+      )}
+      {subject.sandboxDisabled && (
+        <span data-testid="approval-card-sandbox-disabled" className="font-medium text-destructive">
+          Runs outside the sandbox.
+        </span>
+      )}
+      {subject.fields.length > 0 && (
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+          {subject.fields.map((field) => (
+            <Fragment key={field.name}>
+              <dt className="font-mono text-muted-foreground">{field.name}</dt>
+              <dd className="min-w-0 break-all">{field.value}</dd>
+            </Fragment>
+          ))}
+        </dl>
+      )}
+      {subject.requestTruncated && (
+        <span data-testid="approval-card-request-truncated" className="text-muted-foreground">
+          The request was cut off, so any later fields aren&apos;t shown here.
         </span>
       )}
     </div>

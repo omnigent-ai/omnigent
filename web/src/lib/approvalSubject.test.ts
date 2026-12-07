@@ -31,13 +31,16 @@ function elicitationWithPreview(contentPreview: string): ElicitationRequest {
 }
 
 describe("bashCommandOf", () => {
-  it("returns a complete command with its newlines decoded", () => {
+  it("returns a complete command with its newlines decoded and the other fields", () => {
     const preview =
       'Bash({"command": "git add .\\ngit commit -m \\"wip\\"", "description": "Save"})';
 
     expect(bashCommandOf(preview)).toEqual({
       command: 'git add .\ngit commit -m "wip"',
-      truncated: false,
+      commandTruncated: false,
+      requestTruncated: false,
+      fields: [{ name: "description", value: "Save" }],
+      sandboxDisabled: false,
     });
   });
 
@@ -46,33 +49,59 @@ describe("bashCommandOf", () => {
 
     expect(bashCommandOf(preview)).toEqual({
       command: "echo one\ntwo and more and more and",
-      truncated: true,
+      commandTruncated: true,
+      requestTruncated: true,
+      fields: [],
+      sandboxDisabled: false,
+    });
+  });
+
+  it("reports a complete command as complete when only a later field was cut", () => {
+    const subject = bashCommandOf('Bash({"command": "ls", "description": "Lists the fi');
+
+    expect(subject).toMatchObject({
+      command: "ls",
+      commandTruncated: false,
+      requestTruncated: true,
     });
   });
 
   it("leaves out a trailing lone backslash, which may start a cut escape", () => {
     const preview = 'Bash({"command": "printf a\\';
 
-    expect(bashCommandOf(preview)).toEqual({ command: "printf a", truncated: true });
+    expect(bashCommandOf(preview)).toMatchObject({ command: "printf a", commandTruncated: true });
   });
 
   it("drops an incomplete unicode escape at the cut", () => {
     const preview = 'Bash({"command": "echo \\u00';
 
-    expect(bashCommandOf(preview)).toEqual({ command: "echo ", truncated: true });
+    expect(bashCommandOf(preview)).toMatchObject({ command: "echo ", commandTruncated: true });
   });
 
   it("reports an empty command when the cut came before the command field", () => {
     const preview = 'Bash({"description": "Lists the files in the';
 
-    expect(bashCommandOf(preview)).toEqual({ command: "", truncated: true });
+    expect(bashCommandOf(preview)).toMatchObject({ command: "", commandTruncated: true });
   });
 
   it("accepts a complete preview whose closing paren was cut away", () => {
-    expect(bashCommandOf('Bash({"command": "ls"}')).toEqual({
+    expect(bashCommandOf('Bash({"command": "ls"}')).toMatchObject({
       command: "ls",
-      truncated: false,
+      commandTruncated: false,
+      requestTruncated: false,
     });
+  });
+
+  it("reports a request that turns the sandbox off, whole or cut", () => {
+    expect(
+      bashCommandOf('Bash({"command": "printf x", "dangerouslyDisableSandbox": true})'),
+    ).toMatchObject({
+      sandboxDisabled: true,
+      fields: [{ name: "dangerouslyDisableSandbox", value: "true" }],
+    });
+    expect(bashCommandOf('Bash({"command": "ls", "dangerouslyDisableSandbox": true')).toMatchObject(
+      { sandboxDisabled: true, requestTruncated: true },
+    );
   });
 
   it("returns null for other tools and for Bash input without a command string", () => {

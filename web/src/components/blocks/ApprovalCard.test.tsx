@@ -2915,20 +2915,36 @@ describe("ApprovalCard — shell command and working directory", () => {
 
     expect(screen.getByTestId("approval-card-command").textContent).toBe("echo one\ntwo and more");
     expect(screen.getByTestId("approval-card-command-truncated")).toHaveTextContent(
-      "The rest of this command isn't in the request",
+      "The command was cut off in the request",
     );
   });
 
-  it("shows the working directory on a Claude prompt", () => {
+  it("shows the request's other fields, including a sandbox override", () => {
+    const contentPreview = `Bash(${JSON.stringify({
+      command: "printf review-check",
+      dangerouslyDisableSandbox: true,
+    })})`;
+    render(<ApprovalCard {...props} contentPreview={contentPreview} />);
+
+    expect(screen.getByTestId("approval-card-sandbox-disabled")).toHaveTextContent(
+      "Runs outside the sandbox.",
+    );
+    expect(screen.getByText("dangerouslyDisableSandbox")).toBeInTheDocument();
+    expect(screen.getByText("true")).toBeInTheDocument();
+    expect(screen.queryByTestId("approval-card-command-truncated")).toBeNull();
+  });
+
+  it("says a later field was cut off when the command itself is whole", () => {
     render(
       <ApprovalCard
         {...props}
-        contentPreview={`Bash(${JSON.stringify({ command: "ls" })})`}
-        cwd="/work/project"
+        contentPreview={'Bash({"command": "ls", "description": "Lists the fi'}
       />,
     );
 
-    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/project");
+    expect(screen.getByTestId("approval-card-command").textContent).toBe("ls");
+    expect(screen.queryByTestId("approval-card-command-truncated")).toBeNull();
+    expect(screen.getByTestId("approval-card-request-truncated")).toBeInTheDocument();
   });
 
   it("carries the working directory from a streamed prompt to the chat card", () => {

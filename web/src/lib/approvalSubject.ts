@@ -1,22 +1,31 @@
-// What a pending shell approval asks to run, read from the elicitation's `content_preview`.
-//
-// Claude's permission hook sends `Bash(<JSON of tool_input>)` as the preview, and the server cuts
-// that JSON at its own cap. A complete preview parses, so the command keeps its real line breaks.
-// A cut preview is rebuilt from the text that arrived, and the caller is told it was cut.
+// Claude previews may end mid-JSON; recover only received command text and report truncation.
 
 import type { ElicitationRequest } from "./events";
+
+export interface BashRequestField {
+  name: string;
+  /** The field's value as shown: a string as-is, anything else as JSON. */
+  value: string;
+}
 
 export interface BashCommandSubject {
   /** The command text, with its line breaks decoded from the JSON string. */
   command: string;
   /** True when the preview ended before the command did. */
-  truncated: boolean;
+  commandTruncated: boolean;
+  /** True when the preview ended early, so later request fields may be missing. */
+  requestTruncated: boolean;
+  /** The request's fields other than `command`, in order. */
+  fields: BashRequestField[];
+  /** True when the request turns the sandbox off for this command. */
+  sandboxDisabled: boolean;
 }
 
 const BASH_CALL = /^Bash\(([\s\S]*)$/;
-// The command's JSON string, up to its closing quote or the end of a cut preview. A trailing lone
-// backslash is left out, because it may be the start of an escape the cut removed.
-const COMMAND_FIELD = /"command"\s*:\s*"((?:[^"\\]|\\[\s\S])*)/;
+// The command's JSON string, up to its closing quote (group 2) or the end of a cut preview. A
+// trailing lone backslash is left out, because it may be the start of an escape the cut removed.
+const COMMAND_FIELD = /"command"\s*:\s*"((?:[^"\\]|\\[\s\S])*)("?)/;
+const SANDBOX_OFF = /"dangerouslyDisableSandbox"\s*:\s*true/;
 const SUMMARY_LIMIT = 80;
 
 /** Decode the body of a JSON string that may be cut mid-escape; falls back to the raw text. */
@@ -34,9 +43,13 @@ function decodeJsonString(raw: string): string {
   }
 }
 
+function fieldValue(value: unknown): string {
+  return typeof value === "string" ? value : JSON.stringify(value);
+}
+
 /**
- * The command of a `Bash(...)` permission preview, or null when the preview is not a Bash call
- * with a JSON input.
+ * The command and other fields of a `Bash(...)` permission preview, or null when the preview is
+ * not a Bash call with a JSON input.
  */
 export function bashCommandOf(contentPreview: string): BashCommandSubject | null {
   const call = BASH_CALL.exec(contentPreview.trim());
@@ -47,14 +60,26 @@ export function bashCommandOf(contentPreview: string): BashCommandSubject | null
   try {
     const parsed: unknown = JSON.parse(body);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const command = (parsed as Record<string, unknown>).command;
+    const { command, ...rest } = parsed as Record<string, unknown>;
     if (typeof command !== "string") return null;
-    return { command, truncated: false };
+    return {
+      command,
+      commandTruncated: false,
+      requestTruncated: false,
+      fields: Object.entries(rest).map(([name, value]) => ({ name, value: fieldValue(value) })),
+      sandboxDisabled: rest.dangerouslyDisableSandbox === true,
+    };
   } catch {
     // Not a whole JSON object: the preview was cut. Keep what the command field holds.
   }
   const field = COMMAND_FIELD.exec(body);
-  return { command: field ? decodeJsonString(field[1]) : "", truncated: true };
+  return {
+    command: field ? decodeJsonString(field[1]) : "",
+    commandTruncated: field === null || field[2] !== '"',
+    requestTruncated: true,
+    fields: [],
+    sandboxDisabled: SANDBOX_OFF.test(body),
+  };
 }
 
 /** The command's first non-empty line, shortened for a one-line summary. */
@@ -64,11 +89,7 @@ function firstLine(command: string): string {
   return text.length > SUMMARY_LIMIT ? `${text.slice(0, SUMMARY_LIMIT - 1)}…` : text;
 }
 
-/**
- * A one-line description of what a collapsed approval row asks to run, e.g.
- * `Bash · git push origin release`. Null when the prompt is not a Bash call, so the caller keeps
- * its own wording.
- */
+/** One-line label for a collapsed row, e.g. `Bash · git push origin release`. */
 export function approvalActionSummary(elicitation: ElicitationRequest): string | null {
   const shell = bashCommandOf(elicitation.contentPreview);
   if (shell === null) return null;
