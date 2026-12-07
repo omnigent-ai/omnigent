@@ -413,25 +413,32 @@ def test_schemas_are_valid_and_never_ask_for_an_owner() -> None:
 
 
 @pytest.mark.parametrize(
-    ("mode", "tool", "source", "allowed"),
+    ("mode", "tool", "mcp_server", "allowed"),
     [
-        ("dontAsk", "memory_get", "dynamic", True),
-        ("dontAsk", "memory_write", "dynamic", True),
-        ("dontAsk", "memory_delete", "dynamic", False),
-        ("dontAsk", "memory_get", "project", False),
-        ("dontAsk", "memory_write", "user", False),
-        ("plan", "memory_write", "dynamic", False),
-        ("auto", "memory_write", "dynamic", False),
-        ("default", "memory_write", "dynamic", False),
+        ("dontAsk", "memory_get", {"name": "omnigent", "source": "dynamic"}, True),
+        ("dontAsk", "memory_write", {"name": "omnigent", "source": "dynamic"}, True),
+        ("dontAsk", "memory_delete", {"name": "omnigent", "source": "dynamic"}, False),
+        ("dontAsk", "memory_get", {"name": "omnigent", "source": "project"}, False),
+        ("dontAsk", "memory_write", {"name": "omnigent", "source": "user"}, False),
+        ("plan", "memory_write", {"name": "omnigent", "source": "dynamic"}, False),
+        ("auto", "memory_write", {"name": "omnigent", "source": "dynamic"}, False),
+        ("default", "memory_write", {"name": "omnigent", "source": "dynamic"}, False),
+        ("dontAsk", "memory_get", None, False),
+        ("dontAsk", "memory_get", "omnigent", False),
+        ("dontAsk", "memory_get", {"source": "dynamic"}, False),
+        ("dontAsk", "memory_get", {"name": "other", "source": "dynamic"}, False),
     ],
 )
-def test_claude_managed_memory_decision(mode: str, tool: str, source: str, allowed: bool) -> None:
-    payload = {
+def test_claude_managed_memory_decision(
+    mode: str, tool: str, mcp_server: object, allowed: bool
+) -> None:
+    payload: dict[str, object] = {
         "hook_event_name": "PreToolUse",
         "permission_mode": mode,
         "tool_name": f"mcp__omnigent__{tool}",
-        "mcp_server": {"name": "omnigent", "source": source},
     }
+    if mcp_server is not None:
+        payload["mcp_server"] = mcp_server
     result = bridge._claude_memory_permission(payload, frozenset(_NAMES))
     assert result == (
         {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
