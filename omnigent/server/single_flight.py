@@ -13,6 +13,7 @@ from typing import Any
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.debug_logging import current_user_id
 
 SINGLE_FLIGHT_ENV = "OMNIGENT_POLL_SINGLE_FLIGHT"
 HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
@@ -29,16 +30,6 @@ HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
         r"^/v1/sessions/[^/]+/resources/github/changes$",
     )
 )
-_VOLATILE_HEADERS = frozenset(
-    {
-        b"baggage",
-        b"sentry-trace",
-        b"traceparent",
-        b"tracestate",
-        b"x-amzn-trace-id",
-        b"x-request-id",
-    }
-)
 _MAX_SHARED_BODY_BYTES = 8 * 1024 * 1024
 
 
@@ -53,23 +44,21 @@ def single_flight_enabled() -> bool:
 
 
 def _flight_key(scope: Scope) -> tuple[Any, ...]:
-    # Credentials, custom identity headers and conditional headers all count.
-    headers = tuple(
-        sorted(
-            (name.lower(), value)
-            for name, value in scope.get("headers", ())
-            if name.lower() not in _VOLATILE_HEADERS
-        )
-    )
+    headers = tuple((name.lower(), value) for name, value in scope.get("headers", ()))
     client = scope.get("client") or ("", 0)
-    return (
+    key = (
         current_workspace_id(),
+        current_user_id(),
         scope.get("root_path", ""),
         scope.get("path", ""),
         scope.get("query_string", b""),
         client[0],
         headers,
     )
+    if len({name for name, _ in headers}) != len(headers):
+        # Consumers can interpret duplicate headers differently; never share these requests.
+        return (*key, object())
+    return key
 
 
 def _shareable(messages: Iterable[Message]) -> bool:
@@ -87,11 +76,19 @@ def _shareable(messages: Iterable[Message]) -> bool:
     )
 
 
+def _copy_message(message: Message) -> Message:
+    copied = dict(message)
+    if message["type"] == "http.response.start":
+        copied["headers"] = list(message.get("headers", ()))
+    return copied
+
+
 @dataclass
 class _Result:
     messages: list[Message]
     shareable: bool
     streaming: bool
+    route: Any = None
 
 
 @dataclass
@@ -157,10 +154,12 @@ class PollSingleFlightMiddleware:
             if leading:
                 if not result.streaming:
                     for message in result.messages:
-                        await send(dict(message))
+                        await send(_copy_message(message))
             elif result.shareable:
+                if result.route is not None:
+                    scope["route"] = result.route
                 for message in result.messages:
-                    await send(dict(message))
+                    await send(_copy_message(message))
             else:
                 # Errors and oversized responses retain their per-caller execution.
                 async def run_own() -> None:
@@ -212,7 +211,7 @@ class PollSingleFlightMiddleware:
 
         try:
             await self.app(scope, _empty_request, hold)
-            return _Result(held, not streaming and _shareable(held), streaming)
+            return _Result(held, not streaming and _shareable(held), streaming, scope.get("route"))
         finally:
             if self._flights.get(key) is flight:
                 del self._flights[key]

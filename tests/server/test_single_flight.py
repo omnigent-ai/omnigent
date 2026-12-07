@@ -14,23 +14,28 @@ from typing import Any
 import httpx
 import pytest
 import sqlalchemy as sa
-from fastapi import FastAPI
-from starlette.types import Message, Scope
+from fastapi import FastAPI, Request
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Scope
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.runtime import set_runner_client
+from omnigent.server.app import request_route_template_for_metrics
+from omnigent.server.single_flight import PollSingleFlightMiddleware
 from tests.server.routes.test_factory_routes import _project
 from tests.server.test_project_access_provider import ALICE, BOB, _build_app, _seed_session
 
 
 @dataclass
 class _Poll:
-    app: FastAPI
+    app: ASGIApp
     path: str = "/v1/sessions"
     user: str = ALICE
     workspace: int = 0
+    headers: list[tuple[bytes, bytes]] | None = None
+    scope: Scope = field(default_factory=dict, init=False)
     started: asyncio.Event = field(default_factory=asyncio.Event)
     disconnect: asyncio.Event = field(default_factory=asyncio.Event)
     messages: list[Message] = field(default_factory=list)
@@ -46,10 +51,13 @@ class _Poll:
             "raw_path": self.path.encode(),
             "query_string": b"",
             "root_path": "",
-            "headers": [(b"host", b"test"), (b"x-forwarded-email", self.user.encode())],
+            "headers": self.headers
+            if self.headers is not None
+            else [(b"host", b"test"), (b"x-forwarded-email", self.user.encode())],
             "client": ("127.0.0.1", 1234),
             "server": ("test", 80),
         }
+        self.scope = scope
         request_sent = False
 
         async def receive() -> Message:
@@ -102,20 +110,66 @@ def _blocked_reads(db_uri: str, operation: str) -> Iterator[Any]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("isolation", ["same", "user", "workspace"])
+@pytest.mark.parametrize(
+    "isolation",
+    [
+        "same",
+        "user",
+        "workspace",
+        "duplicate_order",
+        "duplicate_same",
+        "custom_auth",
+        "request_ids",
+        "route_labels",
+    ],
+)
 async def test_poll_burst_shares_only_the_same_viewer(
-    runtime_init: None, db_uri: str, tmp_path: Path, isolation: str
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    isolation: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Concurrent tenant isolation and query amplification are plainly useful load contracts.
+    # Real SQL and outer metrics expose credential ambiguity and mutable replay across callers.
     session = _seed_session(db_uri, ALICE)
     with workspace_scope(1):
         other_session = _seed_session(db_uri, ALICE)
+    expected_last = [session]
+    if isolation in {"duplicate_order", "custom_auth"}:
+        expected_last = [_seed_session(db_uri, BOB)]
+    if isolation == "custom_auth":
+        monkeypatch.setenv("OMNIGENT_AUTH_HEADER", "X-Request-Id")
     app = _build_app(db_uri, tmp_path, None, "-factory")
-    polls = [_Poll(app) for _ in range(20)]
+    polls = [
+        _Poll(app)
+        for _ in range(
+            2 if isolation in {"duplicate_order", "duplicate_same", "custom_auth"} else 20
+        )
+    ]
+    executions = 1
     if isolation == "user":
         polls[-1].user = BOB
+        expected_last = []
+        executions = 2
     elif isolation == "workspace":
         polls[-1].workspace = 1
+        expected_last = [other_session]
+        executions = 2
+    elif isolation in {"duplicate_order", "duplicate_same"}:
+        credentials = [
+            (b"x-forwarded-email", ALICE.encode()),
+            (b"x-forwarded-email", BOB.encode()),
+        ]
+        polls[0].headers = [(b"host", b"test"), *credentials]
+        polls[1].headers = [
+            (b"host", b"test"),
+            *(reversed(credentials) if isolation == "duplicate_order" else credentials),
+        ]
+        executions = 2
+    elif isolation == "custom_auth":
+        for poll, user in zip(polls, (ALICE, BOB), strict=True):
+            poll.headers = [(b"host", b"test"), (b"x-request-id", user.encode())]
+        executions = 2
     tasks = [asyncio.create_task(poll.run()) for poll in polls]
     try:
         with _blocked_reads(db_uri, "omnigent.conversation_store.list_conversations") as gate:
@@ -124,20 +178,25 @@ async def test_poll_burst_shares_only_the_same_viewer(
             await asyncio.wait_for(entered.wait(), 5)
             release.set()
             await asyncio.wait_for(asyncio.gather(*tasks), 10)
-        bodies = [poll.body() for poll in polls]
-        assert [row["id"] for row in bodies[0]["data"]] == [session]
-        assert all(body == bodies[0] for body in bodies[:-1])
-        if isolation == "user":
-            assert bodies[-1]["data"] == []
-        elif isolation == "workspace":
-            assert [row["id"] for row in bodies[-1]["data"]] == [other_session]
-        else:
-            assert bodies[-1] == bodies[0]
-        # Each real list execution emits the same SQL shape; concurrent polls pay once per viewer.
-        assert len(statements) == (1 if isolation == "same" else 2), statements
-        later = _Poll(app)
-        await later.run()
-        assert later.body() == bodies[0]
+            bodies = [poll.body() for poll in polls]
+            assert [row["id"] for row in bodies[0]["data"]] == [session]
+            assert all(body == bodies[0] for body in bodies[:-1])
+            assert [row["id"] for row in bodies[-1]["data"]] == expected_last
+            assert len(statements) == executions, statements
+            if isolation == "request_ids":
+                request_ids = [
+                    Headers(raw=poll.messages[0]["headers"])["x-request-id"] for poll in polls
+                ]
+                assert len(set(request_ids)) == len(polls)
+            if isolation == "route_labels":
+                assert {
+                    request_route_template_for_metrics(Request(poll.scope)) for poll in polls
+                } == {"/v1/sessions"}
+            # A completed response is never cached; a later poll pays for another real read.
+            later = _Poll(app, headers=polls[0].headers)
+            await later.run()
+            assert later.body() == bodies[0]
+            assert len(statements) == executions + 1
     finally:
         for task in tasks:
             task.cancel()
@@ -248,3 +307,58 @@ async def test_startup_pool_runs_the_configured_number_of_blocking_calls(app: Fa
         )
         assert not any(isinstance(result, BaseException) for result in completed), completed
         assert set(completed) == set(range(size))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["non_200", "exception", "set_cookie", "oversized"])
+async def test_poll_sharing_boundaries_execute_followers_independently(boundary: str) -> None:
+    # These branches decide whether a response crosses callers.
+    entered, release = asyncio.Event(), asyncio.Event()
+    executions = 0
+
+    async def endpoint(scope: Scope, receive: Any, send: Any) -> None:
+        nonlocal executions
+        executions += 1
+        number = executions
+        if number == 1:
+            entered.set()
+            await release.wait()
+        if boundary == "exception" and number == 1:
+            raise ValueError("read failed")
+        headers = [(b"set-cookie", b"example=value")] if boundary == "set_cookie" else []
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 503 if boundary == "non_200" else 200,
+                "headers": headers,
+            }
+        )
+        await send(
+            {
+                "type": "http.response.body",
+                "body": str(number).encode() * (16 if boundary == "oversized" else 1),
+            }
+        )
+
+    app = PollSingleFlightMiddleware(endpoint, max_body_bytes=8)
+    leader, follower = _Poll(app), _Poll(app)
+    tasks = [asyncio.create_task(leader.run())]
+    try:
+        await entered.wait()
+        tasks.append(asyncio.create_task(follower.run()))
+        await follower.started.wait()
+        release.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        assert executions == 2
+        assert b"".join(m.get("body", b"") for m in follower.messages) == (
+            b"2" * (16 if boundary == "oversized" else 1)
+        )
+        if boundary == "exception":
+            assert isinstance(results[0], ValueError)
+        else:
+            assert results == [None, None]
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
