@@ -2531,11 +2531,13 @@ async def test_get_session_file_validates_ownership(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("store_method", ["list", "get"])
 async def test_slow_file_list_and_metadata_reads_keep_server_responsive(
     file_client: httpx.AsyncClient,
     file_app: FastAPI,
     file_store: Any,
     monkeypatch: pytest.MonkeyPatch,
+    store_method: str,
 ) -> None:
     """Slow list and metadata storage reads leave unrelated HTTP requests responsive."""
     session_id = "79b22ebd2309e48fdeb450c65611d51b"
@@ -2550,63 +2552,56 @@ async def test_slow_file_list_and_metadata_reads_keep_server_responsive(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    async def assert_responsive(
-        request: Any, started: threading.Event, release: threading.Event
-    ) -> httpx.Response:
-        timer = threading.Timer(1.0, release.set)
-        timer.start()
-        task = asyncio.create_task(request)
-        try:
-            assert await asyncio.to_thread(started.wait, 2)
-            before = asyncio.get_running_loop().time()
-            response = await file_client.get("/health")
-            elapsed = asyncio.get_running_loop().time() - before
-            assert response.status_code == 200
-            assert elapsed < 0.25
-            release.set()
-            return await asyncio.wait_for(task, 3)
-        finally:
-            release.set()
-            timer.cancel()
+    started = threading.Event()
+    release = threading.Event()
+    watchdog_expired = threading.Event()
+    event_loop_thread = threading.get_ident()
+    read_threads: list[int] = []
+    original_read = getattr(file_store, store_method)
 
-    original_list = file_store.list
-    list_started = threading.Event()
-    list_release = threading.Event()
+    def slow_read(*args: Any, **kwargs: Any) -> Any:
+        read_threads.append(threading.get_ident())
+        started.set()
+        release.wait()
+        return original_read(*args, **kwargs)
 
-    def slow_list(**kwargs: Any) -> Any:
-        list_started.set()
-        if not list_release.wait(3):
-            raise TimeoutError("test did not release the slow file listing")
-        return original_list(**kwargs)
+    def release_for_cleanup() -> None:
+        watchdog_expired.set()
+        release.set()
 
-    monkeypatch.setattr(file_store, "list", slow_list)
-    listed = await assert_responsive(
-        file_client.get(f"/v1/sessions/{session_id}/resources/files"),
-        list_started,
-        list_release,
-    )
-    assert listed.status_code == 200, listed.text
-    assert file_id in [row["id"] for row in listed.json()["data"]]
+    monkeypatch.setattr(file_store, store_method, slow_read)
+    url = f"/v1/sessions/{session_id}/resources/files"
+    if store_method == "get":
+        url += f"/{file_id}"
+    # This watchdog only prevents a blocking regression from hanging the test.
+    # A pass requires the health response before any release of the store.
+    watchdog = threading.Timer(5.0, release_for_cleanup)
+    watchdog.start()
+    task = asyncio.create_task(file_client.get(url))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        assert read_threads and all(
+            thread_id != event_loop_thread for thread_id in read_threads
+        ), f"file {store_method} ran on the event-loop thread"
+        assert not release.is_set()
+        assert not task.done()
+        health_response = await asyncio.wait_for(file_client.get("/health"), 2)
+        assert health_response.status_code == 200
+        assert not watchdog_expired.is_set(), "cleanup watchdog released the read"
+        assert not release.is_set()
+        assert not task.done()
+    finally:
+        release.set()
+        watchdog.cancel()
+        watchdog.join()
+        response = await asyncio.wait_for(task, 3)
 
-    original_get = file_store.get
-    get_started = threading.Event()
-    get_release = threading.Event()
-
-    def slow_get(*args: Any, **kwargs: Any) -> Any:
-        get_started.set()
-        if not get_release.wait(3):
-            raise TimeoutError("test did not release the slow file metadata read")
-        return original_get(*args, **kwargs)
-
-    monkeypatch.setattr(file_store, "get", slow_get)
-    metadata = await assert_responsive(
-        file_client.get(f"/v1/sessions/{session_id}/resources/files/{file_id}"),
-        get_started,
-        get_release,
-    )
-    assert metadata.status_code == 200, metadata.text
-    assert metadata.json()["id"] == file_id
-    assert metadata.json()["name"] == "slow.txt"
+    assert response.status_code == 200, response.text
+    if store_method == "list":
+        assert file_id in [row["id"] for row in response.json()["data"]]
+    else:
+        assert response.json()["id"] == file_id
+        assert response.json()["name"] == "slow.txt"
 
 
 @pytest.mark.asyncio
