@@ -1,3 +1,4 @@
+import { useFactoryAttention } from "@/hooks/useFactoryAttention";
 import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
@@ -709,6 +710,17 @@ export function ChatPage() {
   // the hook is skipped on renders that hit the loading/error branches,
   // tripping React's "rendered fewer hooks than expected".
   const { session: activeSession, isLoading: sessionLoading } = useSession(sessionConvId ?? null);
+  useFactoryAttention(
+    conversationsLoaded,
+    !spaceCoversChat &&
+      sessionConvId &&
+      activeConversationId === sessionConvId &&
+      !loadingConversation &&
+      !conversationLoadError
+      ? { id: sessionConvId }
+      : undefined,
+    true,
+  );
   useReportConversationShown({
     conversationId: sessionConvId,
     loadedSessionId: activeSession?.id,

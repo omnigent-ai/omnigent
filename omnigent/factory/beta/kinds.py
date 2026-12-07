@@ -208,8 +208,7 @@ RESERVED_QUEUE_CODES = frozenset({100})
 #: The first code a feature's kind or stream may take.
 FEATURE_CODE_MIN = 100
 
-#: Feature document kinds by name. A later change brings back the Inbox's attention
-#: list, so its code, 109, stays reserved. Never give it to another kind.
+#: Feature document kinds by name.
 DOC_KINDS: dict[str, DocKind] = {
     # KPI revisions: the project's, and each identity's.
     "kpi_rev": DocKind(code=100, cap=1_000, key=key_format(REVISION)),
@@ -241,6 +240,9 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=30,
     ),
     "mandate_proposal": DocKind(code=108, cap=50, key=key_format(ID)),
+    "attention": DocKind(
+        code=109, cap=500, key=key_format(SESSION_ID), scope=Scope.USER, ttl_days=30
+    ),
     # Keyed by the sha256 of the memory's path; the path is in the payload.
     "memory": DocKind(code=110, cap=1_000, key=key_format(HASH)),
     # Day, then root session. Each holds that session tree's integer micro-dollar

@@ -1045,6 +1045,7 @@ function SidebarImpl({
       collectUnreadInboxItems(
         sidebarData.inboxRows,
         (id, updatedAt, status) =>
+          !sidebarData.factoryAttention.items.some((item) => item.session_id === id) &&
           isConversationUnseen(id, updatedAt, status) &&
           (id !== activeConversationId || isExplicitlyUnread(id)),
       ).length,

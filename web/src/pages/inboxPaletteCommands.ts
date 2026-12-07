@@ -72,6 +72,20 @@ function actionId(
 /** The card's ⌘K actions, as its buttons offer them; suggestions offer none here. */
 export function inboxCardActions(entry: InboxEntry, context: InboxCardContext): InboxCardAction[] {
   switch (entry.kind) {
+    case "factory": {
+      const { item } = entry;
+      return [
+        {
+          id: actionId("open", entry, item.session_id, item.updated_at),
+          kind: "open",
+          label: `Open “${item.title}”`,
+          keywords: ["inbox", "factory", "session", item.title, item.project_name],
+          availability: AVAILABLE,
+          href: `/c/${encodeURIComponent(item.session_id)}`,
+          entry,
+        },
+      ];
+    }
     case "suggestion":
       return [];
     case "automation": {

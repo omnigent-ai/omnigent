@@ -23,6 +23,7 @@ from collections import Counter
 from collections.abc import Callable
 from typing import TYPE_CHECKING, TypeVar
 
+from omnigent.factory.beta.attention import turn_end as attention_turn_end
 from omnigent.factory.beta.cost import record
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.beta.usage import record_turn_end
@@ -35,7 +36,10 @@ _logger = logging.getLogger(__name__)
 _EventT = TypeVar("_EventT", "SessionCostDelta", "SessionTurnEnd")
 
 #: Callbacks for a turn's end in a Factory session, called with the runtime.
-TURN_END: list[Callable[[FactoryRuntime, SessionTurnEnd], None]] = [record_turn_end]
+TURN_END: list[Callable[[FactoryRuntime, SessionTurnEnd], None]] = [
+    record_turn_end,
+    attention_turn_end,
+]
 #: Callbacks for a priced turn in a Factory session, called with the runtime.
 COST_DELTA: list[Callable[[FactoryRuntime, SessionCostDelta], None]] = [record]
 

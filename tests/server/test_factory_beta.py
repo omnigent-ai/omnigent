@@ -322,18 +322,20 @@ async def test_kpi_definitions_routes_and_numeric_history(make: Any) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("features", ["", "factory"])
 async def test_usage_callback_is_registered_only_where_factory_may_be_enabled(
-    make: Any, features: str
+    make: Any, features: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Usage callback registration follows deployment-wide Factory availability."""
+    monkeypatch.setattr(hooks, "TURN_END", [hooks.record_turn_end])
     app, _, _, _ = await make(features, opted_in=bool(features))
     app.state.factory.start_beta_hooks()
     assert bool(app.state.factory._turn_callbacks) is bool(features)
 
 
 def test_usage_callback_does_not_register_for_a_per_user_flag(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A per-user flag alone does not register deployment-wide usage collection."""
+    monkeypatch.setattr(hooks, "TURN_END", [hooks.record_turn_end])
     app = beta_app(db_uri, tmp_path, "")
     app.state.feature_flags = _PilotOnlyFlags()
     app.state.factory.start_beta_hooks()
@@ -342,3 +344,165 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
         assert app.state.factory._turn_callbacks == []
     finally:
         app.state.factory.close()
+
+
+@pytest.mark.parametrize("mode", ["normal", "automatic", "off"])
+@pytest.mark.asyncio
+async def test_attention_turns_and_viewed_messages(make: Any, db_uri: str, mode: str) -> None:
+    # Real turn delivery and compare-and-clear must not resurrect a read turn or clear a newer one.
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.entities import MessageData, NewConversationItem
+    from tests._helpers.statements import recorded_statements
+
+    app, client, _project, session_id = await make(
+        "" if mode == "off" else "factory", opted_in=True
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    items = store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="r1",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "Please review"}],
+                    is_meta=mode == "automatic",
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="r1",
+                data=MessageData(
+                    role="assistant",
+                    agent="test-agent",
+                    content=[{"type": "output_text", "text": "Ready"}],
+                ),
+            ),
+        ],
+    )
+    app.state.factory.start_beta_hooks()
+    conversation = store.get_conversation(session_id)
+    with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
+        session_hooks.notify_turn_end(conversation, None, "completed")
+        assert session_hooks.flush_session_hooks()
+    if mode == "off":
+        assert statements == []
+        with recorded_statements(engines=[get_or_create_engine(db_uri)]) as reads:
+            response = await client.get("/v1/factory/attention")
+        assert response.status_code == 404 and reads == []
+        return
+    response = await client.get("/v1/factory/attention?limit=1")
+    assert response.status_code == 200, response.text
+    if mode == "automatic":
+        assert response.json()["data"] == []
+        assert app.state.factory.beta.get_user_scope(None) is None
+        return
+    [entry] = response.json()["data"]
+    assert entry["session_id"] == session_id and entry["message_id"] == items[0].id
+    path = f"/v1/factory/attention/{session_id}/clear"
+    assert (await client.post(path, json={"message_id": items[0].id})).json() == {"cleared": True}
+    session_hooks.notify_turn_end(conversation, None, "completed")
+    assert session_hooks.flush_session_hooks()
+    assert (await client.get("/v1/factory/attention")).json()["data"] == []
+    [new] = store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="r2",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "One more question"}],
+                ),
+            )
+        ],
+    )
+    session_hooks.notify_turn_end(store.get_conversation(session_id), None, "failed")
+    assert session_hooks.flush_session_hooks()
+    assert (await client.post(path, json={"message_id": items[0].id})).json() == {"cleared": False}
+    [entry] = (await client.get("/v1/factory/attention")).json()["data"]
+    assert entry["message_id"] == new.id and entry["status"] == "failed"
+    # An older captured completion arriving late cannot restore an earlier message.
+    session_hooks.notify_turn_end(conversation, None, "completed")
+    assert session_hooks.flush_session_hooks()
+    [entry] = (await client.get("/v1/factory/attention")).json()["data"]
+    assert entry["message_id"] == new.id
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "owner",
+        "other-user",
+        "archived",
+        "closed",
+        "moved",
+        "no-grant",
+        "agent",
+        "project-hidden",
+        "project-shared",
+    ],
+)
+@pytest.mark.asyncio
+async def test_attention_lists_only_live_owned_sessions(
+    make: Any, db_uri: str, state: str
+) -> None:
+    # A private marker must not reveal a session after ownership or visibility changes.
+    from omnigent.server.auth import LEVEL_OWNER
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    if state in {"project-hidden", "project-shared"}:
+        project = (
+            await client.post(
+                "/v1/projects",
+                json={"name": "Another person's board"},
+                headers={"X-Forwarded-Email": BOB},
+            )
+        ).json()["id"]
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project, actor_user_id=BOB, changes={"enabled": True}
+        )
+    if state == "project-shared":
+        entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=BOB)
+        assert entity is not None
+        SqlProjectShareProvider(db_uri).grant(entity, ALICE, LEVEL_READ, actor=BOB)
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(project_id=project, title="Private result")
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    if state != "no-grant":
+        permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    assert app.state.factory.beta.put_attention(project, ALICE, session.id, "message", "completed")
+    if state == "archived":
+        store.update_conversation(session.id, archived=True)
+    elif state == "closed":
+        store.update_conversation(session.id, title="Private result:closed:" + session.id)
+    elif state == "moved":
+        store.set_conversation_project(session.id, None)
+    headers = {"X-Forwarded-Email": BOB} if state == "other-user" else {}
+    if state == "agent":
+        headers["X-Omnigent-Orchestration-Source"] = session.id
+    response = await client.get("/v1/factory/attention?limit=1", headers=headers)
+    if state == "agent":
+        assert response.status_code == 403
+    else:
+        assert response.status_code == 200, response.text
+        rows = response.json()["data"]
+        assert [row["session_id"] for row in rows] == (
+            [session.id] if state in {"owner", "project-shared"} else []
+        )
+    if state == "other-user":
+        assert app.state.factory.beta.get_user_scope(BOB) is None
+        assert (
+            await client.post(
+                f"/v1/factory/attention/{session.id}/clear",
+                headers=headers,
+                json={"message_id": "message"},
+            )
+        ).json() == {"cleared": False}
+        assert (
+            app.state.factory.beta.get_doc(
+                app.state.factory.beta.get_user_scope(ALICE), "attention", session.id
+            ).payload["pending"]
+            is True
+        )

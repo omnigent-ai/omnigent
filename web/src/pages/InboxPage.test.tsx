@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
-import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { SidebarDataProvider, useSidebarData } from "@/hooks/useSidebarData";
 // Tests for the Inbox page (`/inbox`) — the cross-session list of pending
 // approval prompts and unseen file comments.
 //
@@ -209,6 +209,7 @@ function renderPage(
       <CapabilitiesProvider
         info={{
           ...FALLBACK_SERVER_INFO,
+          factory_available: features.factory === true,
           features: { automations_v2: taskDetailsEnabled, ...features },
         }}
       >
@@ -216,6 +217,7 @@ function renderPage(
           <MemoryRouter>
             <InboxPage />
             <LocationProbe />
+            <InboxCountProbe />
           </MemoryRouter>
         </SidebarDataProvider>
       </CapabilitiesProvider>
@@ -2646,4 +2648,44 @@ describe("the Inbox in ⌘K", () => {
     expect(command("Open “Unread Session”")).toBeDefined();
     expect(command("Reply to “Unread Session”…")).toBeUndefined();
   });
+});
+
+// The component journey guards feed rendering and the shared sidebar badge together.
+function InboxCountProbe() {
+  const { inboxCount } = useSidebarData();
+  return <output data-testid="inbox-badge">{inboxCount}</output>;
+}
+
+it("shows Factory attention with the shared Inbox badge and marks it read", async () => {
+  let pending = true;
+  const item = {
+    session_id: "factory-session",
+    message_id: "message-1",
+    project_id: "board",
+    project_name: "Release board",
+    title: "Check the release",
+    status: "completed",
+    updated_at: 100,
+  };
+  vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+    if (init?.method === "POST") {
+      pending = false;
+      return new Response(JSON.stringify({ cleared: true }));
+    }
+    return new Response(JSON.stringify({ data: pending ? [item] : [], next_cursor: null }));
+  });
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  renderPage(undefined, false, { factory: true });
+  expect(await screen.findByText("Check the release")).toBeInTheDocument();
+  expect(screen.getByTestId("inbox-badge")).toHaveTextContent("1");
+  fireEvent.click(screen.getByText("Check the release"));
+  expect(screen.getByRole("link", { name: /Open session/ })).toHaveAttribute(
+    "href",
+    "/c/factory-session",
+  );
+  fireEvent.click(screen.getByRole("button", { name: /Mark all as read/i }));
+  await waitFor(() => expect(screen.queryByText("Check the release")).not.toBeInTheDocument());
+  expect(screen.getByTestId("inbox-badge")).toHaveTextContent("0");
 });

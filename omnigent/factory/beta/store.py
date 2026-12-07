@@ -867,6 +867,127 @@ class SqlAlchemyBetaFactoryStore:
             _logger.warning("Refused a beta document over its cap: %s", exc)
             raise
 
+    def put_attention(
+        self,
+        project_id: str,
+        owner_id: str | None,
+        session_id: str,
+        message_id: str,
+        status: str,
+        *,
+        before_position: int | None = None,
+    ) -> bool:
+        """Record the latest user turn once, evicting the oldest session at the user cap."""
+        project = _project(project_id)
+        if not self._gate(project):
+            return False
+
+        def already_recorded(previous: Doc | None) -> bool:
+            if previous is None:
+                return False
+            boundary = previous.payload.get("before_position")
+            return previous.payload.get("message_id") == message_id or (
+                before_position is not None
+                and isinstance(boundary, int)
+                and boundary >= before_position
+            )
+
+        scope = self.get_user_scope(owner_id)
+        if scope is not None:
+            previous = self.get_doc(scope, "attention", session_id)
+            if already_recorded(previous):
+                return False
+        scope = self.ensure_user_scope(owner_id)
+        if scope is None:
+            return False
+        spec = _doc_kind("attention", scope)
+        key = _key(spec, session_id)
+        workspace, now = current_workspace_id(), int(self._clock())
+        table = SqlBetaFactoryDoc
+
+        def write(session: Session) -> bool:
+            require_active_account(session, owner_id)
+            self._lock_kind(session, workspace, scope, spec, now)
+            row = session.execute(
+                select(*_DOC_COLUMNS)
+                .where(*_doc_pk(workspace, scope, spec.code, key))
+                .with_for_update()
+            ).first()
+            previous = self._doc(scope, "attention", row) if row is not None else None
+            if already_recorded(previous):
+                return False
+            self._take_write(workspace, scope, "attention", spec)
+            if row is None and self._room(session, workspace, scope, spec) == 0:
+                oldest = session.scalar(
+                    select(table.doc_key)
+                    .where(
+                        table.workspace_id == workspace,
+                        table.project_id == scope,
+                        table.kind == spec.code,
+                    )
+                    .order_by(table.updated_at, table.doc_key)
+                    .limit(1)
+                    .with_for_update()
+                )
+                if oldest is not None:
+                    session.execute(
+                        delete(table).where(*_doc_pk(workspace, scope, spec.code, oldest))
+                    )
+                    self._count(session, workspace, scope, spec, -1, now)
+            self._upsert(
+                session,
+                workspace,
+                scope,
+                spec,
+                key,
+                now,
+                {
+                    "v": 1,
+                    "project_id": project,
+                    "message_id": message_id,
+                    "status": status,
+                    "pending": True,
+                    "before_position": before_position,
+                },
+                exists=row is not None,
+            )
+            return True
+
+        return self._write("put_attention", write)
+
+    def clear_attention(self, owner_id: str | None, session_id: str, message_id: str) -> bool:
+        """Acknowledge only the viewed turn, retaining its deduplication marker and expiry."""
+        scope = self.get_user_scope(owner_id)
+        if scope is None:
+            return False
+        spec = _doc_kind("attention", scope)
+        key = _key(spec, session_id)
+        workspace = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            require_active_account(session, owner_id)
+            row = session.execute(
+                select(*_DOC_COLUMNS)
+                .where(*_doc_pk(workspace, scope, spec.code, key))
+                .with_for_update()
+            ).first()
+            doc = self._doc(scope, "attention", row) if row is not None else None
+            if (
+                doc is None
+                or doc.payload.get("message_id") != message_id
+                or not doc.payload.get("pending")
+            ):
+                return False
+            self._take_write(workspace, scope, "attention", spec)
+            session.execute(
+                update(SqlBetaFactoryDoc)
+                .where(*_doc_pk(workspace, scope, spec.code, key))
+                .values(payload={**doc.payload, "pending": False})
+            )
+            return True
+
+        return self._write("clear_attention", write)
+
     def append_kpi_revision(
         self,
         project_id: str,

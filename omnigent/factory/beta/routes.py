@@ -248,6 +248,7 @@ ROUTES: list[Callable[[APIRouter, BetaGate], None]] = [memory_routes, telemetry_
 
 def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     """Mount every beta feature's routes on *app*. Runs no query."""
+    from omnigent.factory.beta.attention import add_routes as add_attention_routes
     from omnigent.factory.beta.cost import add_routes as add_cost_routes
     from omnigent.factory.beta.kpi_values import add_routes as add_kpi_value_routes
     from omnigent.factory.beta.kpis import add_routes as add_kpi_routes
@@ -257,6 +258,7 @@ def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
 
     router = APIRouter(route_class=BetaRoute, include_in_schema=False)
     gate = BetaGate(auth_provider)
+    add_attention_routes(router, gate)
     add_mandate_routes(router, gate)
     add_slack_link_routes(router, gate)
     add_cost_routes(router, gate)

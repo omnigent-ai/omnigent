@@ -1094,3 +1094,30 @@ export async function readProjectFileContent(url: string, signal?: AbortSignal):
   if (!response.ok) throw await apiErrorFromResponse(response);
   return response.blob();
 }
+
+export interface FactoryAttentionItem {
+  session_id: string;
+  message_id: string;
+  project_id: string;
+  project_name: string;
+  title: string;
+  status: string;
+  updated_at: number;
+}
+
+export interface FactoryAttentionPage {
+  data: FactoryAttentionItem[];
+  next_cursor: string | null;
+}
+
+export function listFactoryAttention(after: string | null): Promise<FactoryAttentionPage> {
+  return request(
+    `/v1/factory/attention?limit=100${after ? `&after=${encodeURIComponent(after)}` : ""}`,
+  );
+}
+
+export function clearFactoryAttention(item: FactoryAttentionItem): Promise<{ cleared: boolean }> {
+  return send(`/v1/factory/attention/${encodeURIComponent(item.session_id)}/clear`, "POST", {
+    message_id: item.message_id,
+  });
+}
