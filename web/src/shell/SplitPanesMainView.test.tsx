@@ -372,8 +372,10 @@ describe("SplitPanesMainView", () => {
     expect(await screen.findByTestId(`terminal-${SHELL_ID}`)).toBeInTheDocument();
     expect(screen.getByTestId("tasks-spot")).toHaveTextContent("chat pane row");
     const tasksSlot = document.querySelector("[data-pane-strip-tasks-host]")!;
-    // After the pane's name, and before its switch at the row's end.
-    expect(tasksSlot.previousElementSibling).toHaveAttribute("data-testid", "pane-strip-name");
+    // After the pane's title, which holds its name, and before its switch at the row's end.
+    expect(
+      tasksSlot.previousElementSibling?.querySelector("[data-testid=pane-strip-name]"),
+    ).toHaveTextContent("Chat");
     expect(
       tasksSlot.compareDocumentPosition(
         document.querySelector("[data-pane-strip-view-toggle-host]")!,

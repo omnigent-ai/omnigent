@@ -97,10 +97,13 @@ with their own terminal retain the switcher.
   composer splits again. Before any split, ⌘D and ⇧⌘D in Chat split the lone chat
   too, from its composer or after a click on its transcript, unless a fullscreen
   view is open over it. With the flag off, the classic Terminal view above stays.
-- With `floating_panes` on as well (off by default), a split's panes float as cards. Drag a
-  pane by the band around its title strip's handle; a double-click elsewhere on the strip
-  maximizes it, and a strip too narrow for both zones moves and maximizes from anywhere. A
-  pane whose shell exits closes at once, and the pane beside it takes the keyboard.
+- A split pane's title (its icon and name) is its drag grip: hovering it shows a pill with a
+  move icon. A strip too narrow for its name keeps the icon as the grip; one too narrow for the
+  icon too moves from anywhere. Move pane in the strip's menu and in ⌘K moves it from the keyboard.
+- With `floating_panes` on as well (off by default), a split's panes float as cards. Only the
+  title moves a pane, and a double-click elsewhere on the strip maximizes it; without floating
+  panes the whole strip does both. A pane whose shell exits closes at once, and the pane beside
+  it takes the keyboard.
 
 **User shells:**
 
