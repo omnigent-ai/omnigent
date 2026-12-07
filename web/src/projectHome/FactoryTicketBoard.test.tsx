@@ -2865,6 +2865,7 @@ describe("Factory ticket board levels", () => {
   });
 
   it("drops Share and keeps the board once a Manager gives up Manager", async () => {
+    identity.owner = "owner@example.com";
     // Downgrading the signed-in viewer's own grant asks first.
     const project = `/v1/projects/${PROJECT_ID}`;
     let level = LEVEL_MANAGE;
@@ -4242,6 +4243,7 @@ describe("Factory board groups", () => {
 
   // Guards filtering across HTTP paging, count proof and real comment invalidation.
   it("keeps action filters and truthful totals through the board journey", async () => {
+    identity.owner = "owner@example.com";
     let cleared = false;
     const row = ticket({ title: "Needle decision" });
     const next = ticket({ id: NEW_TICKET_ID, title: "Needle later decision" });
@@ -4251,17 +4253,17 @@ describe("Factory board groups", () => {
       extraSettings: () => ({
         ticket_filters: true,
         ticket_filter_groups: ["owner"],
-        ticket_action_filters: { needs: ["you", "input"], mine: true, unknown_counts: true },
+        ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
       }),
       override: (method, path, _body, url) => {
         if (path === "/v1/me") return [200, { user_id: "owner@example.com" }];
         const needs = url.searchParams.get("needs");
-        const mine = url.searchParams.get("mine") === "true";
+        const yours = url.searchParams.get("owner") === "owner@example.com";
         const after = url.searchParams.get("after");
         const count = {
-          count: cleared ? 0 : mine ? null : 1,
+          count: cleared ? 0 : yours ? null : 1,
           more: false,
-          complete: !mine || cleared,
+          complete: !yours || cleared,
         };
         const stages = [
           { id: "open", ...count },
@@ -4305,11 +4307,11 @@ describe("Factory board groups", () => {
             200,
             {
               data:
-                needs && !cleared && (mine || after) && url.searchParams.get("stage_id") === "open"
+                needs && !cleared && (yours || after) && url.searchParams.get("stage_id") === "open"
                   ? [row]
                   : [],
               next_cursor:
-                needs && !mine && !after && !cleared && url.searchParams.get("stage_id") === "open"
+                needs && !yours && !after && !cleared && url.searchParams.get("stage_id") === "open"
                   ? "scan"
                   : null,
             },
@@ -4367,7 +4369,10 @@ describe("Factory board groups", () => {
       recorded.some(({ path }) => path.includes("needs=you") && path.includes("after=scan")),
     ).toBe(true);
     expect(
-      recorded.some(({ path }) => path.includes("/tickets/counts") && path.includes("mine=true")),
+      recorded.some(
+        ({ path }) =>
+          path.includes("/tickets/counts") && path.includes("owner=owner%40example.com"),
+      ),
     ).toBe(true);
   });
 
@@ -4842,7 +4847,7 @@ describe("Factory board groups", () => {
       await screen.findByRole("link", { name: /Fix the login redirect/ });
       expect(screen.queryByRole("button", { name: "Group tickets into lanes" })).toBeNull();
       expect(screen.queryByRole("group", { name: "Filter tickets" })).toBeNull();
-      const grouped = /\/tickets\/(lanes|counts)|[?&](owner|needs|mine)=/;
+      const grouped = /\/tickets\/(lanes|counts)|[?&](owner|needs)=/;
       expect(recorded.filter(({ path }) => grouped.test(path))).toEqual([]);
     },
   );
@@ -5423,14 +5428,26 @@ describe("Factory board retained state", () => {
   });
 
   // Guards the unread boundary after disposable lane pages leave for another board view.
-  it.each(["stage", "search", "Owner"] as const)(
+  it.each(["stage", "search", "Owner", "seen", "aborted", "viewer"] as const)(
     "keeps the unread divider through %s navigation and a role chat round trip",
     async (view) => {
+      identity.owner = "owner@example.com";
+      let holdReadState = false;
+      let releaseReadState: ((reply: Reply) => void) | undefined;
       serve({
         owned: true,
         level: LEVEL_EDIT,
         extraSettings: () => ({ ticket_filters: true, ticket_filter_groups: ["owner"] }),
-        override: (method, path) => {
+        override: (method, path, _body, url) => {
+          if (
+            holdReadState &&
+            path.endsWith("/read-state") &&
+            url.searchParams.get("stage_id") === "open"
+          ) {
+            return new Promise<Reply>((resolve) => {
+              releaseReadState = resolve;
+            });
+          }
           if (path.endsWith("/tickets/search"))
             return [
               200,
@@ -5488,7 +5505,14 @@ describe("Factory board retained state", () => {
       expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
         "Unread",
       );
-      if (view === "search") {
+      if (view === "aborted") {
+        holdReadState = true;
+        void client.invalidateQueries({
+          queryKey: [...factoryKeys.boardView(PROJECT_ID, "owner@example.com", {}), "lane"],
+        });
+        await waitFor(() => expect(releaseReadState).toBeDefined());
+      }
+      if (["search", "seen", "aborted", "viewer"].includes(view)) {
         act(() => useProjectBoardSearchStore.getState().setQuery("login"));
         await screen.findByRole("region", { name: "Ticket search results" });
       } else if (view === "Owner") {
@@ -5507,8 +5531,39 @@ describe("Factory board retained state", () => {
           ).toHaveLength(0),
         );
       }
+      if (view === "aborted") {
+        // A canceled snapshot must not replace the pre-open boundary when it answers late.
+        await act(async () =>
+          releaseReadState!([
+            200,
+            {
+              data: [{ ticket_id: TICKET_ID, last_position: 1, seen_position: 1, unread: false }],
+              next_cursor: null,
+            },
+          ]),
+        );
+        releaseReadState = undefined;
+      }
+      if (view === "viewer") {
+        act(() => {
+          identity.owner = "other@example.test";
+          for (const listener of identity.listeners) listener();
+        });
+        await waitFor(() =>
+          expect(
+            client.getQueryCache().findAll({
+              queryKey: [...factoryKeys.boardView(PROJECT_ID, "other@example.test", {}), "search"],
+            }).length,
+          ).toBeGreaterThan(0),
+        );
+      }
       fireEvent.click(await screen.findByRole("link", { name: /Fix the login redirect/ }));
       const panel = await screen.findByTestId("factory-ticket-panel");
+      if (view === "viewer") {
+        await within(panel).findByText("Seen on staging too.");
+        expect(within(panel).queryByTestId("factory-ticket-unread-divider")).toBeNull();
+        return;
+      }
       const initialDivider = await within(panel).findByTestId("factory-ticket-unread-divider");
       expect(initialDivider.nextElementSibling).toHaveAttribute("data-ticket-event-position", "1");
       await waitFor(() =>
@@ -5545,6 +5600,14 @@ describe("Factory board retained state", () => {
       await waitFor(() =>
         expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
       );
+      if (view === "seen" || view === "aborted") {
+        fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+        fireEvent.click(await screen.findByRole("link", { name: /Fix the login redirect/ }));
+        const reopened = await screen.findByTestId("factory-ticket-panel");
+        await within(reopened).findByText("Seen on staging too.");
+        expect(within(reopened).queryByTestId("factory-ticket-unread-divider")).toBeNull();
+        return;
+      }
       // Filing a ticket from an open chat opens the new ticket, not the old chat over it.
       await openChat();
       fireEvent.click(screen.getByRole("button", { name: /New ticket/ }));

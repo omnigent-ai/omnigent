@@ -49,7 +49,7 @@ export interface FactorySettings {
   permission_level: number;
   /** Whether this server filters tickets by owner; older servers omit it. */
   ticket_filters?: boolean;
-  ticket_action_filters?: { needs: string[]; mine: boolean; unknown_counts: boolean };
+  ticket_action_filters?: { needs: string[]; unknown_counts: boolean };
   /**
    * The groups this server's database compares exactly: Owner only once owner ids do.
    * Older servers omit it.
@@ -342,11 +342,11 @@ export interface StageCount extends TicketCount {
 
 export interface TicketActions {
   needs?: "you" | "input";
-  mine?: boolean;
+  owner?: string;
 }
 
 function actionParams(actions: TicketActions) {
-  return { needs: actions.needs, mine: actions.mine ? "true" : undefined };
+  return { needs: actions.needs, ...(actions.owner !== undefined ? { owner: actions.owner } : {}) };
 }
 
 /** Unknown cells make an aggregate unknown; capped cells keep their continuation mark. */
@@ -436,7 +436,7 @@ export const factoryKeys = {
       getApiBasePath(),
       viewer,
       actions.needs ?? null,
-      actions.mine === true,
+      actions.owner ?? null,
     ] as const,
   boardReadState: (projectId: string, viewer: string | null) =>
     [
@@ -748,6 +748,10 @@ export function listCellTickets(
   signal?: AbortSignal,
   actions: TicketActions = {},
 ): Promise<Page<Ticket>> {
+  // An Owner lane and Yours intersect only when their exact owner ids match.
+  if (actions.owner !== undefined && filter.value !== actions.owner) {
+    return Promise.resolve({ data: [], next_cursor: null });
+  }
   const params = {
     stage_id: stageId,
     [filter.group]: filter.value,

@@ -399,7 +399,7 @@ function FactoryProjectHome({
             viewerId={viewerId}
             actionFiltersSupported={
               settings.data.ticket_action_filters?.unknown_counts === true &&
-              settings.data.ticket_action_filters.mine === true &&
+              settings.data.ticket_filters === true &&
               ["you", "input"].every((needs) =>
                 settings.data!.ticket_action_filters!.needs.includes(needs),
               )
@@ -637,8 +637,12 @@ export function FactoryTicketBoard({
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
   const [chosenActions, setChosenActions] = useState<TicketActions>({});
-  const actions = actionFiltersSupported ? chosenActions : {};
-  const viewerReady = viewerId !== null || (!actions.mine && actions.needs !== "you");
+  const [yours, setYours] = useState(false);
+  const actions: TicketActions = actionFiltersSupported
+    ? { ...chosenActions, owner: yours ? (viewerId ?? undefined) : undefined }
+    : {};
+  const viewerReady =
+    viewerId !== null || !actionFiltersSupported || (!yours && actions.needs !== "you");
   const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
   const viewId = JSON.stringify(viewKey);
   const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
@@ -770,10 +774,10 @@ export function FactoryTicketBoard({
           ))}
           <Button
             size="sm"
-            variant={actions.mine ? "secondary" : "ghost"}
-            aria-pressed={actions.mine === true}
+            variant={yours ? "secondary" : "ghost"}
+            aria-pressed={yours}
             disabled={viewerId === null}
-            onClick={() => setChosenActions((current) => ({ ...current, mine: !current.mine }))}
+            onClick={() => setYours((current) => !current)}
           >
             Yours
           </Button>
@@ -1090,7 +1094,7 @@ function TicketLane({
       // Both read the same page of the stage, so each card gets its read marker.
       const [tickets, reads] = await Promise.all([
         listTickets(projectId, stage.id, pageParam, actions, signal),
-        actions.needs || actions.mine
+        actions.needs || actions.owner !== undefined
           ? Promise.resolve({ data: [], next_cursor: null })
           : getReadState(projectId, stage.id, pageParam).catch(() => ({
               data: [],
