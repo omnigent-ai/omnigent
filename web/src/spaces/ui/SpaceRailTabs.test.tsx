@@ -11,6 +11,7 @@ import {
   noteSpaceStartFailed,
   requestSpaceCreateSessionMenu,
   requestSpaceRailTab,
+  beginSpaceOpening,
   resetSpaceRailRequests,
   setFullScreenSpace,
   useSpaceRailRequest,
@@ -486,6 +487,8 @@ describe("space tabs in a session's side panel", () => {
   it("leaves the session showing when the URL names a space the viewer can't read", async () => {
     vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
     vi.mocked(linkSpaceToSession).mockRejectedValue(new ApiError("Not found", 404, null));
+    // The opening screen for the space waits on the session showing it, which it never will.
+    beginSpaceOpening("9", "Unreadable");
     renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1?space=9" });
 
     await waitFor(() =>
@@ -495,6 +498,7 @@ describe("space tabs in a session's side panel", () => {
     );
     expect(screen.getByLabelText("full screen")).toHaveTextContent("no");
     expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("none");
+    await waitFor(() => expect(useSpaceRailRequest.getState().opening).toBeNull());
   });
 
   it("takes a request for its session once the tab exists, and opens the panel", async () => {
@@ -1357,6 +1361,26 @@ describe("the space beside New session", () => {
       await queryClient.refetchQueries();
     });
     await waitFor(() => expect(screen.queryByText("shows Board")).toBeNull());
+  });
+
+  it("gives way to a space's notice when its poll finds it gone, while it opens", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryDelay: 0 } },
+    });
+    renderWithSpaces(<SpaceNewSessionPanel active />, {
+      path: "/?space_start=1&space=1",
+      queryClient,
+    });
+    expect(await screen.findByText("shows Board")).toBeInTheDocument();
+    // The screen is up while the space's frame is still on its way.
+    beginSpaceOpening("1", "Board");
+
+    vi.mocked(getSpace).mockRejectedValue(new ApiError("Not found", 404, null));
+    await act(async () => {
+      await queryClient.refetchQueries();
+    });
+    await waitFor(() => expect(useSpaceRailRequest.getState().opening).toBeNull());
   });
 
   it("opens full screen when space code asks, and shows nothing without a space", async () => {

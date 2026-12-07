@@ -1016,10 +1016,17 @@ function SpaceNewSessionPane({
   onDeleted: () => void;
 }) {
   const space = useSpace(spaceId, { watch: true });
+  // A space that is gone or no longer readable shows its notice, not a frame, so an opening screen
+  // waiting on the frame gives way (see `beginSpaceOpening`).
+  const unavailable =
+    space.isError && (space.data === undefined || isSpaceUnavailable(space.error));
+  useEffect(() => {
+    if (unavailable) endSpaceOpening(spaceId);
+  }, [unavailable, spaceId]);
   if (space.isPending) return null;
   // A poll that fails for a while (the network, the server restarting) keeps the space running
   // on what was loaded; only a space that is gone or no longer readable gives way.
-  if (space.isError && (space.data === undefined || isSpaceUnavailable(space.error))) {
+  if (unavailable) {
     return (
       <SpaceUnavailable
         className="m-3"
