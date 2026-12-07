@@ -1,11 +1,8 @@
 // Markdown rendering for chat text: assistant bubbles, user bubbles, and any
 // other surface that shows agent-authored markdown.
 //
-// Two affordances beyond plain markdown, both routing to the FileViewer so a
-// file the agent names is one click away:
-//
-//   1. Inline-code paths (`` `src/App.tsx` ``): see `WorkspacePathInlineCode`.
-//   2. Markdown links whose href is a file path: see `WorkspaceFileLink`.
+// File and folder references the agent writes (markdown links, inline code,
+// bare prose paths) open the FileViewer or Files tree: see `ChatFileReference`.
 //
 // Lives apart from `BlockRenderer` so approval cards can render agent markdown
 // without importing the block dispatcher that renders them.
@@ -13,17 +10,14 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { cloneElement, createContext, useContext, useId, useMemo, useState } from "react";
-import { createPortal } from "react-dom";
+import { cloneElement, useContext, useId, useMemo, useState } from "react";
 import {
   BotIcon,
-  CopyIcon,
   FileTextIcon,
   FolderIcon,
   GitPullRequestIcon,
   MessageSquareIcon,
 } from "lucide-react";
-import { toast } from "sonner";
 import { defaultRemarkPlugins } from "streamdown";
 import remarkBreaks from "remark-breaks";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
@@ -35,39 +29,31 @@ import {
   type PullRequestRef,
 } from "@/components/ai-elements/pullRequestRefs";
 import {
+  PROSE_FILE_REFERENCE_TAG,
   sameServerSessionPath,
-  shortFileCitationLabel,
-  splitWorkspaceFileCitation,
   WORKSPACE_FILE_LINK_ATTR,
   WORKSPACE_IMAGE_ATTR,
 } from "@/components/ai-elements/streamdown-security";
+import {
+  InlineCodeFileReference,
+  MarkdownFileLink,
+  ProseFileReference,
+  STREAMDOWN_LINK_CLASS,
+  useMentionedFile,
+  type WithHastNode,
+} from "./ChatFileReference";
+import { MessageVideo, MessageVideoRowContext } from "./MessageVideo";
 import { WorkspaceMarkdownImage } from "./WorkspaceMarkdownImage";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuTrigger,
-} from "@/components/ui/context-menu";
-import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
-import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
+import { isRemoteVideoUrl } from "@/lib/video";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
-import { copyText } from "@/lib/clipboard";
-import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { cn } from "@/lib/utils";
 import { parseMentionPillTitle } from "@/lib/mentionPills";
-import {
-  useFileViewer,
-  useFileViewerConversationId,
-  useFolderOpener,
-  useIsChangedPath,
-  useWorkspacePaths,
-} from "@/shell/FileViewerContext";
-import { resolveChatFilePath, useWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
+import { useFileViewerConversationId } from "@/shell/FileViewerContext";
 import {
   type PullRequestInfo,
   pullRequestInfoQueryKey,
@@ -91,221 +77,7 @@ import {
 } from "@/shell/pullRequestReferences/PullRequestReferenceLink";
 import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
-import { showToast } from "@/components/ui/toast";
-import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
-import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
-import { useFileCommandsForTarget } from "@/shell/fileCommands/useFileCommands";
-import { useFileActionHostMounted } from "@/shell/fileCommands/fileActionStore";
 
-// Streamdown hands each component override the source hast node alongside the
-// element's own props. Overrides here spread their props onto a DOM element, so
-// they destructure `node` away first. Left in, it renders as a literal
-// node="[object Object]" attribute.
-type WithHastNode<T> = T & { node?: unknown };
-
-/** What the chat renderers know about a cited path's openability. */
-interface WorkspaceFileOpener {
-  /**
-   * Click handler opening the file in the FileViewer (or an explicitly linked
-   * folder in the Files tree), or null when the text isn't openable (no
-   * FileViewer, unresolvable path, or no such file).
-   */
-  open: (() => void) | null;
-  /**
-   * True when the path is *definitively* not openable — resolution rejected
-   * it outright (traversal segments, the root itself, …), or a parent
-   * listing genuinely completed without finding it. False while the check is
-   * still in flight, skipped, errored, or waiting on the workspace root, so
-   * a link renderer can distinguish "known dead" (give the user feedback)
-   * from "not verified yet" (stay inert).
-   */
-  unopenable: boolean;
-  /** The path resolution produced, for feedback messaging; "" when none. */
-  resolvedPath: string;
-  /** Clipboard path: host-absolute when the root is known, else the cited path. */
-  copyPath: string;
-  /** True when `open` shows a folder in the Files tree rather than a file. */
-  isFolder: boolean;
-  /** What its file actions act on: the resolved path; null when the cited path doesn't resolve. */
-  targetPath: string | null;
-}
-
-/**
- * Resolves `text` to an openable file, returning the click handler that opens
- * it in the FileViewer plus the openability verdict. Shared by the
- * inline-code and link renderers so both judge a path the same way.
- */
-function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFileOpener {
-  const openFile = useFileViewer();
-  const openFolder = useFolderOpener();
-  const isChangedPath = useIsChangedPath();
-  const conversationId = useFileViewerConversationId();
-  const { root, home } = useWorkspacePaths();
-
-  // Agents cite a file with the position they mean, `docs/notes.md:12` or
-  // `:12:7`. The position is not part of the filename, so no such path is ever
-  // in the changed-files list or on disk; drop it before resolving, but keep
-  // the line so the viewer can land on the cited change. The link shows the file
-  // name and position; the full citation stays its accessible name.
-  const citation = splitWorkspaceFileCitation(text);
-  const cited = citation.path;
-  const citedLine = citation.line;
-  // Collapse absolute / "~"-relative forms onto a workspace-relative path
-  // (matching the changed-files list and relative filesystem routes), or keep
-  // an outside-workspace path host-absolute — the FileViewer opens both.
-  // null = unresolvable (the root itself, traversal segments, "~" with no
-  // home, …) → never a link.
-  const resolution = cited ? resolveChatFilePath(cited, root, home) : null;
-  const linkPath = resolution?.path ?? null;
-  const copyPath = linkPath === null ? cited : (absoluteWorkspacePath(linkPath, root) ?? linkPath);
-  // Only paths accepted by the resolver get shared file actions.
-  const targetPath = linkPath;
-
-  // Only relative paths can be in the changed-files list (it speaks
-  // workspace-relative); an outside-workspace absolute is never a change.
-  const isChanged = !!linkPath && !linkPath.startsWith("/") && isChangedPath(linkPath);
-  // Explicit links also verify basenames; inline code keeps its path heuristic.
-  const { exists, isDirectory, settled } = useWorkspaceFileExists(
-    conversationId,
-    openFile && linkPath && !isChanged ? linkPath : null,
-    explicitLink || (resolution?.trusted ?? false) || isVideoFile(cited),
-  );
-
-  // Only explicit links open folders; the Files tree navigates by host-absolute path.
-  if (openFolder && explicitLink && isDirectory && linkPath && copyPath.startsWith("/")) {
-    return {
-      open: () => openFolder(copyPath),
-      unopenable: false,
-      resolvedPath: linkPath,
-      copyPath,
-      isFolder: true,
-      targetPath,
-    };
-  }
-
-  if (!openFile || !linkPath || !(isChanged || exists)) {
-    // An absolute / "~"-relative citation is unjudgeable until the workspace
-    // root is known — resolution returning null then means "not yet", not
-    // "never"; it self-resolves once the environment metadata loads.
-    const rootPending = root === null && (cited.startsWith("/") || cited.startsWith("~"));
-    return {
-      open: null,
-      // Without a FileViewer nothing could ever open, so "unopenable" would
-      // be noise; with one, a hard-rejected resolution is final immediately
-      // and a resolved path is final once its existence check settles with a
-      // completed listing (skipped/pending/errored checks stay unverified).
-      unopenable:
-        !!openFile && !rootPending && (linkPath === null || (settled && !exists && !isDirectory)),
-      resolvedPath: linkPath ?? "",
-      copyPath,
-      isFolder: false,
-      targetPath,
-    };
-  }
-  return {
-    open: () =>
-      citedLine === null
-        ? openFile(linkPath)
-        : openFile(linkPath, {
-            line: citedLine,
-            ...(citation.column ? { column: citation.column } : {}),
-            ...(citation.endLine ? { endLine: citation.endLine } : {}),
-          }),
-    unopenable: false,
-    resolvedPath: linkPath,
-    copyPath,
-    isFolder: false,
-    targetPath,
-  };
-}
-
-/**
- * Inline-`code` renderer that turns workspace file paths (e.g.
- * `` `src/components/App.tsx` ``) into clickable links opening the FileViewer.
- *
- * The span's text is first collapsed to a workspace-relative path: an
- * absolute (`/home/u/ws/foo.md`) or home-relative (`~/ws/foo.md`) path under
- * the workspace root is stripped down to its relative form so it matches the
- * changed-files list and the filesystem API (both speak relative paths);
- * absolute/`~` paths outside the root resolve to null and never linkify.
- *
- * That relative path is then linkified when it is either (a) a known
- * agent-changed file — resolved synchronously, the fast path, and the only
- * path that may be an uncommitted/deleted file — or (b) a path-shaped string
- * that the filesystem API confirms points at a real file in the workspace.
- * Everything else (prose-y inline code, non-existent paths) falls back to a
- * styled `<code>` matching Streamdown's default inline appearance. A link
- * displays only the file name and cited position; the full text the agent
- * wrote stays its accessible name and hover title.
- *
- * Rendered by Streamdown as a real component (via the `inlineCode` slot), so
- * it may call hooks: the existence query re-renders this span when it settles,
- * independent of whether `MessageResponse` re-renders its parent.
- */
-function WorkspacePathInlineCode({
-  children: codeChildren,
-  className,
-  node: _node,
-  ...codeProps
-}: WithHastNode<React.ComponentPropsWithoutRef<"code">>) {
-  const text = typeof codeChildren === "string" ? codeChildren : "";
-  // A backtick span is prose by default (`git status`, `useState`), so a
-  // non-openable one just stays styled inline code — only an explicit
-  // markdown link (WorkspaceFileLink) earns dead-path feedback.
-  const { open: openWorkspaceFile } = useWorkspaceFileOpener(text);
-
-  if (openWorkspaceFile) {
-    const shortLabel = shortFileCitationLabel(text);
-    // Rendered as an inline <code> (not a <button>): a button is laid out as
-    // an atomic inline-block, so a long path can't break across lines and
-    // drops below the list marker as a whole unit. An inline <code> flows and
-    // wraps like the surrounding text; role/tabIndex/keydown restore the
-    // button semantics.
-    return (
-      <code
-        role="button"
-        tabIndex={0}
-        data-streamdown="inline-code"
-        // Keep the base inline-code class/props (merge, don't replace) so the
-        // link only adds the underline affordance on top of Streamdown's
-        // styling and any caller-provided attributes survive.
-        className={cn(
-          "font-mono text-ui text-link underline decoration-dotted underline-offset-2 transition-colors cursor-pointer",
-          className,
-        )}
-        aria-label={shortLabel ? text : undefined}
-        title={shortLabel ? text : undefined}
-        onClick={openWorkspaceFile}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            openWorkspaceFile();
-          }
-        }}
-        {...codeProps}
-      >
-        {shortLabel ?? codeChildren}
-      </code>
-    );
-  }
-  // Match Streamdown's default inline-code styling so non-path inline code
-  // looks unchanged.
-  return (
-    <code
-      className={cn("rounded bg-muted px-1.5 py-0.5 font-mono text-ui", className)}
-      data-streamdown="inline-code"
-      {...codeProps}
-    >
-      {codeChildren}
-    </code>
-  );
-}
-
-// Streamdown's own anchor styling and marker attribute. Overriding the `a`
-// slot replaces its link component wholesale, so both must be reproduced here:
-// index.css keys the pointer cursor and the table-cell `overflow-wrap` rule
-// (which stops a link-only table column collapsing to ~2ch) on the attribute.
-const STREAMDOWN_LINK_CLASS = "wrap-anywhere font-medium text-link underline";
 /** What Streamdown marks its links with, which the chat's link styles select. */
 const STREAMDOWN_LINK_DATA = { "data-streamdown": "link" };
 
@@ -370,20 +142,12 @@ function ServerSessionLink({
 }
 
 /**
- * Anchor renderer for markdown links. A link to a workspace file, its href
- * parked on a fragment by `markWorkspaceFileLinks` and the real path moved to
- * `WORKSPACE_FILE_LINK_ATTR`, opens the FileViewer instead of navigating,
- * matching how an inline-code path behaves. Every other link (http(s), mailto,
- * in-page anchors) still carries its own href and renders as Streamdown would.
- *
- * A marked path that names no workspace file renders as plain text: its href is
- * the parked fragment, so a live link there would go nowhere.
- *
- * A marked path rendered as a link or text offers "Copy path" on right-click
- * (long-press on touch): with no href, neither the browser nor the desktop shell
- * offers to copy it.
+ * Anchor renderer for markdown links. A link to a local path, its href parked
+ * by `markWorkspaceFileLinks` and the path moved to `WORKSPACE_FILE_LINK_ATTR`,
+ * renders as a {@link MarkdownFileLink}. Every other link (http(s), mailto,
+ * in-page anchors, session and PR links) still carries its own href.
  */
-function WorkspaceFileLink({
+function ChatLink({
   href,
   children,
   className,
@@ -392,229 +156,106 @@ function WorkspaceFileLink({
   ...props
 }: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
-  const path = typeof marked === "string" ? marked : "";
-  const {
-    open: openWorkspaceFile,
-    unopenable,
-    resolvedPath,
-    copyPath,
-    isFolder,
-    targetPath,
-  } = useWorkspaceFileOpener(path, true);
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
-  const { root, home } = useWorkspacePaths();
 
-  if (!path) {
-    const pullRequestRef = parsePullRequestRefHref(href);
-    if (pullRequestRef) {
-      return (
-        <PullRequestRefLink
-          pullRequestRef={pullRequestRef}
-          className={className}
-          title={title}
-          {...props}
-        >
-          {children}
-        </PullRequestRefLink>
-      );
-    }
-    const sessionPath = currentServerSessionPath(href);
-    if (sessionPath) {
-      return (
-        <ServerSessionLink path={sessionPath} className={className} title={title} {...props}>
-          {children}
-        </ServerSessionLink>
-      );
-    }
-    // Rebase an app-internal link (e.g. an agent's `/clear` "the new chat"
-    // `/c/<id>`) under the deployment base path; no-op for external URLs, `#`
-    // fragments, and at the origin root. The router basename does not reach raw
-    // markdown anchors, so they are prefixed here.
-    const rebased = typeof href === "string" ? withBasePath(href) : href;
-    // Streamdown renders external links with target="_blank"; those need the
-    // popup fallback so a click still works where new tabs can't open.
-    const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
-    const pullRequest = githubPullRequest(rebased);
-    const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
-    const linkTitle = title ?? (pullRequest || video ? rebased : undefined);
-    const onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined =
-      blankHref === null
-        ? props.onClick
-        : (event) => {
-            props.onClick?.(event);
-            followLinkWithPopupFallback(event, blankHref, conversationId);
-          };
-    const label = pullRequest ? (
-      <PullRequestLinkLabel>{children === href ? pullRequest : children}</PullRequestLinkLabel>
-    ) : (
-      children
+  if (typeof marked === "string" && marked) {
+    const { [WORKSPACE_FILE_LINK_ATTR]: _path, ...rest } = props as Record<string, unknown>;
+    return (
+      <MarkdownFileLink
+        path={marked}
+        className={className}
+        title={title}
+        {...(rest as React.ComponentPropsWithoutRef<"a">)}
+      >
+        {children}
+      </MarkdownFileLink>
     );
-    const link = (
-      <a
-        href={rebased}
-        className={cn(STREAMDOWN_LINK_CLASS, className)}
-        title={linkTitle}
-        data-streamdown="link"
+  }
+  const pullRequestRef = parsePullRequestRefHref(href);
+  if (pullRequestRef) {
+    return (
+      <PullRequestRefLink
+        pullRequestRef={pullRequestRef}
+        className={className}
+        title={title}
         {...props}
-        onClick={onClick}
       >
-        {label}
-      </a>
-    );
-    if (!video) {
-      return (
-        <WithChatPullRequestMenu
-          href={rebased}
-          reference={{
-            linkProps: { ...props, onClick },
-            plain: {
-              className: cn(STREAMDOWN_LINK_CLASS, className),
-              title: linkTitle,
-              attributes: STREAMDOWN_LINK_DATA,
-              children: label,
-            },
-            written: children === href ? undefined : children,
-          }}
-        >
-          {link}
-        </WithChatPullRequestMenu>
-      );
-    }
-    return (
-      <>
-        {link}
-        <MessageVideo
-          src={video}
-          title={typeof children === "string" ? children : "Video recording"}
-        />
-      </>
+        {children}
+      </PullRequestRefLink>
     );
   }
-
-  // Marked but not an openable file. Never leave a link on the parked
-  // fragment — it would navigate nowhere.
-  if (!openWorkspaceFile) {
-    // Known dead (the path failed to resolve, or the existence check settled
-    // without finding it): keep a visible, activatable affordance that
-    // explains itself. Hover shows the path (desktop); activating it explains
-    // why nothing opens — which is all the feedback a touch user can get,
-    // where a silent non-link reads as "tapping does nothing".
-    if (unopenable) {
-      // Two distinct dead ends: a path the resolver rejected outright was
-      // never searched (claiming it "wasn't found" would be false), while a
-      // resolved path genuinely came up absent from its parent listing.
-      const explain = () =>
-        showToast(
-          resolvedPath
-            ? `Can't open ${resolvedPath}: it wasn't found in this session's reachable filesystem.`
-            : `Can't open ${path}: it doesn't resolve to an openable file path.`,
-        );
-      return (
-        <FileLinkContextMenu
-          copyPath={copyPath}
-          targetPath={targetPath}
-          directory={isFolder}
-          onOpen={null}
-        >
-          <span
-            role="button"
-            tabIndex={0}
-            className={cn(
-              "cursor-pointer text-muted-foreground underline decoration-dotted underline-offset-2",
-              className,
-            )}
-            title={title ?? path}
-            onClick={explain}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                explain();
-              }
-            }}
-          >
-            {children}
-          </span>
-        </FileLinkContextMenu>
-      );
-    }
-    // Not verified yet (existence check still in flight, or it can't run), or
-    // a folder with no Files tree to show it: plain text, with the path on hover.
+  const sessionPath = currentServerSessionPath(href);
+  if (sessionPath) {
     return (
-      <FileLinkContextMenu
-        copyPath={copyPath}
-        targetPath={targetPath}
-        directory={isFolder}
-        onOpen={null}
-      >
-        <span className={className} title={title ?? path}>
-          {children}
-        </span>
-      </FileLinkContextMenu>
+      <ServerSessionLink path={sessionPath} className={className} title={title} {...props}>
+        {children}
+      </ServerSessionLink>
     );
   }
-
-  // Link text that spells out the linked file and position shows just its name;
-  // a descriptive label, or text citing a different place, is kept as written.
-  const linkText = typeof children === "string" ? children : null;
-  const shortLabel =
-    linkText && citesSamePlace(linkText, path, resolvedPath, root, home)
-      ? shortFileCitationLabel(linkText)
-      : null;
-
-  // No href: the parked fragment would still navigate on cmd/middle-click, and
-  // no URL opens the FileViewer. role/tabIndex/onKeyDown restore button semantics.
+  // Rebase an app-internal link (e.g. an agent's `/clear` "the new chat"
+  // `/c/<id>`) under the deployment base path; no-op for external URLs, `#`
+  // fragments, and at the origin root. The router basename does not reach raw
+  // markdown anchors, so they are prefixed here.
+  const rebased = typeof href === "string" ? withBasePath(href) : href;
+  // Streamdown renders external links with target="_blank"; those need the
+  // popup fallback so a click still works where new tabs can't open.
+  const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
+  const pullRequest = githubPullRequest(rebased);
+  const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
+  const linkTitle = title ?? (pullRequest || video ? rebased : undefined);
+  const onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined =
+    blankHref === null
+      ? props.onClick
+      : (event) => {
+          props.onClick?.(event);
+          followLinkWithPopupFallback(event, blankHref, conversationId);
+        };
+  const label = pullRequest ? (
+    <PullRequestLinkLabel>{children === href ? pullRequest : children}</PullRequestLinkLabel>
+  ) : (
+    children
+  );
   const link = (
-    <FileLinkContextMenu
-      copyPath={copyPath}
-      targetPath={targetPath}
-      directory={isFolder}
-      onOpen={openWorkspaceFile}
+    <a
+      href={rebased}
+      className={cn(STREAMDOWN_LINK_CLASS, className)}
+      title={linkTitle}
+      data-streamdown="link"
+      {...props}
+      onClick={onClick}
     >
-      <a
-        {...props}
-        role="button"
-        tabIndex={0}
-        aria-label={shortLabel && linkText ? linkText : props["aria-label"]}
-        title={title ?? path}
-        data-streamdown="link"
-        // Dotted underline distinguishes "opens in the FileViewer" from a link
-        // that leaves the app; the rest matches Streamdown so a file link in a
-        // table cell wraps like any other.
-        className={cn(STREAMDOWN_LINK_CLASS, "decoration-dotted underline-offset-2", className)}
-        onClick={openWorkspaceFile}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            openWorkspaceFile();
-          }
+      {label}
+    </a>
+  );
+  if (!video) {
+    return (
+      <WithChatPullRequestMenu
+        href={rebased}
+        reference={{
+          linkProps: { ...props, onClick },
+          plain: {
+            className: cn(STREAMDOWN_LINK_CLASS, className),
+            title: linkTitle,
+            attributes: STREAMDOWN_LINK_DATA,
+            children: label,
+          },
+          written: children === href ? undefined : children,
         }}
       >
-        {shortLabel ?? children}
-      </a>
-    </FileLinkContextMenu>
-  );
-  if (!conversationId || isFolder || !isVideoFile(resolvedPath)) return link;
+        {link}
+      </WithChatPullRequestMenu>
+    );
+  }
   return (
     <>
       {link}
       <MessageVideo
-        conversationId={conversationId}
-        path={resolvedPath}
-        title={linkText ?? resolvedPath.split("/").pop() ?? resolvedPath}
-        onOpenFile={openWorkspaceFile}
+        src={video}
+        title={typeof children === "string" ? children : "Video recording"}
       />
     </>
   );
-}
-
-/** The element after a message's text that holds its video players. */
-const MessageVideoRowContext = createContext<HTMLElement | null>(null);
-
-/** Plays a linked video below the message, so the player never splits the text. */
-function MessageVideo(props: VideoPlayerProps) {
-  const row = useContext(MessageVideoRowContext);
-  return row ? createPortal(<VideoPlayer compact className="shrink-0" {...props} />, row) : null;
 }
 
 /** Resolve a parked PR reference once session repo data arrives; text until then. */
@@ -847,31 +488,6 @@ function shortPullRequestLabel(pullRequest: CodeHostPullRequest): string {
  * A file link's right-click menu: the shared file actions for a resolved path where a host runs
  * them, as with the tabs sidebar; otherwise it copies the path as cited.
  */
-function FileLinkContextMenu({
-  copyPath,
-  targetPath,
-  directory,
-  onOpen,
-  children,
-}: {
-  copyPath: string;
-  targetPath: string | null;
-  directory: boolean;
-  /** Opens the file at the cited position; `null` while the link can't open it. */
-  onOpen: (() => void) | null;
-  children: React.ReactElement;
-}) {
-  const hostMounted = useFileActionHostMounted();
-  if (!hostMounted || targetPath === null) {
-    return <CopyPathMenu path={copyPath}>{children}</CopyPathMenu>;
-  }
-  return (
-    <FileCommandsMenu path={targetPath} directory={directory} onOpen={onOpen}>
-      {children}
-    </FileCommandsMenu>
-  );
-}
-
 /**
  * The GitHub hosts the session's PRs are on, from its PR info already cached: an Enterprise PR's
  * link reads as GitHub's only where the session has one there. Reads nothing new.
@@ -884,83 +500,6 @@ function useSessionGithubHosts(sessionId: string | undefined): readonly string[]
   const prs = data?.prs;
   const joined = useMemo(() => sessionGithubHosts(prs ?? []).join("\n"), [prs]);
   return useMemo(() => (joined ? joined.split("\n") : []), [joined]);
-}
-
-/** Right-click menu that copies the path a file link names. */
-function CopyPathMenu({ path, children }: { path: string; children: React.ReactElement }) {
-  const copyPath = () =>
-    void copyText(path).then(
-      () => toast.success("Copied path"),
-      () => toast.error("Couldn't copy the path"),
-    );
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent>
-        <ContextMenuItem onSelect={copyPath}>
-          <CopyIcon />
-          Copy path
-        </ContextMenuItem>
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-/** The shared file actions for the file a link names. */
-function FileCommandsMenu({
-  path,
-  directory,
-  onOpen,
-  children,
-}: {
-  path: string;
-  directory: boolean;
-  onOpen: (() => void) | null;
-  children: React.ReactElement;
-}) {
-  const target = useFileCommandTarget(path, { directory });
-  if (!target) return children;
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent>
-        <FileLinkMenuItems target={target} onOpen={onOpen} />
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-/** Mounted only while the menu is open, so links at rest don't derive their actions. */
-function FileLinkMenuItems({
-  target,
-  onOpen,
-}: {
-  target: FileCommandTarget;
-  onOpen: (() => void) | null;
-}) {
-  // Opening from the menu keeps the link's cited line.
-  const { commands, run } = useFileCommandsForTarget(target, { onOpen });
-  return commands.map((command) => (
-    <FileCommandMenuItem key={command.id} command={command} onRun={run} Item={ContextMenuItem} />
-  ));
-}
-
-function citesSamePlace(
-  text: string,
-  target: string,
-  resolvedTarget: string,
-  root: string | null,
-  home: string | null,
-): boolean {
-  const cited = splitWorkspaceFileCitation(text);
-  const linked = splitWorkspaceFileCitation(target);
-  return (
-    resolveChatFilePath(cited.path, root, home)?.path === resolvedTarget &&
-    (!cited.hasPosition ||
-      (cited.line === linked.line &&
-        cited.column === linked.column &&
-        cited.endLine === linked.endLine))
-  );
 }
 
 // Markdown images open in the shared lightbox on click, matching uploaded and
@@ -998,7 +537,7 @@ function FileMentionPill({
   lineSpan?: string;
   children: React.ReactNode;
 }) {
-  const { open } = useWorkspaceFileOpener(path, true);
+  const open = useMentionedFile(path);
   const Icon = isDir ? FolderIcon : FileTextIcon;
   return (
     <button
@@ -1023,7 +562,7 @@ function FileMentionPill({
 /** Links rendered as mention pills when their title carries the mention sentinel. */
 function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   const target = parseMentionPillTitle(props.title);
-  if (!target) return <WorkspaceFileLink {...props} />;
+  if (!target) return <ChatLink {...props} />;
   if (target.kind === "file") {
     return (
       <FileMentionPill path={target.path} isDir={target.isDir} lineSpan={target.lineSpan}>
@@ -1108,7 +647,8 @@ function SessionPillContent({
 }
 
 const FILE_PATH_AWARE_COMPONENTS = {
-  inlineCode: WorkspacePathInlineCode,
+  inlineCode: InlineCodeFileReference,
+  [PROSE_FILE_REFERENCE_TAG]: ProseFileReference,
   img: ZoomableMarkdownImage,
   a: MarkdownLink,
 };
@@ -1235,7 +775,7 @@ function remarkHtmlAsText() {
 }
 
 /**
- * Wraps `MessageResponse` with {@link WorkspacePathInlineCode} via Streamdown's
+ * Wraps `MessageResponse` with {@link InlineCodeFileReference} via Streamdown's
  * `inlineCode` slot — NOT `code` — so fenced code blocks keep their default
  * `<pre>` wrapper and Shiki highlighting. Overriding `code` here would replace
  * block rendering too, stripping `<pre>` and collapsing whitespace.
