@@ -243,8 +243,10 @@ export interface OmnigentActionReceipt {
   /**
    * `sent` to the viewer's space session, `starting` while they start one beside the space, or
    * `merged` when the same action with the same params was still open: `actionId` is that one.
+   * `not_sent` when the space session has no runner to take it: the action then reads as
+   * interrupted, with reason `no_runner`.
    */
-  delivery: "sent" | "starting" | "merged";
+  delivery: "sent" | "starting" | "merged" | "not_sent";
   /** Follows this action; see `OmnigentAgent.watch`. */
   watch: (
     listener: (snapshot: OmnigentActionWatchSnapshot) => void,

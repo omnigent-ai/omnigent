@@ -7,6 +7,7 @@ import type { LandingDraft } from "@/shell/NewChatDialog";
 import type * as IdentityModule from "@/lib/identity";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 
+import { ApiError } from "@/lib/sessionsApi";
 import { BridgeError } from "./spaceBridge";
 import {
   acknowledgeStartedSpaceInput,
@@ -426,6 +427,36 @@ describe("space session", () => {
     expect(navigate).not.toHaveBeenCalled();
     // Recording the delivery lets Omnigent follow the action through the sessions doing it.
     expect(await (await delivered).json()).toEqual({ session_id: "s_1" });
+  });
+
+  it("records an action its space session has no runner for as not sent, not as pending", async () => {
+    server.use(
+      rest.post(`${API}/app-1/actions`, (_req, res, ctx) => res(ctx.status(201), ctx.json(ENTRY))),
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+    );
+    server.use(
+      rest.post(`${API}/app-1/actions/act1/refusal`, (_req, res, ctx) =>
+        res(ctx.json({ items: [] })),
+      ),
+    );
+    sendUserMessage.mockRejectedValueOnce(
+      new ApiError("No runner bound for session 's_1'", 503, "runner_unavailable"),
+    );
+    const refused = waitForRequest("post", `${API}/app-1/actions/act1/refusal`);
+
+    const receipt = await requestSpaceAction(
+      EDITOR,
+      { action: "run_card", params: { cardId: "c1" } },
+      navigate,
+    );
+
+    expect(await (await refused).json()).toEqual({ reason: "no_runner" });
+    // Nothing was delivered, so no delivery is recorded and the page does not open a session.
+    expect(server.requests("post", `${API}/app-1/actions/act1/delivery`)).toEqual([]);
+    expect(receipt).toEqual({ actionId: "act1", delivery: "not_sent" });
+    expect(navigate).not.toHaveBeenCalled();
   });
 
   it("joins a request that is still open in a session instead of sending it again", async () => {

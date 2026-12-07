@@ -740,6 +740,22 @@ describe("bug burndown page", () => {
     expect(document.querySelector('a[target="_blank"]')).toBeNull();
     expect(url?.closest("a")).toBeNull();
   });
+  it("says an action its session could not take is not sent, without the server's text", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load();
+    page.progress({
+      id: "refused",
+      action: "scan_queues",
+      status: "interrupted",
+      reason: "no_runner",
+      params: {},
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Find queues: Not sent (no host)"));
+    expect(document.body.textContent).not.toContain("No runner bound");
+    expect(document.body.textContent).not.toContain("no_runner");
+  });
+
   it("shows progress and failure restored by the initial action watcher", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));

@@ -81,6 +81,7 @@ from omnigent.spaces.documents import (
 )
 from omnigent.spaces.progress import (
     OPEN_STATUSES,
+    REFUSAL_REASONS,
     ActionProgress,
     SessionStateReader,
     delivery_of,
@@ -2722,7 +2723,9 @@ class SpaceService:
             if not isinstance(record_id, str):
                 continue
             undelivered = record_id in progress and progress[record_id].status == "pending"
-            if undelivered and now - int(record.get("requested_at") or 0) > UNDELIVERED_TTL_S:
+            if undelivered and record.get("refused") in REFUSAL_REASONS:
+                progress[record_id] = ActionProgress("interrupted", record["refused"], ())
+            elif undelivered and now - int(record.get("requested_at") or 0) > UNDELIVERED_TTL_S:
                 progress[record_id] = ActionProgress("interrupted", "not_delivered", ())
         return {
             record_id: {"document": documents[record_id], "progress": progress[record_id]}
@@ -2869,13 +2872,35 @@ class SpaceService:
                 default=0,
             )
             delivered = {
-                **record,
+                **{key: value for key, value in record.items() if key != "refused"},
                 "session_id": session_id,
                 "delivered_at": int(time.time()),
                 "delivery_sequence": sequence,
             }
             open_records = [delivered if item is record else item for item in open_records]
             self._save_viewer(space, viewer, open_records, f"deliver-{action_id}")
+        return self.action_progress(app_id, [action_id])
+
+    def record_refusal(self, app_id: str, action_id: str, body: dict) -> dict:
+        """Records that the web app could not post the viewer's action into their space session.
+
+        ``reason`` is one of ``REFUSAL_REASONS``; the action then reads as not sent instead of
+        pending. A later delivery of the same action replaces the refusal."""
+        space, permissions = self._resolve(app_id)
+        self._require(permissions, "publish")
+        action_id = _identifier(action_id, "action ID")
+        reason = body.get("reason")
+        if reason not in REFUSAL_REASONS:
+            raise InvalidInput("Invalid refusal reason")
+        viewer = self._viewer_record(space)
+        open_records = self._open_records(viewer)
+        record = next((record for record in open_records if record.get("id") == action_id), None)
+        if record is None:
+            raise NotFound("That action is not one of your open actions")
+        if delivery_of(record) is None and record.get("refused") != reason:
+            refused = {**record, "refused": reason}
+            open_records = [refused if item is record else item for item in open_records]
+            self._save_viewer(space, viewer, open_records, f"refuse-{action_id}")
         return self.action_progress(app_id, [action_id])
 
     def action_progress(self, app_id: str, ids: Any) -> dict:

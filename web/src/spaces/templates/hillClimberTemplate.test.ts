@@ -2075,6 +2075,27 @@ describe("hill climber failed actions", () => {
     requestedAt: "2026-12-02T10:00:00Z",
   };
 
+  it("says an action its session could not take is not sent, without the server's text", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [
+        {
+          ...FAILED_EVALUATION,
+          status: "interrupted",
+          reason: "no_runner",
+          summary: null,
+        },
+      ],
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Not sent (no host)"));
+    expect(document.body.textContent).not.toContain("Ended: interrupted");
+    expect(document.body.textContent).not.toContain("No runner bound");
+    expect(document.body.textContent).not.toContain("interrupted");
+  });
+
   it("shows a failed evaluation and offers Evaluate again, not discard, when the page did not send it", async () => {
     const page = startClimber();
     await waitFor(() => expect(page.ready()).toBe(true));
