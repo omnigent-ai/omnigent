@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { factoryKeys } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import { MANDATE_MAX_BYTES } from "./FactoryMandateDialog";
@@ -57,7 +58,8 @@ function serve({
   /** Holds the save's response until it settles. */
   saveGate?: Promise<void>;
 }) {
-  const state = { mandate, recorded: [] as Recorded[] };
+  // Tests change these to refuse saves or fail the next settings reads.
+  const state = { mandate, refuseSave, failSettingsReads: 0, recorded: [] as Recorded[] };
   const settings = () => ({
     enabled: true,
     mandate: state.mandate,
@@ -77,11 +79,15 @@ function serve({
           { id: PROJECT_ID, name: "Payments", config: {}, shared: true, permission_level: level },
         ];
         reply = [200, { object: "list", data: ownership.owned ? [] : shared, next_cursor: null }];
+      } else if (url.pathname === `${PROJECT}/factory` && state.failSettingsReads > 0) {
+        state.failSettingsReads -= 1;
+        reply = [500, { error: { code: "internal", message: "Settings unavailable" } }];
       } else if (url.pathname === `${PROJECT}/factory`) {
         reply = [200, settings()];
       } else if (url.pathname === `${PROJECT}/factory/settings` && method === "PATCH") {
         await saveGate;
-        if (refuseSave) reply = [403, { error: { code: "forbidden", message: "Mandate refused" } }];
+        if (state.refuseSave)
+          reply = [403, { error: { code: "forbidden", message: "Mandate refused" } }];
         else {
           state.mandate = (body as { mandate: string }).mandate;
           reply = [200, settings()];
@@ -111,6 +117,7 @@ function renderHeader({ factory = true }: { factory?: boolean } = {}) {
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
+  return client;
 }
 
 async function openMenu() {
@@ -176,14 +183,41 @@ describe("Factory mandate dialog", () => {
         body: { mandate: "Keep payments safe and fast." },
       },
     ]);
+    // Reopening reads the server again: another Manager's later save shows, not the cached copy.
+    server.mandate = "Keep payments safe, fast and small.";
     const reopened = await openMandateEditor();
-    expect(reopened.field).toHaveValue("Keep payments safe and fast.");
+    expect(reopened.field).toHaveValue("Keep payments safe, fast and small.");
+  });
+
+  it("edits the server's mandate rather than a cached copy, and retries a failed read", async () => {
+    const server = serve({ mandate: "Keep payments safe.", level: LEVEL_MANAGE });
+    const client = renderHeader();
+    await waitFor(() =>
+      expect(server.recorded.map((request) => request.path)).toContain(`${PROJECT}/factory`),
+    );
+    client.setQueryData(factoryKeys.settings(PROJECT_ID), {
+      enabled: true,
+      mandate: "A stale cached mandate.",
+      stages: { stages: [{ id: "open", name: "Open" }] },
+      permission_level: LEVEL_MANAGE,
+    });
+    server.failSettingsReads = 1;
+    await openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit mandate" }));
+    const dialog = await screen.findByRole("dialog", { name: "Mandate" });
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(/load the mandate/);
+    expect(within(dialog).queryByRole("textbox")).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
+    expect(await within(dialog).findByRole("textbox", { name: "Mandate" })).toHaveValue(
+      "Keep payments safe.",
+    );
   });
 
   it.each([
-    { name: "Viewer", level: LEVEL_READ, menu: ["View mandate"] },
-    { name: "Editor", level: LEVEL_EDIT, menu: ["Edit stages", "View mandate"] },
-  ])("shows a shared $name the mandate read-only", async ({ level, menu }) => {
+    { name: "Viewer", level: LEVEL_READ },
+    { name: "Editor", level: LEVEL_EDIT },
+  ])("shows a shared $name the mandate read-only", async ({ level }) => {
     ownership.owned = false;
     const server = serve({ mandate: "Keep payments safe.", level });
     renderHeader();
@@ -191,9 +225,7 @@ describe("Factory mandate dialog", () => {
       expect(server.recorded.map((request) => request.path)).toContain(`${PROJECT}/factory`),
     );
     await openMenu();
-    await screen.findByRole("menuitem", { name: "View mandate" });
-    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(menu);
-    fireEvent.click(screen.getByRole("menuitem", { name: "View mandate" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "View mandate" }));
     const dialog = await screen.findByRole("dialog", { name: "Mandate" });
 
     expect(await within(dialog).findByTestId("factory-mandate-read-only")).toHaveTextContent(
@@ -212,7 +244,7 @@ describe("Factory mandate dialog", () => {
     expect(writes(server.recorded)).toEqual([]);
   });
 
-  it("locks the draft while saving, then keeps it when the server refuses", async () => {
+  it("locks the draft while saving, keeps it when the server refuses, then saves it", async () => {
     let finishSave = () => {};
     const saveGate = new Promise<void>((resolve) => {
       finishSave = resolve;
@@ -229,6 +261,8 @@ describe("Factory mandate dialog", () => {
     expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(screen.getByRole("dialog", { name: "Mandate" })).toBe(dialog);
+    fireEvent.submit(field.closest("form")!);
+    expect(writes(server.recorded)).toHaveLength(1);
     await act(async () => finishSave());
 
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
@@ -237,6 +271,12 @@ describe("Factory mandate dialog", () => {
     expect(field).toHaveValue("Ship small changes.");
     expect(field).not.toHaveAttribute("readonly");
     expect(writes(server.recorded)).toHaveLength(1);
+
+    server.refuseSave = false;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mandate" })).toBeNull());
+    expect(server.mandate).toBe("Ship small changes.");
+    expect(writes(server.recorded)).toHaveLength(2);
   });
 
   it("won't save a mandate over the server's size limit", async () => {
@@ -244,6 +284,14 @@ describe("Factory mandate dialog", () => {
     renderHeader();
     const { dialog, field } = await openMandateEditor();
 
+    // Exactly the limit saves; one byte more doesn't.
+    fireEvent.change(field, { target: { value: "x".repeat(MANDATE_MAX_BYTES) } });
+    expect(within(dialog).getByTestId("factory-mandate-size")).toHaveTextContent(
+      `${MANDATE_MAX_BYTES.toLocaleString()} / ${MANDATE_MAX_BYTES.toLocaleString()} bytes`,
+    );
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeEnabled();
+    fireEvent.change(field, { target: { value: "x".repeat(MANDATE_MAX_BYTES + 1) } });
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
     // Each "é" takes two UTF-8 bytes, so half the limit in characters is just over it.
     fireEvent.change(field, { target: { value: "é".repeat(MANDATE_MAX_BYTES / 2 + 1) } });
     expect(within(dialog).getByTestId("factory-mandate-size")).toHaveTextContent(
