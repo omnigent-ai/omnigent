@@ -853,10 +853,7 @@ async def test_an_outstanding_slack_input_refuses_the_otherwise_allowed_intake_r
 ) -> None:
     from omnigent.server.factory_turn_cap import finish_input, reserve_input
 
-    # A foreign target's owner cannot turn off the source owner's cap.
-    board.client._transport.app.state.factory_forwarded_caps_enabled_for = lambda owner: (
-        owner == ALICE
-    )
+    board.client._transport.app.state.factory_forwarded_caps_enabled = lambda: True
     store = SqlAlchemyConversationStore(db_uri)
     # The fixture grants both projects and marks this session as the active Lead.
     _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)

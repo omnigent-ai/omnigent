@@ -215,7 +215,7 @@ async def test_hardened_forward_saves_its_cap_before_delivery(
     from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 
     env = manager
-    env.app.state.factory_forwarded_caps_enabled_for = lambda _owner: True
+    env.app.state.factory_forwarded_caps_enabled = lambda: True
     inputs = session_inputs(env.app)
     assert inputs is not None
     monkeypatch.setattr(inputs, "deliver_pending", AsyncMock(return_value=False))
@@ -248,7 +248,7 @@ async def test_a_seventh_forward_retries_after_an_earlier_input_ends(
     from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 
     env = manager
-    env.app.state.factory_forwarded_caps_enabled_for = lambda _owner: True
+    env.app.state.factory_forwarded_caps_enabled = lambda: True
     inputs = session_inputs(env.app)
     assert inputs is not None
     monkeypatch.setattr(inputs, "deliver_pending", AsyncMock(return_value=False))

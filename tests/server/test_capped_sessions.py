@@ -14,6 +14,7 @@ from omnigent.errors import OmnigentError
 from omnigent.factory import access
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import all_session_ids, session_create_request
@@ -219,9 +220,16 @@ async def test_a_forwarded_input_caps_factory_tools_and_routes_until_its_own_end
 ) -> None:
     from omnigent.server.factory_turn_cap import finish_input, reserve_input
 
-    client = client_for("factory", authenticated=authenticated)
+    # The real deployment-wide switch, as a server configured with both flags reads it.
+    client = client_for("factory,factory_forwarded_turn_caps", authenticated=authenticated)
     app = client._transport.app
-    app.state.factory_forwarded_caps_enabled_for = lambda _owner: True
+    # Every step must read the switch with no user, or a per-user provider would answer each
+    # step for a different person. Static flags pass with either read, so this provider
+    # refuses any read that carries a user.
+    flags = app.state.feature_flags
+    app.state.feature_flags = _OwnerFreeSwitch(
+        enabled_features=flags.enabled_features, intents=flags.intents
+    )
     _with_tools(client, db_uri)
     if not authenticated:
         # Without sign-in, origin checks load labels on a separate path; the routes must
@@ -255,6 +263,11 @@ async def test_a_forwarded_input_caps_factory_tools_and_routes_until_its_own_end
         f"/v1/projects/{project_id}/identities", json={"name": "Worker"}, headers=agent
     )
     assert refused.status_code == 403 and "earlier Slack request" in refused.text, refused.text
+    if session_cap is None:
+        # Only the forwarded cap stops this turn, so a failed read of its switch must refuse
+        # Manager work, not drop the cap. This is easy to miss, because reading a failed
+        # switch as off is the safe side for the other Factory switches.
+        await _manager_work_refused_while_the_switch_read_fails(client, project_id, agent)
     # The foreign-board boundary consumes the same actor cap.
     failed, output = await _call(client, agent, "project_board_read", project_id=project_id)
     assert failed, output
@@ -361,3 +374,49 @@ async def _forwarded_cap_without_sign_in(client: httpx.AsyncClient, db_uri: str)
     assert allowed.status_code in (200, 201), allowed.text
     filed = await client.post(intake_url, json={"title": "Now file"}, headers=agent)
     assert filed.status_code == 201, filed.text
+
+
+class _OwnerFreeSwitch(FeatureFlags):
+    """Flags that answer the forwarded cap switch only when it's read with no user."""
+
+    def enabled(self, feature: Feature) -> bool:
+        if feature is Feature.FACTORY_FORWARDED_TURN_CAPS:
+            raise AssertionError("The switch was read for the current request's user")
+        return feature in self.enabled_features
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        if feature is Feature.FACTORY_FORWARDED_TURN_CAPS and user_id is not None:
+            raise AssertionError(f"The switch was read for {user_id}")
+        return feature in self.enabled_features
+
+
+class _SwitchReadFails(_OwnerFreeSwitch):
+    """Flags whose read of only the forwarded cap switch fails."""
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        if feature is Feature.FACTORY_FORWARDED_TURN_CAPS:
+            raise RuntimeError("The flag service is unavailable")
+        return super().enabled_for(feature, user_id)
+
+
+async def _manager_work_refused_while_the_switch_read_fails(
+    client: httpx.AsyncClient, project_id: str, agent: dict[str, str]
+) -> None:
+    """While the switch can't be read, the capped turn's Manager work fails over HTTP and
+    through the tools, and creates nothing."""
+    app = client._transport.app
+    flags = app.state.feature_flags
+    roles = app.state.factory.identities.list_identities(project_id).items
+    app.state.feature_flags = _SwitchReadFails(
+        enabled_features=flags.enabled_features, intents=flags.intents
+    )
+    try:
+        with pytest.raises(RuntimeError, match="flag service is unavailable"):
+            await client.post(
+                f"/v1/projects/{project_id}/identities", json={"name": "Writer"}, headers=agent
+            )
+        with pytest.raises(RuntimeError, match="flag service is unavailable"):
+            await _call(client, agent, "identity_create", name="Writer")
+    finally:
+        app.state.feature_flags = flags
+    assert app.state.factory.identities.list_identities(project_id).items == roles

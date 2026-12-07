@@ -3157,8 +3157,12 @@ def create_app(
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
     app.state.factory_enabled_for = factory_enabled_for
-    app.state.factory_forwarded_caps_enabled_for = lambda owner: (
-        app.state.feature_flags.enabled_for(Feature.FACTORY_FORWARDED_TURN_CAPS, owner)
+    # The forwarded cap switch is read with no user, neither a named owner nor the current
+    # request's, so saving, enforcing and clearing a cap all get the same switch answer.
+    # Factory's own opt-in is still checked per owner. A failed read raises: requests are
+    # refused and a clear keeps the cap, since reading it as off would drop a saved cap.
+    app.state.factory_forwarded_caps_enabled = lambda: app.state.feature_flags.enabled_for(
+        Feature.FACTORY_FORWARDED_TURN_CAPS, None
     )
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (

@@ -154,7 +154,7 @@ async def test_an_end_while_off_does_no_cap_io_and_leaves_a_safe_overcap(
             factory=SimpleNamespace(
                 may_be_enabled=lambda: off != "factory", enabled_for=lambda _owner: off != "owner"
             ),
-            factory_forwarded_caps_enabled_for=lambda _owner: off != "switch",
+            factory_forwarded_caps_enabled=lambda: off != "switch",
         )
     )
     with recorded_statements(engines=[store._engine]) as statements:
@@ -185,7 +185,7 @@ async def test_only_its_own_terminal_event_clears_an_input_on_another_replica(
     app = SimpleNamespace(
         state=SimpleNamespace(
             factory=SimpleNamespace(may_be_enabled=lambda: True, enabled_for=lambda _owner: True),
-            factory_forwarded_caps_enabled_for=lambda _owner: True,
+            factory_forwarded_caps_enabled=lambda: True,
         )
     )
     replica = SqlAlchemyConversationStore(db_uri)
@@ -259,7 +259,7 @@ async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
     app = SimpleNamespace(
         state=SimpleNamespace(
             factory=SimpleNamespace(may_be_enabled=lambda: True, enabled_for=lambda _owner: True),
-            factory_forwarded_caps_enabled_for=lambda _owner: True,
+            factory_forwarded_caps_enabled=lambda: True,
         )
     )
     observed = []
@@ -402,7 +402,7 @@ async def test_the_installed_relay_hook_distinguishes_native_receipts_and_does_n
         "factory",
         SimpleNamespace(may_be_enabled=lambda: True, enabled_for=lambda _owner: True),
     )
-    monkeypatch.setattr(app.state, "factory_forwarded_caps_enabled_for", lambda _owner: True)
+    monkeypatch.setattr(app.state, "factory_forwarded_caps_enabled", lambda: True)
     monkeypatch.setattr(app.state.runner_router, "runner_owner", lambda _runner: None)
     hydrate = Mock(wraps=store.get_conversation)
     resolve = Mock(return_value=harness)
@@ -420,7 +420,7 @@ async def test_the_installed_relay_hook_distinguishes_native_receipts_and_does_n
     resolve.assert_called_once()
     assert bool(store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))) is (harness != "claude-sdk")
     reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
-    monkeypatch.setattr(app.state, "factory_forwarded_caps_enabled_for", lambda _owner: False)
+    monkeypatch.setattr(app.state, "factory_forwarded_caps_enabled", lambda: False)
     from omnigent.inner.executor import NativeTurnAcceptance
     from omnigent.native.input_completion import arm, disarm, observe
     from omnigent.runner.native_input_completion import NativeInputCompletions
@@ -448,7 +448,7 @@ async def test_the_installed_relay_hook_distinguishes_native_receipts_and_does_n
             sid, {"type": "input.native_turn_ended", "input_stable_id": "a" * 32}, store, "runner"
         )
     assert statements == []
-    monkeypatch.setattr(app.state, "factory_forwarded_caps_enabled_for", lambda _owner: True)
+    monkeypatch.setattr(app.state, "factory_forwarded_caps_enabled", lambda: True)
     await hook(
         sid,
         receipt

@@ -509,7 +509,10 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_FORWARDED_TURN_CAPS,
-        description="Cap Slack-forwarded Factory turns at Editor until their own end events",
+        description=(
+            "Cap Slack-forwarded Factory turns at Editor until their own end events. "
+            "Read for the whole deployment, with no user"
+        ),
         owner="server",
         review_by_release="0.30.0",
         frontend_visible=False,

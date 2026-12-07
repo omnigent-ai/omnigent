@@ -26,14 +26,18 @@ TERMINAL_INPUT_EVENTS = frozenset(
 
 
 def enabled(app: Any, owner_id: str | None) -> bool:
-    """Check both gates before any cap storage work."""
+    """Check the deployment's forwarded cap switch, then Factory for *owner_id*.
+
+    Runs before any cap storage work. A switch that can't be read raises instead of
+    counting as off.
+    """
     factory = getattr(app.state, "factory", None)
-    switch = getattr(app.state, "factory_forwarded_caps_enabled_for", None)
+    switch = getattr(app.state, "factory_forwarded_caps_enabled", None)
     return bool(
         factory is not None
         and factory.may_be_enabled()
         and switch is not None
-        and switch(owner_id)
+        and switch()
         and factory.enabled_for(owner_id)
     )
 
