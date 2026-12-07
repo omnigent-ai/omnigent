@@ -5075,7 +5075,7 @@ async def test_codex_discover_thread_and_forward_ends_a_still_starting_record_on
         ("generic", True, False, False, False),
     ],
 )
-@pytest.mark.parametrize("rotated", [False, True], ids=["session-dir", "label-dir"])
+@pytest.mark.parametrize("launch", ["session-dir", "label-dir", "transferred"])
 def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -5084,7 +5084,7 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     startup_error: bool,
     compaction_failed: bool,
     expected: bool,
-    rotated: bool,
+    launch: str,
 ) -> None:
     """
     After a recorded startup failure, a registered Codex pane with no live
@@ -5095,7 +5095,8 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
 
     A rotated session's record lives in the directory its launch used, its bridge
     id label's. A record under the session's own id (an earlier launch's) is stale
-    and must not count either way.
+    and must not count either way. A session that took over another session's
+    terminal is served by that session's backend and launch directory.
     """
     from omnigent.runner.app import _AUTO_CODEX_APP_SERVERS
     from omnigent.runner.native.orchestration import (
@@ -5105,12 +5106,24 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     from omnigent.runner.resource_registry import CODEX_NATIVE_TERMINAL_ROLE
 
     session_id = "6f2e1d0c9b8a47f6a5e4d3c2b1a09f8e"
+    transferred_from = "0c1d2e3f405162738495a6b7c8d9e0f1"
+    launch_session_id = transferred_from if launch == "transferred" else session_id
     monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
-    bridge_id = _ROTATED_BRIDGE_ID if rotated else session_id
+    bridge_id = session_id if launch == "session-dir" else _ROTATED_BRIDGE_ID
     bridge_dir = codex_native_bridge.prepare_bridge_dir(bridge_id)
-    if rotated:
-        _AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
-        if not startup_error:
+    if launch == "transferred":
+        codex_native_bridge.write_bridge_state(
+            bridge_dir,
+            codex_native_bridge.CodexNativeBridgeState(
+                session_id=session_id,
+                socket_path="ws://127.0.0.1:1",
+                thread_id="019e96aa-1111-7222-8333-444455556666",
+                codex_home=str(tmp_path / "codex-home"),
+            ),
+        )
+    if launch != "session-dir":
+        _AUTO_CODEX_BRIDGE_DIRS[launch_session_id] = bridge_dir
+        if not startup_error and not compaction_failed:
             codex_native_bridge.write_bridge_startup_error(
                 codex_native_bridge.prepare_bridge_dir(session_id),
                 "Stale record from an earlier launch.",
@@ -5135,12 +5148,12 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
         id="terminal_codex_main", type="terminal", session_id=session_id, name="Codex"
     )
     if backend_alive:
-        _AUTO_CODEX_APP_SERVERS[session_id] = object()  # type: ignore[assignment]
+        _AUTO_CODEX_APP_SERVERS[launch_session_id] = object()  # type: ignore[assignment]
     try:
         assert _is_runner_owned_codex_terminal(_Registry(), view) is expected  # type: ignore[arg-type]
     finally:
-        _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
-        _AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
+        _AUTO_CODEX_APP_SERVERS.pop(launch_session_id, None)
+        _AUTO_CODEX_BRIDGE_DIRS.pop(launch_session_id, None)
 
 
 @pytest.mark.asyncio

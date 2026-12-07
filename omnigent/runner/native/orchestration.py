@@ -525,6 +525,26 @@ def codex_native_bridge_dir(session_id: str) -> Path:
     return _AUTO_CODEX_BRIDGE_DIRS.get(session_id) or bridge_dir_for_bridge_id(session_id)
 
 
+def _codex_launch_serving_session(session_id: str) -> tuple[str, Path]:
+    """Return the registry key and bridge directory of the launch serving a session.
+
+    A session that took over a terminal through rotation is named by the bridge state
+    of the launch it inherited, whose backend stays registered under the launching session.
+
+    :param session_id: Session/conversation id, e.g. ``"conv_new"``.
+    :returns: The launching session's id and bridge directory for a rotated session,
+        else *session_id* and its :func:`codex_native_bridge_dir`.
+    """
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state
+
+    if session_id not in _AUTO_CODEX_APP_SERVERS and session_id not in _AUTO_CODEX_BRIDGE_DIRS:
+        for launch_session_id, bridge_dir in list(_AUTO_CODEX_BRIDGE_DIRS.items()):
+            state = read_bridge_state(bridge_dir)
+            if state is not None and state.session_id == session_id:
+                return launch_session_id, bridge_dir
+    return session_id, codex_native_bridge_dir(session_id)
+
+
 def _codex_backend_key_for_session(
     session_id: str, bridge_state: CodexNativeBridgeState | None
 ) -> str:
@@ -8544,7 +8564,7 @@ def _is_runner_owned_codex_terminal(
     example one still waiting on a sign-in prompt) stays reusable, unless that
     backend failed compacting on its previous model: it retries that model
     before every turn, so only a relaunch from Omnigent's history recovers.
-    Both records are read from the bridge directory the session's last launch used.
+    Both records are read from the bridge directory of the launch serving the session.
 
     :param resource_registry: Runner resource registry that owns private
         terminal role markers.
@@ -8562,8 +8582,8 @@ def _is_runner_owned_codex_terminal(
         != CODEX_NATIVE_TERMINAL_ROLE
     ):
         return False
-    bridge_dir = codex_native_bridge_dir(resource.session_id)
-    app_server = _AUTO_CODEX_APP_SERVERS.get(resource.session_id)
+    backend_key, bridge_dir = _codex_launch_serving_session(resource.session_id)
+    app_server = _AUTO_CODEX_APP_SERVERS.get(backend_key)
     if app_server is not None:
         process = getattr(app_server, "proc", None)
         return (
