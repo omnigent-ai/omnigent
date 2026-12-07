@@ -13,14 +13,17 @@ import {
 } from "@dnd-kit/core";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlignLeftIcon,
   FolderIcon,
   ChevronsLeftIcon,
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
+  PanelsTopLeftIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -383,23 +386,25 @@ function FactoryProjectHome({
                 settings.data.beta_available === true ? (
                   <nav
                     aria-label="Project views"
-                    className="flex items-center gap-1 rounded-lg bg-muted p-1"
+                    data-variant="default"
+                    className={cn(tabsListVariants(), "h-8 shrink-0")}
                   >
                     {[false, true].map((summary) => (
-                      <Button
+                      <Link
                         key={String(summary)}
-                        asChild
-                        size="sm"
-                        variant={summaryOpen === summary ? "secondary" : "ghost"}
+                        to={viewHref(summary)}
+                        aria-current={summaryOpen === summary ? "page" : undefined}
+                        data-active={summaryOpen === summary ? "" : undefined}
+                        className={tabsTriggerClassName("gap-1.5 px-3")}
+                        onClick={() => useProjectComposerStore.getState().setOpen(false)}
                       >
-                        <Link
-                          to={viewHref(summary)}
-                          aria-current={summaryOpen === summary ? "page" : undefined}
-                          onClick={() => useProjectComposerStore.getState().setOpen(false)}
-                        >
-                          {summary ? "Summary" : "Board"}
-                        </Link>
-                      </Button>
+                        {summary ? (
+                          <AlignLeftIcon className="size-3.5" aria-hidden="true" />
+                        ) : (
+                          <PanelsTopLeftIcon className="size-3.5" aria-hidden="true" />
+                        )}
+                        {summary ? "Summary" : "Board"}
+                      </Link>
                     ))}
                   </nav>
                 ) : null
