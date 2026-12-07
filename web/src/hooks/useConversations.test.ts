@@ -921,6 +921,65 @@ function conversation(overrides: Partial<Conversation> & { id: string }): Conver
   };
 }
 
+describe("infinite session queries stop on multi-cursor cycles", () => {
+  it.each(["conversation", "search", "project"] as const)(
+    "keeps loaded %s rows and stops after a -> b -> a",
+    async (scope) => {
+      const cursors = ["cursor-a", "cursor-b", "cursor-a"];
+      fetchMock.mockImplementation(async (input: string) => {
+        const params = new URL(input, "http://localhost").searchParams;
+        const after = params.get("after");
+        const pageIndex = after === null ? 0 : after === "cursor-a" ? 1 : 2;
+        const row = conversation({
+          id: `${scope}-row-${pageIndex}`,
+          title: `${scope} row ${pageIndex}`,
+          updated_at: pageIndex + 1,
+        });
+        return mockResponse({
+          data: [row],
+          first_id: row.id,
+          last_id: cursors[pageIndex],
+          has_more: true,
+        });
+      });
+
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(
+        () =>
+          scope === "conversation"
+            ? useConversations("", false, { refreshIntervalMs: false })
+            : scope === "search"
+              ? useSessionSearch("cursor loop", "title", { limit: 8 })
+              : useProjectSessions("Cursor loop", true),
+        { wrapper },
+      );
+
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      let loadedPages: ConversationsInfiniteData | undefined;
+      await act(async () => {
+        loadedPages = (await result.current.fetchNextPage()).data;
+      });
+      expect(loadedPages?.pages).toHaveLength(2);
+      await act(async () => {
+        loadedPages = (await result.current.fetchNextPage()).data;
+      });
+      expect(loadedPages?.pages).toHaveLength(3);
+
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(loadedPages?.pages.flatMap((page) => page.data.map((row) => row.title))).toEqual(
+        [`${scope} row 0`, `${scope} row 1`, `${scope} row 2`],
+      );
+      expect(loadedPages?.pageParams).toEqual([undefined, "cursor-a", "cursor-b"]);
+      await act(async () => {
+        await result.current.fetchNextPage();
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    },
+  );
+});
+
 /** Single-page infinite-query cache value holding the given rows. */
 function infinitePage(rows: Conversation[]): ConversationsInfiniteData {
   return {
