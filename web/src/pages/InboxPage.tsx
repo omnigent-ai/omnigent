@@ -602,14 +602,18 @@ export function InboxPage() {
     setFilter(value);
     writeInboxFilter(value);
   };
-  const markUnreadRead = (entry: Extract<InboxEntry, { kind: "unread" }>) => {
-    const sessionId = entry.item.row.id;
+  const markUnreadRead = (entry: Extract<InboxEntry, { kind: "unread" | "factory" }>) => {
+    const sessionId = entry.kind === "factory" ? entry.item.session_id : entry.item.row.id;
+    const updatedAt =
+      entry.kind === "factory"
+        ? (rowsById.get(sessionId)?.updated_at ?? entry.item.updated_at)
+        : entry.item.row.updated_at;
     // Drop the toggle so a later reply re-surfaces the row collapsed, and
     // the reply state so it can't come back stale with the row.
     setExpandedOverrides(({ [entry.key]: _cleared, ...rest }) => rest);
     setReplyDrafts(({ [sessionId]: _draft, ...rest }) => rest);
     setReplyStatuses(({ [sessionId]: _status, ...rest }) => rest);
-    markConversationRead(sessionId, entry.item.row.updated_at);
+    markConversationRead(sessionId, updatedAt);
   };
   const replyTo = (entry: Extract<InboxEntry, { kind: "unread" }>) => {
     setExpandedOverrides((prev) => ({ ...prev, [entry.key]: true }));
@@ -755,6 +759,7 @@ export function InboxPage() {
             <Button asChild size="xs" className={PRIMARY_ACTION}>
               <Link
                 to={`/c/${encodeURIComponent(item.session_id)}`}
+                onClick={() => markUnreadRead(entry)}
                 componentId="inbox.factory.open"
               >
                 Open session <ArrowRightIcon className="size-3.5" />
