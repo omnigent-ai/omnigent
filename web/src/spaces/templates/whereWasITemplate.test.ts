@@ -1508,27 +1508,18 @@ describe("where was I timeline", () => {
     );
   });
 
-  it("skips done changes", async () => {
+  it("renders the empty state when nothing is in flight, skips done changes, and recovers", async () => {
     const { emit, ready } = startRadar({ html: WHERE_WAS_I_HTML });
     await waitFor(() => expect(ready()).toBe(true));
+    // Start populated: open changes render and done changes are omitted.
     emit("radar", [{ id: "current", version: "v1", value: TIMELINE }]);
-
     await waitFor(() => expect(timelineRow("Pass CI")).toBeDefined());
     const titles = [...document.querySelectorAll(".tl-chip b")].map((node) => node.textContent);
     expect(titles).toHaveLength(3);
     expect(titles).not.toContain("Old fix");
     expect(titles).not.toContain("Closed out");
-  });
 
-  it("renders the empty state when nothing is in flight, and clears it once a change is", async () => {
-    const { emit, ready } = startRadar({ html: WHERE_WAS_I_HTML });
-    await waitFor(() => expect(ready()).toBe(true));
-    emit("radar", [{ id: "current", version: "v1", value: { ...TIMELINE, tasks: [] } }]);
-
-    await waitFor(() => expect(document.querySelector(".tl-empty")).not.toBeNull());
-    expect(document.querySelector(".tl-empty")?.textContent).toBe("No changes in flight.");
-    expect(document.querySelectorAll(".tl-row")).toHaveLength(0);
-
+    // Transition to done-only: rows disappear and the empty state appears.
     emit("radar", [
       {
         id: "current",
@@ -1536,10 +1527,10 @@ describe("where was I timeline", () => {
         value: { ...TIMELINE, tasks: [TIMELINE.tasks[3], TIMELINE.tasks[4]] },
       },
     ]);
-    await waitFor(() =>
-      expect(document.querySelector(".tl-empty")?.textContent).toBe("No changes in flight."),
-    );
+    await waitFor(() => expect(document.querySelectorAll(".tl-row")).toHaveLength(0));
+    expect(document.querySelector(".tl-empty")?.textContent).toBe("No changes in flight.");
 
+    // Transition back to populated: empty state clears and timeline rows return.
     emit("radar", [{ id: "current", version: "v3", value: TIMELINE }]);
     await waitFor(() => expect(document.querySelector(".tl-empty")).toBeNull());
     expect(document.querySelectorAll(".tl-row")).toHaveLength(14);
@@ -1659,6 +1650,90 @@ describe("where was I timeline", () => {
     const answer = timelineRow("Ramp flag")?.querySelector<HTMLButtonElement>("button.answer");
     answer?.click();
     expect(shown.map((entry) => entry.sessionId)).toEqual(["s-ramp-2"]);
+  });
+
+  it("preserves overflow next-step actions and restores hidden actions under timeline items", async () => {
+    const { emit, requests, ready } = startRadar({ html: WHERE_WAS_I_HTML });
+    await waitFor(() => expect(ready()).toBe(true));
+    const step = (id: string, label: string) => ({
+      id,
+      label,
+      kind: "act",
+      confidence: 0.9,
+      why: `Ready to ${label}.`,
+    });
+    emit("radar", [
+      {
+        id: "current",
+        version: "v1",
+        value: {
+          ...TIMELINE,
+          tasks: [
+            {
+              id: "alpha",
+              title: "Alpha rollout",
+              state: "blocked",
+              stage: "post_merge",
+              step: "flag_rollout",
+              next_steps: [
+                step("a1", "Alpha step 1"),
+                step("a2", "Alpha step 2"),
+                step("a3", "Alpha step 3"),
+              ],
+            },
+            {
+              id: "beta",
+              title: "Beta fix",
+              state: "active",
+              stage: "post_pr",
+              step: "ci",
+              next_steps: [
+                step("b1", "Beta step 1"),
+                step("b2", "Beta step 2"),
+                step("b3", "Beta step 3"),
+                step("b-hidden", "Hidden beta step"),
+              ],
+            },
+          ],
+        },
+      },
+    ]);
+    emit("dismissed", [{ id: "b-hidden", version: "v1", value: { at: "2026-11-19T11:00:00Z" } }]);
+
+    // Next up takes five of the six eligible actions; the sixth stays actionable under Beta fix.
+    await waitFor(() => expect(timelineRow("Pass CI")?.textContent).toContain("Beta step 3"));
+    expect(byId("next-section").textContent).not.toContain("Beta step 3");
+    const overflowButton = [...(timelineRow("Pass CI")?.querySelectorAll("button") ?? [])].find(
+      (btn) => btn.textContent?.includes("Beta step 3"),
+    );
+    expect(overflowButton).toBeDefined();
+    overflowButton?.click();
+    expect(requests).toEqual([
+      {
+        action: "do_next_step",
+        params: { next_step: "b3", label: "Beta step 3", task: "beta" },
+      },
+    ]);
+
+    // The hidden step can be restored from the timeline item via "Show again".
+    expect(timelineRow("Pass CI")?.textContent).toContain("You hid a next step here.");
+    expect(timelineRow("Pass CI")?.textContent).not.toContain("Hidden beta step");
+    const showAgain = [...(timelineRow("Pass CI")?.querySelectorAll("button") ?? [])].find(
+      (btn) => btn.textContent === "Show again",
+    );
+    expect(showAgain).toBeDefined();
+    showAgain?.click();
+    await waitFor(() => expect(timelineRow("Pass CI")?.textContent).toContain("Hidden beta step"));
+    expect(timelineRow("Pass CI")?.textContent).not.toContain("You hid a next step here.");
+    const restoredButton = [...(timelineRow("Pass CI")?.querySelectorAll("button") ?? [])].find(
+      (btn) => btn.textContent?.includes("Hidden beta step"),
+    );
+    expect(restoredButton).toBeDefined();
+    restoredButton?.click();
+    expect(requests).toContainEqual({
+      action: "do_next_step",
+      params: { next_step: "b-hidden", label: "Hidden beta step", task: "beta" },
+    });
   });
 });
 
