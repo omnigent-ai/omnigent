@@ -30,6 +30,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
+from sqlalchemy.orm import Session
+
 from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopeDecodeError, get_envelope_cipher
 from omnigent.db.envelope_rows import record_unreadable_row
@@ -1074,11 +1076,15 @@ def reassign_owner(
     if not isinstance(owner_id, str) or not owner_id or len(owner_id) > 256:
         raise _invalid("Choose an existing project member")
 
-    def edit(project: Project | None, ticket: Ticket, _latest: TicketEvent | None) -> TicketChange:
-        if project is None or (factory.project_level(project, caller.user_id) or 0) < LEVEL_MANAGE:
+    def check_project(session: Session, project: Project) -> None:
+        if (factory.project_level(project, caller.user_id, session=session) or 0) < LEVEL_MANAGE:
             raise OmnigentError("Manager access is required", code=ErrorCode.FORBIDDEN)
-        if factory.project_level(project, owner_id) is None:
+        if factory.project_level(project, owner_id, session=session) is None:
             raise _invalid("That person no longer has access to this project")
+
+    def edit(
+        _project: Project | None, ticket: Ticket, _latest: TicketEvent | None
+    ) -> TicketChange:
         if ticket.owner_id != expected_owner_id:
             raise OmnigentError(
                 "Ticket owner changed; reload before reassigning", code=ErrorCode.CONFLICT
@@ -1093,7 +1099,12 @@ def reassign_owner(
 
     with _store_errors():
         result = factory.tickets.edit_ticket(
-            caller.project.id, ticket_id, actor=caller.actor, edit=edit, lock_project=True
+            caller.project.id,
+            ticket_id,
+            actor=caller.actor,
+            edit=edit,
+            lock_project=True,
+            check_project=check_project,
         )
     if result is None:
         raise _ticket_not_found()

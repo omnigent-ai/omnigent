@@ -1186,6 +1186,7 @@ class SqlAlchemyProjectTicketStore:
         actor: EventActor,
         edit: TicketEdit,
         lock_project: bool = False,
+        check_project: Callable[[Session, Project], None] | None = None,
         latest_kind: str | None = None,
     ) -> tuple[Ticket, list[TicketEvent]] | None:
         """Apply the change *edit* chooses from the locked ticket, with its events, at once.
@@ -1196,11 +1197,14 @@ class SqlAlchemyProjectTicketStore:
         is read under the ticket's lock and passed too. A stage move on its own, and a
         comment that belongs to it, may use the events :data:`STAGE_MOVE_RESERVE` keeps.
         A comment that settles a session's handoffs settles them in this transaction.
+        *check_project* runs under both locks using the write session.
 
         :returns: The ticket and the events recorded, or ``None`` when the ticket (or,
             with *lock_project*, its project) is missing.
         :raises TicketEventCapError: When the ticket has no room for the events.
         """
+        if check_project is not None and not lock_project:
+            raise ValueError("A transactional project check requires the project lock")
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
@@ -1215,6 +1219,8 @@ class SqlAlchemyProjectTicketStore:
             row = get_envelope_row(session, SqlProjectTicket, key, with_for_update=True)
             if row is None:
                 return None
+            if check_project is not None and project is not None:
+                check_project(session, project)
             latest = (
                 session.execute(_latest_event_query(key, latest_kind)).scalars().first()
                 if latest_kind is not None

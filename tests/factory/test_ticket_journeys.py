@@ -2,6 +2,8 @@
 
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -160,6 +162,29 @@ async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_rev
         assert response.status_code == 200
         return response.json()["ticket_owner_handoffs"]
 
+    @contextmanager
+    def single_connection() -> Iterator[None]:
+        engine = board.factory.tickets._engine
+        active = 0
+
+        def checkout(connection: Any, record: Any, proxy: Any) -> None:
+            nonlocal active
+            active += 1
+            assert active == 1, "Handoff must not need a second pooled connection"
+
+        def checkin(connection: Any, record: Any) -> None:
+            nonlocal active
+            active -= 1
+
+        sa.event.listen(engine, "checkout", checkout)
+        sa.event.listen(engine, "checkin", checkin)
+        try:
+            yield
+        finally:
+            sa.event.remove(engine, "checkout", checkout)
+            sa.event.remove(engine, "checkin", checkin)
+        assert active == 0
+
     change = {"owner_id": BOB, "expected_owner_id": ALICE}
     before = (await call("GET", path + "/events"))["data"]
     assert not await handoffs_available()
@@ -185,7 +210,8 @@ async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_rev
         )
         assert (await call("GET", path))["owner_id"] == ALICE
         assert (await call("GET", path + "/events"))["data"] == before
-    assigned = await call("POST", path + "/owner", **change)
+    with single_connection():
+        assigned = await call("POST", path + "/owner", **change)
     assert assigned["owner_id"] == BOB and assigned["requested_by"] == ALICE
     assert [item["id"] for item in (await call("GET", "?owner=" + BOB))["data"]] == [created["id"]]
     events = (await call("GET", path + "/events"))["data"]
@@ -193,12 +219,14 @@ async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_rev
     assert handoff["user_id"] == ALICE
     assert handoff["payload"]["owner"] == {"before": ALICE, "after": BOB}
     await call("POST", path + "/owner", status=409, **change)
-    await call("POST", path + "/owner", owner_id=BOB, expected_owner_id=BOB)
-    assert (await call("GET", path + "/events"))["data"] == events
     _share(db_uri, board.project, LEVEL_MANAGE)
-    handed_back = await call(
-        "POST", path + "/owner", user=AS_BOB, owner_id=ALICE, expected_owner_id=BOB
-    )
+    with single_connection():
+        await call("POST", path + "/owner", user=AS_BOB, owner_id=BOB, expected_owner_id=BOB)
+    assert (await call("GET", path + "/events"))["data"] == events
+    with single_connection():
+        handed_back = await call(
+            "POST", path + "/owner", user=AS_BOB, owner_id=ALICE, expected_owner_id=BOB
+        )
     assert handed_back["owner_id"] == ALICE
     await call("POST", path + "/owner", **change)
     board.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})

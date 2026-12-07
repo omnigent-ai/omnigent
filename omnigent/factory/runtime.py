@@ -87,6 +87,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
     from fastapi import FastAPI, Request
+    from sqlalchemy.orm import Session
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
@@ -1355,17 +1356,25 @@ class FactoryRuntime:
         """Revoke access through the deployment's sharing policy."""
         self._access_provider.revoke(project, user_id, actor=actor)
 
-    def project_level(self, project: Project, user_id: str | None) -> int | None:
+    def project_level(
+        self, project: Project, user_id: str | None, *, session: Session | None = None
+    ) -> int | None:
         """*user_id*'s level on *project*: MANAGE for its owner, else what its shares give.
 
         The provider is asked only for a user sharing applies to (see
-        :meth:`shared_projects`); everyone else gets ``None``.
+        :meth:`shared_projects`); everyone else gets ``None``. With *session*,
+        providers supporting transactional reads reuse the locked write connection.
         """
         if project.user_id == user_id:
             return LEVEL_MANAGE
         if not self._sharing_on_for(user_id):
             return None
-        level = self._access_provider.level(project, user_id)
+        reader = getattr(self._access_provider, "level_in_transaction", None)
+        level = (
+            reader(project, user_id, session=session)
+            if session is not None and reader is not None
+            else self._access_provider.level(project, user_id)
+        )
         return level if level in GRANTABLE_LEVELS else None
 
     def project_cleanup_level(self, project: Project, user_id: str | None) -> int | None:
