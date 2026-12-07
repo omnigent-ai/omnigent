@@ -20,7 +20,7 @@ def turn_end(runtime: "FactoryRuntime", event: "SessionTurnEnd") -> None:
         return
     import hashlib
 
-    from omnigent.factory.beta.store import BetaStoreError
+    from omnigent.factory.beta.store import BetaStoreError, day_of
 
     beta = runtime.beta
     owner = hashlib.sha256(
@@ -28,18 +28,26 @@ def turn_end(runtime: "FactoryRuntime", event: "SessionTurnEnd") -> None:
     ).hexdigest()[:32]
     key = f"{event.conversation.id}:{owner}"
     saved = beta.get_doc(project_id, "attention_cursor", key)
-    previous = saved.payload if saved is not None else None
+    previous = (
+        saved.payload
+        if saved is not None
+        and (saved.expires_day is None or saved.expires_day >= day_of(beta.now()))
+        else None
+    )
     if previous is not None and (
         previous.get("v") != 1
         or type(previous.get("completed")) is not int
         or type(previous.get("target")) is not int
+        or "before" not in previous
         or (previous.get("before") is not None and type(previous["before"]) is not int)
+        or type(previous.get("bootstrap", False)) is not bool
         or not isinstance(previous.get("status"), str)
         or type(previous.get("queued_target", previous["target"])) is not int
         or not isinstance(previous.get("queued_status", previous["status"]), str)
     ):
         raise BetaStoreError("Unreadable attention scan cursor")
     completed = cast(int, previous["completed"]) if previous else 0
+    bootstrap = previous.get("bootstrap", False) if previous else True
     boundary = event.conversation.next_position
     budget = 10
     if boundary is None:
@@ -82,6 +90,14 @@ def turn_end(runtime: "FactoryRuntime", event: "SessionTurnEnd") -> None:
         )
         budget -= 1
         for item in page.data:
+            if bootstrap and isinstance(item.data, MessageData) and item.data.role == "user":
+                bootstrap = False
+                if item.data.origin is not None or (
+                    item.data.is_meta and not item.data.user_authored
+                ):
+                    # Without a retained cursor, automated input establishes a baseline only.
+                    finished = True
+                    break
             if (
                 isinstance(item.data, MessageData)
                 and item.data.role == "user"
@@ -122,6 +138,7 @@ def turn_end(runtime: "FactoryRuntime", event: "SessionTurnEnd") -> None:
         "status": status,
         "queued_target": queued_target,
         "queued_status": queued_status,
+        "bootstrap": bootstrap,
     }
     beta.put_attention(
         project_id,

@@ -144,9 +144,43 @@ def test_cap_evicts_oldest_across_projects_but_not_other_users(
     assert len(keys) == 500 and "extra" in keys
 
 
+@pytest.mark.parametrize("kind", ["attention", "attention_cursor", "cursor-total"])
 def test_ttl_purge_frees_the_entry(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if kind != "attention":
+        # Cursor expiry bounds live-session storage; refused inserts must leave capacity intact.
+        cap = {"project_total_cap": 1} if kind == "cursor-total" else {"cap": 1}
+        kind = "attention_cursor"
+        monkeypatch.setitem(DOC_KINDS, kind, replace(DOC_KINDS[kind], **cap))
+        key = "session:" + "a" * 32
+        progress = {"v": 1, "completed": 10, "target": 10, "before": None, "status": "completed"}
+        assert not store.put_attention(
+            project, None, "session", None, "completed", scan=(key, None, progress, None)
+        )
+        cursor = store.get_doc(project, kind, key)
+        assert cursor.expires_day == day_of(clock.now) + 30
+        assert store.put_attention(
+            project,
+            None,
+            "other",
+            "new-human",
+            "completed",
+            scan=("other:" + "a" * 32, None, progress, 5),
+        )
+        assert store.get_doc(project, kind, "other:" + "a" * 32) is None
+        marker = store.get_doc(_scope(store, None), "attention", "other")
+        assert marker is not None and marker.payload["pending"] is True
+        assert marker.payload["message_id"] == "new-human"
+        assert store.put_doc(project, "mandate_proposal", "a" * 32, {"v": 1})
+        clock.now += 31 * 86400
+        assert store.purge_steps()[0]().deleted >= 1
+        assert store.get_doc(project, kind, key) is None
+        return
     assert store.put_attention(project, None, "session", "message", "completed")
     clock.now += 31 * 86400
     assert store.purge_steps()[0]().deleted >= 1

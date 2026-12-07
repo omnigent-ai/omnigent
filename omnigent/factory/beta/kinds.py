@@ -243,10 +243,12 @@ DOC_KINDS: dict[str, DocKind] = {
     "attention": DocKind(
         code=109, cap=500, key=key_format(SESSION_ID), scope=Scope.USER, ttl_days=30
     ),
-    # Consumed transcript boundaries outlive notifications, until session/project cleanup.
+    # Consumed transcript boundaries survive notification eviction for the retention window.
     "attention_cursor": DocKind(
         code=121,
         cap=20_000,
+        ttl_days=30,
+        project_total_cap=20_000,
         key=key_format(SESSION_ID, HASH),
         writes_per_second=100,
         burst=200,

@@ -917,15 +917,32 @@ class SqlAlchemyBetaFactoryStore:
                 cursor_spec = _doc_kind("attention_cursor", project)
                 raw_cursor_key = _key(cursor_spec, cursor_key)
                 self._lock_kind(session, workspace, project, cursor_spec, now)
-                current = _locked_payload(
-                    session, _doc_pk(workspace, project, cursor_spec.code, raw_cursor_key)
+                cursor_row = session.execute(
+                    select(*_DOC_COLUMNS)
+                    .where(*_doc_pk(workspace, project, cursor_spec.code, raw_cursor_key))
+                    .with_for_update()
+                ).first()
+                current = (
+                    _readable(cursor_row[1])
+                    if cursor_row is not None
+                    and (cursor_row.expires_day is None or cursor_row.expires_day >= day_of(now))
+                    else None
                 )
                 if expected is not None and current is None:
                     return False
                 consumed = current.get("completed", 0) if current else 0
-                notify = input_position is not None and input_position > consumed
                 if current is not None:
-                    if current.get("v") != 1 or type(consumed) is not int:
+                    if (
+                        current.get("v") != 1
+                        or type(consumed) is not int
+                        or "before" not in current
+                        or type(current.get("target")) is not int
+                        or (current["before"] is not None and type(current["before"]) is not int)
+                        or not isinstance(current.get("status"), str)
+                        or type(current.get("queued_target", current["target"])) is not int
+                        or not isinstance(current.get("queued_status", current["status"]), str)
+                        or type(current.get("bootstrap", False)) is not bool
+                    ):
                         raise BetaStoreError("Unreadable attention scan cursor")
                     states = [current, progress]
                     completed = max(state["completed"] for state in states)
@@ -941,6 +958,7 @@ class SqlAlchemyBetaFactoryStore:
                         and state["before"] is not None
                         and state["target"] > completed
                     ]
+                    active = queued
                     if len(pending) == 2 and max(state["before"] for state in pending) <= min(
                         state["target"] for state in pending
                     ):
@@ -968,7 +986,9 @@ class SqlAlchemyBetaFactoryStore:
                         "status": cursor_status,
                         "queued_target": queued_target,
                         "queued_status": queued_status,
+                        "bootstrap": active.get("bootstrap", False) if pending else False,
                     }
+                notify = input_position is not None and input_position > consumed
                 self._take_write(workspace, project, "attention_cursor", cursor_spec)
                 self._upsert(
                     session,
@@ -978,7 +998,7 @@ class SqlAlchemyBetaFactoryStore:
                     raw_cursor_key,
                     now,
                     progress,
-                    exists=current is not None,
+                    exists=cursor_row is not None,
                 )
             if message_id is None or (scan is not None and not notify):
                 return False
@@ -1029,7 +1049,25 @@ class SqlAlchemyBetaFactoryStore:
             )
             return True
 
-        return self._write("put_attention", write)
+        try:
+            return self._write("put_attention", write)
+        except BetaCapError as exc:
+            # The transaction rolled back; retain human attention even without scan progress.
+            _logger.warning("Skipped attention progress over its cap: %s", exc)
+            if scan is not None:
+                from omnigent.factory.beta.hooks import count_refused
+
+                count_refused("AttentionCursorCap")
+                if message_id is not None:
+                    return self.put_attention(
+                        project_id,
+                        owner_id,
+                        session_id,
+                        message_id,
+                        status,
+                        before_position=before_position,
+                    )
+            return False
 
     def clear_attention(self, owner_id: str | None, session_id: str, message_id: str) -> bool:
         """Acknowledge the viewed turn with the same separate budget as bulk clearing."""
@@ -2713,7 +2751,10 @@ class SqlAlchemyBetaFactoryStore:
                         session: Session, missing: list[Any] = missing, workspace: int = workspace
                     ) -> int:
                         removed = 0
-                        for row in missing:
+                        for row in sorted(missing, key=lambda row: (row.project_id, row.doc_key)):
+                            self._lock_kind(
+                                session, workspace, row.project_id, spec, int(self._clock())
+                            )
                             pk = _doc_pk(workspace, row.project_id, spec.code, row.doc_key)
                             if (
                                 session.execute(

@@ -347,7 +347,9 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
         app.state.factory.close()
 
 
-@pytest.mark.parametrize("mode", ["normal", "automatic", "off", "loop", "long"])
+@pytest.mark.parametrize(
+    "mode", ["first-human", "automatic", "off", "loop", "long", "bootstrap", "expired"]
+)
 @pytest.mark.asyncio
 async def test_attention_turns_and_viewed_messages(
     make: Any, db_uri: str, mode: str, monkeypatch: pytest.MonkeyPatch
@@ -401,6 +403,9 @@ async def test_attention_turns_and_viewed_messages(
                 for _ in range(1000)
             ],
         )
+    if mode == "first-human":
+        # A missing cursor must not suppress the first genuine human completion.
+        assert app.state.factory.beta.list_docs(_project, "attention_cursor").items == []
     app.state.factory.start_beta_hooks()
     conversation = store.get_conversation(session_id)
     with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
@@ -451,6 +456,35 @@ async def test_attention_turns_and_viewed_messages(
     assert (await client.post(path, json={"message_id": expected_message})).json() == {
         "cleared": True
     }
+    if mode in {"bootstrap", "expired"}:
+        # A pre-deploy clear or expired cursor must not let an automated turn replay old input.
+        beta = app.state.factory.beta
+        [cursor] = beta.list_docs(_project, "attention_cursor").items
+        scope = beta.get_user_scope(None)
+        assert scope is not None
+        assert beta.delete_doc(scope, "attention", session_id)  # The cleared marker was evicted.
+        if mode == "bootstrap":
+            assert beta.delete_doc(_project, "attention_cursor", cursor.key)
+        else:
+            now = beta.now()
+            monkeypatch.setattr(beta, "_clock", lambda: now + 31 * 86400)
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="automatic-after-deploy",
+                    data=MessageData(
+                        role="user",
+                        origin="loop",
+                        content=[{"type": "input_text", "text": "Tick"}],
+                    ),
+                )
+            ],
+        )
+        session_hooks.notify_turn_end(store.get_conversation(session_id), None, "completed")
+        assert session_hooks.flush_session_hooks()
+        assert (await client.get("/v1/factory/attention")).json()["data"] == []
     if mode == "loop":
         from dataclasses import replace
 
@@ -553,6 +587,27 @@ async def test_attention_turns_and_viewed_messages(
         assert (await client.get("/v1/factory/attention")).json()["data"] == []
         cursors = beta.list_docs(_project, "attention_cursor").items
         assert len(cursors) == 1 and cursors[0].key.startswith(session_id + ":")
+        # Tiny maintenance pages must preserve continuation past live sessions and other kinds.
+        from omnigent.factory.beta import store as beta_store
+
+        monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
+        for n in range(3):
+            assert beta.put_doc(
+                _project, "attention_cursor", f"{n:032x}:" + "a" * 32, cursors[0].payload
+            )
+        after = None
+        pages = removed = 0
+        while True:
+            batch = beta.sweep_attention_cursors(after)
+            assert batch.scanned <= 1
+            removed += batch.deleted
+            pages += 1
+            if batch.cursor is None:
+                break
+            assert batch.cursor != after
+            after = batch.cursor
+        assert pages > 3 and removed == 3
+        assert beta.get_doc(_project, "attention_cursor", cursors[0].key) is not None
         await store.delete_conversation(session_id)
         from omnigent.factory.beta.workers import run_sweep
 
