@@ -501,6 +501,7 @@ it("shares a project and links then unlinks its Slack channel", async () => {
   const workspace = within(slack).getByRole("textbox", { name: "Workspace ID (optional)" });
   fireEvent.change(channel, { target: { value: "C0123ABCD" } });
   expect(channel).toHaveValue("C0123ABCD");
+  fireEvent.change(workspace, { target: { value: "T0789IJKL" } });
   fireEvent.change(channel, {
     target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
   });
