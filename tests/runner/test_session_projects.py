@@ -664,9 +664,57 @@ async def test_project_rename_warns_when_the_member_walk_hits_its_page_cap(monke
             await execute_project_update({"project": "Q3", "name": "Q4"}, client, SOURCE)
         )
     assert result["status"] == "partial"
-    assert result["warning"].startswith("the project has too many sessions to check them all;")
+    assert result["warning"].startswith("the project's sessions could not be listed completely;")
     assert "sys_project_list project='Q3'" in result["warning"]
     assert len([r for r in requests if r.url.path == "/v1/sessions"]) == 2
+
+
+@pytest.mark.parametrize("cursor", [None, "same"], ids=["missing", "stalled"])
+async def test_project_rename_reports_an_incomplete_member_cursor(cursor):
+    requests: list[httpx.Request] = []
+    base = _project_server(requests)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions":
+            requests.append(request)
+            if request.url.params.get("after") == "same":
+                return httpx.Response(200, json={"data": [], "has_more": True, "last_id": "same"})
+            row = {"id": PARENT, "labels": {"omni_project": "Q3"}}
+            return httpx.Response(
+                200, json={"data": [row], "has_more": True, "last_id": cursor}
+            )
+        return base(request)
+
+    async with _client(handler) as client:
+        result = json.loads(
+            await execute_project_update({"project": "Q3", "name": "Q4"}, client, SOURCE)
+        )
+    assert result["status"] == "partial"
+    assert "could not be listed completely" in result["warning"]
+    assert len([r for r in requests if r.url.path == "/v1/sessions"]) == (1 if cursor is None else 2)
+
+
+async def test_label_folder_is_not_promoted_from_an_incomplete_member_page():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json=ORGANIZE_INFO)
+        if request.url.path == "/v1/projects":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        row = {"id": PARENT, "labels": {"omni_project": "Q3"}}
+        return httpx.Response(200, json={"data": [row], "has_more": True})
+
+    async with _client(handler) as client:
+        result = json.loads(
+            await execute_project_update({"project": "Q3", "name": "Q4"}, client, SOURCE)
+        )
+    assert result == {
+        "project": "Q3",
+        "error": "the project's sessions could not be listed completely",
+    }
+    assert all(request.method == "GET" for request in requests)
 
 
 async def test_update_sends_title_archive_and_an_existing_project_in_one_patch():
