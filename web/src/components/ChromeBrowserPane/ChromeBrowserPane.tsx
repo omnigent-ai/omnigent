@@ -1,10 +1,4 @@
-/**
- * ChromeBrowserPane — a live view of a Chrome running on the session's host.
- *
- * The page arrives as a stream of JPEG frames over a WebSocket and is drawn on
- * a canvas; pointer and keyboard input on the canvas go back the same way. It
- * needs no desktop shell, so it works in a plain browser tab too.
- */
+/** Live canvas and input for Chrome on the session host. */
 
 import { ChevronLeftIcon, ChevronRightIcon, RotateCwIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -18,7 +12,7 @@ import {
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
 import { normalizeTypedUrl } from "@/lib/normalizeTypedUrl";
 import { nextReconnectDelay } from "@/lib/reconnectBackoff";
-import { getSessionHost, isHostKeyless } from "@/lib/sessionHost";
+import { getSessionHost, isHostKeyless, markHostKeyless } from "@/lib/sessionHost";
 import { cn } from "@/lib/utils";
 import {
   decodeFrame,
@@ -32,6 +26,7 @@ import {
   isRunnerOfflineClose,
   offlineRedialDelay,
   stopReasonForClose,
+  WS_CLOSE_WRONG_REPLICA,
   type ChromeBrowserClientMessage,
   type ChromeBrowserState,
   type ChromeBrowserStopReason,
@@ -52,6 +47,7 @@ const STATUS_TEXT: Record<Exclude<Status, "live">, string> = {
   "owner-only": "Only the session owner can see this browser.",
   offline: "This session isn't running right now.",
   refused: "You don't have access to this session's Chrome browser.",
+  unsupported: "This session's host needs an update to show its Chrome browser.",
 };
 
 const TOOLBAR_BUTTON =
@@ -66,10 +62,10 @@ export interface ChromeBrowserPaneProps {
   className?: string;
 }
 
-function attachUrl(conversationId: string, readOnly: boolean): string {
+function attachUrl(conversationId: string, readOnly: boolean, keyless: boolean): string {
   // Mirrors the terminal's routing: the socket must reach the replica holding the runner tunnel.
   const hostId = isHostRoutingEnabled() ? getSessionHost(conversationId) : null;
-  const unkeyed = hostId !== null && isDatabricksWorkspace() && isHostKeyless(hostId);
+  const unkeyed = hostId !== null && isDatabricksWorkspace() && (keyless || isHostKeyless(hostId));
   return resolveWebSocketUrl(
     chromeBrowserAttachPath(conversationId, readOnly, unkeyed ? undefined : (hostId ?? undefined)),
     { unkeyed },
@@ -101,6 +97,8 @@ export function ChromeBrowserPane({
   const drawnSequenceRef = useRef(0);
   const pendingMoveRef = useRef<ChromeBrowserClientMessage | null>(null);
   const moveFrameRef = useRef<number | null>(null);
+  const stopTrackingPressRef = useRef<(() => void) | null>(null);
+  const heldKeysRef = useRef(new Map<string, KeyboardEvent>());
 
   const send = useCallback((message: ChromeBrowserClientMessage) => {
     const socket = socketRef.current;
@@ -112,54 +110,59 @@ export function ChromeBrowserPane({
     if (width > 0 && height > 0) send({ type: "resize", width, height });
   }, [send]);
 
-  const drawFrame = useCallback(
-    async (buffer: ArrayBuffer) => {
-      const frame = decodeFrame(buffer);
-      if (!frame) return;
-      try {
-        const bitmap = await createImageBitmap(new Blob([frame.jpeg], { type: "image/jpeg" }));
-        const canvas = canvasRef.current;
-        // Decodes finish out of order; never draw an older frame over a newer one.
-        if (canvas && frame.seq > drawnSequenceRef.current) {
-          drawnSequenceRef.current = frame.seq;
-          if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
-          if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
-          canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
-          const current = pageSizeRef.current;
-          if (current.width !== frame.width || current.height !== frame.height) {
-            pageSizeRef.current = { width: frame.width, height: frame.height };
-            setPageSize(pageSizeRef.current);
-          }
+  const drawFrame = useCallback(async (buffer: ArrayBuffer, source: WebSocket) => {
+    const frame = decodeFrame(buffer);
+    if (!frame) return;
+    try {
+      const bitmap = await createImageBitmap(new Blob([frame.jpeg], { type: "image/jpeg" }));
+      const canvas = canvasRef.current;
+      // Decodes finish out of order; never draw an older frame, or one from a replaced socket.
+      if (canvas && socketRef.current === source && frame.seq > drawnSequenceRef.current) {
+        drawnSequenceRef.current = frame.seq;
+        if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
+        if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
+        canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
+        const current = pageSizeRef.current;
+        if (current.width !== frame.width || current.height !== frame.height) {
+          pageSizeRef.current = { width: frame.width, height: frame.height };
+          setPageSize(pageSizeRef.current);
         }
-        bitmap.close();
-      } finally {
-        // Acknowledged after drawing, so the runner sends no faster than this pane paints.
-        send({ type: "frame_ack", seq: frame.seq });
       }
-    },
-    [send],
-  );
+      bitmap.close();
+    } catch {
+      // An undecodable frame is dropped; the next one replaces it.
+    } finally {
+      // Acknowledged after drawing, so the runner sends no faster than this pane paints.
+      if (source.readyState === WebSocket.OPEN) {
+        source.send(JSON.stringify({ type: "frame_ack", seq: frame.seq }));
+      }
+    }
+  }, []);
 
   useEffect(() => {
     if (!active) return;
     let disposed = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let failedAttempts = 0;
+    // Set once a keyed dial reached the wrong replica; the retry goes keyless, once.
+    let keyless = false;
 
     const connect = () => {
-      const socket = new WebSocket(attachUrl(conversationId, readOnly));
+      const socket = new WebSocket(attachUrl(conversationId, readOnly, keyless));
       socket.binaryType = "arraybuffer";
       socketRef.current = socket;
       drawnSequenceRef.current = 0;
+      let ready = false;
 
       socket.addEventListener("message", (event) => {
         if (typeof event.data !== "string") {
-          void drawFrame(event.data as ArrayBuffer);
+          void drawFrame(event.data as ArrayBuffer, socket);
           return;
         }
         const message = parseServerMessage(event.data);
         if (!message) return;
         if (message.type === "ready") {
+          ready = true;
           failedAttempts = 0;
           setStatus("live");
           setViewOnly(message.readOnly);
@@ -174,7 +177,15 @@ export function ChromeBrowserPane({
       socket.addEventListener("close", (event) => {
         if (disposed || socketRef.current !== socket) return;
         socketRef.current = null;
-        const stopReason = stopReasonForClose(event.code);
+        if (event.code === WS_CLOSE_WRONG_REPLICA && isDatabricksWorkspace() && !keyless) {
+          keyless = true;
+          const hostId = getSessionHost(conversationId);
+          if (hostId) markHostKeyless(hostId);
+          setStatus("reconnecting");
+          connect();
+          return;
+        }
+        const stopReason = stopReasonForClose(event.code, ready);
         if (stopReason !== null) {
           setStatus(stopReason);
           return;
@@ -270,7 +281,7 @@ export function ChromeBrowserPane({
     pendingMoveRef.current = null;
   };
 
-  const sendButton = (event: React.MouseEvent<HTMLCanvasElement>, kind: "down" | "up") => {
+  const sendButton = (event: MouseEvent | React.MouseEvent, kind: "down" | "up") => {
     event.preventDefault();
     // A queued move must land before the press it led up to.
     flushPendingMove();
@@ -302,14 +313,46 @@ export function ChromeBrowserPane({
     });
   };
 
+  const pressButton = (event: React.MouseEvent<HTMLCanvasElement>) => {
+    event.currentTarget.focus();
+    sendButton(event, "down");
+    if (stopTrackingPressRef.current) return;
+    // Watch the whole window, so a drag released outside the canvas still releases the page.
+    const onRelease = (release: MouseEvent) => {
+      sendButton(release, "up");
+      if (release.buttons === 0) stopTracking();
+    };
+    const stopTracking = () => {
+      window.removeEventListener("mouseup", onRelease);
+      stopTrackingPressRef.current = null;
+    };
+    window.addEventListener("mouseup", onRelease);
+    stopTrackingPressRef.current = stopTracking;
+  };
+
   const sendKey = (event: React.KeyboardEvent<HTMLCanvasElement>, kind: "down" | "up") => {
     // Let the local paste shortcut through, so its paste event carries this machine's clipboard.
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "v") return;
     event.preventDefault();
+    if (kind === "down") heldKeysRef.current.set(event.code, event.nativeEvent);
+    else heldKeysRef.current.delete(event.code);
     send(keyMessage(event.nativeEvent, kind));
   };
 
+  // Release keys still held when focus leaves, so no modifier stays stuck in Chrome.
+  const releaseHeldKeys = useCallback(() => {
+    for (const held of heldKeysRef.current.values()) send(keyMessage(held, "up"));
+    heldKeysRef.current.clear();
+  }, [send]);
+
+  useEffect(() => {
+    if (!interactive) releaseHeldKeys();
+  }, [interactive, releaseHeldKeys]);
+
+  useEffect(() => () => stopTrackingPressRef.current?.(), []);
+
   const submitAddress = () => {
+    if (!interactive) return;
     const typed = address.trim();
     if (typed) send({ type: "navigate", url: normalizeTypedUrl(typed) });
   };
@@ -415,19 +458,12 @@ export function ChromeBrowserPane({
           aria-label={browser?.title ? `Chrome browser: ${browser.title}` : "Chrome browser"}
           style={{ width: drawn.width, height: drawn.height }}
           className={cn("outline-none", status !== "live" && "opacity-40")}
-          onMouseDown={
-            interactive
-              ? (event) => {
-                  event.currentTarget.focus();
-                  sendButton(event, "down");
-                }
-              : undefined
-          }
-          onMouseUp={interactive ? (event) => sendButton(event, "up") : undefined}
+          onMouseDown={interactive ? pressButton : undefined}
           onMouseMove={interactive ? sendMove : undefined}
           onContextMenu={interactive ? (event) => event.preventDefault() : undefined}
           onKeyDown={interactive ? (event) => sendKey(event, "down") : undefined}
           onKeyUp={interactive ? (event) => sendKey(event, "up") : undefined}
+          onBlur={releaseHeldKeys}
           onPaste={
             interactive
               ? (event) => {

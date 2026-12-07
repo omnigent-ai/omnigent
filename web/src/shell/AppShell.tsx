@@ -4040,6 +4040,7 @@ function AppShellImpl() {
                     showContentSearch={railTabsAvailable["content-search"]}
                     showBrowserTab={railTabsAvailable.browser}
                     showChromeBrowser={railTabsAvailable["chrome-browser"]}
+                    chromeBrowserPending={serverInfo === "loading"}
                     onReveal={revealRightPanel}
                     onHide={rightPanelOpen ? toggleRightPanel : undefined}
                     changedCount={changedCount}

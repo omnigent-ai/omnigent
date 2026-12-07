@@ -8,6 +8,10 @@ const WS_CLOSE_OWNER_ONLY = 4403;
 const WS_CLOSE_RUNNER_OFFLINE = 4503;
 /** The server refused the viewer. */
 const WS_CLOSE_POLICY_VIOLATION = 1008;
+/** A keyed dial reached the wrong replica; the terminal's `WS_CLOSE_WRONG_REPLICA`. */
+export const WS_CLOSE_WRONG_REPLICA = 4400;
+/** A normal close; before `ready` it means the runner has no Chrome browser route. */
+const WS_CLOSE_NORMAL = 1000;
 
 export interface ChromeBrowserFrame {
   seq: number;
@@ -144,10 +148,15 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
 }
 
 /** Why a connection closed for good; the pane stops dialing. */
-export type ChromeBrowserStopReason = "not-configured" | "owner-only" | "refused";
+export type ChromeBrowserStopReason = "not-configured" | "owner-only" | "refused" | "unsupported";
 
-/** The stop reason for a close code, or null when the connection is worth dialing again. */
-export function stopReasonForClose(code: number): ChromeBrowserStopReason | null {
+/**
+ * The stop reason for a close code, or null when the connection is worth dialing again.
+ *
+ * @param wasReady Whether the runner said `ready` on this connection.
+ */
+export function stopReasonForClose(code: number, wasReady = true): ChromeBrowserStopReason | null {
+  if (code === WS_CLOSE_NORMAL && !wasReady) return "unsupported";
   if (code === WS_CLOSE_NOT_CONFIGURED) return "not-configured";
   if (code === WS_CLOSE_OWNER_ONLY) return "owner-only";
   if (code === WS_CLOSE_POLICY_VIOLATION) return "refused";

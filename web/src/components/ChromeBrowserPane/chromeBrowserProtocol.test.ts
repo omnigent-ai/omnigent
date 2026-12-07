@@ -99,6 +99,11 @@ describe("stopReasonForClose", () => {
     expect(stopReasonForClose(1008)).toBe("refused");
   });
 
+  it("stops for a normal close before ready, which an older runner sends", () => {
+    expect(stopReasonForClose(1000, false)).toBe("unsupported");
+    expect(stopReasonForClose(1000, true)).toBeNull();
+  });
+
   it("dials again after any other close", () => {
     expect(stopReasonForClose(4503)).toBeNull();
     expect(stopReasonForClose(4405)).toBeNull();

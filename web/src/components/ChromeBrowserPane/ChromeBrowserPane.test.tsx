@@ -1,6 +1,15 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as HostModule from "@/lib/host";
+import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
+import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { ChromeBrowserPane } from "./ChromeBrowserPane";
+
+vi.mock("@/lib/host", async (importOriginal) => ({
+  ...(await importOriginal<typeof HostModule>()),
+  isDatabricksWorkspace: vi.fn(() => false),
+  isHostRoutingEnabled: vi.fn(() => false),
+}));
 
 class FakeWebSocket {
   static readonly OPEN = 1;
@@ -34,6 +43,10 @@ class FakeWebSocket {
 
   receiveJson(message: unknown) {
     this.receive(JSON.stringify(message));
+  }
+
+  closed(code: number) {
+    for (const listener of this.listeners.get("close") ?? []) listener({ code });
   }
 
   drop(code: number) {
@@ -80,15 +93,24 @@ async function goLive(readOnly = false) {
   await goLiveOn(0, readOnly);
 }
 
+const drawImage = vi.fn();
+
+function drawnImages(): unknown[] {
+  return drawImage.mock.calls.map((call) => call[0]);
+}
+
 beforeEach(() => {
+  vi.mocked(isDatabricksWorkspace).mockReturnValue(false);
+  vi.mocked(isHostRoutingEnabled).mockReturnValue(false);
   FakeWebSocket.instances = [];
   vi.stubGlobal("WebSocket", FakeWebSocket);
   vi.stubGlobal(
     "createImageBitmap",
     vi.fn(async () => ({ width: 1280, height: 800, close: vi.fn() })),
   );
+  drawImage.mockClear();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
-    drawImage: vi.fn(),
+    drawImage,
   } as unknown as CanvasRenderingContext2D);
   vi.spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockReturnValue({
     left: 10,
@@ -134,6 +156,73 @@ describe("ChromeBrowserPane", () => {
     );
   });
 
+  it("draws and acknowledges a frame only on the socket it came from", async () => {
+    vi.useFakeTimers();
+    let finishOldDecode: (bitmap: ImageBitmap) => void = () => {};
+    const oldBitmap = { width: 1280, height: 800, close: vi.fn() } as unknown as ImageBitmap;
+    vi.mocked(createImageBitmap).mockImplementationOnce(
+      () =>
+        new Promise<ImageBitmap>((resolve) => {
+          finishOldDecode = resolve;
+        }),
+    );
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await act(async () => socket(0).receive(frame(500, 1280, 800)));
+
+    act(() => socket(0).drop(4502));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+    await goLiveOn(1);
+    await act(async () => socket(1).receive(frame(1, 1280, 800)));
+    await act(async () => finishOldDecode(oldBitmap));
+    await act(async () => socket(1).receive(frame(2, 1280, 800)));
+
+    expect(drawnImages()).not.toContain(oldBitmap);
+    expect(drawnImages()).toHaveLength(2);
+    expect(socket(0).sentOfType("frame_ack")).toEqual([]);
+    expect(socket(1).sentOfType("frame_ack")).toEqual([
+      { type: "frame_ack", seq: 1 },
+      { type: "frame_ack", seq: 2 },
+    ]);
+  });
+
+  it("drops a frame it can't decode and still acknowledges it", async () => {
+    vi.mocked(createImageBitmap).mockRejectedValueOnce(new Error("bad jpeg"));
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    await act(async () => socket().receive(frame(3, 1280, 800)));
+
+    await waitFor(() =>
+      expect(socket().sentOfType("frame_ack")).toEqual([{ type: "frame_ack", seq: 3 }]),
+    );
+    expect(drawnImages()).toEqual([]);
+  });
+
+  it("releases a drag let go outside the canvas, and keys held when focus leaves", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    const page = screen.getByRole("application");
+
+    fireEvent.mouseDown(page, { clientX: 330, clientY: 220, button: 0, buttons: 1 });
+    fireEvent.mouseUp(document.body, { clientX: 700, clientY: 220, button: 0, buttons: 0 });
+    fireEvent.mouseUp(document.body, { button: 0, buttons: 0 });
+    fireEvent.keyDown(page, { key: "Shift", code: "ShiftLeft", keyCode: 16, shiftKey: true });
+    fireEvent.blur(page);
+
+    expect(
+      socket()
+        .sentOfType("mouse")
+        .map((message) => message.event),
+    ).toEqual(["down", "up"]);
+    expect(socket().sentOfType("key")).toEqual([
+      expect.objectContaining({ event: "down", key: "Shift" }),
+      expect.objectContaining({ event: "up", key: "Shift" }),
+    ]);
+  });
+
   it("sends presses in the page's own pixels, and typed keys", async () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
@@ -177,8 +266,10 @@ describe("ChromeBrowserPane", () => {
 
     expect(screen.getByText("View only")).toBeInTheDocument();
     fireEvent.mouseDown(screen.getByRole("img"), { clientX: 330, clientY: 220 });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Address bar" }), { key: "Enter" });
     expect(screen.getByRole("button", { name: "Reload" })).toBeDisabled();
     expect(socket().sentOfType("mouse")).toEqual([]);
+    expect(socket().sentOfType("navigate")).toEqual([]);
   });
 
   it("says so and stops dialing when the host has no browser set up", async () => {
@@ -252,6 +343,39 @@ describe("ChromeBrowserPane", () => {
     expect(FakeWebSocket.instances).toHaveLength(2);
     expect(screen.getByRole("status")).toHaveTextContent("Connecting to the Chrome browser…");
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("asks for a host update when an older runner closes before ready", async () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    act(() => socket().closed(1000));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "This session's host needs an update to show its Chrome browser.",
+    );
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("dials once without the host's key after reaching the wrong replica", async () => {
+    vi.mocked(isDatabricksWorkspace).mockReturnValue(true);
+    vi.mocked(isHostRoutingEnabled).mockReturnValue(true);
+    setSessionHost("conv_routed", "host-a");
+    try {
+      render(<ChromeBrowserPane conversationId="conv_routed" />);
+      expect(socket(0).url).toContain("omnigent_slice_key=host-a");
+
+      act(() => socket(0).drop(4400));
+
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(socket(1).url).not.toContain("host-a");
+    } finally {
+      clearHostKeyless("host-a");
+      setSessionHost("conv_routed", null);
+    }
   });
 
   it("dials again after the stream drops", async () => {

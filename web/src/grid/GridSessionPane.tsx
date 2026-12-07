@@ -699,6 +699,7 @@ export function GridSessionPane({
                   }
                   showBrowserTab={supportsBrowser()}
                   showChromeBrowser={isFeatureEnabled(serverInfo, "chrome_browser")}
+                  chromeBrowserPending={serverInfo === "loading"}
                   onReveal={onOpenWorkspace}
                   changedCount={changedCount}
                   subagentsWorking={childSessions.filter((child) => child.busy).length}
