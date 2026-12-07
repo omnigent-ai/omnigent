@@ -313,7 +313,7 @@ these cascades.
 
 Deploy migration `4d8e2b7f1a63` before reply writers. This revision is the binary
 rollback floor: older binaries reject unknown revisions at startup. Stop writers
-and downgrade schema to `130b0e8d0e13` using the newer build before rolling back
+and downgrade schema to `2f989bb985f7` using the newer build before rolling back
 the binary. Downgrade drops replies, so export any needed data first.
 
 

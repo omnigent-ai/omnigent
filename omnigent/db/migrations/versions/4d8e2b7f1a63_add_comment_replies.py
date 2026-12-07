@@ -1,12 +1,12 @@
 """Add bounded, enveloped file-comment replies.
 
 Revision ID: 4d8e2b7f1a63
-Revises: 130b0e8d0e13
+Revises: 2f989bb985f7
 
 Deploy schema before reply writers. Running older processes ignore this additive
 table, but this revision is the binary rollback floor: older binaries refuse
 unknown revisions at startup (omnigent.db.utils). Stop reply writers and downgrade
-schema to 130b0e8d0e13 with this build before starting an older binary. Downgrade
+schema to 2f989bb985f7 with this build before starting an older binary. Downgrade
 drops all replies; export any needed data first.
 
 The body is an encryption-capable envelope, including framing and metadata,
@@ -26,7 +26,7 @@ from sqlalchemy.dialects.mysql import VARBINARY
 from omnigent.db.db_models import Uuid16
 
 revision: str = "4d8e2b7f1a63"
-down_revision: str | None = "130b0e8d0e13"
+down_revision: str | None = "2f989bb985f7"
 branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
 

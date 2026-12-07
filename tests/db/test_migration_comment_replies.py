@@ -11,7 +11,7 @@ from omnigent.db.db_models import SqlComment, SqlCommentReply
 from omnigent.db.envelope import EnvelopedText, seal_text
 from omnigent.db.utils import _build_alembic_config
 
-_PREVIOUS = "130b0e8d0e13"
+_PREVIOUS = "2f989bb985f7"
 
 
 @pytest.mark.parametrize("source", ["migration", "model"])
