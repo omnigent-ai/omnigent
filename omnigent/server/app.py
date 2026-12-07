@@ -2858,6 +2858,7 @@ def create_app(
         if factory_notifications is not None:
             factory_notifications.start(turn_end_enabled=factory_background_open)
         from omnigent.factory.stuck_tool_calls import StuckToolCallCheck
+        from omnigent.server.routes._sessions.common import running_session_ids
 
         stuck_tool_calls = (
             StuckToolCallCheck(
@@ -2865,6 +2866,7 @@ def create_app(
                 conversation_store,
                 app.state.turn_delivery,
                 owner_scope=factory_owner_scope,
+                running_sessions=running_session_ids,
             )
             if app.state.factory is not None and conversation_store is not None
             else None

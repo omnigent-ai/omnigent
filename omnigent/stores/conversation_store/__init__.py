@@ -2283,16 +2283,6 @@ class ConversationStore(ABC):
         """
         ...
 
-    def list_tool_watch_candidates(
-        self, *, labelled: bool, after: tuple[int, str] | None = None, limit: int = 200
-    ) -> list[tuple[int, str]]:
-        """Page cross-workspace IDs of running project sessions or stuck labels.
-
-        Reads routing metadata only. Callers must gate Factory before enumeration
-        and enter the workspace's background principal before reading content.
-        """
-        raise NotImplementedError
-
     @abstractmethod
     def list_runner_session_statuses(
         self, runner_id: str, *, after: str | None = None, limit: int = 200

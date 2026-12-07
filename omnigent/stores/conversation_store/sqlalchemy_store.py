@@ -139,7 +139,6 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
     STARTUP_LABEL,
-    STUCK_LABEL_KEY,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -5999,35 +5998,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             labels = _fetch_labels(ap_sess, conversation_id)
         return _to_conversation(ap_row, meta, labels)
-
-    def list_tool_watch_candidates(
-        self, *, labelled: bool, after: tuple[int, str] | None = None, limit: int = 200
-    ) -> list[tuple[int, str]]:
-        if labelled:
-            model = SqlConversationLabel
-            identity = model.conversation_id
-            predicate = model.key == STUCK_LABEL_KEY
-            sessions = self._conv_session
-        else:
-            model = SqlConversationMetadata
-            identity = model.id
-            predicate = (model.project_id.is_not(None)) & (
-                model.live_status == encode_session_live_status("running")
-            )
-            sessions = self._session
-        statement = select(model.workspace_id, identity).where(predicate)
-        if after is not None:
-            statement = statement.where(
-                (model.workspace_id > after[0])
-                | ((model.workspace_id == after[0]) & (identity > after[1]))
-            )
-        with sessions("list_tool_watch_candidates") as session:
-            return [
-                (int(workspace), str(session_id))
-                for workspace, session_id in session.execute(
-                    statement.order_by(model.workspace_id, identity).limit(limit)
-                )
-            ]
 
     def list_runner_session_statuses(
         self, runner_id: str, *, after: str | None = None, limit: int = 200
