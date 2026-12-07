@@ -206,18 +206,28 @@ async def test_factory_cap_checks_reuse_the_verified_origin_labels(
         assert "can't be read" in response.text
 
 
-@pytest.mark.parametrize("session_cap", [None, LEVEL_READ])
+@pytest.mark.parametrize(
+    ("session_cap", "authenticated"),
+    [(None, True), (LEVEL_READ, True), (None, False)],
+    ids=["uncapped", "viewer", "auth-off"],
+)
 async def test_a_forwarded_input_caps_factory_tools_and_routes_until_its_own_end(
     client_for: Any,  # noqa: F811
     db_uri: str,
     session_cap: int | None,
+    authenticated: bool,
 ) -> None:
     from omnigent.server.factory_turn_cap import finish_input, reserve_input
 
-    client = client_for("factory")
+    client = client_for("factory", authenticated=authenticated)
     app = client._transport.app
     app.state.factory_forwarded_caps_enabled_for = lambda _owner: True
     _with_tools(client, db_uri)
+    if not authenticated:
+        # Without sign-in, origin checks load labels on a separate path; the routes must
+        # still see the outstanding cap that the tools read.
+        await _forwarded_cap_without_sign_in(client, db_uri)
+        return
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     agent = await _created_session(client, db_uri, project_id, session_cap)
     from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
@@ -283,3 +293,50 @@ async def test_a_forwarded_input_caps_factory_tools_and_routes_until_its_own_end
     finish_input(store, sid, "a" * 32)
     failed, output = await _call(client, agent, "identity_create", name="Worker")
     assert failed is (session_cap == LEVEL_READ), output
+
+
+async def _forwarded_cap_without_sign_in(client: httpx.AsyncClient, db_uri: str) -> None:
+    """On a server without sign-in, an outstanding forwarded cap refuses Manager work and
+    malformed cap data over HTTP and through the tools, until the input ends."""
+    import uuid
+
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.runner.identity import (
+        ORCHESTRATION_SOURCE_HEADER,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+        token_bound_runner_id,
+    )
+    from omnigent.server.factory_turn_cap import finish_input, reserve_input
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests.server.helpers import create_test_session
+
+    created = await client.post("/v1/projects", json={"name": "Local board"})
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=None, changes={"enabled": True}
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    sid = (await create_test_session(client))["id"]
+    store.set_conversation_project(sid, project_id)
+    token = f"runner-{uuid.uuid4().hex}"
+    store.set_runner_id(sid, token_bound_runner_id(token))
+    agent = {ORCHESTRATION_SOURCE_HEADER: sid, RUNNER_TUNNEL_TOKEN_HEADER: token}
+    identities_url = f"/v1/projects/{project_id}/identities"
+    reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
+    refused = await client.post(identities_url, json={"name": "Worker"}, headers=agent)
+    assert refused.status_code == 403 and "earlier Slack request" in refused.text, refused.text
+    failed, output = await _call(client, agent, "identity_create", name="Worker")
+    assert failed and "earlier Slack request" in str(output), output
+    saved = store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+    store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: "damaged"})
+    refused = await client.get(f"/v1/projects/{project_id}/tickets", headers=agent)
+    assert refused.status_code == 403, refused.text
+    failed, problem = await _call(client, agent, "ticket_list")
+    assert failed and "cannot be saved or read" in problem, problem
+    store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: saved})
+    # Once the input ends, the same session does the owner's Manager work again.
+    finish_input(store, sid, "a" * 32)
+    allowed = await client.post(identities_url, json={"name": "Worker"}, headers=agent)
+    assert allowed.status_code in (200, 201), allowed.text

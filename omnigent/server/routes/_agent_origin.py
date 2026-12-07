@@ -167,10 +167,12 @@ def resolve_agent_origin(
     source_id = (connection.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
     if not source_id or (not auth_off and permission_store is None):
         return AgentOrigin(is_agent=True, missing="a source session")
-    # One local user owns every session with auth off; the runner binding is still checked.
+    # One local user owns every session with auth off; the runner binding is still checked,
+    # and the source loads the same cap labels as on the authenticated path.
     source = (
         conversation_store.get_conversation(
-            normalize_uuid(source_id) or source_id, label_keys=(_TURN_LEVEL_CAP_LABEL,)
+            normalize_uuid(source_id) or source_id,
+            label_keys=(_TURN_LEVEL_CAP_LABEL, *extra_label_keys),
         )
         if auth_off
         else owned(source_id)
