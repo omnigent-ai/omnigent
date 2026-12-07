@@ -3978,6 +3978,7 @@ def test_no_viewer_may_update_a_ledger_entry_naming_no_requester(
     spaces.access.share(app, 2, EDIT)
     editor = spaces.service(2)
     entry = _ledger_entry_naming_no_requester(owner, app, requested_by)
+    stored_before = spaces.snapshot()
 
     for viewer in (owner, editor):
         with pytest.raises(SpaceError) as error:
@@ -3991,6 +3992,8 @@ def test_no_viewer_may_update_a_ledger_entry_naming_no_requester(
                 },
             )
         assert error.value.code == "PERMISSION_DENIED"
+    # A refused update writes nothing, not even a revision or metadata.
+    assert spaces.snapshot() == stored_before
     [seen] = owner.list_actions(app["id"])["items"]
     assert seen["value"]["state"] == "queued"
 
