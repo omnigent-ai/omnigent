@@ -185,6 +185,21 @@ def test_refuses_on_windows(anchor: Path, monkeypatch: pytest.MonkeyPatch) -> No
     assert refused.value.code == "unsupported_platform"
 
 
+# Without O_NONBLOCK a FIFO planted at the name would block the open; without O_CLOEXEC a
+# shell the runner starts meanwhile would inherit the descriptor.
+@pytest.mark.parametrize("primitive", file_staging._POSIX_PRIMITIVES)
+def test_refuses_where_any_posix_primitive_is_missing(
+    anchor: Path, monkeypatch: pytest.MonkeyPatch, primitive: str
+) -> None:
+    monkeypatch.delattr(os, primitive)
+
+    with pytest.raises(StagingRefused) as refused:
+        _staging().stage(_area(anchor), "a.png", b"x")
+
+    assert refused.value.code == "unsupported_platform"
+    assert _files_below(anchor) == []
+
+
 # --- The anchor and the levels below it ---
 
 

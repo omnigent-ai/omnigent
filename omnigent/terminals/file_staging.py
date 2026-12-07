@@ -47,6 +47,8 @@ _LAYOUT_DEPTH = 3
 _DROP_ID = re.compile(r"[0-9a-f]{32}")
 _KEY = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
 # POSIX-only flags, absent on Windows; staging refuses there before any of them is used.
+# Every one is required: a missing flag must refuse staging, never weaken a guard.
+_POSIX_PRIMITIVES = ("O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC", "O_NONBLOCK", "geteuid", "fchmod")
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -57,9 +59,7 @@ _FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_NONBLOCK |
 
 def staging_supported() -> bool:
     """Whether this host can stage files: POSIX, with the no-follow primitives staging needs."""
-    return sys.platform != "win32" and all(
-        hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "geteuid")
-    )
+    return sys.platform != "win32" and all(hasattr(os, name) for name in _POSIX_PRIMITIVES)
 
 
 def _checkpoint(step: str) -> None:
