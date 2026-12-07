@@ -4868,14 +4868,41 @@ describe("Factory board retained state", () => {
     expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
   });
 
-  it("keeps ticket cards readable when read markers fail", async () => {
+  it("keeps compact card labels readable and tooltips separate from ticket actions", async () => {
+    const labels = [
+      { key: "priority", value: "Check the redirect before the next release" },
+      { key: "needs-human", value: "Choose a release window" },
+    ];
     serve({
       owned: true,
-      level: LEVEL_READ,
-      override: (_method, path) => (path.endsWith("/read-state") ? [500, {}] : undefined),
+      level: LEVEL_EDIT,
+      override: (_method, path, _body, url) => {
+        if (path.endsWith("/read-state")) return [500, {}];
+        if (path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open")
+          return [200, { data: [ticket({ labels })], next_cursor: null }];
+        return undefined;
+      },
     });
     renderHome(true);
-    expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    expect(card).toHaveAccessibleName(/1 comment/);
+    expect(card).toHaveAccessibleName(/Needs a person: Choose a release window/);
+    const label = within(card).getByRole("img", {
+      name: "priority: Check the redirect before the next release",
+    });
+    fireEvent.pointerMove(label, { pointerType: "mouse" });
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent("priority: Check the redirect before the next release");
+    fireEvent.pointerDown(tooltip);
+    fireEvent.mouseDown(tooltip, { button: 0, clientX: 10, clientY: 10 });
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 25, clientY: 10 });
+    });
+    expect(screen.getAllByTestId("factory-ticket-card")).toHaveLength(1);
+    fireEvent.mouseUp(document);
+    fireEvent.touchStart(tooltip);
+    fireEvent.click(tooltip);
+    expect(card).not.toHaveAttribute("aria-current", "true");
   });
 
   it("pages lane tickets and markers with their shared cursor and retains both pages", async () => {
@@ -5547,21 +5574,24 @@ describe("Factory board controls", () => {
     });
   }
 
-  it("keeps end lanes open when Finished opens on a narrow board, with its fold control", async () => {
-    serveTwoEnds();
-    const width = narrowBoard();
-    renderHome(true);
-    fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
-    const merged = await screen.findByRole("region", { name: "Merged" });
-    expect(merged).not.toHaveAttribute("data-collapsed");
-    expect(screen.getByRole("region", { name: "Dropped" })).not.toHaveAttribute("data-collapsed");
-    // An active lane makes the room instead.
-    expect(screen.getByRole("region", { name: "Working" })).toHaveAttribute("data-collapsed");
-    await waitFor(() =>
-      expect(within(merged).getByRole("button", { name: "Fold finished stages" })).toHaveFocus(),
-    );
-    width.mockRestore();
-  });
+  it.each([800, 902])(
+    "keeps end lanes open when Finished opens on a narrow board (%ipx), with its fold control",
+    async (boardPx) => {
+      serveTwoEnds();
+      const width = narrowBoard(boardPx);
+      renderHome(true);
+      fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
+      const merged = await screen.findByRole("region", { name: "Merged" });
+      expect(merged).not.toHaveAttribute("data-collapsed");
+      expect(screen.getByRole("region", { name: "Dropped" })).not.toHaveAttribute("data-collapsed");
+      // An active lane makes the room instead.
+      expect(screen.getByRole("region", { name: "Working" })).toHaveAttribute("data-collapsed");
+      await waitFor(() =>
+        expect(within(merged).getByRole("button", { name: "Fold finished stages" })).toHaveFocus(),
+      );
+      width.mockRestore();
+    },
+  );
 
   it.each([800, 532])(
     "doesn't collapse an active lane when a drag shows the end lanes, which take the drop (%ipx)",
@@ -5742,9 +5772,24 @@ describe("Factory board controls", () => {
       },
       dialogs: null,
     } as unknown as ReturnType<typeof useProjectFolderMenu>);
-    serve({ owned: true, level: LEVEL_EDIT });
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path, _body, url) =>
+        path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open"
+          ? [
+              200,
+              {
+                data: [ticket({ labels: [{ key: "priority", value: "Before release" }] })],
+                next_cursor: null,
+              },
+            ]
+          : undefined,
+    });
     renderHome(true);
-    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    expect(within(card).getByText("priority: Before release")).toBeVisible();
+    expect(within(card).queryByRole("img")).toBeNull();
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Open1", "Done"]);
     fireEvent.mouseDown(screen.getByRole("tab", { name: /Done/ }));
     expect(await screen.findByText("Nothing in Done right now.")).toBeInTheDocument();

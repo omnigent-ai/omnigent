@@ -65,6 +65,7 @@ import {
   useLanePreferences,
   usePhoneLane,
 } from "./factoryBoardLanes";
+import { LANE_DIVIDER_CLASS } from "./factoryBoardStyles";
 import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
@@ -695,6 +696,7 @@ function FactoryTicketBoard({
             renderCards={(tickets, emptyLabel, stage) => (
               <TicketCards
                 tickets={tickets}
+                desktopPresentation={!phone}
                 // Read markers page by stage only, so filtered cells show none, as search does.
                 unread={[]}
                 cancelled={stageOutcome(stages, stage) === "cancelled"}
@@ -763,7 +765,7 @@ function FactoryTicketBoard({
             className={
               phone
                 ? "flex min-h-0 flex-1 flex-col"
-                : "flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-4 pb-4"
+                : "flex min-h-0 flex-1 justify-center-safe gap-4 overflow-x-auto overflow-y-hidden px-4 pb-4"
             }
           >
             {phone && phoneLane !== null ? (
@@ -836,7 +838,13 @@ function FactoryTicketBoard({
           <DragOverlay dropAnimation={null}>
             {dragged && (
               <div className="w-64 rotate-1 shadow-xl">
-                <TicketCard ticket={dragged} unread={false} cancelled={false} selected={false} />
+                <TicketCard
+                  ticket={dragged}
+                  unread={false}
+                  cancelled={false}
+                  selected={false}
+                  desktopPresentation
+                />
               </div>
             )}
           </DragOverlay>
@@ -861,7 +869,7 @@ function FinishedStrip({
     <section
       aria-label="Finished"
       data-testid="factory-lane-finished"
-      className="flex w-12 shrink-0 flex-col items-center rounded-xl bg-muted/30 py-2"
+      className={cn("relative flex w-12 shrink-0 flex-col items-center py-2", LANE_DIVIDER_CLASS)}
     >
       <Button
         variant="ghost"
@@ -942,6 +950,7 @@ function TicketLane({
   const pages = lane.data?.pages ?? [];
   let content: ReactNode = (
     <TicketCards
+      desktopPresentation={!inTab}
       tickets={pages.flatMap((page) => page.tickets)}
       unread={pages.flatMap((page) => page.unread)}
       cancelled={cancelled}
@@ -1059,7 +1068,8 @@ function LaneShell({
         data-testid={`factory-lane-${stage.id}`}
         data-collapsed=""
         className={cn(
-          "flex w-12 shrink-0 flex-col items-center rounded-xl bg-muted/30 py-2",
+          "relative flex w-12 shrink-0 flex-col items-center py-2",
+          LANE_DIVIDER_CLASS,
           dropTarget && "ring-2 ring-primary",
         )}
       >
@@ -1104,20 +1114,22 @@ function LaneShell({
       className={cn(
         inTab
           ? "flex min-h-0 flex-1 flex-col px-4 pt-3"
-          : "flex max-w-[calc(440px+1rem)] min-w-52 flex-1 basis-0 flex-col rounded-xl bg-muted/30 px-2 pt-2",
+          : "relative flex max-w-[calc(440px+1rem)] min-w-52 flex-1 basis-0 flex-col px-2 pt-3",
+        !inTab && LANE_DIVIDER_CLASS,
         dropTarget && "ring-2 ring-primary",
       )}
     >
       {!inTab && (
-        <div className="flex shrink-0 items-center gap-1 px-1.5 pt-1.5 pb-3">
+        <div className="flex h-6 shrink-0 items-center gap-1 mb-3">
           <h2 className="flex min-w-0 flex-1 items-center justify-between gap-2 text-sm font-medium text-muted-foreground">
-            <StageBadge stage={stage} showInstructions />
+            <StageBadge stage={stage} showInstructions className="h-6 rounded-md px-2.5" />
             {countLabel !== undefined && <span className="tabular-nums">{countLabel}</span>}
           </h2>
           {onFold && (
             <Button
               variant="ghost"
               size="icon-xs"
+              className="size-6"
               data-fold-finished=""
               aria-label="Fold finished stages"
               title="Fold finished stages"
@@ -1130,6 +1142,7 @@ function LaneShell({
             <Button
               variant="ghost"
               size="icon-xs"
+              className="size-6"
               data-lane-toggle={stage.id}
               aria-label={`Collapse ${stage.name}`}
               title={`Collapse ${stage.name}`}
