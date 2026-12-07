@@ -11,6 +11,7 @@ import {
   noteSpaceStartFailed,
   requestSpaceCreateSessionMenu,
   requestSpaceRailTab,
+  beginSpaceOpening,
   resetSpaceRailRequests,
   setFullScreenSpace,
   useSpaceRailRequest,
@@ -486,6 +487,8 @@ describe("space tabs in a session's side panel", () => {
   it("leaves the session showing when the URL names a space the viewer can't read", async () => {
     vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
     vi.mocked(linkSpaceToSession).mockRejectedValue(new ApiError("Not found", 404, null));
+    // The opening screen for the space waits on the session showing it, which it never will.
+    beginSpaceOpening("9", "Unreadable");
     renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1?space=9" });
 
     await waitFor(() =>
@@ -495,6 +498,7 @@ describe("space tabs in a session's side panel", () => {
     );
     expect(screen.getByLabelText("full screen")).toHaveTextContent("no");
     expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("none");
+    await waitFor(() => expect(useSpaceRailRequest.getState().opening).toBeNull());
   });
 
   it("takes a request for its session once the tab exists, and opens the panel", async () => {
@@ -1340,6 +1344,8 @@ describe("the space beside New session", () => {
       queryClient,
     });
     expect(await screen.findByText("shows Board")).toBeInTheDocument();
+    // The opening screen is up while the space's frame is still on its way.
+    beginSpaceOpening("1", "Board");
 
     vi.mocked(getSpace).mockRejectedValue(new ApiError("Service unavailable", 503, null));
     await act(async () => {
@@ -1351,12 +1357,25 @@ describe("the space beside New session", () => {
     });
     expect(queryClient.getQueryState(spaceKey("1"))?.status).toBe("error");
     expect(screen.getByText("shows Board")).toBeInTheDocument();
+    // A transient failure keeps the opening screen where it is.
+    expect(useSpaceRailRequest.getState().opening).not.toBeNull();
 
     vi.mocked(getSpace).mockRejectedValue(new ApiError("Not found", 404, null));
     await act(async () => {
       await queryClient.refetchQueries();
     });
     await waitFor(() => expect(screen.queryByText("shows Board")).toBeNull());
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
+  });
+
+  it("gives way to an opening screen when the session never shows the space", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    // The session leaves its panel on another tab each time, so the space is never shown.
+    beginSpaceOpening(BOARD.id, "Board");
+    renderWithSpaces(<Rail conversationId="conv_1" onShow={() => false} />, {
+      path: `/c/conv_1?space=${BOARD.id}`,
+    });
+    await waitFor(() => expect(useSpaceRailRequest.getState().opening).toBeNull());
   });
 
   it("opens full screen when space code asks, and shows nothing without a space", async () => {

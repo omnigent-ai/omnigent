@@ -30,6 +30,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
+from sqlalchemy.orm import Session
+
 from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
@@ -78,7 +80,14 @@ from omnigent.factory.signoffs import (
     given_sign_offs,
     pending_sign_offs,
 )
-from omnigent.factory.stages import CANCELLED, DONE, Stage, Stages, project_stages
+from omnigent.factory.stages import (
+    CANCELLED,
+    DONE,
+    Stage,
+    Stages,
+    project_stages,
+    stage_settings_fingerprint,
+)
 from omnigent.factory.ticket_outputs import (
     OUTPUT_EVENT,
     OUTPUT_URL_MAX_CHARS,
@@ -105,7 +114,7 @@ from omnigent.factory.ticket_store import (
     ticket_cursor,
     ticket_filter,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
 logger = logging.getLogger(__name__)
 
@@ -475,6 +484,7 @@ def ticket_view(ticket: Ticket, roles: Roles) -> dict[str, Any]:
         "related_ids": list(ticket.related_ids),
         "latest_update": ticket.latest_update,
         "requested_by": ticket.requested_by,
+        "owner_id": ticket.owner_id,
         "comment_count": ticket.comment_count,
         "last_position": ticket.next_event_position - 1,
         "created_at": ticket.created_at,
@@ -541,6 +551,7 @@ def _with_ask(
             latest,
             requested_by=ticket.requested_by,
             owner=caller.project.user_id,
+            settings=factory_settings(caller.project.config),
         )
     return {
         **_shown(factory, caller.project, ticket),
@@ -636,7 +647,10 @@ def _settle(
         from_reviewer=reads.from_reviewer,
         from_router=reads.from_router,
     )
-    current = open_ask(before, latest_ask, requested_by=requested_by, owner=owner)
+    settings = factory_settings(caller.project.config)
+    current = open_ask(
+        before, latest_ask, requested_by=requested_by, owner=owner, settings=settings
+    )
     routing_labels = original_labels if original_labels is not None else after
     # Raw secret equality is not stored, so resubmitting a redacted question refreshes routing.
     if raises_ask(before, routing_labels):
@@ -651,6 +665,7 @@ def _settle(
             if routing_question is not None
             else needs_human(routing_labels),
             roles=reads.role_names,
+            settings=settings,
         )
         stored_question = comment if comment is not None else needs_human(after)
         ask = replace(ask, question=normalize_question(stored_question))
@@ -661,7 +676,9 @@ def _settle(
     signed = [key for key in given if key in GATE_LABELS]
     if comment is not None:
         cleared_by = "comment"
-    elif signed and not pending_sign_offs(after, requested_by=requested_by, owner=owner):
+    elif signed and not pending_sign_offs(
+        after, requested_by=requested_by, owner=owner, settings=settings
+    ):
         cleared_by = signed[-1]
     else:
         return _Settled(after, previous=current, acted=True)
@@ -1062,6 +1079,78 @@ def unlink_session(
     return factory.tickets.unlink_session(caller.project.id, ticket_id, session_id)
 
 
+def reassign_owner(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    ticket_id: str,
+    *,
+    owner_id: str,
+    expected_owner_id: str | None,
+) -> dict[str, Any]:
+    """A human Manager hands responsibility to an existing project member, atomically."""
+    require_level(caller, LEVEL_MANAGE)
+    if caller.source_session_id is not None:
+        raise OmnigentError("Ticket ownership needs a person", code=ErrorCode.FORBIDDEN)
+    if not factory.owner_handoffs_enabled():
+        raise OmnigentError("Ticket ownership handoffs are unavailable", code=ErrorCode.NOT_FOUND)
+    if not isinstance(owner_id, str) or not owner_id or len(owner_id) > 256:
+        raise _invalid("Choose an existing project member")
+
+    def check_project(session: Session, project: Project) -> None:
+        if (factory.project_level(project, caller.user_id, session=session) or 0) < LEVEL_MANAGE:
+            raise OmnigentError("Manager access is required", code=ErrorCode.FORBIDDEN)
+        if factory.project_level(project, owner_id, session=session) is None:
+            raise _invalid("That person no longer has access to this project")
+
+    def edit(
+        _project: Project | None, ticket: Ticket, _latest: TicketEvent | None
+    ) -> TicketChange:
+        if ticket.owner_id != expected_owner_id:
+            raise OmnigentError(
+                "Ticket owner changed; reload before reassigning", code=ErrorCode.CONFLICT
+            )
+        return TicketChange(
+            owner_id=owner_id,
+            payload={
+                "changes": {"owner_id": owner_id},
+                "owner": {"before": ticket.owner_id, "after": owner_id},
+            },
+        )
+
+    with _store_errors():
+        result = factory.tickets.edit_ticket(
+            caller.project.id,
+            ticket_id,
+            actor=caller.actor,
+            edit=edit,
+            lock_project=True,
+            check_project=check_project,
+        )
+    if result is None:
+        raise _ticket_not_found()
+    if result[1]:
+        factory.ticket_events_written(result[0])
+    return ticket_view(result[0], _roles_for(factory, caller.project, [result[0].labels]))
+
+
+def owner_candidates(
+    factory: FactoryRuntime, caller: FactoryCaller, *, after: str | None, limit: int
+) -> dict[str, Any]:
+    """Page existing project users, without offering a grant or an agent identity."""
+    require_level(caller, LEVEL_MANAGE)
+    if caller.source_session_id is not None:
+        raise OmnigentError("Ticket ownership needs a person", code=ErrorCode.FORBIDDEN)
+    if not factory.owner_handoffs_enabled():
+        raise OmnigentError("Ticket ownership handoffs are unavailable", code=ErrorCode.NOT_FOUND)
+    page = factory.project_grants(caller.project, after=after, limit=limit)
+    people = [grant.user_id for grant in page.items if grant.level >= LEVEL_READ]
+    if after is None and caller.project.user_id is not None:
+        people = [caller.project.user_id] + [
+            user for user in people if user != caller.project.user_id
+        ]
+    return {"data": [{"user_id": user} for user in people], "next_cursor": page.next_cursor}
+
+
 # ── Reads ───────────────────────────────────────────────────────────────────
 
 
@@ -1176,13 +1265,10 @@ def final_result(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str)
     require_level(caller, LEVEL_READ)
     ticket = _found(factory, caller, ticket_id)
     stages = _stages(caller.project)
-    stage_settings = sorted((stage.id, stage.is_complete) for stage in stages.stages)
     response: dict[str, Any] = {
         "stage_id": ticket.stage_id,
         "last_position": ticket.next_event_position - 1,
-        "stage_settings_fingerprint": hashlib.sha256(
-            json.dumps(stage_settings, separators=(",", ":")).encode()
-        ).hexdigest(),
+        "stage_settings_fingerprint": stage_settings_fingerprint(stages),
         "state": "not_completed",
         "result": None,
     }
@@ -1261,6 +1347,7 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
             latest,
             requested_by=ticket.requested_by,
             owner=caller.project.user_id,
+            settings=factory_settings(caller.project.config),
         )
         if needs_human(ticket.labels) is not None
         else None

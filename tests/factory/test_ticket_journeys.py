@@ -2,6 +2,8 @@
 
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -15,6 +17,7 @@ from omnigent.factory import ticket_store, tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.feature_flags import resolve_feature_flags
 
 # Reuse the existing ASGI server fixtures.
 from tests._helpers.statements import recorded_statements
@@ -141,6 +144,105 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri
     assert board.factory.tickets.count_project_tickets(board.project) == before
     await call("POST", ":delete-all", user=_from_agent(db_uri, ALICE), status=403)
     assert (await call("POST", ":delete-all", user=AS_BOB))["remaining"] == 0
+
+
+async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_revoked_targets(
+    board: Any, db_uri: str
+) -> None:
+    """Handoffs preserve exact identities even with case-insensitive share lookups."""
+    call = board.request
+    created = await call("POST", title="Owned work")
+    path = "/" + created["id"]
+    assert created["owner_id"] == created["requested_by"] == ALICE
+    _share(db_uri, board.project, LEVEL_READ)
+    settings_path = f"/v1/projects/{board.project}/factory"
+
+    async def handoffs_available() -> bool:
+        response = await board.client.get(settings_path, headers=AS_ALICE)
+        assert response.status_code == 200
+        return response.json()["ticket_owner_handoffs"]
+
+    @contextmanager
+    def single_connection() -> Iterator[None]:
+        engine = board.factory.tickets._engine
+        active = 0
+
+        def checkout(connection: Any, record: Any, proxy: Any) -> None:
+            nonlocal active
+            active += 1
+            assert active == 1, "Handoff must not need a second pooled connection"
+
+        def checkin(connection: Any, record: Any) -> None:
+            nonlocal active
+            active -= 1
+
+        sa.event.listen(engine, "checkout", checkout)
+        sa.event.listen(engine, "checkin", checkin)
+        try:
+            yield
+        finally:
+            sa.event.remove(engine, "checkout", checkout)
+            sa.event.remove(engine, "checkin", checkin)
+        assert active == 0
+
+    change = {"owner_id": BOB, "expected_owner_id": ALICE}
+    before = (await call("GET", path + "/events"))["data"]
+    assert not await handoffs_available()
+    await call("GET", "/owner-candidates", status=404)
+    await call("POST", path + "/owner", status=404, **change)
+    assert (await call("GET", path))["owner_id"] == ALICE
+    assert (await call("GET", path + "/events"))["data"] == before
+    board.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_owner_handoffs"}
+    )
+    assert await handoffs_available()
+    candidates = await call("GET", "/owner-candidates?limit=1")
+    assert {p["user_id"] for p in candidates["data"]} == {ALICE, BOB}
+    for level in (LEVEL_READ, LEVEL_EDIT):
+        _share(db_uri, board.project, level)
+        await call("POST", path + "/owner", user=AS_BOB, status=403, **change)
+        await call("GET", "/owner-candidates", user=AS_BOB, status=403)
+    await call("POST", path + "/owner", user=_from_agent(db_uri, ALICE), status=403, **change)
+    before = (await call("GET", path + "/events"))["data"]
+    for invalid_owner in ("outsider@example.test", BOB.upper(), BOB.replace("o", "ó", 1)):
+        await call(
+            "POST", path + "/owner", owner_id=invalid_owner, expected_owner_id=ALICE, status=400
+        )
+        assert (await call("GET", path))["owner_id"] == ALICE
+        assert (await call("GET", path + "/events"))["data"] == before
+    with single_connection():
+        assigned = await call("POST", path + "/owner", **change)
+    assert assigned["owner_id"] == BOB and assigned["requested_by"] == ALICE
+    assert [item["id"] for item in (await call("GET", "?owner=" + BOB))["data"]] == [created["id"]]
+    events = (await call("GET", path + "/events"))["data"]
+    handoff = next(e for e in events if "owner" in e["payload"])
+    assert handoff["user_id"] == ALICE
+    assert handoff["payload"]["owner"] == {"before": ALICE, "after": BOB}
+    await call("POST", path + "/owner", status=409, **change)
+    _share(db_uri, board.project, LEVEL_MANAGE)
+    with single_connection():
+        await call("POST", path + "/owner", user=AS_BOB, owner_id=BOB, expected_owner_id=BOB)
+    assert (await call("GET", path + "/events"))["data"] == events
+    with single_connection():
+        handed_back = await call(
+            "POST", path + "/owner", user=AS_BOB, owner_id=ALICE, expected_owner_id=BOB
+        )
+    assert handed_back["owner_id"] == ALICE
+    await call("POST", path + "/owner", **change)
+    board.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    assert not await handoffs_available()
+    await call("POST", path + "/owner", owner_id=ALICE, expected_owner_id=BOB, status=404)
+    await call("PATCH", path, title="Edited by requester", stage_id="in_progress")
+    await call("POST", path + "/comments", text="Ordinary comment")
+    reread = await call("GET", path)
+    assert reread["owner_id"] == BOB and reread["requested_by"] == ALICE
+    board.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_owner_handoffs"}
+    )
+    project = board.factory.project(board.project)
+    assert project is not None
+    board.factory.revoke_project(project, BOB, actor=ALICE)
+    await call("POST", path + "/owner", owner_id=BOB, expected_owner_id=BOB, status=400)
 
 
 async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> None:
@@ -673,6 +775,428 @@ async def test_cleanup_request_stops_at_its_batch_cap(
     assert (await board.request("POST", ":delete-all"))["remaining"] == 0
 
 
+@pytest.mark.parametrize(
+    ("ask_reason", "archived", "expect_raised", "expect_respond"),
+    [
+        ("question", False, True, True),
+        ("product-ok", False, False, False),
+        ("question", True, True, False),
+    ],
+    ids=["question", "signoff", "archived_question"],
+)
+async def test_list_card_status_preserves_session_privacy(
+    board: Any,
+    db_uri: str,
+    ask_reason: str,
+    archived: bool,
+    expect_raised: bool,
+    expect_respond: bool,
+) -> None:
+    """Guards four-session truncation, independent access and Respond against the panel rules."""
+    from omnigent.db.db_models import SqlProjectTicketSession
+    from omnigent.db.utils import now_epoch
+    from omnigent.factory.ticket_store import EventActor
+    from omnigent.server.auth import SharingMode
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests.server.test_project_access_provider import _seed_session
+
+    sessions = SqlAlchemyConversationStore(db_uri)
+    now = now_epoch()
+    ticket = await board.request("POST", title="Four agents on one ticket")
+    linked = []
+    for index, owner in enumerate((ALICE, ALICE, BOB, ALICE)):
+        session_id = _seed_session(db_uri, owner)
+        linked.append(session_id)
+        sessions.set_conversation_project(session_id, board.project)
+        sessions.set_runner_id(session_id, "roster-runner")
+        sessions.set_session_live_status(session_id, "running")
+        await board.request("PUT", f"/{ticket['id']}/sessions/{session_id}")
+        with board.factory.tickets._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicketSession)
+                .where(
+                    SqlProjectTicketSession.workspace_id == 0,
+                    SqlProjectTicketSession.project_id == board.project,
+                    SqlProjectTicketSession.ticket_id == ticket["id"],
+                    SqlProjectTicketSession.session_id == session_id,
+                )
+                .values(created_at=now + index)
+            )
+    sessions.touch_runner_liveness(["roster-runner"], now)
+    role = board.factory.identities.create_identity(
+        board.project, actor_user_id=ALICE, name="Builder"
+    )
+    board.factory.identities.set_active_session(board.project, role.id, linked[3])
+    await board.request("PATCH", f"/{ticket['id']}", add_labels=[{"key": "needs-human"}])
+    # Keep the existing routed ask's origin on the linked session.
+    board.factory.tickets.append_event(
+        board.project,
+        ticket["id"],
+        kind="ask",
+        actor=EventActor(user_id=ALICE, session_id=linked[3]),
+        payload={"reason": ask_reason, "responders": [ALICE], "question": "Please answer"},
+    )
+    if archived:
+        sessions.update_conversation(linked[3], archived=True)
+    board.app.state.factory_sharing_mode = lambda: SharingMode.OFF
+    listed = (await board.request("GET"))["data"][0]["card_status"]
+    assert listed["agents_total"] == 4 and listed["agents_total_capped"] is False
+    agents = listed["agents"]
+    assert [agent["session_id"] for agent in agents] == linked[:0:-1]
+    assert [agent["state"] for agent in agents] == [
+        "archived" if archived else "running",
+        "unknown",
+        "running",
+    ]
+    assert agents[0]["name"] == "Builder" and agents[0]["raised_ask"] is expect_raised
+    assert agents[0]["can_respond"] is expect_respond and agents[0]["last_update"] is not None
+    assert agents[1] == {
+        "session_id": linked[2],
+        "name": None,
+        "state": "unknown",
+        "last_update": None,
+        "raised_ask": False,
+        "can_respond": False,
+    }
+    assert agents[2]["name"] == "test-agent" and agents[2]["raised_ask"] is False
+    assert agents[2]["can_respond"] is False
+    await board.request("PATCH", f"/{ticket['id']}", remove_labels=["needs-human"])
+    answered = (await board.request("GET"))["data"][0]["card_status"]["agents"]
+    assert not any(agent["raised_ask"] or agent["can_respond"] for agent in answered)
+
+    if ask_reason == "question" and not archived:
+        for count in (500, 501):
+            with board.factory.tickets._engine.begin() as connection:
+                connection.execute(
+                    sa.insert(SqlProjectTicketSession),
+                    [
+                        {
+                            "workspace_id": 0,
+                            "project_id": board.project,
+                            "ticket_id": ticket["id"],
+                            "session_id": uuid.uuid4().hex,
+                            "created_at": 0,
+                        }
+                        for _ in range(count - (4 if count == 500 else 500))
+                    ],
+                )
+            capped = (await board.request("GET"))["data"][0]["card_status"]
+            assert capped["agents_total"] == 500
+            assert capped["agents_total_capped"] is (count > 500)
+            assert capped["agents"] == answered
+
+
+@pytest.mark.parametrize(
+    ("reason", "waiting", "kind"),
+    [
+        (None, None, None),
+        ("question", "2030-01-01T10:00Z Later", "person"),
+        ("product-ok", None, "sign_off"),
+        ("risk-ok", None, "sign_off"),
+        ("owner-ok", None, "sign_off"),
+        ("new-reason", None, "unknown"),
+        (None, "2030-01-01T10:00Z Later", "until"),
+        (None, "2020-01-01T10:00Z Past", "until"),
+        (None, "invalid time", "unknown"),
+    ],
+)
+async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, kind: Any) -> None:
+    """Guards persisted ask routing and precedence across the public list/detail boundary."""
+    from omnigent.factory.ticket_store import EventActor
+
+    labels = [{"key": "needs-human"}] if reason else []
+    if waiting is not None:
+        labels.append({"key": "waiting", "value": waiting})
+    events = [("ask", {"reason": reason, "responders": [BOB], "question": "Please answer"})]
+    ticket = board.factory.tickets.create_ticket(
+        board.project,
+        title="Waiting work",
+        description="",
+        stage_id="in_progress",
+        actor=EventActor(user_id=ALICE),
+        labels=labels,
+        events=events if reason else (),
+    )
+    listed = (await board.request("GET"))["data"][0]
+    detail = await board.request("GET", f"/{ticket.id}")
+    assert listed["ask"] == detail["ask"]
+    status = listed["card_status"]
+    assert status["agents"] == [] and status["agents_total"] == 0
+    assert status["agents_total_capped"] is False
+    until = {
+        "2030-01-01T10:00Z Later": 1893492000,
+        "2020-01-01T10:00Z Past": 1577872800,
+    }.get(waiting)
+    if kind == "until":
+        assert status["wait"]["until"] == until
+    if kind is None:
+        assert status["wait"] is None
+    else:
+        assert status["wait"]["kind"] == kind
+        assert status["wait"]["raised_at"] == (listed["ask"]["raised_at"] if reason else None)
+        assert status["wait"]["responders"] == ([BOB] if reason else [])
+    if reason:
+        await board.request("PATCH", f"/{ticket.id}", remove_labels=["needs-human"])
+        answered = (await board.request("GET"))["data"][0]
+        assert answered["ask"] is None
+        if waiting is None:
+            assert answered["card_status"]["wait"] is None
+        else:
+            assert answered["card_status"]["wait"] == {
+                "kind": "until",
+                "reason": None,
+                "responders": [],
+                "raised_at": None,
+                "until": until,
+            }
+
+
+@pytest.mark.parametrize("count", [1, 100])
+@pytest.mark.parametrize("access_mode", ["direct", "project", "restricted"])
+async def test_list_card_query_budget_is_constant(
+    board: Any, db_uri: str, count: int, access_mode: str
+) -> None:
+    """Guards the cold permission and page-size query budget on the actual list route."""
+    from omnigent.db.utils import now_epoch
+    from omnigent.factory.ticket_store import EventActor
+    from omnigent.server.auth import LEVEL_OWNER, SharingMode
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests._helpers.statements import recorded_statements
+    from tests.server.test_project_access_provider import AGENT_ID, _seed_session
+
+    _seed_session(db_uri, ALICE)
+    _share(db_uri, board.project, LEVEL_READ)
+    user = AS_ALICE if access_mode == "direct" else AS_BOB
+    if access_mode == "restricted":
+        board.app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
+    with recorded_statements(db_uri) as baseline:
+        await board.request("GET", "?limit=100", user=user)
+    sessions = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for _ in range(count):
+        ticket = board.factory.tickets.create_ticket(
+            board.project,
+            title="Budgeted card",
+            description="",
+            stage_id="in_progress",
+            actor=EventActor(user_id=ALICE),
+            labels=[{"key": "needs-human"}],
+            events=[("ask", {"reason": "question", "responders": [BOB]})],
+        )
+        for _ in range(4):
+            session = sessions.create_conversation(
+                agent_id=AGENT_ID,
+                project_id=board.project,
+                runner_id="budget-runner",
+                workspace="/workspace/project",
+            )
+            permissions.grant(ALICE, session.id, LEVEL_OWNER)
+            sessions.set_session_live_status(session.id, "idle")
+            board.factory.tickets.link_session(board.project, ticket.id, session.id)
+    sessions.touch_runner_liveness(["budget-runner"], now_epoch())
+    candidate_reads = []
+
+    def record_candidates(_conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any) -> None:
+        if "FROM conversations" in sql and " IN (" in sql:
+            # One additional binding scopes the batch to its workspace.
+            candidate_reads.append(len(params) - 1)
+
+    engine = board.factory.tickets._engine
+    sa.event.listen(engine, "before_cursor_execute", record_candidates)
+    try:
+        with recorded_statements(db_uri) as observed:
+            listed = await board.request("GET", "?limit=100", user=user)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_candidates)
+    assert candidate_reads and max(candidate_reads) == min(3 * count, 200)
+
+    def selects(statements: list[str]) -> list[str]:
+        return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+
+    extra = len(selects(observed)) - len(selects(baseline))
+    assert extra == {"direct": 11, "project": 15, "restricted": 18}[access_mode], selects(observed)
+    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 24}[access_mode]
+    assert len(listed["data"]) == count
+    assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
+    assert all(len(row["card_status"]["agents"]) == 3 for row in listed["data"])
+    known = [
+        agent
+        for row in listed["data"]
+        for agent in row["card_status"]["agents"]
+        if agent["state"] != "unknown"
+    ]
+    assert len(known) == min(3 * count, 200)
+    assert all(agent["state"] == "idle" for agent in known)
+    if count == 100:
+        assert all(
+            [agent["state"] for agent in row["card_status"]["agents"]]
+            == ["idle", "idle", "unknown"]
+            for row in listed["data"]
+        )
+    assert all(row["ask"]["responders"] == [BOB] for row in listed["data"])
+
+
+async def test_list_card_session_facts_follow_live_read_access(
+    board: Any, db_uri: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Guards activity disclosure as grants, sharing restrictions and session scope change."""
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.db.utils import get_or_create_engine, now_epoch
+    from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC, SharingMode
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.server.test_project_access_provider import AGENT_ID, _seed_session
+
+    _seed_session(db_uri, ALICE)
+    _share(db_uri, board.project, LEVEL_READ)
+    sessions = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    ticket = await board.request("POST", title="Recorded session activity")
+    session = sessions.create_conversation(
+        agent_id=AGENT_ID,
+        project_id=board.project,
+        runner_id="facts-runner",
+        workspace="/",
+    )
+    permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    await board.request("PUT", f"/{ticket['id']}/sessions/{session.id}")
+    now = now_epoch()
+    # Old updates can coexist with running; heartbeat and turn status are separate facts.
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversation)
+            .where(SqlConversation.workspace_id == 0, SqlConversation.id == session.id)
+            .values(updated_at=now - 3600)
+        )
+    for status, age, pending, blocked, error, expected, respond in (
+        ("running", 0, 0, None, "", "running", False),
+        ("idle", 0, 0, None, "", "idle", False),
+        ("waiting", 0, 0, None, "", "waiting", False),
+        ("failed", 0, 0, None, "", "error", False),
+        ("running", 91, 0, None, "", "unknown", False),
+        ("idle", 0, 2, None, "", "waiting for approval", True),
+        ("running", 0, 0, "approval", "", "waiting for approval", True),
+        ("idle", 91, 0, None, "disconnected", "disconnected", False),
+        ("idle", 0, 0, None, "error", "error", False),
+    ):
+        sessions.set_pending_elicitation_count(session.id, pending)
+        sessions.set_blocked_on(session.id, blocked)
+        sessions.set_labels(
+            session.id, {"omnigent.latest_activity_error": error}, updated_at=now - 3600
+        )
+        sessions.set_session_live_status(session.id, status)
+        sessions.touch_runner_liveness(["facts-runner"], now - age)
+        row = (await board.request("GET", user=AS_BOB))["data"][0]
+        assert row["card_status"]["agents"][0] == {
+            "session_id": session.id,
+            "name": "test-agent",
+            "state": expected,
+            "last_update": now - 3600,
+            "raised_ask": False,
+            "can_respond": respond,
+        }
+        assert row["card_status"]["observed_at"] >= now
+    sessions.set_session_live_status(session.id, "running")
+    sessions.set_labels(session.id, {"omnigent.latest_activity_error": ""}, updated_at=now - 3600)
+    sessions.touch_runner_liveness(["facts-runner"], now_epoch())
+    unknown = {
+        "session_id": session.id,
+        "name": None,
+        "state": "unknown",
+        "last_update": None,
+        "raised_ask": False,
+        "can_respond": False,
+    }
+
+    # A shared board can remain readable while restricted project sharing hides a session.
+    board.app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
+    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["agents"][
+        0
+    ] == unknown
+    cannot_open = await board.client.get(f"/v1/sessions/{session.id}", headers=AS_BOB)
+    assert cannot_open.status_code in (403, 404)
+    permissions.grant(BOB, session.id, LEVEL_READ)
+    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["agents"][0][
+        "state"
+    ] == "running"
+    permissions.revoke(BOB, session.id)
+    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["agents"][
+        0
+    ] == unknown
+    permissions.grant(RESERVED_USER_PUBLIC, session.id, LEVEL_READ)
+    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["agents"][0][
+        "state"
+    ] == "running"
+    permissions.revoke(RESERVED_USER_PUBLIC, session.id)
+    board.app.state.factory_sharing_mode = lambda: SharingMode.ON
+
+    sessions.update_conversation(session.id, archived=True)
+    archived = (await board.request("GET"))["data"][0]["card_status"]["agents"][0]
+    assert archived["state"] == "archived" and archived["can_respond"] is False
+    sessions.update_conversation(session.id, archived=False)
+
+    # A failed hydration must neither drop the list nor log private cipher diagnostics.
+    from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+
+    diagnostic = "private-cipher-diagnostic-example"
+    for failure in ("statement", "decode", "cipher", "chain", "driver"):
+
+        def fail_session_read(
+            _conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any, failure: str = failure
+        ) -> None:
+            if "FROM conversations" not in sql:
+                return
+            try:
+                raise RuntimeError(diagnostic)
+            except RuntimeError as cause:
+                if failure == "driver":
+                    raise sa.exc.OperationalError(sql, params, cause) from cause
+                if failure == "decode":
+                    raise EnvelopeDecodeError("Unreadable stored content") from cause
+                try:
+                    raise EnvelopeCipherUnavailableError("Storage unavailable") from cause
+                except EnvelopeCipherUnavailableError as unavailable:
+                    if failure == "cipher":
+                        raise
+                    if failure == "statement":
+                        raise sa.exc.StatementError(
+                            "Storage unavailable", sql, params, unavailable
+                        ) from unavailable
+                    raise RuntimeError("Hydration failed") from unavailable
+
+        engine = board.factory.tickets._engine
+        caplog.clear()
+        sa.event.listen(engine, "before_cursor_execute", fail_session_read)
+        try:
+            failed_read = (await board.request("GET"))["data"][0]
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", fail_session_read)
+        assert failed_read["card_status"]["agents"][0] == unknown
+        assert failed_read["card_status"]["agents_total"] == 1
+        assert diagnostic not in str(failed_read) and diagnostic not in caplog.text
+        records = [
+            record
+            for record in caplog.records
+            if record.name == "omnigent.factory.ticket_card_status"
+        ]
+        assert records and all(record.exc_info is None for record in records)
+
+    # Cross-project and sub-agent links are deliberately outside this bounded projection.
+    sessions.set_conversation_project(session.id, None)
+    assert (await board.request("GET"))["data"][0]["card_status"]["agents"][0] == unknown
+    sessions.set_conversation_project(session.id, board.project)
+    child = sessions.create_conversation(
+        agent_id=AGENT_ID, parent_conversation_id=session.id, project_id=board.project
+    )
+    await board.request("DELETE", f"/{ticket['id']}/sessions/{session.id}")
+    await board.request("PUT", f"/{ticket['id']}/sessions/{child.id}")
+    assert (await board.request("GET"))["data"][0]["card_status"]["agents"][0] == {
+        **unknown,
+        "session_id": child.id,
+    }
+
+
 async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1090,10 +1614,12 @@ async def test_board_action_filter_totals_are_proved_within_one_budget(
         ("recompleted-final", "present"),
         ("no-final", "absent"),
         ("reclassified-reopen", "absent"),
+        ("reclassified-previous", "absent"),
         ("unrecorded-moves", "unavailable"),
         ("truncated", "unavailable"),
         ("budget-edge", "present"),
         ("undecodable", "unavailable"),
+        ("undecodable-shape", "unavailable"),
         ("cipher-outage", "retryable"),
     ],
 )
@@ -1144,6 +1670,13 @@ async def test_pinned_result_read_grid(
                 snapshots.append(await call("GET", ticket + "/final-result"))
             assert sum("FROM project_tickets" in sql for sql in reads) == 1
             assert sum("FROM project_ticket_events" in sql for sql in reads) == int(complete)
+            settings = await board.client.get(
+                f"/v1/projects/{board.project}/factory", headers=AS_ALICE
+            )
+            assert (
+                settings.json()["stage_settings_fingerprint"]
+                == snapshots[-1]["stage_settings_fingerprint"]
+            )
         original, active, restored = snapshots
         assert [entry["state"] for entry in snapshots] == ["present", "not_completed", "present"]
         assert len({(entry["stage_id"], entry["last_position"]) for entry in snapshots}) == 1
@@ -1151,6 +1684,21 @@ async def test_pinned_result_read_grid(
         assert active["stage_settings_fingerprint"] != restored["stage_settings_fingerprint"]
         # Identical restored settings make the original answer current again.
         assert original == restored
+    if case == "reclassified-previous":
+        # No earlier active move can mask the boundary recorded on leaving a reclassified stage.
+        board.factory.settings.update_stages(
+            board.project,
+            actor=ticket_store.EventActor(user_id=ALICE),
+            document={
+                "stages": [
+                    {"id": "open", "name": "Open"},
+                    {"id": "done", "name": "Done", "is_complete": False, "outcome": None},
+                    {"id": "archived", "name": "Archived", "is_complete": True, "outcome": "done"},
+                ]
+            },
+            moves={},
+        )
+        await call("PATCH", ticket, stage_id="archived")
     if case in {"reopened", "recompleted-empty", "recompleted-final"}:
         await call("PATCH", ticket, stage_id="open")
         if case != "reopened":
@@ -1228,6 +1776,17 @@ async def test_pinned_result_read_grid(
                 )
                 .values(payload=sa.type_coerce(sa.literal(b"broken"), sa.LargeBinary))
             )
+    if case == "undecodable-shape":
+        # A valid encrypted envelope can still decode to a non-object JSON value.
+        with board.factory.tickets._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicketEvent)
+                .where(
+                    SqlProjectTicketEvent.ticket_id == ticket[1:],
+                    SqlProjectTicketEvent.kind == ticket_store.EVENT_KINDS["comment"],
+                )
+                .values(payload="not an event object")
+            )
     # A real committed reopen between the two SELECTs must not mix activity revisions.
     reopened = False
 
@@ -1286,7 +1845,7 @@ async def test_pinned_result_read_grid(
         assert result["result"] is None
     if state == "unavailable":
         assert result["reason"] == (
-            "unreadable_history" if case == "undecodable" else "history_limit"
+            "unreadable_history" if case.startswith("undecodable") else "history_limit"
         )
     # The new read never changes the ordinary ticket or synthesizes a result field there.
     after = await call("GET", ticket)
@@ -1297,16 +1856,16 @@ async def test_pinned_result_read_grid(
     else:
         assert after == before
     assert "final_result" not in (await call("GET"))["data"][0]
-    await call("GET", ticket + "/final-result", user=AS_BOB, status=404)
-    _share(db_uri, board.project, LEVEL_READ)
-    assert (await call("GET", ticket + "/final-result", user=AS_BOB))["state"] == (
-        "not_completed" if reopened else state
-    )
     if case == "present":
+        await call("GET", ticket + "/final-result", user=AS_BOB, status=404)
+        _share(db_uri, board.project, LEVEL_READ)
+        assert (await call("GET", ticket + "/final-result", user=AS_BOB))["state"] == state
         off_client, _, _ = await server("")
         with recorded_statements(db_uri) as gated:
             refused = await off_client.get(board.path + ticket + "/final-result", headers=AS_ALICE)
         assert refused.status_code == 404
         assert not any("FROM project_ticket" in sql for sql in gated)
-    board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
-    await call("GET", ticket + "/final-result", status=404)
+        board.factory.settings.update(
+            board.project, actor_user_id=ALICE, changes={"enabled": False}
+        )
+        await call("GET", ticket + "/final-result", status=404)

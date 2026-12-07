@@ -36,6 +36,7 @@ function Coverage({ reasons }: { reasons: string[] }) {
                 !["lossy_collection", "scan_limit"].includes(reason) &&
                 !reason.startsWith("unreadable"),
             )
+            .map((reason) => reason.replaceAll("_", " "))
             .join(", ")}
           .
         </p>
@@ -63,7 +64,7 @@ export function FactoryProjectHighlights({
   active: boolean;
 }) {
   const client = useQueryClient();
-  const refusalKey = ["factory", projectId, "highlights-refused"] as const;
+  const refusalKey = factoryKeys.highlightsRefusal(projectId);
   const refusal = useQuery({
     queryKey: refusalKey,
     queryFn: () => false,
@@ -103,7 +104,7 @@ export function FactoryProjectHighlights({
   );
   // A shared query can fail through another section's observer, outside read().
   useEffect(() => {
-    if (denied) client.setQueryData(["factory", projectId, "highlights-refused"], true);
+    if (denied) client.setQueryData(factoryKeys.highlightsRefusal(projectId), true);
   }, [client, projectId, denied]);
   if (refusal.data || denied) {
     return <p role="status">Highlights are unavailable. Reload the page to check access again.</p>;

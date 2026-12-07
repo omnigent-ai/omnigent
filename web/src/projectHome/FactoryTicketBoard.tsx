@@ -26,6 +26,7 @@ import {
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
   PanelsTopLeftIcon,
+  ScrollTextIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -61,6 +62,10 @@ import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
+import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
+import { FactoryStagesDialog } from "./FactoryStagesDialog";
+import { FactoryMandateDialog } from "./FactoryMandateDialog";
+import { FactoryProjectRules } from "./FactoryProjectRules";
 import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
@@ -228,10 +233,28 @@ function FactoryProjectHome({
   const summaryOpen =
     settings.data?.beta_available === true &&
     searchParams.get("tab") === "summary" &&
-    ticketId === null &&
     !composerOpen;
+  const rulesOpen =
+    settings.data?.beta_available === true && searchParams.get("tab") === "rules" && !composerOpen;
+  const selectedView = summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
+  const teamButton = useRef<HTMLButtonElement>(null);
+  const shareButton = useRef<HTMLButtonElement>(null);
+  const [teamSelection, setTeamSelection] = useState("orchestrator");
+  const [rulesDialog, setRulesDialog] = useState<"stages" | "settings" | "mandate" | null>(null);
+  if (
+    rulesDialog !== null &&
+    (settings.data?.beta_available === false ||
+      (rulesDialog === "settings" && !owner) ||
+      (rulesDialog === "mandate" &&
+        settings.data !== undefined &&
+        !teamAccess(owner, settings.data.permission_level).canManage) ||
+      (rulesDialog === "stages" &&
+        settings.data !== undefined &&
+        !canEditBoard(settings.data.permission_level)))
+  )
+    setRulesDialog(null);
   const mainAreaVisible = !expanded && !(phone && (ticketId !== null || filesOpen));
-  const boardHidden = !mainAreaVisible || summaryOpen;
+  const boardHidden = !mainAreaVisible || summaryOpen || rulesOpen;
   useLayoutEffect(() => {
     const active = document.activeElement;
     if (
@@ -242,28 +265,29 @@ function FactoryProjectHome({
     ) {
       panelRef.current?.focus();
     }
-    if (
-      !boardHidden &&
-      ticketId === null &&
-      previousTicket.current !== null &&
-      active === document.body
-    ) {
-      const links = boardRef.current?.querySelectorAll<HTMLAnchorElement>("a[href]");
-      const card = Array.from(links ?? []).find(
-        (link) =>
-          new URL(link.href).searchParams.get(PROJECT_PANEL_TICKET_PARAM) ===
-          previousTicket.current,
-      );
-      card?.focus();
+    if (ticketId === null && previousTicket.current !== null && active === document.body) {
+      if (boardHidden) {
+        boardRef.current
+          ?.querySelector<HTMLAnchorElement>(
+            'nav[aria-label="Project views"] a[aria-current="page"]',
+          )
+          ?.focus();
+      } else {
+        const links = boardRef.current?.querySelectorAll<HTMLAnchorElement>("a[href]");
+        const card = Array.from(links ?? []).find(
+          (link) =>
+            new URL(link.href).searchParams.get(PROJECT_PANEL_TICKET_PARAM) ===
+            previousTicket.current,
+        );
+        card?.focus();
+      }
     }
     previousTicket.current = ticketId;
   }, [ticketId, phone, expanded, boardHidden]);
-  function viewHref(summary: boolean) {
+  function viewHref(view: "board" | "summary" | "rules") {
     const next = new URLSearchParams(searchParams);
-    if (summary) next.set("tab", "summary");
-    else next.delete("tab");
-    next.delete(PROJECT_PANEL_TICKET_PARAM);
-    next.delete(PROJECT_PANEL_CHAT_PARAM);
+    if (view === "board") next.delete("tab");
+    else next.set("tab", view);
     return `?${next}`;
   }
   const filesButton = useRef<HTMLButtonElement>(null);
@@ -423,27 +447,48 @@ function FactoryProjectHome({
                   data-variant="default"
                   className={cn(tabsListVariants(), "h-8 shrink-0")}
                 >
-                  {[false, true].map((summary) => (
+                  {(
+                    [
+                      ["board", "Board", PanelsTopLeftIcon],
+                      ["summary", "Summary", AlignLeftIcon],
+                      ["rules", "Rules", ScrollTextIcon],
+                    ] as const
+                  ).map(([view, label, Icon]) => (
                     <Link
-                      key={String(summary)}
-                      to={viewHref(summary)}
-                      aria-current={summaryOpen === summary ? "page" : undefined}
-                      data-active={summaryOpen === summary ? "" : undefined}
+                      key={view}
+                      to={viewHref(view)}
+                      aria-current={selectedView === view ? "page" : undefined}
+                      data-active={selectedView === view ? "" : undefined}
                       className={tabsTriggerClassName("gap-1.5 px-3")}
                       onClick={() => useProjectComposerStore.getState().setOpen(false)}
                     >
-                      {summary ? (
-                        <AlignLeftIcon className="size-3.5" aria-hidden="true" />
-                      ) : (
-                        <PanelsTopLeftIcon className="size-3.5" aria-hidden="true" />
-                      )}
-                      {summary ? "Summary" : "Board"}
+                      <Icon className="size-3.5" aria-hidden="true" />
+                      {label}
                     </Link>
                   ))}
                 </nav>
               ) : null
             }
             summaryOpen={summaryOpen}
+            rulesOpen={rulesOpen}
+            rulesView={
+              settings.data.beta_available === true ? (
+                <FactoryProjectRules
+                  projectId={projectId}
+                  active={rulesOpen && mainAreaVisible}
+                  settings={settings.data}
+                  owner={owner}
+                  onTeam={() => {
+                    setTeamSelection("orchestrator");
+                    teamButton.current?.click();
+                  }}
+                  onMandate={() => setRulesDialog("mandate")}
+                  onShare={() => shareButton.current?.click()}
+                  onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
+                  onSettings={owner ? () => setRulesDialog("settings") : undefined}
+                />
+              ) : null
+            }
             summaryView={
               settings.data.beta_available === true ? (
                 <FactoryProjectSummary
@@ -457,9 +502,11 @@ function FactoryProjectHome({
             }
             teamButton={
               <FactoryTeamButton
+                buttonRef={teamButton}
+                initialSelection={teamSelection}
+                onClosed={() => setTeamSelection("orchestrator")}
                 projectId={projectId}
                 projectName={projectName}
-                settings={settings.data}
                 access={teamAccess(owner, level)}
               />
             }
@@ -488,6 +535,7 @@ function FactoryProjectHome({
             }
             shareButton={
               <FactoryShareButton
+                buttonRef={shareButton}
                 projectId={projectId}
                 projectName={projectName}
                 owner={owner}
@@ -545,7 +593,9 @@ function FactoryProjectHome({
                 projectId={projectId}
                 ticketId={ticketId}
                 stages={stages}
+                stageSettingsFingerprint={settings.data.stage_settings_fingerprint}
                 canEdit={canEditBoard(level)}
+                ownerHandoffsAvailable={settings.data.ticket_owner_handoffs === true}
                 permissionLevel={level}
                 activityPaused={chatSessionId !== null}
                 onClose={closePanel}
@@ -581,6 +631,33 @@ function FactoryProjectHome({
           />
         </aside>
       )}
+      {rulesDialog === "mandate" &&
+        settings.data.beta_available === true &&
+        teamAccess(owner, level).canManage && (
+          <FactoryMandateDialog
+            projectId={projectId}
+            projectName={projectName}
+            owner={owner}
+            onClose={() => setRulesDialog(null)}
+          />
+        )}
+      {rulesDialog === "stages" && settings.data.beta_available === true && canEditBoard(level) && (
+        <FactoryStagesDialog
+          projectId={projectId}
+          owner={owner}
+          onClose={() => setRulesDialog(null)}
+        />
+      )}
+      {rulesDialog === "settings" && settings.data.beta_available === true && owner && (
+        <ProjectSettingsDialog
+          open
+          projectId={projectId}
+          projectName={projectName}
+          onOpenChange={(open) => {
+            if (!open) setRulesDialog(null);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -596,6 +673,8 @@ export function FactoryTicketBoard({
   viewNavigation,
   summaryOpen,
   summaryView,
+  rulesOpen,
+  rulesView,
   projectId,
   projectName,
   stages,
@@ -629,6 +708,8 @@ export function FactoryTicketBoard({
   viewNavigation: ReactNode;
   summaryOpen: boolean;
   summaryView: ReactNode;
+  rulesOpen: boolean;
+  rulesView: ReactNode;
   searchQuery: string;
   selectedTicketId: string | null;
   scrollPaused: boolean;
@@ -691,7 +772,7 @@ export function FactoryTicketBoard({
     },
   });
   // Phones show one stage at a time, so there's nowhere to drag a card to.
-  const dragEnabled = canEdit && searchTerm === "" && !phone && !summaryOpen;
+  const dragEnabled = canEdit && searchTerm === "" && !phone && !summaryOpen && !rulesOpen;
   // A move in flight holds further drags, so its result or refusal is the one shown.
   const dragHeld = move.isPending;
   const [preferences, setCollapsed] = useLanePreferences(projectId);
@@ -754,7 +835,7 @@ export function FactoryTicketBoard({
     <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
       {viewNavigation}
       {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
-      {!summaryOpen && actionFiltersSupported && (
+      {!summaryOpen && !rulesOpen && actionFiltersSupported && (
         <div role="group" aria-label="Filter tickets" className="flex flex-wrap gap-1">
           {(["you", "input"] as const).map((needs) => (
             <Button
@@ -786,7 +867,7 @@ export function FactoryTicketBoard({
           )}
         </div>
       )}
-      {!summaryOpen && searchTerm === "" && groupings.length > 0 && (
+      {!summaryOpen && !rulesOpen && searchTerm === "" && groupings.length > 0 && (
         <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
       )}
       {teamButton}
@@ -805,8 +886,8 @@ export function FactoryTicketBoard({
       {toolbar}
       <div
         key={viewId}
-        hidden={summaryOpen}
-        className={summaryOpen ? "hidden" : "flex min-h-0 flex-1 flex-col"}
+        hidden={summaryOpen || rulesOpen}
+        className={summaryOpen || rulesOpen ? "hidden" : "flex min-h-0 flex-1 flex-col"}
       >
         {renderBoard()}
       </div>
@@ -815,6 +896,9 @@ export function FactoryTicketBoard({
         className={summaryOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}
       >
         {summaryView}
+      </div>
+      <div hidden={!rulesOpen} className={rulesOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+        {rulesView}
       </div>
     </div>
   );
