@@ -3279,30 +3279,34 @@ async def test_terminal_ready_wait_survives_a_timed_out_lookup() -> None:
 
 
 @pytest.mark.asyncio
-async def test_terminal_ready_wait_reports_lookups_that_keep_timing_out() -> None:
+@pytest.mark.parametrize("lookup_hangs", [False, True], ids=["read-timeout", "no-answer"])
+async def test_terminal_ready_wait_reports_lookups_that_keep_timing_out(
+    lookup_hangs: bool,
+) -> None:
     """
-    A runner that never answers ends the wait with a clear error inside its budget.
+    A runner that never answers ends the wait at its deadline with a clear error.
 
-    Each lookup's timeout is capped by the time left, so a hung runner cannot
-    stretch the wait past ``timeout_s``.
+    The deadline also cuts off a lookup whose transport has not timed out yet.
     """
-    read_timeouts: list[float] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/items"):
             return httpx.Response(200, json={"data": []})
-        read_timeouts.append(request.extensions["timeout"]["read"])
+        if lookup_hangs:
+            await asyncio.sleep(5.0)
         raise httpx.ReadTimeout("timed out", request=request)
 
     transport = httpx.MockTransport(handler)
+    loop = asyncio.get_running_loop()
     async with httpx.AsyncClient(transport=transport, base_url="https://example.com") as client:
+        started_s = loop.time()
         with pytest.raises(click.ClickException) as excinfo:
             await claude_native._wait_for_claude_terminal_ready(client, "conv_abc", timeout_s=0.3)
+        elapsed_s = loop.time() - started_s
 
     assert "did not create the Claude terminal" in excinfo.value.message
     assert "did not answer the last terminal lookup" in excinfo.value.message
-    assert read_timeouts
-    assert max(read_timeouts) <= 0.3
+    assert elapsed_s < 2.0
 
 
 # ── same-machine tmux attach (Phase 4) ─────────────────────

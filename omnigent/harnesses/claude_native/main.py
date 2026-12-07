@@ -5161,12 +5161,9 @@ async def _wait_for_claude_terminal_ready(
     lookup_timed_out = False
     while (remaining_s := deadline - asyncio.get_event_loop().time()) > 0:
         try:
-            terminal_id = await _find_running_claude_terminal(
-                client,
-                session_id,
-                timeout_s=min(_CLAUDE_TERMINAL_LOOKUP_TIMEOUT_S, remaining_s),
-            )
-        except httpx.TimeoutException:
+            async with asyncio.timeout(min(_CLAUDE_TERMINAL_LOOKUP_TIMEOUT_S, remaining_s)):
+                terminal_id = await _find_running_claude_terminal(client, session_id)
+        except (httpx.TimeoutException, TimeoutError):
             # A runner whose event loop is blocked answers late; keep polling within the budget.
             lookup_timed_out = True
             terminal_id = None
@@ -7517,8 +7514,6 @@ async def _launch_claude_terminal(
 async def _find_running_claude_terminal(
     client: httpx.AsyncClient,
     session_id: str,
-    *,
-    timeout_s: float = _CLAUDE_TERMINAL_LOOKUP_TIMEOUT_S,
 ) -> str | None:
     """
     Return the existing running ``claude/main`` terminal id if present.
@@ -7533,7 +7528,6 @@ async def _find_running_claude_terminal(
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Session/conversation id, e.g.
         ``"conv_abc123"``.
-    :param timeout_s: Seconds to wait for the server's answer, e.g. ``30.0``.
     :returns: The deterministic Claude terminal id, or ``None`` when
         the wrapper should launch a new terminal.
     :raises click.ClickException: If the server rejects the lookup for
@@ -7545,7 +7539,7 @@ async def _find_running_claude_terminal(
             f"/v1/sessions/{url_component(session_id)}"
             f"/resources/terminals/{url_component(terminal_id)}"
         ),
-        timeout=timeout_s,
+        timeout=30.0,
     )
     if resp.status_code == 200:
         payload = resp.json()
