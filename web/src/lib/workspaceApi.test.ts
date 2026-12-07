@@ -50,6 +50,8 @@ import {
   resolveWorkingCopyBaseViaWorkspaceApi,
   searchFilesViaWorkspaceApi,
   searchTextViaWorkspaceApi,
+  servesWorkingCopySnapshotsViaWorkspaceApi,
+  WORKING_COPY_SNAPSHOT_FEATURE,
 } from "./workspaceApi";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
@@ -1479,13 +1481,16 @@ describe("Git comparisons through the workspace API", () => {
   it("lists a comparison's changes and reads a base file in the REST payload's shape", async () => {
     enable("workspace_api_server_access");
     const comparisons: unknown[] = [];
+    const fromSnapshot: boolean[] = [];
     serveMethods({
       GetCapabilities: () =>
         new Response(capabilitiesBody("ListWorkingCopyChanges", "ReadBaseFile"), {
           headers: PROTO_HEADERS,
         }),
       ListWorkingCopyChanges: (body) => {
-        comparisons.push(fromBinary(ListWorkingCopyChangesRequestSchema, body).comparison);
+        const request = fromBinary(ListWorkingCopyChangesRequestSchema, body);
+        comparisons.push(request.comparison);
+        fromSnapshot.push(request.fromSnapshot);
         const changes = create(ListWorkingCopyChangesResponseSchema, {
           base: { kind: ComparisonKind.BRANCH_POINT, base: "b".repeat(40) },
           files: [{ path: "src/a.ts", baseObject: "c".repeat(40) }],
@@ -1519,20 +1524,48 @@ describe("Git comparisons through the workspace API", () => {
     });
 
     expect(comparisons).toEqual([expect.objectContaining({ kind: ComparisonKind.BRANCH_POINT })]);
+    // This client reads a snapshot's head side from the snapshot, so it asks for one.
+    expect(fromSnapshot).toEqual([true]);
     expect(base).toMatchObject({ path: "src/a.ts", encoding: "utf-8", content: "hi", bytes: 2 });
   });
 
+  it.each([
+    ["advertises", [WORKING_COPY_SNAPSHOT_FEATURE], true],
+    ["doesn't advertise", [], false],
+  ])(
+    "says whether a host keeps snapshots when it %s them, without listing anything",
+    async (_case, features, keeps) => {
+      enable("workspace_api_server_access");
+      serveMethods({
+        GetCapabilities: () =>
+          new Response(capabilitiesBody("ListWorkingCopyChanges", ...features), {
+            headers: PROTO_HEADERS,
+          }),
+      });
+
+      await expect(
+        servesWorkingCopySnapshotsViaWorkspaceApi(`s-snapshots-${String(keeps)}`),
+      ).resolves.toBe(keeps);
+      // Only the capability check: the probe never asks the host to list the working copy.
+      expect(methodCalls("ListWorkingCopyChanges")).toHaveLength(0);
+    },
+  );
+
   it("asks for a named head's commits only of a host that lists one", async () => {
     enable("workspace_api_server_access");
-    const requests: { baseRevision: string; headRevision: string }[] = [];
+    const requests: { baseRevision: string; headRevision: string; includeWorkingCopy: boolean }[] =
+      [];
     serveMethods({
       GetCapabilities: () =>
         new Response(capabilitiesBody("ListBranchCommits", "branch_commits"), {
           headers: PROTO_HEADERS,
         }),
       ListBranchCommits: (body) => {
-        const { baseRevision, headRevision } = fromBinary(ListBranchCommitsRequestSchema, body);
-        requests.push({ baseRevision, headRevision });
+        const { baseRevision, headRevision, includeWorkingCopy } = fromBinary(
+          ListBranchCommitsRequestSchema,
+          body,
+        );
+        requests.push({ baseRevision, headRevision, includeWorkingCopy });
         return new Response(
           toBinary(ListBranchCommitsResponseSchema, create(ListBranchCommitsResponseSchema, {})),
           { headers: PROTO_HEADERS },
@@ -1547,7 +1580,9 @@ describe("Git comparisons through the workspace API", () => {
     expect(
       await listBranchCommitsViaWorkspaceApi("s-git-head", { base: "main", head: "" }),
     ).not.toBeNull();
-    expect(requests).toEqual([{ baseRevision: "main", headRevision: "" }]);
+    expect(requests).toEqual([
+      { baseRevision: "main", headRevision: "", includeWorkingCopy: true },
+    ]);
   });
 
   it("sends a named head to a host that lists one", async () => {

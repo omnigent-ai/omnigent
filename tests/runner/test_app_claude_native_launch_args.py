@@ -1341,7 +1341,7 @@ def test_claude_terminal_launch_cwd_rejects_an_unsearchable_env_chdir_target(
         ["-S", "CLAUDE_CONFIG_DIR=wrap\\_claude claude"],
         ["-S", "CLAUDE_CONFIG_DIR=wrap/claude claude #comment"],
         ["-S", "CLAUDE_CONFIG_DIR=wrap/claude\vclaude"],
-        ["A=1", "env", "CLAUDE_CONFIG_DIR=wrap/claude", "claude"],
+        ["A=1", "env", "-v", "CLAUDE_CONFIG_DIR=wrap/claude", "claude"],
     ],
     ids=[
         "unmodeled-option",
@@ -1350,7 +1350,7 @@ def test_claude_terminal_launch_cwd_rejects_an_unsearchable_env_chdir_target(
         "escape",
         "comment",
         "version-dependent-separator",
-        "nested-env",
+        "unsupported-nested-env",
     ],
 )
 def test_claude_terminal_launch_env_keeps_pre_wrapper_env_for_unparsed_env_forms(
@@ -1482,6 +1482,68 @@ async def _auto_create_claude_terminal_for_test(
         auth_token_factory=lambda: None,
         resolve_launch_config=AsyncMock(return_value=None),
     )
+
+
+@pytest.mark.parametrize("command", ["claude", "/opt/tools/claude-pinned"])
+async def test_auto_launch_prepares_configured_caller_settings(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from omnigent.harnesses.claude_native import settings_validation
+    from omnigent.inner.terminal import TerminalInstance
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+
+    registry = Mock(spec=SessionResourceRegistry)
+    validator = AsyncMock()
+    monkeypatch.setattr(settings_validation, "validate_caller_settings", validator)
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_args",
+        lambda _harness, args, cfg=None: [
+            "--settings",
+            '{"env":{"CALLER_VALUE":"configured"}}',
+            *args,
+        ],
+    )
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: command
+    )
+    observed = []
+
+    async def launch(*, spec, prepare_terminal, **kwargs):
+        private = bridge_dir / "terminal-private"
+        private.mkdir(mode=0o700)
+        instance = TerminalInstance(
+            name="claude",
+            session_key="main",
+            command=spec.command,
+            args=list(spec.args),
+            private_dir=private,
+            socket_path=private / "tmux.sock",
+            os_env=Mock(cwd=bridge_dir),
+            inherit_env=False,
+            env=spec.env,
+        )
+        try:
+            await prepare_terminal(instance)
+            observed.append(json.loads((private / "claude-caller-settings.json").read_text()))
+        finally:
+            await instance.close()
+        raise RuntimeError("stop after composition")
+
+    registry.launch_required_terminal.side_effect = launch
+    with pytest.raises(RuntimeError, match="stop after composition"):
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch,
+            session_id="conv_caller_settings",
+            workspace=bridge_dir,
+            registry=registry,
+        )
+    assert observed[0]["env"]["CALLER_VALUE"] == "configured"
+    assert "UserPromptSubmit" in observed[0]["hooks"]
+    assert validator.await_args.kwargs["selected_command"] == command
 
 
 @pytest.mark.parametrize("portable_skill", [True, False], ids=["portable-skill", "no-skills"])
