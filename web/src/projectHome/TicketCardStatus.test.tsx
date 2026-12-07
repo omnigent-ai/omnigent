@@ -5,7 +5,7 @@ import type * as identity from "@/lib/identity";
 import * as api from "@/lib/projectTicketsApi";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 import { workingFor } from "./ProjectTicketBoard";
-import { cardStatus, TicketCardStatus } from "./TicketCardStatus";
+import { cardStatus, cardWait, TicketCardStatus, TicketWaitMark } from "./TicketCardStatus";
 import { ticketStalled } from "./ticketStall";
 
 vi.mock("@/lib/CapabilitiesContext", () => ({
@@ -100,7 +100,7 @@ describe("stalled cards", () => {
     expect(screen.queryByTestId("ticket-stalled")).toBeNull();
   });
 
-  it("say what waiting work waits on, and mark the waits a person must act on", () => {
+  it("say what waiting work waits on, and mark the waits a person must act on", async () => {
     const waiting = (wait: ProjectTicket["wait"], extra: Partial<ProjectTicket> = {}) =>
       cardStatus({ ...ticket, ...extra, stall: null, wait }, NOW_MS, "viewer@example.com");
     // A sign-off is a person's action: it asks for attention, but it isn't stuck.
@@ -135,12 +135,21 @@ describe("stalled cards", () => {
       kind: "waiting",
       detail: "release is out",
     });
-    renderStatus({ ...ticket, stall: null, wait: { kind: "sign_off", on: ["product-ok"] } });
-    expect(screen.getByTestId("ticket-waiting-on-person")).toHaveAttribute(
-      "aria-label",
-      "Waiting on product-ok",
-    );
+    const signOff = {
+      ...ticket,
+      stall: null,
+      wait: { kind: "sign_off" as const, on: ["product-ok"] },
+    };
+    renderStatus(signOff);
+    // Only stuck work gets the footer's Wake control; a wait is the mark after the number.
     expect(screen.queryByTestId("ticket-stalled")).toBeNull();
+    render(<TicketWaitMark ticket={signOff} nowMs={NOW_MS} />);
+    const mark = screen.getByTestId("ticket-waiting-on-person");
+    expect(mark).toHaveAccessibleName(
+      "Waiting on product-ok. Reviewed and approved; it lands once a person adds the sign-off.",
+    );
+    fireEvent.focus(mark);
+    expect((await screen.findByRole("tooltip")).textContent).toContain("Waiting on product-ok");
   });
 
   it("flag a wait that ran too long, count it as stuck and offer Wake", async () => {
@@ -159,6 +168,11 @@ describe("stalled cards", () => {
         "viewer@example.com",
       ),
     ).toMatchObject({ kind: "long_wait", label: "Waiting on a person · for 3d" });
+    // The footer flags it as stuck, and the mark after the number still says what it waits on.
+    expect(cardWait(long, NOW_MS, "viewer@example.com")).toMatchObject({
+      kind: "waiting",
+      label: "Waiting to land",
+    });
     vi.mocked(api.commentOnTicket).mockResolvedValue(ticket);
     renderFooter(long);
     expect(screen.getByTestId("ticket-stalled")).toHaveAttribute(
