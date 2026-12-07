@@ -1354,11 +1354,7 @@ function TicketCardContent({
             New
           </span>
         )}
-        {ticket.has_running_agents === true && (
-          <span role="img" aria-label="Running" className="mt-0.5 shrink-0">
-            <RunningDot />
-          </span>
-        )}
+        <TicketRunningMark ticket={ticket} nowMs={now.getTime()} />
       </div>
       <TicketShipBlocker projectId={ticket.project_id} ticketId={ticket.id} variant="card" />
       <TicketApprovalBadge ticket={ticket} />
@@ -1367,7 +1363,7 @@ function TicketCardContent({
       )}
       <TicketStatusLine ticket={ticket} />
       <div className="flex items-center justify-between gap-2 text-sm text-muted-foreground">
-        {/* One line at any width: the working note truncates first. */}
+        {/* One line at any width: the requester truncates first. */}
         <div className="flex min-w-0 items-center gap-2">
           <time
             className="shrink-0 whitespace-nowrap"
@@ -1376,7 +1372,6 @@ function TicketCardContent({
           >
             {relativeTime(ticket.updated_at * 1000, now.getTime())}
           </time>
-          <TicketWorking ticket={ticket} nowMs={now.getTime()} />
           <TicketRequester ticket={ticket} />
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -1452,21 +1447,40 @@ function TicketOpenQuestion({
   );
 }
 
-/** "Platform Engineer · working 12m" while a worker runs on the ticket. */
-function TicketWorking({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: number }) {
+/**
+ * The spinner in the card's top corner while an agent runs on the ticket. Hovering or
+ * focusing it says who and for how long: "Platform Engineer · working 12m", else "Running".
+ */
+function TicketRunningMark({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: number }) {
+  if (ticket.has_running_agents !== true) return null;
   const working = ticket.working;
-  if (!working || ticket.has_running_agents !== true) return null;
-  const elapsed = working.since !== null ? workingFor(nowMs / 1000 - working.since) : "";
+  const elapsed = working?.since != null ? workingFor(nowMs / 1000 - working.since) : "";
+  const label = working
+    ? `${working.name || "An agent"} · working${elapsed && ` ${elapsed}`}`
+    : "Running";
   return (
-    <span
-      data-testid="ticket-working"
-      className="min-w-0 truncate"
-      title={
-        working.since !== null ? `Working since ${absoluteTime(working.since * 1000)}` : undefined
+    <InstantTooltip
+      content={
+        <span className="flex flex-col gap-0.5">
+          <span className="font-medium">{label}</span>
+          {working?.since != null && (
+            <span className="text-muted-foreground">
+              Since {absoluteTime(working.since * 1000)}
+            </span>
+          )}
+        </span>
       }
     >
-      {working.name || "An agent"} · working{elapsed && ` ${elapsed}`}
-    </span>
+      <span
+        role="img"
+        tabIndex={0}
+        aria-label={label}
+        data-testid="ticket-running"
+        className="mt-0.5 shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <RunningDot />
+      </span>
+    </InstantTooltip>
   );
 }
 

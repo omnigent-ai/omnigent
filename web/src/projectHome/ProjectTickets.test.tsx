@@ -1047,6 +1047,33 @@ describe("Project ticket board", () => {
     expect(api.listTickets).not.toHaveBeenCalled();
   });
 
+  it("names the running agent and how long on the spinner, not in the card's footer", async () => {
+    ticket.has_running_agents = true;
+    ticket.working = { name: "Platform Engineer", since: Date.now() / 1000 - 12 * 60 - 5 };
+    const unnamed = {
+      ...ticket,
+      id: "unnamed",
+      title: "Other work",
+      working: { name: "", since: Date.now() / 1000 - 20 },
+    };
+    vi.mocked(api.listTickets).mockImplementation(async (_projectId, options) => ({
+      data: options?.stage_id === ticket.stage_id ? [ticket, unnamed] : [],
+      has_more: false,
+      last_id: unnamed.id,
+    }));
+    renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
+    const card = await screen.findByRole("link", { name: "Open ticket: Ship the board" });
+    const spinner = within(card).getByRole("img", { name: "Platform Engineer · working 12m" });
+    expect(card).not.toHaveTextContent(/working 12m/);
+    fireEvent.focus(spinner);
+    expect((await screen.findByRole("tooltip")).textContent).toContain(
+      "Platform Engineer · working 12m",
+    );
+    // No name reads "An agent", and under a minute there's no time.
+    const other = screen.getByRole("link", { name: "Open ticket: Other work" });
+    expect(within(other).getByRole("img", { name: "An agent · working" })).toBeInTheDocument();
+  });
+
   it.each([false, null, undefined])(
     "refreshes projected running activity to %s without session lookups",
     async (activity) => {
