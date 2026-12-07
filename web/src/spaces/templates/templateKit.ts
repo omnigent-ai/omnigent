@@ -775,6 +775,16 @@ export const SPACE_TASK_HELPERS = `
       const first = document.getElementById("answer-" + t.id) || document.getElementById("show-answers");
       if (first && !first.disabled) first.focus({ preventScroll: true });
     }
+    // Each task waiting on its session's request, with the record version it waited at. Once it no
+    // longer waits at that version, the session answered it (or the request went away).
+    const answeredSeen = new Map();
+    function noteWaiting(list) {
+      for (const t of list) {
+        if (pending.status === "watching" && waiting(t) && typeof t.value.session_id === "string" && t.value.session_id) {
+          answeredSeen.set(t.id, { sessionId: t.value.session_id, version: t.version });
+        }
+      }
+    }
     function tasksCard(c) {
       const list = getTasks(c);
       const pri = { needs_approval: 0, needs_input: 0, blocked: 1, running: 2, failed: 3, todo: 4, done: 5, skipped: 6 };
@@ -782,9 +792,13 @@ export const SPACE_TASK_HELPERS = `
       list.sort((a, b) => p(a) - p(b) || (a.value.order || 0) - (b.value.order || 0) || (b.updatedAt || "").localeCompare(a.updatedAt || ""));
       const activeList = list.filter((t) => !["done", "skipped"].includes(t.value.status));
       const finished = list.filter((t) => ["done", "skipped"].includes(t.value.status));
-      // A task whose session answered its request keeps its record's status until the agent
-      // rewrites it; the row says the agent is continuing instead of repeating that status.
-      const settled = (t) => !waiting(t) && NEEDS.includes(t.value.status) && pending.answeredInSession(t);
+      // A task that was waiting on its session's request and no longer is keeps its record's status
+      // until the agent rewrites the record; the row says the agent is continuing instead.
+      const settled = (t) => {
+        const seen = pending.status === "watching" && answeredSeen.get(t.id);
+        return !!seen && !waiting(t) && seen.sessionId === t.value.session_id && seen.version === t.version;
+      };
+      noteWaiting(list);
       const counts = {};
       for (const t of list) {
         const key = settled(t) ? "answered" : t.value.status;
@@ -825,41 +839,35 @@ export const SPACE_TASK_HELPERS = `
     const supported = !!(sessions && sessions.canList && sessions.onPendingInputChange && sessions.showPendingInput);
     let status = supported ? "off" : "unsupported";
     let waitingIds = new Set();
-    // Sessions that stopped waiting while this page watched them, until they wait again.
-    let settledIds = new Set();
+    // Whether Omnigent has reported the viewer's waiting sessions since watching began.
+    let reported = false;
     let stop = null;
     return {
       get status() { return status; },
       waits: (sessionId) => waitingIds.has(sessionId),
-      // Whether a task waits on the viewer. Once the page watches the viewer's sessions, a task with
-      // a session follows that session's live requests, so its record can neither keep it waiting
-      // nor hide a request. Without that list the task's record decides.
+      // Whether a task waits on the viewer. Once the page has the viewer's waiting sessions, a task
+      // with a session follows that session's requests, so its record can neither keep it waiting
+      // nor hide a request. Until then the task's record decides.
       taskWaits(task, recordWaits) {
         const sessionId = task.value.session_id;
-        if (status !== "watching" || typeof sessionId !== "string" || !sessionId) return recordWaits;
+        if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return recordWaits;
         return waitingIds.has(sessionId) && !["done", "skipped"].includes(task.value.status);
-      },
-      // The task's session answered its request while this page watched it.
-      answeredInSession(task) {
-        const sessionId = task.value.session_id;
-        return status === "watching" && typeof sessionId === "string" && settledIds.has(sessionId);
       },
       start() {
         if (status !== "off" && status !== "denied") return;
         status = "watching";
+        reported = false;
         scheduleRender();
         stop = sessions.onPendingInputChange((items) => {
-          const next = new Set((items || []).map((item) => item && item.sessionId).filter((id) => typeof id === "string"));
-          for (const id of waitingIds) if (!next.has(id)) settledIds.add(id);
-          for (const id of next) settledIds.delete(id);
-          waitingIds = next;
+          waitingIds = new Set((items || []).map((item) => item && item.sessionId).filter((id) => typeof id === "string"));
+          reported = true;
           scheduleRender();
         }, () => {
           if (stop) stop();
           stop = null;
           status = "denied";
+          reported = false;
           waitingIds = new Set();
-          settledIds = new Set();
           scheduleRender();
         });
       },

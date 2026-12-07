@@ -56,9 +56,11 @@ import {
 } from "./spacePages";
 import { type PreviewRecords, createPreviewRpc } from "./previewRpc";
 import {
+  keepUnloadedPendingInput,
   pendingInputTargets,
   retainedItemsBySession,
   spacePendingInputItems,
+  type PendingInputEntry,
   type PendingInputTarget,
 } from "./spacePendingInput";
 import { SpacePendingInputPopover } from "./SpacePendingInputPopover";
@@ -685,18 +687,31 @@ export function SpaceFrame({
   // A row's prompts stay while its snapshot reloads or fails, so its children stay listed. They
   // follow the server's counts: an answer in flight doesn't erase what the server still mirrors.
   const retainedItemsRef = useRef<Record<string, readonly InboxItem[]>>({});
+  const pendingInputRef = useRef<PendingInputEntry[]>([]);
   const retainedItems = retainedItemsBySession(
     sidebar?.serverInboxRows ?? NO_ROWS,
     pendingApprovals.bySession,
     retainedItemsRef.current,
   );
   retainedItemsRef.current = retainedItems;
-  const pendingInputItems = spacePendingInputItems(pendingRows, retainedItems);
+  // The server's counts, before answers in flight are subtracted: a confirmed answer.
+  const serverPendingRows = sidebar?.serverInboxRows ?? NO_ROWS;
+  // A session still waiting whose row is outside the loaded window stays listed: its absence from
+  // the rows is not an answer, so the space keeps its waiting state until a loaded row clears it.
+  const pendingTargets = pendingInputTargets(pendingRows, retainedItems);
+  const pendingEntries = keepUnloadedPendingInput(
+    pendingInputRef.current,
+    spacePendingInputItems(pendingRows, retainedItems).map((item) => ({
+      item,
+      rowId: pendingTargets.get(item.sessionId)?.rowId ?? item.sessionId,
+    })),
+    serverPendingRows,
+  );
+  pendingInputRef.current = pendingEntries;
+  const pendingInputItems = pendingEntries.map((entry) => entry.item);
   const pendingInputKey = JSON.stringify(pendingInputItems);
   const pendingKindsLoading = !pendingApprovals.reported || pendingApprovals.loading;
   const snapshotVersionKey = pendingApprovals.versionKey;
-  // The server's counts, before answers in flight are subtracted: a confirmed answer.
-  const serverPendingRows = sidebar?.serverInboxRows ?? NO_ROWS;
   const pendingLatest = {
     items: pendingInputItems,
     rows: pendingRows,

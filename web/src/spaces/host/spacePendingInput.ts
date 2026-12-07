@@ -73,6 +73,31 @@ export function pendingInputTargets(
  * so an answer given anywhere drops its session at once; `itemsBySession` are each row's prompts
  * from its own snapshot, which name each session's kind once they've loaded.
  */
+/** A waiting session, and the sidebar row whose snapshot carries its prompts (its own, or its parent's). */
+export interface PendingInputEntry {
+  item: SpacePendingInputItem;
+  rowId: string;
+}
+
+/**
+ * The waiting list the space is told, keeping a session that was waiting while the row carrying its
+ * prompts is not in the loaded window: the window can leave out a session that is still waiting, so
+ * its absence is not an answer. A session whose row is loaded is dropped once that row has no prompts
+ * left for it (answers in flight already subtract them); anything still waiting is in `current`.
+ */
+export function keepUnloadedPendingInput(
+  previous: readonly PendingInputEntry[],
+  current: readonly PendingInputEntry[],
+  serverRows: readonly Conversation[],
+): PendingInputEntry[] {
+  const listed = new Set(current.map((entry) => entry.item.sessionId));
+  const loaded = new Set(serverRows.map((row) => row.id));
+  const kept = previous.filter(
+    (entry) => !listed.has(entry.item.sessionId) && !loaded.has(entry.rowId),
+  );
+  return [...current, ...kept];
+}
+
 export function spacePendingInputItems(
   rows: readonly Conversation[],
   itemsBySession: Readonly<Record<string, readonly InboxItem[]>>,

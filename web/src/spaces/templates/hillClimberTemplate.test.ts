@@ -2034,6 +2034,52 @@ describe("hill climber template", () => {
     pendingInput.report(["w1"]);
     await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
     expect(document.body.textContent).toContain("Waiting on you (2)");
+    // Answered in the session; the agent has not touched the running record.
+    pendingInput.report([]);
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Answered · the agent is continuing"),
+    );
+  });
+
+  it("keeps the task's own record in charge until Omnigent has reported its waiting sessions", async () => {
+    const { load, pendingInput, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    // Omnigent has not reported yet, so an empty list says nothing about the session.
+    expect(pendingInput.starts).toBe(1);
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
+    expect(button("Answer")).toBeUndefined();
+    expect(document.body.textContent).not.toContain("Answered · the agent is continuing");
+  });
+
+  it("shows the answered label only until the task's record changes", async () => {
+    const { load, pendingInput, collection, listeners, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    pendingInput.report(["w1"]);
+    await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
+    pendingInput.report([]);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Answered · the agent is continuing"),
+    );
+    // The agent rewrites the task: its record now says what it does next.
+    await collection("tasks").replace("t1", {
+      ...WAITING_TASK,
+      session_id: "w1",
+      status: "running",
+      ask: undefined,
+    });
+    const rewritten = await collection("tasks").get("t1");
+    listeners.tasks?.({ status: "live", items: [rewritten], nextCursor: null } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).not.toContain("Answered · the agent is continuing"),
+    );
+    expect(document.body.textContent).not.toContain("Waiting on you (1)");
   });
 
   it("does not count a task whose record says it needs input when its session asks nothing", async () => {
