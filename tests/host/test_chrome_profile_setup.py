@@ -7,6 +7,7 @@ see ``fake_chrome.py`` for the scripts.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import socket
@@ -19,6 +20,7 @@ from typing import Any
 import psutil
 import pytest
 
+from omnigent.host import chrome_profile_setup
 from omnigent.host.chrome_browser_host import ChromeBrowserHost, ChromeBrowserMode
 from omnigent.host.chrome_profile_setup import (
     FAILURE_MESSAGES,
@@ -29,6 +31,7 @@ from omnigent.host.chrome_profile_setup import (
     REASON_INTERRUPTED,
     REASON_LAUNCH_FAILED,
     REASON_NOT_SIGNED_IN,
+    REASON_TABS_UNREADABLE,
     REASON_WINDOW_CLOSED,
     ChromeProfileSetup,
     SetupOutcome,
@@ -342,6 +345,10 @@ async def test_setup_is_unavailable_without_a_setting_or_a_screen(
     assert (await _setup(host, outcomes, setting=None).start("s", "a")).status == "unavailable"
     no_screen = _setup(host, outcomes, can_show_window=lambda: False)
     assert (await no_screen.start("s", "a")).status == "unavailable"
+    # A start page Chrome could read as a switch never reaches its command line.
+    switch = ChromeBrowserProfileSetup(setup_start_url="--renderer-cmd-prefix=/bin/sh")
+    assert (await _setup(host, outcomes, setting=switch).start("s", "a")).status == "unavailable"
+    assert not outcomes
     assert read_state(host.state_file).setup.state == SETUP_IDLE
     assert not host_can_show_window({}, "linux")
     assert host_can_show_window({"DISPLAY": ":0"}, "linux")
@@ -418,7 +425,26 @@ def test_setup_command_is_visible_and_has_no_debugging_port(tmp_path: Path) -> N
     )
     assert "--remote-debugging-pipe" in command
     assert not any(arg.startswith(("--headless", "--remote-debugging-port")) for arg in command)
-    assert command[-2:] == ["--profile-directory=Profile 1", "https://x.test/"]
+    assert command[-3:] == ["--profile-directory=Profile 1", "--", "https://x.test/"]
+    with pytest.raises(ValueError, match="http"):
+        setup_chrome_command(
+            "chrome", profile_dir=tmp_path, profile_directory=None, start_url="--flag=1"
+        )
+
+
+def test_only_a_tracked_page_opening_or_closing_counts_as_progress() -> None:
+    pages: dict[str, tuple[str, str]] = {}
+
+    def event(method: str, target_id: str, target_type: str = "page") -> dict[str, Any]:
+        info = {"targetId": target_id, "type": target_type, "url": "https://x.test/"}
+        return {"method": method, "params": {"targetInfo": info, "targetId": target_id}}
+
+    apply = ChromeProfileSetup._apply_event
+    assert not apply(pages, event("Target.targetCreated", "worker", "service_worker"))
+    assert not apply(pages, event("Target.targetDestroyed", "worker"))
+    assert apply(pages, event("Target.targetCreated", "page"))
+    assert apply(pages, event("Target.targetDestroyed", "page"))
+    assert pages == {}
 
 
 def test_signed_in_profile_reads_local_state_and_preferences(tmp_path: Path) -> None:
@@ -486,3 +512,59 @@ async def test_host_shutdown_during_setup_does_not_relaunch_chrome(
     assert outcomes == [SetupOutcome("setup-1", success=False, reason=REASON_CANCELLED)]
     assert host.mode is ChromeBrowserMode.HELD_FOR_SETUP
     assert host.pid is None
+
+
+async def test_setup_does_not_hold_chrome_when_the_open_tabs_cannot_be_read(
+    host: ChromeBrowserHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _open_session_tab(host, "session-a", "https://a.example.com/doc")
+    pid = host.pid
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes)
+    monkeypatch.setattr(chrome_profile_setup, "_TAB_READ_RETRY_S", 0.0)
+
+    @contextlib.asynccontextmanager
+    async def unreachable() -> AsyncIterator[Any]:
+        raise ConnectionError("DevTools discovery failed")
+        yield
+
+    monkeypatch.setattr(setup, "_browser", unreachable)
+
+    await setup.start("setup-1", "session-a")
+
+    assert (await _finished(outcomes)).reason == REASON_TABS_UNREADABLE
+    assert read_state(host.state_file).setup.state == SETUP_FAILED
+    assert (host.mode, host.pid) == (ChromeBrowserMode.RUNNING, pid)
+
+
+async def test_a_setup_cancelled_while_it_starts_ends_without_holding_chrome(
+    host: ChromeBrowserHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = host.pid
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes)
+    writing, proceed = asyncio.Event(), asyncio.Event()
+    write = setup._write_setup
+
+    async def paused_write(value: ChromeBrowserSetup) -> None:
+        if value.state == SETUP_RUNNING:
+            writing.set()
+            await proceed.wait()
+        await write(value)
+
+    monkeypatch.setattr(setup, "_write_setup", paused_write)
+    start = asyncio.create_task(setup.start("setup-1", "session-a"))
+    await writing.wait()
+    assert setup.running_setup_id == "setup-1"
+    # The start's frame handler is cancelled, e.g. by a tunnel drop, then a cancel arrives.
+    start.cancel()
+    cancel = asyncio.create_task(setup.cancel())
+    await asyncio.sleep(0)
+    proceed.set()
+
+    assert await cancel
+    assert outcomes == [SetupOutcome("setup-1", success=False, reason=REASON_CANCELLED)]
+    assert read_state(host.state_file).setup.state == SETUP_IDLE
+    assert host.pid == pid
+    with pytest.raises(asyncio.CancelledError):
+        await start

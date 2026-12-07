@@ -4,8 +4,9 @@ Some sites admit only a browser profile signed in to a managed work account, and
 the identity provider checks the Chrome profile itself, so signing in on a page
 in the tab is not enough. :class:`ChromeProfileSetup` runs the one-time sign-in:
 
-1. Hold the host's Chrome (:meth:`ChromeBrowserHost.hold_for_setup`), after
-   saving the pages each session has open, and record ``setting_up``.
+1. Record ``setting_up``, save the pages each session has open (or stop, if
+   Chrome can't list them), and hold the host's Chrome
+   (:meth:`ChromeBrowserHost.hold_for_setup`).
 2. Launch Chrome VISIBLE on the same profile at the deployment's
    ``setup_start_url``. Its DevTools connection is a pipe only the host holds,
    so runners and agents see the usual port refuse and can't drive the window.
@@ -54,6 +55,7 @@ from omnigent.host.chrome_browser_host import (
 from omnigent.runner.chrome_browser import (
     CdpConnection,
     connect_cdp,
+    navigable_url,
     resolve_browser_websocket_url,
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
@@ -77,6 +79,9 @@ _RATE_LIMIT_WINDOW_S: Final[float] = 600.0
 _LAST_TAB_GRACE_S: Final[float] = 2.0
 _CLOSE_GRACE_S: Final[float] = 10.0
 _RELAUNCH_TIMEOUT_S: Final[float] = 60.0
+# Reading the tabs before setup retries briefly, e.g. across a Chrome restart.
+_TAB_READ_ATTEMPTS: Final[int] = 3
+_TAB_READ_RETRY_S: Final[float] = 1.0
 _PIPE_LIMIT_BYTES: Final[int] = 64 * 1024 * 1024
 _LOCAL_STATE: Final[str] = "Local State"
 # Pages worth reopening after setup; Chrome's own pages are not.
@@ -103,6 +108,7 @@ REASON_CANCELLED: Final[str] = "cancelled"
 REASON_INTERRUPTED: Final[str] = "interrupted"
 REASON_NOT_SIGNED_IN: Final[str] = "not_signed_in"
 REASON_FAILED: Final[str] = "failed"
+REASON_TABS_UNREADABLE: Final[str] = "tabs_unreadable"
 FAILURE_MESSAGES: Final[Mapping[str, str]] = {
     REASON_ABANDONED: "Browser setup stopped: the Chrome window sat unused for 10 minutes.",
     REASON_WINDOW_CLOSED: "Browser setup stopped: the Chrome window closed before sign-in ended.",
@@ -112,6 +118,9 @@ FAILURE_MESSAGES: Final[Mapping[str, str]] = {
     REASON_INTERRUPTED: "Browser setup stopped because the host restarted.",
     REASON_NOT_SIGNED_IN: "Browser setup ended, but Chrome isn't signed in to an account.",
     REASON_FAILED: "Browser setup failed on this host.",
+    REASON_TABS_UNREADABLE: (
+        "Browser setup didn't start: the host couldn't read Chrome's open tabs. Try again."
+    ),
 }
 
 # Results of ChromeProfileSetup.start().
@@ -165,7 +174,10 @@ def setup_chrome_command(
     ]
     if profile_directory:
         command.append(f"--profile-directory={profile_directory}")
-    command.append(start_url)
+    if navigable_url(start_url) is None:
+        raise ValueError("The setup start page must be an http(s) URL")
+    # "--" ends Chrome's switches, so the URL can never be read as one.
+    command.extend(["--", start_url])
     return command
 
 
@@ -362,8 +374,6 @@ class ChromeProfileSetup:
         self._task: asyncio.Task[None] | None = None
         self._setup_id: str | None = None
         self._cancel = asyncio.Event()
-        # Set while start() records the new setup, so a second start joins it.
-        self._starting = False
         self._resetting = False
         # Set by close(): the host is stopping, so setup doesn't relaunch Chrome.
         self._stopping = False
@@ -371,7 +381,7 @@ class ChromeProfileSetup:
     @property
     def running_setup_id(self) -> str | None:
         """The id of the setup running now, or None."""
-        running = self._starting or (self._task is not None and not self._task.done())
+        running = self._task is not None and not self._task.done()
         return self._setup_id if running else None
 
     def recover_interrupted(self) -> None:
@@ -405,6 +415,10 @@ class ChromeProfileSetup:
             return SetupStartResult(
                 START_UNAVAILABLE, error="Browser setup isn't configured for this host."
             )
+        if navigable_url(setting.setup_start_url) is None:
+            return SetupStartResult(
+                START_UNAVAILABLE, error="Browser setup's start page isn't an http(s) address."
+            )
         now = self._clock()
         while self._starts and now - self._starts[0] >= _RATE_LIMIT_WINDOW_S:
             self._starts.popleft()
@@ -416,23 +430,13 @@ class ChromeProfileSetup:
         self._starts.append(now)
         self._setup_id = setup_id
         self._cancel = asyncio.Event()
-        self._starting = True
-        try:
-            previous = await asyncio.to_thread(read_state, self._chrome.state_file)
-            host_name = platform.node() or "this host"
-            await self._write_setup(
-                ChromeBrowserSetup(
-                    state=SETUP_RUNNING,
-                    started_by_session=session_id,
-                    message=f"Finish signing in in the Chrome window on {host_name}.",
-                )
-            )
-            _logger.info("Chrome browser setup %s started", setup_id)
-            self._task = asyncio.create_task(
-                self._run(setup_id, session_id, setting, previous), name="chrome-profile-setup"
-            )
-        finally:
-            self._starting = False
+        began: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        # The task exists before any await, so a concurrent start joins it and a
+        # cancel reaches it; it also finishes on its own if this handler is cancelled.
+        self._task = asyncio.create_task(
+            self._run(setup_id, session_id, setting, began), name="chrome-profile-setup"
+        )
+        await asyncio.shield(began)
         return SetupStartResult(START_STARTED, setup_id=setup_id)
 
     async def cancel(self, setup_id: str | None = None) -> bool:
@@ -504,12 +508,33 @@ class ChromeProfileSetup:
         setup_id: str,
         session_id: str,
         setting: ChromeBrowserProfileSetup,
-        previous: ChromeBrowserState,
+        began: asyncio.Future[None],
     ) -> None:
         reason: str | None = REASON_FAILED
         held = recorded = False
         try:
+            try:
+                previous = await asyncio.to_thread(read_state, self._chrome.state_file)
+                host_name = platform.node() or "this host"
+                await self._write_setup(
+                    ChromeBrowserSetup(
+                        state=SETUP_RUNNING,
+                        started_by_session=session_id,
+                        message=f"Finish signing in in the Chrome window on {host_name}.",
+                    )
+                )
+                _logger.info("Chrome browser setup %s started", setup_id)
+            finally:
+                if not began.done():
+                    began.set_result(None)
+            if self._cancel.is_set():
+                reason = REASON_CANCELLED
+                return
             pages = await self._session_pages(previous)
+            if pages is None:
+                # Without them, the sessions' pages couldn't be reopened after setup.
+                reason = REASON_TABS_UNREADABLE
+                return
             # Before the await: a hold that fails part-way still leaves Chrome held.
             held = True
             await self._chrome.hold_for_setup()
@@ -532,8 +557,8 @@ class ChromeProfileSetup:
                     await self._record_completed(profile_directory)
                     recorded = True
             if not self._stopping:
-                held = False
                 await self._chrome.release_from_setup()
+                held = False
                 if await self._wait_for_relaunch():
                     await self._reopen(pages)
         except Exception:
@@ -672,8 +697,8 @@ class ChromeProfileSetup:
             before = pages.get(str(info.get("targetId", "")))
             return _record_page(pages, info) and (before is None or before[0] != info.get("url"))
         if method == "Target.targetDestroyed":
-            pages.pop(str(params.get("targetId", "")), None)
-            return True
+            # Workers and frames come and go too; only a tracked page closing counts.
+            return pages.pop(str(params.get("targetId", "")), None) is not None
         return False
 
     async def _next_event(self, cdp: CdpConnection, timeout: float) -> Any:
@@ -708,16 +733,22 @@ class ChromeProfileSetup:
         with contextlib.suppress(ProcessLookupError):
             await process.wait()
 
-    async def _session_pages(self, state: ChromeBrowserState) -> dict[str, list[str]]:
-        """Each session's open pages, to reopen after setup."""
+    async def _session_pages(self, state: ChromeBrowserState) -> dict[str, list[str]] | None:
+        """Each session's open pages, to reopen after setup; None if Chrome can't say."""
         if not state.tabs:
             return {}
-        try:
-            async with self._browser() as cdp:
-                infos = (await cdp.command("Target.getTargets")).get("targetInfos", [])
-        except Exception:  # noqa: BLE001 - a Chrome that's down has nothing to save
-            _logger.info("Could not read the Chrome browser's tabs before setup")
-            return {}
+        infos: list[Mapping[str, Any]] | None = None
+        for attempt in range(_TAB_READ_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(_TAB_READ_RETRY_S)
+            try:
+                async with self._browser() as cdp:
+                    infos = (await cdp.command("Target.getTargets")).get("targetInfos", [])
+                break
+            except Exception:  # noqa: BLE001 - retried, then setup doesn't start
+                _logger.info("Could not read the Chrome browser's tabs before setup")
+        if infos is None:
+            return None
         urls = {str(info.get("targetId")): str(info.get("url", "")) for info in infos}
         return {
             session_id: [
