@@ -3,7 +3,18 @@ import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useSessionAgent } from "./useAgents";
+import { useAgents, useSessionAgent } from "./useAgents";
+
+// The picker's session discovery reads the sidebar's Mine list. These tests make
+// that list fail on purpose.
+const sidebar = vi.hoisted(() => ({
+  mine: {
+    data: undefined as unknown,
+    error: null as Error | null,
+    isError: false,
+  },
+}));
+vi.mock("./useSidebarData", () => ({ useSidebarData: () => ({ mine: sidebar.mine }) }));
 
 const fetchMock = vi.fn();
 
@@ -40,5 +51,62 @@ describe("useSessionAgent", () => {
     await waitFor(() => expect(result.current.data).toBeDefined());
     expect(fetchMock.mock.calls[0][0]).toBe("/v1/sessions/conv_1/agent");
     expect(result.current.data?.loads_user_settings).toBe(expected);
+  });
+});
+
+describe("useAgents", () => {
+  const catalogRow = {
+    id: "ag_builtin",
+    name: "claude-native",
+    harness: "claude-native",
+    builtin: true,
+    created_at: 1,
+  };
+
+  beforeEach(() => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).startsWith("/v1/agents")) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          json: async () => ({ data: [catalogRow], has_more: false }),
+        } as unknown as Response;
+      }
+      throw new Error(`unexpected fetch ${String(url)}`);
+    });
+  });
+
+  it("falls back to the agent catalog without an error when the session list fails", async () => {
+    sidebar.mine = {
+      data: undefined,
+      error: new Error("504 Gateway Timeout"),
+      isError: true,
+    };
+
+    const { result } = renderHook(() => useAgents(), { wrapper });
+
+    await waitFor(() => expect(result.current.data?.map((a) => a.id)).toEqual(["ag_builtin"]));
+    expect(result.current.error).toBeNull();
+  });
+
+  it("keeps the session-derived agents when the session list loads", async () => {
+    sidebar.mine = {
+      data: {
+        pages: [
+          {
+            data: [{ id: "conv_1", agent_id: "ag_custom", agent_name: "custom", created_at: 1 }],
+          },
+        ],
+      },
+      error: null,
+      isError: false,
+    };
+
+    const { result } = renderHook(() => useAgents(), { wrapper });
+
+    expect(result.current.data?.map((a) => a.id)).toEqual(["ag_custom"]);
+    expect(result.current.error).toBeNull();
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain("/v1/agents");
   });
 });

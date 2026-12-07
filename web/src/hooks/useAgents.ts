@@ -2,7 +2,7 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
-import { useSessionAgents } from "./useAvailableAgents";
+import { useAvailableAgents, useSessionAgents } from "./useAvailableAgents";
 import { isTempConvId } from "@/lib/tempConversationId";
 
 export interface McpServerSummary {
@@ -65,9 +65,18 @@ export interface Agent {
   terminals?: string[];
 }
 
-/** Agents discovered in the first 30 cached Mine sessions, shared with the picker. */
+/**
+ * Agents discovered in the first 30 cached Mine sessions, shared with the picker.
+ *
+ * The session list is a separate request that can fail while the agent catalog
+ * still loads. A failed list falls back to the catalog, so the picker, and the
+ * composer behind it, still have an agent to send with.
+ */
 export function useAgents({ enabled = true }: { enabled?: boolean } = {}) {
-  return useSessionAgents(enabled);
+  const sessionAgents = useSessionAgents(enabled);
+  const catalog = useAvailableAgents({ enabled: enabled && sessionAgents.isError });
+  if (!sessionAgents.isError || catalog.data === undefined) return sessionAgents;
+  return { ...sessionAgents, data: catalog.data, error: null };
 }
 
 /**

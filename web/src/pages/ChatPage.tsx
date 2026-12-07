@@ -1267,7 +1267,7 @@ export function ChatPage() {
       lastTaskError={failedSessionLastError(activeSession)}
       liveness={liveness}
       agentsError={agentsError}
-      disabled={!agentId || agentsError !== null}
+      disabled={!agentId}
       onSend={onSend}
       onNewSession={openNewSession}
       onSendSlashCommand={onSendSlashCommand}
