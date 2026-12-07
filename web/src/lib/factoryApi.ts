@@ -135,6 +135,8 @@ export interface FactoryKpiValue {
 
 export interface FactoryKpiValues {
   revision: number | null;
+  readable?: boolean;
+  unreadable_reason?: string | null;
   first_day: number;
   last_day: number;
   kpis: FactoryKpiValue[];
@@ -298,6 +300,8 @@ export const factoryKeys = {
     ["factory", projectId, "telemetry", days] as const,
   kpiValues: (projectId: string, days: number) =>
     ["factory", projectId, "kpi-values", days] as const,
+  kpiValuesAll: (projectId: string) => ["factory", projectId, "kpi-values"] as const,
+  kpiValuesRefusal: (projectId: string) => ["factory", projectId, "kpi-values-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>

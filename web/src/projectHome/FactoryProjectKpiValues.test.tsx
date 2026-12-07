@@ -105,23 +105,25 @@ it("reads lazily and displays server target results, UTC daily values and collec
       status: "no_data",
       trend: null,
     }),
+    metric({ value: 1, status: "met", by_day: [], trend: null }),
   ]);
   data.approximation_reasons.push("additional_collection_limit");
   const { requests } = setup(() => [200, data]);
   expect(requests).toEqual([]);
   fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
-  const shipped = await screen.findByRole("region", { name: "Shipped" });
+  const shipped = await screen.findByRole("region", { name: "Shipped (KPI 1)" });
   expect(within(shipped).getByText("20", { exact: true })).toBeInTheDocument();
   expect(shipped).toHaveTextContent("Target missed");
   expect(shipped).toHaveTextContent("2024-10-04 to 2024-10-10 UTC");
   fireEvent.click(within(shipped).getByText("Daily values"));
-  const table = within(shipped).getByRole("table", { name: "Shipped daily values" });
+  const table = within(shipped).getByRole("table", { name: "Shipped (KPI 1) daily values" });
   expect(within(table).getByRole("row", { name: "2024-10-04 0" })).toBeInTheDocument();
   expect(within(table).getByRole("row", { name: "2024-10-05 No value" })).toBeInTheDocument();
   expect(screen.getByRole("region", { name: "Spend" })).toHaveTextContent("$12.50");
   expect(screen.getByRole("region", { name: "Spend" })).toHaveTextContent("Target: At most $20.00");
   expect(screen.getByRole("region", { name: "Latency" })).toHaveTextContent("1.5 hours");
   expect(screen.getByRole("region", { name: "Latency" })).toHaveTextContent("Sample size: 4");
+  expect(screen.getByRole("region", { name: "Shipped (KPI 4)" })).toHaveTextContent("Target met");
   expect(screen.getByText("Spend may miss usage.")).toBeInTheDocument();
   expect(screen.getByText("additional collection limit")).toBeInTheDocument();
   expect(screen.getByText("Merged PRs come from saved records.")).toBeInTheDocument();
@@ -191,6 +193,29 @@ it("loads a different window without presenting the old window as its result", a
   });
   expect(await screen.findByRole("region", { name: "Shipped" })).toHaveTextContent("35");
   expect(requests).toEqual([`${PATH}?days=7`, `${PATH}?days=30`]);
+});
+
+it("distinguishes unreadable definitions from a genuinely empty project", async () => {
+  let readable = false;
+  setup(() => [
+    200,
+    {
+      ...values([]),
+      revision: readable ? 2 : null,
+      readable,
+      unreadable_reason: readable ? null : "unsupported_head",
+    },
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Saved KPI definitions cannot be read",
+  );
+  expect(screen.queryByText("No KPI values returned for this project.")).toBeNull();
+  expect(screen.queryByText("Values are approximate.")).toBeNull();
+  readable = true;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh values" }));
+  expect(await screen.findByText("No KPI values returned for this project.")).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it.each([401, 403, 404])(

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -15,9 +15,11 @@ import {
   getFactoryKpiValues,
   type FactoryKpiValue,
   type FactoryKpiValueStatus,
+  type FactoryKpiValues,
 } from "@/lib/factoryApi";
 import { formatSessionCostUsd } from "@/lib/formatCost";
 import { ApiError } from "@/lib/sessionsApi";
+import { randomUUID } from "@/lib/randomUUID";
 
 const STATUS: Record<FactoryKpiValueStatus, string> = {
   met: "Target met",
@@ -40,9 +42,9 @@ function valueText(value: number | null, metric: string): string {
   return metric.endsWith("_hours") ? `${text} hours` : text;
 }
 
-function ValueCard({ kpi }: { kpi: FactoryKpiValue }) {
+function ValueCard({ kpi, label }: { kpi: FactoryKpiValue; label: string }) {
   return (
-    <section aria-label={kpi.name} className="space-y-3 rounded-lg border p-3">
+    <section aria-label={label} className="space-y-3 rounded-lg border p-3">
       <h3 className="font-medium wrap-break-word">{kpi.name}</h3>
       <p className="text-sm text-muted-foreground">{kpi.why}</p>
       <p className="text-lg tabular-nums">{valueText(kpi.value, kpi.metric)}</p>
@@ -63,16 +65,15 @@ function ValueCard({ kpi }: { kpi: FactoryKpiValue }) {
       )}
       {kpi.trend && (
         <p className="text-xs text-muted-foreground">
-          Last 7 completed days ({formatUtcDay(kpi.trend.first_day)} to{" "}
-          {formatUtcDay(kpi.trend.last_day)} UTC): {valueText(kpi.trend.value, kpi.metric)} ·{" "}
-          {STATUS[kpi.trend.status] ?? "Unavailable"}
+          Trend ({formatUtcDay(kpi.trend.first_day)} to {formatUtcDay(kpi.trend.last_day)} UTC):{" "}
+          {valueText(kpi.trend.value, kpi.metric)} · {STATUS[kpi.trend.status] ?? "Unavailable"}
         </p>
       )}
       {kpi.by_day.length > 0 && (
         <details>
           <summary className="cursor-pointer text-sm">Daily values</summary>
           <table
-            aria-label={`${kpi.name} daily values`}
+            aria-label={`${label} daily values`}
             className="mt-2 w-full text-left text-xs tabular-nums"
           >
             <thead>
@@ -102,12 +103,67 @@ function ValueCard({ kpi }: { kpi: FactoryKpiValue }) {
   );
 }
 
+function ValuesBody({ data }: { data: FactoryKpiValues }) {
+  const cards = useMemo(() => data.kpis.map((kpi) => ({ kpi, key: randomUUID() })), [data.kpis]);
+  if (data.readable === false) {
+    return (
+      <p role="alert">
+        Saved KPI definitions cannot be read. Values are unavailable; the definitions have been
+        preserved.
+      </p>
+    );
+  }
+  return (
+    <>
+      <p className="text-xs text-muted-foreground">
+        {formatUtcDay(data.first_day)} to {formatUtcDay(data.last_day)} UTC
+      </p>
+      {data.partial && (
+        <p role="status" className="text-sm">
+          Some source records could not be read and were excluded. Values may be incomplete.
+        </p>
+      )}
+      {data.kpis.length === 0 ? (
+        <p className="text-sm">No KPI values returned for this project.</p>
+      ) : (
+        <div className="grid gap-3 sm:grid-cols-2">
+          {cards.map(({ kpi, key }, index) => (
+            <ValueCard
+              key={key}
+              kpi={kpi}
+              label={
+                data.kpis.some(
+                  (other, otherIndex) => otherIndex !== index && other.name === kpi.name,
+                )
+                  ? `${kpi.name} (KPI ${index + 1})`
+                  : kpi.name
+              }
+            />
+          ))}
+        </div>
+      )}
+      {data.approximate && (
+        <div className="text-xs text-muted-foreground">
+          <p>Values are approximate.</p>
+          <ul className="list-disc pl-4">
+            {data.approximation_reasons.map((reason) => (
+              <li key={reason}>
+                {APPROXIMATION_REASONS.get(reason) ?? reason.replaceAll("_", " ")}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
+  );
+}
+
 /** Mounted only after explicit Factory/beta availability; project Viewer reads only. */
 export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
   const [open, setOpen] = useState(false);
   const [days, setDays] = useState(7);
   const client = useQueryClient();
-  const refusalKey = ["factory", projectId, "kpi-values-refusal"] as const;
+  const refusalKey = factoryKeys.kpiValuesRefusal(projectId);
   type Refusal = "denied" | "history" | null;
   // A refusal covers every window and must survive navigation with the same cache.
   const refusal = useQuery({
@@ -132,9 +188,13 @@ export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
               denied || current === "denied" ? "denied" : "history",
             );
             // Older in-flight windows cannot restore availability after this refusal.
+            const currentQuery = client.getQueryCache().find({
+              queryKey: factoryKeys.kpiValues(projectId, days),
+              exact: true,
+            });
             void client.cancelQueries({
-              queryKey: ["factory", projectId, "kpi-values"],
-              predicate: (query) => query.queryKey[3] !== days,
+              queryKey: factoryKeys.kpiValuesAll(projectId),
+              predicate: (query) => query !== currentQuery,
             });
           }
         }
@@ -154,6 +214,11 @@ export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
   if (denied) return null;
   const historyTooLarge = refusal.data === "history";
   const data = values.data;
+  function renderBody() {
+    if (values.isPending) return <p role="status">Loading KPI values…</p>;
+    if (!data || historyTooLarge) return null;
+    return <ValuesBody data={data} />;
+  }
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -203,41 +268,7 @@ export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
             </p>
           )
         )}
-        {values.isPending ? (
-          <p role="status">Loading KPI values…</p>
-        ) : data && !historyTooLarge ? (
-          <>
-            <p className="text-xs text-muted-foreground">
-              {formatUtcDay(data.first_day)} to {formatUtcDay(data.last_day)} UTC
-            </p>
-            {data.partial && (
-              <p role="status" className="text-sm">
-                Some source records could not be read and were excluded. Values may be incomplete.
-              </p>
-            )}
-            {data.kpis.length === 0 ? (
-              <p className="text-sm">No KPI values returned for this project.</p>
-            ) : (
-              <div className="grid gap-3 sm:grid-cols-2">
-                {data.kpis.map((kpi) => (
-                  <ValueCard key={kpi.name} kpi={kpi} />
-                ))}
-              </div>
-            )}
-            {data.approximate && (
-              <div className="text-xs text-muted-foreground">
-                <p>Values are approximate.</p>
-                <ul className="list-disc pl-4">
-                  {data.approximation_reasons.map((reason) => (
-                    <li key={reason}>
-                      {APPROXIMATION_REASONS.get(reason) ?? reason.replaceAll("_", " ")}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </>
-        ) : null}
+        {renderBody()}
       </DialogContent>
     </Dialog>
   );
