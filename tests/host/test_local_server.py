@@ -151,10 +151,34 @@ def test_local_server_url_if_healthy_none_when_no_pidfile(
     assert local_server.local_server_url_if_healthy() is None
 
 
-def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_path):
-    # A real single-process record must not read pair/key files or spawn when health matches.
+@pytest.mark.parametrize(
+    "context",
+    [
+        "single",
+        "pair-daemon",
+        "pair-runner",
+        "pair-missing-record",
+        "single-local-optout",
+        "pair-local-optout",
+        "pair-runtime-drift",
+    ],
+)
+def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_path, context):
+    # Real launch context must preserve adoption without stopping or replacing the pair.
+    from omnigent.cli import _build_host_daemon_env
+    from omnigent.host.daemon_lifecycle import DAEMON_CONFIG_SIG_ENV_VAR
+    from omnigent.planes.supervisor import _identity, policy_signature, signature
+
+    pair = not context.startswith("single")
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "user"))
     monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "")
+    monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "header")
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(tmp_path / "config.yaml"))
+    (tmp_path / "config.yaml").write_text("{}\n")
+    for name in ("OMNIGENT_HOST_DAEMON_CONFIG_SIG", "OMNIGENT_PLANE", "OMNIGENT_RUNNER_ID"):
+        monkeypatch.delenv(name, raising=False)
     for attr, name in (
         ("_LOCAL_SERVER_PID_PATH", "local_server.pid"),
         ("_LOCAL_SERVER_SIG_PATH", "local_server.sig"),
@@ -163,22 +187,55 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_p
     ):
         monkeypatch.setattr(local_server, attr, tmp_path / name)
     (tmp_path / "local_server.pid").write_text(f"{os.getpid()}\n8123\n")
-    (tmp_path / "local_server.sig").write_text(local_server.server_config_signature() + "\n")
+    runtime = (
+        local_server.server_config_signature(two_process=True)
+        if pair
+        else local_server.server_config_signature()
+    )
+    (tmp_path / "local_server.sig").write_text(runtime + "\n")
+    if pair and context != "pair-missing-record":
+        full_signature = signature({})
+        identity = _identity(os.getpid())
+        (tmp_path / "plane-pair.json").write_text(
+            json.dumps(
+                {
+                    "parent": identity,
+                    "children": [identity, identity],
+                    "ready": True,
+                    "url": "http://127.0.0.1:8123",
+                    "signature": full_signature,
+                    "runtime_signature": runtime,
+                    "local_signature": runtime,
+                    "policy_signature": policy_signature(
+                        tmp_path, local_server=True, url="http://127.0.0.1:8123"
+                    ),
+                }
+            )
+        )
     exists = Path.exists
 
     def checked_exists(path):
-        assert path.name not in {"plane-pair.json", "plane-signature.key"}, (
-            "single-process reuse touched pair state"
-        )
+        if not pair:
+            assert path.name not in {"plane-pair.json", "plane-signature.key"}, (
+                "single-process reuse touched pair state"
+            )
         return exists(path)
 
     monkeypatch.setattr(Path, "exists", checked_exists)
 
     def must_not_spawn(*args, **kwargs):
-        raise AssertionError("spawned despite healthy matching single-process record")
+        raise AssertionError("spawned despite healthy matching server record")
+
+    original_kill = os.kill
+
+    def must_not_stop(pid, signum):
+        if signum == 0:
+            return original_kill(pid, signum)
+        raise AssertionError("stopped despite healthy matching server record")
 
     monkeypatch.setattr(subprocess, "Popen", must_not_spawn)
-    # HTTP is an outside boundary; all record parsing and lifecycle decisions remain real.
+    monkeypatch.setattr(os, "kill", must_not_stop)
+    # HTTP and signals are outside boundaries; configuration and adoption remain real.
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"status": "ok"}))
     with httpx.Client(transport=transport) as client:
 
@@ -187,7 +244,43 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_p
             return client.get(url, **kwargs)
 
         monkeypatch.setattr(httpx, "get", health)
-        result = local_server.ensure_local_omnigent_server()
+        if context == "pair-daemon":
+            daemon_env = _build_host_daemon_env(server_url=None)
+            daemon_env[DAEMON_CONFIG_SIG_ENV_VAR] = local_server.server_config_signature(
+                include_features=True
+            )
+            with monkeypatch.context() as launch:
+                for name in list(os.environ):
+                    launch.delenv(name)
+                for name, value in daemon_env.items():
+                    launch.setenv(name, value)
+                result = local_server.ensure_local_omnigent_server()
+        elif context == "pair-runner":
+            monkeypatch.setenv("OMNIGENT_PLANE", "session")
+            monkeypatch.setenv("OMNIGENT_RUNNER_ID", "caller-runner")
+            result = local_server.ensure_local_omnigent_server()
+        elif context in {"single-local-optout", "pair-local-optout", "pair-runtime-drift"}:
+            if context == "pair-runtime-drift":
+                from omnigent.server.feature_flags import resolve_feature_flags
+
+                current = "usage_page" in resolve_feature_flags().enabled_names()
+                monkeypatch.setenv("OMNIGENT_FEATURES", "-usage_page" if current else "usage_page")
+            else:
+                monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "0")
+            if pair:
+                with pytest.raises(click.ClickException, match=r"two-process.*different settings"):
+                    local_server.ensure_local_omnigent_server()
+                assert (tmp_path / "local_server.pid").exists()
+                assert (tmp_path / "plane-pair.json").exists()
+                return
+            result = local_server.ensure_local_omnigent_server()
+        elif context == "pair-missing-record":
+            with pytest.raises(click.ClickException, match=r"pair record|verify"):
+                local_server.ensure_local_omnigent_server(two_process=True)
+            assert (tmp_path / "local_server.pid").exists()
+            return
+        else:
+            result = local_server.ensure_local_omnigent_server()
     assert result.url == "http://127.0.0.1:8123" and result.spawned is False
 
 

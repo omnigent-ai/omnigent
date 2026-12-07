@@ -173,7 +173,6 @@ _POLICY_EXCLUSIONS = {
     "OMNIGENT_LOG_FORCE_COLOR": "Log color is presentation.",
     "OMNIGENT_PROCESS_LOG_FILE": "The launcher chooses a new output file per process.",
     "OMNIGENT_LOG_TTY_FD": "The launcher passes a transient logging descriptor.",
-    "OMNIGENT_HARNESS_STDERR_ENABLED": "Harness diagnostic output is presentation.",
     "OMNIGENT_ACCOUNTS_AUTO_OPEN": "Foreground auto-open is already in its CLI signature.",
     "OMNIGENT_AUTH_PROVIDER": "The effective auth source is compared below.",
     "OMNIGENT_AUTH_ENABLED": "The effective auth switch is compared below.",
@@ -181,11 +180,26 @@ _POLICY_EXCLUSIONS = {
     "OMNIGENT_WEB_BASE_PATH": "The normalized base path is compared below.",
     "OMNIGENT_CONFIG": "The selected file and its contents are compared below.",
     "OMNIGENT_SERVER_TWO_PROCESS": "Ignored legacy mode selector; only the flag enables it.",
-    "OMNIGENT_RUNNER_ZYGOTE_HARNESS_FD": "This is a per-launch runner transport descriptor.",
+    "OMNIGENT_PLANE": "This obsolete bare plane selector is ignored by server startup.",
+    "OMNIGENT_USER_ID": "The host stamps its resolved user for log attribution.",
+    "OMNIGENT_SESSION_ID": "A harness launch stamps the current session identity.",
+    "OMNIGENT_CLIENT_SURFACE": "The caller surface identifies a launch, not server policy.",
+    "OMNIGENT_POLICY_URL": "A harness receives its runner's policy endpoint.",
+    "OMNIGENT_POLICY_HEADERS": "A harness receives request-scoped policy client credentials.",
+    "OMNIGENT_RELAY_FILE": "A harness receives its per-launch relay path.",
+    "OMNIGENT_INFERENCE_CONFIG": "The runner receives a session-specific inference overlay.",
+    "OMNIGENT_STARTUP_CONTEXT": "The launcher stamps per-invocation startup context.",
 }
 _POLICY_EXCLUDED_PREFIXES = {
     "OMNIGENT_PLANE_": "Private transport and local-pair metadata are per-launch plumbing.",
+    "OMNIGENT_RUNNER_": "Runner identity, transport and launch context belong to its process.",
+    "OMNIGENT_TERMINAL_": "Terminal context belongs to the launching session.",
+    "OMNIGENT_HARNESS_": "Harness descriptors, paths and diagnostics belong to its launch.",
+    "OMNIGENT_LAUNCHER_": "Launcher bookkeeping is per invocation.",
+    "OMNIGENT_HOST_DAEMON_": "Daemon bookkeeping describes its process, not the server.",
 }
+# This server-side runner allow-list is policy, despite its runner-prefixed name.
+_POLICY_INCLUDED_CONTEXT_NAMES = {"OMNIGENT_RUNNER_TUNNEL_TOKEN"}
 
 
 def http_stack_options() -> dict[str, Any]:
@@ -221,7 +235,10 @@ def _startup_policy(
         for name, value in sorted(os.environ.items())
         if name.startswith("OMNIGENT_")
         and name not in _POLICY_EXCLUSIONS
-        and not name.startswith(tuple(_POLICY_EXCLUDED_PREFIXES))
+        and (
+            name in _POLICY_INCLUDED_CONTEXT_NAMES
+            or not name.startswith(tuple(_POLICY_EXCLUDED_PREFIXES))
+        )
     }
     # These opaque values use startup's `value or None`; an empty token is no allow-list.
     for name in ("OMNIGENT_RUNNER_TUNNEL_TOKEN", "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD"):
@@ -404,6 +421,19 @@ def _healthy_pair_url(record: dict[str, Any]) -> str | None:
         return record["url"] if response.status_code == 200 else None
     except (KeyError, httpx.HTTPError):
         return None
+
+
+def recorded_local_pair(root: Path, *, signature: str | None, pid: int) -> bool:
+    """Recognize a verified local pair after its caller's runtime settings have changed."""
+    record = _read(root / "plane-pair.json")
+    parent = record.get("parent")
+    return (
+        signature is not None
+        and record.get("local_signature") == signature
+        and isinstance(parent, dict)
+        and parent.get("pid") == pid
+        and _process(parent) is not None
+    )
 
 
 def adoptable(root: Path) -> str | None:

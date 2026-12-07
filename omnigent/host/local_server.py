@@ -660,18 +660,34 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
     if reused is not None:
         current_sig = _read_local_server_sig()
         reuse_pair = False
-        pair_record = (
-            current_sig == server_config_signature(two_process=True)
-            and (_local_data_dir() / "plane-pair.json").exists()
-        )
+        pair_record = current_sig == server_config_signature(two_process=True)
+        if not pair_record and current_sig != desired_sig:
+            from omnigent.planes.supervisor import recorded_local_pair
+
+            existing = _read_local_server_pid_file()
+            pair_record = existing is not None and recorded_local_pair(
+                _local_data_dir(), signature=current_sig, pid=existing[0]
+            )
         if pair_record:
             from omnigent.planes.supervisor import adoptable
+
+            if not (_local_data_dir() / "plane-pair.json").exists():
+                raise click.ClickException(
+                    "Cannot verify the running two-process server: its pair record is missing. "
+                    "Restore the record or stop the server explicitly before starting another."
+                )
 
             # Reusing a live pair does not select pair mode for a later fresh start.
             pair_url = adoptable(_local_data_dir())
             reuse_pair = pair_url is not None and _local_server_endpoint(
                 pair_url
             ) == _local_server_endpoint(reused)
+            if not reuse_pair:
+                raise click.ClickException(
+                    "A two-process server is already running with different settings or an "
+                    "unverifiable record. Stop it with `omnigent server stop` "
+                    "before starting another."
+                )
         if (current_sig == desired_sig and not pair_record) or reuse_pair:
             return LocalServerStartup(
                 url=reused, spawned=False, log_path=_read_local_server_log_path()

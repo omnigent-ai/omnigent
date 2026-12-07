@@ -212,9 +212,12 @@ def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: s
         "adopt-proxy-trust",
         "sharing-mode",
         "future-setting",
+        "runner-shell",
     ],
 )
-def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypatch, caplog, case):
+def test_identical_base_path_invocation_reuses_recorded_pair(
+    tmp_path, monkeypatch, caplog, case, db_uri
+):
     # A held lease guards the whole effective-config boundary without booting another server.
     import contextlib
     import fcntl
@@ -238,6 +241,26 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
     monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
     if case == "proxy-default":
         monkeypatch.delenv("FORWARDED_ALLOW_IPS")
+    launch_context = {
+        "OMNIGENT_PLANE": "session",
+        "OMNIGENT_PLANE_TEST_CONTEXT": "plane",
+        "OMNIGENT_RUNNER_ID": "original-runner",
+        "OMNIGENT_TERMINAL_ID": "terminal",
+        "OMNIGENT_HARNESS_ZYGOTE_FORKED": "1",
+        "OMNIGENT_LAUNCHER_PARENT_PID": "123",
+        "OMNIGENT_HOST_DAEMON_CONFIG_SIG": "daemon-signature",
+        "OMNIGENT_USER_ID": "caller",
+        "OMNIGENT_SESSION_ID": "session",
+        "OMNIGENT_CLIENT_SURFACE": "runner-shell",
+        "OMNIGENT_POLICY_URL": "http://runner",
+        "OMNIGENT_POLICY_HEADERS": "{}",
+        "OMNIGENT_RELAY_FILE": "/tmp/relay",
+        "OMNIGENT_INFERENCE_CONFIG": "/tmp/inference",
+        "OMNIGENT_STARTUP_CONTEXT": "launch",
+    }
+    if case == "runner-shell":
+        for name, value in launch_context.items():
+            monkeypatch.setenv(name, value)
     monkeypatch.delenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", raising=False)
     if case in {"runner-token-replaced", "runner-token-removed"}:
         monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "runner-policy-before")
@@ -287,25 +310,87 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
             monkeypatch.setenv(
                 "OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials")
             )
-            resolved_modes = []
-            for flags in ([], ["--two-process"]):
-                with cli.commands["server"].make_context("server", flags) as ctx:
-                    resolved_modes.append(
-                        _resolve_server_configuration(
-                            *[
-                                ctx.params[name]
-                                for name in (
-                                    "config_path",
-                                    "database_uri",
-                                    "conversation_database_uri",
-                                    "artifact_location",
-                                )
-                            ]
+            import uvicorn.server
+
+            from omnigent.planes import supervisor
+            from omnigent.server import app as app_module
+
+            # Intercept startup after real CLI resolution; no listener serves or runner starts.
+            configurations = []
+            apps = []
+            original_create_app = app_module.create_app
+
+            def observe_app(**kwargs):
+                app = original_create_app(**kwargs)
+                apps.append(app)
+                configurations.append(
+                    {
+                        name: kwargs[name]
+                        for name in (
+                            "server_config",
+                            "admins",
+                            "allowed_domains",
+                            "policy_modules",
+                            "sandbox_config",
                         )
+                    }
+                )
+                return app
+
+            def observe_pair(lease, *, arguments, **kwargs):
+                # Resolve the actual child arguments emitted by the supervised CLI branch.
+                duplicate = os.dup(kwargs["listener"].fileno())
+                try:
+                    child = CliRunner().invoke(
+                        cli,
+                        [
+                            "server",
+                            *arguments,
+                            "--plane",
+                            "session",
+                            "--listen-fd",
+                            str(duplicate),
+                        ],
                     )
-            assert resolved_modes[0] == resolved_modes[1]
-            assert resolved_modes[1]["cfg"] == {}
-            assert resolved_modes[1]["server_config"] == {"admins": ["server-admin"]}
+                    assert child.exit_code == 0, child.output
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.close(duplicate)
+
+            monkeypatch.setattr(app_module, "create_app", observe_app)
+            monkeypatch.setattr(supervisor, "run_pair", observe_pair)
+            monkeypatch.setattr(uvicorn.server.Server, "run", lambda *args, **kwargs: None)
+            try:
+                for flags in ([], ["--two-process"]):
+                    monkeypatch.delenv("OMNIGENT_CONFIG", raising=False)
+                    result = CliRunner().invoke(
+                        cli,
+                        [
+                            "server",
+                            "--no-open",
+                            "--port",
+                            "0",
+                            "--database-uri",
+                            db_uri,
+                            "--artifact-location",
+                            str(tmp_path / "artifacts"),
+                            *flags,
+                        ],
+                    )
+                    assert result.exit_code == 0, result.output
+                assert len(configurations) == 2
+                assert configurations[0] == configurations[1]
+                assert configurations[1] == {
+                    "server_config": {"admins": ["server-admin"]},
+                    "admins": [],
+                    "allowed_domains": [],
+                    "policy_modules": None,
+                    "sandbox_config": None,
+                }
+            finally:
+                for app in apps:
+                    if app.state.factory is not None:
+                        app.state.factory.close()
             return
         monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
         resolved = _resolve_server_configuration(None, None, None, None)
@@ -352,6 +437,7 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
         "runner-token-empty",
         "ambient-provider",
         "proxy-default",
+        "runner-shell",
     }
     if case in {"background-equivalent", "background-config-differs"}:
         arguments = ["--two-process"]
@@ -392,6 +478,9 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
         monkeypatch.delenv("OMNIGENT_RUNNER_TUNNEL_TOKEN")
     elif case == "runner-token-empty":
         monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "")
+    elif case == "runner-shell":
+        for name in launch_context:
+            monkeypatch.delenv(name)
     elif case == "sharing-mode":
         monkeypatch.setenv("OMNIGENT_SHARING_MODE", "private")
     elif case == "future-setting":
