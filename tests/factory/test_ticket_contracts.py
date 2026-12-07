@@ -974,6 +974,11 @@ def test_external_reference_round_trip_and_lifetime(
     assert (
         factory.tickets.lookup_external_ticket(owner.project.id, ExternalRef(**REFERENCE)) is None
     )
+    # Deterministic reuse must reject a self-link just as ticket edits do.
+    with pytest.raises(OmnigentError, match="related"):
+        tickets.create_ticket(
+            factory, owner, title="Fresh import", external_ref=REFERENCE, related_ids=[first["id"]]
+        )
     recreated = tickets.create_ticket(factory, owner, title="Fresh import", external_ref=REFERENCE)
     assert recreated["id"] == first["id"] and recreated["title"] == "Fresh import"
     assert not factory.tickets.set_notification_state(

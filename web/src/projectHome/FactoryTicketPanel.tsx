@@ -906,7 +906,8 @@ function TicketActivity({
           projectId={projectId}
           ticketId={ticketId}
           lastPosition={lastPosition}
-          firstUnreadPosition={firstUnreadPosition}
+          firstUnreadPosition={firstUnreadPosition ?? null}
+          readStateReady={firstUnreadPosition !== undefined}
           viewerId={viewerId}
           fileSessionId={fileSessionId}
         />

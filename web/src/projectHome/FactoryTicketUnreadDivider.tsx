@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 import { Separator } from "@/components/ui/separator";
-import { factoryKeys, type TicketReadState } from "@/lib/factoryApi";
+import { factoryKeys, getReadState, getTicket, type TicketReadState } from "@/lib/factoryApi";
+import type { ActivityData } from "./ticketActivityPages";
 import type { LanePage } from "./FactoryTicketBoard";
 
 function cachedTicketReadState(
@@ -41,7 +42,7 @@ export function getFirstUnreadPosition(readState: TicketReadState | undefined): 
   return position <= readState.last_position ? position : null;
 }
 
-/** Captures a loaded marker once for this account/project/ticket, before mark-seen runs. */
+/** Captures the pre-read marker for this viewer and ticket lifetime before mark-seen runs. */
 export function useInitialUnreadPosition(
   projectId: string,
   ticketId: string,
@@ -49,10 +50,26 @@ export function useInitialUnreadPosition(
   paused = false,
 ) {
   const client = useQueryClient();
+  const subscribe = useCallback(
+    (notify: () => void) => client.getQueryCache().subscribe(notify),
+    [client],
+  );
+  const snapshot = useCallback(
+    () =>
+      client
+        .getQueriesData<ActivityData>({
+          queryKey: [...factoryKeys.ticket(projectId, ticketId), "events"],
+        })
+        .find(([, data]) => data?.pages[0]?.incarnation !== undefined)?.[1]?.pages[0]?.incarnation,
+    [client, projectId, ticketId],
+  );
+  const incarnation = useSyncExternalStore(subscribe, snapshot, snapshot);
   const capture = () => ({
     projectId,
     ticketId,
     viewerId,
+    incarnation,
+    refreshing: false,
     hasKnownViewer: viewerId !== null,
     position: paused
       ? undefined
@@ -62,12 +79,15 @@ export function useInitialUnreadPosition(
     projectId: string;
     ticketId: string;
     viewerId: string | null;
+    incarnation: string | undefined;
+    refreshing: boolean;
     hasKnownViewer: boolean;
     position: number | null | undefined;
   }>(capture);
   let current = captured;
   const scopeChanged = current.projectId !== projectId || current.ticketId !== ticketId;
   const viewerChanged = current.viewerId !== viewerId;
+  const incarnationChanged = incarnation !== undefined && current.incarnation !== incarnation;
   // The first null-to-known transition resolves the account that supplied the cached row.
   const initialViewerResolution =
     !scopeChanged &&
@@ -84,14 +104,66 @@ export function useInitialUnreadPosition(
   } else if (scopeChanged) {
     current = capture();
     setCaptured(current);
-  } else if (current.position === undefined && !paused) {
+  } else if (incarnationChanged && current.incarnation === undefined) {
+    // The first frame identifies the displayed history, which may already be acknowledged.
+    current = { ...current, incarnation };
+    setCaptured(current);
+  } else if (incarnationChanged) {
+    // Lane rows have no incarnation: refresh before capturing a replacement's marker.
+    current = { ...current, incarnation, refreshing: true, position: undefined };
+    setCaptured(current);
+  } else if (current.position === undefined && !paused && !current.refreshing) {
     current = {
       ...current,
       position: getFirstUnreadPosition(cachedTicketReadState(client, projectId, ticketId)),
     };
     setCaptured(current);
   }
-  return current.position ?? null;
+  const refreshing = current.refreshing;
+  useEffect(() => {
+    if (!refreshing || paused) return;
+    let cancelled = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const refresh = async () => {
+      try {
+        // Read the current stage directly: cached lanes may be collapsed or hold an old lifetime.
+        const ticket = await getTicket(projectId, ticketId);
+        let after: string | null = null;
+        const cursors = new Set<string>();
+        let readState: TicketReadState | undefined;
+        do {
+          if (cancelled) return;
+          // oxlint-disable-next-line no-await-in-loop -- Each page needs the preceding cursor.
+          const page = await getReadState(projectId, ticket.stage_id, after);
+          if (cancelled) return;
+          readState = page.data.find((row) => row.ticket_id === ticketId);
+          after = page.next_cursor;
+          if (after !== null && cursors.has(after)) break;
+          if (after !== null) cursors.add(after);
+        } while (readState === undefined && after !== null);
+        // Missing or failed reads never stand in for a confirmed missing marker.
+        if (readState === undefined) throw new Error("Ticket read state is unavailable");
+        const position = getFirstUnreadPosition(readState);
+        setCaptured((previous) =>
+          previous.projectId === projectId &&
+          previous.ticketId === ticketId &&
+          previous.viewerId === viewerId &&
+          previous.incarnation === current.incarnation
+            ? { ...previous, refreshing: false, position }
+            : previous,
+        );
+      } catch {
+        // Retry temporary failures while keeping acknowledgements behind the read.
+        if (!cancelled) retry = setTimeout(() => void refresh(), 5000);
+      }
+    };
+    void refresh();
+    return () => {
+      cancelled = true;
+      clearTimeout(retry);
+    };
+  }, [client, projectId, ticketId, viewerId, current.incarnation, refreshing, paused]);
+  return current.refreshing || paused ? undefined : (current.position ?? null);
 }
 
 /** Marks the exact first unread event once that event is present in the loaded activity. */

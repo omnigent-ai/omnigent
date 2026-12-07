@@ -3119,15 +3119,32 @@ describe("Factory ticket board levels", () => {
     let serverIncarnation = "shown-import";
     let finishAck!: (reply: Reply) => void;
     let ackPosition: number | undefined;
+    let holdReadState = false;
+    let finishReadState: ((reply: Reply) => void) | undefined;
     const recorded = serve({
       owned: false,
       level: LEVEL_READ,
       override: (_method, path, body, url) => {
+        if (!replacement && path === `/v1/projects/${PROJECT_ID}/read-state`)
+          return [
+            200,
+            {
+              object: "list",
+              data: [{ ticket_id: TICKET_ID, seen_position: 0, last_position: 1, unread: true }],
+              next_cursor: null,
+            },
+          ];
         if (replacement) {
           const fresh = ticket({ last_position: replacementPosition });
           const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
           if (path === `/v1/projects/${PROJECT_ID}/tickets`)
             return [200, list(url.searchParams.get("stage_id") === "open" ? [fresh] : [])];
+          if (path === `/v1/projects/${PROJECT_ID}/read-state` && holdReadState) {
+            holdReadState = false;
+            return new Promise<Reply>((resolve) => {
+              finishReadState = resolve;
+            });
+          }
           if (path === `/v1/projects/${PROJECT_ID}/read-state`)
             return [
               200,
@@ -3204,6 +3221,10 @@ describe("Factory ticket board levels", () => {
         within(lane).getByRole("link", { name: /Fix the login redirect/ }),
       ).not.toHaveTextContent("Unread"),
     );
+    // A non-null pre-open boundary must not survive a later imported lifetime.
+    expect(
+      within(panel).getByLabelText("Unread activity begins").nextElementSibling,
+    ).toHaveAttribute("data-ticket-event-position", "1");
     // A delayed acknowledgement for a replaced import must leave its unread dot intact.
     replacement = true;
     await act(async () => {
@@ -3242,6 +3263,7 @@ describe("Factory ticket board levels", () => {
     });
     // New rendered activity reuses the retained token after the cache entry is gone.
     replacementPosition = 1;
+    serverSeen = 0;
     act(() =>
       emitFrame({
         type: "ticket_activity",
@@ -3259,6 +3281,7 @@ describe("Factory ticket board levels", () => {
       }),
     );
     await waitFor(() => expect(ackPosition).toBe(1));
+    expect(within(panel).getByLabelText("Unread activity begins")).toBeInTheDocument();
     // A was read before deletion, but its accepted response arrives after B's unread lane.
     serverSeen = 1;
     const finishOldAck = finishAck;
@@ -3276,6 +3299,8 @@ describe("Factory ticket board levels", () => {
     );
     // Only now does B's watch arrive; reading B still works when its reply follows close.
     ackPosition = undefined;
+    holdReadState = true;
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     act(() =>
       emitFrame({
         type: "ticket_activity",
@@ -3285,6 +3310,13 @@ describe("Factory ticket board levels", () => {
         incarnation: "replacement-import",
       }),
     );
+    // A degraded lane must not release B's acknowledgement before its marker is captured.
+    await waitFor(() => expect(finishReadState).toBeDefined());
+    await act(async () => finishReadState!([503, { detail: "Temporarily unavailable" }]));
+    expect(ackPosition).toBeUndefined();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
     await waitFor(() =>
       expect(recorded).toContainEqual({
         method: "POST",
@@ -3293,6 +3325,9 @@ describe("Factory ticket board levels", () => {
       }),
     );
     await waitFor(() => expect(ackPosition).toBe(1));
+    vi.useRealTimers();
+    // B has no marker: its creation cannot remain on A's already-read side.
+    expect(within(panel).queryByLabelText("Unread activity begins")).toBeNull();
     // An accepted import read still clears the dot if its reply arrives after panel close.
     fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
     serverSeen = 1;

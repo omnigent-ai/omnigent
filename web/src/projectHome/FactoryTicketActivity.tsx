@@ -103,6 +103,7 @@ export function FactoryTicketActivity({
   ticketId,
   lastPosition,
   firstUnreadPosition,
+  readStateReady = true,
   viewerId = null,
   fileSessionId = null,
 }: {
@@ -110,6 +111,7 @@ export function FactoryTicketActivity({
   ticketId: string;
   lastPosition?: number;
   firstUnreadPosition: number | null;
+  readStateReady?: boolean;
   viewerId?: string | null;
   /** A session the viewer can read, whose file viewer opens paths in comments. */
   fileSessionId?: string | null;
@@ -164,7 +166,12 @@ export function FactoryTicketActivity({
   const recordAdjustment = useCallback((scroller: HTMLElement) => {
     programmaticScroll.current = { scroller, top: scroller.scrollTop };
   }, []);
-  useMarkSeen(projectId, ticketId, entries.at(-1)?.position, query.incarnation);
+  useMarkSeen(
+    projectId,
+    ticketId,
+    readStateReady ? entries.at(-1)?.position : undefined,
+    query.incarnation,
+  );
   const keepPlace = useKeepPlaceWhenEarlierLoads(
     listRef,
     entries[0]?.position,

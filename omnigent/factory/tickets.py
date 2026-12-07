@@ -817,6 +817,7 @@ def create_ticket(
 
     if external_ref is not None:
         reference = _reference(caller, external_ref)
+        related = _related(reference.ticket_id(caller.project.id), related_ids)
         external = ExternalTicketCreate.from_intent(
             reference,
             {
@@ -824,7 +825,7 @@ def create_ticket(
                 "description": _description(description),
                 "stage_id": stage_id,
                 "labels": sorted(_checked_labels(labels), key=lambda label: label["key"]),
-                "related_ids": sorted(_related(None, related_ids)),
+                "related_ids": sorted(related),
                 "requested_by": caller.user_id,
                 "agent": caller.source_session_id is not None,
             },
@@ -838,7 +839,7 @@ def create_ticket(
                 title=title,
                 description=description,
                 labels=labels,
-                related_ids=related_ids,
+                related_ids=related,
             )
             return replace(draft, stage_id=stage, payload={**draft.payload, **recorded})
 
