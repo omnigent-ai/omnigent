@@ -82,6 +82,7 @@ def settings_view(
     filter_groups: Callable[[], Sequence[str]],
     *,
     beta_available: bool,
+    owner_handoffs_available: bool,
 ) -> dict[str, Any]:
     """A project's Factory settings as *caller* sees them; only its owner sees the
     owner-only board readers. *filter_groups* names the ticket filters this database
@@ -90,20 +91,24 @@ def settings_view(
     mandate = settings.get("mandate")
     stages = project_stages(settings)
     reviewed = review_stage(settings, stages)
+    rules = project_work_rules(settings)
     view: dict[str, Any] = {
         "project_id": snapshot.project_id,
         "enabled": factory_turned_on(snapshot),
         "beta_available": factory_turned_on(snapshot) and beta_available,
+        "ticket_owner_handoffs": factory_turned_on(snapshot) and owner_handoffs_available,
         "mandate": mandate if isinstance(mandate, str) else "",
         "stages": stages.view(),
         "review_stage": reviewed.id if reviewed is not None else None,
-        "work_rules": project_work_rules(settings).document(),
+        "work_rules": rules.document(),
         "permission_level": caller.level,
         # This server filters tickets; ticket_filter_groups names the fields it compares
         # exactly here, which leaves out owner on MySQL until that column is exact.
         "ticket_filters": True,
         "ticket_filter_groups": list(filter_groups()),
     }
+    if error := rules.error:
+        view["work_rules_error"] = error
     if caller.is_owner:
         view["board_readers"] = list(settings.get("board_readers") or [])
     return view
@@ -155,6 +160,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             caller,
             factory.tickets.filter_groups,
             beta_available=factory.beta_ready(),
+            owner_handoffs_available=factory.owner_handoffs_enabled(),
         )
 
     @router.put("/projects/{project_id}/factory")
@@ -178,6 +184,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             caller,
             factory.tickets.filter_groups,
             beta_available=factory.beta_ready(),
+            owner_handoffs_available=factory.owner_handoffs_enabled(),
         )
 
     @router.patch("/projects/{project_id}/factory/settings")
@@ -195,6 +202,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
                 caller,
                 factory.tickets.filter_groups,
                 beta_available=factory.beta_ready(),
+                owner_handoffs_available=factory.owner_handoffs_enabled(),
             )
         project = await asyncio.to_thread(
             factory.settings.update,
@@ -211,6 +219,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             caller,
             factory.tickets.filter_groups,
             beta_available=factory.beta_ready(),
+            owner_handoffs_available=factory.owner_handoffs_enabled(),
         )
 
     @router.put("/projects/{project_id}/factory/stages")

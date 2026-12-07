@@ -10,8 +10,14 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+DEFAULT_LANDING_KINDS = ("fix", "perf", "ux", "feature")
 DEFAULT_KINDS = ("feature", "bug", "chore", "design", "docs", "ops", "fix", "perf", "ux")
 _KIND_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+
+
+def normalize_kind(value: str) -> str:
+    """Canonical policy classification; indexing and raw labels retain their legacy spelling."""
+    return value.strip().lower()
 
 
 def is_kind_id(value: str) -> bool:

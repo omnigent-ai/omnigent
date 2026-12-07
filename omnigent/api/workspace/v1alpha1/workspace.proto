@@ -449,6 +449,22 @@ enum FileSearchMode {
   FILE_SEARCH_MODE_SUBSTRING = 2;
 }
 
+// Which list of files a SearchFiles request searches in a Git repository.
+// Outside a repository the host walks the disk whichever is asked.
+enum FileSearchSource {
+  // The default: FILE_SEARCH_SOURCE_GIT_INDEX.
+  FILE_SEARCH_SOURCE_UNSPECIFIED = 0;
+  // Only the files in Git's index, as `git ls-files` lists them, without
+  // walking the disk, so a large checkout answers at once. Untracked and
+  // ignored files are left out and `untracked_unavailable` is set. Feature
+  // "search_files.git_index".
+  FILE_SEARCH_SOURCE_GIT_INDEX = 1;
+  // Git's index plus the untracked files found by walking the disk, and
+  // ignored files too with `include_git_ignored`. Feature
+  // "search_files.working_tree".
+  FILE_SEARCH_SOURCE_WORKING_TREE = 2;
+}
+
 message SearchFilesRequest {
   // A blank query returns nothing in substring mode. In fuzzy mode it returns
   // files in path order, so a picker can show them before anything is typed.
@@ -470,7 +486,7 @@ message SearchFilesRequest {
 
   repeated string exclude = 6;
 
-  // Also search files Git ignores.
+  // Also search files Git ignores. Only with FILE_SEARCH_SOURCE_WORKING_TREE.
   bool include_git_ignored = 7;
 
   // Workspace-relative directories: results come only from beneath an
@@ -479,8 +495,11 @@ message SearchFilesRequest {
   repeated string exclude_directories = 9;
 
   // Look for untracked files again now, even if a search just did. Send it
-  // once, for the user's retry, not on follow-up requests.
+  // once, for the user's retry, not on follow-up requests. Only with
+  // FILE_SEARCH_SOURCE_WORKING_TREE.
   bool retry_untracked = 10;
+
+  FileSearchSource source = 11;
 }
 
 // One match. The entry's path is relative to the request's `path`, and is
@@ -512,9 +531,14 @@ message SearchFilesResponse {
   // A newer list is being built or was published since; ask again shortly.
   bool refreshing = 5;
 
-  // Untracked files couldn't be listed, so new files not yet in Git may be
-  // missing. Ask again with `retry_untracked`.
+  // Untracked files were left out: FILE_SEARCH_SOURCE_GIT_INDEX was used, or
+  // they couldn't be listed. New files not yet in Git may be missing; ask
+  // again with FILE_SEARCH_SOURCE_WORKING_TREE and `retry_untracked`.
   bool untracked_unavailable = 6;
+
+  // The list the host searched. FILE_SEARCH_SOURCE_WORKING_TREE outside a
+  // repository, where it walks the disk. Unset from a host that predates it.
+  FileSearchSource source = 7;
 }
 
 enum SearchOrder {
@@ -695,6 +719,31 @@ message WorkingCopyBase {
   string base_display = 8;
   string head_display = 9;
   bool head_is_working_copy = 10;
+
+  // For a working-copy comparison on a host with the feature
+  // "comparison.working_copy_snapshot": the snapshot the changes were listed
+  // from. Its files' contents come from `ChangedFile.committed` blobs, read
+  // with ReadBaseFile at `snapshot.commit`; the working tree isn't read.
+  WorkingCopySnapshot snapshot = 11;
+}
+
+// The working copy captured as a commit in the host's private store: HEAD's
+// child holding the uncommitted work, untracked files included. Captured in
+// the background; a request never waits for one.
+message WorkingCopySnapshot {
+  // The snapshot commit. Empty when the working copy has no uncommitted
+  // changes, or before the first capture finishes; the changes listed are
+  // then the committed ones alone.
+  string commit = 1;
+
+  // When the snapshot was captured, as Unix seconds; 0 before the first one.
+  int64 captured_at_unix = 2;
+
+  // A capture is running, so a newer snapshot will follow.
+  bool capturing = 3;
+
+  // Changed or untracked files left out of the snapshot by its size limits.
+  uint32 skipped_files = 4;
 }
 
 message ResolveWorkingCopyBaseRequest {
@@ -792,6 +841,13 @@ message ListWorkingCopyChangesRequest {
   // its worktrees inside the workspace, and for any folder when the workspace
   // lies inside a larger repository. Feature "comparison.repository".
   string repository = 2;
+
+  // For a comparison whose head is the working copy, list it from the host's
+  // latest snapshot of the working copy instead of the working tree: the head
+  // side of each file is then a blob of `base.snapshot.commit`, read with
+  // ReadBaseFile. Without it the working tree is listed, as before. Feature
+  // "comparison.working_copy_snapshot"; a host without it ignores the field.
+  bool from_snapshot = 3;
 }
 
 // Files sorted by path, by byte value; at most 10,000.
@@ -884,6 +940,10 @@ message ListBranchCommitsRequest {
   // its worktrees inside the workspace, and for any folder when the workspace
   // lies inside a larger repository. Feature "comparison.repository".
   string repository = 3;
+
+  // Also describe the working copy's snapshot in `working_copy`, capturing it
+  // when one is due. Feature "comparison.working_copy_snapshot".
+  bool include_working_copy = 4;
 }
 
 message BranchCommit {
@@ -911,6 +971,11 @@ message ListBranchCommitsResponse {
   WorkingCopyBase base = 1;
   repeated BranchCommit commits = 2;
   bool truncated = 3;
+
+  // The working copy's uncommitted changes as a commit above HEAD's, on a
+  // host with the feature "comparison.working_copy_snapshot". Listed only
+  // when the request has `include_working_copy` and its head is HEAD.
+  WorkingCopySnapshot working_copy = 4;
 }
 
 message ResolveRepositoryContextRequest {}

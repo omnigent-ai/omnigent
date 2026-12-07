@@ -4771,12 +4771,14 @@ def test_augment_claude_args_preaccepts_bypass_dialog(
         ("--permission-mode", "auto"),
         ("--permission-mode", "acceptEdits"),
         ("--permission-mode", "plan"),
+        ("--allow-dangerously-skip-permissions",),
     ],
-    ids=["none", "auto", "acceptEdits", "plan"],
+    ids=["none", "auto", "acceptEdits", "plan", "allow-only"],
 )
 def test_augment_claude_args_leaves_bypass_consent_alone_otherwise(
     non_bypass_args: tuple[str, ...],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     Non-bypass launches must NOT pre-accept bypass mode.
@@ -4785,6 +4787,9 @@ def test_augment_claude_args_leaves_bypass_consent_alone_otherwise(
     every native session, including ones that never asked for it, so the gate
     stays scoped to launches that actually request bypass.
     """
+    from tests._helpers.mcp_disabled_servers import isolate_claude_settings
+
+    isolate_claude_settings(monkeypatch, tmp_path / "claude")
     args = augment_claude_args(
         non_bypass_args,
         bridge_dir=tmp_path,
@@ -4795,6 +4800,174 @@ def test_augment_claude_args_leaves_bypass_consent_alone_otherwise(
     assert "skipDangerousModePermissionPrompt" not in settings, (
         f"non-bypass launch must not record bypass consent; args={non_bypass_args!r}"
     )
+
+
+@pytest.mark.parametrize(
+    ("user_mode", "project_mode", "managed_mode", "extra_args", "expected"),
+    [
+        ("bypassPermissions", None, None, (), True),
+        (None, None, "bypassPermissions", (), True),
+        (None, "bypassPermissions", None, (), False),
+        ("bypassPermissions", "plan", None, (), False),
+        ("bypassPermissions", None, "plan", (), False),
+        ("bypassPermissions", None, None, ("--permission-mode", "plan"), False),
+        ("bypassPermissions", None, None, ("--setting-sources", "project"), False),
+        ("bypassPermissions", None, None, ("--settings", "{}"), False),
+        ("bypassPermissions", None, None, ("--safe-mode",), False),
+        (None, None, None, (), False),
+    ],
+    ids=[
+        "user",
+        "managed",
+        "project-only-ambiguous",
+        "project-conflict",
+        "managed-conflict",
+        "mode-override",
+        "excluded-user",
+        "additional-settings",
+        "safe-mode",
+        "no-bypass",
+    ],
+)
+def test_augment_claude_args_preaccepts_only_resolvable_settings_bypass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    user_mode: str | None,
+    project_mode: str | None,
+    managed_mode: str | None,
+    extra_args: tuple[str, ...],
+    expected: bool,
+) -> None:
+    from tests._helpers.mcp_disabled_servers import isolate_claude_settings
+
+    root = tmp_path / "claude"
+    workspace = isolate_claude_settings(monkeypatch, root)
+    for path, mode in (
+        (root / "claude-config/settings.json", user_mode),
+        (workspace / ".claude/settings.json", project_mode),
+        (root / "managed/managed-settings.json", managed_mode),
+    ):
+        if mode is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"permissions": {"defaultMode": mode}}))
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    augment_claude_args(extra_args, bridge_dir=bridge, workspace=workspace)
+    settings = json.loads((bridge / "claude-settings.json").read_text())
+    assert (settings.get("skipDangerousModePermissionPrompt") is True) is expected
+    assert "defaultMode" not in settings["permissions"] or extra_args[:1] == ("--permission-mode",)
+
+
+@pytest.mark.parametrize(
+    "managed_payload",
+    [
+        "{",
+        '{"permissions":{"disableBypassPermissionsMode":"disable"}}',
+        '{"env":{"CLAUDE_CODE_SAFE_MODE":"1"}}',
+        '{"env":{"CLAUDE_CODE_SAFE_MODE":" 1 "}}',
+        '{"policyHelper":"/example/policy-helper"}',
+        '{"policyHelpers":{"default":{"permissions":{"defaultMode":"plan"}}}}',
+    ],
+)
+@pytest.mark.parametrize("process_safe_mode", [None, " 1 "], ids=["unset", "padded-process-env"])
+def test_bypass_settings_do_not_guess_with_broken_or_disabling_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    managed_payload: str,
+    process_safe_mode: str | None,
+) -> None:
+    from tests._helpers.mcp_disabled_servers import isolate_claude_settings
+
+    root = tmp_path / "claude"
+    workspace = isolate_claude_settings(monkeypatch, root)
+    user = root / "claude-config/settings.json"
+    managed = root / "managed/managed-settings.json"
+    user.parent.mkdir(parents=True)
+    managed.parent.mkdir(parents=True)
+    user.write_text(json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}))
+    managed.write_text(managed_payload)
+    if process_safe_mode is not None:
+        monkeypatch.setenv("CLAUDE_CODE_SAFE_MODE", process_safe_mode)
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    args = augment_claude_args((), bridge_dir=bridge, workspace=workspace)
+    assert "skipDangerousModePermissionPrompt" not in _load_invocation_settings(args)
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected"), [("10-mode.json", True), (".ignored.json", False)]
+)
+def test_bypass_settings_only_count_loaded_managed_drop_ins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str, expected: bool
+) -> None:
+    from tests._helpers.mcp_disabled_servers import isolate_claude_settings
+
+    root = tmp_path / "claude"
+    workspace = isolate_claude_settings(monkeypatch, root)
+    drop_in = root / "managed/managed-settings.d" / filename
+    drop_in.parent.mkdir(parents=True)
+    drop_in.write_text(json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}))
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    args = augment_claude_args((), bridge_dir=bridge, workspace=workspace)
+    assert (
+        _load_invocation_settings(args).get("skipDangerousModePermissionPrompt") is True
+    ) is expected
+
+
+def test_deferred_bypass_settings_use_terminal_cwd_and_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests._helpers.mcp_disabled_servers import isolate_claude_settings
+
+    workspace = isolate_claude_settings(monkeypatch, tmp_path / "initial")
+    launch_cwd = tmp_path / "launch"
+    config = launch_cwd / "config"
+    config.mkdir(parents=True)
+    (config / "settings.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}})
+    )
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    args = augment_claude_args(
+        (), bridge_dir=bridge, workspace=workspace, defer_inherited_mcp_discovery=True
+    )
+    assert "skipDangerousModePermissionPrompt" not in _load_invocation_settings(args)
+    apply_claude_launch_mcp_policy(
+        bridge,
+        cwd=launch_cwd,
+        env={"CLAUDE_CONFIG_DIR": "config"},
+        active_harnesses=None,
+        claude_args=args,
+        launch_env_resolved=True,
+    )
+    settings = _load_invocation_settings(args)
+    assert settings["skipDangerousModePermissionPrompt"] is True
+    assert "defaultMode" not in settings["permissions"]
+
+
+def test_deferred_bypass_settings_abstain_without_a_resolved_launch_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests._helpers.mcp_disabled_servers import isolate_claude_settings
+
+    workspace = isolate_claude_settings(monkeypatch, tmp_path / "workspace")
+    (workspace / "settings.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}})
+    )
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    args = augment_claude_args(
+        (), bridge_dir=bridge, workspace=workspace, defer_inherited_mcp_discovery=True
+    )
+    apply_claude_launch_mcp_policy(
+        bridge,
+        cwd=workspace,
+        env={"CLAUDE_CONFIG_DIR": str(workspace)},
+        active_harnesses=None,
+        claude_args=args,
+    )
+    assert "skipDangerousModePermissionPrompt" not in _load_invocation_settings(args)
 
 
 def test_augment_claude_args_preapproves_project_mcp_servers(tmp_path: Path) -> None:
@@ -14971,6 +15144,15 @@ _TRUST_DIALOG_PANE = """\
  Enter to confirm · Esc to cancel
 """
 
+_BYPASS_CONSENT_DIALOG_PANE = """\
+────────────────────────────────────────────────────────────────────────────────
+  WARNING: Claude Code running in Bypass Permissions mode
+  In Bypass Permissions mode, Claude Code will not ask for your approval.
+  ❯ No, exit
+    Yes, I accept
+  Enter to confirm · Esc to cancel
+"""
+
 # The same dialog text scrolled into the transcript above a live input box.
 _DIALOG_ECHO_ABOVE_COMPOSER_PANE = _MCP_APPROVAL_DIALOG_PANE + _READY_PANE
 
@@ -15033,9 +15215,19 @@ def test_terminal_dialog_headline_ignores_other_panes(pane: str) -> None:
     assert claude_native_bridge._terminal_dialog_headline(pane) is None
 
 
+@pytest.mark.parametrize(
+    ("pane", "headline"),
+    [
+        (_MCP_APPROVAL_DIALOG_PANE, "New MCP server found in this project: e2e-noop"),
+        (_BYPASS_CONSENT_DIALOG_PANE, "WARNING: Claude Code running in Bypass Permissions mode"),
+    ],
+    ids=["mcp", "bypass-consent"],
+)
 def test_wait_for_claude_prompt_ready_fails_fast_on_a_terminal_dialog(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    pane: str,
+    headline: str,
 ) -> None:
     """
     A dialog holding the terminal fails the gate at once, not at the cap.
@@ -15047,7 +15239,7 @@ def test_wait_for_claude_prompt_ready_fails_fast_on_a_terminal_dialog(
     """
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._capture_pane",
-        lambda socket_path, tmux_target: _MCP_APPROVAL_DIALOG_PANE,
+        lambda socket_path, tmux_target: pane,
     )
     sends = []
     monkeypatch.setattr(claude_native_bridge, "_run_tmux", lambda *args: sends.append(args))
@@ -15062,7 +15254,7 @@ def test_wait_for_claude_prompt_ready_fails_fast_on_a_terminal_dialog(
     assert time.monotonic() - started < 5.0
     assert not isinstance(excinfo.value, claude_native_bridge.ClaudePromptTimeout)
     message = str(excinfo.value)
-    assert "New MCP server found in this project: e2e-noop" in message
+    assert headline in message
     assert "Open the terminal" in message
     assert "answer the prompt" in message
     assert "resend your message" in message

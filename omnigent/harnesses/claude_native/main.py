@@ -7654,7 +7654,20 @@ def _claude_terminal_request(
     # Let a registered launcher plugin (e.g. a wrapper such as isaac) rewrite the
     # command/args to wrap the same fully-augmented Claude launch. Identity by
     # default. See omnigent.claude_launcher.
+    settings_command = command
+    augmented_args = list(args)
     command, args = resolve_claude_launch(command, args)
+    args_start = (
+        len(args) - len(augmented_args)
+        if augmented_args and args[-len(augmented_args) :] == augmented_args
+        else None
+    )
+    if args_start == 0:
+        from omnigent.harnesses.claude_native.caller_settings import claude_settings_args_start
+
+        args_start = claude_settings_args_start(
+            command, args, 0, os.environ, selected_command=settings_command
+        )
     spec: _JsonObject = {
         "command": command,
         "args": args,
@@ -7693,12 +7706,16 @@ def _claude_terminal_request(
         env_args = [part for var in unset_env_vars for part in ("-u", var)]
         spec["command"] = "env"
         spec["args"] = [*env_args, command, *args]
+        if args_start is not None:
+            args_start += len(env_args) + 1
     return {
         "terminal": _TERMINAL_NAME,
         "session_key": _TERMINAL_SESSION_KEY,
         "spec": spec,
         # Boolean opt-in; the runner derives the bridge dir from session_id.
         "bridge_inject_dir": True,
+        **({"claude_settings_args_start": args_start} if args_start is not None else {}),
+        **({"claude_settings_command": settings_command} if args_start is not None else {}),
     }
 
 

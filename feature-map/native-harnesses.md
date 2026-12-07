@@ -55,6 +55,21 @@ implements them separately, so a fix for one harness does not reach the others.
   usable entry the session still launches, without Omnigent's tools, and the
   launch logs a warning naming the missing entry. claude-sdk applies the same
   check (see [Composer](./composer.md)).
+- `claude-caller-settings`: both `omnigent claude --settings <file-or-json>` and
+  Claude sessions with `terminal_launch_args` compose caller settings before launch.
+  File paths resolve in the terminal workspace; later caller values win, then
+  Omnigent's bridge values win conflicts. Caller hooks precede bridge hooks and a
+  caller status line follows bridge context capture. The selected CLI must support
+  the read-only `--bare doctor` check. Unsandboxed validation supports plain Claude
+  and parsed `env` wrappers; opaque wrappers require a sandbox. CLI composition
+  requires an upgraded runner. Invalid merged settings refuse startup with a
+  configuration error. Unreadable or malformed inputs keep their original argument
+  and emit a warning without settings contents.
+  Coverage: `tests/harnesses/claude_native/test_caller_settings.py`,
+  `tests/harnesses/claude_native/test_claude_native_settings_validation.py`,
+  `tests/runner/test_comment_relay.py` (CLI route),
+  `tests/runner/test_app_claude_native_launch_args.py` (automatic launch), and
+  `tests/e2e/test_claude_native_deleted_runner_cwd_e2e.py` (real Claude, own environment).
 - `launch-cli`: `omnigent <name>` starts the harness in the user's terminal with
   an Omnigent session behind it. With `OMNIGENT_SESSION_ENV_PASSTHROUGH=NAME,...`
   the named shell variables reach only the new runner that command launches; a
