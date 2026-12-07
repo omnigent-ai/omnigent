@@ -295,9 +295,10 @@ The `omnigent pi` wrapper also appends its own startup instructions.
 For a custom `codex` or `codex-native` agent, `executor.config.minimal_config: true`
 starts new sessions without the host user's `~/.codex` MCP servers, plugins,
 hooks, `AGENTS.md` and rules. The login, provider routing and an explicitly
-selected Codex profile still apply. Type `/mcp` in its Codex terminal: a personal
-server from `~/.codex/config.toml` is absent and Omnigent's server is listed. A
-session that already started keeps its earlier private Codex home.
+selected Codex profile still apply. For a `codex-native` agent, type `/mcp` in its
+Codex terminal: a personal server from `~/.codex/config.toml` is absent and
+Omnigent's server is listed. A session that already started keeps its earlier
+private Codex home.
 
 **Long-term memory:** on a server started with `OMNIGENT_FEATURES=memory`, start
 a Claude Code session from New Chat or with `omnigent claude` and ask it to
