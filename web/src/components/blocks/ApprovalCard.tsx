@@ -787,17 +787,15 @@ export function ApprovalCard({
   const retrySend = sendFailure
     ? () => submit(elicitationId, sendFailure.action, sendFailure.content, sendFailure.meta)
     : undefined;
+  const sendFailureText =
+    sendFailure?.reason === "offline" ? "Not sent. You're offline." : "Not sent. Couldn't send.";
   const sendFailureNotice =
     sendFailure && !readOnly ? (
       <div
         data-testid="approval-send-failure"
         className="flex flex-wrap items-center gap-2 text-sm text-destructive"
       >
-        <span>
-          {sendFailure.reason === "offline"
-            ? "Not sent. You're offline."
-            : "Not sent. Couldn't send."}
-        </span>
+        <span>{sendFailureText}</span>
         <Button size="sm" variant="outline" onClick={retrySend} componentId="approval.retry_send">
           Retry
         </Button>
@@ -850,8 +848,13 @@ export function ApprovalCard({
           {fileEditDiff && fileEdit && (
             <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
           )}
-          {sendFailureNotice}
-          {unconfirmed && nativeDelivery.action && !sendFailure && (
+          {sendFailure && !readOnly && (
+            // The native retry below is the only retry control; it sends the same delivery again.
+            <p data-testid="approval-send-failure" className="text-sm text-destructive">
+              {sendFailureText}
+            </p>
+          )}
+          {unconfirmed && nativeDelivery.action && (
             <div className="flex flex-wrap gap-2">
               <Button
                 size="sm"

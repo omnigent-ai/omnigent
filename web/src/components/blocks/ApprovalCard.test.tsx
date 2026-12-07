@@ -3018,9 +3018,9 @@ describe("ApprovalCard — unconfirmed native delivery and answers that didn't r
     expect(screen.getByTestId("approval-send-failure")).toHaveTextContent(
       "Not sent. You're offline.",
     );
-    // The notice's Retry replaces the native retry, so there is one retry control.
+    // The native retry is the only retry control, so the notice adds no second one.
     expect(screen.getAllByRole("button", { name: /retry/i })).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry sending approval" }));
     // The native retry carries the delivery attempt, as every native verdict does.
     expect(onSubmit).toHaveBeenCalledExactlyOnceWith("elic_native", "accept", undefined, {
       native_delivery_attempt: "retry-1",

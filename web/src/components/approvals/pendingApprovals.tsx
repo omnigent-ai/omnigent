@@ -89,9 +89,25 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
 export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: string) {
   const queryClient = useQueryClient();
   const [responded, setResponded] = useState<RespondedMap>({});
-  // Verdicts the server didn't take, kept so their card can say so and offer Retry.
-  const [failures, setFailures] = useState<Record<string, ApprovalSendFailure>>({});
+  // Verdicts the server didn't take, kept so their card can say so and offer Retry. Each records
+  // the request it was sent for, so a reused prompt id doesn't inherit another request's failure.
+  const [failures, setFailures] = useState<Record<string, RecordedSendFailure>>({});
   const pendingSubmissions = useRef(new Map<string, ApprovalVerdict>());
+  // The fingerprint of the request each prompt id names now, as the latest snapshot lists it.
+  const currentFingerprints = useRef(new Map<string, string>());
+  useEffect(() => {
+    const next = new Map(
+      items.map((item) => [item.elicitation.elicitationId, requestFingerprint(item.elicitation)]),
+    );
+    currentFingerprints.current = next;
+    setFailures((prev) => {
+      const replaced = Object.keys(prev).filter((id) => {
+        const current = next.get(id);
+        return current !== undefined && current !== prev[id]!.fingerprint;
+      });
+      return replaced.length === 0 ? prev : omitKeys(prev, replaced);
+    });
+  }, [items]);
 
   // A newer delivery attempt supersedes optimistic sending, even if the
   // old POST is still in flight. Other prompts retain their refresh behavior.
@@ -129,13 +145,18 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
       : undefined;
   };
 
-  /** The verdict the server didn't take for this prompt, if its last send failed. */
-  const failureFor = (item: InboxItem): ApprovalSendFailure | null =>
-    failures[item.elicitation.elicitationId] ?? null;
+  /** The verdict the server didn't take for this prompt's request, if its last send failed. */
+  const failureFor = (item: InboxItem): ApprovalSendFailure | null => {
+    const recorded = failures[item.elicitation.elicitationId];
+    return recorded && recorded.fingerprint === requestFingerprint(item.elicitation)
+      ? recorded.failure
+      : null;
+  };
 
   const makeSubmit = (item: InboxItem): SubmitApprovalFn => {
     return (elicitationId, action, content, meta) => {
       const attempt = item.elicitation.nativeDelivery?.attempt;
+      const fingerprint = requestFingerprint(item.elicitation);
       const previous = pendingSubmissions.current.get(elicitationId);
       if (previous && previous.attempt === attempt) return;
       const verdict: ApprovalVerdict = {
@@ -180,13 +201,19 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
             if (prev[elicitationId] !== verdict) return prev;
             return omitKey(prev, elicitationId);
           });
+          // A prompt id that now names a different request must not take this request's failure.
+          const current = currentFingerprints.current.get(elicitationId);
+          if (current !== undefined && current !== fingerprint) return;
           setFailures((prev) => ({
             ...prev,
             [elicitationId]: {
-              reason: approvalSendFailureReason(error),
-              action,
-              ...(content === undefined ? {} : { content }),
-              ...(meta === undefined ? {} : { meta }),
+              fingerprint,
+              failure: {
+                reason: approvalSendFailureReason(error),
+                action,
+                ...(content === undefined ? {} : { content }),
+                ...(meta === undefined ? {} : { meta }),
+              },
             },
           }));
         },
@@ -201,6 +228,29 @@ function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
   if (!(key in record)) return record;
   const { [key]: _omitted, ...rest } = record;
   return rest;
+}
+
+function omitKeys<T>(record: Record<string, T>, keys: string[]): Record<string, T> {
+  return Object.fromEntries(Object.entries(record).filter(([key]) => !keys.includes(key)));
+}
+
+/** What distinguishes two requests that share a prompt id: a reused id names a new request. */
+function requestFingerprint(elicitation: InboxItem["elicitation"]): string {
+  return JSON.stringify([
+    elicitation.message,
+    elicitation.phase,
+    elicitation.policyName,
+    elicitation.contentPreview,
+    elicitation.requestedSchema,
+    elicitation.askUserQuestion ?? null,
+    elicitation.url ?? null,
+    elicitation.nativeDelivery?.attempt ?? null,
+  ]);
+}
+
+interface RecordedSendFailure {
+  fingerprint: string;
+  failure: ApprovalSendFailure;
 }
 
 /** The session's own approval card for one pending prompt, answered through `onSubmit`. */
