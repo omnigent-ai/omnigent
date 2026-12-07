@@ -777,7 +777,7 @@ async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
 
     with monkeypatch.context() as fault:
         if failure == "hold":
-            fault.setattr(app.state.factory.beta, "update_claim_metadata", refuse)
+            fault.setattr(app.state.factory.beta, "cleanup_claim_metadata", refuse)
         elif failure == "binding":
             fault.setattr(app.state.factory.beta, "delete_with_claim", refuse)
         elif failure == "delete":
@@ -818,13 +818,13 @@ async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "condition", ["readable", "shared", "damaged", "unsupported", "cipher-outage"]
+    "condition", ["readable", "shared", "damaged", "unsupported", "cipher-outage", "two-pages"]
 )
 async def test_deleted_project_sweep_stops_manager_before_discarding_link(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, condition: str
 ) -> None:
     from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
-    from omnigent.factory.beta.workers import run_sweep
+    from omnigent.factory.beta.workers import Pacing, run_sweep
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     cipher = _XorCipher()
@@ -832,6 +832,46 @@ async def test_deleted_project_sweep_stops_manager_before_discarding_link(
     binding = (await _link(client, project)).json()
     tasks = app.state.scheduled_task_store
     task_id = binding["manager_task_id"]
+    if condition == "two-pages":
+        # A second binding page must make progress without losing unprocessed authority.
+        second = (await _link(client, project, "C0SECOND")).json()
+        # Keep the real cursor query, with one binding per page.
+        read_page = app.state.factory.beta.list_docs_after_gate
+
+        def one_binding(*args: Any, **kwargs: Any) -> Any:
+            return read_page(*args, **{**kwargs, "limit": 1})
+
+        monkeypatch.setattr(app.state.factory.beta, "list_docs_after_gate", one_binding)
+        assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=ALICE)
+        clock = [0.0]
+
+        def prepare_page(project_id: str) -> None:
+            try:
+                stop_deleted_project_managers(app.state.factory, project_id)
+            finally:
+                clock[0] += 1
+
+        for sweep in range(4):
+            run_sweep(
+                app.state.factory.beta,
+                holder="paged-slack-manager",
+                before_delete=prepare_page,
+                pacing=Pacing(budget_seconds=0.5, pause_seconds=0, slow_batch_seconds=10),
+                monotonic=lambda: clock[0],
+                sleep=lambda _seconds: None,
+            )
+            remaining = [tasks.get(key) for key in (task_id, second["manager_task_id"])]
+            if sweep == 0:
+                assert sum(task is None for task in remaining) == 1
+                assert (
+                    len(_docs(db_uri, project, kinds.DOC_KINDS[slack_link.BINDING_KIND].code)) == 2
+                )
+            else:
+                assert remaining == [None, None]
+            if not _docs(db_uri, project, kinds.DOC_KINDS[slack_link.BINDING_KIND].code):
+                break
+        assert not _docs(db_uri, project, kinds.DOC_KINDS[slack_link.BINDING_KIND].code)
+        return
     if condition in ("damaged", "unsupported"):
         from tests.factory._beta_helpers import _damage
 
@@ -1171,8 +1211,16 @@ async def test_unlink_recovers_an_abandoned_manager_operation_after_ten_minutes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["quota", "storage"])
-@pytest.mark.parametrize("operation_fails", [False, True])
+@pytest.mark.parametrize(
+    "failure,operation_fails",
+    [
+        ("quota", False),
+        ("quota", True),
+        ("storage", False),
+        ("storage", True),
+        ("unlink-quota", False),
+    ],
+)
 async def test_manager_operation_release_preserves_the_result(
     make: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -1202,6 +1250,14 @@ async def test_manager_operation_release_preserves_the_result(
                 raise primary
 
     with monkeypatch.context() as fault:
+        if failure == "unlink-quota":
+            # Deletion must remain available even when new metadata writes are rate limited.
+            fault.setattr(store, "_take_write", exhausted)
+            response = await client.delete(f"{_links(project)}/{binding['id']}")
+            assert response.status_code == 200, response.text
+            assert store.get_doc(project, slack_link.BINDING_KIND, binding["id"]) is None
+            assert app.state.scheduled_task_store.get(binding["manager_task_id"]) is None
+            return
         if operation_fails:
             with pytest.raises(OmnigentError) as raised:
                 operate()

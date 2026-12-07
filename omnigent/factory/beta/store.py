@@ -1323,7 +1323,7 @@ class SqlAlchemyBetaFactoryStore:
         claim_kind: str,
         expected_metadata: dict[str, Any],
     ) -> bool:
-        """Release or roll back acquired metadata without consuming another write token.
+        """Guard deletion, release or roll back metadata without consuming a write token.
 
         Cleanup only changes an existing holder after checking its expected metadata.
         Like deleting a holder, it remains available when the write quota is exhausted.

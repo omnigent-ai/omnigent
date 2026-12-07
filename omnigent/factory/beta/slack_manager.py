@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.slack_forwarding import factory_target, trigger_config
@@ -45,6 +47,7 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 SLACK_MANAGER_INTERVAL_MINUTES = 60
+MANAGER_BINDING_PAGE_SIZE = 100
 
 
 def _trigger_fingerprint(config: dict[str, Any], body: str) -> str:
@@ -215,6 +218,8 @@ def _manager_sharing_problem(factory: FactoryRuntime, task: ScheduledTask) -> st
 def _binding_problem(
     factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any]
 ) -> str | None:
+    if task.kind != "automation" or task.session_mode != "continue" or task.project_id is not None:
+        return "A Slack manager must be a continuing automation outside a project session."
     problem = _manager_sharing_problem(factory, task)
     if problem is not None:
         return problem
@@ -1162,40 +1167,63 @@ def _require_owner(task: ScheduledTask, owner: str | None) -> None:
 
 def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> None:
     """Stop a deleted project's managers before retention discards their binding records."""
-    tasks = factory.slack_manager_tasks()
-    page = factory.beta.list_docs_after_gate(project_id, BINDING_KIND, limit=100)
-    if page.next_cursor is not None:
-        raise OmnigentError("Cannot read all Slack managers for cleanup", code=ErrorCode.CONFLICT)
-    if page.unreadable:
-        _logger.warning(
-            "Deleting permanently damaged Slack bindings for project %s; "
-            "orphaned managers stop before polling",
-            project_id,
+    store = factory.beta
+    lease = f"slack-manager-cleanup:{current_workspace_id()}:{project_id}"
+    holder = uuid.uuid4().hex
+    with workspace_scope(DEFAULT_WORKSPACE_ID):
+        state = store.acquire_lease(lease, holder, 120)
+    if state is None:
+        raise OmnigentError("Slack manager cleanup is already running", code=ErrorCode.CONFLICT)
+    completed = False
+    try:
+        if state.get("complete") is True:
+            return
+        tasks = factory.slack_manager_tasks()
+        page = factory.beta.list_docs_after_gate(
+            project_id, BINDING_KIND, after=state.get("cursor"), limit=MANAGER_BINDING_PAGE_SIZE
         )
-    for doc in page.items:
-        if doc.payload.get("v") != 1:
+        if page.unreadable:
             _logger.warning(
-                "Deleting an unsupported Slack binding for project %s without interpreting it",
+                "Deleting permanently damaged Slack bindings for project %s; "
+                "orphaned managers stop before polling",
                 project_id,
             )
-            continue
-        if doc.payload.get("manager_task_id"):
-            if tasks is None:
-                raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
-            action = stop_manager(
-                tasks,
-                project_id,
-                doc.payload,
-                actor=doc.payload.get("linked_by"),
-                bounded=True,
-                permissions=factory.slack_manager_permissions,
-                snapshot=tasks.get(doc.payload["manager_task_id"]),
-                target=(project_id, doc.key),
+        for doc in page.items:
+            if doc.payload.get("v") != 1:
+                _logger.warning(
+                    "Deleting an unsupported Slack binding for project %s without interpreting it",
+                    project_id,
+                )
+                continue
+            if doc.payload.get("manager_task_id"):
+                if tasks is None:
+                    raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
+                action = stop_manager(
+                    tasks,
+                    project_id,
+                    doc.payload,
+                    actor=doc.payload.get("linked_by"),
+                    bounded=True,
+                    permissions=factory.slack_manager_permissions,
+                    snapshot=tasks.get(doc.payload["manager_task_id"]),
+                    target=(project_id, doc.key),
+                )
+                record(
+                    factory.beta,
+                    project_id,
+                    action,
+                    binding_id=doc.key,
+                    manager_task_id=doc.payload["manager_task_id"],
+                )
+        # Keep all bindings authoritative until every manager page has been stopped.
+        completed = page.next_cursor is None
+        with workspace_scope(DEFAULT_WORKSPACE_ID):
+            store.checkpoint_lease(
+                lease, holder, 120, state={"cursor": page.next_cursor, "complete": completed}
             )
-            record(
-                factory.beta,
-                project_id,
-                action,
-                binding_id=doc.key,
-                manager_task_id=doc.payload["manager_task_id"],
-            )
+    finally:
+        # Retain completion through later deletion batches; lease retention removes it.
+        with workspace_scope(DEFAULT_WORKSPACE_ID):
+            store.release_lease(lease, holder)
+    if not completed:
+        raise OmnigentError("Slack manager cleanup is pending", code=ErrorCode.CONFLICT)

@@ -684,13 +684,15 @@ async function _wrongReplicaResendKey(res: Response): Promise<string | null> {
 export interface AuthenticatedRequestInit extends RequestInit {
   /** Told how much of the body each request this call sends has uploaded. */
   onUploadProgress?: UploadProgressListener;
+  /** Leave routing refusals to a caller that owns its replay-safety policy. */
+  retryRouting?: boolean;
 }
 
 export async function authenticatedFetch(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
 ): Promise<Response> {
-  const { onUploadProgress, ...init } = options ?? {};
+  const { onUploadProgress, retryRouting = true, ...init } = options ?? {};
   const headers = new Headers(init?.headers);
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);
@@ -776,6 +778,7 @@ export async function authenticatedFetch(
   // neither that key nor the default replica reaches; follow the host the refusal
   // names. A managed launch stays keyed by the new host it launches.
   const resendKey =
+    retryRouting &&
     isDatabricksWorkspace() &&
     !callerKeyed &&
     recoverySessionId !== null &&
@@ -811,7 +814,7 @@ export async function authenticatedFetch(
   // the host registered under, so we can't know up front — try keyed, then fall
   // back). Only when WE stamped the key; a genuinely-offline runner returns
   // runner_unavailable and is not re-addressed here.
-  if (isDatabricksWorkspace() && stampedSliceKey && (await _isWrongReplica(res))) {
+  if (retryRouting && isDatabricksWorkspace() && stampedSliceKey && (await _isWrongReplica(res))) {
     // Fresh Headers for the retry — mutating the first request's `headers`
     // object in place would also clear the key on the already-sent request
     // (callers/tests hold it by reference).
@@ -831,6 +834,7 @@ export async function authenticatedFetch(
       markHostKeyless(derivedHostId);
     }
   } else if (
+    retryRouting &&
     derivedHostId === null &&
     !hostless &&
     !callerKeyed &&
@@ -874,6 +878,7 @@ export async function authenticatedFetch(
       }
     }
   } else if (
+    retryRouting &&
     isDatabricksWorkspace() &&
     derivedHostId &&
     unkeyed &&

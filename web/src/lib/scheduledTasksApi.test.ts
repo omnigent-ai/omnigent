@@ -523,9 +523,14 @@ describe("updateScheduledTask", () => {
     ["repeated keyless", [null, null], false, true],
     ["named then repeated keyless", ["owner-host", null, null], false, true],
     ["ordinary task", ["owner-host"], false, false],
+    ["explicit host uncertified", [undefined], false, false],
   ] as const)(
     "routes a manager reset with bounded retries (%s)",
-    async (_, refusals, succeeds, replaySafe) => {
+    async (scenario, refusals, succeeds, replaySafe) => {
+      if (scenario === "explicit host uncertified") {
+        // Real routing must not replay before the manager wrapper checks certification.
+        setOmnigentHostConfig({ fetcher: fetchMock, analytics });
+      }
       // Host demotion is a second routing transition; it must preserve the body and stop bound.
       for (const sliceKey of refusals) {
         fetchMock.mockResolvedValueOnce(
@@ -544,10 +549,18 @@ describe("updateScheduledTask", () => {
         );
       }
       fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
-      const resetting = updateScheduledTask("st_1", { sessionId: null });
+      const resetting = updateScheduledTask("st_1", {
+        sessionId: null,
+        ...(scenario === "explicit host uncertified" ? { hostId: "chosen-host" } : {}),
+      });
       if (!replaySafe) {
         await expect(resetting).rejects.toBeInstanceOf(ScheduledTaskApiError);
         expect(fetchMock).toHaveBeenCalledTimes(1);
+        if (scenario === "explicit host uncertified") {
+          expect(
+            new Headers(fetchMock.mock.calls[0][1].headers).get("x-databricks-omnigent-slice-key"),
+          ).toBe("chosen-host");
+        }
         return;
       }
       if (succeeds) await expect(resetting).resolves.toMatchObject({ id: "st_1" });

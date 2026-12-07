@@ -20,20 +20,22 @@ async function routingRefusal(
 
 /** Retry only an explicit refusal made before manager setup wrote anything. */
 export async function managerSetupFetch(path: string, init: RequestInit): Promise<Response> {
-  const response = await authenticatedFetch(path, init);
+  // Keep initial host affinity, but let this layer alone decide whether to replay.
+  const request = { ...init, retryRouting: false };
+  const response = await authenticatedFetch(path, request);
   const refusal = await routingRefusal(response, init.method === "PATCH");
   if (refusal === null) return response;
   init.signal?.throwIfAborted();
   const headers = new Headers(init.headers);
   // An explicit empty key prevents modal-host affinity from overriding a keyless retry.
   headers.set(SLICE_KEY_HEADER, refusal.slice_key ?? "");
-  let retried = await authenticatedFetch(path, { ...init, headers });
+  let retried = await authenticatedFetch(path, { ...request, headers });
   let repeated = await routingRefusal(retried, init.method === "PATCH");
   if (refusal.slice_key && repeated?.slice_key === null) {
     init.signal?.throwIfAborted();
     const keylessHeaders = new Headers(headers);
     keylessHeaders.set(SLICE_KEY_HEADER, "");
-    retried = await authenticatedFetch(path, { ...init, headers: keylessHeaders });
+    retried = await authenticatedFetch(path, { ...request, headers: keylessHeaders });
     repeated = await routingRefusal(retried, init.method === "PATCH");
   }
   if (repeated !== null) {

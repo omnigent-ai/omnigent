@@ -275,7 +275,7 @@ def manager_operation_expired(operation: Any, now: float) -> bool:
 
 @contextmanager
 def manager_operation(
-    store: SqlAlchemyBetaFactoryStore, project_id: str, binding_id: str
+    store: SqlAlchemyBetaFactoryStore, project_id: str, binding_id: str, *, deleting: bool = False
 ) -> Iterator[dict[str, Any]]:
     """Serialize manager changes across servers, recovering abandoned work after ten minutes."""
     started_at = int(store.now())
@@ -292,7 +292,8 @@ def manager_operation(
         and previous["started_at"] <= started_at - MANAGER_OPERATION_TIMEOUT_SECONDS
     ):
         raise OmnigentError("The Slack link is being changed; retry", code=ErrorCode.CONFLICT)
-    if not store.update_claim_metadata(
+    acquire = store.cleanup_claim_metadata if deleting else store.update_claim_metadata
+    if not acquire(
         project_id,
         BINDING_KIND,
         binding_id,
@@ -614,7 +615,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise OmnigentError(
                     "This project has no such Slack link", code=ErrorCode.NOT_FOUND
                 )
-            with manager_operation(store, caller.project.id, key) as payload:
+            with manager_operation(store, caller.project.id, key, deleting=True) as payload:
                 task_id = payload.get("manager_task_id")
                 tasks = request.app.state.factory.slack_manager_tasks()
                 if task_id and tasks is None:

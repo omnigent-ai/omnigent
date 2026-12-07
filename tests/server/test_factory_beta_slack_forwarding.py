@@ -865,12 +865,13 @@ async def test_an_existing_name_scoped_manager_keeps_forwarding(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "associated,shared,starting_state",
+    "associated,shared,starting_state,session_mode",
     [
-        (False, False, "paused"),
-        (False, False, "active"),
-        (True, False, "paused"),
-        (False, True, "paused"),
+        (False, False, "paused", "continue"),
+        (False, False, "active", "continue"),
+        (True, False, "paused", "continue"),
+        (False, True, "paused", "continue"),
+        (False, False, "active", None),
     ],
 )
 async def test_manual_manager_bootstraps_then_association_resumes_it(
@@ -878,6 +879,7 @@ async def test_manual_manager_bootstraps_then_association_resumes_it(
     associated: bool,
     shared: bool,
     starting_state: str,
+    session_mode: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.server.auth import UnifiedAuthProvider
@@ -927,7 +929,7 @@ async def test_manual_manager_bootstraps_then_association_resumes_it(
             "agent_id": original.agent_id,
             "rrule": "FREQ=HOURLY",
             "timezone": "UTC",
-            "session_mode": "continue",
+            **({"session_mode": session_mode} if session_mode else {}),
         },
     )
     assert response.status_code == 200, response.text
@@ -957,6 +959,15 @@ async def test_manual_manager_bootstraps_then_association_resumes_it(
     response = await env.client.post(f"/v1/scheduled-tasks/{task_id}/run")
     assert response.status_code == 202, response.text
     await _drain()
+    if session_mode is None:
+        # Default-new tasks never attach their first session, so cannot bootstrap safely.
+        await fire.build_on_fire(deps, launch_dispatch=launch)(0, task_id)
+        await _drain()
+        assert launches == []
+        assert env.tasks.get(task_id).session_id is None
+        assert env.tasks.get(task_id).state == "paused"
+        assert "continu" in env.tasks.list_runs(task_id)[0][0].error.lower()
+        return
     if shared:
         assert launches == []
         assert env.tasks.get(task_id).session_id is None
@@ -1083,6 +1094,7 @@ async def test_disabled_factory_skips_only_managers_and_can_be_reenabled(
         user_id=ALICE,
         agent_id=original.agent_id,
         prompt=original.prompt,
+        session_mode="continue",
         host_id="fire-host",
         workspace="/workspace",
     )
@@ -1191,6 +1203,7 @@ async def test_disabled_factory_skips_only_managers_and_can_be_reenabled(
                 user_id=ALICE,
                 agent_id=saved.agent_id,
                 prompt=saved.prompt if targeted else "Ordinary scheduled work",
+                session_mode="continue" if targeted else "new",
                 host_id="fire-host",
                 workspace="/workspace",
             )
