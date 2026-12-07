@@ -292,19 +292,30 @@ export interface TicketSession {
 }
 
 /**
- * One linked pull request's GitHub state as the viewer saw it: read when the ticket opens (reusing
+ * One linked pull request's state as the viewer saw it: read when the ticket opens (reusing
  * one from the last minute), when its page's links change, and when a chat over it closes. The
  * server may answer with its own read from the last minute, or five without a GitHub account.
  */
 export interface TicketPullRequestStatus {
   url: string;
+  availability?: "available";
   state: "OPEN" | "CLOSED" | "MERGED";
   is_draft: boolean;
   merge_state_status: string | null;
   /** False when GitHub wouldn't show the head commit's checks. */
   checks_supported?: boolean;
   checks: { failing: number; pending: number; total: number; partial?: boolean };
+  /** Public GitLab head pipeline; null means no pipeline summary was available. */
+  pipeline?: { status: string } | null;
 }
+
+export type TicketPullRequestRead =
+  | TicketPullRequestStatus
+  | {
+      url: string;
+      availability: "unavailable";
+      reason: "unsupported_host" | "inaccessible" | "rate_limited" | "timeout" | "provider_error";
+    };
 
 export interface TicketReadState {
   ticket_id: string;
@@ -726,7 +737,7 @@ export function getTicketPullRequestStatuses(
   projectId: string,
   ticketId: string,
   after: string | null = null,
-): Promise<{ data: TicketPullRequestStatus[] }> {
+): Promise<{ data: TicketPullRequestRead[] }> {
   return request(ticketPath(projectId, ticketId, `/pull-requests/status${query({ after })}`));
 }
 
