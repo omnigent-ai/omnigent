@@ -908,13 +908,14 @@ def register_resource_routes(
         :returns: ``{"max_bytes"}``, or a refusal code such as ``sandbox_unsupported``.
         """
         from omnigent.terminals.file_names import TERMINAL_FILE_MAX_BYTES
-        from omnigent.terminals.file_staging import StagingRefused
+        from omnigent.terminals.file_staging import StagingRefused, check_staging_anchor
 
         instance = _terminal_for_files(session_id, terminal_id)
         if instance is None:
             return _terminal_files_refused(404, "not_found")
         try:
-            instance.staging_area()
+            # The anchor too, so an unusable one is refused before the file is sent.
+            check_staging_anchor(instance.staging_area())
         except StagingRefused as refused:
             return _terminal_files_refused(409, refused.code)
         return JSONResponse(status_code=200, content={"max_bytes": TERMINAL_FILE_MAX_BYTES})

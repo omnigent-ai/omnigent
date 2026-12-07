@@ -62,6 +62,17 @@ def staging_supported() -> bool:
     return sys.platform != "win32" and all(hasattr(os, name) for name in _POSIX_PRIMITIVES)
 
 
+def check_staging_anchor(area: StagingArea) -> None:
+    """Refuse now, before any body is sent, if *area*'s anchor is one staging would refuse.
+
+    :raises StagingRefused: ``unsupported_platform``, or ``unsafe_anchor`` for a missing,
+        linked, foreign or shared-writable anchor. Staging checks it again on every write.
+    """
+    if not staging_supported():
+        raise StagingRefused("unsupported_platform")
+    os.close(_open_anchor(area.anchor))
+
+
 def _checkpoint(step: str) -> None:
     """A no-op between staging steps; tests replace it to race the filesystem."""
 

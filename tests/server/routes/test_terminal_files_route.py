@@ -488,6 +488,23 @@ async def test_a_runner_that_cant_take_files_is_refused_before_the_body(
     assert resp.status_code == (502 if code == "failed" else status)
 
 
+@pytest.mark.asyncio
+async def test_a_data_dir_staging_would_refuse_is_refused_at_the_probe(
+    runner: list[httpx.Request], data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = data_dir.parent / "linked-data"
+    link.symlink_to(data_dir)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(link))
+
+    resp = await _post(_app(), _never_read(), headers={**_headers(), "Content-Length": "3"})
+
+    # Refused before the body, as the write would be; nothing is staged.
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "unsafe_anchor"
+    assert [request.method for request in runner] == ["GET"]
+    assert not (data_dir / STAGING_DIRNAME).exists()
+
+
 # --- One frame on the real tunnel ---
 
 

@@ -19,6 +19,7 @@ from omnigent.terminals.file_staging import (
     StagingArea,
     StagingRefused,
     TerminalFileStaging,
+    check_staging_anchor,
     staging_area_for,
 )
 
@@ -232,6 +233,23 @@ def test_refuses_an_anchor_owned_by_someone_else(
     with pytest.raises(StagingRefused) as refused:
         _staging().stage(_area(anchor), "a.png", b"x")
 
+    assert refused.value.code == "unsafe_anchor"
+
+
+def test_the_anchor_check_refuses_what_staging_would_and_creates_nothing(
+    tmp_path: Path, anchor: Path, outside: Path
+) -> None:
+    link = tmp_path / "link"
+    link.symlink_to(outside)
+
+    check_staging_anchor(_area(anchor))
+    assert _files_below(anchor) == []
+    with pytest.raises(StagingRefused) as refused:
+        check_staging_anchor(_area(link))
+    assert refused.value.code == "unsafe_anchor"
+    anchor.chmod(0o777)
+    with pytest.raises(StagingRefused) as refused:
+        check_staging_anchor(_area(anchor))
     assert refused.value.code == "unsafe_anchor"
 
 
