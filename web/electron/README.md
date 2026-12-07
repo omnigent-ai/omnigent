@@ -128,6 +128,17 @@ Open another view with **Server → New Window** (`Cmd/Ctrl+N`). It clones the
 focused window's current URL onto a new window against the same server, so two
 conversations can be watched at once.
 
+## Try the native browser on macOS
+
+On macOS 26 or later with Xcode 27, Node.js development headers, CMake and mise installed, run these commands from the repository root:
+
+```sh
+bash web/electron/native/owl/build.sh
+pnpm --dir web/electron dev --owl-browser
+```
+
+The development shell opens an AppKit browser window backed by the SDK's CEF host. Enter an HTTPS address or use **File → Open Current Page in Native Browser** from a user-owned browser pane. Each preview window has its own ephemeral profile. Closing the window shuts down its host. Conversation tabs and agent browsing continue to use Electron. The preview is available only in an unpackaged Mac build.
+
 ## Databricks sign-in and embedded-auth rollback
 
 HTTPS Databricks workspace and account URLs use **system-browser OAuth** by
