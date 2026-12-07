@@ -62,7 +62,12 @@ async def board(server: Any, db_uri: str) -> Any:
         return response.json() if response.content else None
 
     return SimpleNamespace(
-        request=request, client=client, factory=app.state.factory, project=project, path=path
+        request=request,
+        client=client,
+        app=app,
+        factory=app.state.factory,
+        project=project,
+        path=path,
     )
 
 
@@ -666,3 +671,239 @@ async def test_cleanup_request_stops_at_its_batch_cap(
     assert progress == {"deleted": 0, "removed_rows": count, "remaining": 1}
     assert store.get_ticket(board.project, filed["id"]) is not None
     assert (await board.request("POST", ":delete-all"))["remaining"] == 0
+
+
+async def test_list_card_status_preserves_session_privacy(board: Any, db_uri: str) -> None:
+    """Guards bounded session disclosure through the real list route and current grants."""
+    from omnigent.db.utils import now_epoch
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests.server.test_project_access_provider import _seed_session
+
+    sessions = SqlAlchemyConversationStore(db_uri)
+    now = now_epoch()
+    filed = await board.request("POST", title="Live work")
+    session_id = _seed_session(db_uri, ALICE)
+    sessions.set_conversation_project(session_id, board.project)
+    sessions.set_runner_id(session_id, "card-status-runner")
+    sessions.touch_runner_liveness(["card-status-runner"], now)
+    sessions.set_session_live_status(session_id, "running")
+    await board.request("PUT", f"/{filed['id']}/sessions/{session_id}")
+    listed = (await board.request("GET"))["data"][0]
+    assert listed["card_status"]["worker"]["running"] is True
+    assert listed["card_status"]["worker"]["last_activity_at"] is not None
+    assert "stalled" not in listed["card_status"]["worker"]
+
+    # Linking an inaccessible session cannot reveal even its recorded update time.
+    hidden = _seed_session(db_uri, BOB)
+    sessions.set_conversation_project(hidden, board.project)
+    sessions.set_runner_id(hidden, "hidden-runner")
+    sessions.touch_runner_liveness(["hidden-runner"], now)
+    sessions.set_session_live_status(hidden, "running")
+    private = await board.request("POST", title="Private work")
+    await board.request("PUT", f"/{private['id']}/sessions/{hidden}")
+    # Sharing-mode OFF prevents project membership from granting session access.
+    # The project owner can still read the board through ownership.
+    from omnigent.server.auth import SharingMode
+
+    board.app.state.factory_sharing_mode = lambda: SharingMode.OFF
+    rows = {row["id"]: row for row in (await board.request("GET"))["data"]}
+    assert rows[private["id"]]["card_status"]["worker"] == {
+        "running": None,
+        "last_activity_at": None,
+    }
+    assert rows[filed["id"]]["card_status"]["worker"]["running"] is True
+
+    # Overflow is unknown even when the sampled sessions have readable activity.
+    for _ in range(2):
+        extra = _seed_session(db_uri, ALICE)
+        sessions.set_conversation_project(extra, board.project)
+        await board.request("PUT", f"/{filed['id']}/sessions/{extra}")
+    rows = {row["id"]: row for row in (await board.request("GET"))["data"]}
+    assert rows[filed["id"]]["card_status"]["worker"] == {
+        "running": None,
+        "last_activity_at": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("reason", "waiting", "kind"),
+    [
+        (None, None, None),
+        ("question", "2030-01-01T10:00Z Later", "person"),
+        ("product-ok", None, "sign_off"),
+        ("risk-ok", None, "sign_off"),
+        ("owner-ok", None, "sign_off"),
+        ("new-reason", None, "unknown"),
+        (None, "2030-01-01T10:00Z Later", "until"),
+        (None, "2020-01-01T10:00Z Past", "until"),
+        (None, "invalid time", "unknown"),
+    ],
+)
+async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, kind: Any) -> None:
+    """Guards persisted ask routing and precedence across the public list/detail boundary."""
+    from omnigent.factory.ticket_store import EventActor
+
+    labels = [{"key": "needs-human"}] if reason else []
+    if waiting is not None:
+        labels.append({"key": "waiting", "value": waiting})
+    events = [("ask", {"reason": reason, "responders": [BOB], "question": "Please answer"})]
+    ticket = board.factory.tickets.create_ticket(
+        board.project,
+        title="Waiting work",
+        description="",
+        stage_id="in_progress",
+        actor=EventActor(user_id=ALICE),
+        labels=labels,
+        events=events if reason else (),
+    )
+    listed = (await board.request("GET"))["data"][0]
+    detail = await board.request("GET", f"/{ticket.id}")
+    assert listed["ask"] == detail["ask"]
+    status = listed["card_status"]
+    assert status["worker"] == {"running": False, "last_activity_at": None}
+    if kind is None:
+        assert status["wait"] is None
+    else:
+        assert status["wait"]["kind"] == kind
+        assert status["wait"]["raised_at"] == (listed["ask"]["raised_at"] if reason else None)
+        assert status["wait"]["responders"] == ([BOB] if reason else [])
+    if reason:
+        await board.request("PATCH", f"/{ticket.id}", remove_labels=["needs-human"])
+        answered = (await board.request("GET"))["data"][0]
+        assert answered["ask"] is None
+        assert answered["card_status"]["wait"] is None or waiting is not None
+
+
+@pytest.mark.parametrize("count", [1, 100])
+@pytest.mark.parametrize("access_mode", ["direct", "project", "restricted"])
+async def test_list_card_query_budget_is_constant(
+    board: Any, db_uri: str, count: int, access_mode: str
+) -> None:
+    """Guards the cold permission and page-size query budget on the actual list route."""
+    from omnigent.db.utils import now_epoch
+    from omnigent.factory.ticket_store import EventActor
+    from omnigent.server.auth import LEVEL_OWNER, SharingMode
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests._helpers.statements import recorded_statements
+    from tests.server.test_project_access_provider import AGENT_ID, _seed_session
+
+    _seed_session(db_uri, ALICE)
+    _share(db_uri, board.project, LEVEL_READ)
+    user = AS_ALICE if access_mode == "direct" else AS_BOB
+    if access_mode == "restricted":
+        board.app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
+    with recorded_statements(db_uri) as baseline:
+        await board.request("GET", "?limit=100", user=user)
+    sessions = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for _ in range(count):
+        ticket = board.factory.tickets.create_ticket(
+            board.project,
+            title="Budgeted card",
+            description="",
+            stage_id="in_progress",
+            actor=EventActor(user_id=ALICE),
+            labels=[{"key": "needs-human"}],
+            events=[("ask", {"reason": "question", "responders": [BOB]})],
+        )
+        for _ in range(2):
+            session = sessions.create_conversation(
+                agent_id=AGENT_ID,
+                project_id=board.project,
+                runner_id="budget-runner",
+                workspace="/workspace/project",
+            )
+            permissions.grant(ALICE, session.id, LEVEL_OWNER)
+            sessions.set_session_live_status(session.id, "idle")
+            board.factory.tickets.link_session(board.project, ticket.id, session.id)
+    sessions.touch_runner_liveness(["budget-runner"], now_epoch())
+    with recorded_statements(db_uri) as observed:
+        listed = await board.request("GET", "?limit=100", user=user)
+
+    def selects(statements: list[str]) -> list[str]:
+        return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+
+    extra = len(selects(observed)) - len(selects(baseline))
+    assert extra == {"direct": 8, "project": 12, "restricted": 15}[access_mode], selects(observed)
+    assert len(selects(observed)) == {"direct": 12, "project": 18, "restricted": 21}[access_mode]
+    assert len(listed["data"]) == count
+    assert all(row["card_status"]["worker"]["running"] is False for row in listed["data"])
+    assert all(row["ask"]["responders"] == [BOB] for row in listed["data"])
+
+
+async def test_list_card_session_facts_follow_live_read_access(board: Any, db_uri: str) -> None:
+    """Guards activity disclosure as grants, sharing restrictions and session scope change."""
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.db.utils import get_or_create_engine, now_epoch
+    from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC, SharingMode
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.server.test_project_access_provider import AGENT_ID, _seed_session
+
+    _seed_session(db_uri, ALICE)
+    _share(db_uri, board.project, LEVEL_READ)
+    sessions = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    ticket = await board.request("POST", title="Recorded session activity")
+    session = sessions.create_conversation(
+        agent_id=AGENT_ID,
+        project_id=board.project,
+        runner_id="facts-runner",
+        workspace="/",
+    )
+    permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    await board.request("PUT", f"/{ticket['id']}/sessions/{session.id}")
+    now = now_epoch()
+    # Old updates can coexist with running; heartbeat and turn status are separate facts.
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversation)
+            .where(SqlConversation.workspace_id == 0, SqlConversation.id == session.id)
+            .values(updated_at=now - 3600)
+        )
+    for status, age, expected in (
+        ("running", 0, True),
+        ("idle", 0, False),
+        ("waiting", 0, False),
+        ("running", 91, None),
+    ):
+        sessions.set_session_live_status(session.id, status)
+        sessions.touch_runner_liveness(["facts-runner"], now - age)
+        row = (await board.request("GET", user=AS_BOB))["data"][0]
+        assert row["card_status"]["worker"] == {
+            "running": expected,
+            "last_activity_at": now - 3600,
+        }
+        assert row["card_status"]["observed_at"] >= now
+    sessions.touch_runner_liveness(["facts-runner"], now_epoch())
+    unknown = {"running": None, "last_activity_at": None}
+
+    # A shared board can remain readable while restricted project sharing hides a session.
+    board.app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
+    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["worker"] == unknown
+    cannot_open = await board.client.get(f"/v1/sessions/{session.id}", headers=AS_BOB)
+    assert cannot_open.status_code in (403, 404)
+    permissions.grant(BOB, session.id, LEVEL_READ)
+    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["worker"][
+        "running"
+    ] is True
+    permissions.revoke(BOB, session.id)
+    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["worker"] == unknown
+    permissions.grant(RESERVED_USER_PUBLIC, session.id, LEVEL_READ)
+    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["worker"][
+        "running"
+    ] is True
+    permissions.revoke(RESERVED_USER_PUBLIC, session.id)
+    board.app.state.factory_sharing_mode = lambda: SharingMode.ON
+
+    # Cross-project and sub-agent links are deliberately outside this bounded projection.
+    sessions.set_conversation_project(session.id, None)
+    assert (await board.request("GET"))["data"][0]["card_status"]["worker"] == unknown
+    sessions.set_conversation_project(session.id, board.project)
+    child = sessions.create_conversation(
+        agent_id=AGENT_ID, parent_conversation_id=session.id, project_id=board.project
+    )
+    await board.request("DELETE", f"/{ticket['id']}/sessions/{session.id}")
+    await board.request("PUT", f"/{ticket['id']}/sessions/{child.id}")
+    assert (await board.request("GET"))["data"][0]["card_status"]["worker"] == unknown
