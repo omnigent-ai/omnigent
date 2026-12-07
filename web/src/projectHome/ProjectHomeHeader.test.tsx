@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -320,6 +320,36 @@ describe("ProjectHomeTitle", () => {
 });
 
 describe("ProjectBoardSearch", () => {
+  it("keeps Factory search text through phone dismissal, reopening and desktop resize", async () => {
+    mocks.isMobile = true;
+    const search = (projectId: string) => (
+      <ProjectBoardSearch label="Search tickets" factory mobileProjectId={projectId} />
+    );
+    const view = render(search("first-project"));
+    const trigger = screen.getByRole("button", { name: "Search tickets" });
+    fireEvent.click(trigger);
+    const input = await screen.findByRole("searchbox", { name: "Search tickets" });
+    fireEvent.change(input, { target: { value: "return path" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("searchbox")).toBeNull());
+    expect(trigger).toHaveFocus();
+    fireEvent.click(trigger);
+    expect(await screen.findByRole("searchbox")).toHaveValue("return path");
+    mocks.isMobile = false;
+    view.rerender(search("first-project"));
+    expect(screen.getByRole("searchbox")).toHaveValue("return path");
+    mocks.isMobile = true;
+    view.rerender(search("first-project"));
+    fireEvent.click(screen.getByRole("button", { name: "Search tickets" }));
+    await screen.findByRole("searchbox");
+    view.rerender(search("another-project"));
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(screen.getByRole("button", { name: "Search tickets" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  });
+
   it("shares its text with the board, clears it, and is left off phones", () => {
     const { unmount } = render(<ProjectBoardSearch />);
     fireEvent.change(screen.getByRole("searchbox", { name: "Filter sessions" }), {
