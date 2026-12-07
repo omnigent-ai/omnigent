@@ -403,6 +403,7 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
     cancelled: bool,
 ) -> None:
     import asyncio
+    from types import SimpleNamespace
 
     from omnigent.entities.conversation import ErrorData
     from omnigent.server import startup_inputs
@@ -424,6 +425,7 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
             await fire_expiry.wait()
 
     monkeypatch.setattr(startup_inputs, "asyncio", ReceiptClock())
+    monkeypatch.setattr(startup_inputs, "time", SimpleNamespace(time=lambda: 1000.0))
     logger = logging.getLogger("owned-expiry-sse")
     monkeypatch.setattr(logger, "level", logging.INFO)
     monkeypatch.setattr(logger, "propagate", False)
