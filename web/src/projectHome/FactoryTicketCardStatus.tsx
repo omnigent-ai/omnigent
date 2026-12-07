@@ -23,7 +23,7 @@ const CardStatusContext = createContext({
 const CardStatusClock = createContext(0);
 export const useCardStatus = () => useContext(CardStatusContext);
 
-/** One board clock drives relative ages and refreshes the existing active board queries. */
+/** One clock ages status and refreshes active board queries, excluding status-free search. */
 export function CardStatusProvider({
   projectId,
   enabled,

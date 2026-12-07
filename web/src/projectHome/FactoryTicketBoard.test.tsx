@@ -7407,7 +7407,8 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   fireEvent.click(screen.getByRole("button", { name: "Load more" }));
   await waitFor(() => expect(releasePage).toBeDefined());
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(31_000);
+    vi.advanceTimersByTime(31_000);
+    await vi.advanceTimersByTimeAsync(10);
   });
   await act(async () => {
     releasePage!();
@@ -7417,7 +7418,8 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
   fireEvent(document, new Event("visibilitychange"));
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(31_000);
+    vi.advanceTimersByTime(31_000);
+    await vi.advanceTimersByTimeAsync(10);
   });
   expect(lists()).toBe(initial);
   visibility.mockReturnValue("visible");
@@ -7439,11 +7441,13 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   const beforeBatch = perList();
   expect(Object.keys(beforeBatch).length).toBeGreaterThan(1);
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(29_000);
+    vi.advanceTimersByTime(29_000);
   });
   expect(perList()).toEqual(beforeBatch);
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(1000);
+    // Visibility can resume between ticks; allow the clock's one-second granularity.
+    vi.advanceTimersByTime(2000);
+    await vi.advanceTimersByTimeAsync(10);
   });
   await waitFor(() =>
     expect(perList()).toEqual(
@@ -7453,7 +7457,8 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   fireEvent.click(screen.getByRole("link", { name: "Summary" }));
   const beforeCovered = lists();
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(31_000);
+    vi.advanceTimersByTime(31_000);
+    await vi.advanceTimersByTimeAsync(10);
   });
   expect(lists()).toBe(beforeCovered);
   fireEvent.click(screen.getByRole("link", { name: "Board" }));
@@ -7465,8 +7470,14 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   await screen.findByRole("complementary", { name: "Files" });
   expect(screen.getByText("Running", { exact: true })).toBeVisible();
   const beforeFiles = perList();
+  // Observe successful reads between batches, without rendering every simulated second.
   await act(async () => {
-    vi.advanceTimersByTime(61_000);
+    vi.advanceTimersByTime(31_000);
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  await act(async () => {
+    vi.advanceTimersByTime(31_000);
+    await vi.advanceTimersByTimeAsync(10);
   });
   for (const [path, count] of Object.entries(beforeFiles)) {
     expect(perList()[path]).toBeGreaterThan(count);
@@ -7499,7 +7510,8 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   const searches = () => recorded.filter(({ path }) => path.includes("/tickets/search?")).length;
   const beforeSearchTick = searches();
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(31_000);
+    vi.advanceTimersByTime(31_000);
+    await vi.advanceTimersByTimeAsync(10);
   });
   expect(searches()).toBe(beforeSearchTick);
   cleanup();
@@ -7546,7 +7558,8 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
     expect(screen.queryByTestId("factory-card-status")).toBeNull();
     const before = factoryRequests(gated).length;
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(31_000);
+      vi.advanceTimersByTime(31_000);
+      await vi.advanceTimersByTimeAsync(10);
     });
     expect(factoryRequests(gated)).toHaveLength(before);
     cleanup();

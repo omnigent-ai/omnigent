@@ -182,7 +182,6 @@ def enrich_ticket_page(
         return page
     now = now_epoch()
     ticket_ids = [row["id"] for row in rows]
-    # Ask failures retain sanitized route errors; only agent hydration is best effort.
     asks = factory.tickets.card_asks(
         caller.project.id, [row["id"] for row in rows if needs_human(row["labels"]) is not None]
     )

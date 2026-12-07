@@ -920,7 +920,6 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
     assert status["agents_total_capped"] is False
     until = {
         "2030-01-01T10:00Z Later": 1893492000,
-        "2020-01-01T10:00Z Past": 1577872800,
     }.get(waiting)
     if kind == "until":
         assert status["wait"]["until"] == until
@@ -1064,6 +1063,17 @@ async def test_list_card_session_facts_follow_live_read_access(
             .where(SqlConversation.workspace_id == 0, SqlConversation.id == session.id)
             .values(updated_at=now - 3600)
         )
+    # Keep hydration checks here; pure state rows cannot catch an omitted label projection.
+    for pending, error, expected in ((0, "error", "error"), (1, "", "waiting for approval")):
+        sessions.set_pending_elicitation_count(session.id, pending)
+        sessions.set_labels(
+            session.id, {"omnigent.latest_activity_error": error}, updated_at=now - 3600
+        )
+        sessions.set_session_live_status(session.id, "idle")
+        sessions.touch_runner_liveness(["facts-runner"], now)
+        listed = (await board.request("GET", user=AS_BOB))["data"][0]
+        assert listed["card_status"]["agents"][0]["state"] == expected
+    sessions.set_pending_elicitation_count(session.id, 0)
     sessions.set_session_live_status(session.id, "running")
     sessions.set_labels(session.id, {"omnigent.latest_activity_error": ""}, updated_at=now - 3600)
     sessions.touch_runner_liveness(["facts-runner"], now_epoch())
