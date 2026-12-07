@@ -953,6 +953,13 @@ def _error_audit_extra(
     )
 
 
+def _internal_error_message(exc: BaseException) -> str:
+    """Return the 500 message, with a retry hint for a temporary database error."""
+    if is_transient_database_error(exc):
+        return "A temporary database error occurred. Please try again in a moment."
+    return "An internal error occurred."
+
+
 def _wrong_replica_error_body(request: Request, exc: WrongReplicaError) -> dict[str, Any]:
     """Name the slice key that reaches the replica holding the host's tunnel.
 
@@ -3992,7 +3999,7 @@ def create_app(
             content={
                 "error": {
                     "code": ErrorCode.INTERNAL_ERROR,
-                    "message": "An internal error occurred.",
+                    "message": _internal_error_message(exc),
                 },
             },
         )
@@ -4082,15 +4089,15 @@ def create_app(
             ),
         )
         request_id = getattr(request.state, "audit_request_id", None)
-        message = (
-            "A temporary database error occurred. Please try again in a moment."
-            if is_transient_database_error(exc)
-            else "An internal error occurred."
-        )
         return JSONResponse(
             status_code=500,
             headers={"X-Request-Id": request_id} if isinstance(request_id, str) else None,
-            content={"error": {"code": ErrorCode.INTERNAL_ERROR, "message": message}},
+            content={
+                "error": {
+                    "code": ErrorCode.INTERNAL_ERROR,
+                    "message": _internal_error_message(exc),
+                },
+            },
         )
 
     def _host_is_online(host_id: str) -> bool:

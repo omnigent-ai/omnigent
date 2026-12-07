@@ -20,6 +20,8 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request
 from PIL import Image
+from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from omnigent.native.native_coding_agents import (
     ANTIGRAVITY_NATIVE_AGENT_NAME,
@@ -2689,42 +2691,68 @@ async def test_peer_cancelled_rpc_is_booked_upstream_while_real_faults_stay_unha
     assert unhandled.getMessage().startswith("Unhandled exception:")
 
 
-@pytest.mark.asyncio
-async def test_unhandled_database_outage_tells_the_user_to_retry(app: FastAPI) -> None:
-    """
-    An exhausted or unreachable database answers a retry hint; other faults stay generic.
+_TEMPORARY_DATABASE_MESSAGE = "A temporary database error occurred. Please try again in a moment."
 
-    :param app: The real application, for its registered handlers.
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (
+            OperationalError("SELECT 1", {}, Exception(1040, "Too many connections")),
+            _TEMPORARY_DATABASE_MESSAGE,
+        ),
+        (
+            DBAPIError("SELECT 1", {}, Exception("lost"), connection_invalidated=True),
+            _TEMPORARY_DATABASE_MESSAGE,
+        ),
+        (
+            PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached"),
+            _TEMPORARY_DATABASE_MESSAGE,
+        ),
+        (
+            OperationalError("SELECT 1", {}, Exception(1045, "Access denied")),
+            "An internal error occurred.",
+        ),
+        (RuntimeError("boom"), "An internal error occurred."),
+    ],
+    ids=[
+        "connection-limit",
+        "invalidated-connection",
+        "pool-timeout",
+        "access-denied",
+        "non-database",
+    ],
+)
+async def test_database_outage_response_tells_the_user_to_retry(
+    app: FastAPI, failure: Exception, message: str
+) -> None:
+    """
+    A route that hits a temporary database outage answers a retry hint; other faults stay generic.
+
+    :param app: The real application, for its registered handlers and middleware.
+    :param failure: The exception the route raises.
+    :param message: The expected public error message.
     :returns: None.
     """
-    import json
 
-    from sqlalchemy.exc import OperationalError
+    @app.get("/v1/sessions/{session_id}/_database_failure")
+    async def database_failure(session_id: str) -> None:
+        raise failure
 
-    handler = app.exception_handlers[Exception]
-    request = Request(
-        {
-            "type": "http",
-            "method": "POST",
-            "path": "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/events",
-            "raw_path": b"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/events",
-            "query_string": b"",
-            "headers": [],
-        }
-    )
+    # The fixture may mount the SPA at /; keep the fault route before it.
+    app.router.routes.insert(0, app.router.routes.pop())
 
-    outage = await handler(
-        request, OperationalError("SELECT 1", {}, Exception(1040, "Too many connections"))
-    )
-    fault = await handler(request, RuntimeError("boom"))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+    ) as client:
+        response = await client.get(
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/_database_failure"
+        )
 
-    assert outage.status_code == 500
-    assert json.loads(outage.body)["error"] == {
-        "code": "internal_error",
-        "message": "A temporary database error occurred. Please try again in a moment.",
-    }
-    assert fault.status_code == 500
-    assert json.loads(fault.body)["error"]["message"] == "An internal error occurred."
+    assert response.status_code == 500
+    assert response.json()["error"] == {"code": "internal_error", "message": message}
 
 
 async def test_missing_conversation_is_a_404_not_an_unhandled_error(
