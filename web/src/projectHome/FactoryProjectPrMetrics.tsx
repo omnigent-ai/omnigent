@@ -98,15 +98,16 @@ export function FactoryProjectPrMetrics({
     merged.error.status === 400 &&
     merged.error.code === "invalid_input";
   const consistent = !cursorRefused && sameSnapshot(pages);
-  const notBuilt =
+  const readConflict =
     !merged.isFetchNextPageError &&
     merged.error instanceof ApiError &&
     merged.error.status === 409 &&
     merged.error.code === "conflict";
-  const building = build?.building === true || pages[0]?.refresh?.building === true;
+  const marker = pages[0]?.refresh;
+  const building = marker ? marker.building === true : build?.building === true;
   // Never expose a mixed snapshot's rows or its continuation cursor.
   const prs =
-    consistent && !notBuilt
+    consistent && !readConflict
       ? [
           ...new Map(pages.flatMap((page) => page.items).map((pr) => [pr.url, pr])).values(),
         ].flatMap((pr) => {
@@ -127,8 +128,13 @@ export function FactoryProjectPrMetrics({
   function renderPrList() {
     if (rebuild.isPending) return <p role="status">Rebuilding the recorded PR list…</p>;
     if (merged.isPending) return <p role="status">Loading recorded PRs…</p>;
-    if (notBuilt) {
-      return <p role="status">No PR list has been calculated yet. An Editor can rebuild it.</p>;
+    if (readConflict) {
+      return (
+        <p role="status">
+          The PR list is temporarily unavailable or has not been calculated. Retry the read; an
+          Editor can rebuild it if needed.
+        </p>
+      );
     }
     if (!consistent && pages.length > 0) {
       return (
@@ -232,7 +238,7 @@ export function FactoryProjectPrMetrics({
               are from the previous snapshot.
             </p>
           )}
-          {merged.isError && !cursorRefused && !notBuilt && (
+          {merged.isError && !cursorRefused && (
             <div role="alert" className="text-sm">
               Could not update the PR list. Any entries below are from the previous successful read.
               <Button

@@ -305,12 +305,18 @@ it.each([
 
 it("retains a successful list on a transient failure and reloads explicitly", async () => {
   let failed = true;
+  let failContinuation = true;
   let attempts = 0;
-  const { client } = setup(
+  const { client, requested } = setup(
     (url) => {
       if (url.pathname !== PR) return emptyStats;
       attempts += 1;
-      return failed ? [503, { error: { message: "Retry later" } }] : [200, page([SECOND])];
+      if (failed || (url.searchParams.has("after") && failContinuation))
+        return [503, { error: { message: "Retry later" } }];
+      return [
+        200,
+        url.searchParams.has("after") ? page([FIRST]) : page([SECOND], "A", "next+page"),
+      ];
     },
     LEVEL_READ,
     true,
@@ -333,6 +339,71 @@ it("retains a successful list on a transient failure and reloads explicitly", as
   fireEvent.click(screen.getByRole("button", { name: "Retry PR list" }));
   expect(await screen.findByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
   expect(screen.queryByRole("link", { name: /example\/repo #7/ })).toBeNull();
+  const readsBeforeContinuation = requested.length;
+  fireEvent.click(screen.getByRole("button", { name: "Load more PRs" }));
+  expect(await screen.findByText(/Could not update the PR list/)).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
+  failContinuation = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry PR list" }));
+  expect(await screen.findByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
+  expect(screen.queryByText(/Could not update the PR list/)).toBeNull();
+  expect(requested.slice(readsBeforeContinuation)).toEqual([
+    { path: `${PR}?after=next%2Bpage&limit=50`, method: "GET" },
+    { path: `${PR}?after=next%2Bpage&limit=50`, method: "GET" },
+  ]);
+});
+
+it("lets a Viewer retry a first-page cursor capacity conflict without rebuilding", async () => {
+  let full = true;
+  const { requested } = setup((url) => {
+    if (url.pathname !== PR) return emptyStats;
+    return full
+      ? [409, { error: { code: "conflict", message: "Cursor capacity reached" } }]
+      : [200, page([FIRST], "A", "available-cursor")];
+  });
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  expect(
+    await screen.findByText(/temporarily unavailable or has not been calculated/),
+  ).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Rebuild PR list" })).toBeNull();
+  full = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry PR list" }));
+  expect(await screen.findByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Load more PRs" })).toBeInTheDocument();
+  expect(requested.filter(({ path }) => path.startsWith(PR))).toEqual([
+    { path: `${PR}?limit=50`, method: "GET" },
+    { path: `${PR}?limit=50`, method: "GET" },
+  ]);
+});
+
+it("uses the reloaded marker when another Editor finishes a local rebuild", async () => {
+  let started = false;
+  let finishedElsewhere = false;
+  const { requested } = setup((url, method) => {
+    if (url.pathname === `${PR}/refresh` && method === "POST") {
+      started = true;
+      return [200, { complete: false, building: true, progress: null }];
+    }
+    if (url.pathname !== PR) return emptyStats;
+    const result = finishedElsewhere ? page([SECOND], "B") : page([FIRST]);
+    return [
+      200,
+      { ...result, refresh: { ...result.refresh!, building: started && !finishedElsewhere } },
+    ];
+  }, LEVEL_EDIT);
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await screen.findByRole("link", { name: /example\/repo #7/ });
+  fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
+  expect(await screen.findByText(/Rebuild unfinished/)).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Reload PR list" })).toBeEnabled());
+  finishedElsewhere = true;
+  fireEvent.click(screen.getByRole("button", { name: "Reload PR list" }));
+  expect(await screen.findByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
+  expect(screen.queryByText(/Rebuild unfinished/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Continue rebuild" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Rebuild PR list" })).toBeEnabled();
+  expect(requested.filter(({ method }) => method === "POST")).toHaveLength(1);
 });
 
 it.each([false, true])(
@@ -366,8 +437,10 @@ it.each([false, true])(
     }, LEVEL_EDIT);
     fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
     if (firstBuild) {
-      expect(await screen.findByText(/No PR list has been calculated yet/)).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "Retry PR list" })).toBeNull();
+      expect(
+        await screen.findByText(/temporarily unavailable or has not been calculated/),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Retry PR list" })).toBeEnabled();
     } else {
       await screen.findByRole("link", { name: /example\/repo #7/ });
     }
