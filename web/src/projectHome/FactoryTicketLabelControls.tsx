@@ -182,14 +182,13 @@ function CompactLabel({
           </span>
         </TooltipTrigger>
         <TooltipContent
-          className="max-w-72 break-words"
+          className="max-w-72 whitespace-pre-wrap wrap-anywhere"
           onPointerDown={(event) => event.stopPropagation()}
           onMouseDown={(event) => event.stopPropagation()}
           onTouchStart={(event) => event.stopPropagation()}
           onClick={(event) => event.stopPropagation()}
         >
-          <LabelChip label={label} ask={ask} viewerId={viewerId} />
-          {label.key === NEEDS_HUMAN_LABEL && label.value && <span>{label.value}</span>}
+          {text}
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>
