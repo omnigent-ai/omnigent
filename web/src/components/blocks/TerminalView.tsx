@@ -832,12 +832,14 @@ export function TerminalView({
     localPathsAvailable,
     dropTarget: fileDropTarget,
   });
+  const sessionIsHere = hostIsThisMachine(
+    getSessionHost(sessionId) ?? null,
+    desktopHostIdRead ? desktopHostId : undefined,
+  );
   const dropLabel = terminalDropLabel(
-    // Until the shell says whether it types paths, a drop is refused.
-    readOnly || localPathsAvailable === null,
-    localPathsAvailable === true &&
-      desktopHostId !== null &&
-      getSessionHost(sessionId) === desktopHostId,
+    // Until the shell says whether it types paths, and if so which host is here, a drop is refused.
+    readOnly || localPathsAvailable === null || (localPathsAvailable && sessionIsHere === null),
+    localPathsAvailable === true && sessionIsHere === true,
   );
 
   // An early attach can be refused before its shell exists (4404 before

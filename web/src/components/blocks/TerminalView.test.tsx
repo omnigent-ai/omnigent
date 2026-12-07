@@ -2253,6 +2253,11 @@ describe("items dropped on a terminal on this machine", () => {
     });
     await renderConnected();
 
+    // The shell types paths, but hasn't said which host is here: the cue doesn't promise a drop.
+    fireEvent.dragEnter(mount(), { dataTransfer: { types: ["Files"], files: [] } });
+    expect(screen.getByTestId("file-drop-overlay")).toHaveTextContent(
+      "Files can't be added to a terminal yet",
+    );
     fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
 
     expect(
