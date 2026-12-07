@@ -66,28 +66,61 @@ describe("ticketLane", () => {
 });
 
 describe("boardLanes", () => {
-  it("puts lanes waiting on the viewer first, then the biggest, and no-value lanes last", () => {
+  // Lane order must ignore sizes, asks and load order, which change while people work; a diff
+  // that sorts by any of them again reads plausibly, so only a reshuffled board shows it.
+  it("keeps owner lanes in one order, you first and No owner last, however tickets change", () => {
     const viewer = "me@example.com";
-    const lanes = boardLanes(
-      [
-        ticket("1", { labels: [{ key: "kind", value: "ux" }] }),
-        ticket("2", { labels: [{ key: "kind", value: "fix" }] }),
-        ticket("3", { labels: [{ key: "kind", value: "fix" }] }),
-        ticket("4"),
-        ticket("5", {
-          labels: [{ key: "kind", value: "perf" }],
-          waiting_on: { reason: "owner", responders: [viewer], raised_by_user_id: null },
-        }),
-      ],
-      "kind",
+    const owned = (id: string, owner: string | null, fields: Partial<ProjectTicket> = {}) =>
+      ticket(id, { requested_by: owner, ...fields });
+    const board = [
+      owned("1", "zoe.west@example.com"),
+      owned("2", null),
+      owned("3", "ann.lee@example.com"),
+      owned("4", "Ann.Moss@example.com"),
+      owned("5", viewer),
+      owned("6", "bo.chen@example.com"),
+    ];
+    const order = (tickets: ProjectTicket[]) =>
+      boardLanes(tickets, "owner", viewer).map((lane) => lane.key);
+    const expected = [
       viewer,
-    );
-    expect(lanes.map((lane) => [lane.label, lane.tickets.length])).toEqual([
-      ["perf", 1],
-      ["fix", 2],
-      ["ux", 1],
-      ["No kind", 1],
+      "ann.lee@example.com",
+      "ann.moss@example.com",
+      "bo.chen@example.com",
+      "zoe.west@example.com",
+      "",
+    ];
+    expect(order(board)).toEqual(expected);
+    // A bigger lane, an ask waiting on you, a stage move and another load order change nothing.
+    const asks = { reason: "owner" as const, responders: [viewer], raised_by_user_id: null };
+    const changed = [
+      ...board.map((each) => (each.id === "1" ? { ...each, waiting_on: asks } : each)),
+      owned("7", "zoe.west@example.com", { stage_id: "done" }),
+      owned("8", "zoe.west@example.com"),
+    ].reverse();
+    expect(order(changed)).toEqual(expected);
+    // A new owner's lane takes its place by name; the others keep theirs.
+    expect(order([...board, owned("9", "cy.diaz@example.com")])).toEqual([
+      viewer,
+      "ann.lee@example.com",
+      "ann.moss@example.com",
+      "bo.chen@example.com",
+      "cy.diaz@example.com",
+      "zoe.west@example.com",
+      "",
     ]);
-    expect(lanes[0]!.needsViewer).toBe(true);
+  });
+
+  it("orders kind lanes by name too, with no-value lanes last", () => {
+    const kinds = ["ux", "fix", "fix", "feature 10", "feature 9"].map((value, index) =>
+      ticket(String(index), { labels: [{ key: "kind", value }] }),
+    );
+    expect(boardLanes([...kinds, ticket("x")], "kind", null).map((lane) => lane.label)).toEqual([
+      "feature 9",
+      "feature 10",
+      "fix",
+      "ux",
+      "No kind",
+    ]);
   });
 });

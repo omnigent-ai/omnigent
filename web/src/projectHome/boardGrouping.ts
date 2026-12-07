@@ -4,7 +4,6 @@
 import { useEffect, useState } from "react";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
-import { needsWhom } from "./ticketWaitingOn";
 import { personFirstName } from "./TicketActor";
 
 export const BOARD_GROUPINGS = ["none", "owner", "assignee", "kind"] as const;
@@ -41,8 +40,6 @@ export interface BoardLane {
   /** The ticket has no value for the grouping; this lane sorts last. */
   empty: boolean;
   tickets: ProjectTicket[];
-  /** Some ticket in the lane waits on the viewer. */
-  needsViewer: boolean;
 }
 
 function labelValue(ticket: ProjectTicket, key: string): string | null {
@@ -55,7 +52,7 @@ export function ticketLane(
   ticket: ProjectTicket,
   grouping: Exclude<BoardGrouping, "none">,
   viewerId: string | null,
-): Omit<BoardLane, "tickets" | "needsViewer"> {
+): Omit<BoardLane, "tickets"> {
   if (grouping === "owner") {
     // The person the ticket was handed to, or else its requester. This matches the server's
     // `owner_id`.
@@ -77,8 +74,9 @@ export function ticketLane(
 }
 
 /**
- * Lanes for the loaded tickets: those with a ticket waiting on the viewer first, then the
- * biggest, then by name; tickets with no value come last.
+ * Lanes for the loaded tickets, in an order that holds while tickets change: under Owner your
+ * own lane first, then by name, and the lane for tickets with no value last. Lane sizes and
+ * asks never move a lane; one only appears or goes at its place by name.
  */
 export function boardLanes(
   tickets: ProjectTicket[],
@@ -89,17 +87,16 @@ export function boardLanes(
   for (const ticket of tickets) {
     const lane = ticketLane(ticket, grouping, viewerId);
     const existing =
-      lanes.get(lane.key) ??
-      lanes.set(lane.key, { ...lane, tickets: [], needsViewer: false }).get(lane.key)!;
+      lanes.get(lane.key) ?? lanes.set(lane.key, { ...lane, tickets: [] }).get(lane.key)!;
     existing.tickets.push(ticket);
-    if (needsWhom(ticket.waiting_on, viewerId)?.kind === "you") existing.needsViewer = true;
   }
+  const viewerKey = grouping === "owner" ? viewerId?.toLowerCase() : undefined;
   return [...lanes.values()].sort(
     (left, right) =>
       Number(left.empty) - Number(right.empty) ||
-      Number(right.needsViewer) - Number(left.needsViewer) ||
-      right.tickets.length - left.tickets.length ||
-      left.label.localeCompare(right.label),
+      Number(right.key === viewerKey) - Number(left.key === viewerKey) ||
+      left.label.localeCompare(right.label, undefined, { numeric: true, sensitivity: "base" }) ||
+      left.key.localeCompare(right.key),
   );
 }
 
