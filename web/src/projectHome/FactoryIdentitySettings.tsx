@@ -272,14 +272,8 @@ function SettingSelect({
         <SelectContent>
           {options.map((option) => (
             <SelectItem key={option.value} value={option.value}>
-              {option.icon ? (
-                <span className="flex min-w-0 items-center gap-2">
-                  {option.icon}
-                  <span className="truncate">{option.label}</span>
-                </span>
-              ) : (
-                option.label
-              )}
+              {option.icon}
+              {option.label}
             </SelectItem>
           ))}
         </SelectContent>
@@ -358,8 +352,13 @@ function OwnerSettings({
     : [{ value: INHERIT, label: "Project / agent default" }, ...modes];
   const unsupportedMode =
     resolved && Boolean(displayedMode && !modes.some((option) => option.value === displayedMode));
+  const defaultAgent = agentFor(projectConfig?.agent_id || "");
   const agentOptions = [
-    { value: INHERIT, label: "Project default" },
+    {
+      value: INHERIT,
+      label: "Project default",
+      icon: defaultAgent ? <ComposerAgentIcon agent={defaultAgent} /> : undefined,
+    },
     ...selectableSessionAgents(agents).map((agent) => ({
       value: agent.id,
       label: agent.display_name || agent.name,
@@ -367,7 +366,11 @@ function OwnerSettings({
     })),
   ];
   if (ownAgent && !agentOptions.some((option) => option.value === ownAgent)) {
-    agentOptions.push({ value: ownAgent, label: ownAgent });
+    agentOptions.push({
+      value: ownAgent,
+      label: ownAgent,
+      icon: <ComposerAgentIcon agent={{ name: ownAgent, harness: null }} />,
+    });
   }
   const others = OWNER_ONLY_OVERRIDE_KEYS.filter(
     (key) => (key !== "permission_mode" || APPROVAL_SKIPPING_MODES.has(mode)) && key in overrides,

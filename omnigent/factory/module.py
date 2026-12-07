@@ -330,15 +330,20 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 def register(app: FastAPI, access: FactoryAccess) -> None:
     """Mount Factory's routes on *app*; each refuses with 404 while Factory is gated off."""
     # Route modules build on this one's gate, so they're imported once it's defined.
+    from omnigent.factory.board_read_routes import create_board_read_router
     from omnigent.factory.file_routes import create_file_router
     from omnigent.factory.identity_routes import create_identity_router
     from omnigent.factory.identity_sessions import create_identity_session_router
+    from omnigent.factory.intake_routes import create_intake_router
     from omnigent.factory.project_agents import create_project_agent_router
     from omnigent.factory.ticket_routes import create_ticket_router
-    from omnigent.factory.ticket_updates import socket_tickets
+    from omnigent.factory.ticket_updates import create_updates_router
 
-    app.state.session_updates_extension = socket_tickets
+    if app.state.factory is not None and app.state.factory.may_be_enabled():
+        app.include_router(create_updates_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_board_read_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_intake_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_identity_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_identity_session_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_ticket_router(access), prefix="/v1", tags=["factory"])

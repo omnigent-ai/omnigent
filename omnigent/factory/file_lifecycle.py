@@ -24,11 +24,7 @@ from omnigent.entities import StoredFile
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.file_store import FileStore
-from omnigent.stores.file_store.sqlalchemy_store import (
-    SqlAlchemyFileStore,
-    _effective_blob_key,
-    _to_entity,
-)
+from omnigent.stores.file_store.sqlalchemy_store import _effective_blob_key, _to_entity
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
 
@@ -49,9 +45,8 @@ def scope(project_id: str, state: str = "active") -> str:
 
 def supported(file_store: FileStore | None, project_storage_location: str) -> bool:
     """Require the same managed engine for project and file transitions."""
-    return isinstance(
-        file_store, SqlAlchemyFileStore
-    ) and file_store._engine is get_or_create_engine(project_storage_location)
+    engine = getattr(file_store, "transaction_engine", None)
+    return engine is not None and engine is get_or_create_engine(project_storage_location)
 
 
 def _conflict() -> OmnigentError:
@@ -81,18 +76,20 @@ class FactoryFileLifecycle:
             raise OmnigentError(
                 "This server doesn't keep project files", code=ErrorCode.INVALID_INPUT
             )
-        assert isinstance(file_store, SqlAlchemyFileStore)
+        assert file_store is not None
+        engine = file_store.transaction_engine
+        assert engine is not None
         self._files = file_store
         self._session = make_named_managed_session_maker(
-            file_store._engine, query_name_prefix="omnigent.factory.files", immediate=True
+            engine, query_name_prefix="omnigent.factory.files", immediate=True
         )
         self._read = make_named_managed_session_maker(
-            file_store._engine, query_name_prefix="omnigent.factory.files"
+            engine, query_name_prefix="omnigent.factory.files"
         )
         # Publish and finish_delete keep their write transaction open across blob I/O, so
         # late writes can't escape cleanup and deletions stay retryable. On SQLite that holds
         # the database-wide writer reservation: slow storage can delay or time out other writes.
-        publications = 1 if file_store._engine.dialect.name == "sqlite" else 4
+        publications = 1 if engine.dialect.name == "sqlite" else 4
         self._publications = threading.BoundedSemaphore(publications)
 
     def run_locked(self, project_id: str, name: str, write: Callable[[Session], _T]) -> _T:

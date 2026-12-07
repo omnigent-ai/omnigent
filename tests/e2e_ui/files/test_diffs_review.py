@@ -251,7 +251,9 @@ def test_the_review_keeps_the_readers_place_and_a_line_it_expanded_across_a_visi
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), {**_EIGHT_FILES, **_LONG})
     sidebar, review = open_diffs(page, base_url, session_id)
-    expect(review.get_by_test_id("diff-review-file-count")).to_have_text("9 files", timeout=30_000)
+    expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
+        "0 / 9 viewed", timeout=30_000
+    )
     _wheel_down_to(page, review, "value_5_10 = 1")
 
     files_tab = workspace_tab(sidebar, "Files")
@@ -290,7 +292,9 @@ def test_crossing_into_the_narrow_layout_and_back_keeps_the_readers_place(
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), _EIGHT_FILES)
     _sidebar, review = open_diffs(page, base_url, session_id)
-    expect(review.get_by_test_id("diff-review-file-count")).to_have_text("8 files", timeout=30_000)
+    expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
+        "0 / 8 viewed", timeout=30_000
+    )
     target = _wheel_down_to(page, review, "value_5_10 = 1")
     scroller = review.locator(".diff-review-scroll")
     scrolled = scroller.evaluate("(element) => element.scrollTop")
@@ -316,8 +320,8 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
     tmp_path: Path,
 ) -> None:
-    """A file header copies its path, marks the file viewed across reloads, and its
-    collapsed context opens in place."""
+    """A file header copies its path, marks the file viewed across reloads, as the ring that
+    leads the toolbar counts, and its collapsed context opens in place."""
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), _MODULES)
     page.context.grant_permissions(["clipboard-read", "clipboard-write"])
@@ -328,10 +332,22 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
     expect(page.get_by_text("Copied path")).to_be_visible()
     assert page.evaluate("navigator.clipboard.readText()").endswith("src/mod1.py")
 
+    # The toolbar's first item, its file count, is a ring of the files marked viewed.
+    toolbar = review.get_by_role("toolbar", name="Diff review")
+    expect(toolbar.locator(":scope > :first-child")).to_have_attribute(
+        "data-testid", "diff-review-file-count"
+    )
+    viewed_count = toolbar.get_by_test_id("diff-review-file-count").get_by_role("progressbar")
+    expect(viewed_count).to_have_accessible_name(f"0 of {len(_MODULES)} files viewed")
+    expect(toolbar.get_by_role("progressbar")).to_have_count(1)
     viewed = review.get_by_role("button", name="Viewed src/mod1.py")
     viewed.click()
     expect(viewed).to_have_attribute("aria-pressed", "true")
     expect(review.get_by_role("button", name="Expand src/mod1.py")).to_be_visible()
+    expect(viewed_count).to_have_accessible_name(f"1 of {len(_MODULES)} files viewed")
+    expect(review.get_by_test_id("diff-review-viewed-progress")).to_have_text(
+        f"1 / {len(_MODULES)} viewed"
+    )
     # The mark is remembered for this session's changes.
     page.reload()
     open_right_rail(page)
@@ -339,6 +355,7 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
         "aria-pressed", "true", timeout=30_000
     )
     expect(review.get_by_role("button", name="Expand src/mod1.py")).to_be_visible()
+    expect(viewed_count).to_have_accessible_name(f"1 of {len(_MODULES)} files viewed")
 
     # Collapsed context opens in place.
     expect(review.get_by_text("old 0 0", exact=True)).to_have_count(0)
@@ -496,7 +513,9 @@ def test_the_header_and_toolbar_fit_a_narrowing_rail(
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), _MODULES)
     sidebar, review = open_diffs(page, base_url, session_id, WIDE)
-    expect(review.get_by_test_id("diff-review-file-count")).to_have_text("4 files", timeout=30_000)
+    expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
+        "0 / 4 viewed", timeout=30_000
+    )
     header = sidebar.get_by_test_id("changes-review-header")
     toolbar = review.get_by_role("toolbar", name="Diff review")
     reached = []
@@ -564,7 +583,7 @@ def test_a_million_line_review_loads_and_find_searches_it_without_a_long_stall(
     commit_then_edit(_repository(tmp_path), files)
     _sidebar, review = open_diffs(page, base_url, session_id, WIDE)
     expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
-        "100 files", timeout=120_000
+        "0 / 100 viewed", timeout=120_000
     )
 
     # One match per file: every file's 10,000 lines are loaded and searched.

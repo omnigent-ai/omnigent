@@ -10,7 +10,13 @@ import {
   useQueryClient,
   type UseQueryResult,
 } from "@tanstack/react-query";
-import { ChevronDownIcon, ChevronRightIcon, Rows3Icon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  ChevronsLeftRightIcon,
+  ChevronsRightLeftIcon,
+  Rows3Icon,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -36,6 +42,7 @@ import {
   type TicketGroupCounts,
   type TicketGroupLane,
 } from "@/lib/factoryApi";
+import { finishedSummary } from "@/lib/factoryStages";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
@@ -159,6 +166,8 @@ export function FactoryTicketGroups({
   projectId,
   projectName,
   stages,
+  finished,
+  foldControlFor,
   group,
   stageCounts,
   renderCards,
@@ -166,7 +175,12 @@ export function FactoryTicketGroups({
 }: {
   projectId: string;
   projectName: string;
+  /** The stages that get a column; end stages folded into Finished aren't among them. */
   stages: FactoryStage[];
+  /** While the end stages are folded, which they are and how to open them. */
+  finished?: { stages: FactoryStage[]; onOpen: () => void };
+  /** The control that folds Finished away again, on the stage that shows it. */
+  foldControlFor?: (stage: FactoryStage) => (() => void) | undefined;
   group: TicketGroup;
   stageCounts: ReadonlyMap<string, StageCount>;
   renderCards: RenderTicketCards;
@@ -226,8 +240,9 @@ export function FactoryTicketGroups({
   useReportRefusal(lanePages.error, onRefused);
   useReportRefusal(sharedCounts.error, onRefused);
   const columns: CSSProperties = {
-    gridTemplateColumns: `repeat(${stages.length}, minmax(13rem, 1fr))`,
+    gridTemplateColumns: `repeat(${stages.length}, minmax(13rem, 1fr))${finished ? " 8rem" : ""}`,
   };
+  const boardFinished = finished && finishedSummary(finished.stages, stageCounts);
   let status: ReactNode = null;
   if (lanePages.isPending) {
     status = <Spinner className="m-2 size-4 text-muted-foreground" aria-label="Loading lanes" />;
@@ -264,16 +279,50 @@ export function FactoryTicketGroups({
         <div className="sticky top-0 z-10 grid gap-3 bg-background px-2 pb-1" style={columns}>
           {stages.map((stage) => {
             const count = stageCounts.get(stage.id);
+            const fold = foldControlFor?.(stage);
             return (
               <h2
                 key={stage.id}
-                className="flex items-center justify-between px-1.5 pt-1.5 text-sm font-medium text-muted-foreground"
+                className="flex items-center justify-between gap-1 px-1.5 pt-1.5 text-sm font-medium text-muted-foreground"
               >
                 <Badge className="border-transparent bg-muted text-foreground">{stage.name}</Badge>
-                {count && <span className="tabular-nums">{formatTicketCount(count)}</span>}
+                <span className="flex items-center gap-1">
+                  {count && <span className="tabular-nums">{formatTicketCount(count)}</span>}
+                  {fold && (
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      data-fold-finished=""
+                      aria-label="Fold finished stages"
+                      title="Fold finished stages"
+                      onClick={fold}
+                    >
+                      <ChevronsRightLeftIcon aria-hidden />
+                    </Button>
+                  )}
+                </span>
               </h2>
             );
           })}
+          {finished && boardFinished && (
+            <h2 className="flex items-start pt-0.5">
+              <Button
+                variant="ghost"
+                size="sm"
+                data-open-finished=""
+                aria-label={`Finished: ${boardFinished.label}`}
+                title={boardFinished.label}
+                className="w-full justify-between gap-1 px-1.5 text-sm font-medium text-muted-foreground"
+                onClick={finished.onOpen}
+              >
+                <ChevronsLeftRightIcon aria-hidden />
+                Finished
+                {boardFinished.total !== undefined && (
+                  <span className="tabular-nums">{boardFinished.total}</span>
+                )}
+              </Button>
+            </h2>
+          )}
         </div>
         {sharedCounts.isError && (
           <div
@@ -293,6 +342,7 @@ export function FactoryTicketGroups({
             group={group}
             lane={lane}
             stages={stages}
+            finished={finished?.stages}
             columns={columns}
             open={isOpen(lane, index)}
             onOpenChange={(open) =>
@@ -325,6 +375,7 @@ function GroupLane({
   group,
   lane,
   stages,
+  finished,
   columns,
   open,
   onOpenChange,
@@ -336,6 +387,8 @@ function GroupLane({
   group: TicketGroup;
   lane: TicketGroupLane;
   stages: FactoryStage[];
+  /** End stages folded into Finished, summed from this lane's counts in place of their cells. */
+  finished: FactoryStage[] | undefined;
   columns: CSSProperties;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -416,9 +469,32 @@ function GroupLane({
               renderCards={renderCards}
             />
           ))}
+          {finished && <FinishedCell stages={finished} counts={byStage} />}
         </div>
       )}
     </section>
+  );
+}
+
+/** A lane's folded end stages: how many tickets each holds, from the lane's own counts. */
+function FinishedCell({
+  stages,
+  counts,
+}: {
+  stages: FactoryStage[];
+  counts: ReadonlyMap<string, StageCount>;
+}) {
+  const { total, label } = finishedSummary(stages, counts);
+  return (
+    <div
+      role="group"
+      aria-label={`Finished: ${label}`}
+      title={label}
+      className="flex items-start justify-between gap-1 px-1.5 pt-1.5 text-sm text-muted-foreground"
+    >
+      Finished
+      {total !== undefined && <span className="tabular-nums">{total}</span>}
+    </div>
   );
 }
 

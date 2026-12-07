@@ -22,6 +22,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
+import { FactorySlackLinksSettings } from "@/projectHome/FactorySlackLinksSettings";
 import { Switch } from "@/components/ui/switch";
 import { nativeEffortOptions } from "@/components/HarnessConfigControls";
 import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
@@ -676,6 +677,7 @@ export function ProjectSettingsDialog({
           )}
 
           {projectId !== null && <FactoryOptInField projectId={projectId} />}
+          {projectId !== null && <FactorySlackLinksSettings projectId={projectId} />}
 
           {loadFailed && (
             <p

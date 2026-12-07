@@ -17,13 +17,16 @@ def validate_results(suite: str, needs: dict, *, draft: bool) -> None:
     if suite == "ci":
         if any(
             outputs[key] not in {"true", "false"}
-            for key in ("backend", "database", "omnidev", "sidecar")
+            for key in ("backend", "database", "beta_database", "omnidev", "sidecar")
         ):
             raise ValueError("Invalid CI selection outputs")
-        selected = dict.fromkeys(
-            ("stores-postgres", "stores-cockroachdb", "stores-mysql"),
-            outputs["database"] == "true",
-        )
+        database = outputs["database"] == "true"
+        beta_database = outputs["beta_database"] == "true"
+        selected = {
+            "stores-postgres": database or beta_database,
+            "stores-cockroachdb": database,
+            "stores-mysql": database or beta_database,
+        }
         selected["pytest"] = outputs["backend"] == "true"
         selected["claude-containment"] = outputs["backend"] == "true"
         selected["seatbelt-containment"] = outputs["backend"] == "true"

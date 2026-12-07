@@ -4,6 +4,7 @@ import { authenticatedFetch } from "./identity";
 import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
+import type { Comment } from "@/hooks/useComments";
 
 /**
  * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
@@ -90,6 +91,18 @@ export function formatUtcDay(day: number): string {
   return new Date(day * 86_400_000).toISOString().slice(0, 10);
 }
 
+/** Counts of surviving usage events, rather than unique people or completed work. */
+export interface FactoryTelemetry {
+  object: "project.telemetry";
+  project_id: string;
+  first_day: number;
+  last_day: number;
+  counts: Record<string, number>;
+  by_day: { day: number; counts: Record<string, number> }[];
+  approximate: boolean;
+  reasons: string[];
+}
+
 export interface TicketLabel {
   key: string;
   value: string;
@@ -133,6 +146,16 @@ export interface Ticket {
   completed_at?: number | null;
 }
 
+/** Where the search matched, with server-truncated context for description hits. */
+export interface TicketSearchMatch {
+  field: "title" | "description";
+  snippet: string;
+}
+
+export interface TicketSearchResult extends Ticket {
+  match: TicketSearchMatch;
+}
+
 export interface TicketEvent {
   id: string;
   position: number;
@@ -148,7 +171,11 @@ export interface TicketSession {
   involvement: string | null;
 }
 
-/** One linked pull request's live GitHub state, read as the viewer and up to a minute old. */
+/**
+ * One linked pull request's GitHub state as the viewer saw it: read when the ticket opens (reusing
+ * one from the last minute), when its page's links change, and when a chat over it closes. The
+ * server may answer with its own read from the last minute, or five without a GitHub account.
+ */
 export interface TicketPullRequestStatus {
   url: string;
   state: "OPEN" | "CLOSED" | "MERGED";
@@ -161,6 +188,8 @@ export interface TicketPullRequestStatus {
 
 export interface TicketReadState {
   ticket_id: string;
+  last_position: number;
+  seen_position: number | null;
   unread: boolean;
 }
 
@@ -202,7 +231,13 @@ export interface Page<T> {
   next_cursor: string | null;
 }
 
+export interface TicketPullRequestOutput {
+  type: "pull_request";
+  url: string;
+}
+
 export interface TicketEdit {
+  outputs?: TicketPullRequestOutput[];
   title?: string;
   description?: string;
   stage_id?: string;
@@ -214,17 +249,47 @@ export interface TicketEdit {
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
+  optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
+  telemetry: (projectId: string, days: number) =>
+    ["factory", projectId, "telemetry", days] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
+  slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
   /** The ticket's linked pull requests, under its `ticket` key. */
   ticketPullRequests: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId, "pull-requests"] as const,
+  /** Every page's pull request statuses, outside the `ticket` key so its writes don't read GitHub. */
+  ticketPullRequestStatuses: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "pull-request-status", ticketId] as const,
   /** Every ticket's query, as a prefix of each `ticket` key. */
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
+  files: (projectId: string) => ["factory", projectId, "files"] as const,
+  fileList: (projectId: string) => ["factory", projectId, "files", "list"] as const,
+  folders: (projectId: string) => ["factory", projectId, "files", "folders"] as const,
+  file: (projectId: string, fileId: string) =>
+    ["factory", projectId, "files", "detail", fileId] as const,
+  ticketAttachments: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "ticket", ticketId, "attachments"] as const,
 };
+
+/** One owner-managed Slack channel link for a Factory project. */
+export interface SlackLink {
+  id: string;
+  channel_id: string;
+  team_id: string | null;
+  channel_name: string | null;
+  linked_by: string | null;
+  linked_at: number;
+}
+
+export interface SlackLinkInput {
+  channel_id: string;
+  team_id?: string;
+  channel_name?: string;
+}
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
 export function writeErrorMessage(error: unknown): string {
@@ -232,6 +297,16 @@ export function writeErrorMessage(error: unknown): string {
   if (error instanceof ApiError && error.status === 403) return `You can't do this: ${message}`;
   if (error instanceof ApiError && error.status === 409) return `Not saved: ${message}`;
   return message;
+}
+
+/** Recognize generic unmatched routes without hiding resource-specific refusals. */
+export function factoryFilesUnsupported(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 404 &&
+    ((error.code === null && error.message === "Not Found") ||
+      (error.code === "not_found" && error.message === "Not found"))
+  );
 }
 
 const PAGE = 50;
@@ -277,6 +352,43 @@ export function getFactorySettings(projectId: string): Promise<FactorySettings> 
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
   return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
+}
+
+export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
+  return request(projectPath(projectId, `/telemetry${query({ days })}`));
+}
+
+/** The owner's opt-in state; an off or unavailable Factory project reads as absent. */
+export async function getFactoryOptInSettings(projectId: string): Promise<FactorySettings | null> {
+  try {
+    return await getFactorySettings(projectId);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+/** One page of Slack channels linked to a Factory project (owner only). */
+export function listSlackLinks(
+  projectId: string,
+  after: string | null = null,
+): Promise<Page<SlackLink>> {
+  return request(projectPath(projectId, `/slack/links${query({ after, limit: PAGE })}`));
+}
+
+/** Link a Slack channel to a Factory project (owner only). */
+export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
+  return send(projectPath(projectId, "/slack/links"), "POST", link);
+}
+
+/** Unlink a Slack channel from a Factory project (owner only). */
+export function unlinkSlackChannel(
+  projectId: string,
+  linkId: string,
+): Promise<{ id: string; deleted: boolean }> {
+  return request(projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}`), {
+    method: "DELETE",
+  });
 }
 
 export function getTicketSummary(projectId: string): Promise<{ stages: StageCount[] }> {
@@ -362,8 +474,9 @@ export function searchTickets(
   projectId: string,
   q: string,
   after: string | null,
-): Promise<Page<Ticket>> {
-  return request(projectPath(projectId, `/tickets/search${query({ q, after })}`));
+  signal?: AbortSignal,
+): Promise<Page<TicketSearchResult>> {
+  return request(projectPath(projectId, `/tickets/search${query({ q, after })}`), { signal });
 }
 
 export function getTicket(projectId: string, ticketId: string): Promise<Ticket> {
@@ -694,4 +807,155 @@ export function listRelatedTickets(
 /** Choose the stage whose tickets go to the Reviewer (the owner, in person). */
 export function setReviewStage(projectId: string, stageId: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
+}
+
+/** Files and ticket attachments share the project's authorized content endpoint. */
+export interface ProjectFile {
+  id: string;
+  filename: string;
+  title: string;
+  description: string;
+  kind: "upload" | "artifact";
+  content_type: string;
+  bytes: number;
+  ticket_id: string | null;
+  user_id: string | null;
+  session_id: string | null;
+  folder: string;
+  created_at: number;
+  url: string;
+}
+
+export interface ProjectFolder {
+  path: string;
+  created_at: number;
+}
+
+/** Output history remains after a file is deleted. */
+export interface TicketAttachment {
+  event_id: string;
+  position: number;
+  user_id: string | null;
+  session_id: string | null;
+  created_at: number;
+  output: {
+    file_id?: string;
+    filename?: string;
+    title?: string;
+    description?: string;
+    kind?: "upload" | "artifact";
+    content_type?: string;
+  };
+  file: ProjectFile | null;
+}
+
+function filePath(projectId: string, fileId: string, rest = "") {
+  return projectPath(projectId, `/files/${encodeURIComponent(fileId)}${rest}`);
+}
+
+export function listProjectFiles(
+  projectId: string,
+  after: string | null,
+): Promise<Page<ProjectFile>> {
+  return request(projectPath(projectId, `/files${query({ after, limit: PAGE })}`));
+}
+
+export function listProjectFolders(
+  projectId: string,
+  after: string | null,
+): Promise<Page<ProjectFolder>> {
+  return request(projectPath(projectId, `/files/folders${query({ after, limit: PAGE })}`));
+}
+
+export function getProjectFile(projectId: string, fileId: string): Promise<ProjectFile> {
+  return request(filePath(projectId, fileId));
+}
+
+export function listTicketAttachments(
+  projectId: string,
+  ticketId: string,
+  after: string | null,
+): Promise<Page<TicketAttachment>> {
+  return request(ticketPath(projectId, ticketId, `/attachments${query({ after, limit: PAGE })}`));
+}
+
+export function uploadProjectFile(
+  projectId: string,
+  file: File,
+  folder = "",
+  ticketId?: string,
+): Promise<ProjectFile> {
+  const body = new FormData();
+  body.append("file", file);
+  body.append("folder", folder);
+  return request(
+    ticketId ? ticketPath(projectId, ticketId, "/attachments") : projectPath(projectId, "/files"),
+    { method: "POST", body },
+  );
+}
+
+export function moveProjectFile(
+  projectId: string,
+  fileId: string,
+  folder: string,
+): Promise<ProjectFile> {
+  return send(filePath(projectId, fileId), "PATCH", { folder });
+}
+
+export function deleteProjectFile(projectId: string, fileId: string): Promise<unknown> {
+  return request(filePath(projectId, fileId), { method: "DELETE" });
+}
+
+export function createProjectFolder(projectId: string, path: string): Promise<ProjectFolder> {
+  return send(projectPath(projectId, "/files/folders"), "POST", { path });
+}
+
+export function deleteProjectFolder(projectId: string, path: string): Promise<unknown> {
+  return request(projectPath(projectId, `/files/folders${query({ path })}`), { method: "DELETE" });
+}
+
+export function listProjectFileComments(
+  projectId: string,
+  fileId: string,
+  after: string | null,
+): Promise<Page<Comment>> {
+  return request(filePath(projectId, fileId, `/comments${query({ after, limit: PAGE })}`));
+}
+
+export function addProjectFileComment(
+  projectId: string,
+  fileId: string,
+  comment: Pick<Comment, "body" | "start_index" | "end_index" | "anchor_content">,
+): Promise<Comment> {
+  return send(filePath(projectId, fileId, "/comments"), "POST", comment);
+}
+
+export function updateProjectFileComment(
+  projectId: string,
+  fileId: string,
+  commentId: string,
+  edit: { body?: string; status?: Comment["status"] },
+): Promise<Comment> {
+  return send(
+    filePath(projectId, fileId, `/comments/${encodeURIComponent(commentId)}`),
+    "PATCH",
+    edit,
+  );
+}
+
+export function deleteProjectFileComment(
+  projectId: string,
+  fileId: string,
+  commentId: string,
+): Promise<unknown> {
+  return request(filePath(projectId, fileId, `/comments/${encodeURIComponent(commentId)}`), {
+    method: "DELETE",
+  });
+}
+
+/** Use the returned Factory URL so permissions and project lifecycle checks remain in force. */
+export async function readProjectFileContent(url: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await authenticatedFetch(url, { signal });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.blob();
 }

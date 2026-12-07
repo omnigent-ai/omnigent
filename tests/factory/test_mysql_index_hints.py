@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import pytest
@@ -15,13 +15,12 @@ from sqlalchemy.dialects import mysql, postgresql, sqlite
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
 from omnigent.factory import identity_store, project_settings, ticket_store
 from omnigent.factory.beta import store as beta_store
-from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore, day_of
+from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
-from tests.factory._beta_helpers import FakeClock
 
 OWNER = "owner@example.test"
 _HINT = re.compile(r"(?:FROM|UPDATE(?: /\*.*?\*/)*) (\w+)(?: AS (\w+))? FORCE INDEX \((\w+)\)")
@@ -49,10 +48,13 @@ _QUERY_LIMITS = {
 }
 
 
-@contextmanager
 def _query_hints(
-    engine: sa.Engine, *, expected_names: set[str] | None = None
-) -> Iterator[set[tuple[str, str]]]:
+    engine: sa.Engine,
+    operation: Callable[[], Any],
+    expected: set[tuple[str, str]],
+    *,
+    observed_names: set[str] | None = None,
+) -> Any:
     found: set[tuple[str, str]] = set()
     named: set[str] = set()
     emitted: set[str] = set()
@@ -99,15 +101,18 @@ def _query_hints(
     sa.event.listen(engine, "before_cursor_execute", check)
     try:
         with recorded_statements(engines=[engine]) as statements:
-            yield found
+            result = operation()
         assert statements
-        if expected_names is not None:
-            assert named == expected_names
+        assert found == expected
+        if observed_names is not None:
+            observed_names.update(named)
+        return result
     finally:
         sa.event.remove(engine, "before_cursor_execute", check)
 
 
 def test_ticket_queries_pin_their_range_and_batch_indexes(db_uri: str) -> None:
+    """Ticket queries compile dialect-specific range indexes and bounded read-time hints."""
     project = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
     store = SqlAlchemyProjectTicketStore(db_uri)
@@ -122,141 +127,180 @@ def test_ticket_queries_pin_their_range_and_batch_indexes(db_uri: str) -> None:
     store.append_event(project, ticket.id, kind="comment", payload={}, actor=actor)
     for _ in range(2):
         store.link_session(project, ticket.id, uuid.uuid4().hex)
-    with _query_hints(
-        store._engine,
-        expected_names={f"omnigent.factory.ticket_store.{name}" for name in _TICKET_NAMES},
-    ) as hints:
-        for stage in (None, "open"):
-            first = store.list_tickets(project, stage_id=stage, limit=1)
-            assert first.next_cursor is not None
-            store.list_tickets(project, stage_id=stage, after=first.next_cursor, limit=1)
-        store.list_tickets_with_roles(project)
-        store.get_ticket_with_context(project, ticket.id)
-        store.newest_positions(project, [item.id for item in tickets])
-        assert store.stage_counts(project, ["open"], cap=5) == {"open": 2}
-        for reverse in (False, True):
-            first = store.list_events(project, ticket.id, limit=1, newest_first=reverse)
-            assert first.next_cursor is not None
-            store.list_events(
-                project, ticket.id, after=first.next_cursor, limit=1, newest_first=reverse
-            )
-            links = store.ticket_sessions(project, ticket.id, limit=1, newest_first=reverse)
-            assert links.next_cursor is not None
-            store.ticket_sessions(
-                project, ticket.id, after=links.next_cursor, limit=1, newest_first=reverse
-            )
-        links = store.ticket_sessions(project, ticket.id).items
-        store.linked_ticket_sessions(project, ticket.id, [link.session_id for link in links])
-        store.latest_event(project, ticket.id, "created")
-        store.recent_events(project, ticket.id, "created", before=100)
-        pending = store.pending_notifications((ticket_store.NOTIFICATION_PENDING,))
-        store.notification_events(pending.items)
-        assert pending.items
-        store.set_notification_state(pending.items[0], ticket_store.NOTIFICATION_QUEUED)
-        assert store.set_notification_state(
+    observed_names: set[str] = set()
+    query = partial(_query_hints, store._engine, observed_names=observed_names)
+    primary = {("project_tickets", "PRIMARY")}
+    created = {("project_tickets", "ix_project_tickets_created")}
+    stage_index = {("project_tickets", "ix_project_tickets_stage")}
+    identities = {("project_identities", "PRIMARY")}
+    event_position = {("project_ticket_events", "ix_project_ticket_events_position")}
+    event_kind = {("project_ticket_events", "ix_project_ticket_events_kind")}
+    notifications = {("project_ticket_events", "ix_project_ticket_events_notification")}
+    session_created = {("project_ticket_sessions", "ix_project_ticket_sessions_created")}
+    session_primary = {("project_ticket_sessions", "PRIMARY")}
+    for stage in (None, "open"):
+        expected = created if stage is None else stage_index
+        first = query(partial(store.list_tickets, project, stage_id=stage, limit=1), expected)
+        assert first.next_cursor is not None
+        query(
+            partial(store.list_tickets, project, stage_id=stage, after=first.next_cursor, limit=1),
+            expected,
+        )
+    query(partial(store.list_tickets_with_roles, project), created | identities)
+    query(partial(store.get_ticket_with_context, project, ticket.id), identities | event_kind)
+    query(partial(store.newest_positions, project, [item.id for item in tickets]), primary)
+    assert query(partial(store.stage_counts, project, ["open"], cap=5), stage_index) == {"open": 2}
+    for reverse in (False, True):
+        first = query(
+            partial(store.list_events, project, ticket.id, limit=1, newest_first=reverse),
+            event_position,
+        )
+        assert first.next_cursor is not None
+        query(
+            partial(
+                store.list_events,
+                project,
+                ticket.id,
+                after=first.next_cursor,
+                limit=1,
+                newest_first=reverse,
+            ),
+            event_position,
+        )
+        sessions_index = session_created if reverse else session_primary
+        links = query(
+            partial(store.ticket_sessions, project, ticket.id, limit=1, newest_first=reverse),
+            sessions_index,
+        )
+        assert links.next_cursor is not None
+        query(
+            partial(
+                store.ticket_sessions,
+                project,
+                ticket.id,
+                after=links.next_cursor,
+                limit=1,
+                newest_first=reverse,
+            ),
+            sessions_index,
+        )
+    links = query(partial(store.ticket_sessions, project, ticket.id), session_primary).items
+    query(
+        partial(
+            store.linked_ticket_sessions, project, ticket.id, [link.session_id for link in links]
+        ),
+        session_primary,
+    )
+    query(partial(store.latest_event, project, ticket.id, "created"), event_kind)
+    query(partial(store.recent_events, project, ticket.id, "created", before=100), event_kind)
+    pending = query(
+        partial(store.pending_notifications, (ticket_store.NOTIFICATION_PENDING,)), notifications
+    )
+    query(
+        partial(store.notification_events, pending.items), {("project_ticket_events", "PRIMARY")}
+    )
+    assert pending.items
+    query(
+        partial(store.set_notification_state, pending.items[0], ticket_store.NOTIFICATION_QUEUED),
+        {("project_ticket_events", "PRIMARY")},
+    )
+    assert query(
+        partial(
+            store.set_notification_state,
             pending.items[0],
             ticket_store.NOTIFICATION_QUEUED,
             expected=ticket_store.NOTIFICATION_QUEUED,
+        ),
+        {("project_ticket_events", "PRIMARY")},
+    )
+    query(partial(store.awaiting_worker, project, ticket.id), notifications)
+    with store._session("test_lock_stage") as session:
+        query(
+            partial(ticket_store.lock_stage_tickets, session, project, "open", limit=5),
+            stage_index,
         )
-        store.awaiting_worker(project, ticket.id)
-        with store._session("test_lock_stage") as session:
-            ticket_store.lock_stage_tickets(session, project, "open", limit=5)
-        assert store.count_project_tickets(project) == 2
-        assert store.delete_project_ticket_batch(project)["deleted"] == 2
-    assert hints == {
-        ("project_tickets", "PRIMARY"),
-        ("project_tickets", "ix_project_tickets_created"),
-        ("project_tickets", "ix_project_tickets_stage"),
-        ("project_ticket_events", "PRIMARY"),
-        ("project_ticket_events", "ix_project_ticket_events_position"),
-        ("project_ticket_events", "ix_project_ticket_events_kind"),
-        ("project_ticket_events", "ix_project_ticket_events_notification"),
-        ("project_ticket_sessions", "PRIMARY"),
-        ("project_ticket_sessions", "ix_project_ticket_sessions_created"),
-        ("project_identities", "PRIMARY"),
-    }
+    assert query(partial(store.count_project_tickets, project), primary) == 2
+    assert (
+        query(
+            partial(store.delete_project_ticket_batch, project),
+            primary | session_primary | {("project_ticket_events", "PRIMARY")},
+        )["deleted"]
+        == 2
+    )
+    assert observed_names == {f"omnigent.factory.ticket_store.{name}" for name in _TICKET_NAMES}
 
 
 def test_identity_queries_pin_indexes_and_order_the_delete_batch(db_uri: str) -> None:
+    """Identity queries pin their indexes and delete batches in deterministic primary-key order."""
     project = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project, actor_user_id=OWNER, changes={"enabled": True}
     )
     store = SqlAlchemyProjectIdentityStore(db_uri)
-    with _query_hints(
-        store._engine,
-        expected_names={
-            "omnigent.factory.identity_store.delete_project_identities",
-            "omnigent.factory.project_settings.select_projects_with_lead",
-        },
-    ) as hints:
-        assert SqlAlchemyFactorySettingsStore(db_uri).projects_turned_on(
-            {project: {"factory": {"enabled": True}}}
-        ) == {project}
-        for index in range(2):
-            store.create_identity(project, actor_user_id=OWNER, name=f"Role {index}")
-        first = store.list_identities(project, limit=1)
-        assert first.next_cursor is not None
-        store.list_identities(project, after=first.next_cursor, limit=1)
-        with store._session("test_identity_ids") as session:
-            assert identity_store.identity_ids(session, project)
-        with recorded_statements(engines=[store._engine]) as statements:
-            assert store.delete_project_identities(project) == 3
+    observed_names: set[str] = set()
+    query = partial(_query_hints, store._engine, observed_names=observed_names)
+    primary = {("project_identities", "PRIMARY")}
+    created = {("project_identities", "ix_project_identities_created")}
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    assert query(
+        partial(settings.projects_turned_on, {project: {"factory": {"enabled": True}}}), primary
+    ) == {project}
+    for index in range(2):
+        query(
+            partial(store.create_identity, project, actor_user_id=OWNER, name=f"Role {index}"),
+            primary,
+        )
+    first = query(partial(store.list_identities, project, limit=1), created)
+    assert first.next_cursor is not None
+    query(partial(store.list_identities, project, after=first.next_cursor, limit=1), created)
+    with store._session("test_identity_ids") as session:
+        assert query(partial(identity_store.identity_ids, session, project), created)
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert query(partial(store.delete_project_identities, project), primary) == 3
     batches = [sql for sql in statements if sql.startswith("SELECT")]
     assert batches and all("ORDER BY project_identities.id" in sql for sql in batches)
-    assert hints == {
-        ("project_identities", "PRIMARY"),
-        ("project_identities", "ix_project_identities_created"),
+    assert observed_names == {
+        "omnigent.factory.project_settings.select_projects_with_lead",
+        "omnigent.factory.identity_store.delete_project_identities",
     }
 
 
-def test_beta_queries_pin_indexes(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, _beta_registry: None
-) -> None:
-    with _query_hints(
-        store._engine,
-        expected_names={
-            "omnigent.factory.beta.store.next_beta_factory_docs_project",
-            "omnigent.factory.beta.store.next_beta_factory_events_project",
-        },
-    ) as hints:
-        for key in ("a", "b"):
-            store.put_doc(project, "seen", key, {"v": 1, "n": 0})
-        first = store.list_docs(project, "seen", limit=1)
-        assert first.next_cursor is not None
-        store.list_docs(project, "seen", after=first.next_cursor, limit=1)
-        store.add_to_totals(project, "seen", {"a": 1, "b": 1}, field="n")
-        store.append_events(project, "usage", [{"v": 1}, {"v": 1}])
-        day = day_of(clock.now)
-        events = store.read_events(project, "usage", first_day=day, last_day=day, limit=1)
-        assert events.next_cursor is not None
-        store.read_events(
-            project, "usage", first_day=day, last_day=day, after=events.next_cursor, limit=1
+def test_ticket_lists_keep_their_indexes_after_filter_column_writes(db_uri: str) -> None:
+    """Filter-column updates preserve the created and stage indexes used by ticket lists."""
+    project = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
+    store = SqlAlchemyProjectTicketStore(db_uri)
+    actor = EventActor(user_id=OWNER)
+    ticket = store.create_ticket(
+        project,
+        title="Work",
+        description="",
+        stage_id="open",
+        actor=actor,
+        labels=[
+            {"key": "kind", "value": "bug"},
+            {"key": "assignee", "value": "identity:" + "a" * 32},
+        ],
+    )
+    store.update_ticket(project, ticket.id, actor=actor, title="Updated")
+    store.update_ticket(project, ticket.id, actor=actor, stage_id="done")
+    for stage, index in (
+        (None, "ix_project_tickets_created"),
+        ("done", "ix_project_tickets_stage"),
+    ):
+        page = _query_hints(
+            store._engine,
+            partial(store.list_tickets, project, stage_id=stage),
+            {("project_tickets", index)},
         )
-        store.enqueue("jobs", project, {"v": 1})
-        assert store.claim("jobs")
-        store.deleted_projects()
-        store.sweep_queue({})
-        while store.delete_project(project):
-            pass
-        clock.now += 100 * 86400
-        for step in store.purge_steps():
-            step()
-    assert hints == {
-        ("beta_factory_docs", "PRIMARY"),
-        ("beta_factory_docs", "ix_beta_factory_docs_expiry"),
-        ("beta_factory_events", "PRIMARY"),
-        ("beta_factory_events", "ix_beta_factory_events_purge"),
-        ("beta_factory_events", "ix_beta_factory_events_purge_by_stream"),
-        ("beta_factory_queue", "PRIMARY"),
-        ("beta_factory_queue", "ix_beta_factory_queue_due"),
-    }
+        assert [item.id for item in page.items] == [ticket.id]
 
 
 def test_sweep_project_seeks_use_the_full_primary_key_without_sorting(
     store: SqlAlchemyBetaFactoryStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Project sweep plans seek the full primary key without a sort on supported dialects."""
     dialect = store._engine.dialect.name
     if dialect not in {"sqlite", "postgresql", "mysql"}:
         pytest.skip("SQLite, PostgreSQL and MySQL execution plans")

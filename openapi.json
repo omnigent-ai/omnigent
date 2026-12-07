@@ -30051,6 +30051,62 @@
         ]
       }
     },
+    "/v1/spaces/sessions/{session_id}/choices": {
+      "get": {
+        "description": "A page of every space the caller can show beside one of their sessions,\n`{\"session_id\", \"items\", \"next_cursor\"}`: the shown ones, then those hidden from it,\neach with `shown`.",
+        "operationId": "session_space_choices_v1_spaces_sessions__session_id__choices_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 20,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Session Space Choices",
+        "tags": [
+          "spaces"
+        ]
+      }
+    },
     "/v1/spaces/shared": {
       "get": {
         "description": "A page of other people's spaces shared with the caller, `{\"items\", \"next_cursor\"}`, each with `shared_via` (`\"user\"` or `\"group\"`) and\n`owner_email` (the owner's display name). A page can be short and continue.",
@@ -31053,6 +31109,42 @@
           }
         },
         "summary": "Describe",
+        "tags": [
+          "spaces"
+        ]
+      }
+    },
+    "/v1/spaces/{app_id}/frame-errors": {
+      "post": {
+        "description": "A space frame's error report, `{\"category\", \"detail\"?}`: enumerated values only.\n\nAnswers 204 and records the category and detail on the request's audit row. A space the\nviewer can't read answers 404, and reports beyond the per-minute limit answer 429.",
+        "operationId": "report_frame_error_v1_spaces__app_id__frame_errors_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "app_id",
+            "required": true,
+            "schema": {
+              "title": "App Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Report Frame Error",
         "tags": [
           "spaces"
         ]

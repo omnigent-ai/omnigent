@@ -75,6 +75,13 @@ together in Comments.
   keyboard focus, ⌘K offers the same actions. A side chat's link goes to the side
   chat's own session. A GitHub Enterprise link gets the menu only where the
   session already has a PR on that host.
+- `chat-link-card`: With `pull_requests_v2`, where the session's host can look
+  PRs up, a GitHub PR link in chat, a side chat's included, takes the PR's state
+  color and icon once it's read, and hovering or focusing it opens a card with
+  the PR's repository, number, title and state. The card's one action is **Open
+  in sidebar** where the sidebar shows PRs in their own tabs, else **Open on
+  GitHub**; Tab moves into it from the focused link. A host that can't look PRs
+  up keeps the link plain, with no card.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
@@ -202,6 +209,15 @@ right-clicks an agent's PR link, opens the menu again with Shift+F10, and opens
 the PR in the workspace sidebar. Manually, with `pull_requests_v2` on, right-click
 a PR link in an agent reply and choose **Link to this session**; a toast confirms
 it and the Pull Requests tab shows the PR.
+
+`chat-link-card`: `web/src/shell/pullRequestReferences/ChatPullRequestReferenceScope.test.tsx`
+covers the read through the session's host, side chats, session switches, the flag, a
+host that can't look PRs up and the card's action, and
+`tests/e2e_ui/github/test_new_pull_request_page.py::test_a_chat_pull_request_link_shows_its_hover_card`
+hovers an agent's PR link on a real host, checks the card, opens the PR in the sidebar
+from it, and checks a PR link in a table keeps its column. Manually, with
+`pull_requests_v2` on, hover a PR link in an agent reply: the card shows the PR's title
+and state.
 
 ## Gotchas
 

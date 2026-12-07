@@ -1,9 +1,9 @@
-import { sessionUpdatesSocket, type SessionUpdatesFrame } from "./sessionUpdatesSocket";
+import { factoryUpdatesSocket, type SessionUpdatesFrame } from "./sessionUpdatesSocket";
 import { ticketWatchKey, type TicketWatch } from "./sharedSessionUpdates";
 
 const subscriptions = new Map<string, { ticket: TicketWatch; count: number }>();
 
-/** Share the existing tab transport, retaining one watch per open ticket. */
+/** Share the Factory tab transport, retaining one watch per open ticket. */
 export function watchTicketActivity(
   ticket: TicketWatch,
   listener: (frame: SessionUpdatesFrame) => void,
@@ -12,8 +12,9 @@ export function watchTicketActivity(
   const entry = subscriptions.get(key) ?? { ticket, count: 0 };
   entry.count += 1;
   subscriptions.set(key, entry);
-  const unsubscribe = sessionUpdatesSocket.subscribe(listener);
-  sessionUpdatesSocket.setWatchedTickets(
+  const unsubscribe = factoryUpdatesSocket.subscribe(listener);
+  factoryUpdatesSocket.start();
+  factoryUpdatesSocket.setWatchedTickets(
     [...subscriptions.values()].map((item) => item.ticket),
     { force: true },
   );
@@ -24,6 +25,7 @@ export function watchTicketActivity(
     unsubscribe();
     entry.count -= 1;
     if (entry.count === 0) subscriptions.delete(key);
-    sessionUpdatesSocket.setWatchedTickets([...subscriptions.values()].map((item) => item.ticket));
+    factoryUpdatesSocket.setWatchedTickets([...subscriptions.values()].map((item) => item.ticket));
+    if (subscriptions.size === 0) factoryUpdatesSocket.stop();
   };
 }

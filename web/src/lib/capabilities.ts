@@ -90,7 +90,9 @@ export type FeatureKey =
   | "spaces"
   | "pull_requests_v2"
   | "shared_session_updates_socket"
-  | "factory";
+  | "factory"
+  | "terminal_theme_colors"
+  | "terminal_file_upload";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;

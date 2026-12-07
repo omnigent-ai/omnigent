@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { RenderItem } from "@/lib/renderItems";
 import { writeTerminalThemeMode } from "@/lib/terminalThemePreferences";
@@ -1192,13 +1194,24 @@ describe("ToolCard shell terminal panel", () => {
 describe("ToolCard shell terminal theme", () => {
   afterEach(() => writeTerminalThemeMode("auto"));
 
-  function renderExpandedShell() {
-    const { container } = renderCard({
+  function renderExpandedShell({ themeColors = false } = {}) {
+    const info = {
+      ...SERVER_INFO_OFFLINE_FALLBACK,
+      features: { terminal_theme_colors: themeColors },
+    };
+    const card = createElement(ToolCard, {
       name: "Bash",
       arguments: { command: "ls" },
       output: "README.md",
       state: "output-available",
     });
+    const { container } = render(
+      createElement(
+        CapabilitiesContext.Provider,
+        { value: info },
+        createElement(TooltipProvider, null, card),
+      ),
+    );
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
     return screen.getByTestId("shell-tool-terminal");
   }
@@ -1222,6 +1235,15 @@ describe("ToolCard shell terminal theme", () => {
     act(() => writeTerminalThemeMode("light"));
     expect(terminal).toHaveAttribute("data-terminal-theme", "light");
     expect(terminal.style.getPropertyValue("--background")).toBe("");
+  });
+
+  it("repaints a pinned block in the theme's own colors with terminal_theme_colors on", () => {
+    writeTerminalThemeMode("dark");
+    const terminal = renderExpandedShell({ themeColors: true });
+    // The theme's own dark colors, here the default palette's.
+    expect(terminal.style.getPropertyValue("--background")).toBe("#0e0b19");
+    // Selected text takes the dark side's selection color, not the light app's.
+    expect(terminal.style.getPropertyValue("--selection-foreground")).toBe("#f9a8d4");
   });
 });
 

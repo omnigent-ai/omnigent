@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import re
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -16,7 +18,7 @@ import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI
 
-from omnigent.db.db_models import SqlPreference, SqlProjectShare, current_workspace_id
+from omnigent.db.db_models import SqlPreference, SqlProject, SqlProjectShare, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -32,11 +34,10 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
-    factory_enabled,
     resolve_feature_flags,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -63,9 +64,10 @@ def _app(db_uri: str, tmp_path: Path, features: str, **overrides: Any) -> FastAP
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-        project_store=SqlAlchemyProjectStore(db_uri),
+        project_store=overrides.pop("project_store", None) or SqlAlchemyProjectStore(db_uri),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
-        project_access_provider=SqlProjectShareProvider(db_uri),
+        project_access_provider=overrides.pop("project_access_provider", None)
+        or SqlProjectShareProvider(db_uri),
         **overrides,
     )
 
@@ -74,8 +76,8 @@ def _app(db_uri: str, tmp_path: Path, features: str, **overrides: Any) -> FastAP
 async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator[Any]:
     opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
 
-    def make(features: str) -> tuple[FastAPI, httpx.AsyncClient]:
-        app = _app(db_uri, tmp_path, features)
+    def make(features: str, **overrides: Any) -> tuple[FastAPI, httpx.AsyncClient]:
+        app = _app(db_uri, tmp_path, features, **overrides)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         opened.append((app, client))
         return app, client
@@ -146,6 +148,125 @@ async def _create_project(client: httpx.AsyncClient, headers: dict[str, str] | N
     )
     assert response.status_code == 200, response.text
     return response.json()["id"]
+
+
+@pytest.mark.asyncio
+async def test_default_project_delete_keeps_its_statements(client_for: Any, db_uri: str) -> None:
+    _app, client = client_for("")
+    project_id = await _create_project(client)
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project_id)
+            .values(config='{"factory":{}}')
+        )
+    with recorded_statements(engines=[engine]) as statements:
+        response = await client.delete(f"/v1/projects/{project_id}")
+    assert response.status_code == 200, response.text
+    expected = json.loads(
+        (Path(__file__).parent / "fixtures" / "project_delete_statements.json").read_text()
+    )
+    dialect = "postgresql" if engine.dialect.name == "cockroachdb" else engine.dialect.name
+    assert statements == expected[dialect]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["", "factory"], ids=["flag-off", "flag-on"])
+@pytest.mark.parametrize("initially_ready", [False, True])
+@pytest.mark.parametrize("initially_sql_ready", [False, True])
+async def test_project_delete_reads_table_readiness_once(
+    client_for: Any,
+    db_uri: str,
+    features: str,
+    initially_ready: bool,
+    initially_sql_ready: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reads: list[bool] = []
+    sql_reads: list[bool] = []
+
+    def ready() -> bool:
+        value = initially_ready if not reads else not initially_ready
+        reads.append(value)
+        return value
+
+    def sql_ready() -> bool:
+        value = initially_sql_ready if not sql_reads else not initially_sql_ready
+        sql_reads.append(value)
+        return value
+
+    projects = SqlAlchemyProjectStore(
+        db_uri, factory_tables_ready=ready, sql_grants_ready=sql_ready
+    )
+    provider = DefaultProjectAccessProvider()
+    notified: list[str] = []
+    cleaned: list[str] = []
+
+    def cleanup(project: Project, *, session: sa.orm.Session) -> bool:
+        cleaned.append(project.id)
+        return True
+
+    def on_deleted(project: Project) -> None:
+        assert projects.get(project.id, user_id=None) is None
+        notified.append(project.id)
+
+    monkeypatch.setattr(provider, "on_project_deleted", on_deleted)
+    monkeypatch.setattr(provider, "cleanup_project_grants", cleanup)
+    app, client = client_for(features, project_store=projects, project_access_provider=provider)
+    project_id = await _create_project(client)
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project_id)
+            .values(config='{"factory":{}}')
+        )
+    with recorded_statements(engines=[engine]) as statements:
+        response = await client.delete(f"/v1/projects/{project_id}")
+    assert response.status_code == 200, response.text
+    assert notified == [project_id]
+    assert reads == [initially_ready]
+    assert sql_reads == [initially_sql_ready]
+    assert cleaned == ([project_id] if initially_ready else [])
+    assert statements
+    tables = {
+        table
+        for sql in statements
+        for table in re.findall(r"(?:FROM|JOIN|UPDATE|INTO) (\w+)", sql)
+    }
+    if initially_ready:
+        assert {"project_tickets", "project_identities"} <= tables
+        assert ("project_shares" in tables) is initially_sql_ready
+        if not initially_sql_ready:
+            assert not any("preferences.user_id IN" in sql for sql in statements)
+    else:
+        assert tables == {"projects"}
+        assert app.state.factory._stores == {}
+    assert projects.factory_tables_ready() is not initially_ready
+    assert projects.sql_grants_ready() is not initially_sql_ready
+
+
+@pytest.mark.parametrize("wrapped_provider", [False, True])
+def test_direct_project_cleanup_skips_unready_tables(
+    runtime_init: None, db_uri: str, tmp_path: Path, wrapped_provider: bool
+) -> None:
+    projects = SqlAlchemyProjectStore(db_uri, factory_tables_ready=lambda: False)
+    app = _app(db_uri, tmp_path, "factory", project_store=projects)
+    project = Project(
+        id=uuid.uuid4().hex, name="Cleanup", user_id=None, created_at=0, config={"factory": {}}
+    )
+    factory = app.state.factory
+    if not wrapped_provider:
+        factory._access_provider = factory._access_provider.inner
+    try:
+        with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
+            assert factory.project_cleanup_users(project) == [RESERVED_USER_LOCAL]
+            assert factory.prepare_project_deletion(project)
+            assert factory.delete_project_data(project)
+    finally:
+        factory.close()
+    assert statements == []
 
 
 @pytest.mark.asyncio
@@ -299,7 +420,14 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
     external_provider: bool,
 ) -> None:
     monkeypatch.setattr(runtime_module, "PROJECT_DELETE_MAX_BATCHES", 1)
-    app, client = client_for("factory")
+    _app, client = client_for(
+        "factory",
+        **(
+            {"project_access_provider": DefaultProjectAccessProvider()}
+            if external_provider
+            else {}
+        ),
+    )
     project_id = await _create_project(client)
     _seed(db_uri, project_id, namespace="on")
     if residual_shares:
@@ -317,9 +445,26 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
                     for index in range(residual_shares - 1)
                 ],
             )
-    if external_provider:
-        # A supported provider change leaves grants from the former SQL provider.
-        monkeypatch.setattr(app.state.factory, "_access_provider", DefaultProjectAccessProvider())
+    # A registered external provider must also drain state left by the SQL provider.
+    with get_or_create_engine(db_uri).begin() as connection:
+        members = connection.scalars(
+            sa.select(SqlProjectShare.user_id).where(
+                SqlProjectShare.workspace_id == current_workspace_id(),
+                SqlProjectShare.project_id == project_id,
+            )
+        ).all()
+        connection.execute(
+            sa.insert(SqlPreference),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "user_id": user,
+                    "key": seen_key(project_id),
+                    "value": "{}",
+                }
+                for user in members
+            ],
+        )
     tickets = SqlAlchemyProjectTicketStore(db_uri)
     for index in range(150):
         tickets.create_ticket(
@@ -341,6 +486,18 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
     if residual_shares >= 200:
         assert second.status_code == 409, second.text
         assert _factory_rows(db_uri, project_id)["project_shares"] == residual_shares - 200
+        with get_or_create_engine(db_uri).connect() as connection:
+            assert (
+                connection.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(SqlPreference)
+                    .where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.key == seen_key(project_id),
+                    )
+                )
+                == residual_shares - 200
+            )
         assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
         assert _factory_rows(db_uri, project_id)["project_identities"] == 0
         retried = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
@@ -355,6 +512,13 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
         for table, count in _factory_rows(db_uri, project_id).items()
         if table != "beta_factory_docs"
     )
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert not connection.scalars(
+            sa.select(SqlPreference.user_id).where(
+                SqlPreference.workspace_id == current_workspace_id(),
+                SqlPreference.key == seen_key(project_id),
+            )
+        ).all()
 
 
 class _PilotOnlyFlags(FeatureFlags):
@@ -365,83 +529,96 @@ class _PilotOnlyFlags(FeatureFlags):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("flags", "started"),
-    [
-        (resolve_feature_flags({"OMNIGENT_FEATURES": ""}), False),
-        (_PilotOnlyFlags(), False),
-        (resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}), True),
-    ],
-    ids=["flag-off", "per-user-flag", "deployment-wide"],
-)
-async def test_beta_retention_starts_only_where_factory_is_on_deployment_wide(
-    db_uri: str, flags: FeatureFlags, started: bool
-) -> None:
-    runtime = FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
-    )
-    task = runtime.start_beta_retention(enabled=lambda: factory_enabled(flags))
-    assert (task is not None) is started and runtime._stores == {}
-    if task is not None:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("features", "started"), [("", False), ("factory", True), ("pilot", True)]
-)
+@pytest.mark.parametrize("features", ["", "factory", "pilot", "background-closed"])
 async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
-    runtime_init: None, db_uri: str, tmp_path: Path, features: str, started: bool
+    runtime_init: None, db_uri: str, tmp_path: Path, features: str
 ) -> None:
-    app = _app(db_uri, tmp_path, "" if features == "pilot" else features)
+    from omnigent.server import session_hooks
+
+    app = _app(
+        db_uri,
+        tmp_path,
+        "" if features == "pilot" else "factory" if features == "background-closed" else features,
+    )
     if features == "pilot":
         app.state.feature_flags = _PilotOnlyFlags()
         app.state.factory_background_gate = lambda: True
+    elif features == "background-closed":
+        app.state.factory_background_gate = lambda: False
     async with app.router.lifespan_context(app):
         task = app.state.factory_retention_task
-        assert (task is not None) is started
-    assert task is None or task.done()
+        assert task is not None and not task.done()
+        assert app.state.factory in session_hooks._hooks
+    assert task.cancelled()
+    assert app.state.factory not in session_hooks._hooks
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("opens_later", [False, True], ids=["closed", "opens-later"])
 async def test_retention_asks_the_gate_before_each_run(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, beta_doc_kind: str, opens_later: bool
 ) -> None:
-    from omnigent.factory.beta import workers
+    # Real worker effects catch a startup-only gate that looks safe in loop-only tests.
+    from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 
-    runs: list[str] = []
-    gate_checked, swept = asyncio.Event(), asyncio.Event()
-    loop = asyncio.get_running_loop()
-    gate = {"on": False}
-
-    def enabled() -> bool:
-        loop.call_soon_threadsafe(gate_checked.set)
-        return gate["on"]
-
-    def sweep(store: Any, holder: str) -> int:
-        runs.append("sweep")
-        loop.call_soon_threadsafe(swept.set)
-        return 0
-
-    monkeypatch.setattr(workers, "run_purge", lambda store, holder: runs.append("purge") or 0)
-    monkeypatch.setattr(workers, "run_sweep", sweep)
+    expired, orphan = uuid.uuid4().hex, uuid.uuid4().hex
+    # Only purge can remove the live project's expired document; sweep owns the orphan.
+    SqlAlchemyProjectStore(db_uri).create(expired, "Live retention project", None)
+    store = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
+    for project in (expired, orphan):
+        assert store.put_doc(project, beta_doc_kind, "k", {"v": 1})
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(SqlBetaFactoryDoc.project_id == expired)
+            .values(expires_day=0)
+        )
+    store.close()
     runtime = FactoryRuntime(
         db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
     )
-    task = asyncio.create_task(runtime.run_beta_retention(enabled=enabled, interval_seconds=0.01))
+    closed_ticks, pass_finished = asyncio.Event(), asyncio.Event()
+    gate_open, ran, checks = False, False, 0
+
+    def enabled() -> bool:
+        nonlocal checks, ran
+        checks += 1
+        if checks >= 3:
+            closed_ticks.set()
+        if gate_open and not ran:
+            ran = True
+            return True
+        if ran:
+            pass_finished.set()
+        return False
+
+    task = runtime.start_beta_retention(enabled=enabled, interval_seconds=0.01)
     try:
-        await asyncio.wait_for(gate_checked.wait(), 2)
-        assert runs == [] and runtime._stores == {}
-        gate["on"] = True
-        await asyncio.wait_for(swept.wait(), 2)
+        assert task is not None
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            await asyncio.wait_for(closed_ticks.wait(), 5)
+            assert statements == [] and runtime._stores == {} and not ran
+            if opens_later:
+                gate_open = True
+                await asyncio.wait_for(pass_finished.wait(), 5)
+                assert any("beta_factory_docs" in sql for sql in statements)
     finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         runtime.close()
-    assert runs[:2] == ["purge", "sweep"]
+    with get_or_create_engine(db_uri).connect() as connection:
+        remaining = connection.scalar(
+            sa.select(sa.func.count())
+            .select_from(SqlBetaFactoryDoc)
+            .where(
+                SqlBetaFactoryDoc.project_id.in_([expired, orphan]),
+                SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[beta_doc_kind].code,
+            )
+        )
+    assert remaining == (0 if opens_later else 2)
+    assert task is not None and task.cancelled()
 
 
 @pytest.mark.asyncio

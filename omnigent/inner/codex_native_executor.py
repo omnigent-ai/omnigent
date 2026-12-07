@@ -493,6 +493,9 @@ async def _read_native_delivery_receipt(
     except (TimeoutError, OSError, RuntimeError, WebSocketException):
         # A missing/unreadable receipt leaves delivery uncertain; it never permits replay.
         _logger.debug("Codex delivery receipt unavailable", exc_info=True)
+    finally:
+        # The read-only probe must not add another close wait after its deadline.
+        client.discard_transport()
     return None
 
 
@@ -563,6 +566,8 @@ async def _native_delivery_request_once(
             rpc_error_code=exc.code if isinstance(exc, CodexAppServerResponseError) else None,
         )
         if isinstance(exc, (OSError, WebSocketException)):
+            # A failed delivery connection cannot hold up the independent receipt read.
+            client.discard_transport()
             if isinstance(client_message_id, str):
                 confirmed_turn = await _read_native_delivery_receipt(
                     client,

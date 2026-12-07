@@ -9,7 +9,7 @@ import re
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from starlette.datastructures import Headers
@@ -27,6 +27,7 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime import pending_inputs
+from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
 from omnigent.server.scheduled.telemetry import (
@@ -43,6 +44,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
     ConversationNotFoundError,
     ConversationStore,
+    runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
 
@@ -138,6 +140,16 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
                 origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
             )
+            # A receipt can settle this input after the list read and clear its
+            # cache entry before record recreates it. Recheck after recording.
+            saved = await asyncio.to_thread(store.get_item, session_id, item.id)
+            if (
+                saved is None
+                or saved.response_id != PENDING_INPUT_RESPONSE_ID
+                or saved.status != "incomplete"
+            ):
+                pending_inputs.resolve(session_id, pending_id)
+                continue
             conv = await asyncio.to_thread(store.get_conversation, session_id)
             if conv is not None and conv.labels.get(STARTUP_LABEL) == "cancelled":
                 pending_inputs.mark_interrupted(session_id, [pending_id])
@@ -204,21 +216,58 @@ async def deliver_turn(
     stable_id: str,
     automatic: str | None = None,
 ) -> bool | None:
+    """Accept a turn, preserving the delivered/saved, drop and retry results."""
+    result = await deliver_turn_result(
+        app, inputs, conv, text, user_id=user_id, stable_id=stable_id, automatic=automatic
+    )
+    return True if isinstance(result, str) else result
+
+
+async def deliver_turn_result(
+    app: Any,
+    inputs: ManagedStartupInputs,
+    conv: Conversation,
+    text: str,
+    *,
+    user_id: str | None,
+    stable_id: str,
+    automatic: str | None = None,
+) -> Literal["delivering", "saved", False] | None:
     """Save *text* as the session's next user turn and start delivering it.
 
-    Nothing is saved unless this server can deliver it now. A retry with the same
-    *stable_id*, 32 lowercase hex characters, finds the turn saved before rather than
-    adding another.
+    A turn can also be saved for another live replica while Factory and host
+    sharding are enabled. A retry with the same *stable_id*, 32 lowercase hex
+    characters, finds the saved turn instead of adding another.
 
-    :returns: Whether the turn will be delivered, or ``None`` to retry on its owning replica.
+    :returns: The accepted state, False to drop, or None to retry later.
     """
-    if not inputs.drains_here(app, conv):
+    local = inputs.drains_here(app, conv)
+    if not local:
         if conv.archived or conv.agent_id is None:
             return False
         saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
         if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
-            return True
-        return None
+            return "delivering"
+        flags = getattr(app.state, "feature_flags", None)
+        if not (
+            getattr(app.state, "host_sharded", False)
+            and flags is not None
+            and factory_may_be_enabled(flags)
+        ):
+            return None
+        host_store = getattr(app.state, "host_store", None)
+        remote = False
+        if conv.host_id and inputs.hosts.get(conv.host_id) is None and host_store is not None:
+            remote = await asyncio.to_thread(host_store.is_online, conv.host_id)
+        if not remote and conv.runner_id:
+            liveness = await asyncio.to_thread(inputs.conversations.get_runner_liveness, conv.id)
+            remote = (
+                liveness is not None
+                and liveness[0] == conv.runner_id
+                and runner_seen_is_fresh(liveness[1])
+            )
+        if not remote:
+            return None
     event = SessionEventInput(
         type="message",
         data={
@@ -232,10 +281,15 @@ async def deliver_turn(
             conv.id, event, user_id=user_id, headers=Headers(), first=False, automatic=automatic
         )
     except OmnigentError as exc:
-        # The id names a turn saved by an earlier try, before its text changed.
         if exc.code != ErrorCode.CONFLICT:
             raise
-    return True if await inputs.deliver_pending(app, conv.id) else None
+        # A conflict can also mean the queue refused this input before saving it.
+        saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
+        if saved is None:
+            return None
+    if not local:
+        return "saved"
+    return "delivering" if await inputs.deliver_pending(app, conv.id) else None
 
 
 class ManagedStartupInputs:
@@ -704,13 +758,10 @@ class ManagedStartupInputs:
                     head = next((item for item in items if item.status != "failed"), None)
                     if head is None:
                         await self._finish(session_id)
-                        # Stop taking wakes before the last look, so an input saved
-                        # after it starts a new task instead of waking this one.
-                        if self._drains.get(key, (None, None))[1] is wake:
-                            self._drains.pop(key)
-                        if key in self._drains or not await self.has_undelivered(session_id):
+                        # Stay registered so shutdown can join this task. An input
+                        # saved after the last read wakes it for another pass.
+                        if not await self.has_undelivered(session_id) and not wake.is_set():
                             return
-                        self._drains[key] = (task, wake)
                         continue
                     if head.status == "in_progress" and key not in self._deliveries:
                         await self._deliver(app, session_id, head)
@@ -1065,13 +1116,17 @@ class ManagedStartupInputs:
     async def _report_failure(
         self, session_id: str, failure_id: str, message: str, *, publish_status: bool = True
     ) -> None:
-        """Record a startup failure in the transcript and, by default, the session's status."""
-        from omnigent.server.routes.sessions import _publish_sandbox_status, _publish_status
+        """Record and broadcast a startup failure, and by default fail the session."""
+        from omnigent.server.routes.sessions import (
+            _publish_external_conversation_item,
+            _publish_sandbox_status,
+            _publish_status,
+        )
 
         if await asyncio.to_thread(self.conversations.get_conversation, session_id) is None:
             return
 
-        await asyncio.to_thread(
+        persisted = await asyncio.to_thread(
             self.conversations.append,
             session_id,
             [
@@ -1087,6 +1142,9 @@ class ManagedStartupInputs:
                 )
             ],
         )
+        for item in persisted:
+            if not item.deduplicated:
+                _publish_external_conversation_item(session_id, item)
         if publish_status:
             _publish_sandbox_status(session_id, "failed", message)
             _publish_status(session_id, "failed", failure_origin="startup_input_failed")
