@@ -13,6 +13,7 @@ from omnigent.runner.subagent_work import (
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result
 from omnigent.runtime.prompt import (
     EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+    SIDE_REFERENCE_ONLY_INSTRUCTIONS,
     SUBAGENT_WAKE_NOTICE_INSTRUCTION,
     SUBAGENT_WAKE_NOTICE_SHAPE,
     WORKSPACE_IMAGE_INSTRUCTION,
@@ -469,3 +470,14 @@ def test_native_startup_instructions_keep_only_stable_image_guidance() -> None:
     assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in result
     assert SUBAGENT_WAKE_NOTICE_INSTRUCTION not in result
     assert build_native_startup_instructions(None) == WORKSPACE_IMAGE_INSTRUCTION
+
+
+def test_side_chat_boundary_leaves_the_parents_running_work_to_it() -> None:
+    """A mid-turn side chat leaves the parent's unanswered request and edits to the parent."""
+    assert "not your current task" in SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    assert "tool calls" in SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    assert "had not finished answering" in SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    assert "same workspace" in SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    assert "do not investigate or finish them unless the user asks" in (
+        SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    )
