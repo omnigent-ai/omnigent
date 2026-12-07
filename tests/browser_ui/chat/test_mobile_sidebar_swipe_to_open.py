@@ -57,8 +57,9 @@ def _record_input(page: Page) -> None:
                 clientY: point.clientY ?? null,
                 targetTag: target?.tagName ?? null,
                 targetTestId: target?.getAttribute('data-testid') ?? null,
-                defaultPrevented: event.defaultPrevented,
-                drawerLeft: document.querySelector('aside[aria-label="Conversations"]')
+                // These values are sampled before the gesture hook handles the event.
+                defaultPreventedAtCapture: event.defaultPrevented,
+                drawerLeftAtCapture: document.querySelector('aside[aria-label="Conversations"]')
                   ?.getBoundingClientRect().left ?? null,
               };
               events.push(record);
