@@ -28,6 +28,10 @@ from pydantic import BaseModel, ConfigDict
 MAX_SCHEDULED_TASK_RETRIES = 5
 DEFAULT_SCHEDULED_TASK_RETRIES = 2
 
+# The project an agent-created automation's new sessions are filed into when the
+# call names none; the web dialog's DEFAULT_AUTOMATION_PROJECT uses the same name.
+DEFAULT_AUTOMATION_PROJECT_NAME = "Omnigent Automation"
+
 # What a due occurrence can do while the task's previous run is still going.
 ScheduledTaskOverlapMode = Literal["allow", "skip", "queue"]
 SCHEDULED_TASK_OVERLAP_MODES: tuple[str, ...] = get_args(ScheduledTaskOverlapMode)
