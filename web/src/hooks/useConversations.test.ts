@@ -4354,6 +4354,34 @@ describe("useDeleteProject", () => {
     onTestFinished(() => preview.mockRestore());
   });
 
+  it.each([
+    ["missing", null],
+    ["repeated", "conv_a"],
+  ])("leaves the project untouched when pagination has a %s cursor", async (_case, cursor) => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({ data: [{ id: "conv_a" }], last_id: "conv_a", has_more: true }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({ data: [{ id: "conv_b" }], last_id: cursor, has_more: true }),
+      );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+
+    await act(async () => {
+      await expect(result.current.mutateAsync({ id: "p_1", name: "Board" })).rejects.toThrow(
+        "Project session listing returned an incomplete page",
+      );
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(
+      true,
+    );
+    expect(projectsApi.deleteProjectTickets).not.toHaveBeenCalled();
+  });
+
   it("confirms tickets before any session change and preserves running confirmation", async () => {
     vi.mocked(projectsApi.deleteProjectTickets).mockResolvedValue({
       deleted: 0,

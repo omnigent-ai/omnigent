@@ -3012,7 +3012,10 @@ async function fetchAllProjectSessions(project: string): Promise<Conversation[]>
     // eslint-disable-next-line no-await-in-loop
     const page = (await res.json()) as ConversationsPage;
     for (const conv of page.data) members.set(conv.id, conv);
-    if (!page.has_more || !page.last_id) break;
+    if (!page.has_more) break;
+    if (!page.last_id || page.last_id === after) {
+      throw new Error("Project session listing returned an incomplete page");
+    }
     after = page.last_id;
   }
   return [...members.values()];
