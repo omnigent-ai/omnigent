@@ -378,17 +378,23 @@ _DIRECT_LAUNCHER = {"command": "claude-wrapper", "args": ["--"]}
 
 
 @pytest.mark.parametrize(
-    ("launch", "launcher_installed", "expected"),
+    ("launch", "launcher_installed", "claude_path_override", "expected"),
     [
-        pytest.param(_ENV_WRAPPED_LAUNCHER, True, True, id="env-wrapped"),
-        pytest.param(_ENV_WRAPPED_LAUNCHER, False, "binary-missing", id="env-wrapped-missing"),
-        pytest.param(_DIRECT_LAUNCHER, True, True, id="direct"),
-        pytest.param(_DIRECT_LAUNCHER, False, "binary-missing", id="direct-missing"),
+        pytest.param(_ENV_WRAPPED_LAUNCHER, True, False, True, id="env-wrapped"),
+        pytest.param(
+            _ENV_WRAPPED_LAUNCHER, False, False, "binary-missing", id="env-wrapped-missing"
+        ),
+        pytest.param(_DIRECT_LAUNCHER, True, False, True, id="direct"),
+        pytest.param(_DIRECT_LAUNCHER, False, False, "binary-missing", id="direct-missing"),
         pytest.param(
             {"command": "env", "args": ["WRAPPER_MODE=omni", "claude", "--"]},
             True,
+            False,
             "binary-missing",
             id="env-wrapped-claude",
+        ),
+        pytest.param(
+            _ENV_WRAPPED_LAUNCHER, True, True, "binary-missing", id="claude-path-override"
         ),
     ],
 )
@@ -397,15 +403,22 @@ def test_configured_claude_launcher_decides_claude_native_readiness(
     tmp_path: Path,
     launch: dict[str, object],
     launcher_installed: bool,
+    claude_path_override: bool,
     expected: HarnessAvailability,
 ) -> None:
-    """A configured launcher replaces the ``claude`` check unless it runs ``claude`` itself."""
+    """A configured launcher replaces the ``claude`` check unless it runs ``claude`` itself.
+
+    ``OMNIGENT_CLAUDE_PATH`` outranks the configured command when the runner spawns Claude.
+    """
     launcher_dir = tmp_path / "launcher-bin"
     launcher_dir.mkdir()
     if launcher_installed:
         _write_fake_executable(launcher_dir, "claude-wrapper", None)
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({"harness": {"claude-native": launch}}))
-    monkeypatch.delenv("OMNIGENT_CLAUDE_PATH", raising=False)
+    if claude_path_override:
+        monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(tmp_path / "missing-claude"))
+    else:
+        monkeypatch.delenv("OMNIGENT_CLAUDE_PATH", raising=False)
     monkeypatch.setenv(
         "PATH",
         os.pathsep.join([str(tmp_path / "tmux-bin"), str(launcher_dir), "/usr/bin", "/bin"]),
@@ -426,6 +439,9 @@ def test_configured_claude_launcher_decides_claude_native_readiness(
             None,
             None,
         )
+    if claude_path_override:
+        assert missing_cli is not None
+        assert missing_cli.binary == "claude"
 
 
 def test_auth_aware_native_harness_needs_auth_when_installed_not_signed_in(
