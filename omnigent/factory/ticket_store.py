@@ -126,7 +126,7 @@ ACTIVITY_COUNTER_MAX_EXECUTION_MS = 1000
 NOTIFICATION_PAGE_MAX_EXECUTION_MS = 1000
 # Session membership checks use at most SESSION_PAGE_MAX primary keys.
 SESSION_LOOKUP_MAX_EXECUTION_MS = 1000
-CARD_SESSIONS_MAX = 2
+CARD_SESSIONS_MAX = 3
 
 #: Largest page each listing returns.
 TICKET_PAGE_MAX = 100
@@ -1952,7 +1952,7 @@ class SqlAlchemyProjectTicketStore:
     # ── Linked sessions ─────────────────────────────────────────────────────
 
     def card_session_ids(self, project_id: str, ticket_ids: Sequence[str]) -> dict[str, list[str]]:
-        """Two newest links and one overflow sentinel per card, in one indexed batch."""
+        """The three newest links per card, in one indexed batch with explicit ordering."""
         project_id = _require_id(project_id, "project")
         ids = list(dict.fromkeys(_require_id(value, "ticket") for value in ticket_ids))
         if len(ids) > TICKET_PAGE_MAX:
@@ -1962,7 +1962,7 @@ class SqlAlchemyProjectTicketStore:
         link = SqlProjectTicketSession
         ranges = [
             select(
-                select(link.ticket_id, link.session_id)
+                select(link.ticket_id, link.session_id, link.created_at)
                 .with_hint(
                     link, "FORCE INDEX (ix_project_ticket_sessions_created)", dialect_name="mysql"
                 )
@@ -1972,16 +1972,44 @@ class SqlAlchemyProjectTicketStore:
                     link.ticket_id == ticket_id,
                 )
                 .order_by(link.created_at.desc(), link.session_id.desc())
-                .limit(CARD_SESSIONS_MAX + 1)
+                .limit(CARD_SESSIONS_MAX)
                 .subquery()
             )
             for ticket_id in ids
         ]
         found: dict[str, list[str]] = {ticket_id: [] for ticket_id in ids}
+        candidates = union_all(*ranges).subquery()
+        statement = select(candidates.c.ticket_id, candidates.c.session_id).order_by(
+            candidates.c.ticket_id, candidates.c.created_at.desc(), candidates.c.session_id.desc()
+        )
         with self._session("read_card_session_links") as session:
-            for ticket_id, session_id in session.execute(union_all(*ranges)):
+            for ticket_id, session_id in session.execute(statement):
                 found[ticket_id].append(self._session_ids.to_public(session_id))
         return found
+
+    def card_session_totals(self, project_id: str, ticket_ids: Sequence[str]) -> dict[str, int]:
+        """Count linked agents through each ticket's index range, without hydrating sessions."""
+        project_id = _require_id(project_id, "project")
+        ids = list(dict.fromkeys(_require_id(value, "ticket") for value in ticket_ids))
+        if len(ids) > TICKET_PAGE_MAX:
+            raise ValueError("Too many ticket cards")
+        if not ids:
+            return {}
+        link = SqlProjectTicketSession
+        with self._session("count_card_session_links") as session:
+            return dict(
+                session.execute(
+                    select(link.ticket_id, func.count())
+                    .where(
+                        link.workspace_id == current_workspace_id(),
+                        link.project_id == project_id,
+                        link.ticket_id.in_(ids),
+                    )
+                    .group_by(link.ticket_id)
+                )
+                .tuples()
+                .all()
+            )
 
     def card_asks(self, project_id: str, ticket_ids: Sequence[str]) -> dict[str, TicketEvent]:
         """The latest ask per requested card, using bounded index seeks in one statement."""

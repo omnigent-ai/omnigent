@@ -674,55 +674,71 @@ async def test_cleanup_request_stops_at_its_batch_cap(
 
 
 async def test_list_card_status_preserves_session_privacy(board: Any, db_uri: str) -> None:
-    """Guards bounded session disclosure through the real list route and current grants."""
+    """Guards four-session truncation, independent access and Respond against the panel rules."""
+    from omnigent.db.db_models import SqlProjectTicketSession
     from omnigent.db.utils import now_epoch
+    from omnigent.factory.ticket_store import EventActor
+    from omnigent.server.auth import SharingMode
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from tests.server.test_project_access_provider import _seed_session
 
     sessions = SqlAlchemyConversationStore(db_uri)
     now = now_epoch()
-    filed = await board.request("POST", title="Live work")
-    session_id = _seed_session(db_uri, ALICE)
-    sessions.set_conversation_project(session_id, board.project)
-    sessions.set_runner_id(session_id, "card-status-runner")
-    sessions.touch_runner_liveness(["card-status-runner"], now)
-    sessions.set_session_live_status(session_id, "running")
-    await board.request("PUT", f"/{filed['id']}/sessions/{session_id}")
-    listed = (await board.request("GET"))["data"][0]
-    assert listed["card_status"]["worker"]["running"] is True
-    assert listed["card_status"]["worker"]["last_activity_at"] is not None
-    assert "stalled" not in listed["card_status"]["worker"]
-
-    # Linking an inaccessible session cannot reveal even its recorded update time.
-    hidden = _seed_session(db_uri, BOB)
-    sessions.set_conversation_project(hidden, board.project)
-    sessions.set_runner_id(hidden, "hidden-runner")
-    sessions.touch_runner_liveness(["hidden-runner"], now)
-    sessions.set_session_live_status(hidden, "running")
-    private = await board.request("POST", title="Private work")
-    await board.request("PUT", f"/{private['id']}/sessions/{hidden}")
-    # Sharing-mode OFF prevents project membership from granting session access.
-    # The project owner can still read the board through ownership.
-    from omnigent.server.auth import SharingMode
-
+    ticket = await board.request("POST", title="Four agents on one ticket")
+    linked = []
+    for index, owner in enumerate((ALICE, ALICE, BOB, ALICE)):
+        session_id = _seed_session(db_uri, owner)
+        linked.append(session_id)
+        sessions.set_conversation_project(session_id, board.project)
+        sessions.set_runner_id(session_id, "roster-runner")
+        sessions.set_session_live_status(session_id, "running")
+        await board.request("PUT", f"/{ticket['id']}/sessions/{session_id}")
+        with board.factory.tickets._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicketSession)
+                .where(
+                    SqlProjectTicketSession.workspace_id == 0,
+                    SqlProjectTicketSession.project_id == board.project,
+                    SqlProjectTicketSession.ticket_id == ticket["id"],
+                    SqlProjectTicketSession.session_id == session_id,
+                )
+                .values(created_at=now + index)
+            )
+    sessions.touch_runner_liveness(["roster-runner"], now)
+    role = board.factory.identities.create_identity(
+        board.project, actor_user_id=ALICE, name="Builder"
+    )
+    board.factory.identities.set_active_session(board.project, role.id, linked[3])
+    await board.request("PATCH", f"/{ticket['id']}", add_labels=[{"key": "needs-human"}])
+    # Keep the existing routed ask's origin on the linked session.
+    board.factory.tickets.append_event(
+        board.project,
+        ticket["id"],
+        kind="ask",
+        actor=EventActor(user_id=ALICE, session_id=linked[3]),
+        payload={"reason": "question", "responders": [ALICE], "question": "Please answer"},
+    )
     board.app.state.factory_sharing_mode = lambda: SharingMode.OFF
-    rows = {row["id"]: row for row in (await board.request("GET"))["data"]}
-    assert rows[private["id"]]["card_status"]["worker"] == {
-        "running": None,
-        "last_activity_at": None,
+    listed = (await board.request("GET"))["data"][0]["card_status"]
+    assert listed["agents_total"] == 4
+    agents = listed["agents"]
+    assert [agent["session_id"] for agent in agents] == linked[:0:-1]
+    assert [agent["state"] for agent in agents] == ["running", "unknown", "running"]
+    assert agents[0]["name"] == "Builder" and agents[0]["raised_ask"] is True
+    assert agents[0]["can_respond"] is True and agents[0]["last_update"] is not None
+    assert agents[1] == {
+        "session_id": linked[2],
+        "name": None,
+        "state": "unknown",
+        "last_update": None,
+        "raised_ask": False,
+        "can_respond": False,
     }
-    assert rows[filed["id"]]["card_status"]["worker"]["running"] is True
-
-    # Overflow is unknown even when the sampled sessions have readable activity.
-    for _ in range(2):
-        extra = _seed_session(db_uri, ALICE)
-        sessions.set_conversation_project(extra, board.project)
-        await board.request("PUT", f"/{filed['id']}/sessions/{extra}")
-    rows = {row["id"]: row for row in (await board.request("GET"))["data"]}
-    assert rows[filed["id"]]["card_status"]["worker"] == {
-        "running": None,
-        "last_activity_at": None,
-    }
+    assert agents[2]["name"] == "test-agent" and agents[2]["raised_ask"] is False
+    assert agents[2]["can_respond"] is False
+    await board.request("PATCH", f"/{ticket['id']}", remove_labels=["needs-human"])
+    answered = (await board.request("GET"))["data"][0]["card_status"]["agents"]
+    assert not any(agent["raised_ask"] or agent["can_respond"] for agent in answered)
 
 
 @pytest.mark.parametrize(
@@ -760,7 +776,13 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
     detail = await board.request("GET", f"/{ticket.id}")
     assert listed["ask"] == detail["ask"]
     status = listed["card_status"]
-    assert status["worker"] == {"running": False, "last_activity_at": None}
+    assert status["agents"] == [] and status["agents_total"] == 0
+    until = {
+        "2030-01-01T10:00Z Later": 1893492000,
+        "2020-01-01T10:00Z Past": 1577872800,
+    }.get(waiting)
+    if kind == "until":
+        assert status["wait"]["until"] == until
     if kind is None:
         assert status["wait"] is None
     else:
@@ -771,7 +793,16 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
         await board.request("PATCH", f"/{ticket.id}", remove_labels=["needs-human"])
         answered = (await board.request("GET"))["data"][0]
         assert answered["ask"] is None
-        assert answered["card_status"]["wait"] is None or waiting is not None
+        if waiting is None:
+            assert answered["card_status"]["wait"] is None
+        else:
+            assert answered["card_status"]["wait"] == {
+                "kind": "until",
+                "reason": None,
+                "responders": [],
+                "raised_at": None,
+                "until": until,
+            }
 
 
 @pytest.mark.parametrize("count", [1, 100])
@@ -807,7 +838,7 @@ async def test_list_card_query_budget_is_constant(
             labels=[{"key": "needs-human"}],
             events=[("ask", {"reason": "question", "responders": [BOB]})],
         )
-        for _ in range(2):
+        for _ in range(4):
             session = sessions.create_conversation(
                 agent_id=AGENT_ID,
                 project_id=board.project,
@@ -818,17 +849,45 @@ async def test_list_card_query_budget_is_constant(
             sessions.set_session_live_status(session.id, "idle")
             board.factory.tickets.link_session(board.project, ticket.id, session.id)
     sessions.touch_runner_liveness(["budget-runner"], now_epoch())
-    with recorded_statements(db_uri) as observed:
-        listed = await board.request("GET", "?limit=100", user=user)
+    candidate_reads = []
+
+    def record_candidates(_conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any) -> None:
+        if "FROM conversations" in sql and " IN (" in sql:
+            # One additional binding scopes the batch to its workspace.
+            candidate_reads.append(len(params) - 1)
+
+    engine = board.factory.tickets._engine
+    sa.event.listen(engine, "before_cursor_execute", record_candidates)
+    try:
+        with recorded_statements(db_uri) as observed:
+            listed = await board.request("GET", "?limit=100", user=user)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_candidates)
+    assert candidate_reads and max(candidate_reads) == min(3 * count, 200)
 
     def selects(statements: list[str]) -> list[str]:
         return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     extra = len(selects(observed)) - len(selects(baseline))
-    assert extra == {"direct": 8, "project": 12, "restricted": 15}[access_mode], selects(observed)
-    assert len(selects(observed)) == {"direct": 12, "project": 18, "restricted": 21}[access_mode]
+    assert extra == {"direct": 11, "project": 15, "restricted": 18}[access_mode], selects(observed)
+    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 24}[access_mode]
     assert len(listed["data"]) == count
-    assert all(row["card_status"]["worker"]["running"] is False for row in listed["data"])
+    assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
+    assert all(len(row["card_status"]["agents"]) == 3 for row in listed["data"])
+    known = [
+        agent
+        for row in listed["data"]
+        for agent in row["card_status"]["agents"]
+        if agent["state"] != "unknown"
+    ]
+    assert len(known) == min(3 * count, 200)
+    assert all(agent["state"] == "idle" for agent in known)
+    if count == 100:
+        assert all(
+            [agent["state"] for agent in row["card_status"]["agents"]]
+            == ["idle", "idle", "unknown"]
+            for row in listed["data"]
+        )
     assert all(row["ask"]["responders"] == [BOB] for row in listed["data"])
 
 
@@ -862,48 +921,97 @@ async def test_list_card_session_facts_follow_live_read_access(board: Any, db_ur
             .where(SqlConversation.workspace_id == 0, SqlConversation.id == session.id)
             .values(updated_at=now - 3600)
         )
-    for status, age, expected in (
-        ("running", 0, True),
-        ("idle", 0, False),
-        ("waiting", 0, False),
-        ("running", 91, None),
+    for status, age, pending, blocked, error, expected, respond in (
+        ("running", 0, 0, None, "", "running", False),
+        ("idle", 0, 0, None, "", "idle", False),
+        ("waiting", 0, 0, None, "", "waiting", False),
+        ("failed", 0, 0, None, "", "error", False),
+        ("running", 91, 0, None, "", "unknown", False),
+        ("idle", 0, 2, None, "", "waiting for approval", True),
+        ("running", 0, 0, "approval", "", "waiting for approval", True),
+        ("idle", 91, 0, None, "disconnected", "disconnected", False),
+        ("idle", 0, 0, None, "error", "error", False),
     ):
+        sessions.set_pending_elicitation_count(session.id, pending)
+        sessions.set_blocked_on(session.id, blocked)
+        sessions.set_labels(
+            session.id, {"omnigent.latest_activity_error": error}, updated_at=now - 3600
+        )
         sessions.set_session_live_status(session.id, status)
         sessions.touch_runner_liveness(["facts-runner"], now - age)
         row = (await board.request("GET", user=AS_BOB))["data"][0]
-        assert row["card_status"]["worker"] == {
-            "running": expected,
-            "last_activity_at": now - 3600,
+        assert row["card_status"]["agents"][0] == {
+            "session_id": session.id,
+            "name": "test-agent",
+            "state": expected,
+            "last_update": now - 3600,
+            "raised_ask": False,
+            "can_respond": respond,
         }
         assert row["card_status"]["observed_at"] >= now
+    sessions.set_session_live_status(session.id, "running")
+    sessions.set_labels(session.id, {"omnigent.latest_activity_error": ""}, updated_at=now - 3600)
     sessions.touch_runner_liveness(["facts-runner"], now_epoch())
-    unknown = {"running": None, "last_activity_at": None}
+    unknown = {
+        "session_id": session.id,
+        "name": None,
+        "state": "unknown",
+        "last_update": None,
+        "raised_ask": False,
+        "can_respond": False,
+    }
 
     # A shared board can remain readable while restricted project sharing hides a session.
     board.app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
-    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["worker"] == unknown
+    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["agents"][
+        0
+    ] == unknown
     cannot_open = await board.client.get(f"/v1/sessions/{session.id}", headers=AS_BOB)
     assert cannot_open.status_code in (403, 404)
     permissions.grant(BOB, session.id, LEVEL_READ)
-    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["worker"][
-        "running"
-    ] is True
+    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["agents"][0][
+        "state"
+    ] == "running"
     permissions.revoke(BOB, session.id)
-    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["worker"] == unknown
+    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["agents"][
+        0
+    ] == unknown
     permissions.grant(RESERVED_USER_PUBLIC, session.id, LEVEL_READ)
-    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["worker"][
-        "running"
-    ] is True
+    assert (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["agents"][0][
+        "state"
+    ] == "running"
     permissions.revoke(RESERVED_USER_PUBLIC, session.id)
     board.app.state.factory_sharing_mode = lambda: SharingMode.ON
 
+    sessions.update_conversation(session.id, archived=True)
+    archived = (await board.request("GET"))["data"][0]["card_status"]["agents"][0]
+    assert archived["state"] == "archived" and archived["can_respond"] is False
+    sessions.update_conversation(session.id, archived=False)
+
+    # A driver failure must degrade the projection without dropping the ticket list.
+    def fail_session_read(_conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any) -> None:
+        if "FROM conversations" in sql:
+            raise sa.exc.OperationalError(sql, params, RuntimeError("Session lookup unavailable"))
+
+    engine = board.factory.tickets._engine
+    sa.event.listen(engine, "before_cursor_execute", fail_session_read)
+    try:
+        failed_read = (await board.request("GET"))["data"][0]
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", fail_session_read)
+    assert failed_read["card_status"]["agents"][0] == unknown
+    assert failed_read["card_status"]["agents_total"] == 1
+
     # Cross-project and sub-agent links are deliberately outside this bounded projection.
     sessions.set_conversation_project(session.id, None)
-    assert (await board.request("GET"))["data"][0]["card_status"]["worker"] == unknown
+    assert (await board.request("GET"))["data"][0]["card_status"]["agents"][0] == unknown
     sessions.set_conversation_project(session.id, board.project)
     child = sessions.create_conversation(
         agent_id=AGENT_ID, parent_conversation_id=session.id, project_id=board.project
     )
     await board.request("DELETE", f"/{ticket['id']}/sessions/{session.id}")
     await board.request("PUT", f"/{ticket['id']}/sessions/{child.id}")
-    assert (await board.request("GET"))["data"][0]["card_status"]["worker"] == unknown
+    assert (await board.request("GET"))["data"][0]["card_status"]["agents"][0] == {
+        **unknown,
+        "session_id": child.id,
+    }

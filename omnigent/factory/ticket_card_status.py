@@ -11,14 +11,16 @@ from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.factory.access import FactoryAccess, FactoryCaller
 from omnigent.factory.asks import needs_human, open_ask
+from omnigent.factory.identity_store import IDENTITY_PAGE_MAX
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import CARD_SESSIONS_MAX, parse_id
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC, effective_admin
 from omnigent.server.permissions import project_session_levels, resolved_allows
 from omnigent.stores.conversation_store import runner_seen_is_fresh
+from omnigent.stores.conversation_store.activity_error import LATEST_ACTIVITY_ERROR_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
-_UNKNOWN_WORKER = {"running": None, "last_activity_at": None}
+CARD_CANDIDATES_MAX = 200
 
 
 def _readable(
@@ -98,28 +100,70 @@ def _wait(row: dict[str, Any], ask: dict[str, Any] | None) -> dict[str, Any] | N
     }
 
 
-def _worker(
-    ids: list[str], sessions: dict[str, Conversation], readable: set[str], now: int
+def _agent_state(session: Conversation, now: int) -> str:
+    """The roster's state words, from persisted approval, turn and error observations."""
+    if session.archived:
+        return "archived"
+    if (session.pending_elicitation_count or 0) > 0 or (
+        session.live_status == "running" and session.blocked_on
+    ):
+        return "waiting for approval"
+    fresh = session.runner_id is not None and runner_seen_is_fresh(session.runner_last_seen, now)
+    if session.live_status == "running":
+        return "running" if fresh else "unknown"
+    error = session.labels.get(LATEST_ACTIVITY_ERROR_LABEL_KEY)
+    if error == "disconnected" and not fresh:
+        return "disconnected"
+    if error == "error" or (session.live_status == "failed" and error != "disconnected"):
+        return "error"
+    if session.background_work_running:
+        return "running" if fresh else "unknown"
+    return session.live_status or "unknown"
+
+
+def _agent(
+    session_id: str,
+    sessions: dict[str, Conversation],
+    readable: set[str],
+    names: dict[str, str],
+    ask: dict[str, Any] | None,
+    now: int,
 ) -> dict[str, Any]:
-    if len(ids) > CARD_SESSIONS_MAX or any(session_id not in readable for session_id in ids):
-        return dict(_UNKNOWN_WORKER)
-    if not ids:
-        return {"running": False, "last_activity_at": None}
-    running: list[bool | None] = []
-    for session_id in ids:
-        session = sessions[session_id]
-        if session.archived:
-            running.append(False)
-        elif session.runner_id is None or not runner_seen_is_fresh(session.runner_last_seen, now):
-            running.append(None)
-        elif session.live_status in ("running", "idle", "waiting", "failed"):
-            running.append(session.live_status == "running")
-        else:
-            running.append(None)
-    return {
-        "running": True if True in running else None if None in running else False,
-        "last_activity_at": max(sessions[session_id].updated_at for session_id in ids),
+    row: dict[str, Any] = {
+        "session_id": session_id,
+        "name": None,
+        "state": "unknown",
+        "last_update": None,
+        "raised_ask": False,
+        "can_respond": False,
     }
+    if session_id not in readable:
+        return row
+    session = sessions[session_id]
+    state = _agent_state(session, now)
+    raised_ask = bool(
+        ask and ask["reason"] == "question" and ask["raised_by_session_id"] == session_id
+    )
+    return {
+        **row,
+        "name": names.get(session_id) or session.title,
+        "state": state,
+        "last_update": session.updated_at,
+        "raised_ask": raised_ask,
+        "can_respond": not session.archived and (raised_ask or state == "waiting for approval"),
+    }
+
+
+def _candidates(links: dict[str, list[str]]) -> list[str]:
+    """Share the page cap across cards before allocating each card's next agent."""
+    return list(
+        dict.fromkeys(
+            ids[index]
+            for index in range(CARD_SESSIONS_MAX)
+            for ids in links.values()
+            if index < len(ids)
+        )
+    )[:CARD_CANDIDATES_MAX]
 
 
 def enrich_ticket_page(
@@ -128,28 +172,26 @@ def enrich_ticket_page(
     access: FactoryAccess,
     page: dict[str, Any],
 ) -> dict[str, Any]:
-    """Add persisted asks and readable session facts; never open transcripts or infer progress."""
+    """Add recorded waits and independent agent rows without inferring progress."""
     rows = page["data"]
     if not rows:
         return page
     now = now_epoch()
+    ticket_ids = [row["id"] for row in rows]
     asks = factory.tickets.card_asks(
         caller.project.id, [row["id"] for row in rows if needs_human(row["labels"]) is not None]
     )
+    totals = None
+    links: dict[str, list[str]] = {}
     sessions: dict[str, Conversation] = {}
     readable: set[str] = set()
-    links: dict[str, list[str]] = {}
+    names: dict[str, str] = {}
     try:
-        links = factory.tickets.card_session_ids(caller.project.id, [row["id"] for row in rows])
-        ids = list(
-            dict.fromkeys(
-                session_id
-                for values in links.values()
-                if len(values) <= CARD_SESSIONS_MAX
-                for session_id in values
-            )
+        totals = factory.tickets.card_session_totals(caller.project.id, ticket_ids)
+        links = factory.tickets.card_session_ids(caller.project.id, ticket_ids)
+        sessions = access.conversation_store.get_conversations(
+            _candidates(links), label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY,)
         )
-        sessions = access.conversation_store.get_conversations(ids, label_keys=())
         eligible = [
             session
             for session in sessions.values()
@@ -157,8 +199,32 @@ def enrich_ticket_page(
             and parse_id(session.project_id) == parse_id(caller.project.id)
         ]
         readable = _readable(access, caller.user_id, eligible)
+        if readable:
+            roles = factory.identities.list_identities(caller.project.id, limit=IDENTITY_PAGE_MAX)
+            if factory.agent_store is not None:
+                agents = factory.agent_store.get_names(
+                    list(
+                        {
+                            session.agent_id
+                            for session in sessions.values()
+                            if session.id in readable and session.agent_id is not None
+                        }
+                    )
+                )
+                names = {
+                    session.id: agents[session.agent_id]
+                    for session in sessions.values()
+                    if session.id in readable and session.agent_id in agents
+                }
+            names.update(
+                {
+                    role.active_session_id: role.name
+                    for role in roles.items
+                    if role.active_session_id is not None and role.active_session_id in readable
+                }
+            )
     except Exception:
-        _logger.exception("Could not read ticket card session status")
+        _logger.exception("Could not read ticket card agent status")
     for row in rows:
         ask = open_ask(
             row["labels"],
@@ -170,8 +236,12 @@ def enrich_ticket_page(
         row["card_status"] = {
             "observed_at": now,
             "wait": _wait(row, row["ask"]),
-            "worker": _worker(links[row["id"]], sessions, readable, now)
+            "agents": [
+                _agent(session_id, sessions, readable, names, row["ask"], now)
+                for session_id in links[row["id"]]
+            ]
             if row["id"] in links
-            else dict(_UNKNOWN_WORKER),
+            else None,
+            "agents_total": totals.get(row["id"], 0) if totals is not None else None,
         }
     return page
