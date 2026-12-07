@@ -627,7 +627,8 @@ describe("Expanded Factory ticket", () => {
 
   it("preserves description and comment drafts and keeps property errors in the main column", async () => {
     vi.stubGlobal("omnigentDesktop", { kind: "electron" });
-    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900);
+    let panelWidth = 899;
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => panelWidth);
     const pullRequestsPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/pull-requests`;
     serve({
       owned: true,
@@ -641,7 +642,7 @@ describe("Expanded Factory ticket", () => {
           : undefined;
       },
     });
-    renderHome(true);
+    const client = renderHome(true);
     const panel = await openTicketCard();
     fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
     const title = within(panel).getByRole("textbox", { name: "Title" });
@@ -680,14 +681,31 @@ describe("Expanded Factory ticket", () => {
       pullRequestUrl.setSelectionRange(8, 26);
     });
     fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
-    expect(within(panel).getByRole("textbox", { name: "Pull request URL" })).toBe(pullRequestUrl);
-    expect(pullRequestUrl).toHaveValue("https://github.com/example/repo/pull/7");
-    expect(pullRequestUrl).toHaveFocus();
-    expect(pullRequestUrl).toHaveProperty("selectionStart", 8);
-    expect(pullRequestUrl).toHaveProperty("selectionEnd", 26);
+    const expectPullRequestDraft = () => {
+      expect(within(panel).getByRole("textbox", { name: "Pull request URL" })).toBe(pullRequestUrl);
+      expect(pullRequestUrl).toHaveValue("https://github.com/example/repo/pull/7");
+      expect(pullRequestUrl).toHaveFocus();
+      expect(pullRequestUrl).toHaveProperty("selectionStart", 8);
+      expect(pullRequestUrl).toHaveProperty("selectionEnd", 26);
+    };
+    const resizePanel = async (width: number) => {
+      panelWidth = width;
+      await act(async () => {
+        client.setQueryData<FactorySettings>(
+          factoryKeys.settings(PROJECT_ID),
+          (settings) => settings && { ...settings, mandate: `panel width ${width}` },
+        );
+      });
+    };
     expect(screen.queryByRole("separator", { name: "Resize ticket panel" })).toBeNull();
     expect(aside.style.width).toBe("");
-    const properties = within(panel).getByRole("complementary", { name: "Ticket properties" });
+    expect(within(panel).queryByRole("complementary", { name: "Ticket properties" })).toBeNull();
+    expectPullRequestDraft();
+    await resizePanel(900);
+    const properties = await within(panel).findByRole("complementary", {
+      name: "Ticket properties",
+    });
+    expectPullRequestDraft();
     expect(within(properties).getByText("Requested by")).toBeInTheDocument();
     expect(within(properties).queryByText("Owner")).toBeNull();
     expect(within(properties).queryByText("Cost")).toBeNull();
@@ -703,13 +721,14 @@ describe("Expanded Factory ticket", () => {
       pullRequestUrl.focus();
       pullRequestUrl.setSelectionRange(8, 26);
     });
+    await resizePanel(899);
+    await waitFor(() =>
+      expect(within(panel).queryByRole("complementary", { name: "Ticket properties" })).toBeNull(),
+    );
+    expectPullRequestDraft();
     fireEvent.click(within(panel).getByRole("button", { name: "Restore ticket panel" }));
     expect(screen.getByTestId("factory-ticket-board")).toBe(board);
-    expect(within(panel).getByRole("textbox", { name: "Pull request URL" })).toBe(pullRequestUrl);
-    expect(pullRequestUrl).toHaveValue("https://github.com/example/repo/pull/7");
-    expect(pullRequestUrl).toHaveFocus();
-    expect(pullRequestUrl).toHaveProperty("selectionStart", 8);
-    expect(pullRequestUrl).toHaveProperty("selectionEnd", 26);
+    expectPullRequestDraft();
     expect(board.scrollLeft).toBe(123);
     expect(aside).toHaveStyle({ width: `${initialWidth + 20}px` });
     expect(within(panel).getByRole("textbox", { name: "Description" })).toBe(description);
