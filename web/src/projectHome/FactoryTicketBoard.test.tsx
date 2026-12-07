@@ -1181,6 +1181,11 @@ describe("Factory Summary navigation", () => {
     ],
   };
   const reply = (_method: string, path: string): Reply | undefined => {
+    if (path === `/v1/projects/${PROJECT_ID}/tickets/search`)
+      return [
+        200,
+        { data: [{ ...ticket(), match: { field: "title", snippet: "" } }], next_cursor: null },
+      ];
     if (path === valuesPath) return [200, kpis];
     if (path === prsPath)
       return [
@@ -1213,77 +1218,83 @@ describe("Factory Summary navigation", () => {
     return undefined;
   };
 
-  it.each([LEVEL_READ, LEVEL_EDIT])(
-    "keeps section state, reads lazily and respects access level %s",
-    async (level) => {
-      const recorded = serve({
-        owned: false,
-        level,
-        betaAvailable: true,
-        override: (method, path) =>
-          path === `/v1/projects/${PROJECT_ID}/factory/beta/spend`
-            ? [404, { detail: "Not found" }]
-            : reply(method, path),
-      });
-      renderHome(false, undefined, { factoryAvailable: true });
-      const summary = await screen.findByRole("link", { name: "Summary" });
-      const reads = () =>
-        recorded.filter(({ path }) =>
-          [valuesPath, prsPath, statsPath, telemetryPath].some((prefix) => path.startsWith(prefix)),
-        );
-      expect(reads()).toEqual([]);
-      fireEvent.click(summary);
-      await screen.findByRole("region", { name: "Shipped" });
-      expect(screen.getByRole("heading", { name: "KPIs · Beta" })).toBeVisible();
-      expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
-      expect(reads().map(({ path }) => path)).toEqual([`${valuesPath}?days=7`]);
-      fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
-      await waitFor(() => expect(reads()).toHaveLength(2));
-      await screen.findByRole("region", { name: "Shipped" });
-      const detail = screen.getByText("Daily values").closest("details")!;
-      detail.open = true;
-      fireEvent.click(screen.getByRole("link", { name: "Insights" }));
-      await screen.findByRole("region", { name: "Work started" });
-      expect(screen.getByRole("heading", { name: "Insights · Beta" })).toBeVisible();
-      expect(reads().map(({ path }) => path)).toEqual([
-        `${valuesPath}?days=7`,
-        `${valuesPath}?days=30`,
-        `${telemetryPath}?days=7`,
-      ]);
-      expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
-      fireEvent.click(screen.getByRole("link", { name: "Pull requests" }));
-      await screen.findByText("No commit reports loaded.");
-      expect(screen.getByRole("heading", { name: "Pull requests · Beta" })).toBeVisible();
-      expect(screen.queryByRole("button", { name: "Rebuild PR list" }) !== null).toBe(
-        level === LEVEL_EDIT,
+  it("keeps section state and reads lazily", async () => {
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (method, path) =>
+        path === `/v1/projects/${PROJECT_ID}/factory/beta/spend`
+          ? [404, { detail: "Not found" }]
+          : reply(method, path),
+    });
+    renderHome(false, undefined, { factoryAvailable: true });
+    const summary = await screen.findByRole("link", { name: "Summary" });
+    const reads = () =>
+      recorded.filter(({ path }) =>
+        [valuesPath, prsPath, statsPath, telemetryPath].some((prefix) => path.startsWith(prefix)),
       );
-      expect(
-        recorded.some(({ method, path }) => method === "POST" && path.startsWith(prsPath)),
-      ).toBe(false);
-      fireEvent.click(screen.getByRole("link", { name: "Board" }));
-      expect(screen.queryByRole("navigation", { name: "Summary sections" })).toBeNull();
-      const summaryUrl = new URL(
-        screen.getByRole("link", { name: "Summary" }).getAttribute("href")!,
-        "https://example.test",
-      );
-      expect(Object.fromEntries(summaryUrl.searchParams)).toEqual({
-        tab: "summary",
-        section: "prs",
-      });
-      fireEvent.click(screen.getByRole("link", { name: "Summary" }));
-      expect(screen.getByRole("link", { name: "Pull requests" })).toHaveAttribute(
-        "aria-current",
-        "page",
-      );
-      fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
-      expect(screen.getByLabelText("Window")).toHaveValue("30");
-      expect(screen.getByText("Daily values").closest("details")).toHaveAttribute("open");
-      expect(reads()).toHaveLength(5);
-    },
-  );
+    expect(reads()).toEqual([]);
+    fireEvent.click(summary);
+    await screen.findByRole("region", { name: "Shipped" });
+    expect(screen.getByRole("heading", { name: "KPIs · Beta" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
+    expect(reads().map(({ path }) => path)).toEqual([`${valuesPath}?days=7`]);
+    fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+    await waitFor(() => expect(reads()).toHaveLength(2));
+    await screen.findByRole("region", { name: "Shipped" });
+    const detail = screen.getByText("Daily values").closest("details")!;
+    detail.open = true;
+    fireEvent.click(screen.getByRole("link", { name: "Insights" }));
+    await screen.findByRole("region", { name: "Work started" });
+    expect(screen.getByRole("heading", { name: "Insights · Beta" })).toBeVisible();
+    expect(reads().map(({ path }) => path)).toEqual([
+      `${valuesPath}?days=7`,
+      `${valuesPath}?days=30`,
+      `${telemetryPath}?days=7`,
+    ]);
+    expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "Pull requests" }));
+    await screen.findByText("No commit reports loaded.");
+    expect(screen.getByRole("heading", { name: "Pull requests · Beta" })).toBeVisible();
+    expect(recorded.some(({ method, path }) => method === "POST" && path.startsWith(prsPath))).toBe(
+      false,
+    );
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+    expect(screen.queryByRole("navigation", { name: "Summary sections" })).toBeNull();
+    const summaryUrl = new URL(
+      screen.getByRole("link", { name: "Summary" }).getAttribute("href")!,
+      "https://example.test",
+    );
+    expect(Object.fromEntries(summaryUrl.searchParams)).toEqual({
+      tab: "summary",
+      section: "prs",
+    });
+    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+    expect(screen.getByRole("link", { name: "Pull requests" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    expect(screen.getByText("Daily values").closest("details")).toHaveAttribute("open");
+    expect(reads()).toHaveLength(5);
+  });
+
+  it.each([LEVEL_READ, LEVEL_EDIT])("respects PR rebuild permission at level %s", async (level) => {
+    const recorded = serve({ owned: false, level, betaAvailable: true, override: reply });
+    renderHome(false, "/projects/Payments?tab=summary&section=prs", { factoryAvailable: true });
+    await screen.findByText("No commit reports loaded.");
+    expect(screen.queryByRole("button", { name: "Rebuild PR list" }) !== null).toBe(
+      level === LEVEL_EDIT,
+    );
+    expect(recorded.some(({ method, path }) => method === "POST" && path.startsWith(prsPath))).toBe(
+      false,
+    );
+  });
 
   it.each(["prs", "unknown"])(
-    "opens section %s directly and preserves unrelated URL state",
+    "opens section %s directly, reveals ticket searches and preserves unrelated URL state",
     async (section) => {
       const recorded = serve({
         owned: true,
@@ -1302,6 +1313,22 @@ describe("Factory Summary navigation", () => {
       expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
       expect(recorded.some(({ path }) => path.startsWith(valuesPath))).toBe(section !== "prs");
       expect(recorded.some(({ path }) => path.startsWith(prsPath))).toBe(section === "prs");
+      fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
+        target: { value: "login redirect" },
+      });
+      const results = await screen.findByRole("region", { name: "Ticket search results" });
+      expect(
+        await within(results).findByRole("link", { name: /Fix the login redirect/ }),
+      ).toBeVisible();
+      expect(screen.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
+      expect(screen.queryByRole("navigation", { name: "Summary sections" })).toBeNull();
+      expect(screen.getByRole("searchbox", { name: "Search tickets" })).toHaveValue(
+        "login redirect",
+      );
+      const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
+      expect(Object.fromEntries(location.searchParams)).toEqual({ section, folder: "notes" });
+      fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+      expect(screen.getByRole("link", { name: chosen })).toHaveAttribute("aria-current", "page");
     },
   );
 

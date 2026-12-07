@@ -10,6 +10,8 @@ above it on narrow layouts.
 - `navigation`: Board / Summary and section links preserve URL state, support
   direct links and keep the KPI window and expanded daily values when switching.
   Files opens and closes independently of the selected Board / Summary tab.
+  Entering a ticket query in Summary opens Board search, preserving the query,
+  remembered Summary section and unrelated URL parameters.
 - `lazy-reads`: Only the selected Summary section starts reads; hidden insights
   stop polling. Files covering Summary on a phone also pauses its reads without
   losing section controls. Factory and beta availability still gate the entire view.
