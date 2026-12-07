@@ -2086,12 +2086,17 @@ describe("hill climber failed actions", () => {
       } as never);
     interrupted("not_started");
     await waitFor(() => expect(document.body.textContent).toContain("Didn't start"));
-    // A reason outside the list, or an inherited property name, shows nothing of its own.
+    // The same action, only its reason changes: the page shows the new reason.
+    interrupted("runner_offline");
+    await waitFor(() => expect(document.body.textContent).toContain("Lost its session's host"));
+    expect(document.body.textContent).not.toContain("Didn't start");
+    // A reason outside the list, or an inherited property name, shows no text of its own.
     interrupted("some_unlisted_reason");
     await waitFor(() => expect(document.body.textContent).toContain("Ended: interrupted"));
     expect(document.body.textContent).not.toContain("unlisted");
     interrupted("constructor");
-    await waitFor(() => expect(document.body.textContent).toContain("Ended: interrupted"));
+    await waitFor(() => expect(document.body.textContent).not.toContain("Lost its session's host"));
+    expect(document.body.textContent).toContain("Ended: interrupted");
     expect(document.body.textContent).not.toContain("function");
   });
 

@@ -562,7 +562,7 @@ export const SPACE_INTERACTION_HELPERS = `
         const prev = actions.get(it.id);
         // A slower watch can return an older open state after another saw completion.
         if (prev && !OPEN.includes(prev.status) && OPEN.includes(it.status)) continue;
-        if (!prev || prev.status !== it.status || prev.summary !== it.summary) changed = true;
+        if (!prev || prev.status !== it.status || prev.summary !== it.summary || prev.reason !== it.reason) changed = true;
         actions.set(it.id, it);
         const index = tracked.indexOf(it.id);
         if (index !== -1 && !OPEN.includes(it.status)) { tracked.splice(index, 1); finished = true; }
