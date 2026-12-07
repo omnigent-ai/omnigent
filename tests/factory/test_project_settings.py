@@ -246,11 +246,15 @@ def test_identity_settings_name_the_projects_identities_and_stay_bounded(
     assert project is not None and project.config["factory"]["retired_roles"] == {role.id: retired}
     refused(ErrorCode.INVALID_INPUT, router_identity=role.id)
 
+    assert identities.identity_exists(project_id, role.id)  # Retirement keeps the row.
+    assert not identities.identity_exists(uuid.uuid4().hex, role.id)
+
     # Deleting an identity drops the settings that name it.
     other = identities.create_identity(project_id, actor_user_id=OWNER, name="Ops")
     settings.update(project_id, actor_user_id=OWNER, changes={"router_identity": other.id})
     for identity_id in (role.id, other.id):
         assert identities.delete_identity(project_id, identity_id, actor_user_id=OWNER)
+        assert not identities.identity_exists(project_id, identity_id)
     stored = projects.get(project_id, user_id=OWNER)
     assert stored is not None and stored.config["factory"] == {"enabled": True}
 
