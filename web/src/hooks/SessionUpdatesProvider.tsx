@@ -452,24 +452,21 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     pushWatched();
   }, [pushWatched, activeId, sidebarIds]);
 
-  // Freeze the fallback slice key (the modal host over all seen sessions) once
-  // the session list first loads, then start the updates socket — which keys
-  // its `?omnigent_slice_key=` off that frozen value. Gating start() on the
-  // latch (rather than starting eagerly) matters ONLY for this WS: it's a
-  // persistent connection, so starting pre-latch (empty map → no key) and then
-  // re-keying would force a reconnect. Ordinary `authenticatedFetch` fallback
-  // routes (e.g. /v1/hosts) don't gate — they just read the frozen value and a
-  // pre-latch miss self-corrects on their next refetch.
+  // Start the updates socket as soon as identity is known, without waiting for
+  // the session list: the open session and its sub-agents are watched from the
+  // route alone, and a slow or failing list must not hold back their pushes.
   //
-  // Latch on the first SUCCESSFUL conversations query, not merely a settled one:
-  // the queryFn seeds `_sessionHosts` from every row before it resolves, so a
-  // success means the map already reflects this user's hosts (an empty map is
-  // then a genuinely zero-session user → null fallback, gate still releases). An
-  // error settle is NOT latched — freezing a null key there would pin the page
-  // even after a retry loads real hosts; react-query retries the list, and the
-  // socket starts on that first success (nothing to stream before the list loads
-  // anyway). The session list itself is NOT gated on the modal (it populates the
-  // map the modal reads; gating it on the modal would deadlock).
+  // The list still picks the fallback slice key (the modal host over all seen
+  // sessions), which `?omnigent_slice_key=` on the socket carries. The socket
+  // opens with the unlatched fallback key; once the first SUCCESSFUL own list
+  // freezes the modal host, `refreshRouting()` moves the socket onto it if the
+  // key changed. An error settle is NOT latched: freezing a null key there
+  // would pin the page even after a retry loads real hosts. The queryFn seeds
+  // `_sessionHosts` from every row before it resolves, so a success means the
+  // map already reflects this user's hosts (an empty map is then a genuinely
+  // zero-session user -> null fallback). The session list itself is NOT gated
+  // on the modal (it populates the map the modal reads; gating it would
+  // deadlock).
   useEffect(() => {
     if (!identityReady) return;
     let cacheUnsub: (() => void) | null = null;
@@ -501,12 +498,15 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
         );
       });
       resolveModalHost(ownHostIds.filter((id): id is string => id !== null));
-      sessionUpdatesSocket.start();
+      sessionUpdatesSocket.refreshRouting();
       return true;
     };
-    // Already succeeded (cache warm from a prior mount)? Start immediately.
-    // Otherwise wait for the first success, then start once and unsubscribe.
-    if (!tryResolveAndStart()) {
+    // Already succeeded (cache warm from a prior mount)? Latch immediately.
+    // Otherwise wait for the first success, then latch once and unsubscribe.
+    const latched = tryResolveAndStart();
+    // After the latch attempt, so a warm cache opens the socket on the final key.
+    sessionUpdatesSocket.start();
+    if (!latched) {
       cacheUnsub = queryClient.getQueryCache().subscribe(() => {
         if (tryResolveAndStart()) cacheUnsub?.();
       });

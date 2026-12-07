@@ -1,5 +1,11 @@
 import { useState } from "react";
-import { BarChart3Icon, GitPullRequestIcon, SparklesIcon, TargetIcon } from "lucide-react";
+import {
+  BarChart3Icon,
+  CoinsIcon,
+  GitPullRequestIcon,
+  SparklesIcon,
+  TargetIcon,
+} from "lucide-react";
 import { Link, useLocation } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { FactoryProjectInsights, INSIGHTS_DESCRIPTION } from "./FactoryProjectInsights";
@@ -8,8 +14,15 @@ import { FactoryProjectKpis } from "./FactoryProjectKpis";
 import { FactoryProjectPrMetrics } from "./FactoryProjectPrMetrics";
 import { teamAccess } from "./FactoryTeamDialog";
 import { FactoryProjectHighlights } from "./FactoryProjectHighlights";
+import { FactoryProjectSpendBreakdown } from "./FactoryProjectSpendBreakdown";
 
 const SECTIONS = [
+  {
+    key: "spend",
+    label: "Spend breakdown",
+    icon: CoinsIcon,
+    about: "Saved approximate spend allocations by role or ticket, with fixed snapshot dates.",
+  },
   {
     key: "highlights",
     label: "Highlights",
@@ -88,7 +101,7 @@ export function FactoryProjectSummary({
           </ul>
         </nav>
         <div className="min-h-0 min-w-0 flex-1 overflow-y-auto pr-1 pb-4 [scrollbar-gutter:stable]">
-          {(selected === "kpis" || selected === "highlights") && (
+          {(selected === "kpis" || selected === "highlights" || selected === "spend") && (
             <div className="flex flex-wrap items-center gap-2">
               <label htmlFor={`summary-days-${projectId}`} className="text-sm">
                 Window
@@ -126,6 +139,14 @@ export function FactoryProjectSummary({
                   />
                 )}
               </header>
+              {key === "spend" && (
+                <FactoryProjectSpendBreakdown
+                  projectId={projectId}
+                  days={days}
+                  permissionLevel={permissionLevel}
+                  active={active && selected === key}
+                />
+              )}
               {key === "highlights" && (
                 <FactoryProjectHighlights
                   projectId={projectId}
