@@ -1,0 +1,69 @@
+import type { Comment } from "@/hooks/useComments";
+import type { CommentReply } from "@/hooks/useCommentReplies";
+
+export const COMMENT_THREAD_LANGUAGE = "omnigent-comment-thread";
+
+export interface CommentThreadSnapshot {
+  v: 1;
+  comment: Pick<
+    Comment,
+    | "id"
+    | "path"
+    | "anchor_content"
+    | "start_index"
+    | "end_index"
+    | "body"
+    | "created_by"
+    | "status"
+  >;
+  replies: Pick<CommentReply, "author_kind" | "created_by" | "created_at" | "body">[];
+  omitted: number;
+}
+
+function nullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function nonnegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Validate the versioned snapshot and leave agent instructions out of display data. */
+export function parseCommentThread(code: string): CommentThreadSnapshot | null {
+  try {
+    const value = JSON.parse(code);
+    if (!value || value.v !== 1 || typeof value.instruction !== "string") return null;
+    const comment = value.comment;
+    if (
+      !comment ||
+      typeof comment.id !== "string" ||
+      !comment.id ||
+      typeof comment.path !== "string" ||
+      !comment.path ||
+      !nullableString(comment.anchor_content) ||
+      !nonnegativeInteger(comment.start_index) ||
+      !nonnegativeInteger(comment.end_index) ||
+      comment.end_index < comment.start_index ||
+      typeof comment.body !== "string" ||
+      !nullableString(comment.created_by) ||
+      (comment.status !== "draft" && comment.status !== "addressed") ||
+      !nonnegativeInteger(value.omitted) ||
+      !Array.isArray(value.replies) ||
+      value.replies.length > 20 ||
+      !value.replies.every((reply: unknown) => {
+        if (!reply || typeof reply !== "object") return false;
+        const item = reply as Record<string, unknown>;
+        return (
+          (item.author_kind === "user" || item.author_kind === "agent") &&
+          nullableString(item.created_by) &&
+          nonnegativeInteger(item.created_at) &&
+          typeof item.body === "string"
+        );
+      })
+    )
+      return null;
+    return { v: 1, comment, replies: value.replies, omitted: value.omitted };
+  } catch {
+    return null;
+  }
+}

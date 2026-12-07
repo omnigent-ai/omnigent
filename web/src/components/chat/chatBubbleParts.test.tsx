@@ -14,6 +14,7 @@ import type { ConversationItem } from "@/lib/conversationItems";
 import type { PendingInput } from "@/lib/types";
 import { SESSION_MENTION_HINT } from "@/lib/composerMentions";
 import { PEER_SESSION_MESSAGES_STORAGE_KEY } from "@/lib/peerSessionMessagePreferences";
+import { commentThreadSnapshot, commentThreadFence } from "@/test/commentThreads";
 import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import type { Comment } from "@/hooks/useComments";
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
@@ -550,6 +551,125 @@ describe("UserBubble literal text", () => {
     expect(screen.getByText("Expand the prompt to read more review comments.")).toBeVisible();
     await user.click(screen.getByRole("button", { name: /Show full prompt/ }));
     expect(screen.getByRole("region", { name: "Local review comment preview" })).toHaveTextContent(
+      "word word word",
+    );
+  });
+
+  it("renders Address All as thread cards with bounded replies and scoped comment links", () => {
+    const snapshot = commentThreadSnapshot({
+      replies: [
+        { author_kind: "user", created_by: null, created_at: 1, body: "Older reply" },
+        { author_kind: "user", created_by: null, created_at: 2, body: "My follow-up" },
+        {
+          author_kind: "user",
+          created_by: "reader@example.test",
+          created_at: 3,
+          body: "Another question",
+        },
+        { author_kind: "agent", created_by: "Helper", created_at: 4, body: "Agent answer" },
+      ],
+      omitted: 2,
+    });
+    const second = commentThreadSnapshot({
+      comment: {
+        ...snapshot.comment,
+        id: "comment-2",
+        path: "docs/你好.md",
+        body: "**Unicode** and `code`\n\n```ts\nconst greeting = '你好';\n```",
+      },
+    });
+    const text = `Please address the following review comments.\n\n${commentThreadFence(snapshot)}\n\n${commentThreadFence(second)}`;
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <ConversationScopeContext.Provider value="thread-session">
+            <BubbleView
+              bubble={{
+                kind: "user",
+                itemId: "thread-send",
+                content: [{ type: "input_text", text }],
+              }}
+              isLastAssistant={false}
+            />
+          </ConversationScopeContext.Provider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    const cards = screen.getAllByRole("region", { name: "Comment thread preview" });
+    expect(cards).toHaveLength(2);
+    expect(cards[0]).toHaveTextContent(snapshot.comment.path);
+    expect(within(cards[0]).getByText(snapshot.comment.anchor_content!)).toHaveClass("truncate");
+    expect(cards[0]).toHaveTextContent(snapshot.comment.body);
+    expect(cards[0]).toHaveTextContent("3 earlier replies");
+    expect(cards[0]).not.toHaveTextContent("Older reply");
+    for (const label of [
+      "You",
+      "reader@example.test",
+      "Helper",
+      "Agent",
+      "My follow-up",
+      "Another question",
+      "Agent answer",
+    ])
+      expect(cards[0]).toHaveTextContent(label);
+    expect(within(cards[0]).getByRole("link", { name: "Open comment" })).toHaveAttribute(
+      "href",
+      "/c/thread-session?file=src%2Fexample.ts&comment=comment-1",
+    );
+    expect(cards[1]).toHaveTextContent("Unicode and code");
+    expect(screen.getAllByText("Asked the agent to reply in this thread")).toHaveLength(2);
+    expect(screen.getByTestId("message-bubble")).not.toHaveTextContent("reply_to_comment");
+    expect(within(cards[1]).getByRole("button", { name: "Copy Code" })).toBeVisible();
+  });
+
+  it.each(["{", JSON.stringify({ ...commentThreadSnapshot(), v: 2 })])(
+    "falls back to an ordinary code block for an invalid thread snapshot (%s)",
+    (json) => {
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <BubbleView
+            bubble={{
+              kind: "user",
+              itemId: "invalid-thread",
+              content: [
+                { type: "input_text", text: `\`\`\`omnigent-comment-thread\n${json}\n\`\`\`` },
+              ],
+            }}
+            isLastAssistant={false}
+          />
+        </QueryClientProvider>,
+      );
+      expect(screen.queryByRole("region", { name: "Comment thread preview" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Copy Code" })).toBeVisible();
+    },
+  );
+
+  it("hides an incomplete collapsed thread snapshot until the full prompt is expanded", async () => {
+    const user = userEvent.setup();
+    const text = commentThreadFence(
+      commentThreadSnapshot({
+        comment: { ...commentThreadSnapshot().comment, body: "word ".repeat(2600) },
+      }),
+    );
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <BubbleView
+            bubble={{
+              kind: "user",
+              itemId: "long-thread",
+              content: [{ type: "input_text", text }],
+            }}
+            isLastAssistant={false}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.queryByRole("region", { name: "Comment thread preview" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy Code" })).toBeNull();
+    expect(screen.getByTestId("message-bubble")).not.toHaveTextContent("reply_to_comment");
+    await user.click(screen.getByRole("button", { name: /Show full prompt/ }));
+    expect(screen.getByRole("region", { name: "Comment thread preview" })).toHaveTextContent(
       "word word word",
     );
   });

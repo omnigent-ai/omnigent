@@ -11,6 +11,11 @@ import { cn } from "@/lib/utils";
 import { ShellCommandContext } from "@/shell/ShellCommandContext";
 import type { Comment } from "@/hooks/useComments";
 import { useMarkFullscreenOverlayOpen } from "@/hooks/useMarkFullscreenOverlayOpen";
+import {
+  COMMENT_THREAD_LANGUAGE,
+  parseCommentThread,
+  type CommentThreadSnapshot,
+} from "@/lib/commentThreads";
 import { LOCAL_REVIEW_COMMENT_LANGUAGE, parseLocalReviewComment } from "@/lib/localReviewComments";
 import type { UIMessage } from "ai";
 import { ChevronLeftIcon, ChevronRightIcon, PlayIcon, XIcon } from "lucide-react";
@@ -355,6 +360,7 @@ export type MessageResponseProps = Omit<StreamdownProps, "rehypePlugins" | "merm
   isStreaming?: boolean;
   /** Render sent review snapshots as cards; nested comment bodies remain ordinary Markdown. */
   renderLocalReviewComment?: (comment: Comment) => ReactNode;
+  renderCommentThread?: (thread: CommentThreadSnapshot) => ReactNode;
   /**
    * Rehype plugins that run once sanitizing and hardening are done, for markup the caller's own
    * components draw, such as GitHub's alerts in a pull request comment. Their output isn't
@@ -363,6 +369,9 @@ export type MessageResponseProps = Omit<StreamdownProps, "rehypePlugins" | "merm
    */
   rehypePluginsAfterSanitizing?: NonNullable<StreamdownProps["rehypePlugins"]>;
 };
+
+const CommentThreadRendererContext =
+  createContext<MessageResponseProps["renderCommentThread"]>(undefined);
 
 const LocalReviewCommentRendererContext =
   createContext<MessageResponseProps["renderLocalReviewComment"]>(undefined);
@@ -672,6 +681,7 @@ export function ChatCodeBlockPre({
 }: ComponentProps<"pre"> & { [UNCLOSED_FENCE_PROP]?: unknown }) {
   const code = extractCodeText(children);
   const renderLocalReviewComment = useContext(LocalReviewCommentRendererContext);
+  const renderCommentThread = useContext(CommentThreadRendererContext);
   const getCode = useCallback(() => code, [code]);
   const shellCommands = useContext(ShellCommandContext);
   const codeProps = isValidElement<{ language?: string; className?: string }>(children)
@@ -748,6 +758,15 @@ export function ChatCodeBlockPre({
     if (comment) return renderLocalReviewComment(comment);
   }
 
+  if (
+    renderCommentThread &&
+    isValidElement<{ className?: string }>(children) &&
+    children.props.className?.split(/\s+/).includes(`language-${COMMENT_THREAD_LANGUAGE}`)
+  ) {
+    const thread = parseCommentThread(code);
+    if (thread) return renderCommentThread(thread);
+  }
+
   // A chart draws only after its closing fence, so a reply that stops mid-spec stays code.
   if (isChart && !fenceOpen && !unclosedFence) {
     return <VegaLiteChart spec={code} source={codeBlock(block)} />;
@@ -799,6 +818,7 @@ export const MessageResponse = memo(
     allowCharts = false,
     isStreaming = false,
     renderLocalReviewComment,
+    renderCommentThread,
     rehypePluginsAfterSanitizing,
     ...props
   }: MessageResponseProps) => {
@@ -854,34 +874,36 @@ export const MessageResponse = memo(
     return (
       <MarkdownErrorBoundary source={props.children}>
         <ShellCommandContext.Provider value={shellAction}>
-          <LocalReviewCommentRendererContext.Provider value={renderLocalReviewComment}>
-            <StreamingTextContext.Provider value={isStreaming}>
-              <ChartFenceContext.Provider value={renderCharts}>
-                {/* Streamdown is memoized and its comparator ignores the mermaid prop,
+          <CommentThreadRendererContext.Provider value={renderCommentThread}>
+            <LocalReviewCommentRendererContext.Provider value={renderLocalReviewComment}>
+              <StreamingTextContext.Provider value={isStreaming}>
+                <ChartFenceContext.Provider value={renderCharts}>
+                  {/* Streamdown is memoized and its comparator ignores the mermaid prop,
               so remount on theme change to recolor already-rendered diagrams. */}
-                <Streamdown
-                  key={themeMode}
-                  // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
-                  className={cn(
-                    "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
-                    className,
-                  )}
-                  plugins={STREAMDOWN_PLUGINS}
-                  // Let links open on a plain click (and cmd/ctrl-click in a new tab)
-                  // instead of Streamdown's default "Open external link?" modal.
-                  linkSafety={CHAT_LINK_SAFETY}
-                  {...props}
-                  BlockComponent={StreamingTextBlock}
-                  components={messageComponents}
-                  controls={messageControls}
-                  mermaid={mermaidOptions}
-                  remarkPlugins={remarkPlugins}
-                  // Block remote image fetches that can exfiltrate data through URLs.
-                  rehypePlugins={rehypePlugins}
-                />
-              </ChartFenceContext.Provider>
-            </StreamingTextContext.Provider>
-          </LocalReviewCommentRendererContext.Provider>
+                  <Streamdown
+                    key={themeMode}
+                    // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
+                    className={cn(
+                      "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+                      className,
+                    )}
+                    plugins={STREAMDOWN_PLUGINS}
+                    // Let links open on a plain click (and cmd/ctrl-click in a new tab)
+                    // instead of Streamdown's default "Open external link?" modal.
+                    linkSafety={CHAT_LINK_SAFETY}
+                    {...props}
+                    BlockComponent={StreamingTextBlock}
+                    components={messageComponents}
+                    controls={messageControls}
+                    mermaid={mermaidOptions}
+                    remarkPlugins={remarkPlugins}
+                    // Block remote image fetches that can exfiltrate data through URLs.
+                    rehypePlugins={rehypePlugins}
+                  />
+                </ChartFenceContext.Provider>
+              </StreamingTextContext.Provider>
+            </LocalReviewCommentRendererContext.Provider>
+          </CommentThreadRendererContext.Provider>
         </ShellCommandContext.Provider>
       </MarkdownErrorBoundary>
     );

@@ -55,12 +55,16 @@ afterEach(() => {
   clearSessionDrafts();
 });
 
-function wrapperWith(queryClient: QueryClient, gridEnabled = false) {
+function wrapperWith(queryClient: QueryClient, gridEnabled = false, cards = false) {
   return ({ children }: { children: ReactNode }) =>
     createElement(
       CapabilitiesContext.Provider,
       {
-        value: { ...FALLBACK_SERVER_INFO, features: { grid_sessions_display_ui: gridEnabled } },
+        value: {
+          ...FALLBACK_SERVER_INFO,
+          comment_send_cards: cards,
+          features: { grid_sessions_display_ui: gridEnabled },
+        },
       },
       createElement(QueryClientProvider, { client: queryClient }, children),
     );
@@ -354,6 +358,28 @@ describe("useSendCommentsToAgent", () => {
       wrapper: wrapperWith(queryClient, gridEnabled),
     });
   }
+
+  it.each([true, false])(
+    "requests cards only on capable servers (%s), for Ask agent and Address All",
+    async (cards) => {
+      fetchMock.mockResolvedValue(
+        mockResponse({ formatted_message: "context", sent_comment_ids: ["c1"] }),
+      );
+      const { result } = renderHook(() => useSendCommentsToAgent("conv_1", "ag_1"), {
+        wrapper: wrapperWith(new QueryClient(), false, cards),
+      });
+      const askAgent = { comment_ids: ["c1"], mark_addressed: false };
+      const addressAll = { comment_ids: ["c1", "c2"] };
+      await result.current.mutateAsync(askAgent);
+      await result.current.mutateAsync(addressAll);
+      expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body))).toEqual(
+        [askAgent, addressAll].map((payload) => ({
+          ...payload,
+          ...(cards ? { format: "cards" } : {}),
+        })),
+      );
+    },
+  );
 
   it("passes the Open flag without changing Address All defaults", async () => {
     fetchMock.mockResolvedValue(

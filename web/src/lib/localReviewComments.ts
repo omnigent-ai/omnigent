@@ -1,3 +1,4 @@
+import { COMMENT_THREAD_LANGUAGE } from "./commentThreads";
 import type { Comment } from "@/hooks/useComments";
 import type { ReviewThreadAnchor } from "./pullRequestReviewThreads";
 
@@ -73,8 +74,9 @@ export function parseLocalReviewComment(code: string): Comment | null {
 
 /** A collapsed prompt must not expose a snapshot cut in the middle of its JSON. */
 export function omitIncompleteLocalReviewComment(text: string): string {
-  const start = text.lastIndexOf(LOCAL_REVIEW_COMMENT_FENCE);
-  if (start < 0 || text.indexOf("\n```", start + LOCAL_REVIEW_COMMENT_FENCE.length) >= 0) {
+  const fences = [LOCAL_REVIEW_COMMENT_FENCE, `\`\`\`${COMMENT_THREAD_LANGUAGE}\n`];
+  const start = Math.max(...fences.map((fence) => text.lastIndexOf(fence)));
+  if (start < 0 || text.indexOf("\n```", start + 4) >= 0) {
     return text;
   }
   return `${text.slice(0, start)}_Expand the prompt to read more review comments._`;
