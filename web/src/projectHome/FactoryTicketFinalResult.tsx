@@ -3,11 +3,9 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { factoryKeys, type FactoryStage, type Ticket } from "@/lib/factoryApi";
+import { factoryKeys, type Ticket } from "@/lib/factoryApi";
 import {
   getTicketFinalResult,
-  normalizedResultStages,
-  resultSettingsFingerprint,
   ticketFinalResultKey,
   type TicketFinalResult,
 } from "@/lib/factoryTicketResults";
@@ -20,38 +18,19 @@ import { useSessionReadable } from "./FactoryTicketRoles";
 export function FactoryTicketFinalResult({
   projectId,
   ticket,
-  stages,
+  fingerprint,
   active,
   updating,
   fallbackSessionId,
 }: {
   projectId: string;
   ticket: Pick<Ticket, "id" | "stage_id" | "last_position">;
-  stages: readonly FactoryStage[];
+  fingerprint: string | null;
   active: boolean;
   updating: boolean;
   fallbackSessionId: string | null;
 }) {
   const client = useQueryClient();
-  const settings = normalizedResultStages(stages);
-  const [digest, setDigest] = useState<{ settings: string; value: string | null } | null>(null);
-  const [attempt, retryDigest] = useState(0);
-  useEffect(() => {
-    let current = true;
-    void resultSettingsFingerprint(settings).then(
-      (value) => {
-        if (current) setDigest({ settings, value });
-      },
-      () => {
-        if (current) setDigest({ settings, value: null });
-      },
-    );
-    return () => {
-      current = false;
-    };
-  }, [settings, attempt]);
-  const fingerprint = digest?.settings === settings ? digest.value : null;
-  const digestPending = digest?.settings !== settings;
   const prefix = ticketFinalResultKey(projectId, ticket.id);
   const query = useQuery<TicketFinalResult | null>({
     queryKey: [...prefix, ticket.stage_id, ticket.last_position, fingerprint],
@@ -112,7 +91,8 @@ export function FactoryTicketFinalResult({
       });
   }, [ahead, client, projectId, ticket.id, ticket.last_position]);
 
-  if (!active) return null;
+  // Older settings readers cannot establish freshness, so omit the optional pin.
+  if (!active || fingerprint === null) return null;
   if (query.error instanceof ApiError && [401, 403, 404].includes(query.error.status)) return null;
   const data = query.data;
   const matches =
@@ -121,8 +101,7 @@ export function FactoryTicketFinalResult({
     fingerprint !== null &&
     data.stage_settings_fingerprint === fingerprint;
   if (matches && data.state === "not_completed") return null;
-  const pending =
-    updating || digestPending || (fingerprint !== null && (query.isFetching || query.isPending));
+  const pending = updating || query.isFetching || query.isPending;
   const present =
     !pending && !query.isError && matches && data.state === "present" ? data.result : null;
   return (
@@ -176,11 +155,7 @@ export function FactoryTicketFinalResult({
                   queryKey: factoryKeys.ticket(projectId, ticket.id),
                   exact: true,
                 });
-              else if (fingerprint !== null) void query.refetch();
-              else {
-                setDigest(null);
-                retryDigest((value) => value + 1);
-              }
+              else void query.refetch();
             }}
           >
             Try again

@@ -125,7 +125,10 @@ async def test_flushes_at_threshold_or_after_one_second(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("remote", [False, True], ids=["all", "session"])
-async def test_gate_and_direct_hook_equivalence(db_uri: str, remote: bool) -> None:
+@pytest.mark.parametrize("local_eligible", [False, True], ids=["local-closed", "local-open"])
+async def test_gate_and_direct_hook_equivalence(
+    db_uri: str, remote: bool, local_eligible: bool
+) -> None:
     # The real project gate and SQL budget catch flag-off work and changed local timing.
     board = _Board(db_uri)
     transport = _Transport()
@@ -136,14 +139,33 @@ async def test_gate_and_direct_hook_equivalence(db_uri: str, remote: bool) -> No
     assert conversation is not None
     direct: list[Any] = []
     local: list[Any] = []
-    runtime.on_turn_end(direct.append, enabled=lambda: True)
-    runtime.on_turn_end(local.append, enabled=lambda: True, local=True)
+    runtime.on_turn_end(direct.append, enabled=lambda: True, eligible=lambda: not remote)
+    runtime.on_turn_end(
+        local.append, enabled=lambda: True, local=True, eligible=lambda: local_eligible
+    )
     runtime.on_cost_delta(direct.append, enabled=lambda: True)
     if remote:
+        runtime._background_enabled = lambda: False
+        runtime.start_beta_hooks()
         runtime.start_session_events(transport)
     try:
-        runtime.turn_end(conversation, None, "completed")
-        assert [event.conversation for event in local] == [conversation]
+        if remote:
+            # The sender still captures with usage closed, even without eligible callbacks.
+            captured = runtime.capture_turn_end(
+                session_id,
+                None,
+                board.conversations,
+                before_position=None,
+                last_item_id=None,
+                capture_current=True,
+            )
+            assert captured == conversation
+            runtime.stored_turn_end(captured, None, "completed", board.conversations)
+        else:
+            runtime.turn_end(conversation, None, "completed")
+        assert [event.conversation for event in local] == (
+            [conversation] if local_eligible else []
+        )
         runtime.cost_delta(conversation, None, 0.00152)
         if remote:
             sender = runtime._session_event_sender

@@ -237,7 +237,8 @@ the header menu), and each place is a separate entry point.
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
-  The board’s **Team** button opens the mandate, roles and role-session controls.
+  The board’s **Team** button opens the roles and role-session controls, starting
+  on the Lead.
   Under **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
   Any selected reviewer can approve changes; tickets entering review go to the
@@ -732,7 +733,13 @@ the header menu), and each place is a separate entry point.
   into one **Finished** strip that opens them together, cards in a cancelled
   stage are muted, and Editors change stages, end stages and their Done or
   Cancelled outcomes from the project menu's **Edit stages**, which also sets
-  each stage's color and icon and, for the owner, the **Review stage**. Lane
+  each stage's color and icon and, for the owner, the **Review stage**. The same
+  menu's **Edit mandate** (owner and Managers) opens the project's mandate on
+  **Write**, beside a rendered **Preview**, and **Save** stores it; a long
+  mandate shows its size against the 32,000-byte limit. Everyone else who can
+  read the project gets **View mandate**, a read-only rendered view, so a shared
+  Viewer's ⋯ menu holds only that item
+  (`web/src/projectHome/FactoryMandateDialog.test.tsx`). Lane
   headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;

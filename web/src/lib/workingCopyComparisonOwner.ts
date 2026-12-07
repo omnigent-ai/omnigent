@@ -53,6 +53,8 @@ export interface ComparisonOwnerSnapshot {
   accessEpoch: number;
   /** Bumped each time the person chooses a comparison here, even the one shown. */
   choices: number;
+  /** The host, not the runner, lists the last commit's changes; see `hostListsHead`. */
+  hostListsHead: boolean;
 }
 
 export interface ComparisonOwnerDependencies {
@@ -96,6 +98,8 @@ export interface ComparisonOwnerDependencies {
 /** Re-list visible changes this often, and more slowly after a slow or failed list. */
 export const POLL_MS = 30_000;
 export const SLOW_POLL_MS = 120_000;
+/** While the host captures its first snapshot of HEAD, so its changes show soon after. */
+export const SNAPSHOT_PENDING_POLL_MS = 2_000;
 /** A list slower than this switches to the slow poll. */
 export const SLOW_LIST_MS = 2_000;
 /** Automatic shows uncommitted changes if no comparison arrives within this. */
@@ -493,12 +497,21 @@ export class WorkingCopyComparisonOwner {
 
   /**
    * The comparison the session lists from its host: a typed one, the branch point (null),
-   * the last commit in a repository folder, or none (undefined) when the runner lists it.
+   * the last commit when the host lists it, or none (undefined) when the runner lists it.
    */
   private listedSpec(session: SessionState): RevisionSpec | null | undefined {
     if (session.custom) return session.custom;
     if (this.intent !== "head" && !session.headOverride) return null;
-    return this.repository ? LAST_COMMIT_SPEC : undefined;
+    return this.hostListsHead(session) ? LAST_COMMIT_SPEC : undefined;
+  }
+
+  /**
+   * Whether the host lists the last commit's changes: in a repository folder, which the runner
+   * doesn't list, or where the host serves them from snapshot commits.
+   */
+  private hostListsHead(session: SessionState): boolean {
+    if (this.repository) return true;
+    return session.route?.state === "served" && session.route.snapshots === true;
   }
 
   /** Whether the session shows a comparison its host lists. */
@@ -658,8 +671,9 @@ export class WorkingCopyComparisonOwner {
   }
 
   /**
-   * In a repository folder, switching between the branch point and the last commit lists the
-   * other one from the host; what was listed for the previous one goes.
+   * Where the host lists both, in a repository folder or a workspace whose host keeps
+   * snapshots, switching between the branch point and the last commit lists the other one
+   * at once; what was listed for the previous one goes.
    */
   private followListedComparison(session: SessionState): void {
     const spec = this.listedSpec(session);
@@ -667,7 +681,8 @@ export class WorkingCopyComparisonOwner {
     if (session.listedKey === key) return;
     const previous = session.listedKey;
     session.listedKey = key;
-    if (previous === null || key === null || !this.repository) return;
+    if (previous === null || key === null) return;
+    if (!this.repository && !this.hostListsHead(session)) return;
     this.abortList(session);
     session.established = null;
     session.problem = null;
@@ -775,7 +790,11 @@ export class WorkingCopyComparisonOwner {
     session.pollTimer = undefined;
     const surfaced = consumers.some((consumer) => consumer.kind === "surface");
     if (!surfaced || !this.deps.documentVisible()) return;
-    const interval = session.slow ? SLOW_POLL_MS : POLL_MS;
+    const interval = session.established?.snapshotPending
+      ? SNAPSHOT_PENDING_POLL_MS
+      : session.slow
+        ? SLOW_POLL_MS
+        : POLL_MS;
     const due = Math.max(0, session.lastFinishedAt + interval - this.deps.now());
     session.pollTimer = this.deps.setTimeout(() => {
       session.pollTimer = undefined;
@@ -871,6 +890,7 @@ export class WorkingCopyComparisonOwner {
       headOverride: session.headOverride,
       accessEpoch: session.accessEpoch,
       choices: session.choices,
+      hostListsHead: this.hostListsHead(session),
     };
   }
 
@@ -887,6 +907,7 @@ export class WorkingCopyComparisonOwner {
       previous.headOverride === next.headOverride &&
       previous.accessEpoch === next.accessEpoch &&
       previous.choices === next.choices &&
+      previous.hostListsHead === next.hostListsHead &&
       sameRevisions(previous.custom, next.custom) &&
       previous.workspace === next.workspace &&
       JSON.stringify(previous.support) === JSON.stringify(next.support) &&
