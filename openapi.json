@@ -4340,6 +4340,7 @@
           },
           "source": {
             "enum": [
+              "antigravity",
               "claude",
               "codex",
               "kimi",
@@ -4797,6 +4798,7 @@
             "anyOf": [
               {
                 "enum": [
+                  "antigravity",
                   "claude",
                   "codex",
                   "kimi",

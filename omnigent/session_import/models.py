@@ -4,16 +4,38 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Literal
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.conversation import synthesize_conversation_title
 
-ImportSource = Literal["claude", "codex", "kimi", "kiro", "opencode", "pi", "qwen"]
+ImportSource = Literal[
+    "antigravity",
+    "claude",
+    "codex",
+    "kimi",
+    "kiro",
+    "opencode",
+    "pi",
+    "qwen",
+]
 
 # Upper bound on items in one imported session. The import API rejects a larger
 # session; the Codex loader may first trim it to its last compaction.
 MAX_IMPORT_ITEMS = 100_000
+MAX_EXTERNAL_SESSION_ID_LENGTH = 128
+MAX_RESPONSE_ID_LENGTH = 64
+
+
+def bounded_response_id(response_id: str) -> str:
+    """Keep short native ids readable and hash long ids without collisions."""
+    if len(response_id) <= MAX_RESPONSE_ID_LENGTH:
+        return response_id
+    harness, separator, _ = response_id.partition(":")
+    prefix = f"{harness}:sha256:" if separator else "sha256:"
+    digest_length = MAX_RESPONSE_ID_LENGTH - len(prefix)
+    return prefix + sha256(response_id.encode()).hexdigest()[:digest_length]
 
 
 def import_item_payload(item: NewConversationItem) -> dict[str, object]:

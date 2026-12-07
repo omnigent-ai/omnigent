@@ -48,11 +48,17 @@ from omnigent.harnesses.opencode_native.client import (
 )
 from omnigent.host.frames import IMPORT_SESSION_MAX_REASSEMBLED_CHARS
 from omnigent.onboarding.opencode_auth import opencode_db_path
+from omnigent.session_import.antigravity import (
+    list_recent_antigravity_sessions,
+    load_antigravity_session,
+)
 from omnigent.session_import.models import (
+    MAX_EXTERNAL_SESSION_ID_LENGTH,
     MAX_IMPORT_ITEMS,
     ImportSource,
     LocalSessionImport,
     SessionImportNotFoundError,
+    bounded_response_id,
     from_last_compaction,
     import_item_payload,
 )
@@ -61,10 +67,10 @@ _logger = logging.getLogger(__name__)
 
 _PI_IMPORT_SESSION_ID_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 _OPENCODE_IMPORT_SESSION_ID_RE = re.compile(r"ses_[A-Za-z0-9_-]+")
-_MAX_EXTERNAL_SESSION_ID_LENGTH = 128
-_MAX_RESPONSE_ID_LENGTH = 64
+_MAX_EXTERNAL_SESSION_ID_LENGTH = MAX_EXTERNAL_SESSION_ID_LENGTH
 _OPENCODE_IMPORT_START_TIMEOUT_SECONDS = 120.0
 _T = TypeVar("_T")
+_bounded_response_id = bounded_response_id
 
 # Claude transcript size above which import keeps only the last compaction onward.
 # See docs/session-compaction.md.
@@ -81,16 +87,6 @@ def _exceeds_compaction_trim_size(path: Path) -> bool:
         return path.stat().st_size > _IMPORT_COMPACT_TRIM_BYTES
     except OSError:
         return False
-
-
-def _bounded_response_id(response_id: str) -> str:
-    """Keep short native ids readable and hash long ids without collisions."""
-    if len(response_id) <= _MAX_RESPONSE_ID_LENGTH:
-        return response_id
-    harness, separator, _ = response_id.partition(":")
-    prefix = f"{harness}:sha256:" if separator else "sha256:"
-    digest_length = _MAX_RESPONSE_ID_LENGTH - len(prefix)
-    return prefix + sha256(response_id.encode()).hexdigest()[:digest_length]
 
 
 def _find_transcript(root: Path, session_id: str) -> Path | None:
@@ -386,6 +382,9 @@ def _recent_local_sessions_with_recency(
     limit: int,
 ) -> list[tuple[str, float]]:
     """List recent ``(session_id, recency)`` pairs for one local harness, newest first."""
+    if source == "antigravity":
+        return list_recent_antigravity_sessions(limit=limit)
+
     if source == "claude":
         configured_home = os.environ.get("CLAUDE_CONFIG_DIR")
         home = Path(configured_home).expanduser() if configured_home else Path.home() / ".claude"
@@ -1915,6 +1914,8 @@ def load_opencode_session(session_id: str) -> LocalSessionImport:
 
 def load_local_session(source: ImportSource, session_id: str) -> LocalSessionImport:
     """Load one local session from the selected first-party harness."""
+    if source == "antigravity":
+        return load_antigravity_session(session_id)
     if source == "claude":
         return load_claude_session(session_id)
     if source == "codex":
@@ -1934,6 +1935,7 @@ def load_local_session(source: ImportSource, session_id: str) -> LocalSessionImp
 
 __all__ = [
     "list_recent_local_session_ids",
+    "load_antigravity_session",
     "load_claude_session",
     "load_codex_session",
     "load_kimi_session",

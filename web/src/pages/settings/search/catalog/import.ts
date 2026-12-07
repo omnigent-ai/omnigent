@@ -9,6 +9,7 @@ export const IMPORT_SOURCES: readonly { value: ImportSourceSelector; label: stri
   { value: "codex", label: "Codex" },
   { value: "opencode", label: "OpenCode" },
   { value: "pi", label: "Pi" },
+  { value: "antigravity", label: "Antigravity" },
   { value: "qwen", label: "Qwen" },
   { value: "kiro", label: "Kiro" },
   { value: "kimi", label: "Kimi" },

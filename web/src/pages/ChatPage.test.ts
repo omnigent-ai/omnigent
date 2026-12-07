@@ -2017,9 +2017,9 @@ describe("unboundSessionResumableInApp", () => {
   });
 
   it("blocks imports whose context does not carry to a chosen host", () => {
-    // kimi has no resume path; kiro/qwen resume only from a local file on the
-    // original machine — a chosen host would launch with no context.
-    for (const src of ["kimi", "kiro", "qwen"]) {
+    // kimi has no resume path; antigravity/kiro/qwen resume only from a local
+    // file on the original machine — a chosen host would launch with no context.
+    for (const src of ["antigravity", "kimi", "kiro", "qwen"]) {
       expect(unboundSessionResumableInApp({ ...owner, importSource: src })).toBe(false);
     }
   });
