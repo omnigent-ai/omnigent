@@ -2535,8 +2535,14 @@ def _persist_native_cumulative_usage(
     # must never lower it. When an in-flight estimate later resolves below a
     # prior peak the clamp keeps the peak — conservative (the gate errs toward
     # MORE enforcement, never less), which is the safe direction for a budget.
+    # A restarted Claude reports from the displayed total and never saw that
+    # peak, so a lower report still adds its display growth on top of it.
     if policy_cost is not None:
-        current["policy_cost_usd"] = max(old_policy_cost, float(policy_cost))
+        if float(policy_cost) >= old_policy_cost:
+            current["policy_cost_usd"] = float(policy_cost)
+        else:
+            display_growth = float(current.get("total_cost_usd", 0.0) or 0.0) - old_cost
+            current["policy_cost_usd"] = old_policy_cost + max(0.0, display_growth)
     if subagent_costs:
         stored = current.get("subagent_costs_usd")
         merged: dict[str, float] = dict(stored) if isinstance(stored, dict) else {}
