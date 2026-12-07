@@ -1,4 +1,9 @@
-import { CirclePauseIcon, HourglassIcon } from "lucide-react";
+import {
+  BadgeCheckIcon,
+  CirclePauseIcon,
+  HourglassIcon,
+  MessageCircleQuestionMarkIcon,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -17,9 +22,15 @@ import {
 } from "./ticketStall";
 import { needsWhom } from "./ticketWaitingOn";
 
+type ProjectTicketWait = NonNullable<ProjectTicket["wait"]>;
+
+/** What a wait is for, as its icon shows: a person's answer, a sign-off, or time. */
+type WaitIcon = "question" | "sign_off" | "time";
+
 /**
- * What a card's status icon says. `stalled` and `long_wait` are stuck: they count
- * toward the stalled chip and offer Wake the Lead; `waiting` is a quiet, expected wait.
+ * What a card's status mark says. `attention`: a person other than the viewer has to act.
+ * `waiting`: a quiet, expected wait. `stalled` and `long_wait` are stuck: they count toward
+ * the stalled chip and offer Wake the Lead.
  */
 export type CardStatus =
   | {
@@ -28,8 +39,16 @@ export type CardStatus =
       detail: string;
       idleFor: string;
       waitingOn?: string;
+      icon?: WaitIcon;
     }
-  | { kind: "waiting"; label: string; detail: string };
+  | { kind: "attention" | "waiting"; label: string; detail: string; icon: WaitIcon };
+
+const WAIT_ICONS: Record<ProjectTicketWait["kind"], WaitIcon> = {
+  person: "question",
+  sign_off: "sign_off",
+  until: "time",
+  land: "time",
+};
 
 /** What the wait is for, as the card names it, and why it usually takes a while. */
 function waitText(
@@ -64,6 +83,7 @@ export function cardStatus(
 ): CardStatus | null {
   const wait = ticket.wait;
   const text = waitText(ticket, viewer);
+  const whom = needsWhom(ticket.waiting_on, viewer);
   if (wait && text) {
     const idleFor = wait.since !== undefined ? relativeTime(wait.since * 1000, nowMs) : "";
     if (waitTooLong(ticket, nowMs))
@@ -73,13 +93,29 @@ export function cardStatus(
         detail: `Nothing has moved for ${idleFor}, longer than this usually takes.`,
         idleFor,
         waitingOn: text.label,
+        icon: WAIT_ICONS[wait.kind],
       };
-    // The card's "Needs …" chip already says it waits on a person.
-    if (wait.kind === "person") return null;
+    // The card's hand already says it needs the viewer; an answered ask needs no one.
+    if (wait.kind === "person" && (whom === null || whom?.kind === "you")) return null;
     const detail =
       idleFor && idleFor !== "now" ? `${text.detail} Waiting ${idleFor} so far.` : text.detail;
-    return { kind: "waiting", label: text.label, detail };
+    const personActs = wait.kind === "person" || wait.kind === "sign_off";
+    return {
+      kind: personActs ? "attention" : "waiting",
+      label: text.label,
+      detail,
+      icon: WAIT_ICONS[wait.kind],
+    };
   }
+  // A stage that isn't started or is finished has no wait, but its open ask still waits on
+  // a person.
+  if (whom !== null && whom?.kind !== "you" && hasOpenAsk(ticket))
+    return {
+      kind: "attention",
+      label: whom?.title ?? "Needs response",
+      detail: "It picks up once they answer on the ticket.",
+      icon: "question",
+    };
   if (!ticket.stall || !ticketStalled(ticket, nowMs)) return null;
   const idleFor = relativeTime(ticket.stall.idle_since * 1000, nowMs);
   return {
@@ -90,20 +126,23 @@ export function cardStatus(
   };
 }
 
-/** Holds the card footer's room for the status icon, which is drawn over it. */
+function hasOpenAsk(ticket: ProjectTicket): boolean {
+  return (ticket.labels ?? []).some((label) => label.key === "needs-human");
+}
+
+/** Holds the room on the card's first line for the status mark, which is drawn over it. */
 export function TicketCardStatusSpace({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: number }) {
   if (!cardStatus(ticket, nowMs, getCurrentUserId())) return null;
-  // Width only: the icon is drawn over the row, so the row and card keep their height.
-  return <span aria-hidden className="h-0 w-6 shrink-0" />;
+  return <span aria-hidden className="size-6 shrink-0" />;
 }
 
 const HOVER_CLOSE_MS = 150;
 
 /**
- * A small icon in the card's footer row: amber when the work stalled or a wait ran
- * too long, muted for an expected wait. Hovering, or tapping on a phone, opens the
- * reason, and for stuck work Wake the Lead, which posts the viewer's comment
- * @mentioning the router.
+ * A small mark on the card's first line, by its number: solid yellow when a person other
+ * than the viewer has to act, outlined amber when the work stalled or a wait ran too long,
+ * muted for an expected wait. Hovering, or tapping on a phone, opens the reason, and for
+ * stuck work Wake the Lead, which posts the viewer's comment @mentioning the router.
  */
 export function TicketCardStatus({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: number }) {
   const status = cardStatus(ticket, nowMs, getCurrentUserId());
@@ -124,29 +163,41 @@ function StatusPopover({ ticket, status }: { ticket: ProjectTicket; status: Card
       closeTimer.current = setTimeout(() => setOpen(false), HOVER_CLOSE_MS);
     },
   };
-  const stuck = status.kind !== "waiting";
+  const stuck = status.kind === "stalled" || status.kind === "long_wait";
+  const Icon =
+    status.kind === "stalled"
+      ? CirclePauseIcon
+      : status.icon === "question"
+        ? MessageCircleQuestionMarkIcon
+        : status.icon === "sign_off"
+          ? BadgeCheckIcon
+          : HourglassIcon;
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button
           type="button"
           {...hover}
-          data-testid={stuck ? "ticket-stalled" : "ticket-waiting"}
+          data-testid={
+            stuck
+              ? "ticket-stalled"
+              : status.kind === "attention"
+                ? "ticket-waiting-on-person"
+                : "ticket-waiting"
+          }
           data-status={status.kind}
           aria-label={status.label}
           className={cn(
             // A 40px touch area around the 24px icon, without moving anything.
             "relative inline-flex size-6 shrink-0 items-center justify-center rounded-full outline-none after:absolute after:-inset-2 after:content-[''] focus-visible:ring-2 focus-visible:ring-ring pointer-fine:after:hidden",
             stuck
-              ? "bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
-              : "text-muted-foreground hover:bg-muted",
+              ? "bg-amber-500/15 text-amber-700 ring-1 ring-amber-600/50 ring-inset hover:bg-amber-500/25 dark:text-amber-300 dark:ring-amber-400/50"
+              : status.kind === "attention"
+                ? "bg-warning text-stone-950 hover:bg-warning/85"
+                : "text-muted-foreground hover:bg-muted",
           )}
         >
-          {status.kind === "stalled" ? (
-            <CirclePauseIcon aria-hidden className="size-4" />
-          ) : (
-            <HourglassIcon aria-hidden className="size-3.5" />
-          )}
+          <Icon aria-hidden className={status.icon === "time" ? "size-3.5" : "size-4"} />
         </button>
       </PopoverTrigger>
       <PopoverContent
@@ -157,7 +208,7 @@ function StatusPopover({ ticket, status }: { ticket: ProjectTicket; status: Card
         data-testid="ticket-status-popover"
         onOpenAutoFocus={(event) => event.preventDefault()}
       >
-        {status.kind !== "waiting" ? (
+        {status.kind === "stalled" || status.kind === "long_wait" ? (
           <StuckDetail ticket={ticket} status={status} />
         ) : (
           <div className="space-y-1 text-sm">

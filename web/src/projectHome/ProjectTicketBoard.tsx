@@ -1277,19 +1277,25 @@ function TicketCard({
       >
         <TicketCardContent ticket={ticket} delivered={delivered} />
       </Link>
-      {/* Over the card's footer corner, outside the link so each icon stays its own control. */}
+      {/* Over the card, outside the link, so each mark stays its own control. */}
       <TicketCardCorner ticket={ticket} nowMs={now} />
     </div>
   );
 }
 
-/** The card's footer corner: its status icon, then its agents. */
+/** The card's own controls, over it: its status mark by the number, its agents in the footer. */
 function TicketCardCorner({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: number }) {
+  const needsYou = needsWhom(ticket.waiting_on, getCurrentUserId())?.kind === "you";
   return (
-    <div className="absolute right-3 bottom-3 z-10 flex items-center gap-2">
-      <TicketCardStatus ticket={ticket} nowMs={nowMs} />
-      <TicketAgentIcons ticket={ticket} />
-    </div>
+    <>
+      {/* Over the room the first line holds for it, after the "Needs you" hand. */}
+      <div className={cn("absolute top-3 z-10 flex", needsYou ? "left-11" : "left-3")}>
+        <TicketCardStatus ticket={ticket} nowMs={nowMs} />
+      </div>
+      <div className="absolute right-3 bottom-3 z-10 flex items-center gap-2">
+        <TicketAgentIcons ticket={ticket} />
+      </div>
+    </>
   );
 }
 
@@ -1305,11 +1311,10 @@ function TicketCardContent({
   const showDone = playful && delivered && isRecentlyFinishedForViewer(ticket, now.getTime());
   const isNew = useContext(NewTicketContext)(ticket);
   const needsYourInput = needsWhom(ticket.waiting_on, getCurrentUserId())?.kind === "you";
-  // The hand by the number says "Needs you", and the footer's hourglass a planned wait.
+  // The hand or the status mark by the number says what the ticket waits on.
   const plannedWait = ticket.wait?.kind === "until";
   const cardLabels = ticket.labels.filter(
-    (label) =>
-      !(needsYourInput && label.key === "needs-human") && !(plannedWait && label.key === "waiting"),
+    (label) => label.key !== "needs-human" && !(plannedWait && label.key === "waiting"),
   );
   return (
     <>
@@ -1326,6 +1331,8 @@ function TicketCardContent({
                 <HandIcon aria-hidden className="ticket-input-hand size-[15px] text-white" />
               </Badge>
             )}
+            {/* Room for the status mark drawn over this line. */}
+            <TicketCardStatusSpace ticket={ticket} nowMs={now.getTime()} />
             <TicketNumberLabel number={ticket.number} className="text-sm" />
           </div>
           <h3 className="line-clamp-2 text-ui leading-snug font-medium wrap-anywhere">
@@ -1369,8 +1376,7 @@ function TicketCardContent({
         <div className="flex shrink-0 items-center gap-2">
           {showDone && <OttoDoneMark />}
           <TicketCommentCount ticket={ticket} />
-          {/* Room for the status and agent icons drawn over this corner. */}
-          <TicketCardStatusSpace ticket={ticket} nowMs={now.getTime()} />
+          {/* Room for the agent icons drawn over this corner. */}
           <TicketAgentIconsSpace ticket={ticket} />
         </div>
       </div>

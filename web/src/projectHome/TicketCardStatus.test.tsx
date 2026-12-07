@@ -100,24 +100,43 @@ describe("stalled cards", () => {
     expect(screen.queryByTestId("ticket-stalled")).toBeNull();
   });
 
-  it("say what waiting work waits on, and never count it as stalled", () => {
+  it("say what waiting work waits on, and mark the waits a person must act on", () => {
     const waiting = (wait: ProjectTicket["wait"], extra: Partial<ProjectTicket> = {}) =>
       cardStatus({ ...ticket, ...extra, stall: null, wait }, NOW_MS, "viewer@example.com");
+    // A sign-off is a person's action: it asks for attention, but it isn't stuck.
     expect(waiting({ kind: "sign_off", on: ["risk-ok"] })).toMatchObject({
-      kind: "waiting",
+      kind: "attention",
       label: "Waiting on risk-ok",
+      icon: "sign_off",
     });
-    expect(waiting({ kind: "land", on: [] })).toMatchObject({ label: "Waiting to land" });
-    const asked = {
-      waiting_on: { reason: "ask", responders: ["viewer@example.com"], raised_by_user_id: null },
-    };
-    // The card's "Needs …" chip already says so; no icon repeats it until it runs long.
-    expect(waiting({ kind: "person", on: [] }, asked)).toBeNull();
+    expect(waiting({ kind: "land", on: [] })).toMatchObject({
+      kind: "waiting",
+      label: "Waiting to land",
+      icon: "time",
+    });
+    const askOf = (responder: string) => ({
+      labels: [{ key: "needs-human", value: "Which countries?" }],
+      waiting_on: { reason: "ask", responders: [responder], raised_by_user_id: null },
+    });
+    // The card's hand already says it needs the viewer.
+    expect(waiting({ kind: "person", on: [] }, askOf("viewer@example.com"))).toBeNull();
+    // Answered with an edit that kept the label: the wait remains, but no one is asked.
+    const answered = { labels: askOf("ann.lee@example.com").labels, waiting_on: null };
+    expect(waiting({ kind: "person", on: [] }, answered)).toBeNull();
+    expect(waiting({ kind: "person", on: [] }, askOf("ann.lee@example.com"))).toMatchObject({
+      kind: "attention",
+      label: "Waiting on Ann Lee",
+      icon: "question",
+    });
+    // A ticket outside a working stage has no wait, but its open ask still waits on Ann.
+    expect(waiting(null, askOf("ann.lee@example.com"))).toMatchObject({ kind: "attention" });
+    expect(waiting(null, askOf("viewer@example.com"))).toBeNull();
     expect(waiting({ kind: "until", on: ["2026-11-27T10:00Z release is out"] })).toMatchObject({
+      kind: "waiting",
       detail: "release is out",
     });
     renderStatus({ ...ticket, stall: null, wait: { kind: "sign_off", on: ["product-ok"] } });
-    expect(screen.getByTestId("ticket-waiting")).toHaveAttribute(
+    expect(screen.getByTestId("ticket-waiting-on-person")).toHaveAttribute(
       "aria-label",
       "Waiting on product-ok",
     );
