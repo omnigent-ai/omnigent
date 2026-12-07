@@ -591,8 +591,12 @@ async def test_an_offline_reset_refuses_while_the_host_chrome_runs(
     assert await host.wait_until_launched(timeout=15)
     (host.profile_dir / "Local State").write_text("{}", encoding="utf-8")
 
+    # Spelled through a symlink, so only the resolved path matches the running Chrome.
+    linked_data_dir = host.profile_dir.parent.parent.with_name("linked-data")
+    linked_data_dir.symlink_to(host.profile_dir.parent.parent)
+
     with pytest.raises(ChromeBrowserInUseError, match="Stop the host first"):
-        await asyncio.to_thread(reset_chrome_browser_profile, host.profile_dir.parent.parent)
+        await asyncio.to_thread(reset_chrome_browser_profile, linked_data_dir)
 
     assert (host.profile_dir / "Local State").exists()
 
@@ -677,13 +681,17 @@ def test_host_reset_chrome_browser_refusal_skips_the_stale_host_hint(
     assert (chrome_host.profile_dir / "Local State").exists()
 
 
+@pytest.mark.parametrize(
+    "other_args",
+    [["--chrome-browser"], ["--server", ""], ["--open-in-desktop"], ["status"]],
+)
 def test_host_reset_chrome_browser_flag_runs_on_its_own(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other_args: list[str]
 ) -> None:
     chrome_host = _signed_in_profile(tmp_path)
     monkeypatch.setenv(DATA_DIR_ENV_VAR, str(tmp_path))
 
-    result = CliRunner().invoke(cli_group, ["host", "--reset-chrome-browser", "--chrome-browser"])
+    result = CliRunner().invoke(cli_group, ["host", "--reset-chrome-browser", *other_args])
 
     assert result.exit_code == 2
     assert "run it on its own" in result.output

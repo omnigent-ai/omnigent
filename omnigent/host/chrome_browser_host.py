@@ -273,6 +273,8 @@ def reset_chrome_browser_profile(data_dir: Path) -> bool:
     :returns: ``False`` when there is no profile or state to reset.
     :raises ChromeBrowserInUseError: A host, or a Chrome on the profile, is running.
     """
+    # Resolved like the host's, so a leftover Chrome's --user-data-dir matches.
+    data_dir = data_dir.expanduser().resolve()
     root = chrome_browser_dir(data_dir)
     profile_dir = root / "profile"
     state_file = state_file_path(data_dir)

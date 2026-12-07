@@ -10564,15 +10564,21 @@ def host(
     ctx.ensure_object(dict)
     ctx.obj["server"] = server
     ctx.obj["non_interactive"] = non_interactive
-    if ctx.invoked_subcommand is not None:
-        return
     if reset_chrome_browser:
-        if server or background or chrome_browser:
+        other_options = [
+            name
+            for name in ctx.params
+            if name != "reset_chrome_browser"
+            and ctx.get_parameter_source(name) is click.core.ParameterSource.COMMANDLINE
+        ]
+        if other_options or ctx.invoked_subcommand is not None:
             raise click.UsageError(
                 "--reset-chrome-browser only resets this machine's Chrome browser profile; "
-                "run it on its own, without --server, --background or --chrome-browser."
+                "run it on its own, without other options or a subcommand."
             )
         _reset_chrome_browser_command()
+        return
+    if ctx.invoked_subcommand is not None:
         return
     # Kept before the config fallback below: `--background` echoes a `host
     # stop` command that mirrors how this command was invoked.
