@@ -4,6 +4,8 @@ Factory projects with beta availability show a Board / Summary switch. Summary
 puts recorded KPI values, activity insights and pull request metrics in the main
 project area, with section navigation beside the content on wide layouts and
 above it on narrow layouts.
+The section links, rounded cards, tinted icons and inset metric cells follow
+the ticket-board prototype's Summary styles using the app's theme colors.
 
 ## Sub-features
 
@@ -16,7 +18,12 @@ above it on narrow layouts.
   stop polling. Files covering Summary on a phone also pauses its reads without
   losing section controls. Factory and beta availability still gate the entire view.
 - `kpis`: Seven or thirty completed UTC days, daily details, target comparisons,
-  refresh, partial results and unavailable or unreadable definitions.
+  refresh, partial results and unavailable or unreadable definitions. **KPI definitions**
+  opens the saved targets; only the owner can add or edit up to six definitions.
+  Shared Viewers and Managers can read them. Reads start only when that dialog
+  opens from the visible KPI section; leaving the section closes the dialog
+  while keeping its draft. Saving or explicitly reloading definitions refreshes
+  the visible values without changing the selected window.
 - `insights`: Seven days including today in UTC, collected event counts, partial
   collection notices, empty state and explicit retry after errors.
 - `pull-requests`: Recorded merged PRs and separate commit reports, pagination,
@@ -58,5 +65,7 @@ Viewers can read, while Editors can explicitly rebuild recorded PR lists.
 - After access is restored, reload the page to check again. Insights also
   checks again when the project view is unmounted and reopened; KPI and PR
   refusals persist for the lifetime of the page's per-project cache.
-- The KPI definitions editor is a separate follow-up; Summary does not add a
-  definitions write path. Spend retains its existing toolbar action.
+- Saving definitions requires the saved base revision. Conflicts and failed
+  reloads keep the draft; copy changes before **Discard draft and reload**.
+  Unreadable saved definitions are preserved and cannot be replaced by the UI.
+  Spend retains its existing toolbar action.

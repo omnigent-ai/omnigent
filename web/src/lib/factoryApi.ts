@@ -191,6 +191,36 @@ export interface FactoryCommitLineStats {
   files: number;
 }
 
+export const FACTORY_KPI_METRICS = {
+  merged_prs: { label: "Merged PRs", unit: "count" },
+  spend_usd: { label: "Spend", unit: "USD" },
+  tickets_shipped: { label: "Tickets shipped", unit: "count" },
+  rework_tickets: { label: "Rework tickets", unit: "count" },
+  time_to_merged_median_hours: { label: "Median time to merge", unit: "hours" },
+  time_to_merged_p90_hours: { label: "90th percentile time to merge", unit: "hours" },
+  changes_landed: { label: "Changes landed", unit: "count" },
+  daily_active_humans: { label: "Daily active people", unit: "count" },
+  spend_per_finished_ticket_usd: { label: "Spend per finished ticket", unit: "USD" },
+  none: { label: "Not measured yet", unit: "" },
+} as const;
+
+export interface FactoryKpi {
+  name: string;
+  metric: keyof typeof FACTORY_KPI_METRICS;
+  why: string;
+  target: number | null;
+  direction: "at_least" | "at_most" | null;
+  not_measured_reason: string | null;
+}
+
+/** Definitions only; measured values are provided separately. */
+export interface FactoryKpis {
+  revision: number | null;
+  kpis: FactoryKpi[];
+  readable?: boolean;
+  unreadable_reason?: string;
+}
+
 export interface TicketLabel {
   key: string;
   value: string;
@@ -351,6 +381,8 @@ export const factoryKeys = {
   mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
   prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
   lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
+  kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
+  kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>
@@ -491,6 +523,43 @@ export function listFactoryLineStats(
       signal,
     },
   );
+}
+
+export function getFactoryKpis(projectId: string): Promise<FactoryKpis> {
+  return request(projectPath(projectId, "/kpis"));
+}
+
+/** Append a revision only if nobody has changed the definitions since this edit began. */
+export async function setFactoryKpis(
+  projectId: string,
+  kpis: FactoryKpi[],
+  baseRevision: number,
+): Promise<FactoryKpis> {
+  const res = await authenticatedFetch(projectPath(projectId, "/kpis"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kpis, base_revision: baseRevision }),
+  });
+  if (!res.ok) {
+    // KPI form validation uses FastAPI's structured detail rather than an error envelope.
+    if (res.status === 422) {
+      const body = (await res
+        .clone()
+        .json()
+        .catch(() => null)) as {
+        detail?: { msg?: unknown }[];
+      } | null;
+      if (Array.isArray(body?.detail)) {
+        const message = body.detail
+          .map((issue) => issue?.msg)
+          .filter((item) => typeof item === "string")
+          .join(" ");
+        if (message) throw new ApiError(message, res.status, null);
+      }
+    }
+    throw await apiErrorFromResponse(res);
+  }
+  return (await res.json()) as FactoryKpis;
 }
 
 /** The owner's opt-in state; an off or unavailable Factory project reads as absent. */

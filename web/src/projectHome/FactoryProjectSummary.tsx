@@ -3,7 +3,9 @@ import { Link, useLocation } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { FactoryProjectInsights, INSIGHTS_DESCRIPTION } from "./FactoryProjectInsights";
 import { FactoryProjectKpiValues } from "./FactoryProjectKpiValues";
+import { FactoryProjectKpis } from "./FactoryProjectKpis";
 import { FactoryProjectPrMetrics } from "./FactoryProjectPrMetrics";
+import { teamAccess } from "./FactoryTeamDialog";
 
 const SECTIONS = [
   {
@@ -30,10 +32,12 @@ const SECTIONS = [
 export function FactoryProjectSummary({
   projectId,
   permissionLevel,
+  owner,
   active,
 }: {
   projectId: string;
   permissionLevel: number;
+  owner: boolean;
   active: boolean;
 }) {
   const { pathname, search } = useLocation();
@@ -41,12 +45,12 @@ export function FactoryProjectSummary({
   const selected = SECTIONS.find(({ key }) => key === requested)?.key ?? "kpis";
   return (
     <div
-      className="@container/summary mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col px-4 pb-4"
+      className="@container/summary mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-hidden px-4 pt-6 pb-4"
       data-testid="factory-project-summary"
     >
       <div className="flex min-h-0 flex-1 flex-col gap-5 @min-[48rem]/summary:flex-row @min-[48rem]/summary:gap-10">
-        <nav aria-label="Summary sections" className="shrink-0 @min-[48rem]/summary:w-44">
-          <ul className="flex gap-1 overflow-x-auto @min-[48rem]/summary:flex-col">
+        <nav aria-label="Summary sections" className="shrink-0 py-2 @min-[48rem]/summary:w-48">
+          <ul className="flex gap-1.5 overflow-x-auto @min-[48rem]/summary:flex-col @min-[48rem]/summary:gap-px">
             {SECTIONS.map(({ key, label, icon: Icon }) => {
               const next = new URLSearchParams(search);
               if (key === "kpis") next.delete("section");
@@ -57,13 +61,16 @@ export function FactoryProjectSummary({
                     to={`${pathname}?${next}`}
                     aria-current={selected === key ? "page" : undefined}
                     className={cn(
-                      "flex items-center gap-2 rounded-md px-3 py-2 text-sm whitespace-nowrap focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                      "flex items-center gap-2 rounded-full border px-3 py-1 text-xs whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none @min-[48rem]/summary:rounded-md @min-[48rem]/summary:border-0 @min-[48rem]/summary:px-2 @min-[48rem]/summary:py-1.5 @min-[48rem]/summary:text-sm",
                       selected === key
-                        ? "bg-muted font-medium"
-                        : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                        ? "border-transparent bg-[var(--sidebar-active)] font-medium text-[var(--sidebar-active-foreground)]"
+                        : "border-border text-muted-foreground hover:bg-muted hover:text-foreground",
                     )}
                   >
-                    <Icon aria-hidden className="size-4" />
+                    <Icon
+                      aria-hidden
+                      className="hidden size-4 shrink-0 @min-[48rem]/summary:block"
+                    />
                     {label}
                   </Link>
                 </li>
@@ -71,7 +78,7 @@ export function FactoryProjectSummary({
             })}
           </ul>
         </nav>
-        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto pr-1 pb-4 [scrollbar-gutter:stable]">
           {SECTIONS.map(({ key, label, about }) => (
             <section
               key={key}
@@ -79,9 +86,20 @@ export function FactoryProjectSummary({
               hidden={selected !== key}
               className={cn("space-y-5", selected !== key && "hidden")}
             >
-              <header>
-                <h2 className="text-lg font-medium">{label} · Beta</h2>
-                <p className="mt-1 text-sm text-muted-foreground">{about}</p>
+              <header className="flex min-h-16 flex-wrap items-start justify-between gap-3 pb-1">
+                <div>
+                  <h2 className="text-lg font-medium">{label} · Beta</h2>
+                  <p className="mt-1 max-w-xl text-sm leading-relaxed text-muted-foreground">
+                    {about}
+                  </p>
+                </div>
+                {key === "kpis" && (
+                  <FactoryProjectKpis
+                    projectId={projectId}
+                    access={teamAccess(owner, permissionLevel)}
+                    active={active && selected === key}
+                  />
+                )}
               </header>
               {key === "kpis" && (
                 <FactoryProjectKpiValues
