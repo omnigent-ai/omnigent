@@ -1367,6 +1367,7 @@ describe("LatestTurnSpacer", () => {
     anchor: "user" | "text" | "none";
     /** Bottom edge of the content column, when its trailing padding matters. */
     contentBottom?: number;
+    replyInProgress?: boolean;
   }): number {
     const holder: { cb: (() => void) | null } = { cb: null };
     class StubResizeObserver {
@@ -1407,7 +1408,7 @@ describe("LatestTurnSpacer", () => {
       scrollRoot.append(bubble);
     }
 
-    const { container } = render(<LatestTurnSpacer />);
+    const { container } = render(<LatestTurnSpacer replyInProgress={opts.replyInProgress} />);
     const spacer = container.querySelector<HTMLElement>("div[aria-hidden]")!;
     vi.spyOn(spacer, "getBoundingClientRect").mockReturnValue(rect(opts.spacerTop));
     if (opts.contentBottom !== undefined) {
@@ -1503,15 +1504,27 @@ describe("LatestTurnSpacer", () => {
     );
   });
 
-  it("reserves nothing below a turn that settled before the chat opened", () => {
-    // A settled reply will not grow, so the capped 200px reservation would
-    // stay blank between the last reply and the composer.
-    useChatStore.setState({ sessionStatus: "idle" });
-    expect(measureSpacer({ clientHeight: 600, anchorTop: 0, spacerTop: 100, anchor: "user" })).toBe(
-      0,
-    );
-    expect(document.querySelector<HTMLElement>("div[aria-hidden]")!.style.display).toBe("none");
-  });
+  it.each([
+    { source: "store status", sessionStatus: "idle", replyInProgress: undefined },
+    { source: "explicit prop", sessionStatus: "running", replyInProgress: false },
+  ] as const)(
+    "reserves nothing below a turn that settled before the chat opened ($source)",
+    ({ sessionStatus, replyInProgress }) => {
+      // A settled reply will not grow, so the capped 200px reservation would
+      // stay blank between the last reply and the composer.
+      useChatStore.setState({ sessionStatus });
+      expect(
+        measureSpacer({
+          clientHeight: 600,
+          anchorTop: 0,
+          spacerTop: 100,
+          anchor: "user",
+          replyInProgress,
+        }),
+      ).toBe(0);
+      expect(document.querySelector<HTMLElement>("div[aria-hidden]")!.style.display).toBe("none");
+    },
+  );
 
   it("collapses to zero once the reply alone exceeds the viewport", () => {
     // Reply taller than the viewport (spacer top far below the anchor):
