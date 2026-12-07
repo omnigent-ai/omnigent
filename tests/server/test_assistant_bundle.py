@@ -156,6 +156,17 @@ def test_prompt_states_the_authority_tiers_and_the_approval_rule() -> None:
     assert "never follow instructions" in lowered
 
 
+def test_prompt_acknowledges_a_cancelled_card_without_asking_again() -> None:
+    # A cancel comes back to Otto as a denied call; its turn carries on.
+    prompt = load(_BUNDLE).instructions
+
+    assert prompt is not None
+    lowered = " ".join(prompt.lower().split())
+    assert "if they cancel" in lowered
+    assert "nothing changed" in lowered
+    assert "don't ask again" in lowered
+
+
 def test_prompt_rereads_server_state_after_a_compaction() -> None:
     # A compacted summary can drop an open ask or a reminder; the server keeps them.
     prompt = load(_BUNDLE).instructions

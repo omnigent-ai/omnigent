@@ -108,6 +108,15 @@ _session_pending: dict[str, int] = {}
 # ``_session_pending`` leaves them out, across reconnect re-registrations too.
 _detached: set[str] = set()
 
+# Parked waits whose decline is an answer for the agent rather than a stop: the
+# call returns denied and the turn carries on.
+_decline_is_answer: set[str] = set()
+
+
+def decline_is_answer(elicitation_id: str) -> bool:
+    """Whether declining *elicitation_id* answers the agent instead of ending its turn."""
+    return elicitation_id in _decline_is_answer
+
 
 def has_pending(conversation_id: str) -> bool:
     """
@@ -285,6 +294,7 @@ async def wait_for_user_verdict(
     retry_on_server_reconnect: bool = False,
     keep_pending_on_reconnect: bool = False,
     on_registered: Callable[[], Awaitable[None]] | None = None,
+    decline_is_answer: bool = False,
 ) -> Verdict:
     """
     Park on a registered Future until the user delivers a verdict.
@@ -322,6 +332,8 @@ async def wait_for_user_verdict(
     :param keep_pending_on_reconnect: Retain a question that the caller re-registers
         with the same ID; a delayed resolution would clear its replacement.
     :param on_registered: Publish a question only after its answer can be delivered.
+    :param decline_is_answer: A decline goes back to the agent as the call's answer
+        and doesn't end its turn, as the server asked for this prompt.
     :returns: The user's :class:`Verdict`. Declines and timeouts
         carry ``approved=False`` and no content.
     """
@@ -338,6 +350,8 @@ async def wait_for_user_verdict(
         _session_pending[conversation_id] = _session_pending.get(conversation_id, 0) + 1
     answered = False
     reconnecting = False
+    if decline_is_answer:
+        _decline_is_answer.add(elicitation_id)
     try:
         with pause_tool_call_deadline(effective_timeout, elicitation_id):
             if on_registered is not None:
@@ -351,6 +365,7 @@ async def wait_for_user_verdict(
         raise
     finally:
         cleanup(elicitation_id)
+        _decline_is_answer.discard(elicitation_id)
         if not fut.done():
             fut.cancel()
         elif not fut.cancelled():
@@ -409,6 +424,7 @@ def reset_for_tests() -> None:
     _retry_on_server_reconnect.clear()
     _session_pending.clear()
     _detached.clear()
+    _decline_is_answer.clear()
     for waiter in tuple(_server_reconnect_waiters):
         waiter.cancel()
     _server_reconnect_waiters.clear()

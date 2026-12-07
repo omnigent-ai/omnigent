@@ -15397,6 +15397,11 @@ async def _handle_mcp_tools_call(
         elicitation_id_from_state = state.get("elicitation_id")
         if not isinstance(elicitation_id_from_state, str):
             return _mcp_error_response(rpc_id, -32000, "Invalid elicitation id")
+        # A decline runs nothing, so it reads the same whether or not the
+        # resolve route has already dropped the pending entry.
+        approval = input_responses.get(elicitation_id_from_state) or {}
+        if approval.get("action") != "accept":
+            return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
         pending = _pending_policy_ask_writes.get(elicitation_id_from_state)
         if pending is None:
             return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
@@ -15407,9 +15412,6 @@ async def _handle_mcp_tools_call(
             return _mcp_error_response(
                 rpc_id, -32000, "Retry arguments do not match the approved request"
             )
-        approval = input_responses.get(elicitation_id_from_state) or {}
-        if approval.get("action") != "accept":
-            return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
 
         # Re-evaluate policy on every retry; approval cannot override a denial.
         retry_ctx = EvaluationContext(
@@ -15525,6 +15527,8 @@ async def _handle_mcp_tools_call(
                 message=call_result.reason or "Approval required to run this tool",
                 request_state=request_state,
                 session_id=session_id,
+                # The assistant's cards: a cancel is an answer it acknowledges.
+                decline_is_answer=card_extras is not None,
             )
         # ALLOW — apply labels now that we know the action is not ASK.
         if call_result.set_labels:

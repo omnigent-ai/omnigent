@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from omnigent.policies.types import EvaluationContext, PolicyResult
+from omnigent.runner.mcp_execution_registry import MCP_DECLINE_IS_ANSWER_PARAM
 from omnigent.server.routes import sessions as sessions_mod
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import (
@@ -175,6 +176,9 @@ async def test_each_write_tool_asks_with_a_card_of_its_exact_arguments(
         card = params["assistant_card"]
 
         assert "requestState" in response["result"], response
+        # A cancel is the card's answer for Otto, not a stop for its turn.
+        mrtr_params = response["result"]["inputRequests"][request["elicitation_id"]]["params"]
+        assert mrtr_params[MCP_DECLINE_IS_ANSWER_PARAM] is True
         assert dispatched == []
         assert card["tool"] == tool
         assert card["arguments"] == arguments
@@ -215,6 +219,7 @@ async def test_approving_runs_the_tool_with_exactly_the_card_arguments(
         _pending_policy_ask_writes.clear()
 
 
+@pytest.mark.parametrize("resolve_route_first", [False, True])
 @pytest.mark.parametrize("verdict", ["decline", "cancel"])
 @pytest.mark.asyncio
 async def test_declining_runs_nothing(
@@ -223,12 +228,16 @@ async def test_declining_runs_nothing(
     dispatched: list[dict[str, Any]],
     events: _Recorder,
     verdict: str,
+    resolve_route_first: bool,
 ) -> None:
     tool, arguments = WRITE_CALLS[2]
     _policy_says(monkeypatch, _ask(), PolicyResult(action=PolicyAction.ALLOW))
 
     try:
         initial = await _call(session_store, {"name": tool, "arguments": arguments})
+        if resolve_route_first:
+            # The resolve route drops a declined entry; the retry may arrive after it.
+            _pending_policy_ask_writes.pop(_elicited_id(events))
         retry = await _call(
             session_store,
             {
@@ -239,7 +248,7 @@ async def test_declining_runs_nothing(
             },
         )
 
-        assert "error" in retry, retry
+        assert retry["error"]["message"] == "Tool call denied by user"
         assert dispatched == []
     finally:
         _pending_policy_ask_writes.clear()
@@ -283,10 +292,14 @@ async def test_a_tool_the_policy_does_not_name_gets_no_card(
     _policy_says(monkeypatch, _ask())
 
     try:
-        await _call(session_store, {"name": "assistant_flag", "arguments": {"reason": "Look"}})
+        response = await _call(
+            session_store, {"name": "assistant_flag", "arguments": {"reason": "Look"}}
+        )
 
         [request] = _elicitations(events)
         assert "assistant_card" not in request["params"]
+        mrtr_params = response["result"]["inputRequests"][request["elicitation_id"]]["params"]
+        assert MCP_DECLINE_IS_ANSWER_PARAM not in mrtr_params
     finally:
         _pending_policy_ask_writes.clear()
 

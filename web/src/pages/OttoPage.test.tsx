@@ -518,6 +518,19 @@ describe("Ask-first cards", () => {
     expect(screen.getByLabelText("Message Otto")).toHaveFocus();
   });
 
+  it("offers no answer again once the server has dropped an answered card", async () => {
+    vi.mocked(listOttoPrompts).mockResolvedValueOnce([card]).mockResolvedValue([]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const shown = await screen.findByRole("region", { name: "Ask first: File ticket" });
+    fireEvent.click(within(shown).getByRole("button", { name: "Cancel" }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "Ask first: File ticket" })).toBeNull(),
+    );
+    expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
+    expect(answerOttoPrompt).toHaveBeenCalledTimes(1);
+  });
+
   it("says when the answer couldn't be sent, and keeps the buttons", async () => {
     vi.mocked(listOttoPrompts).mockResolvedValue([card]);
     vi.mocked(answerOttoPrompt).mockRejectedValue(new Error("500"));

@@ -35,6 +35,7 @@ import httpx
 from omnigent.debug_logging import debug_event
 from omnigent.runner import pending_approvals
 from omnigent.runner.mcp_execution_registry import (
+    MCP_DECLINE_IS_ANSWER_PARAM,
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     McpExecutionRegistry,
@@ -590,12 +591,20 @@ class ProxyMcpManager:
                     if self._publish_event is not None
                     else (lambda _s, _e: None)
                 )
+                input_request = _json_object(input_requests.get(elicitation_id))
+                request_params = (
+                    _json_object(input_request.get("params")) if input_request else None
+                )
                 try:
                     verdict = await pending_approvals.wait_for_user_verdict(
                         elicitation_id=elicitation_id,
                         conversation_id=self._session_id,
                         publish_event=publisher,
                         retry_on_server_reconnect=True,
+                        decline_is_answer=bool(
+                            request_params
+                            and request_params.get(MCP_DECLINE_IS_ANSWER_PARAM) is True
+                        ),
                     )
                 except pending_approvals.ServerReconnected:
                     # requestState and its elicitation id belong to the server
@@ -616,9 +625,7 @@ class ProxyMcpManager:
                         MCP_OPERATION_ID_PARAM: operation_id,
                         "requestState": request_state,
                         "inputResponses": {
-                            elicitation_id: _input_response(
-                                verdict, _json_object(input_requests.get(elicitation_id))
-                            ),
+                            elicitation_id: _input_response(verdict, input_request),
                         },
                     },
                 }

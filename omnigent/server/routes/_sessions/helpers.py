@@ -107,6 +107,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runner.launch_failure import classify_native_turn_error, diagnose_model_unavailable
+from omnigent.runner.mcp_execution_registry import MCP_DECLINE_IS_ANSWER_PARAM
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
@@ -13190,6 +13191,8 @@ def _mcp_input_required_response(
     message: str,
     request_state: str,
     session_id: str | None = None,
+    *,
+    decline_is_answer: bool = False,
 ) -> Response:
     """
     Return an MCP ``InputRequiredResult`` asking the runner to collect
@@ -13214,6 +13217,8 @@ def _mcp_input_required_response(
     :param session_id: Session/conversation id for constructing the
         approval page URL, e.g. ``"conv_abc123"``. ``None`` omits the
         URL (form mode).
+    :param decline_is_answer: Tell the runner a decline is the call's
+        answer, returned to the agent, rather than a stop for its turn.
     :returns: A :class:`Response` carrying the JSON-RPC 2.0
         ``InputRequiredResult`` envelope.
     """
@@ -13231,6 +13236,8 @@ def _mcp_input_required_response(
         params["url"] = f"/approve/{session_id}/{elicitation_id}"
     else:
         params["mode"] = "form"
+    if decline_is_answer:
+        params[MCP_DECLINE_IS_ANSWER_PARAM] = True
 
     body = json.dumps(
         {
