@@ -207,13 +207,16 @@ class InProcessRoleSessions:
             )
             if found is not None:
                 key, entry = found
-                if entry.shared:
-                    return
-                # Stop borrowers before releasing the lock to read or archive the session.
-                del self._starts[key]
+                if not entry.shared:
+                    # Stop borrowers before releasing the lock to read or archive the session.
+                    del self._starts[key]
         if found is None:
             _record_kept_role_session()
             _logger.info("Keeping role session %s because its start entry is gone", session_id)
+            return
+        if found[1].shared:
+            _record_kept_role_session()
+            _logger.debug("Keeping shared role session %s", session_id)
             return
         request = found[1].request
         session = await asyncio.to_thread(self._conversations.get_conversation, session_id)

@@ -140,7 +140,7 @@ class HttpTurnDelivery(_HttpPlaneClient):
 class HttpRoleSessions(_HttpPlaneClient):
     """Start a role session, preserving its join key across bounded retries."""
 
-    _timeout = 15.0
+    _timeout = 40.0
 
     async def discard(self, session_id: str) -> None:
         """Keep the unused session until a remote discard endpoint is available."""

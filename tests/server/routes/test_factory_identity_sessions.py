@@ -419,40 +419,45 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "state",
+    ("state", "form"),
     [
-        "normal",
-        "two-processes",
-        "two-processes-archive-failure",
-        "deleted-before-bind",
-        "deleted-after-bind",
-        "archived-before-bind",
-        "closed-before-bind",
-        "moved-before-bind",
-        "unlabelled-before-bind",
-        "old-claim-deleted",
-        "shared-creator-first",
-        "shared-joiner-first",
-        "timed-out",
-        "deadline-adopt",
-        "deadline-lost",
-        "deadline-retry",
-        "deadline-expired",
-        "deadline-limit",
-        "deadline-shutdown",
-        "live",
-        "deleted",
-        "deleted-store",
-        "deleted-session-plane",
-        "deleted-moved",
-        "deleted-unlabelled",
-        "deleted-owner",
-        "deleted-subtree",
-        "deleted-off",
-        "deleted-project-off",
+        (state, form)
+        for state in [
+            "normal",
+            "two-processes",
+            "two-processes-archive-failure",
+            "deleted-before-bind",
+            "deleted-after-bind",
+            "archived-before-bind",
+            "closed-before-bind",
+            "moved-before-bind",
+            "unlabelled-before-bind",
+            "old-claim-deleted",
+            "shared-creator-first",
+            "shared-joiner-first",
+            "timed-out",
+            "deadline-adopt",
+            "deadline-cancel",
+            "deadline-lost",
+            "deadline-retry",
+            "deadline-expired",
+            "deadline-limit",
+            "deadline-shutdown",
+            "live",
+            "deleted",
+            "deleted-store",
+            "deleted-session-plane",
+            "deleted-moved",
+            "deleted-unlabelled",
+            "deleted-owner",
+            "deleted-subtree",
+            "deleted-off",
+            "deleted-project-off",
+        ]
+        for form in ("inprocess", "http")
+        if (state, form) != ("deadline-cancel", "http")
     ],
 )
-@pytest.mark.parametrize("form", ["inprocess", "http"])
 async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     client_for: Any,
     db_uri: str,
@@ -507,8 +512,27 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 async with asyncio.timeout(10):
                     while not worktrees:
                         await asyncio.sleep(0)
-                response = await pending
-                assert response.status_code == 503, response.text
+                if state == "deadline-adopt" and form == "inprocess":
+                    await asyncio.wait({pending}, timeout=0.4)
+                    assert not pending.done(), "A connected in-process caller must keep waiting"
+                    release.set()
+                    response = await pending
+                    assert response.status_code == 200, response.text
+                    [session] = store.list_conversations(limit=10, include_archived=True).data
+                    assert response.json()["session_id"] == session.id and not session.archived
+                    assert (
+                        identities.get_identity(project_id, identity_id).active_session_id
+                        == session.id
+                    )
+                    assert len(worktrees) == 1
+                    return
+                if form == "inprocess":
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                else:
+                    response = await pending
+                    assert response.status_code == 503, response.text
                 assert identities.get_identity(project_id, identity_id).active_session_id is None
                 winner = None
                 if state == "deadline-lost":
@@ -526,8 +550,15 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     else None
                 )
                 if retry is not None:
-                    retried = await retry
-                    assert retried.status_code == 503, retried.text
+                    if form == "inprocess":
+                        await asyncio.wait({retry}, timeout=0.4)
+                        assert not retry.done()
+                        retry.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await retry
+                    else:
+                        retried = await retry
+                        assert retried.status_code == 503, retried.text
                 if state == "deadline-expired":
                     await poll_until_async(lambda: "finisher expired" in caplog.text, timeout_s=5)
                 if state == "deadline-limit":
@@ -580,6 +611,12 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             finally:
                 release.set()
                 await asyncio.gather(pending, return_exceptions=True)
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *app.state.factory._role_finishers.values(), return_exceptions=True
+                    ),
+                    10,
+                )
         return
     if state.endswith("-before-bind") or state in {"deleted-after-bind", "old-claim-deleted"}:
         # Binding and lifecycle cleanup converge in either commit order.
@@ -1047,11 +1084,14 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
         monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
         try:
             first = await app.state.role_sessions.create(body)
-            await app.state.role_sessions.create(
-                body.model_copy(update={"start_key": body.start_key + ":next"})
-            )
+            next_start = body.model_copy(update={"start_key": body.start_key + ":next"})
+            shared = await app.state.role_sessions.create(next_start)
+            joined = await app.state.role_sessions.create(next_start)
+            assert joined.joined and joined.session_id == shared.session_id
             await app.state.role_sessions.discard(first.session_id)
+            await app.state.role_sessions.discard(shared.session_id)
             assert not conversations.get_conversation(first.session_id).archived
+            assert not conversations.get_conversation(shared.session_id).archived
             data = reader.get_metrics_data()
             assert data is not None
             assert (
@@ -1063,7 +1103,7 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
                     if metric.name == "omnigent.planes.role_sessions.kept"
                     for point in metric.data.data_points
                 )
-                == 1
+                == 2
             )
         finally:
             provider.shutdown()

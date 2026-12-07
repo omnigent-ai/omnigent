@@ -47,7 +47,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 _logger = logging.getLogger(__name__)
 
 _ID_MAX_CHARS = 64
-_ROLE_START_WAIT = 15.0
+_ROLE_START_WAIT = 40.0
 
 
 def _agent_launch_settings(agent: Agent | None) -> tuple[object, ...] | None:
@@ -346,13 +346,16 @@ async def start_identity_session(
             )
 
         try:
-            async with asyncio.timeout(_ROLE_START_WAIT):
+            async with asyncio.timeout(
+                _ROLE_START_WAIT if isinstance(role_sessions, HttpRoleSessions) else None
+            ):
                 started = await asyncio.shield(pending)
         except (TimeoutError, asyncio.CancelledError, OmnigentError) as exc:
-            if isinstance(exc, OmnigentError) and not (
-                isinstance(role_sessions, HttpRoleSessions)
-                and exc.code == ErrorCode.RUNNER_UNAVAILABLE
+            if not isinstance(role_sessions, HttpRoleSessions) and not isinstance(
+                exc, asyncio.CancelledError
             ):
+                raise
+            if isinstance(exc, OmnigentError) and exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                 raise
             authority = create_request.authority
             key = (
