@@ -30,7 +30,7 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
-from omnigent.factory.ticket_store import DELETE_BATCH, parse_id
+from omnigent.factory.ticket_store import DELETE_BATCH, TicketIncarnations, parse_id
 
 SEEN_KEY_PREFIX = "factory_seen:"
 SEEN_VERSION = 1
@@ -326,13 +326,13 @@ class SqlAlchemyFactorySeenStore:
         user_id: str,
         project_id: str,
         ticket_ids: Sequence[str],
-        lookup: Callable[[Sequence[str]], dict[str, str]],
-    ) -> tuple[SeenState, dict[str, str]]:
+        lookup: Callable[[Sequence[str]], TicketIncarnations],
+    ) -> tuple[SeenState, TicketIncarnations]:
         """Load one private overflow row and lazily prune one bounded incarnation page."""
         if len(ticket_ids) > SEEN_ROWS_PAGE_MAX:
             raise ValueError("invalid import marker page")
 
-        def write(session: Session) -> tuple[SeenState, dict[str, str]]:
+        def write(session: Session) -> tuple[SeenState, TicketIncarnations]:
             row = session.get(
                 SqlPreference,
                 (current_workspace_id(), user_id, seen_key(project_id)),
@@ -350,10 +350,15 @@ class SqlAlchemyFactorySeenStore:
                 :IMPORT_PRUNE_PAGE_MAX
             ]
             checked = list(dict.fromkeys([*ticket_ids, *(key.split(":")[0] for key in pruning)]))
-            incarnations = lookup(checked)
+            evidence = lookup(checked)
+            incarnations = evidence.values
             for marker in list(markers):
                 ticket, incarnation = marker.split(":")
-                if ticket in checked and incarnations.get(ticket) != incarnation:
+                if (
+                    ticket in checked
+                    and ticket not in evidence.unreadable
+                    and incarnations.get(ticket) != incarnation
+                ):
                     del markers[marker]
             _save_overflow(
                 session, user_id, project_id, overflow_row, markers, pruning[-1] if pruning else ""
@@ -368,7 +373,7 @@ class SqlAlchemyFactorySeenStore:
                 if key in markers:
                     previous = state.seen.get(key, (-1, 0))
                     state.seen[key] = (max(previous[0], markers[key]), previous[1])
-            return state, incarnations
+            return state, evidence
 
         return run_write_transaction(self._session_immediate, "read_imported_seen_page", write)
 

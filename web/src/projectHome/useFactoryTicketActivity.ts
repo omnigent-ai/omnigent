@@ -137,8 +137,6 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
     ...query,
     events,
     loadsOlder,
-    incarnation:
-      push.incarnation ??
-      client.getQueryData<string>([...factoryKeys.ticket(projectId, ticketId), "incarnation"]),
+    incarnation: query.data?.pages[0]?.incarnation,
   };
 }

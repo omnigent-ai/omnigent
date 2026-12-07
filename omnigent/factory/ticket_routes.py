@@ -540,7 +540,11 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.post(ticket_path + "/seen")
     async def mark_seen(
-        request: Request, ticket_id: TicketId, body: SeenMark, caller: person
+        request: Request,
+        ticket_id: TicketId,
+        body: SeenMark,
+        caller: person,
+        incarnation: str | None = Query(default=None, min_length=1, max_length=_ID_MAX_CHARS),
     ) -> dict[str, Any]:
         """Record that the caller, in person, has read a ticket up to ``position``."""
         return await run(
@@ -549,7 +553,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             inbox.mark_seen,
             ticket_id,
             body.position,
-            incarnation=body.incarnation,
+            incarnation=incarnation if incarnation is not None else body.incarnation,
         )
 
     @router.get("/projects/{project_id}/read-state")

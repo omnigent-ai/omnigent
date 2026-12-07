@@ -11,7 +11,10 @@ from typing import Any
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
+from pydantic import BaseModel, ConfigDict
 from starlette.websockets import WebSocketDisconnect
 
 from omnigent.factory import ticket_store, tickets
@@ -90,6 +93,34 @@ async def test_external_reference_replay_survives_edits(board: Any, db_uri: str)
     events = await board.request("GET", path + "/events")
     assert [event["kind"] for event in events["data"]] == ["created"]
     assert "external_ref" not in repr(events)
+    # A learned modern token must remain compatible with a strict legacy body model.
+    from omnigent.factory.ticket_updates import SocketTickets
+
+    watch = SocketTickets(board.factory, ALICE)
+    try:
+        watch.watch({"tickets": [{"project_id": board.project, "ticket_id": ticket["id"]}]})
+        token = (await anext(watch.frames(snapshot=True)))["incarnation"]
+    finally:
+        watch.close()
+
+    class LegacySeen(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        position: int
+
+    legacy = FastAPI()
+
+    @legacy.post("/seen")
+    def legacy_seen(body: LegacySeen) -> dict[str, int]:
+        return {"seen_position": body.position}
+
+    async with AsyncClient(
+        transport=ASGITransport(app=legacy), base_url="http://legacy.test"
+    ) as old:
+        response = await old.post(f"/seen?incarnation={token}", json={"position": 0})
+        assert response.status_code == 200 and response.json() == {"seen_position": 0}
+    assert (await board.request("POST", path + f"/seen?incarnation={token}", position=0))[
+        "seen_position"
+    ] == 0
     await board.request("PATCH", path, title="Edited locally", stage_id="done")
     before_replay = await board.request("GET", path + "/events")
 
@@ -264,7 +295,7 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri
         await call("PATCH", ticket, add_labels=[label], user=_token_only(ALICE), status=403)
         assert label in (await call("PATCH", ticket, add_labels=[label]))["labels"]
     await call("POST", ticket + "/seen", position=0)
-    assert await call("POST", ticket + "/seen", position=0, incarnation="stale-import") == {
+    assert await call("POST", ticket + "/seen?incarnation=stale-import", position=0) == {
         "ticket_id": ticket[1:],
         "seen_position": None,
     }

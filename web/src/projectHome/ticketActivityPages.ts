@@ -3,36 +3,49 @@ import { factoryKeys } from "@/lib/factoryApi";
 import type { Page, TicketEvent } from "@/lib/factoryApi";
 
 export type ActivityPage = Page<TicketEvent> & {
+  incarnation?: string;
   pendingNewer?: { data: TicketEvent[]; after: string; boundary: number };
   fallbackAfter?: string | null;
 };
 export type ActivityData = InfiniteData<ActivityPage, string | null>;
 const CATCH_UP_READS = 4;
 
-/** A new import lifetime replaces every history page and cancels stale in-flight reads. */
+/** Reset derived ticket queries while history keeps its own lifetime evidence. */
 export function resetTicketActivityCache(client: QueryClient, projectId: string, ticketId: string) {
   const key = factoryKeys.ticket(projectId, ticketId);
   const reset = client.resetQueries({
     queryKey: key,
     predicate: (query) =>
-      query.queryKey.length > key.length && query.queryKey[key.length] !== "incarnation",
+      query.queryKey.length > key.length && query.queryKey[key.length] !== "events",
   });
   // Keep the panel mounted while refreshing its details, so its watch remains subscribed.
   void client.invalidateQueries({ queryKey: key, exact: true });
   return reset;
 }
 
-/** Keep lifetime evidence with the query cache so remounting the same ticket reuses its pages. */
+/** Keep the token inside history pages so both expire together. */
 export function observeTicketIncarnation(
   client: QueryClient,
   projectId: string,
   ticketId: string,
   incarnation: string,
 ): boolean {
-  const key = [...factoryKeys.ticket(projectId, ticketId), "incarnation"];
-  if (client.getQueryData<string>(key) === incarnation) return false;
-  client.setQueryData(key, incarnation);
+  const key = [...factoryKeys.ticket(projectId, ticketId), "events"];
+  const histories = client.getQueriesData<ActivityData>({ queryKey: key });
+  if (
+    histories.some(([, data]) => data?.pages[0] !== undefined) &&
+    histories.every(([, data]) => data === undefined || data.pages[0]?.incarnation === incarnation)
+  )
+    return false;
+  void client.cancelQueries({ queryKey: key });
+  for (const loadsOlder of [false, true]) {
+    client.setQueryData<ActivityData>([...key, loadsOlder], {
+      pages: [{ data: [], next_cursor: null, incarnation }],
+      pageParams: [null],
+    });
+  }
   void resetTicketActivityCache(client, projectId, ticketId);
+  void client.invalidateQueries({ queryKey: key });
   return true;
 }
 
@@ -50,28 +63,33 @@ export async function readActivityPage({
   readPage: (after: string | null) => Promise<ActivityPage>;
   readAfter?: (position: number, after: string | null) => Promise<ActivityPage>;
 }): Promise<ActivityPage> {
-  const index = cached?.pageParams.indexOf(pageParam) ?? -1;
-  const page = index >= 0 ? cached?.pages[index] : undefined;
-  if (page === undefined || cached === undefined) return readPage(pageParam);
-  const newestEnd = loadsOlder
-    ? index === 0
-    : index === cached.pages.length - 1 && page.next_cursor === null;
-  if (!newestEnd) return page;
-  const position = page.data.reduce((newest, event) => Math.max(newest, event.position), -1);
-  if (position < 0) return readPage(pageParam);
-  if (readAfter === undefined) {
-    return loadsOlder
-      ? recoverBackward(page, position, readPage)
-      : recoverForward(page, pageParam, readPage);
-  }
-  const fresh = await readNewer(position, null, readAfter, CATCH_UP_READS);
-  if (fresh.length === 0) return page;
-  const events = new Map(page.data.map((event) => [event.position, event]));
-  for (const event of fresh) if (event.position > position) events.set(event.position, event);
-  const data = [...events.values()].sort((left, right) =>
-    loadsOlder ? right.position - left.position : left.position - right.position,
-  );
-  return { ...page, data };
+  const incarnation = cached?.pages[0]?.incarnation;
+  const read = async (): Promise<ActivityPage> => {
+    const index = cached?.pageParams.indexOf(pageParam) ?? -1;
+    const page = index >= 0 ? cached?.pages[index] : undefined;
+    if (page === undefined || cached === undefined) return readPage(pageParam);
+    const newestEnd = loadsOlder
+      ? index === 0
+      : index === cached.pages.length - 1 && page.next_cursor === null;
+    if (!newestEnd) return page;
+    const position = page.data.reduce((newest, event) => Math.max(newest, event.position), -1);
+    if (position < 0) return readPage(pageParam);
+    if (readAfter === undefined) {
+      return loadsOlder
+        ? recoverBackward(page, position, readPage)
+        : recoverForward(page, pageParam, readPage);
+    }
+    const fresh = await readNewer(position, null, readAfter, CATCH_UP_READS);
+    if (fresh.length === 0) return page;
+    const events = new Map(page.data.map((event) => [event.position, event]));
+    for (const event of fresh) if (event.position > position) events.set(event.position, event);
+    const data = [...events.values()].sort((left, right) =>
+      loadsOlder ? right.position - left.position : left.position - right.position,
+    );
+    return { ...page, data };
+  };
+  const page = await read();
+  return incarnation === undefined ? page : { ...page, incarnation };
 }
 
 async function readNewer(

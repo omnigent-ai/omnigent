@@ -200,9 +200,13 @@ it.each([0, 5])("replaces cached history after a replacement at position %s", as
   const key = [...factoryKeys.ticket("project", "ticket"), "events", true];
   client.setQueryData(factoryKeys.ticket("project", "ticket"), { title: "Original" });
   observeTicketIncarnation(client, "project", "ticket", "original");
-  client.setQueryData<ActivityData>(key, cache());
+  const original = {
+    ...cache(),
+    pages: cache().pages.map((page) => ({ ...page, incarnation: "original" })),
+  };
+  client.setQueryData<ActivityData>(key, original);
   expect(observeTicketIncarnation(client, "project", "ticket", "original")).toBe(false);
-  expect(client.getQueryData<ActivityData>(key)).toEqual(cache());
+  expect(client.getQueryData<ActivityData>(key)).toEqual(original);
   let resolveOld!: (data: ActivityData) => void;
   const oldResponse = new Promise<ActivityData>((resolve) => {
     resolveOld = resolve;
@@ -231,7 +235,7 @@ it.each([0, 5])("replaces cached history after a replacement at position %s", as
   await inFlight;
   expect(observeTicketIncarnation(client, "project", "ticket", "replacement")).toBe(false);
   expect(client.getQueryData<ActivityData>(key)).toEqual({
-    pages: [{ data: replacement, next_cursor: null }],
+    pages: [{ data: replacement, next_cursor: null, incarnation: "replacement" }],
     pageParams: [null],
   });
   client.clear();

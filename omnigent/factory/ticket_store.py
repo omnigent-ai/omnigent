@@ -358,6 +358,14 @@ class PendingNotification:
 
 
 @dataclass(frozen=True)
+class TicketIncarnations:
+    """Known import lifetimes and rows whose stored evidence cannot currently be read."""
+
+    values: dict[str, str]
+    unreadable: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class NotificationBatch:
     """A frozen delivery shared by its reserved events, including its original text."""
 
@@ -375,9 +383,8 @@ class NotificationBatch:
     )
 
     @property
-    def metadata(self) -> dict[str, Any]:
+    def _identity_metadata(self) -> dict[str, Any]:
         return {
-            **({"incarnations": dict(self.incarnations)} if self.incarnations else {}),
             "version": 1,
             "workspace": self.workspace_id,
             "project": self.project_id,
@@ -389,8 +396,16 @@ class NotificationBatch:
         }
 
     @property
+    def metadata(self) -> dict[str, Any]:
+        return {
+            **self._identity_metadata,
+            **({"incarnations": dict(self.incarnations)} if self.incarnations else {}),
+        }
+
+    @property
     def input_id(self) -> str:
-        manifest = json.dumps(self.metadata, sort_keys=True, separators=(",", ":"))
+        # Ownership evidence must not change the v1 identity reconstructed by older readers.
+        manifest = json.dumps(self._identity_metadata, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(manifest.encode()).hexdigest()[:32]
 
 
@@ -869,32 +884,55 @@ class SqlAlchemyProjectTicketStore:
             return self._external_ticket(session, project_id, reference)
 
     def ticket_incarnations(self, project_id: str, ticket_ids: Sequence[str]) -> dict[str, str]:
-        """Read a bounded page of imported generations through complete event primary keys."""
+        """Read known import lifetimes, refusing uncertain evidence for history consumers."""
+        page = self.ticket_incarnation_page(project_id, ticket_ids)
+        if page.unreadable:
+            raise EnvelopeDecodeError("Unreadable ticket incarnation metadata")
+        return page.values
+
+    def ticket_incarnation_page(
+        self, project_id: str, ticket_ids: Sequence[str]
+    ) -> TicketIncarnations:
+        """Read bounded primary keys while separating uncertain evidence from missing rows."""
         project_id = _require_id(project_id, "project")
-        # One current page plus one bounded page of compacted-marker cleanup.
         if len(ticket_ids) > 2 * TICKET_PAGE_MAX:
             raise TicketStoreError("Too many tickets")
         ids = [_require_id(ticket, "ticket") for ticket in ticket_ids]
         if not ids:
-            return {}
+            return TicketIncarnations({})
         model = SqlProjectTicketEvent
         with self._session("read_ticket_incarnations") as session:
-            events = select_envelope_rows(
-                session,
-                select(model).where(
-                    model.workspace_id == current_workspace_id(),
-                    model.project_id == project_id,
-                    tuple_(model.ticket_id, model.id).in_([(ticket, ticket) for ticket in ids]),
-                    model.position == 0,
-                    model.kind == EVENT_KINDS["created"],
-                ),
-                model,
+            rows = list(
+                session.execute(
+                    select(model.ticket_id, type_coerce(model.payload, LargeBinary)).where(
+                        model.workspace_id == current_workspace_id(),
+                        model.project_id == project_id,
+                        tuple_(model.ticket_id, model.id).in_(
+                            [(ticket, ticket) for ticket in ids]
+                        ),
+                        model.position == 0,
+                        model.kind == EVENT_KINDS["created"],
+                    )
+                )
             )
-            return {
-                event.ticket_id: incarnation
-                for event in events
-                if (incarnation := creation_incarnation(event.payload)) is not None
-            }
+            try:
+                payloads = open_json_envelope_page(
+                    current_workspace_id(),
+                    [stored for _, stored in rows],
+                    max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+                    domain=FACTORY_ENVELOPE_DOMAIN,
+                )
+            except EnvelopeCipherUnavailableError:
+                payloads = [None] * len(rows)
+            known, unreadable = {}, set()
+            for (ticket_id, _), payload in zip(rows, payloads, strict=True):
+                if not isinstance(payload, dict):
+                    unreadable.add(ticket_id)
+                elif (incarnation := creation_incarnation(payload)) is not None:
+                    known[ticket_id] = incarnation
+            if unreadable:
+                _logger.warning("Ticket incarnation metadata is unreadable")
+            return TicketIncarnations(known, frozenset(unreadable))
 
     def ticket_for_read_marker(
         self, project_id: str, ticket_id: str

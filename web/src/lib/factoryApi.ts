@@ -839,9 +839,8 @@ export function markTicketSeen(
   position: number,
   incarnation?: string,
 ): Promise<{ ticket_id: string; seen_position: number | null }> {
-  return send(ticketPath(projectId, ticketId, "/seen"), "POST", {
+  return send(ticketPath(projectId, ticketId, `/seen${query({ incarnation })}`), "POST", {
     position,
-    ...(incarnation === undefined ? {} : { incarnation }),
   });
 }
 

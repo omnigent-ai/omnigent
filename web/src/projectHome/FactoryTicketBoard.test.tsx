@@ -2855,6 +2855,7 @@ describe("Factory ticket board levels", () => {
     let replacement = false;
     let replacementPosition = 0;
     let serverSeen: number | null = null;
+    let serverIncarnation = "shown-import";
     let finishAck!: (reply: Reply) => void;
     let ackPosition: number | undefined;
     const recorded = serve({
@@ -2885,11 +2886,19 @@ describe("Factory ticket board levels", () => {
           if (path === ticketPath) return [200, fresh];
           if (path === `${ticketPath}/events`)
             return [200, list(events.slice(0, replacementPosition + 1))];
-          if (path === `${ticketPath}/seen` && (body as { incarnation?: string }).incarnation)
+          if (path === `${ticketPath}/seen`) {
+            const incarnation = url.searchParams.get("incarnation");
+            if (incarnation !== null && incarnation !== serverIncarnation)
+              return [200, { ticket_id: TICKET_ID, seen_position: null }];
+            if (incarnation === null) {
+              serverSeen = Math.min((body as { position: number }).position, replacementPosition);
+              return [200, { ticket_id: TICKET_ID, seen_position: serverSeen }];
+            }
             return new Promise<Reply>((resolve) => {
               finishAck = resolve;
               ackPosition = (body as { position: number }).position;
             });
+          }
         }
         if (path === `${ticketPath}/pull-requests`)
           return [200, { object: "list", data: [{ url: pullRequest }], next_cursor: null }];
@@ -2956,8 +2965,8 @@ describe("Factory ticket board levels", () => {
     await waitFor(() =>
       expect(recorded).toContainEqual({
         method: "POST",
-        path: `${ticketPath}/seen`,
-        body: { position: 0, incarnation: "shown-import" },
+        path: `${ticketPath}/seen?incarnation=shown-import`,
+        body: { position: 0 },
       }),
     );
     await waitFor(() => expect(ackPosition).toBe(0));
@@ -2984,8 +2993,8 @@ describe("Factory ticket board levels", () => {
     await waitFor(() =>
       expect(recorded).toContainEqual({
         method: "POST",
-        path: `${ticketPath}/seen`,
-        body: { position: 1, incarnation: "shown-import" },
+        path: `${ticketPath}/seen?incarnation=shown-import`,
+        body: { position: 1 },
       }),
     );
     await waitFor(() => expect(ackPosition).toBe(1));
@@ -2997,6 +3006,32 @@ describe("Factory ticket board levels", () => {
       expect(
         within(lane).getByRole("link", { name: /Fix the login redirect/ }),
       ).not.toHaveTextContent("Unread"),
+    );
+    // Reopen cached A before B's watch response: retained history must still acknowledge A.
+    serverIncarnation = "replacement-import";
+    serverSeen = null;
+    replacementPosition = 0;
+    const beforeReopen = recorded.length;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: [...factoryKeys.board(PROJECT_ID), "lane"] });
+    });
+    await waitFor(() =>
+      expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
+        "Unread",
+      ),
+    );
+    const reopened = await openTicketCard();
+    await within(reopened).findByText("Seen on staging too.");
+    await waitFor(() =>
+      expect(recorded.slice(beforeReopen)).toContainEqual({
+        method: "POST",
+        path: `${ticketPath}/seen?incarnation=shown-import`,
+        body: { position: 1 },
+      }),
+    );
+    expect(serverSeen).toBeNull();
+    expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
+      "Unread",
     );
   });
 

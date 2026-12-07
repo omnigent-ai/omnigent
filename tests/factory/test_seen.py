@@ -210,13 +210,47 @@ def test_import_overflow_is_private_capped_and_lazily_pruned(
     assert markers[0] not in spill and list(spill) == markers[1 : IMPORTED_MARKERS_MAX + 1]
     assert all(type(position) is int for position in spill.values())
     tickets = SqlAlchemyProjectTicketStore(db_uri)
+    from omnigent.db.db_models import SqlProjectTicketEvent
+    from omnigent.factory.external_refs import EXTERNAL_CREATE_KEY
+    from omnigent.factory.ticket_store import EVENT_KINDS
     from tests._helpers.statements import recorded_statements
 
-    with recorded_statements(db_uri) as statements:
-        store.read_imports(
-            PERSON, project, [], lambda ids: tickets.ticket_incarnations(project, ids)
+    damaged, healthy = _ticket(1), _ticket(IMPORTED_MARKERS_MAX)
+    with tickets._session_immediate("seed_pruning_incarnations") as session:
+        for ticket_id in (damaged, healthy):
+            session.add(
+                SqlProjectTicketEvent(
+                    project_id=project,
+                    ticket_id=ticket_id,
+                    id=ticket_id,
+                    position=0,
+                    kind=EVENT_KINDS["created"],
+                    user_id=PERSON,
+                    payload={EXTERNAL_CREATE_KEY: {"incarnation": incarnation}},
+                    created_at=NOW,
+                    notification_state=0,
+                )
+            )
+    with tickets._session_immediate("damage_off_page_creation") as session:
+        session.execute(
+            sa.update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == 0,
+                SqlProjectTicketEvent.project_id == project,
+                SqlProjectTicketEvent.id == damaged,
+            )
+            .values(
+                payload=sa.type_coerce(sa.literal(b"damaged pruning metadata"), sa.LargeBinary)
+            )
         )
-    assert len(stored()) == IMPORTED_MARKERS_MAX - IMPORT_PRUNE_PAGE_MAX
+    # A corrupt off-page entry must neither block a healthy page nor stall pruning.
+    with recorded_statements(db_uri) as statements:
+        page, _ = store.read_imports(
+            PERSON, project, [healthy], lambda ids: tickets.ticket_incarnation_page(project, ids)
+        )
+    assert page.seen[markers[IMPORTED_MARKERS_MAX]][0] == IMPORTED_MARKERS_MAX
+    assert markers[1] in stored()
+    assert len(stored()) == IMPORTED_MARKERS_MAX - IMPORT_PRUNE_PAGE_MAX + 1
     # The hot row and single overflow row both use the complete preference primary key.
     preference_reads = [
         statement.replace('"', "").replace("`", "")
@@ -233,8 +267,19 @@ def test_import_overflow_is_private_capped_and_lazily_pruned(
     )
     for _ in range(IMPORTED_MARKERS_MAX // IMPORT_PRUNE_PAGE_MAX):
         store.read_imports(
-            PERSON, project, [], lambda ids: tickets.ticket_incarnations(project, ids)
+            PERSON, project, [], lambda ids: tickets.ticket_incarnation_page(project, ids)
         )
+    assert set(stored()) == {markers[1], markers[IMPORTED_MARKERS_MAX]}
+    with tickets._session_immediate("delete_pruning_incarnations") as session:
+        session.execute(
+            sa.delete(SqlProjectTicketEvent).where(
+                SqlProjectTicketEvent.workspace_id == 0,
+                SqlProjectTicketEvent.project_id == project,
+            )
+        )
+    store.read_imports(
+        PERSON, project, [], lambda ids: tickets.ticket_incarnation_page(project, ids)
+    )
     assert stored() == {} and not store.get(PERSON, project).overflow
     assert len(stored("other@example.com")) == IMPORTED_MARKERS_MAX
     with workspace_scope(1):

@@ -56,10 +56,12 @@ def mark_seen(
     return {"ticket_id": ticket.id, "seen_position": state.seen[marker_key][0]}
 
 
-def _read_view(ticket: Ticket, state: SeenState, incarnation: str | None = None) -> dict[str, Any]:
+def _read_view(
+    ticket: Ticket, state: SeenState, incarnation: str | None = None, *, uncertain: bool = False
+) -> dict[str, Any]:
     last = ticket.next_event_position - 1
     marker_key = f"{ticket.id}:{incarnation}" if incarnation is not None else ticket.id
-    marker = state.seen.get(marker_key)
+    marker = None if uncertain else state.seen.get(marker_key)
     # An old board floor cannot mark a same-second replacement import read.
     read = (
         marker is not None and marker[0] >= last
@@ -70,7 +72,7 @@ def _read_view(ticket: Ticket, state: SeenState, incarnation: str | None = None)
         "ticket_id": ticket.id,
         "last_position": last,
         "seen_position": marker[0] if marker is not None else None,
-        "unread": not read,
+        "unread": uncertain or not read,
     }
 
 
@@ -95,17 +97,25 @@ def read_state(
         raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
     state = factory.seen.get(_reader(caller), caller.project.id)
     ids = [ticket.id for ticket in page.items]
-    incarnations = factory.tickets.ticket_incarnations(caller.project.id, ids)
-    if state.overflow or incarnations:
+    evidence = factory.tickets.ticket_incarnation_page(caller.project.id, ids)
+    if state.overflow or evidence.values or evidence.unreadable:
         # Revalidate incarnations under the seen lock before pruning retained markers.
         # Older writers can remove the optional hint, so import pages check the row.
-        state, incarnations = factory.seen.read_imports(
+        state, evidence = factory.seen.read_imports(
             _reader(caller),
             caller.project.id,
             ids,
-            lambda checked: factory.tickets.ticket_incarnations(caller.project.id, checked),
+            lambda checked: factory.tickets.ticket_incarnation_page(caller.project.id, checked),
         )
     return {
-        "data": [_read_view(ticket, state, incarnations.get(ticket.id)) for ticket in page.items],
+        "data": [
+            _read_view(
+                ticket,
+                state,
+                evidence.values.get(ticket.id),
+                uncertain=ticket.id in evidence.unreadable,
+            )
+            for ticket in page.items
+        ],
         "next_cursor": page.next_cursor,
     }
