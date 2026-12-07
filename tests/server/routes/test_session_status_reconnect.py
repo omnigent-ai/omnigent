@@ -29,7 +29,18 @@ async def test_completed_turn_stays_idle_after_draining_runner_reconnect_backlog
     db_uri: str,
     next_turn: bool,
     confirmed: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        runner_module,
+        "_server_accepts_inferred_status",
+        runner_module._server_accepts_inferred_status,
+    )
+    monkeypatch.setattr(
+        runner_module,
+        "_server_accepts_input_only_failures",
+        runner_module._server_accepts_input_only_failures,
+    )
     # Two transports can deliver one turn's status in a different order after an outage.
     store = SqlAlchemyConversationStore(db_uri)
     session_id = store.create_conversation().id
