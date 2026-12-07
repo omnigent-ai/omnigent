@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -398,6 +398,10 @@ class SnapshotStores:
         self._in_use: set[Path] = set()
         # Captures of different checkouts check and drop stores from their own threads.
         self._lock = threading.Lock()
+        # Store directories taken out of ``_stores`` and still being deleted; none is made
+        # again at such a path until its deletion has finished.
+        self._removing: Counter[Path] = Counter()
+        self._removed = threading.Condition(self._lock)
 
     @contextlib.contextmanager
     def in_use(self, top_level: Path) -> Iterator[None]:
@@ -464,17 +468,19 @@ class SnapshotStores:
         with self._lock:
             self._stores[top_level] = store
             excess = max(0, len(self._stores) - MAX_STORES)
-            # The least recently used first, never one with a capture running.
+            # The least recently used first, never one with a capture running. Each is taken
+            # out while the lock is held, so a capture starting next can't be handed it.
             idle = [
                 kept for kept in self._stores if kept not in self._in_use and kept != top_level
             ]
-            dropped = idle[:excess]
-            full = len(dropped) < excess
-        for evicted in dropped:
-            self._drop(evicted)
+            evicted = [self._claim(kept) for kept in idle[:excess]]
+            full = len(evicted) < excess
+            if full:
+                # Another checkout took the last place meanwhile: the limit holds.
+                evicted.append(self._claim(top_level))
+        for path in evicted:
+            self._remove_claimed(path)
         if full:
-            # Another checkout took the last place meanwhile: the limit holds.
-            self._drop(top_level)
             raise StoreUnavailable("Every snapshot store has a capture running")
 
     async def forget(self, top_level: Path) -> None:
@@ -483,13 +489,35 @@ class SnapshotStores:
 
     def _drop(self, top_level: Path) -> None:
         with self._lock:
-            store = self._stores.pop(top_level, None)
-        _remove_tree(store.path if store is not None else self.path_for(top_level))
+            path = self._claim(top_level)
+        self._remove_claimed(path)
+
+    def _claim(self, top_level: Path) -> Path:
+        """Take ``top_level``'s store out for deletion; the caller holds the lock."""
+        store = self._stores.pop(top_level, None)
+        path = store.path if store is not None else self.path_for(top_level)
+        self._removing[path] += 1
+        return path
+
+    def _remove_claimed(self, path: Path) -> None:
+        try:
+            _remove_tree(path)
+        finally:
+            with self._lock:
+                self._removing[path] -= 1
+                if not self._removing[path]:
+                    del self._removing[path]
+                self._removed.notify_all()
+
+    def _wait_until_removed(self, path: Path) -> None:
+        with self._lock:
+            self._removed.wait_for(lambda: path not in self._removing)
 
     async def _create(
         self, path: Path, checkout: GitRepository, deadline: Deadline
     ) -> SnapshotStore:
         object_format = await _object_format(checkout, deadline)
+        await asyncio.to_thread(self._wait_until_removed, path)
         await asyncio.to_thread(_remove_tree, path)
         await init_bare_store(path, deadline, object_format)
         settings = await _copied_settings(checkout, deadline)

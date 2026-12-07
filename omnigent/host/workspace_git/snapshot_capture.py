@@ -581,8 +581,9 @@ class WorkingCopySnapshots:
                     state.snapshot = snapshot
                     state.store = repository
                     state.stale = False
-                    state.failures = 0
-                    state.timeouts = 0
+                # Finished, with or without a first commit to capture: no failure in a row.
+                state.failures = 0
+                state.timeouts = 0
             except HeadMoved:
                 state.again = True
             except (GitError, StoreUnavailable, OSError) as exc:

@@ -35,7 +35,7 @@ from omnigent.host.workspace_git.snapshot_capture import (
 )
 from omnigent.host.workspace_git.snapshot_store import SnapshotInstance, SnapshotStores
 from tests._helpers.polling import poll_until_async
-from tests.host.test_workspace_git_runner import _git, _repository
+from tests.host.test_workspace_git_runner import _discover, _git, _repository
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="stores use POSIX locks")
 
@@ -928,19 +928,13 @@ async def test_a_capture_with_nothing_changed_keeps_the_same_commit(
     assert await _published_ref(snapshots, checkout) == changed.commit
 
 
-async def _discovered(root: Path) -> GitRepository:
-    checkout = await GitRepository.discover(root, Deadline(10))
-    assert checkout is not None
-    return checkout
-
-
 @pytest.mark.parametrize("cause", ["HEAD moves", "the index changes"])
 async def test_a_capture_reruns_at_most_three_times_while_the_checkout_keeps_changing(
     stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cause: str
 ) -> None:
     """E.g. an agent committing in a loop: the capture can't hold a background slot forever."""
     root = _repository(tmp_path / "repo")
-    checkout = await _discovered(root)
+    checkout = await _discover(root)
     clock = [1000.0]
     snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
     runs = []
@@ -960,27 +954,33 @@ async def test_a_capture_reruns_at_most_three_times_while_the_checkout_keeps_cha
     assert state.retry_after == clock[0] + snapshot_capture.REFRESH_AFTER_S
 
 
+NO_FIRST_COMMIT = None  # an outcome: the capture finds no HEAD to capture
+
+
 async def test_captures_that_time_out_back_off_until_one_finishes(
     stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = _repository(tmp_path / "repo")
     (root / "a.txt").write_text("edited\n")
-    checkout = await _discovered(root)
+    checkout = await _discover(root)
     clock = [1000.0]
     snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
     real_capture = snapshot_capture.capture
     times_out = [True]
     # The next captures' outcomes, before falling back to ``times_out``.
-    outcomes: list[type[BaseException] | GitError] = []
+    outcomes: list[type[BaseException] | GitError | None] = []
 
     async def slow(*args: object, **kwargs: object) -> object:
         if outcomes:
-            raise outcomes.pop(0)
+            outcome = outcomes.pop(0)
+            if outcome is NO_FIRST_COMMIT:
+                return None  # e.g. a checkout with no first commit: done, nothing to publish
+            raise outcome  # type: ignore[misc]
         if times_out[0]:
             raise GitError(GitProblem.TIMEOUT)
         return await real_capture(*args, **kwargs)  # type: ignore[arg-type]
 
-    async def wait_after(*failures: type[BaseException] | GitError) -> float:
+    async def wait_after(*failures: type[BaseException] | GitError | None) -> float:
         """The wait set after a timeout that follows ``failures``, each its own capture."""
         outcomes.extend(failures)
         while True:
@@ -1001,6 +1001,8 @@ async def test_captures_that_time_out_back_off_until_one_finishes(
         clock[0] = state.retry_after
 
     assert waits == [30, 60, 120, 240, 480, 960, 1800, 1800]
+    # Past where doubling a float overflows, the wait is still the cap.
+    assert snapshot_capture._retry_wait(1025) == snapshot_capture.MAX_TIMEOUT_BACKOFF_S
     times_out[0] = False
     await _settled(snapshots, checkout, root)
     assert snapshots.published(checkout) is not None
@@ -1010,16 +1012,15 @@ async def test_captures_that_time_out_back_off_until_one_finishes(
     state = snapshots._checkouts[checkout.top_level]
     assert state.retry_after - clock[0] == 30  # a capture that finished started the steps over
 
-    # Neither another failure nor a checkout still changing at the rerun cap is a timeout.
+    # Neither another failure, a checkout still changing at the rerun cap, nor one with no
+    # commit yet is a timeout.
     clock[0] = state.retry_after
     assert await wait_after() == 60
     assert await wait_after(GitError(GitProblem.FAILED)) == 30
     assert await wait_after() == 60
     assert await wait_after(*[HeadMoved] * (1 + snapshot_capture.MAX_RERUNS)) == 30
-
-
-def test_the_wait_after_more_timeouts_than_a_float_can_double_stays_at_its_cap() -> None:
-    assert snapshot_capture._retry_wait(1025) == snapshot_capture.MAX_TIMEOUT_BACKOFF_S
+    assert await wait_after() == 60
+    assert await wait_after(NO_FIRST_COMMIT) == 30
 
 
 async def test_a_checkout_that_has_timed_out_for_weeks_still_waits_its_capped_backoff(
@@ -1027,7 +1028,7 @@ async def test_a_checkout_that_has_timed_out_for_weeks_still_waits_its_capped_ba
 ) -> None:
     """At the 30-minute cap, about three weeks of timeouts in a row: the wait still holds."""
     root = _repository(tmp_path / "repo")
-    checkout = await _discovered(root)
+    checkout = await _discover(root)
     clock = [1000.0]
     snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
 
@@ -1052,7 +1053,7 @@ async def test_a_store_mid_capture_is_never_evicted_and_a_new_checkout_waits(
     first, second = _repository(tmp_path / "first"), _repository(tmp_path / "second")
     for root in (first, second):
         (root / "a.txt").write_text("edited\n")
-    first_checkout, second_checkout = await _discovered(first), await _discovered(second)
+    first_checkout, second_checkout = await _discover(first), await _discover(second)
     clock = [1000.0]
     snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
     real_capture = snapshot_capture.capture
