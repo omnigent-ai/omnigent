@@ -1402,6 +1402,15 @@ def register_events_routes(
         journal. A prompt still being dispatched keeps its run unless that run
         finished or its pending stamp went stale, as when clearing the label.
         """
+        from omnigent.server.scheduled.run_release import PERSON_CONTINUED_LABEL_KEY
+        from omnigent.stores.conversation_store import SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY
+
+        if SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY in labels:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                {PERSON_CONTINUED_LABEL_KEY: "true"},
+            )
         run_id = labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
         if not run_id or pull_request_store is None:
             return
@@ -2017,6 +2026,8 @@ def register_events_routes(
                 )
             # Identity is needed for deferred authorization; a saved task stays
             # accepted after later sharing.
+            if human_input:
+                await _end_run_pull_request_turn(request.app, session_id, current.labels)
             saved = await startup.enqueue(
                 session_id,
                 body,

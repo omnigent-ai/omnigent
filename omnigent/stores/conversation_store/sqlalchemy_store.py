@@ -1950,7 +1950,14 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             closing = stable_updates.get("omnigent.closed") == "true"
-            if closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
+            if (
+                closing
+                or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates
+                or any(
+                    key == PINNED_LABEL_KEY or key.startswith(PINNED_LABEL_KEY + ".")
+                    for key in stable_updates
+                )
+            ):
                 self._lock_conversation(session, conversation_id)
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
@@ -5319,6 +5326,82 @@ class SqlAlchemyConversationStore(ConversationStore):
             conversation=_to_conversation(row, meta, labels),
             reasoning_effort_changed=reasoning_effort_changed,
             model_override_changed=model_override_changed,
+        )
+
+    def archive_if_unchanged(self, expected: Conversation) -> bool:
+        """Archive under the activity, pin and live-state locks without removing any pins."""
+        workspace_id = current_workspace_id()
+
+        def write(ap_session: Session, meta: SqlConversationMetadata | None) -> bool:
+            self._lock_conversation(ap_session, expected.id)
+            row = ap_session.get(SqlConversation, (workspace_id, expected.id))
+            if (
+                row is None
+                or row.archived
+                or row.updated_at != expected.updated_at
+                or row.next_position != expected.next_position
+                or meta is None
+                or meta.project_id != expected.project_id
+                or meta.live_status
+                in (
+                    encode_session_live_status("running"),
+                    encode_session_live_status("waiting"),
+                )
+                or meta.pending_elicitation_count
+                or meta.background_work_running
+            ):
+                return False
+            pin = ap_session.scalar(
+                select(SqlConversationLabel.key)
+                .where(
+                    SqlConversationLabel.workspace_id == workspace_id,
+                    SqlConversationLabel.conversation_id == expected.id,
+                    or_(
+                        SqlConversationLabel.key == PINNED_LABEL_KEY,
+                        SqlConversationLabel.key.startswith(PINNED_LABEL_KEY + "."),
+                    ),
+                )
+                .limit(1)
+            )
+            if pin is not None:
+                return False
+            now = now_epoch()
+            _upsert_labels(ap_session, expected.id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now)
+            recovery = _read_session_recovery(ap_session, expected.id)
+            if recovery is not None:
+                _write_session_recovery(
+                    ap_session, expected.id, replace(recovery, phase="stopped")
+                )
+            row.archived = True
+            row.updated_at = now
+            return True
+
+        def metadata(session: Session) -> SqlConversationMetadata | None:
+            query = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == workspace_id,
+                SqlConversationMetadata.id == expected.id,
+            )
+            if self._meta_supports_for_update:
+                query = query.with_for_update()
+            return session.scalar(query)
+
+        if self._conv_engine is self._engine:
+            return run_write_transaction(
+                self._conv_session_immediate,
+                "archive_unchanged_session",
+                lambda session: write(session, metadata(session)),
+            )
+
+        def write_split(meta_session: Session) -> bool:
+            meta = metadata(meta_session)
+            return run_write_transaction(
+                self._conv_session_immediate,
+                "archive_unchanged_session",
+                lambda session: write(session, meta),
+            )
+
+        return run_write_transaction(
+            self._session_immediate, "lock_session_for_archive", write_split
         )
 
     def update_conversation(

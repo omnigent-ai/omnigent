@@ -1333,6 +1333,11 @@ class ConversationStore(ABC):
         """
         ...
 
+    def archive_if_unchanged(self, expected: Conversation) -> bool:
+        """Archive an idle, unpinned snapshot atomically, or conservatively leave it alone."""
+        del expected
+        return False
+
     @abstractmethod
     def update_conversation(
         self,

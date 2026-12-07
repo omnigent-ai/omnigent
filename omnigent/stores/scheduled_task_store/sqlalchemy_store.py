@@ -15,11 +15,9 @@ import zstandard
 from sqlalchemy import (
     LargeBinary,
     Select,
-    and_,
     asc,
     delete,
     desc,
-    or_,
     select,
     tuple_,
     type_coerce,
@@ -1541,23 +1539,17 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 .order_by(desc(SqlScheduledTaskRun.scheduled_at), desc(SqlScheduledTaskRun.id))
             )
             if after_id is not None:
-                cursor_scheduled_at = (
-                    select(SqlScheduledTaskRun.scheduled_at)
+                cursor = session.execute(
+                    select(SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id)
                     .where(SqlScheduledTaskRun.workspace_id == current_workspace_id())
                     .where(SqlScheduledTaskRun.scheduled_task_id == scheduled_task_id)
                     .where(SqlScheduledTaskRun.id == after_id)
-                    .scalar_subquery()
-                )
-                # DESC order: the next page holds rows whose (scheduled_at, id)
-                # sorts strictly *after* the cursor, i.e. is strictly smaller.
+                ).one_or_none()
+                if cursor is None:
+                    return [], None
                 stmt = stmt.where(
-                    or_(
-                        SqlScheduledTaskRun.scheduled_at < cursor_scheduled_at,
-                        and_(
-                            SqlScheduledTaskRun.scheduled_at == cursor_scheduled_at,
-                            SqlScheduledTaskRun.id < after_id,
-                        ),
-                    )
+                    tuple_(SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id)
+                    < (cursor[0], cursor[1])
                 )
             rows = session.execute(stmt.limit(limit + 1)).scalars().all()
             has_more = len(rows) > limit

@@ -37,6 +37,7 @@ SETTLED_POLLS = 2
 # A run still busy after this long is left to the runner's own idle timeout.
 WAIT_SECONDS = 6 * 60 * 60
 _RUNNER_PAGE = 200
+PERSON_CONTINUED_LABEL_KEY = "omnigent.scheduled_task.person_continued"
 
 
 def created_by_scheduler(conv: Conversation) -> bool:
@@ -187,6 +188,7 @@ class RunnerRelease:
             and bool(conv.host_id)
             and bool(conv.runner_id)
             and created_by_scheduler(conv)
+            and PERSON_CONTINUED_LABEL_KEY not in conv.labels
             and runner_seen_is_fresh(conv.runner_last_seen)
             and not conv.pending_elicitation_count
         )

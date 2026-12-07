@@ -76,7 +76,7 @@ class SessionRetention:
         conversations: ConversationStore,
         scheduled_tasks: ScheduledTaskStore,
         *,
-        archive: Callable[[ScheduledTask, str], Awaitable[None]],
+        archive: Callable[[ScheduledTask, Conversation], Awaitable[bool]],
         identity: Callable[[ScheduledTask], Any] | None = None,
         keep_project: Callable[[str], bool] | None = None,
     ) -> None:
@@ -174,8 +174,9 @@ class SessionRetention:
                     and await asyncio.to_thread(self._keep_project, conv.project_id)
                 ):
                     continue
-                await self._archive(task, session_id)
-                result.archived.append(session_id)
+                assert conv is not None
+                if await self._archive(task, conv):
+                    result.archived.append(session_id)
                 if len(result.archived) >= ARCHIVE_MAX:
                     return
             cursor.after = after
@@ -211,9 +212,11 @@ def for_app(
 
     from omnigent.server.auth import RESERVED_USER_LOCAL
 
-    async def archive(task: ScheduledTask, session_id: str) -> None:
+    async def archive(task: ScheduledTask, conv: Conversation) -> bool:
         request = Request({"type": "http", "app": app, "headers": []})
-        await app.state.session_archive(request, task.user_id or RESERVED_USER_LOCAL, session_id)
+        return await app.state.session_archive(
+            request, task.user_id or RESERVED_USER_LOCAL, conv.id, expected=conv
+        )
 
     factory = getattr(app.state, "factory", None)
     return SessionRetention(

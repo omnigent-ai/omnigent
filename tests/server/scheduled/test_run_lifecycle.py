@@ -12,9 +12,10 @@ from pathlib import Path
 
 import httpx
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, insert
 
-from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.db_models import SqlScheduledTaskRun, current_workspace_id, workspace_scope
+from omnigent.db.enum_codecs import encode_scheduled_task_run_status
 from omnigent.host.frames import (
     HostHelloFrame,
     HostLaunchRunnerFrame,
@@ -43,6 +44,7 @@ from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
     PINNED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
 )
@@ -222,7 +224,7 @@ class _HostPeer:
 
 
 # A real fire-to-release-to-message journey catches lifecycle wiring that isolated stop tests miss.
-@pytest.mark.parametrize("continued_by_person", [False, True])
+@pytest.mark.parametrize("continued_by_person", [False, True, "queued"])
 async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, continued_by_person):
     from omnigent.server.scheduled import run_release
 
@@ -265,13 +267,7 @@ async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, cont
         )
         session_id = run.conversation_id
         assert session_id is not None
-        conversations.set_session_live_status(session_id, "idle")
-        session_live_state.persist_scheduled_run_completion(
-            session_id, "succeeded", turn_completed=True
-        )
-        if continued_by_person:
-            delay, waiting = await asyncio.wait_for(clock.sleeps.get(), budget(15))
-            assert delay == 120
+        if continued_by_person == "queued":
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
@@ -287,8 +283,43 @@ async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, cont
                 )
                 assert response.status_code in (200, 202), response.text
                 assert not response.json().get("denied")
+            conversations.set_session_live_status(session_id, "running")
+        else:
+            conversations.set_session_live_status(session_id, "idle")
+        session_live_state.persist_scheduled_run_completion(
+            session_id, "succeeded", turn_completed=True
+        )
+        if continued_by_person:
+            delay, waiting = await asyncio.wait_for(clock.sleeps.get(), budget(15))
+            assert delay == 120
+            if continued_by_person == "queued":
+                conversations.set_session_live_status(session_id, "idle")
+            else:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    response = await client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "message",
+                            "data": {
+                                "role": "user",
+                                "content": [{"type": "text", "text": "Keep working here"}],
+                            },
+                        },
+                    )
+                    assert response.status_code in (200, 202), response.text
+                    assert not response.json().get("denied")
             clock.value += delay
             waiting.set_result(None)
+            if continued_by_person == "queued":
+                await poll_until_async(
+                    lambda: not run_release.pending(session_id) or not clock.sleeps.empty(),
+                    timeout_s=budget(15),
+                    interval_s=0.01,
+                )
+                if not clock.sleeps.empty():
+                    await clock.tick(15)
             await poll_until_async(
                 lambda: not run_release.pending(session_id), timeout_s=budget(15), interval_s=0.01
             )
@@ -338,7 +369,18 @@ async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, cont
 # This grid protects exceptions and pagination together, including reversible normal archiving.
 @pytest.mark.parametrize(
     "scenario",
-    ["keep", "pinned", "recent", "interactive", "continued", "busy", "pages", "factory"],
+    [
+        "keep",
+        "pinned",
+        "recent",
+        "interactive",
+        "continued",
+        "busy",
+        "pages",
+        "factory",
+        "pin_interleaved",
+        "work_interleaved",
+    ],
 )
 async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
     from omnigent.server import session_retention
@@ -387,9 +429,67 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
         tasks.update(task.id, session_id=ids[1], session_mode="continue")
     elif scenario == "busy":
         conversations.set_session_live_status(ids[1], "running")
+    if scenario == "pages" and tasks._engine.dialect.name == "sqlite":
+        deep_ids = [uuid.uuid4().hex for _ in range(4000)]
+        with tasks._session("seed_deep_run_history") as session:
+            session.execute(
+                insert(SqlScheduledTaskRun),
+                [
+                    {
+                        "id": run_id,
+                        "scheduled_task_id": task.id,
+                        "status": encode_scheduled_task_run_status("succeeded"),
+                        "scheduled_at": now - 20000 - offset,
+                    }
+                    for offset, run_id in enumerate(deep_ids)
+                ],
+            )
+        steps = []
+        for after_id in (None, deep_ids[-102]):
+            work = 0
+
+            def count_step():
+                nonlocal work
+                work += 1
+                return 0
+
+            def start_count(connection, cursor, statement, parameters, context, executemany):
+                connection.connection.driver_connection.set_progress_handler(count_step, 1)
+
+            event.listen(tasks._engine, "before_cursor_execute", start_count)
+            try:
+                page, _ = tasks.list_runs(task.id, limit=100, after_id=after_id)
+                assert len(page) == 100
+            finally:
+                event.remove(tasks._engine, "before_cursor_execute", start_count)
+                with tasks._engine.connect() as connection:
+                    connection.connection.driver_connection.set_progress_handler(None, 0)
+            steps.append(work)
+        assert steps[1] <= steps[0] * 3, steps
     clock.value = now
     retention = session_retention.for_app(app, conversations)
-    result = await retention.sweep(now=now)
+    interleaved = False
+
+    def change_candidate(connection, cursor, statement, parameters, context, executemany):
+        nonlocal interleaved
+        if (
+            not interleaved
+            and scenario.endswith("_interleaved")
+            and "FROM scheduled_task_runs" in statement
+            and "conversation_id =" in statement
+            and uuid.UUID(ids[1]).bytes in parameters
+        ):
+            interleaved = True
+            if scenario == "pin_interleaved":
+                conversations.set_labels(ids[1], {PINNED_LABEL_KEY + ".owner": "true"})
+            else:
+                conversations.set_session_live_status(ids[1], "running")
+
+    event.listen(tasks._engine, "before_cursor_execute", change_candidate)
+    try:
+        result = await retention.sweep(now=now)
+    finally:
+        event.remove(tasks._engine, "before_cursor_execute", change_candidate)
     expected = set(ids[:-5])
     if scenario not in ("keep", "pages"):
         expected.remove(ids[1])
@@ -401,8 +501,15 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
     assert {
         session_id for session_id in ids if conversations.get_conversation(session_id).archived
     } == expected
+    if scenario.endswith("_interleaved"):
+        assert interleaved
+    if scenario == "pin_interleaved":
+        assert conversations.get_conversation(ids[1]).labels[PINNED_LABEL_KEY + ".owner"] == "true"
     if expected:
         archived_id = next(iter(expected))
+        assert conversations.get_conversation(archived_id).labels[ARCHIVED_AT_LABEL_KEY] == str(
+            now
+        )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
