@@ -38,6 +38,9 @@ the ticket-board prototype's Summary styles using the app's theme colors.
   by default; choose Insights or Pull requests in Summary sections.
 - Open a project URL with `tab=summary` and optional `section=kpis`,
   `section=insights` or `section=prs`. Unknown sections fall back to KPIs.
+- On a phone, choose Summary, tap the search button (labeled **Search tickets**),
+  and enter a query to open matching Board results. Returning to Summary keeps
+  its remembered section.
 - Choose Board to return to tickets. Summary remembers its section in the URL.
 
 ## Driving it with the repro environment
