@@ -158,6 +158,7 @@ class DocKind:
     :param held_by: For a workspace-wide claim, the project documents that hold it.
         The retention sweep renews a held claim, so only one whose holder is gone, or
         that the sweep can't check for *ttl_days*, expires.
+    :param system_record: Closed maintenance metadata that needs no customer-key cipher.
     """
 
     code: int
@@ -169,6 +170,7 @@ class DocKind:
     ttl_days: int | None = None
     held_by: HeldBy | None = None
     project_total_cap: int = PROJECT_DOC_CAP
+    system_record: bool = False
 
     def __post_init__(self) -> None:
         if self.held_by is not None and self.scope is not Scope.WORKSPACE:
@@ -255,6 +257,7 @@ DOC_KINDS: dict[str, DocKind] = {
     ),
     "attention_resume": DocKind(
         code=122,
+        system_record=True,
         cap=1,
         key=key_format(literal("resume")),
         scope=Scope.WORKSPACE,

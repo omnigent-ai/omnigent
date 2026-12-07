@@ -538,6 +538,23 @@ def _require_version(payload: dict[str, Any]) -> None:
         raise BetaStoreError('a payload is a dict with an integer "v"')
 
 
+def _require_doc_payload(spec: DocKind, payload: dict[str, Any]) -> None:
+    _require_version(payload)
+    if spec.system_record:
+        after = payload.get("after")
+        if not (
+            set(payload) == {"v", "holder", "lease_until", "after"}
+            and payload["v"] == 1
+            and isinstance(payload["holder"], str)
+            and type(payload["lease_until"]) is int
+            and (
+                after is None
+                or (isinstance(after, list) and tuple(map(type, after)) == (int, str, int, str))
+            )
+        ):
+            raise BetaStoreError("invalid attention resume system record")
+
+
 def _payload(stored: bytes, *, domain: str = FACTORY_ENVELOPE_DOMAIN) -> dict[str, Any]:
     """The versioned payload in *stored*; raises one of :data:`_UNREADABLE` if it has none."""
     payload = open_envelope(stored, domain=domain)
@@ -1531,7 +1548,7 @@ class SqlAlchemyBetaFactoryStore:
             changed = change(current)
             if changed is None:
                 return False
-            _require_version(changed)
+            _require_doc_payload(spec, changed)
             session.execute(
                 update(SqlBetaFactoryDoc).where(*pk).values(payload=changed, updated_at=now)
             )
@@ -3249,7 +3266,7 @@ class SqlAlchemyBetaFactoryStore:
                 select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
             ).first()
             exists = found is not None
-        _require_version(payload)
+        _require_doc_payload(spec, payload)
         expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
         values = {"payload": payload, "updated_at": now, "expires_day": expires}
         if exists:

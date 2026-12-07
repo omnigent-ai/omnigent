@@ -98,6 +98,26 @@ def test_documents_replace_by_key_and_list_in_key_order(
     with pytest.raises(BetaStoreError):
         store.put_doc(project, "unknown", "d", {"v": 1})
 
+    # A closed system-record shape prevents plaintext metadata from carrying arbitrary data.
+    scope, kind, key = beta_store.WORKSPACE_SCOPE, "attention_resume", "resume"
+    valid = {"v": 1, "holder": "worker", "lease_until": 100, "after": None}
+    assert store.put_doc(scope, kind, key, valid)
+    for changes in (
+        {"extra": "text"},
+        {"holder": 1},
+        {"lease_until": True},
+        {"after": [0, "p", True, "s"]},
+    ):
+        invalid = {**valid, **changes}
+        with pytest.raises(BetaStoreError):
+            store.put_doc(scope, kind, key, invalid)
+        with pytest.raises(BetaStoreError):
+            store.update_doc(scope, kind, key, lambda _old, invalid=invalid: invalid)
+    valid["after"] = [0, "project", 1, "session"]
+    assert store.update_doc(scope, kind, key, lambda _old: valid)
+    doc = store.get_doc(scope, kind, key)
+    assert doc is not None and doc.payload == valid
+
 
 def test_events_append_to_their_day_and_read_in_bounded_pages(
     store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
