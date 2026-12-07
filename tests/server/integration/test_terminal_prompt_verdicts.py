@@ -1,4 +1,4 @@
-"""A prompt answered in the terminal refuses verdicts, and a sub-agent's reaches its parent."""
+"""A prompt answered in the terminal ignores verdicts, and a sub-agent's reaches its parent."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ async def _pending(client: httpx.AsyncClient, session_id: str) -> list[dict]:
 
 
 @pytest.mark.parametrize("endpoint", ["resolve", "approval_event"])
-async def test_a_verdict_for_a_terminal_prompt_is_refused_and_leaves_it_pending(
+async def test_a_verdict_for_a_terminal_prompt_is_ignored_and_leaves_it_pending(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, endpoint: str
 ) -> None:
     monkeypatch.setattr(terminal_prompts, "grace_s", 0.0)
@@ -50,20 +50,20 @@ async def test_a_verdict_for_a_terminal_prompt_is_refused_and_leaves_it_pending(
     elicitation_id = prompt["elicitation_id"]
 
     if endpoint == "resolve":
-        refused = await client.post(
+        ignored = await client.post(
             f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
             json={"action": "accept"},
         )
     else:
-        refused = await client.post(
+        ignored = await client.post(
             f"/v1/sessions/{session_id}/events",
             json={
                 "type": "approval",
                 "data": {"elicitation_id": elicitation_id, "action": "decline"},
             },
         )
-    assert refused.status_code == 409, refused.text
-    assert "terminal" in refused.text
+    # Acknowledged, so an older client that declines every prompt keeps its stream.
+    assert ignored.status_code < 300, ignored.text
     assert [item["elicitation_id"] for item in await _pending(client, session_id)] == [
         elicitation_id
     ]

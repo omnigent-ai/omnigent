@@ -1111,6 +1111,9 @@ class SessionsChat:
         waits forever for a decision the SDK will never send.
         """
         params = event.params
+        if getattr(params, "terminal_prompt", False):
+            # Answered in the agent's terminal; there is no verdict to send.
+            return
         accepted = await _invoke_elicitation_hook(
             self._hooks,
             ElicitationRequestCtx(

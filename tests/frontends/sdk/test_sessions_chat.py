@@ -699,6 +699,38 @@ async def test_send_routes_elicitation_hook_to_resolve_endpoint() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["send", "stream"])
+async def test_a_terminal_prompt_gets_no_verdict_and_the_stream_goes_on(api: str) -> None:
+    """A dialog answered in the agent's terminal is shown, never declined by default."""
+    session = _make_session()
+    prompt = ElicitationRequestEvent(
+        type="response.elicitation_request",
+        elicitation_id="elicit_terminal_1",
+        params=ElicitationRequestParams(
+            message="The agent is waiting for an answer in its terminal",
+            phase="terminal_prompt",
+            policy_name="terminal_prompt",
+            content_preview="Hook PreToolUse:Bash requires confirmation",
+            terminal_prompt=True,
+        ),
+    )
+    after = OutputTextDeltaEvent(type="response.output_text.delta", delta="answered")
+    ns = _FakeNamespace(
+        stream_scripts=[
+            _StreamScript(events=[_created_event(), prompt, after, _completed_event()])
+        ],
+        session_obj=session,
+    )
+    chat = SessionsChat(namespace=ns, files_uploader=None, files_getter=None, session=session)
+
+    events = chat.send("hi") if api == "send" else chat.stream()
+    yielded = [event async for event in events]
+
+    assert ns.resolve_elicitation_calls == []
+    assert prompt in yielded and after in yielded
+
+
+@pytest.mark.asyncio
 async def test_send_raises_on_failed_status_with_error_message() -> None:
     """A terminal ``session.status: failed`` raises with its error message.
 
