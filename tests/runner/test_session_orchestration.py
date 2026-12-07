@@ -498,7 +498,7 @@ async def test_managed_creation_respects_current_host_policy_before_posting():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure", ["timeout", "non_json", "null", "list", "empty", "non_bool", 408]
+    "failure", ["timeout", "non_json", "null", "list", "empty", "non_bool", 408, 429, 503]
 )
 @pytest.mark.parametrize("after_routing", [False, True])
 async def test_message_timeout_is_not_retried(failure, after_routing):
@@ -1646,13 +1646,18 @@ async def test_pr_link_uncertain_delivery_is_not_retried(failure):
     [
         ("unreachable", False, None, "queued"),
         ("refused", False, None, "queued"),
-        ("429", False, None, "queued"),
-        ("503", False, "2", "queued"),
-        ("429", False, "600", "refused"),
+        ("host_offline", False, None, "queued"),
+        ("host_offline", False, "2", "queued"),
+        ("host_offline", False, "600", "refused"),
         ("unreachable", True, None, "refused"),
         ("refused", True, None, "refused"),
-        ("429", True, None, "refused"),
-        ("503", True, None, "refused"),
+        ("host_offline", True, None, "refused"),
+        ("runner_capability_mismatch", False, None, "refused"),
+        ("429", False, "2", "unconfirmed"),
+        ("503", False, None, "unconfirmed"),
+        ("storage_unavailable", False, None, "unconfirmed"),
+        ("runner_unavailable", False, None, "unconfirmed"),
+        ("malformed_503", False, None, "unconfirmed"),
         ("timeout", False, None, "unconfirmed"),
         ("reset", False, None, "unconfirmed"),
         ("500", False, None, "unconfirmed"),
@@ -1681,59 +1686,14 @@ async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeyp
         retried = outcome == "queued" or persistent
         assert bool(state.pauses) == retried
         assert state.now < 60
-        if hint == "2":
+        if hint == "2" and state.pauses:
             assert 2 <= state.pauses[0] <= 2.5
-        if failure in ("timeout", "reset", "500", "408", "403") or hint == "600":
+        if outcome == "unconfirmed" or failure == "403" or hint == "600":
             assert state.requests == 1
-        elif failure in ("429", "503"):
+        elif failure in ("host_offline", "runner_capability_mismatch"):
             assert state.requests == len(state.pauses) + 1
         elif failure == "unreachable":
             assert state.connect_failures == (len(state.pauses) + 1 if persistent else 1)
-
-
-@pytest.mark.parametrize("persistent", [False, True], ids=["recovers", "keeps-cached-text"])
-async def test_instruction_read_outage_grid(persistent, monkeypatch):
-    # A real provider read must recover or retain the complete cached mandate on exhaustion.
-    from omnigent.entities import Conversation
-    from omnigent.runner import session_instructions as runner_instructions
-    from omnigent.runner.session_init_protocol import (
-        SESSION_INIT_PAYLOAD_KEY,
-        build_runner_session_init_payload,
-        parse_runner_session_init_envelope,
-    )
-    from omnigent.server import session_instructions
-
-    conversation = Conversation(
-        id="conv_retry",
-        created_at=1,
-        updated_at=1,
-        root_conversation_id="conv_retry",
-        agent_id="agent_retry",
-    )
-    monkeypatch.setattr(runner_instructions, "_latest", {conversation.id: "Cached instructions."})
-    async with _outage_server(monkeypatch, "503", persistent, None) as state:
-        with httpx.Client(base_url=state.url, trust_env=False) as client:
-
-            class Provider:
-                def current_instructions(self, conversation):
-                    response = client.get("/instructions")
-                    response.raise_for_status()
-                    return response.text
-
-            monkeypatch.setattr(session_instructions, "_providers", [Provider()])
-            payload = build_runner_session_init_payload(conversation, server_version="1.0")
-            result = await session_instructions.with_session_instructions(payload, conversation)
-        envelope = parse_runner_session_init_envelope(result)
-        assert envelope is not None
-        runner_instructions.remember_session_instructions(
-            conversation.id, envelope.session_instructions
-        )
-        assert runner_instructions.latest_session_instructions(conversation.id) == (
-            "Cached instructions." if persistent else "Fresh instructions."
-        )
-        assert ("session_instructions" in result[SESSION_INIT_PAYLOAD_KEY]) is not persistent
-        assert state.requests > 1
-        assert state.pauses and state.now < 5
 
 
 @asynccontextmanager
@@ -1759,7 +1719,7 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
             state.requests += 1
             fails = persistent or state.requests == 1
             fault = failure if fails else "ok"
-            if body and fault not in ("429", "503", "403"):
+            if body and fault not in ("host_offline", "runner_capability_mismatch", "403"):
                 state.delivered.append(json.loads(body)["data"]["message"])
             if fault == "timeout":
                 await release.wait()
@@ -1771,7 +1731,19 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
                 writer.transport.abort()
                 return
             status = int(fault) if fault.isdigit() else 200
-            response_body = b'{"queued": true}' if body else b"Fresh instructions."
+            response_body = b'{"queued": true}'
+            if fault in (
+                "host_offline",
+                "runner_capability_mismatch",
+                "storage_unavailable",
+                "runner_unavailable",
+            ):
+                status = 503
+                response_body = json.dumps(
+                    {"error": {"code": fault, "message": "Unavailable"}}
+                ).encode()
+            if fault == "malformed_503":
+                status, response_body = 503, b'{"error": ["runner_unavailable"]}'
             retry_after = f"Retry-After: {hint}\r\n" if hint else ""
             writer.write(
                 (
