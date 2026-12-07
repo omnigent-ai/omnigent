@@ -687,9 +687,10 @@ class FactoryRuntime:
     ) -> Callable[[], None]:
         """Call *callback*, off the request path, when a turn in a Factory session ends.
 
-        Registers nothing unless the server's background gate is open. Each event
-        rechecks the gate before loading its session and owner. Turn ends can repeat,
-        so callbacks must be idempotent.
+        The registration predicate is read once without a user scope. Callbacks that
+        must follow gate changes register unconditionally and recheck their gate on
+        each call. Every event passes the project gate before callbacks run. Turn ends
+        can repeat, so callbacks must be idempotent.
         """
         return self._add_hook(self._turn_callbacks, callback, enabled)
 

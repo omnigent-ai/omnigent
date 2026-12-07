@@ -12,6 +12,7 @@ import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI
 
+from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.factory.beta import (
     hooks,
 )
@@ -23,7 +24,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_hooks
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -31,7 +32,6 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.helpers import create_test_session
-from tests.server.test_factory_lifecycle import _PilotOnlyFlags
 from tests.server.test_factory_tools_and_hooks import TOKEN
 
 ALICE, BOB = "alice@example.com", "bob@example.com"
@@ -325,42 +325,60 @@ async def test_kpi_definitions_routes_and_numeric_history(make: Any) -> None:
 async def test_turn_end_usage_follows_the_background_gate_after_startup(
     make: Any, db_uri: str, features: str
 ) -> None:
-    # Guards late enablement and verifies that closed usage calls run no SQL.
+    # Guards late enablement, user-context isolation and closed-callback SQL budgets.
     import sqlalchemy as sa
 
     from omnigent.factory.beta import usage
     from tests._helpers.statements import recorded_statements
 
-    app, _, project, session_id = await make(
-        "" if features == "pilot" else features, opted_in=True
+    class PilotFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return self.enabled_for(feature, current_account_user())
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id == ALICE if feature is Feature.FACTORY else super().enabled(feature)
+
+    pilot = features == "pilot"
+    owner = ALICE if pilot else None
+    app, client, project, session_id = await make(
+        "" if pilot else features, opted_in=True, people=pilot
     )
-    if features == "pilot":
-        # Keep the default background gate to cover per-user flag behavior.
-        app.state.feature_flags = _PilotOnlyFlags()
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if pilot:
+        session_id = (await create_test_session(client))["id"]
+        conversations.set_conversation_project(session_id, project)
+        # Keep the default background gate, with a genuinely enabled ambient user.
+        app.state.feature_flags = PilotFlags()
     else:
         app.state.factory_background_gate = False
     runtime = app.state.factory
     runtime.start_beta_hooks()
-    conversations = SqlAlchemyConversationStore(db_uri)
     conversation = conversations.get_conversation(session_id)
     assert conversation is not None and conversation.next_position is not None
-    event = SessionTurnEnd(conversation, None, "completed")
-    with recorded_statements(engines=[sa.Engine]) as statements:
-        usage.record_turn_end(runtime, event)
-    assert statements == []
+    event = SessionTurnEnd(conversation, owner, "completed")
+    with account_authority_scope(owner, None):
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            usage.record_turn_end(runtime, event)
+        assert statements == []
+        session_hooks.notify_turn_end(conversation, owner, "completed")
+        assert session_hooks.flush_session_hooks()
+    assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended", 0) == 0
 
-    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    if not pilot:
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
     app.state.factory_background_gate = True
     for _ in range(2):
-        session_hooks.notify_turn_end(conversation, None, "completed")
+        with account_authority_scope(owner, None):
+            session_hooks.notify_turn_end(conversation, owner, "completed")
         assert session_hooks.flush_session_hooks()
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended") == 1
 
     # Closing only the background gate must stop usage even with Factory still on.
     app.state.factory_background_gate = False
-    with recorded_statements(engines=[sa.Engine]) as statements:
-        usage.record_turn_end(runtime, event)
-    assert statements == []
+    with account_authority_scope(owner, None):
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            usage.record_turn_end(runtime, event)
+        assert statements == []
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended") == 1
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     with recorded_statements(engines=[sa.Engine]) as statements:
