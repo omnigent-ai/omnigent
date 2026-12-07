@@ -177,6 +177,7 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
                         stream=True,
                     )
                 ),
+                request_id=req_id,
             )
             if request.method == "POST" and _SESSION_EVENTS_PATH.match(request.url.path):
                 self._registry.note_work_dispatched(self._runner_id)
@@ -184,9 +185,9 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             # aborts the request).
             head = await state.head_future
         except BaseException:
-            # If we failed before getting head, clean up the slot so
-            # we don't leak in_flight state.
-            self._registry.close_request(self._runner_id, req_id, session=state.session)
+            # Abandoned before its head (a deadline, a cancel, a lost tunnel): free the
+            # slot, drop the frame if it's still queued, and ask the runner to stop.
+            self._registry.cancel_request(self._runner_id, req_id, state.session)
             raise
 
         # Wrap the body queue as an httpx AsyncByteStream. The stream
