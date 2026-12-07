@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from uuid import uuid4
@@ -254,6 +255,7 @@ async def test_agent_and_bundle_routes_never_name_project_id(
     no_column_db_uri: str,
     statements: list[str],
     fresh_workspace: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with workspace_scope(fresh_workspace):
         server_agents = SqlAlchemyAgentStore(no_column_db_uri)
@@ -292,10 +294,20 @@ async def test_agent_and_bundle_routes_never_name_project_id(
         session_id = uploaded.json()["session_id"]
         bound = await alice.get(f"/v1/sessions/{session_id}/agent")
         assert bound.status_code == 200, bound.text
+        original_put = LocalArtifactStore.put
+        put_threads: list[int] = []
+
+        def record_put(store: LocalArtifactStore, key: str, data: bytes) -> None:
+            put_threads.append(threading.get_ident())
+            original_put(store, key, data)
+
+        monkeypatch.setattr(LocalArtifactStore, "put", record_put)
+        event_loop_thread = threading.get_ident()
         replaced = await alice.put(
             f"/v1/sessions/{session_id}/agent", files=_bundle_part("atlas", "v2")
         )
         assert replaced.status_code == 200, replaced.text
+        assert put_threads and all(thread_id != event_loop_thread for thread_id in put_threads)
         assert replaced.json()["version"] == 2
         contents = await alice.get(f"/v1/sessions/{session_id}/agent/contents")
         assert contents.status_code == 200, contents.text
