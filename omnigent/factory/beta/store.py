@@ -754,6 +754,7 @@ class SqlAlchemyBetaFactoryStore:
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
     :param gate: Whether beta work may run now for a project id or reserved scope id.
     :param clock: Seconds since the epoch.
+    :param resume_ready: Query-free deployment, background and storage admission for resume work.
     """
 
     def __init__(
@@ -764,6 +765,7 @@ class SqlAlchemyBetaFactoryStore:
         clock: Callable[[], float] = time.time,
         read_sessions: Callable[[list[str]], Mapping[str, Any]] | None = None,
         resume_attention: Callable[[str, str, dict[str, Any], Any], None] | None = None,
+        resume_ready: Callable[[], bool] | None = None,
     ) -> None:
         self._engine = create_small_pool_engine(
             storage_location, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
@@ -781,6 +783,7 @@ class SqlAlchemyBetaFactoryStore:
         self._limits = _PodLimits(clock)
         self._read_sessions = read_sessions
         self._resume_attention = resume_attention
+        self._resume_ready = resume_ready or (lambda: self._gate(WORKSPACE_SCOPE))
 
     def close(self) -> None:
         """Close the beta pool's connections."""
@@ -2758,7 +2761,7 @@ class SqlAlchemyBetaFactoryStore:
 
     def attention_resume_ready(self) -> bool:
         """Check query-free availability before entering the background principal."""
-        return self._resume_attention is not None and self._gate(WORKSPACE_SCOPE)
+        return self._resume_attention is not None and self._resume_ready()
 
     def attention_resume_lease(
         self, holder: str, seconds: int, *, after: Any = _NOT_DECODED

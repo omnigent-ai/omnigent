@@ -1479,6 +1479,9 @@ class FactoryRuntime:
                 if self._sessions is not None
                 else None,
                 resume_attention=partial(resume, self),
+                resume_ready=lambda: (
+                    self.may_be_enabled() and self.background_enabled() and self.beta_ready()
+                ),
             )
 
         return self._store("beta", build)

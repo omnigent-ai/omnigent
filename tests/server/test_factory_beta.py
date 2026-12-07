@@ -355,6 +355,7 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
         "off",
         "loop",
         "long",
+        "long-owner-off",
         "long-fair",
         "long-gated",
         "long-principal",
@@ -374,10 +375,17 @@ async def test_attention_turns_and_viewed_messages(
     from omnigent.entities import MessageData, NewConversationItem
     from tests._helpers.statements import recorded_statements
 
+    owner_only = mode in {"long", "long-owner-off"}
+    event_owner = ALICE if owner_only else None
     app, client, _project, session_id = await make(
-        "" if mode == "off" else "factory", opted_in=True
+        "" if mode == "off" else "factory", opted_in=True, people=owner_only
     )
     store = SqlAlchemyConversationStore(db_uri)
+    if owner_only:
+        from omnigent.server.auth import LEVEL_OWNER
+
+        session_id = store.create_conversation(project_id=_project).id
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, session_id, LEVEL_OWNER)
     items = store.append(
         session_id,
         [
@@ -401,7 +409,7 @@ async def test_attention_turns_and_viewed_messages(
             ),
         ],
     )
-    if mode in {"long", "long-fair", "long-gated", "long-principal"}:
+    if mode.startswith("long"):
         # A persisted turn can exceed the per-callback transcript budget.
         store.append(
             session_id,
@@ -424,7 +432,7 @@ async def test_attention_turns_and_viewed_messages(
     app.state.factory.start_beta_hooks()
     conversation = store.get_conversation(session_id)
     with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
-        session_hooks.notify_turn_end(conversation, None, "completed")
+        session_hooks.notify_turn_end(conversation, event_owner, "completed")
         assert session_hooks.flush_session_hooks()
     if mode == "off":
         assert statements == []
@@ -435,8 +443,17 @@ async def test_attention_turns_and_viewed_messages(
             conversation_store=store,
             beta_ready=lambda: False,
         )
+        background_closed = FactoryRuntime(
+            db_uri,
+            enabled_for=lambda _owner: True,
+            may_be_enabled=lambda: True,
+            background_enabled=lambda: False,
+            access_provider=app.state.factory.access_provider,
+            conversation_store=store,
+        )
+        app.state.factory_background_gate = lambda: True
         try:
-            for runtime in (app.state.factory, not_ready):
+            for runtime in (app.state.factory, not_ready, background_closed):
                 beta = runtime.beta
                 with recorded_statements(
                     engines=[get_or_create_engine(db_uri), beta._engine]
@@ -455,6 +472,7 @@ async def test_attention_turns_and_viewed_messages(
                 assert resume_sql == []
         finally:
             not_ready.close()
+            background_closed.close()
         with recorded_statements(engines=[get_or_create_engine(db_uri)]) as reads:
             response = await client.get("/v1/factory/attention")
         assert response.status_code == 404 and reads == []
@@ -467,7 +485,7 @@ async def test_attention_turns_and_viewed_messages(
         return
     expected_message = items[0].id
     fair_started = 0.0
-    if mode in {"long", "long-fair", "long-gated", "long-principal"}:
+    if mode.startswith("long"):
         assert (
             sum(
                 "FROM conversation_items" in sql
@@ -479,6 +497,44 @@ async def test_attention_turns_and_viewed_messages(
         assert response.json()["data"] == []
         from omnigent.factory.beta.workers import run_sweep
 
+        if owner_only:
+            # Background admission must not borrow personal enablement from an absent caller.
+            from omnigent.db.account_authority import current_account_user
+            from omnigent.server.feature_flags import Feature, FeatureFlags
+
+            beta = app.state.factory.beta
+            [saved_cursor] = beta.list_docs(_project, "attention_cursor").items
+            owner_enabled = mode != "long-owner-off"
+
+            class OwnerFlags(FeatureFlags):
+                def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+                    if feature is Feature.FACTORY:
+                        return owner_enabled and user_id == ALICE
+                    return super().enabled_for(feature, user_id)
+
+            app.state.feature_flags = OwnerFlags()
+            app.state.factory_background_gate = lambda: True
+            assert current_account_user() is None
+            assert not app.state.feature_flags.enabled_for(Feature.FACTORY, None)
+            assert beta.attention_resume_ready()
+            if not owner_enabled:
+                with recorded_statements(
+                    engines=[get_or_create_engine(db_uri), beta._engine]
+                ) as maintenance_sql:
+                    run_sweep(beta, holder="attention-owner-off", sleep=lambda _: None)
+                owner_enabled = True
+                [unchanged] = beta.list_docs(_project, "attention_cursor").items
+                assert unchanged.payload == saved_cursor.payload
+                assert not any("FROM conversation_items" in sql for sql in maintenance_sql)
+                from omnigent.db.account_authority import account_authority_scope
+
+                with account_authority_scope(ALICE, None):
+                    scope = beta.get_user_scope(ALICE)
+                    assert scope is None or beta.get_doc(scope, "attention", session_id) is None
+                # Header auth deliberately carries no account authority; keep its HTTP tail static.
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+                assert (await client.get("/v1/factory/attention")).json()["data"] == []
+                return
         if mode == "long-principal":
             # The Factory cipher requires a background principal for lease and cursor writes.
             from contextlib import contextmanager
@@ -578,12 +634,15 @@ async def test_attention_turns_and_viewed_messages(
             from omnigent.factory.beta.store import WORKSPACE_SCOPE
 
             beta = app.state.factory.beta
-            assert beta.put_doc(
-                WORKSPACE_SCOPE,
-                "attention_resume",
-                "resume",
-                {"v": 1, "holder": "old-worker", "lease_until": 0, "after": None},
-            )
+            from omnigent.db.account_authority import account_authority_scope
+
+            with account_authority_scope(ALICE, None):
+                assert beta.put_doc(
+                    WORKSPACE_SCOPE,
+                    "attention_resume",
+                    "resume",
+                    {"v": 1, "holder": "old-worker", "lease_until": 0, "after": None},
+                )
             with beta._engine.begin() as connection:
                 connection.execute(
                     sa.insert(SqlBetaFactoryDoc).values(
@@ -627,6 +686,16 @@ async def test_attention_turns_and_viewed_messages(
                 )
         # A completed long turn must arrive through maintenance without another input or turn end.
         run_sweep(app.state.factory.beta, holder="attention-long-turn", sleep=lambda _: None)
+        if owner_only:
+            from omnigent.db.account_authority import account_authority_scope
+
+            with account_authority_scope(ALICE, None):
+                scope = beta.get_user_scope(ALICE)
+                assert scope is not None
+                marker = beta.get_doc(scope, "attention", session_id)
+                assert marker is not None and marker.payload["message_id"] == expected_message
+            # Header auth deliberately carries no account authority; keep its HTTP tail static.
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
         response = await client.get("/v1/factory/attention?limit=1")
     [entry] = response.json()["data"]
     assert entry["session_id"] == session_id and entry["message_id"] == expected_message
@@ -684,7 +753,7 @@ async def test_attention_turns_and_viewed_messages(
             finally:
                 app.state.tunnel_registry = original_registry
                 await inputs.shutdown()
-        session_hooks.notify_turn_end(store.get_conversation(session_id), None, "completed")
+        session_hooks.notify_turn_end(store.get_conversation(session_id), event_owner, "completed")
         assert session_hooks.flush_session_hooks()
         rows = (await client.get("/v1/factory/attention")).json()["data"]
         if mode == "queued-human":
@@ -720,7 +789,7 @@ async def test_attention_turns_and_viewed_messages(
                 )
             ],
         )
-        session_hooks.notify_turn_end(store.get_conversation(session_id), None, "completed")
+        session_hooks.notify_turn_end(store.get_conversation(session_id), event_owner, "completed")
         assert session_hooks.flush_session_hooks()
         assert (await client.get("/v1/factory/attention")).json()["data"] == []
     if mode == "loop":
@@ -758,11 +827,11 @@ async def test_attention_turns_and_viewed_messages(
                 ),
             ],
         )
-        session_hooks.notify_turn_end(store.get_conversation(session_id), None, "completed")
+        session_hooks.notify_turn_end(store.get_conversation(session_id), event_owner, "completed")
         assert session_hooks.flush_session_hooks()
         loop_response = await client.get("/v1/factory/attention")
         assert loop_response.json().get("data") == [], loop_response.text
-    session_hooks.notify_turn_end(conversation, None, "completed")
+    session_hooks.notify_turn_end(conversation, event_owner, "completed")
     assert session_hooks.flush_session_hooks()
     assert (await client.get("/v1/factory/attention")).json()["data"] == []
     [new] = store.append(
@@ -780,13 +849,13 @@ async def test_attention_turns_and_viewed_messages(
             )
         ],
     )
-    session_hooks.notify_turn_end(store.get_conversation(session_id), None, "failed")
+    session_hooks.notify_turn_end(store.get_conversation(session_id), event_owner, "failed")
     assert session_hooks.flush_session_hooks()
     assert (await client.post(path, json={"message_id": items[0].id})).json() == {"cleared": False}
     [entry] = (await client.get("/v1/factory/attention")).json()["data"]
     assert entry["message_id"] == new.id and entry["status"] == "failed"
     # An older captured completion arriving late cannot restore an earlier message.
-    session_hooks.notify_turn_end(conversation, None, "completed")
+    session_hooks.notify_turn_end(conversation, event_owner, "completed")
     assert session_hooks.flush_session_hooks()
     [entry] = (await client.get("/v1/factory/attention")).json()["data"]
     assert entry["message_id"] == new.id
@@ -820,7 +889,7 @@ async def test_attention_turns_and_viewed_messages(
                 )
             ],
         )
-        session_hooks.notify_turn_end(store.get_conversation(session_id), None, "completed")
+        session_hooks.notify_turn_end(store.get_conversation(session_id), event_owner, "completed")
         assert session_hooks.flush_session_hooks()
         assert (await client.get("/v1/factory/attention")).json()["data"] == []
         cursors = beta.list_docs(_project, "attention_cursor").items
