@@ -32,7 +32,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
-import { useIdentityReady, useViewerId } from "@/hooks/useViewerId";
+import { useViewerId } from "@/hooks/useViewerId";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
@@ -191,7 +191,6 @@ function FactoryProjectHome({
   overlayClearance?: string;
 }) {
   const viewerId = useViewerId();
-  const identityReady = useIdentityReady();
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
     queryFn: () => readFactorySettings(projectId),
@@ -384,7 +383,7 @@ function FactoryProjectHome({
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [ticketId, closePanel, closeChat, chatSessionId, expanded, phone, filesOpen, closeFiles]);
 
-  if (settings.isPending || !identityReady) {
+  if (settings.isPending) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
         <div className="flex flex-1 justify-center py-10">
@@ -720,11 +719,10 @@ export function FactoryTicketBoard({
   const [yours, setYours] = useState(false);
   const ownerSupported = groupings.includes("owner");
   const yoursActive = yours && ownerSupported;
-  const actions: TicketActions = actionFiltersSupported
+  const actionsAvailable = actionFiltersSupported && viewerId !== null;
+  const actions: TicketActions = actionsAvailable
     ? { ...chosenActions, owner: yoursActive ? (viewerId ?? undefined) : undefined }
     : {};
-  const viewerReady =
-    viewerId !== null || !actionFiltersSupported || (!yoursActive && actions.needs !== "you");
   const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
   const viewId = JSON.stringify(viewKey);
   const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
@@ -742,7 +740,6 @@ export function FactoryTicketBoard({
         actionFiltersSupported && searchTerm ? searchTerm : undefined,
         signal,
       ),
-    enabled: viewerReady,
     gcTime: 0,
   });
   const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
@@ -835,7 +832,7 @@ export function FactoryTicketBoard({
     <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
       {viewNavigation}
       {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
-      {!summaryOpen && !rulesOpen && actionFiltersSupported && (
+      {!summaryOpen && !rulesOpen && actionsAvailable && (
         <div role="group" aria-label="Filter tickets" className="flex flex-wrap gap-1">
           {(["you", "input"] as const).map((needs) => (
             <Button
@@ -903,7 +900,6 @@ export function FactoryTicketBoard({
     </div>
   );
   function renderBoard() {
-    if (!viewerReady) return <Spinner aria-label="Loading viewer identity" />;
     if (searchTerm === "" && group !== null) {
       return (
         <div ref={fold.scope} className="flex min-h-0 min-w-0 flex-1 flex-col">

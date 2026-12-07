@@ -5087,24 +5087,44 @@ describe("Factory board groups", () => {
     expect(eighth.getByRole("link", { name: /Owner 8's ticket/ })).toBeInTheDocument();
   });
 
-  // Needs filters use ask data even when the database cannot compare owner ids exactly.
+  // Guards startup availability and capability fallbacks across the identity HTTP boundary.
   it.each([
     { filters: false, groups: ["owner"], reported: "filters false" },
     { filters: null, groups: ["owner"], reported: "filters omitted" },
     { filters: true, groups: [], reported: "owner absent" },
+    { filters: true, groups: ["owner"], pending: true, reported: "identity pending" },
+    {
+      filters: true,
+      groups: ["owner"],
+      pending: true,
+      actions: false,
+      reported: "older server, identity pending",
+    },
   ])(
-    "keeps advertised Needs filters without owner controls ($reported)",
-    async ({ filters, groups }) => {
-      identity.owner = "owner@example.com";
+    "keeps the board usable while gating action filters by identity and capabilities ($reported)",
+    async ({ filters, groups, pending = false, actions = true }) => {
+      // A fresh startup uses the real identity cache and hooks, with only HTTP held pending.
+      vi.resetModules();
+      vi.doUnmock("@/lib/identity");
+      const { FactoryProjectGate } = await import("./FactoryTicketBoard");
+      const { CapabilitiesProvider: StartupCapabilities } =
+        await import("@/lib/CapabilitiesContext");
+      let answerIdentity!: (reply: Reply) => void;
+      const identityReply = new Promise<Reply>((resolve) => {
+        answerIdentity = resolve;
+      });
       const recorded = serve({
         owned: true,
         level: LEVEL_READ,
         extraSettings: () => ({
           ticket_filters: filters ?? undefined,
           ticket_filter_groups: groups,
-          ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
+          ticket_action_filters: actions
+            ? { needs: ["you", "input"], unknown_counts: true }
+            : undefined,
         }),
         override: (method, path, _body, url) => {
+          if (path === "/v1/me" && pending) return identityReply;
           const needs = url.searchParams.get("needs");
           if (method === "GET" && path.endsWith("/tickets") && needs) {
             return [
@@ -5121,11 +5141,39 @@ describe("Factory board groups", () => {
           return undefined;
         },
       });
-      renderHome(true);
+      render(
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <StartupCapabilities
+            info={{ ...FALLBACK_SERVER_INFO, features: { factory: true }, factory_available: true }}
+          >
+            <TooltipProvider>
+              <MemoryRouter>
+                <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={null} />
+              </MemoryRouter>
+            </TooltipProvider>
+          </StartupCapabilities>
+        </QueryClientProvider>,
+      );
       await screen.findByRole("link", { name: /Fix the login redirect/ });
-      expect(screen.queryByRole("button", { name: "Group tickets into lanes" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "Yours" })).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "Needs you" }));
+      if (pending) {
+        expect(screen.queryByRole("group", { name: "Filter tickets" })).toBeNull();
+        expect(recorded.filter(({ path }) => /[?&](needs|owner)=/.test(path))).toEqual([]);
+        await act(async () => answerIdentity([200, { user_id: "owner@example.com" }]));
+      }
+      if (!actions) {
+        expect(screen.queryByRole("group", { name: "Filter tickets" })).toBeNull();
+        expect(recorded.filter(({ path }) => /[?&](needs|owner)=/.test(path))).toEqual([]);
+        return;
+      }
+      if (filters !== true || !groups.includes("owner")) {
+        expect(screen.queryByRole("button", { name: "Group tickets into lanes" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Yours" })).toBeNull();
+      } else {
+        expect(await screen.findByRole("button", { name: "Yours" })).toBeEnabled();
+      }
+      fireEvent.click(await screen.findByRole("button", { name: "Needs you" }));
       await screen.findByRole("link", { name: /Routed ask/ });
       expect(screen.getByRole("button", { name: "Needs you" })).toHaveAttribute(
         "aria-pressed",
