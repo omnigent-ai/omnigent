@@ -4511,38 +4511,55 @@ describe("Composer shared visible controls", () => {
     expect(ring).toHaveFocus();
   });
 
-  it("closes the context tray on Escape before the composer's own Escape handling", async () => {
-    useChatStore.setState({
-      conversationId: "conv_ctx",
-      contextWindow: 200_000,
-      tokensUsed: 50_000,
-    });
-    vi.spyOn(sessionsApi, "getSessionContextBreakdown").mockResolvedValue({
-      measured: { totalTokens: 50_000, contextWindow: 200_000 },
-      categories: [],
-      estimatesExceedMeasured: false,
-      attachments: [],
-      bytesPerToken: 4,
-    });
-    const onEscape = vi.fn();
-    const user = userEvent.setup();
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <Composer {...composerProps({ onEscape })} />
-        </TooltipProvider>
-      </QueryClientProvider>,
-    );
+  it.each(["space dock", "active turn"])(
+    "closes the context tray on Escape from the editor before the %s handler",
+    async (mode) => {
+      clearSessionDrafts();
+      useChatStore.setState({
+        conversationId: "conv_ctx",
+        contextWindow: 200_000,
+        tokensUsed: 50_000,
+      });
+      vi.spyOn(sessionsApi, "getSessionContextBreakdown").mockResolvedValue({
+        measured: { totalTokens: 50_000, contextWindow: 200_000 },
+        categories: [],
+        estimatesExceedMeasured: false,
+        attachments: [],
+        bytesPerToken: 4,
+      });
+      const props = composerProps({
+        status: "streaming",
+        isWorking: true,
+        onEscape: mode === "space dock" ? vi.fn() : undefined,
+      });
+      const user = userEvent.setup();
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <TooltipProvider>
+            <Composer {...props} />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
 
-    await user.click(screen.getByTestId("composer-context-ring"));
-    await screen.findByRole("region", { name: "Context usage" });
-    await user.keyboard("{Escape}");
+      await user.click(screen.getByTestId("composer-context-ring"));
+      await screen.findByRole("region", { name: "Context usage" });
+      act(() => textarea().focus());
+      expect(textarea()).toHaveFocus();
+      expect(screen.getByRole("region", { name: "Context usage" })).toBeInTheDocument();
+      fireEvent.compositionStart(textarea());
+      await user.keyboard("{Escape}");
+      expect(screen.getByRole("region", { name: "Context usage" })).toBeInTheDocument();
+      fireEvent.compositionEnd(textarea());
+      await user.keyboard("{Escape}");
 
-    expect(screen.queryByRole("region", { name: "Context usage" })).not.toBeInTheDocument();
-    expect(onEscape).not.toHaveBeenCalled();
-    await user.keyboard("{Escape}");
-    expect(onEscape).toHaveBeenCalledOnce();
-  });
+      expect(screen.queryByRole("region", { name: "Context usage" })).not.toBeInTheDocument();
+      expect(props.onStop).not.toHaveBeenCalled();
+      if (props.onEscape) expect(props.onEscape).not.toHaveBeenCalled();
+      act(() => textarea().focus());
+      await user.keyboard("{Escape}");
+      expect(props.onEscape ?? props.onStop).toHaveBeenCalledOnce();
+    },
+  );
 
   it("passes the real session id/host/workspace/creation-branch to useComposerGitStatus", () => {
     // The workspace bar is fed by the page adapter, not fixtures: assert the

@@ -651,22 +651,36 @@ async def test_context_breakdown_requires_read_access(
     """The context breakdown is readable with a read grant and hidden otherwise."""
     from omnigent.entities import NewConversationItem
     from omnigent.entities.conversation import MessageData
+    from omnigent.mcp_selection import MCP_SELECTION_PREFIX
     from omnigent.server.routes.sessions import routes_context
 
     agent = await create_test_agent(auth_client, user="bryan")
     session_id = (await _create_session_as(auth_client, agent["id"], "user-a"))["id"]
+    unrelated_session_id = (await _create_session_as(auth_client, agent["id"], "user-c"))["id"]
+    unrelated_file = SqlAlchemyFileStore(db_uri).create(
+        "private.png", 900, "image/png", session_id=unrelated_session_id
+    )
     path = f"/v1/sessions/{session_id}/context-breakdown"
     # Three items over two-item pages exercise the newest-first paging.
     monkeypatch.setattr(routes_context, "_SCAN_PAGE_SIZE", 2)
-    SqlAlchemyConversationStore(db_uri).append(
+    store = SqlAlchemyConversationStore(db_uri)
+    store.append(
         session_id,
         [
             NewConversationItem(
                 type="message",
                 response_id="resp_1",
-                data=MessageData(role="user", content=[{"type": "input_text", "text": "abcd"}]),
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "abcd"}]
+                    + (
+                        [{"type": "input_image", "file_id": unrelated_file.id}]
+                        if index == 0
+                        else []
+                    ),
+                ),
             )
-            for _ in range(3)
+            for index in range(3)
         ],
     )
 
@@ -695,16 +709,41 @@ async def test_context_breakdown_requires_read_access(
     # No turn has reported usage, so there is no total to take a remainder from.
     assert body["measured"] is None
     assert "other" not in rows
+    assert body["attachments"] == [
+        {
+            "file_id": unrelated_file.id,
+            "filename": None,
+            "content_type": None,
+            "bytes": None,
+            "delivery": "missing",
+            "estimated_tokens": None,
+        }
+    ]
 
-    SqlAlchemyConversationStore(db_uri).set_labels(
+    store.set_labels(session_id, {"omnigent.last_context_tokens": "9000"})
+    headers = {"X-Forwarded-Email": "user-b"}
+    snapshot = (await auth_client.get(f"/v1/sessions/{session_id}", headers=headers)).json()
+    breakdown = (await auth_client.get(path, headers=headers)).json()
+    assert breakdown["measured"]["context_window"] == snapshot["context_window"]
+
+    store.set_labels(
         session_id,
         {"omnigent.last_context_tokens": "9000", "omnigent.last_context_window": "200000"},
     )
-    body = (await auth_client.get(path, headers={"X-Forwarded-Email": "user-b"})).json()
+    body = (await auth_client.get(path, headers=headers)).json()
     assert body["measured"] == {"total_tokens": 9000, "context_window": 200000}
     rows = {row["kind"]: row for row in body["categories"]}
     assert rows["other"]["tokens"] == 9000 - rows["system_prompt"]["tokens"] - 3
     assert rows["free"]["tokens"] == 191000
+
+    store.set_labels(session_id, {f"{MCP_SELECTION_PREFIX}example": "maybe"})
+    resp = await auth_client.get(path, headers=headers)
+    assert resp.status_code == 200, resp.text
+    tools = next(row for row in resp.json()["categories"] if row["kind"] == "tools")
+    assert (tools["source"], tools["detail"]) == (
+        "unknown",
+        "The agent's configuration could not be loaded",
+    )
 
 
 async def test_context_breakdown_reads_one_item_past_the_scan_cap(
