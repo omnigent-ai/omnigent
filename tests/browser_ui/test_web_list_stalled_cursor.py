@@ -4,10 +4,16 @@ from __future__ import annotations
 
 from urllib.parse import parse_qs, urlparse
 
+import pytest
 from playwright.sync_api import Page, Request, expect
 
 from tests.browser_ui.conftest import BrowserContract
 from tests.browser_ui.test_sessions_appearance import appearance_url
+
+
+@pytest.fixture
+def appearance_features() -> dict[str, bool]:
+    return {}
 
 
 def _page_rows(page_number: int) -> list[dict[str, object]]:
