@@ -171,8 +171,13 @@ export function FactoryTeamDialog({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
   });
-  // The new-member form, the routing settings, or an identity's id.
+  // The new-member form or an identity's id; Routing opens over it without closing it.
   const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
+  const [routingOpen, setRoutingOpen] = useState(false);
+  const select = (id: string) => {
+    setSelected(id);
+    setRoutingOpen(false);
+  };
   const retiredLabel = useId();
   const routingLabel = useId();
   const all = identities.data?.data ?? [];
@@ -188,9 +193,8 @@ export function FactoryTeamDialog({
   const retired = all.filter((identity) => !identity.is_lead && identity.retired);
   // A missing selection, such as a deleted role, falls back to the Lead.
   const current = all.find((identity) => identity.id === selected) ?? lead;
-  let pane = current?.id;
-  if (selected === NEW_ROLE && access.canManage) pane = NEW_ROLE;
-  else if (selected === ROUTING) pane = ROUTING;
+  const editorPane = selected === NEW_ROLE && access.canManage ? NEW_ROLE : current?.id;
+  const pane = routingOpen ? ROUTING : editorPane;
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent
@@ -227,12 +231,12 @@ export function FactoryTeamDialog({
           <div className="flex flex-col gap-4 sm:flex-row">
             <nav aria-label="Team" className="flex shrink-0 flex-col gap-1 sm:w-48">
               {access.canManage && (
-                <TeamNavItem active={pane === NEW_ROLE} onClick={() => setSelected(NEW_ROLE)}>
+                <TeamNavItem active={pane === NEW_ROLE} onClick={() => select(NEW_ROLE)}>
                   <PlusIcon /> New team member
                 </TeamNavItem>
               )}
               {lead && (
-                <TeamNavItem active={pane === lead.id} onClick={() => setSelected(lead.id)}>
+                <TeamNavItem active={pane === lead.id} onClick={() => select(lead.id)}>
                   <FactoryAvatar name={lead.name} colorKey={lead.id} />
                   <span className="truncate">{lead.name}</span>
                 </TeamNavItem>
@@ -241,7 +245,7 @@ export function FactoryTeamDialog({
                 <TeamNavItem
                   key={identity.id}
                   active={pane === identity.id}
-                  onClick={() => setSelected(identity.id)}
+                  onClick={() => select(identity.id)}
                 >
                   <FactoryAvatar name={identity.name} colorKey={identity.id} />
                   <span className="truncate">{identity.name}</span>
@@ -266,13 +270,13 @@ export function FactoryTeamDialog({
                       identity={identity}
                       active={pane === identity.id}
                       canRestore={access.canManage}
-                      onSelect={() => setSelected(identity.id)}
+                      onSelect={() => select(identity.id)}
                     />
                   ))}
                 </div>
               )}
               <div className="mt-2 flex flex-col border-t border-border/60 pt-2">
-                <TeamNavItem active={pane === ROUTING} onClick={() => setSelected(ROUTING)}>
+                <TeamNavItem active={pane === ROUTING} onClick={() => setRoutingOpen(true)}>
                   Routing
                   <ChevronRightIcon className="ml-auto" />
                 </TeamNavItem>
@@ -300,23 +304,29 @@ export function FactoryTeamDialog({
                   reviewerIdentityIds={identities.data.reviewer_identity_ids}
                 />
               </section>
-              {pane === NEW_ROLE && (
-                <NewMemberForm
-                  projectId={projectId}
-                  owner={access.owner}
-                  agentSelectionSupported={agentSelectionSupported}
-                  onCreated={setSelected}
-                />
-              )}
-              {pane !== NEW_ROLE && pane !== ROUTING && current && (
-                <IdentityPane
-                  key={current.id}
-                  projectId={projectId}
-                  identity={current}
-                  access={access}
-                  onDeleted={() => setSelected(LEAD_IDENTITY_ID)}
-                />
-              )}
+              {/* Kept mounted under Routing, so an unsaved draft survives a look at it. */}
+              <div
+                hidden={routingOpen}
+                className={cn("flex flex-col gap-3", routingOpen && "hidden")}
+              >
+                {editorPane === NEW_ROLE && (
+                  <NewMemberForm
+                    projectId={projectId}
+                    owner={access.owner}
+                    agentSelectionSupported={agentSelectionSupported}
+                    onCreated={select}
+                  />
+                )}
+                {editorPane !== NEW_ROLE && current && (
+                  <IdentityPane
+                    key={current.id}
+                    projectId={projectId}
+                    identity={current}
+                    access={access}
+                    onDeleted={() => select(LEAD_IDENTITY_ID)}
+                  />
+                )}
+              </div>
             </div>
           </div>
         )}

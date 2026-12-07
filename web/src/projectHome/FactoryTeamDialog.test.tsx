@@ -2324,6 +2324,42 @@ describe("the Team's layout", () => {
     },
   );
 
+  it("keeps an unsaved Charter while Routing is open", async () => {
+    const recorded = serve({ owned: true });
+    renderHome();
+    const dialog = await openTeam();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Charter" }), {
+      target: { value: "Draft charter" },
+    });
+    pick(dialog, "Routing");
+    expect(within(dialog).queryByRole("textbox", { name: "Charter" })).toBeNull();
+    pick(dialog, "Lead");
+    expect(within(dialog).getByRole("textbox", { name: "Charter" })).toHaveValue("Draft charter");
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(writes(recorded)).toEqual([]);
+  });
+
+  it("keeps an unfinished new member while Routing is open", async () => {
+    const recorded = serve({ owned: true });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "New team member");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "Builder" },
+    });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Build what's planned." },
+    });
+    pick(dialog, "Routing");
+    expect(within(dialog).queryByRole("textbox", { name: "Name" })).toBeNull();
+    pick(dialog, "New team member");
+    expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("Builder");
+    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveValue(
+      "Build what's planned.",
+    );
+    expect(writes(recorded)).toEqual([]);
+  });
+
   it("says why Save is off while the settings that block it are folded away", async () => {
     const unsafeMode = [...APPROVAL_SKIPPING_MODES][0];
     serve({
