@@ -93,6 +93,24 @@ describe("Space page", () => {
     );
   });
 
+  it("badges a template among the viewer's spaces, and only a template", async () => {
+    vi.mocked(listSpaces).mockResolvedValue([
+      BOARD,
+      { ...spaceFixture({ id: "course", name: "Onboarding course" }), share_mode: "template" },
+    ]);
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    const yours = await screen.findByTestId("spaces-list");
+    const template = within(yours).getByRole("button", { name: "Open Onboarding course" });
+    expect(
+      within(template.closest("[data-testid='space-row']") as HTMLElement).getByText("Template"),
+    ).toBeInTheDocument();
+    const board = within(yours).getByRole("button", { name: "Open Launch board" });
+    expect(
+      within(board.closest("[data-testid='space-row']") as HTMLElement).queryByText("Template"),
+    ).toBeNull();
+  });
+
   it("deletes a space after confirming", async () => {
     vi.mocked(deleteSpace).mockResolvedValue(undefined);
     renderWithSpaces(<SpaceListPage />, { path: "/space" });

@@ -244,7 +244,7 @@ describe("refreshing one pull request", () => {
     expect(first).toMatchObject({
       id: "refresh",
       section: "refresh",
-      menuLabel: "Refresh Pull Request",
+      menuLabel: "Refresh pull request",
       paletteLabel: "Refresh #12 Fix the build",
     });
   });
@@ -262,7 +262,7 @@ describe("refreshing one pull request", () => {
 describe("removing the session's merged and closed pull requests", () => {
   it("says how many in ⌘K, and is available only with some to remove and access to remove", () => {
     const some = removeFinishedPullRequestsCommand({ finished: 2, removal: "available" });
-    expect(some.menuLabel).toBe("Remove Closed Pull Requests");
+    expect(some.menuLabel).toBe("Remove closed pull requests");
     expect(some.paletteLabel).toBe("Remove merged and closed pull requests (2)");
     expect(isCommandAvailable(some.availability)).toBe(true);
 

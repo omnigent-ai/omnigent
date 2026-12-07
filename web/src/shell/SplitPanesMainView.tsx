@@ -49,6 +49,8 @@ import {
   setOtherPaneMaximized,
   setSplitBesideChat,
   setSplitOnScreen,
+  useChatPaneTasksHostRef,
+  useChatPaneTasksShown,
   useChatPaneViewToggleHostRef,
 } from "./chatPaneToolbarHost";
 import { FileTypeIcon } from "./FileTypeIcon";
@@ -235,6 +237,8 @@ function MainSplitPanes({
     [conversationId],
   );
   const setViewToggleHost = useChatPaneViewToggleHostRef(conversationId);
+  const setTasksHost = useChatPaneTasksHostRef(conversationId);
+  const tasksShown = useChatPaneTasksShown(conversationId);
 
   const focusPane = (key: string) => focusSplitPane(target, key);
   const requestFocus = (key: string | null) =>
@@ -430,6 +434,7 @@ function MainSplitPanes({
     // holds the switch in Chat, so the pane's row takes it, beside the split buttons, in Terminal.
     // Otherwise the switch stays put in the header as the view changes.
     if (paneKey === agentKey) {
+      const holdsSwitch = visible && (splitBesideChat || (cards && !chatShown));
       return {
         ...sessionPaneStrip(
           chatInPane ? "Chat" : terminalDisplayLabel(terminal),
@@ -437,8 +442,10 @@ function MainSplitPanes({
           { icon: chatInPane ? <MessageSquareIcon /> : undefined, focus },
         ),
         primary: true,
-        viewToggleHostRef:
-          visible && (splitBesideChat || (cards && !chatShown)) ? setViewToggleHost : undefined,
+        viewToggleHostRef: holdsSwitch ? setViewToggleHost : undefined,
+        // Showing the chat, the pane's row holds its task preview too, as the lone card's does.
+        tasksHostRef: holdsSwitch && chatInPane ? setTasksHost : undefined,
+        tasksShown,
       };
     }
     const row = sessionPaneStrip(terminalDisplayLabel(terminal), paneMenuFor(paneKey), { focus });

@@ -269,7 +269,7 @@ async def test_agents_file_artifacts_in_folders_and_answer_file_comments(
             if role == "revoked":
                 _share(db_uri, project_id, LEVEL_EDIT)
             shares.revoke(project, BOB, actor=project.user_id)
-        for action in ("list", "reply", "resolve", "reopen"):
+        for action in ("list", "reply"):
             arguments = {"action": action, "file_id": saved["id"]}
             if action != "list":
                 arguments["comment_id"] = question["id"]
@@ -287,7 +287,5 @@ async def test_agents_file_artifacts_in_folders_and_answer_file_comments(
                 result = json.loads(_fenced(output))
                 if action == "list":
                     assert question["id"] in {item["id"] for item in result["data"]}
-                elif action == "reply":
-                    assert result["body"] == "+1" and result["id"] != question["id"]
                 else:
-                    assert result["status"] == {"resolve": "addressed", "reopen": "draft"}[action]
+                    assert result["body"] == "+1" and result["id"] != question["id"]

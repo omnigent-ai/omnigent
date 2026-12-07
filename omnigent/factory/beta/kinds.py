@@ -263,6 +263,43 @@ DOC_KINDS: dict[str, DocKind] = {
     # One rolling read window per source project, retained through a short outage.
     "board_read_window": DocKind(code=115, cap=500, key=key_format(ID), ttl_days=2),
     "ticket_intake_window": DocKind(code=116, cap=500, key=key_format(ID), ttl_days=2),
+    "spend_attribution": DocKind(
+        code=117,
+        cap=20_000,
+        key=one_of(
+            key_format(ID, literal("r"), ID),
+            key_format(ID, literal("r"), literal("orchestrator")),
+            key_format(ID, literal("t"), ID),
+            key_format(
+                ID,
+                literal("a"),
+                external_id("session_id", "[0-9A-Za-z_-]{1,53}", SESSION_ID.example),
+                DAY,
+                ID,
+            ),
+            key_format(
+                ID,
+                literal("l"),
+                external_id("session_id", "[0-9A-Za-z_-]{1,60}", SESSION_ID.example),
+                ID,
+            ),
+            key_format(ID, literal("a"), literal("i"), ID, DAY, ID),
+            key_format(ID, literal("l"), literal("i"), ID, ID),
+            key_format(ID, literal("c"), ID),
+            key_format(ID, literal("s"), DAY, SESSION_ID),
+        ),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
+    "spend_attribution_head": DocKind(
+        code=118,
+        cap=3,
+        key=key_format(external_id("days", r"[1-9][0-9]?|[1-3][0-9]{2}|400", "30")),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
     "merged_prs_cursor": DocKind(
         code=120, cap=2_000, key=key_format(HASH), writes_per_second=10, burst=50, ttl_days=1
     ),
