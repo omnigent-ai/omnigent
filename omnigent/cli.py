@@ -166,8 +166,6 @@ def _resolve_server_configuration(
     database_uri: str | None,
     conversation_database_uri: str | None,
     artifact_location: str | None,
-    *,
-    for_pair: bool = False,
 ) -> dict[str, Any]:
     """Resolve file settings and storage locations once for startup and pair reuse."""
     from omnigent.server.server_config import (
@@ -175,12 +173,7 @@ def _resolve_server_configuration(
         load_server_config,
     )
 
-    if for_pair and config_path is None:
-        explicit = os.environ.get("OMNIGENT_CONFIG", "").strip()
-        if explicit:
-            config_path = explicit
-        elif global_config_path().exists():
-            config_path = str(global_config_path())
+    # Process isolation does not change foreground configuration selection.
     cfg = _load_config(config_path)
     authority_id = cfg.get("shared_preferences_authority_id")
     if authority_id is not None:
@@ -5117,7 +5110,7 @@ def server(
         from omnigent.host.local_server import _local_data_dir
 
         resolved_configuration = _resolve_server_configuration(
-            config_path, database_uri, conversation_database_uri, artifact_location, for_pair=True
+            config_path, database_uri, conversation_database_uri, artifact_location
         )
         from omnigent.server.managed_hosts import parse_sandbox_config
 
@@ -5561,6 +5554,7 @@ def server(
 
     _config = uvicorn.Config(
         app,
+        **supervisor.http_stack_options(),
         host=host,
         port=port,
         log_config=_server_uvicorn_log_config(server_log_path),

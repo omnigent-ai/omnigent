@@ -892,8 +892,6 @@ def _spawn_local_server(
         child_env["OMNIGENT_ACCOUNTS_BASE_URL"] = f"http://127.0.0.1:{port}"
 
     startup_config = global_config_path()
-    if two_process and (explicit_config := os.environ.get("OMNIGENT_CONFIG", "").strip()):
-        startup_config = Path(explicit_config)
 
     try:
         with child_logging_popen_kwargs(child_env) as logging_kwargs:

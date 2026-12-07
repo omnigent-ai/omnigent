@@ -166,107 +166,67 @@ def _canonical_json(value: Any) -> Any:
     return value
 
 
-# These namespaces belong to server policy, rather than a runner or an SDK.
-_POLICY_PREFIXES = (
-    "OMNIGENT_AUTH_",
-    "OMNIGENT_ACCOUNTS_",
-    "OMNIGENT_OIDC_",
-    "OMNIGENT_GITHUB_APP_",
-    "OMNIGENT_DATABRICKS_",
-    "OMNIGENT_CREDENTIAL_",
-    "OMNIGENT_DEVICE_",
-    "OMNIGENT_MACHINE_",
-    "OMNIGENT_MCP_",
-    "OMNIGENT_DICTATION_",
-    "OMNIGENT_DB_",
-)
-_POLICY_NAMES = {
-    "OMNIGENT_RUNNER_TUNNEL_TOKEN",
-    "OMNIGENT_LOCAL_SINGLE_USER",
-    "OMNIGENT_DOMAIN",
-    "OMNIGENT_ADMIN_LIST_PATH",
-    "OMNIGENT_ADMIN_CREDENTIALS_PATH",
-    "OMNIGENT_WS_ALLOWED_ORIGINS",
-    "OMNIGENT_PUBLIC_SHARING",
-    "OMNIGENT_PUBLIC_SHARING_MAX_LEVEL",
-    "OMNIGENT_DEFAULT_PUBLIC_SESSIONS",
-    "OMNIGENT_GRANT_MAX_LIFETIME_DAYS",
-    "OMNIGENT_MANAGED_HOST_ONLINE_TIMEOUT_S",
-    "OMNIGENT_HOST_LAUNCH_TIMEOUT_S",
-    "OMNIGENT_SERVER_SHUTDOWN_TIMEOUT_S",
-    "OMNIGENT_DATA_DIR",
-    "OMNIGENT_CONFIG_HOME",
-    "OMNIGENT_DATABASE_URI",
-    "OMNIGENT_CONVERSATION_DATABASE_URI",
-    "OMNIGENT_ARTIFACT_LOCATION",
-    "OMNIGENT_CONTAINER_RUNTIME",
-    "OMNIGENT_LAKEBASE_INSTANCE",
-    "OMNIGENT_WEB_UI_DIST",
-    "OMNIGENT_EXTENSION_DEV_BUNDLES",
-    "OMNIGENT_BUILTIN_AGENT_DIRS",
-    "OMNIGENT_SEEDED_AGENTS",
-    "OMNIGENT_HARNESS_INSTALL_ENABLED",
+# Everything in the server's namespace is policy unless it is explicitly represented or plumbing.
+_POLICY_EXCLUSIONS = {
+    "OMNIGENT_LOG_LEVEL": "Log verbosity does not change application policy.",
+    "OMNIGENT_LOG_TO_STDERR": "Log output destination is presentation.",
+    "OMNIGENT_LOG_FORCE_COLOR": "Log color is presentation.",
+    "OMNIGENT_PROCESS_LOG_FILE": "The launcher chooses a new output file per process.",
+    "OMNIGENT_LOG_TTY_FD": "The launcher passes a transient logging descriptor.",
+    "OMNIGENT_HARNESS_STDERR_ENABLED": "Harness diagnostic output is presentation.",
+    "OMNIGENT_ACCOUNTS_AUTO_OPEN": "Foreground auto-open is already in its CLI signature.",
+    "OMNIGENT_AUTH_PROVIDER": "The effective auth source is compared below.",
+    "OMNIGENT_AUTH_ENABLED": "The effective auth switch is compared below.",
+    "OMNIGENT_FEATURES": "The resolved feature set is compared below.",
+    "OMNIGENT_WEB_BASE_PATH": "The normalized base path is compared below.",
+    "OMNIGENT_CONFIG": "The selected file and its contents are compared below.",
+    "OMNIGENT_SERVER_TWO_PROCESS": "Ignored legacy mode selector; only the flag enables it.",
+    "OMNIGENT_RUNNER_ZYGOTE_HARNESS_FD": "This is a per-launch runner transport descriptor.",
 }
-# Blank numeric settings can be invalid, so preserve them instead of treating them as defaults.
-_POLICY_NUMERIC_NAMES = {
-    "OMNIGENT_ACCOUNTS_SESSION_TTL_HOURS",
-    "OMNIGENT_ACCOUNTS_INVITE_TTL_HOURS",
-    "OMNIGENT_ACCOUNTS_MAGIC_TTL_MINUTES",
-    "OMNIGENT_OIDC_SESSION_TTL_HOURS",
-    "OMNIGENT_MANAGED_HOST_ONLINE_TIMEOUT_S",
-    "OMNIGENT_SERVER_SHUTDOWN_TIMEOUT_S",
+_POLICY_EXCLUDED_PREFIXES = {
+    "OMNIGENT_PLANE_": "Private transport and local-pair metadata are per-launch plumbing.",
 }
+
+
+def http_stack_options() -> dict[str, Any]:
+    """Resolve inbound HTTP trust for both signing and serving."""
+    import uvicorn
+
+    config = uvicorn.Config("omnigent.server.app:create_app", workers=1, log_config=None)
+    return {
+        name: getattr(config, name)
+        for name in (
+            "forwarded_allow_ips",
+            "proxy_headers",
+            "root_path",
+            "ssl_cert_reqs",
+            "ssl_ca_certs",
+            "ssl_certfile",
+            "ssl_keyfile",
+        )
+    }
 
 
 def _startup_policy(
     root: Path, *, local_server: bool, url: str | None, adopting: bool = False
 ) -> dict[str, Any]:
     """Snapshot server-owned policy in memory; callers persist only a keyed digest."""
-    from omnigent.config import global_config_path
     from omnigent.host.local_server import _local_server_endpoint, _resolve_effective_base_path
     from omnigent.server.auth import _auth_enabled, resolve_auth_source
     from omnigent.server.feature_flags import resolve_feature_flags
     from omnigent.server.server_config import resolve_config_path
 
-    environment = {}
-    for name, raw in os.environ.items():
-        if name not in _POLICY_NAMES and not name.startswith(_POLICY_PREFIXES):
-            continue
-        if name in {
-            "OMNIGENT_ACCOUNTS_AUTO_OPEN",
-            "OMNIGENT_AUTH_PROVIDER",
-            "OMNIGENT_AUTH_ENABLED",
-        }:
-            continue
-        # Tunnel and bootstrap passwords are opaque; startup does not strip them.
-        value = (
-            raw
-            if name
-            in {
-                "OMNIGENT_RUNNER_TUNNEL_TOKEN",
-                "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD",
-                "OMNIGENT_MCP_OAUTH_STATE_SECRET",
-                "OMNIGENT_DATA_DIR",
-                "OMNIGENT_CONFIG_HOME",
-                "OMNIGENT_WEB_UI_DIST",
-                "OMNIGENT_DATABASE_URI",
-                "OMNIGENT_CONVERSATION_DATABASE_URI",
-                "OMNIGENT_ARTIFACT_LOCATION",
-                "OMNIGENT_MCP_REGISTRY",
-            }
-            else raw.strip()
-        )
-        if (
-            value
-            or name in _POLICY_NUMERIC_NAMES
-            or name
-            in {
-                "OMNIGENT_SEEDED_AGENTS",
-                "OMNIGENT_ACCOUNTS_COOKIE_SECRET",
-                "OMNIGENT_ACCOUNTS_BASE_URL",
-            }
-        ):
-            environment[name] = value
+    environment = {
+        name: value
+        for name, value in sorted(os.environ.items())
+        if name.startswith("OMNIGENT_")
+        and name not in _POLICY_EXCLUSIONS
+        and not name.startswith(tuple(_POLICY_EXCLUDED_PREFIXES))
+    }
+    # These opaque values use startup's `value or None`; an empty token is no allow-list.
+    for name in ("OMNIGENT_RUNNER_TUNNEL_TOKEN", "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD"):
+        if environment.get(name) == "":
+            environment.pop(name)
     single_user = os.environ.get("OMNIGENT_LOCAL_SINGLE_USER")
     if local_server and adopting and single_user is None:
         single_user = "1"  # The canonical background launcher supplies this default.
@@ -289,18 +249,15 @@ def _startup_policy(
             url and _local_server_endpoint(base_url) == _local_server_endpoint(url)
         ):
             environment["OMNIGENT_ACCOUNTS_BASE_URL"] = "<listener>"
-    selected = os.environ.get("OMNIGENT_CONFIG", "").strip()
-    path = Path(selected) if selected else global_config_path()
-    if not selected and not path.exists():
-        path = resolve_config_path()
+    path = resolve_config_path()
     files: dict[str, str] = {}
     github_key_path = None
     if (
-        environment.get("OMNIGENT_GITHUB_APP_CLIENT_ID")
-        and environment.get("OMNIGENT_GITHUB_APP_CLIENT_SECRET")
-        and not environment.get("OMNIGENT_GITHUB_APP_PRIVATE_KEY")
+        environment.get("OMNIGENT_GITHUB_APP_CLIENT_ID", "").strip()
+        and environment.get("OMNIGENT_GITHUB_APP_CLIENT_SECRET", "").strip()
+        and not environment.get("OMNIGENT_GITHUB_APP_PRIVATE_KEY", "").strip()
     ):
-        github_key_path = environment.get("OMNIGENT_GITHUB_APP_PRIVATE_KEY_PATH")
+        github_key_path = environment.get("OMNIGENT_GITHUB_APP_PRIVATE_KEY_PATH", "").strip()
     # These files are loaded at boot. Live admin/sharing files remain live, not snapshotted.
     for name, file_path in (
         ("configuration", path),
@@ -316,6 +273,7 @@ def _startup_policy(
                 ) from None
     return {
         "environment": environment,
+        "http_stack": http_stack_options(),
         "files": files,
         "configuration_path": str(path.resolve()) if path is not None else None,
         "auth_source": resolve_auth_source(),

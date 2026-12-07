@@ -268,8 +268,9 @@ def test_require_agent_origin_refuses_what_does_not_verify(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loopback", [True, False], ids=["local", "remote"])
 @pytest.mark.parametrize("prefix", ["", "proxy"], ids=["root", "bare-prefix"])
+@pytest.mark.parametrize("caller", ["owner", "missing", "invalid", "other"])
 async def test_forwarding_preserves_agent_origin(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, loopback: bool, prefix: str
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, loopback: bool, prefix: str, caller: str
 ) -> None:
     # Peer propagation must preserve legacy local access without trusting public spoofed headers.
     import httpx
@@ -278,20 +279,42 @@ async def test_forwarding_preserves_agent_origin(
 
     from omnigent.planes.listeners import install_forwarding
     from omnigent.planes.supervisor import ChildTransport
+    from omnigent.server.accounts_config import AccountsConfig
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
     from omnigent.server.app import BasePathMiddleware, _normalize_base_path
+    from omnigent.server.auth import AccountAuthenticationMiddleware
+    from omnigent.server.oidc import mint_session_token
+    from omnigent.server.routes._auth_helpers import require_user
 
+    # Real signed credentials and generation checks keep transport auth distinct from caller auth.
+    accounts = SqlAlchemyAccountStore(db_uri)
+    users = {
+        user: accounts.create_user_with_password(user, "unused-for-bearer-auth")
+        for user in (_ALICE, _BOB)
+    }
+    cookie_key = b"real-test-cookie-signing-key-32-bytes"
+    auth = UnifiedAuthProvider(
+        source="accounts",
+        accounts_config=AccountsConfig(cookie_key, 8, "http://planes", None, 3600, 600),
+    )
+    auth.set_account_check(accounts.accepts_generation)
     case = Case("legacy-forwarded", bound="stable", token=None, loopback=loopback)
     connection, arguments, ids = arrange(case, db_uri)
+    arguments["auth_provider"] = auth
+    arguments.pop("owner")
     project = FastAPI()
     project.state.runner_tunnel_tokens = None
 
     @project.get("/v1/projects/project/factory")
     async def protected(request: Request):
         try:
-            result = require_agent_origin(request, action="Read settings", **arguments)
-            return {"session": result}
+            owner = require_user(request, auth)
+            result = require_agent_origin(
+                request, action="Read settings", owner=owner, **arguments
+            )
+            return {"session": result, "caller": owner}
         except OmnigentError as exc:
-            return JSONResponse({"detail": exc.message}, status_code=403)
+            return JSONResponse({"detail": exc.message}, status_code=exc.http_status)
 
     routes = tuple(project.routes[-1:])
     normalized = _normalize_base_path(prefix)
@@ -304,6 +327,7 @@ async def test_forwarding_preserves_agent_origin(
         "plane-test-token", "unused-session.sock", "unused-project.sock", -1, None
     )
     project.add_middleware(BasePathMiddleware, base_path=normalized)
+    project.add_middleware(AccountAuthenticationMiddleware, auth_provider=auth)
     # Compare direct caller authorization before installing the private transport wrapper.
     direct_stack = project.build_middleware_stack()
 
@@ -324,6 +348,15 @@ async def test_forwarding_preserves_agent_origin(
         httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.ASGITransport(app=private, client=None)
     )
     headers = dict(connection.headers)
+    if caller != "missing":
+        user = _BOB if caller == "other" else _ALICE
+        signing_key = (
+            b"wrong-test-cookie-signing-key-32-bytes" if caller == "invalid" else cookie_key
+        )
+        credential = mint_session_token(
+            user, signing_key, 3600, "accounts", account_generation=users[user].account_generation
+        )
+        headers["Authorization"] = "Bearer " + credential
     headers.update(
         {
             "X-Omnigent-Plane-Peer": '["127.0.0.1",1234]',
@@ -338,9 +371,16 @@ async def test_forwarding_preserves_agent_origin(
             base_url="http://planes",
         ) as client:
             response = await client.get(path + "?" + query, headers=headers)
-        assert response.status_code == (200 if loopback else 403), response.text
-        if loopback:
-            assert response.json() == {"session": ids["source"]}
+        expected = (
+            401
+            if caller in {"missing", "invalid"}
+            else 200
+            if loopback and caller == "owner"
+            else 403
+        )
+        assert response.status_code == expected, response.text
+        if expected == 200:
+            assert response.json() == {"session": ids["source"], "caller": _ALICE}
 
     assert captured == [(path.encode(), query.encode())]
     async with httpx.AsyncClient(
@@ -354,9 +394,10 @@ async def test_forwarding_preserves_agent_origin(
                 forged["X-Omnigent-Plane-Token"] = supplied
             assert (await client.get(path, headers=forged)).status_code == 401
         # A valid token without an original peer must not invent loopback privileges.
-        unknown = dict(connection.headers)
+        unknown = {key: value for key, value in headers.items() if key != "X-Omnigent-Plane-Peer"}
         unknown["X-Omnigent-Plane-Token"] = "plane-test-token"
-        assert (await client.get(path, headers=unknown)).status_code == 403
+        expected_unknown = 401 if caller in {"missing", "invalid"} else 403
+        assert (await client.get(path, headers=unknown)).status_code == expected_unknown
 
     # Private websockets must be refused before any application routing or identity handling.
     messages = []

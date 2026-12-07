@@ -193,6 +193,7 @@ def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: s
         "admin-password",
         "clock-shift",
         "background-equivalent",
+        "background-config-differs",
         "yaml-keys",
         "adopt-missing-key",
         "adopt-bad-record",
@@ -205,6 +206,12 @@ def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: s
         "runner-token-empty",
         "ambient-provider",
         "environment-config",
+        "foreground-config-parity",
+        "proxy-trust",
+        "proxy-default",
+        "adopt-proxy-trust",
+        "sharing-mode",
+        "future-setting",
     ],
 )
 def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypatch, caplog, case):
@@ -226,13 +233,18 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
     auth_vars = ("OMNIGENT_AUTH_PROVIDER", "OMNIGENT_AUTH_ENABLED", "OMNIGENT_LOCAL_SINGLE_USER")
     for variable in auth_vars:
         monkeypatch.delenv(variable, raising=False)
+    monkeypatch.delenv("OMNIGENT_SHARING_MODE", raising=False)
+    monkeypatch.delenv("OMNIGENT_EXAMPLE_SETTING", raising=False)
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
+    if case == "proxy-default":
+        monkeypatch.delenv("FORWARDED_ALLOW_IPS")
     monkeypatch.delenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", raising=False)
     if case in {"runner-token-replaced", "runner-token-removed"}:
         monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "runner-policy-before")
     host = "0.0.0.0" if case == "non-loopback" else "127.0.0.1"
     if host == "0.0.0.0":
         monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
-    if case == "background-equivalent":
+    if case in {"background-equivalent", "background-config-differs"}:
         monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
         from omnigent.host import local_server
 
@@ -240,10 +252,16 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
             local_server, "_LOCAL_SERVER_BASE_PATH_PATH", tmp_path / "local_server.base_path"
         )
         (tmp_path / "local_server.base_path").write_text("/proxy")
-    config = tmp_path / ("config.yaml" if case == "background-equivalent" else "server.yaml")
+    config = tmp_path / (
+        "config.yaml"
+        if case in {"background-equivalent", "background-config-differs"}
+        else "server.yaml"
+    )
     settings = {
         "sandbox": {"provider": "e2b", "server_url": "https://example.test", "shutdown_drain_s": 5}
     }
+    if case == "background-equivalent":
+        settings = {}  # Only invocations with the same effective config can reuse.
     if case == "yaml-keys":
         settings[True] = "valid YAML boolean key"
     config.write_text(yaml.safe_dump(settings))
@@ -257,18 +275,46 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
         "/proxy",
         "--no-open",
     ]
-    if case == "environment-config":
+    if case in {"environment-config", "foreground-config-parity"}:
         monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "user"))
         user = tmp_path / "user" / "config.yaml"
         user.parent.mkdir()
         user.write_text("admins: [global-admin]\n")
+        if case == "foreground-config-parity":
+            monkeypatch.delenv("OMNIGENT_CONFIG", raising=False)
+            data_config = tmp_path / "config.yaml"
+            data_config.write_text("admins: [server-admin]\n")
+            monkeypatch.setenv(
+                "OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials")
+            )
+            resolved_modes = []
+            for flags in ([], ["--two-process"]):
+                with cli.commands["server"].make_context("server", flags) as ctx:
+                    resolved_modes.append(
+                        _resolve_server_configuration(
+                            *[
+                                ctx.params[name]
+                                for name in (
+                                    "config_path",
+                                    "database_uri",
+                                    "conversation_database_uri",
+                                    "artifact_location",
+                                )
+                            ]
+                        )
+                    )
+            assert resolved_modes[0] == resolved_modes[1]
+            assert resolved_modes[1]["cfg"] == {}
+            assert resolved_modes[1]["server_config"] == {"admins": ["server-admin"]}
+            return
         monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
-        resolved = _resolve_server_configuration(None, None, None, None, for_pair=True)
+        resolved = _resolve_server_configuration(None, None, None, None)
         assert resolved["server_config"] == settings
+        assert resolved["cfg"] == {} and resolved["config_path"] is None
         assert os.environ["OMNIGENT_CONFIG"] == str(config)
         return
-    effective = _resolve_server_configuration(str(config), None, None, None, for_pair=True)
-    if case == "background-equivalent":
+    effective = _resolve_server_configuration(str(config), None, None, None)
+    if case in {"background-equivalent", "background-config-differs"}:
         arguments.remove("--no-open")
         arguments += [
             "--port",
@@ -305,8 +351,9 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
         "yaml-keys",
         "runner-token-empty",
         "ambient-provider",
+        "proxy-default",
     }
-    if case == "background-equivalent":
+    if case in {"background-equivalent", "background-config-differs"}:
         arguments = ["--two-process"]
     if case in {"agent", "memory", "timeout"}:
         arguments += {
@@ -345,6 +392,12 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
         monkeypatch.delenv("OMNIGENT_RUNNER_TUNNEL_TOKEN")
     elif case == "runner-token-empty":
         monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "")
+    elif case == "sharing-mode":
+        monkeypatch.setenv("OMNIGENT_SHARING_MODE", "private")
+    elif case == "future-setting":
+        monkeypatch.setenv("OMNIGENT_EXAMPLE_SETTING", "new-server-policy")
+    elif case in {"proxy-trust", "proxy-default"}:
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", "127.0.0.1")
     elif case == "auth-header":
         monkeypatch.setenv("OMNIGENT_AUTH_HEADER", "X-Other-Principal")
     elif case == "ambient-provider":
@@ -399,9 +452,12 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
                 assert adoptable(tmp_path) is None
                 assert not (tmp_path / "plane-signature.key").exists()
                 assert "not adoptable" in caplog.text
-            elif case == "adopt-runner-token":
+            elif case in {"adopt-runner-token", "adopt-proxy-trust"}:
                 assert adoptable(tmp_path) == "http://127.0.0.1:9100"
-                monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "changed-adoption-policy")
+                if case == "adopt-proxy-trust":
+                    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "127.0.0.1")
+                else:
+                    monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "changed-adoption-policy")
                 assert adoptable(tmp_path) is None
                 assert "policy differs" in caplog.text
             else:

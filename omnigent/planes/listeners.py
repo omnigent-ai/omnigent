@@ -16,7 +16,7 @@ import uvicorn
 
 from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 from omnigent.planes.http_client import HttpTurnDelivery
-from omnigent.planes.supervisor import ChildTransport
+from omnigent.planes.supervisor import ChildTransport, http_stack_options
 from omnigent.server.graceful_shutdown import ShutdownSignalingServer
 
 
@@ -81,7 +81,9 @@ async def serve(
         else:
             internal = create_session_plane_app(app, auth=SharedTokenAuth(transport.token))
             internal_socket = stack.enter_context(unix_listener(transport.internal_socket))
-            private_config = uvicorn.Config(internal, lifespan="off", log_config=None)
+            private_config = uvicorn.Config(
+                internal, lifespan="off", log_config=None, **http_stack_options()
+            )
             servers.extend(
                 [
                     (_Server(config), [listener] if listener is not None else None),

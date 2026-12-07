@@ -562,7 +562,8 @@ def test_spawn_local_server_preserves_runtime_and_workspace(
     args = popen.call_args.args[0]
     kwargs = popen.call_args.kwargs
     if entrypoint == "pair-config":
-        assert args[args.index("--config") + 1] == str(selected_config)
+        # Background pair selection matches the existing single-process launcher.
+        assert args[args.index("--config") + 1] == str(global_config)
     module_index = args.index("-m")
     assert args[module_index + 1 : module_index + 3] == ["omnigent.cli", "server"]
     # Exercise the captured interpreter options without starting a server
