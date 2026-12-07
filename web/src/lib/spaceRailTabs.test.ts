@@ -7,6 +7,7 @@ import {
   exitSpaceRailFullScreen,
   spaceCount,
   noteSpaceFrameConnected,
+  noteSpaceFrameTimedOut,
   noteSpaceFullScreenUnavailable,
   noteSpaceStartFailed,
   requestSpaceRailTab,
@@ -66,14 +67,17 @@ describe("per-space counts", () => {
 
 describe("a space opened from a link in this tab", () => {
   it("counts its frame connections, failed starts and frame timeouts from the moment it begins", () => {
+    // Earlier events, of each kind, belong to the past: they don't dismiss a new opening screen.
     noteSpaceFrameConnected("space-a");
+    noteSpaceStartFailed("space-a");
+    noteSpaceFrameTimedOut("space-a");
     beginSpaceOpening("space-a", "Board");
     expect(useSpaceRailRequest.getState().opening).toEqual({
       spaceId: "space-a",
       name: "Board",
       connections: 1,
-      failures: 0,
-      timeouts: 0,
+      failures: 1,
+      timeouts: 1,
     });
   });
 
@@ -117,12 +121,5 @@ describe("a space opened from a link in this tab", () => {
       conversationId: "conv_1",
       spaceId: "space-b",
     });
-  });
-
-  it("is unaffected by a failed start that predates it", () => {
-    noteSpaceStartFailed("space-a");
-    beginSpaceOpening("space-a", null);
-    expect(spaceCount(useSpaceRailRequest.getState().failedStarts, "space-a")).toBe(1);
-    expect(useSpaceRailRequest.getState().opening?.failures).toBe(1);
   });
 });

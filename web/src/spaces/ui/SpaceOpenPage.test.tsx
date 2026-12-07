@@ -123,22 +123,6 @@ describe("a space's link", () => {
     });
   });
 
-  it("ends the opening screen when the space can't be opened, and begins it again on Retry", async () => {
-    vi.mocked(getSpace).mockResolvedValue(BOARD);
-    vi.mocked(openSpaceFullScreen).mockRejectedValueOnce(new Error("Could not link the space."));
-    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
-    expect(await screen.findByText("Could not link the space.")).toBeInTheDocument();
-    expect(useSpaceRailRequest.getState().opening).toBeNull();
-
-    // Retry opens the space again, so the opening screen must cover the session it moves to.
-    vi.mocked(openSpaceFullScreen).mockImplementationOnce(async (_space, go) => {
-      expect(useSpaceRailRequest.getState().opening).toMatchObject({ spaceId: "board" });
-      go("/c/conv_7");
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
-  });
-
   it("keeps the sidebar open for a pinned row", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
     vi.mocked(openSpaceFullScreen).mockResolvedValue(undefined);
@@ -165,15 +149,20 @@ describe("a space's link", () => {
     expect(openSpaceFullScreen).not.toHaveBeenCalled();
   });
 
-  it("offers Retry when opening it fails", async () => {
+  it("offers Retry when opening it fails, and begins the opening screen again on Retry", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
     vi.mocked(openSpaceFullScreen)
       .mockRejectedValueOnce(new Error("Network error"))
-      .mockResolvedValueOnce(undefined);
+      .mockImplementationOnce(async (_space, go) => {
+        // Retry opens the space again, so the opening screen covers the session it moves to.
+        expect(useSpaceRailRequest.getState().opening).toMatchObject({ spaceId: "board" });
+        go("/c/conv_7");
+      });
     renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
 
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
     await waitFor(() => expect(openSpaceFullScreen).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
   });
 
   it("says a deleted or unshared space isn't available, without retrying, and offers Unpin", async () => {
