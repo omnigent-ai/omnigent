@@ -136,26 +136,37 @@ export function FactoryNewTicketDialog({
 /** Opens the enclosing New ticket dialog without owning its draft. */
 export function FactoryNewTicketTrigger({
   appearance = "primary",
+  compact = false,
 }: {
   appearance?: "primary" | "lane";
+  compact?: boolean;
 }) {
   return (
     <DialogTrigger asChild>
       <Button
         variant={appearance === "lane" ? "ghost" : "default"}
-        size={appearance === "lane" ? "sm" : "default"}
-        className={cn(appearance === "lane" && "justify-start text-muted-foreground")}
+        size={compact ? "icon" : appearance === "lane" ? "sm" : "default"}
+        className={cn(
+          appearance === "lane" && "justify-start text-muted-foreground",
+          compact && "justify-center",
+        )}
       >
-        <PlusIcon /> New ticket
+        <PlusIcon /> <span className={compact ? "sr-only" : undefined}>New ticket</span>
       </Button>
     </DialogTrigger>
   );
 }
 
-export function FactoryProjectActions({ projectId }: { projectId: string }) {
+export function FactoryProjectActions({
+  projectId,
+  compact = false,
+}: {
+  projectId: string;
+  compact?: boolean;
+}) {
   return (
     <FactoryNewTicketDialog projectId={projectId}>
-      <FactoryNewTicketTrigger />
+      <FactoryNewTicketTrigger compact={compact} />
     </FactoryNewTicketDialog>
   );
 }
