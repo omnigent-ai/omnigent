@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -3285,6 +3285,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         close_only: bool = False,
         file_id_map: Mapping[str, str] | None = None,
+        attempt_id: str | None = None,
+        expected_input_ids: Collection[str] | None = None,
     ) -> bool:
         """Fence a linked role's unsent queue against appends, claims and receipts."""
         if conversation_id == successor_id:
@@ -3384,7 +3386,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             ):
                 return False
             unsent = [row for row in rows if row.status == encode_item_status("in_progress")]
-            if any(row.id not in source_items for row in unsent):
+            if any(row.id not in source_items for row in unsent) or (
+                expected_input_ids is not None
+                and any(row.id not in expected_input_ids for row in unsent)
+            ):
                 return False
             existing_by_id: dict[str, SqlConversationItem] = {}
             if unsent:
@@ -3451,6 +3456,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # Keep a non-executable receipt at the original id for lost-response retries.
                 row.response_id = TRANSFERRED_INPUT_RESPONSE_ID
                 row.status = encode_item_status("completed")
+            if attempt_id is not None:
+                _upsert_labels(
+                    session,
+                    conversation_id,
+                    {prefix + "transfer_attempt": attempt_id},
+                    now_epoch(),
+                )
             target.next_position = position
             if unsent and target_labels.get(STARTUP_LABEL) in (None, "ready"):
                 _upsert_labels(session, successor_id, {STARTUP_LABEL: "ready"}, now_epoch())
@@ -3459,6 +3471,80 @@ class SqlAlchemyConversationStore(ConversationStore):
         return run_write_transaction(
             self._conv_session_immediate, "transfer_pending_inputs", write
         )
+
+    def reopen_pending_inputs(self, conversation_id: str, *, attempt_id: str | None) -> bool:
+        """Atomically reopen a live predecessor without invalidating a newer transfer."""
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            source = session.get(SqlConversation, (current_workspace_id(), conversation_id))
+            if source is None or source.archived:
+                return False
+            prefix = PROJECT_IDENTITY_ROLLOVER_PREFIX
+            labels = _fetch_labels(
+                session,
+                conversation_id,
+                keys=(
+                    PROJECT_IDENTITY_LABEL_KEY,
+                    prefix + "successor",
+                    prefix + "inputs_closed",
+                    prefix + "transfer_attempt",
+                ),
+            )
+            successor_id = labels.get(prefix + "successor")
+            if (
+                not successor_id
+                or labels.get(prefix + "inputs_closed") != successor_id
+                or labels.get(prefix + "transfer_attempt") != attempt_id
+            ):
+                return False
+            target = _fetch_labels(
+                session, successor_id, keys=(PROJECT_IDENTITY_LABEL_KEY, prefix + "predecessor")
+            )
+            if (
+                not labels.get(PROJECT_IDENTITY_LABEL_KEY)
+                or target.get(PROJECT_IDENTITY_LABEL_KEY) != labels[PROJECT_IDENTITY_LABEL_KEY]
+                or target.get(prefix + "predecessor") != conversation_id
+            ):
+                return False
+            session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key.in_(
+                        (prefix + "inputs_closed", prefix + "transfer_attempt")
+                    ),
+                )
+            )
+            return True
+
+        return run_write_transaction(self._conv_session_immediate, "reopen_pending_inputs", write)
+
+    def _rollover_archive_ready(
+        self, session: Session, conversation_id: str, attempt_id: str
+    ) -> bool:
+        prefix = PROJECT_IDENTITY_ROLLOVER_PREFIX
+        labels = _fetch_labels(
+            session, conversation_id, keys=(prefix + "inputs_closed", prefix + "transfer_attempt")
+        )
+        if (
+            not labels.get(prefix + "inputs_closed")
+            or labels.get(prefix + "transfer_attempt") != attempt_id
+        ):
+            return False
+        pending = session.scalar(
+            select(literal(1))
+            .where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id == conversation_id,
+                SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                SqlConversationItem.status.in_(
+                    (encode_item_status("in_progress"), encode_item_status("incomplete"))
+                ),
+            )
+            .limit(1)
+        )
+        return pending is None
 
     def _pending_input_closed(self, session: Session, conversation_id: str) -> bool:
         """Let Factory opt into one label read while the conversation remains locked."""
@@ -5477,7 +5563,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if archived:
                     from omnigent.util.session_lifecycle import require_archive_allowed
 
-                    require_archive_allowed(conversation_id)
+                    require_archive_allowed(
+                        conversation_id,
+                        lambda attempt: self._rollover_archive_ready(
+                            ap_sess, conversation_id, attempt
+                        ),
+                    )
                 row.archived = archived
                 ap_changed = True
             if label_updates:

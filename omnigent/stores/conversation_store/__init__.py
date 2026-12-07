@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -652,13 +652,22 @@ class ConversationStore(ABC):
         *,
         close_only: bool = False,
         file_id_map: Mapping[str, str] | None = None,
+        attempt_id: str | None = None,
+        expected_input_ids: Collection[str] | None = None,
     ) -> bool:
         """Move unsent inputs between linked role sessions and close predecessor admission.
 
         With close_only, only fence new admission and claims. Submitted inputs
         stay with their original receipt stream. Return false
         while any is unconfirmed or the successor's bounded queue is full.
+        A successful full transfer stamps attempt_id when supplied, so archival
+        can compare that attempt under the source lock. With expected_input_ids,
+        refuse unsent inputs outside the file-copy snapshot and ask the caller to retry.
         """
+        raise NotImplementedError
+
+    def reopen_pending_inputs(self, conversation_id: str, *, attempt_id: str | None) -> bool:
+        """Reopen a live linked predecessor and clear only the observed transfer attempt."""
         raise NotImplementedError
 
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:

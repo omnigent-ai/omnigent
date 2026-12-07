@@ -8,28 +8,39 @@ from contextvars import ContextVar
 
 
 class SessionArchiveDeferred(RuntimeError):
-    """A local lifecycle guard expired before the archive transaction could write."""
+    """A local lifecycle guard prevented an unsafe archive transaction."""
 
 
-_archive_guard: ContextVar[tuple[str, Callable[[], bool]] | None] = ContextVar(
+_archive_guard: ContextVar[tuple[str, Callable[[], bool], str | None] | None] = ContextVar(
     "session_archive_guard", default=None
 )
 
 
 @contextmanager
-def session_archive_guard(session_id: str, allowed: Callable[[], bool]) -> Iterator[None]:
-    """Carry a local archive deadline through async calls and their joined threads."""
-    token = _archive_guard.set((session_id, allowed))
+def session_archive_guard(
+    session_id: str, allowed: Callable[[], bool], *, attempt_id: str | None = None
+) -> Iterator[None]:
+    """Carry an archive deadline and attempt through async calls and joined threads."""
+    token = _archive_guard.set((session_id, allowed, attempt_id))
     try:
         yield
     finally:
         _archive_guard.reset(token)
 
 
-def require_archive_allowed(session_id: str) -> None:
-    """Recheck the local guard inside the transaction before changing archive state."""
+def require_archive_allowed(
+    session_id: str, saved_state: Callable[[str], bool] | None = None
+) -> None:
+    """Recheck the deadline and saved attempt under the archive transaction lock."""
     guard = _archive_guard.get()
-    if guard is not None and guard[0] == session_id and not guard[1]():
+    if (
+        guard is not None
+        and guard[0] == session_id
+        and (
+            not guard[1]()
+            or (guard[2] is not None and (saved_state is None or not saved_state(guard[2])))
+        )
+    ):
         raise SessionArchiveDeferred("The session archive was deferred")
 
 

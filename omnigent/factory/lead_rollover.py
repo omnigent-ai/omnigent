@@ -15,6 +15,7 @@ from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
 from omnigent.factory.stages import project_stages
 from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
     PROJECT_IDENTITY_ROLLOVER_PREFIX,
     TRANSFERRED_INPUT_RESPONSE_ID,
 )
@@ -545,15 +546,39 @@ class LeadRollover:
         deadline = self._monotonic() + ROLLOVER_FINISH_DEADLINE_SECONDS
 
         def archive_allowed() -> bool:
-            return self.writes_enabled() and self._monotonic() < deadline
+            return self._monotonic() < deadline
 
+        async def reopen() -> bool:
+            labels = await asyncio.to_thread(
+                store.get_labels,
+                old_id,
+                (ROLLOVER_PREFIX + "inputs_closed", ROLLOVER_PREFIX + "transfer_attempt"),
+            )
+            if not labels.get(ROLLOVER_PREFIX + "inputs_closed"):
+                return True
+            reopened = await asyncio.to_thread(
+                store.reopen_pending_inputs,
+                old_id,
+                attempt_id=labels.get(ROLLOVER_PREFIX + "transfer_attempt"),
+            )
+
+            if reopened:
+                return True
+            current = await asyncio.to_thread(store.get_conversation, old_id, label_keys=())
+            return current is None or current.archived
+
+        attempt_id = uuid.uuid4().hex
         try:
             async with asyncio.timeout(ROLLOVER_FINISH_DEADLINE_SECONDS):
                 # During rollback only the successor's handoff is safe with unfenced writers.
                 # Keep the predecessor live until the deployment gate permits its final transfer.
+                if not self.writes_enabled():
+                    return await reopen()
                 if not archive_allowed():
                     return True
                 await asyncio.to_thread(store.set_labels, old_id, {SUCCESSOR: successor_id})
+                if not self.writes_enabled():
+                    return await reopen()
                 if not archive_allowed():
                     return True
                 if not await asyncio.to_thread(
@@ -561,17 +586,24 @@ class LeadRollover:
                 ):
                     return False
                 inputs = self.inputs
-                file_ids = await self._copy_pending_files(old_id, successor_id)
+                file_ids, expected_input_ids = await self._copy_pending_files(old_id, successor_id)
                 if not await asyncio.to_thread(
-                    store.transfer_pending_inputs, old_id, successor_id, file_id_map=file_ids
+                    store.transfer_pending_inputs,
+                    old_id,
+                    successor_id,
+                    file_id_map=file_ids,
+                    attempt_id=attempt_id,
+                    expected_input_ids=expected_input_ids,
                 ):
                     if inputs is not None:
                         await inputs.resume_receipt_watches(old_id)
                     return False
+                if not self.writes_enabled():
+                    return await reopen()
                 if not archive_allowed():
                     return True
                 if not old.archived:
-                    with session_archive_guard(old_id, archive_allowed):
+                    with session_archive_guard(old_id, archive_allowed, attempt_id=attempt_id):
                         await self.app.state.session_archive(context, project.user_id, old_id)
                 if inputs is not None:
                     await inputs.deliver_pending(self.app, successor_id)
@@ -633,7 +665,9 @@ class LeadRollover:
         await asyncio.to_thread(store.set_labels, successor_id, {FINISHED: "1"})
         return True
 
-    async def _copy_pending_files(self, old_id: str, successor_id: str) -> dict[str, str]:
+    async def _copy_pending_files(
+        self, old_id: str, successor_id: str
+    ) -> tuple[dict[str, str], set[str]]:
         """Give moved attachments their own file rows, sharing reference-counted blobs."""
         import uuid
 
@@ -643,10 +677,16 @@ class LeadRollover:
 
         files = self.factory.file_store
         store = self.factory.conversation_store
-        if files is None or store is None:
-            return {}
+        if store is None:
+            return {}, set()
+        items, _ = await asyncio.to_thread(
+            store.list_pending_inputs_page, old_id, limit=MAX_PENDING_INPUTS
+        )
+        expected_input_ids = {item.id for item in items if item.status == "in_progress"}
+        if files is None:
+            return {}, expected_input_ids
         mapping: dict[str, str] = {}
-        for item in await asyncio.to_thread(store.list_pending_inputs, old_id):
+        for item in items:
             if item.status != "in_progress" or not isinstance(item.data, MessageData):
                 continue
             for block in item.data.content:
@@ -678,7 +718,7 @@ class LeadRollover:
                         ):
                             raise
                 mapping[file_id] = copy_id
-        return mapping
+        return mapping, expected_input_ids
 
 
 def _claim_state(value: str | None) -> dict[str, Any] | None:

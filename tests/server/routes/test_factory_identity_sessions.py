@@ -3820,8 +3820,16 @@ async def test_role_handoff_is_only_executable_after_binding(
         "pending",
         "retried-before-transfer",
         "submitted",
+        "submitted-gate-off",
+        "archive-gate-pulse",
+        "archive-replica-reopen",
+        "archive-running",
+        "archive-foreign-attempt",
+        "archive-stale-attempt",
         "unconfirmed-timeout",
         "attachment",
+        "attachment-reopened",
+        "attachment-retried",
         "confirmed",
         "deleted-predecessor",
         "next-touch",
@@ -4079,11 +4087,20 @@ async def test_lead_rollover_crash_and_delivery_contract(
         "pending",
         "retried-before-transfer",
         "submitted",
+        "submitted-gate-off",
+        "archive-gate-pulse",
+        "archive-replica-reopen",
+        "archive-running",
+        "archive-foreign-attempt",
+        "archive-stale-attempt",
         "unconfirmed-timeout",
         "attachment",
+        "attachment-reopened",
+        "attachment-retried",
         "confirmed",
         "finish-writers-off",
         "resume-writers-on",
+        "archive-flag",
     }:
         from starlette.datastructures import Headers
 
@@ -4091,7 +4108,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
         from omnigent.server.startup_inputs import session_inputs
 
         event = SessionEventInput.model_validate(_message("Durably accepted request"))
-        if phase == "attachment":
+        if phase in {"attachment", "attachment-reopened", "attachment-retried"}:
             attached = factory.file_store.create("context.txt", 7, "text/plain", session_id=old.id)
             factory.artifact_store.put(attached.blob_key or attached.id, b"context")
             event.data["content"].append({"type": "input_file", "file_id": attached.id})
@@ -4102,7 +4119,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
             headers=Headers(),
             first=False,
         )
-        if phase == "submitted":
+        if phase in {"submitted", "submitted-gate-off"}:
             waiting = await session_inputs(app).enqueue(
                 old.id,
                 SessionEventInput.model_validate(_message("Wait behind the receipt")),
@@ -4110,7 +4127,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 headers=Headers(),
                 first=False,
             )
-        if phase in {"submitted", "unconfirmed-timeout", "confirmed"}:
+        if phase in {"submitted", "submitted-gate-off", "unconfirmed-timeout", "confirmed"}:
             assert store.transition_pending_input(
                 old.id, pending.id, expected="in_progress", status="incomplete"
             )
@@ -4246,7 +4263,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
             )
     if phase == "deleted-predecessor":
         assert await store.delete_conversation(old.id)
-    if phase in {"submitted", "unconfirmed-timeout"}:
+    if phase in {"submitted", "submitted-gate-off", "unconfirmed-timeout"}:
         if phase == "unconfirmed-timeout":
             from omnigent.server import startup_inputs
 
@@ -4254,6 +4271,57 @@ async def test_lead_rollover_crash_and_delivery_contract(
         assert not await recovered.check(old.id, ALICE)
         assert not store.get_conversation(old.id).archived
         assert store.get_item(old.id, pending.id).status == "incomplete"
+        if phase == "submitted-gate-off":
+            # A gate flip during a receipt wait must reopen admission without clearing recovery.
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+            assert await recovered.check(old.id, ALICE)
+            assert not store.get_conversation(old.id).archived
+            assert not store.get_conversation(old.id).labels.get(
+                PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed"
+            )
+            assert store.transition_pending_input(
+                old.id, waiting.id, expected="in_progress", status="incomplete"
+            )
+            later = await session_inputs(app).enqueue(
+                old.id,
+                SessionEventInput.model_validate(_message("Accepted during rollback")),
+                user_id=ALICE,
+                headers=Headers(),
+                first=False,
+            )
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+            assert not await recovered.check(old.id, ALICE)
+            assert not store.transition_pending_input(
+                old.id, later.id, expected="in_progress", status="incomplete"
+            )
+            for submitted in (pending, waiting):
+                store.append(
+                    old.id,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id="receipt",
+                            stable_id=submitted.id,
+                            replaces_pending_id=submitted.id,
+                            data=submitted.data,
+                            created_by=ALICE,
+                        )
+                    ],
+                )
+            assert await recovered.check(old.id, ALICE)
+            assert store.get_conversation(old.id).archived
+            assert store.list_pending_inputs(old.id) == []
+            queued = store.list_pending_inputs(active)
+            assert sum(item.id == later.id for item in queued) == 1
+            assert await recovered.check(old.id, ALICE)
+            assert store.list_pending_inputs(active) == queued
+            # A crash after archive must not block successor delivery while the gate is off.
+            store.delete_label(active, FINISHED)
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+            assert await recovered.check(old.id, ALICE)
+            assert await factory.before_role_delivery(store.get_conversation(active))
+            await session_inputs(app).shutdown()
+            return
         if phase == "submitted":
             # A closed transfer waiting on one receipt must fence the next claim too.
             assert not store.transition_pending_input(
@@ -4283,6 +4351,223 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     )
                 ],
             )
+    if phase in {"attachment-reopened", "attachment-retried"}:
+        # Reopening after the file-copy snapshot must retry before moving a new attachment.
+        from sqlalchemy.orm import Session
+
+        from omnigent.db.query_context import current_query_name
+        from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+        replica = client_for("factory")._transport.app
+        writer = replica.state.factory.conversation_store
+        late_file = factory.file_store.create("late.txt", 4, "text/plain", session_id=old.id)
+        factory.artifact_store.put(late_file.blob_key or late_file.id, b"late")
+        admitted = []
+        retried = None
+        if phase == "attachment-retried":
+            [retried] = writer.append(
+                old.id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id=PENDING_INPUT_RESPONSE_ID,
+                        status="failed",
+                        data=MessageData(
+                            role="user",
+                            content=[
+                                {
+                                    "type": "input_text",
+                                    "text": "Retry after the file-copy snapshot",
+                                },
+                                {"type": "input_file", "file_id": late_file.id},
+                            ],
+                        ),
+                        created_by=ALICE,
+                    )
+                ],
+            )
+
+        def reopen_during_file_copy(_session: Any) -> None:
+            if admitted or not (current_query_name() or "").endswith(".insert_file"):
+                return
+            marker = store.get_labels(
+                old.id, (PROJECT_IDENTITY_ROLLOVER_PREFIX + "transfer_attempt",)
+            ).get(PROJECT_IDENTITY_ROLLOVER_PREFIX + "transfer_attempt")
+            assert not replica.state.factory_rollover.writes_enabled()
+            assert writer.reopen_pending_inputs(old.id, attempt_id=marker)
+            if retried is not None:
+                assert writer.transition_pending_input(
+                    old.id, retried.id, expected="failed", status="in_progress"
+                )
+                admitted.append(retried)
+                return
+            admitted.extend(
+                writer.append(
+                    old.id,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id=PENDING_INPUT_RESPONSE_ID,
+                            status="in_progress",
+                            data=MessageData(
+                                role="user",
+                                content=[
+                                    {"type": "input_text", "text": "New attachment during reopen"},
+                                    {"type": "input_file", "file_id": late_file.id},
+                                ],
+                            ),
+                            created_by=ALICE,
+                        )
+                    ],
+                )
+            )
+
+        sa.event.listen(Session, "after_commit", reopen_during_file_copy)
+        try:
+            assert not await recovered.check(old.id, ALICE)
+        finally:
+            sa.event.remove(Session, "after_commit", reopen_during_file_copy)
+        assert len(admitted) == 1
+        assert not store.get_conversation(old.id).archived
+        assert store.get_item(active, admitted[0].id) is None
+        assert await recovered.check(old.id, ALICE)
+        moved = store.get_item(active, admitted[0].id)
+        copied_id = moved.data.content[1]["file_id"]
+        assert copied_id != late_file.id
+        copied = factory.file_store.get(copied_id, session_id=active)
+        assert copied is not None
+        assert factory.artifact_store.get(copied.blob_key) == b"late"
+        assert store.get_conversation(old.id).archived
+        return
+    if phase in {
+        "archive-gate-pulse",
+        "archive-replica-reopen",
+        "archive-running",
+        "archive-foreign-attempt",
+        "archive-stale-attempt",
+        "archive-flag",
+    }:
+        # A transfer/commit boundary exposes replica skew, running inputs and stale attempts.
+        from sqlalchemy.orm import Session
+
+        from omnigent.db.query_context import current_query_name
+        from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+        replica = (
+            client_for("factory")._transport.app if phase == "archive-replica-reopen" else None
+        )
+        writer = replica.state.factory.conversation_store if replica is not None else store
+        if phase == "archive-running":
+            writer = SqlAlchemyConversationStore(db_uri)
+        admitted = []
+        intervened = []
+        marker_key = PROJECT_IDENTITY_ROLLOVER_PREFIX + "transfer_attempt"
+
+        def intervene_after_transfer(_session: Any) -> None:
+            if intervened or not (current_query_name() or "").endswith(".transfer_pending_inputs"):
+                return
+            if store.get_item(active, pending.id) is None:
+                return
+            intervened.append(True)
+            marker = store.get_labels(old.id, (marker_key,)).get(marker_key)
+            if phase == "archive-foreign-attempt":
+                store.set_labels(old.id, {marker_key: uuid.uuid4().hex})
+                return
+            if phase == "archive-flag":
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+                return
+            if phase != "archive-running":
+                assert writer.reopen_pending_inputs(old.id, attempt_id=marker)
+            if phase == "archive-stale-attempt":
+                assert store.transfer_pending_inputs(old.id, active, attempt_id=uuid.uuid4().hex)
+                return
+            # Another replica sees the gate off, reopens and admits under the source lock.
+            if replica is None:
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+            else:
+                assert not replica.state.factory_rollover.writes_enabled()
+                assert app.state.factory_rollover.writes_enabled()
+            admitted.extend(
+                writer.append(
+                    old.id,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id=PENDING_INPUT_RESPONSE_ID,
+                            status="in_progress",
+                            data=MessageData(
+                                role="user",
+                                content=[
+                                    {
+                                        "type": "input_text",
+                                        "text": "Admitted after the final transfer",
+                                    }
+                                ],
+                            ),
+                            created_by=ALICE,
+                        )
+                    ],
+                )
+            )
+            if phase == "archive-running":
+                assert writer.transition_pending_input(
+                    old.id, admitted[0].id, expected="in_progress", status="incomplete"
+                )
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+
+        sa.event.listen(Session, "after_commit", intervene_after_transfer)
+        try:
+            assert await recovered.check(old.id, ALICE)
+        finally:
+            sa.event.remove(Session, "after_commit", intervene_after_transfer)
+        assert intervened
+        assert not store.get_conversation(old.id).archived
+        assert FINISHED not in store.get_conversation(active).labels
+        if phase == "archive-flag":
+            assert not store.get_conversation(old.id).labels.get(
+                PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed"
+            )
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+        if phase == "archive-running":
+            assert not await recovered.check(old.id, ALICE)
+            assert not store.get_conversation(old.id).archived
+            [running] = admitted
+            store.append(
+                old.id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id="receipt",
+                        stable_id=running.id,
+                        replaces_pending_id=running.id,
+                        data=running.data,
+                        created_by=ALICE,
+                    )
+                ],
+            )
+        assert await recovered.check(old.id, ALICE)
+        assert store.get_conversation(old.id).archived
+        if phase == "archive-gate-pulse":
+            assert (
+                sum(item.id == admitted[0].id for item in store.list_pending_inputs(active)) == 1
+            )
+        marker = store.get_labels(old.id, (marker_key,)).get(marker_key)
+        assert not store.reopen_pending_inputs(old.id, attempt_id=marker)
+        with pytest.raises(OmnigentError):
+            store.append(
+                old.id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id=PENDING_INPUT_RESPONSE_ID,
+                        status="in_progress",
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": "Stale enqueue"}]
+                        ),
+                    )
+                ],
+            )
+        return
     if phase in {"archive-deadline", "archive-flag"}:
         # Expire after the archive row read; no late thread may execute its archive UPDATE.
         from omnigent.db.query_context import current_query_name
@@ -4505,7 +4790,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
             if session.project_id == project_id
         ]
     ) == (1 if phase == "deleted-predecessor" else 2)
-    if phase in {"submitted", "unconfirmed-timeout"}:
+    if phase in {"submitted", "submitted-gate-off", "unconfirmed-timeout"}:
         from omnigent.server.startup_inputs import session_inputs
 
         await session_inputs(app).shutdown()
