@@ -442,6 +442,7 @@ from omnigent.server.session_mcp_selection import (
     session_mcp_services,
     worker_sandbox,
 )
+from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
@@ -7389,11 +7390,14 @@ async def _ensure_runner_session_initialized(
 
             resp = await runner_client.post(
                 "/v1/sessions",
-                json=await with_session_instructions(
-                    build_runner_session_init_payload(
+                json=await with_execution_source(
+                    await with_session_instructions(
+                        build_runner_session_init_payload(
+                            conv,
+                            server_version=VERSION,
+                            suppress_recovery_turn=suppress_recovery_turn,
+                        ),
                         conv,
-                        server_version=VERSION,
-                        suppress_recovery_turn=suppress_recovery_turn,
                     ),
                     conv,
                 ),

@@ -309,6 +309,7 @@ from omnigent.server.session_orchestration import (
     require_named_source_private,
     require_orchestration_source,
 )
+from omnigent.server.session_provenance import with_execution_source
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -2172,11 +2173,14 @@ def register_core_routes(
                             # ``initial_items`` are already persisted and forwarded by
                             # now, so suppress the runner's recovery turn or they run
                             # twice.
-                            init_body = await with_session_instructions(
-                                build_runner_session_init_payload(
+                            init_body = await with_execution_source(
+                                await with_session_instructions(
+                                    build_runner_session_init_payload(
+                                        conv,
+                                        server_version=VERSION,
+                                        suppress_recovery_turn=True,
+                                    ),
                                     conv,
-                                    server_version=VERSION,
-                                    suppress_recovery_turn=True,
                                 ),
                                 conv,
                             )
@@ -4929,14 +4933,17 @@ def register_core_routes(
                     try:
                         runner_init_resp = await _runner_client.post(
                             "/v1/sessions",
-                            json=await with_session_instructions(
-                                build_runner_session_init_payload(
-                                    conv,
-                                    server_version=VERSION,
-                                    suppress_recovery_turn=(
-                                        suppress_recovery_turn
-                                        or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                            json=await with_execution_source(
+                                await with_session_instructions(
+                                    build_runner_session_init_payload(
+                                        conv,
+                                        server_version=VERSION,
+                                        suppress_recovery_turn=(
+                                            suppress_recovery_turn
+                                            or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                                        ),
                                     ),
+                                    conv,
                                 ),
                                 conv,
                             ),
