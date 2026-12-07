@@ -681,3 +681,33 @@ def test_removal_a_terminal_blocks_leaves_entries_and_logs_no_name(
     assert staged.exists()
     assert "secret-name" not in caplog.text
     assert "left" in caplog.text
+
+
+def test_a_staging_dir_the_terminal_made_read_only_refuses_rather_than_raising(
+    anchor: Path,
+) -> None:
+    # A sandboxed terminal can chmod its own staging dir; 0500 still passes the mode check.
+    (anchor / STAGING_DIRNAME).mkdir(mode=0o700)
+    (anchor / STAGING_DIRNAME).chmod(0o500)
+    try:
+        with pytest.raises(StagingRefused) as refused:
+            _staging().stage(_area(anchor), "a.png", b"x")
+    finally:
+        (anchor / STAGING_DIRNAME).chmod(0o700)
+
+    assert refused.value.code == "failed"
+
+
+def test_a_full_disk_while_making_a_level_refuses(
+    anchor: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    def full(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "mkdir", full)
+    with pytest.raises(StagingRefused) as refused:
+        _staging().stage(_area(anchor), "a.png", b"x")
+
+    assert refused.value.code == "failed"

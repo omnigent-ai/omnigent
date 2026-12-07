@@ -291,3 +291,82 @@ async def test_the_sweep_keeps_live_terminals_and_removes_the_rest(
 
     assert staged.read_bytes() == b"png"
     assert not dead.parent.exists()
+
+
+# Windows has none of these; a module that reads one at import breaks every runner there.
+_POSIX_ONLY = ("O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC", "O_NONBLOCK", "geteuid", "fchmod")
+
+_WINDOWS_RUNNER = """
+import asyncio, os, sys, tempfile
+from pathlib import Path
+for name in {posix_only!r}:
+    if hasattr(os, name):
+        delattr(os, name)
+
+import httpx
+import omnigent.runner._entry  # noqa: F401 - the runner's startup imports
+from omnigent.runner.app import create_runner_app
+from omnigent.terminals import TerminalRegistry
+from omnigent.terminals.file_staging import run_terminal_file_sweeper, staging_supported
+from tests.runner.helpers import NullServerClient, make_test_terminal_instance
+
+assert not staging_supported()
+work = Path(tempfile.mkdtemp())
+registry = TerminalRegistry()
+instance = make_test_terminal_instance("bash", "s1", work)
+registry._by_conversation["conv_abc"] = {{("bash", "s1"): instance}}
+
+async def main():
+    # The task runner start launches returns at once instead of failing.
+    await asyncio.wait_for(run_terminal_file_sweeper(registry, data_dir=work), 5)
+    app = create_runner_app(terminal_registry=registry, server_client=NullServerClient())
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        path = "/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/files"
+        probe = await client.get(path)
+        sent = await client.post(
+            path,
+            content=b"png",
+            headers={{"Content-Type": "application/octet-stream", "X-Omnigent-Filename": "a.png"}},
+        )
+    instance._remove_staged_files()
+    print(probe.status_code, probe.json()["error"]["code"], sent.status_code)
+
+asyncio.run(main())
+"""
+
+
+def test_a_runner_without_posix_file_primitives_starts_and_says_files_are_unavailable(
+    tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, "-c", _WINDOWS_RUNNER.format(posix_only=_POSIX_ONLY)],
+        cwd=repo,
+        env={**os.environ, "OMNIGENT_DATA_DIR": str(tmp_path), "PYTHONPATH": str(repo)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.split()[-3:] == ["409", "unsupported_platform", "409"]
+
+
+def test_a_failing_staging_cleanup_still_lets_the_close_remove_the_private_dir(
+    tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance = make_test_terminal_instance("bash", "s9", tmp_path)
+    instance.private_dir.mkdir()
+
+    def broken() -> None:
+        raise RuntimeError("staging unavailable")
+
+    monkeypatch.setattr(file_staging, "terminal_file_staging", broken)
+    instance._close_resources()
+
+    assert not instance.private_dir.exists()

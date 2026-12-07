@@ -45,8 +45,20 @@ SWEEP_INTERVAL_S = 60 * 60
 # Below the staging dir: terminal key, drop dir, file. Nothing deeper is ever written.
 _LAYOUT_DEPTH = 3
 _KEY = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
-_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+# POSIX-only flags, absent on Windows; staging refuses there before any of them is used.
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_DIRECTORY_FLAGS = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+
+
+def staging_supported() -> bool:
+    """Whether this host can stage files: POSIX, with the no-follow primitives staging needs."""
+    return sys.platform != "win32" and all(
+        hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "geteuid")
+    )
 
 
 def _checkpoint(step: str) -> None:
@@ -106,7 +118,7 @@ def staging_area_for(
     :raises StagingRefused: ``unsupported_platform`` on Windows, ``sandbox_unsupported``
         when a sandboxed terminal has no suitable write root, or ``failed`` for a bad key.
     """
-    if sys.platform == "win32":
+    if not staging_supported():
         raise StagingRefused("unsupported_platform")
     if not _valid_key(key):
         raise StagingRefused("failed")
@@ -146,7 +158,6 @@ class TerminalFileStaging:
         self._max_file_bytes = max_file_bytes
         self._clock = clock
         self._lock = threading.Lock()
-        self._areas: dict[str, StagingArea] = {}
         # Bytes this runner staged per terminal. The runner-wide quota counts these, never what
         # a sandboxed terminal wrote into its own staging, so one terminal can't starve the rest.
         self._staged: dict[StagingArea, int] = {}
@@ -160,7 +171,7 @@ class TerminalFileStaging:
         :returns: The staged file's absolute path, which names the written file.
         :raises StagingRefused: See the class's codes; nothing is left behind.
         """
-        if sys.platform == "win32":
+        if not staging_supported():
             raise StagingRefused("unsupported_platform")
         name = staged_file_name(display_name)
         if name is None:
@@ -168,7 +179,6 @@ class TerminalFileStaging:
         if len(content) > self._max_file_bytes:
             raise StagingRefused("too_large")
         with self._lock:
-            self._areas[area.key] = area
             if self._staged_bytes(area) + len(content) > self._terminal_quota:
                 raise StagingRefused("terminal_quota")
             if sum(self._staged.values()) + len(content) > self._runner_quota:
@@ -179,9 +189,9 @@ class TerminalFileStaging:
 
     def remove(self, area: StagingArea) -> None:
         """Remove everything staged for *area*'s terminal, never following a link."""
+        if not staging_supported():
+            return
         with self._lock:
-            if self._areas.get(area.key) == area:
-                del self._areas[area.key]
             self._staged.pop(area, None)
             _remove_area(area)
 
@@ -199,6 +209,8 @@ class TerminalFileStaging:
         :param is_live_elsewhere: Whether a key belongs to a terminal another runner
             sharing this data dir still runs; that runner removes its own staging.
         """
+        if not staging_supported():
+            return
         cutoff = self._clock() - STALE_AFTER_S
         with self._lock:
             for key in _listed_keys(data_dir):
@@ -211,7 +223,6 @@ class TerminalFileStaging:
                 if _staged_before(area, cutoff):
                     _remove_area(area)
                     self._staged.pop(area, None)
-            self._areas = {key: area for key, area in self._areas.items() if live.get(key) == area}
             live_areas = set(live.values())
             self._staged = {
                 area: size for area, size in self._staged.items() if area in live_areas
@@ -260,7 +271,9 @@ async def run_terminal_file_sweeper(
     data_dir: Path,
     interval_s: float = SWEEP_INTERVAL_S,
 ) -> None:
-    """Sweep at once, then every *interval_s*, until cancelled."""
+    """Sweep at once, then every *interval_s*, until cancelled; no-op where unsupported."""
+    if not staging_supported():
+        return
     staging = terminal_file_staging()
     while True:
         try:
@@ -304,8 +317,13 @@ def _open_anchor(anchor: Path) -> int:
 def _open_level(parent_fd: int, name: str, *, create: bool) -> int:
     """Open (creating if asked) one private directory below *parent_fd*, never via a link."""
     if create:
-        with contextlib.suppress(FileExistsError):
+        try:
             os.mkdir(name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            # Read-only, full, or removed under us: a refusal, never a bare OSError.
+            raise StagingRefused("failed") from exc
     try:
         fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
     except OSError as exc:
