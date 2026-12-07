@@ -44,6 +44,7 @@ from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
 from omnigent.server.sharing_settings import (
     DefaultPublicSessions,
     default_public_policy,
+    resolve_default_public_sessions_path,
     write_default_public_sessions_override,
 )
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -64,6 +65,11 @@ pytestmark = pytest.mark.asyncio
 @pytest_asyncio.fixture
 async def manager(make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "settings"))
+    monkeypatch.setenv(
+        "OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "settings" / "admin-credentials")
+    )
+    # Parallel privacy cases must never write another test's or the developer's policy.
+    assert resolve_default_public_sessions_path().resolve().is_relative_to(tmp_path.resolve())
     write_default_public_sessions_override(DefaultPublicSessions.OFF)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     factory = app.state.factory
