@@ -16,6 +16,7 @@ from omnigent.entities import (
     NewConversationItem,
     PagedList,
 )
+from omnigent.entities.conversation import ErrorData
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
@@ -28,6 +29,7 @@ _logger = logging.getLogger(__name__)
 
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
+UNCONFIRMED_INPUT_RESPONSE_ID = "input_unconfirmed"
 TRANSFERRED_INPUT_RESPONSE_ID = "rollover_transferred"
 STARTUP_LABEL = "omnigent.startup"
 MAX_PENDING_INPUTS = 100
@@ -624,6 +626,26 @@ class ConversationStore(ABC):
         :returns: The inputs and the cursor for the next page, ``None`` at the end.
         """
         return [], None
+
+    def replace_native_admission_with_error(
+        self, conversation_id: str, item_id: str, error: ErrorData, *, expected_position: int
+    ) -> ConversationItem | None:
+        """Replace only a still-incomplete native input, preserving its request and author."""
+        raise NotImplementedError
+
+    def discard_native_admission(
+        self, conversation_id: str, item_id: str, *, expected_position: int
+    ) -> None:
+        """Remove a definitely refused admission or its concurrent error receipt."""
+        raise NotImplementedError
+
+    def count_unconfirmed_inputs_since(self, conversation_id: str, position: int) -> int:
+        """Count native delivery errors since a snapshot, capped at MAX_PENDING_INPUTS + 1."""
+        raise NotImplementedError
+
+    def has_incomplete_pending_input(self, conversation_id: str) -> bool:
+        """Whether an admitted input still awaits its transcript receipt."""
+        raise NotImplementedError
 
     def list_pending_inputs(self, conversation_id: str) -> list[ConversationItem]:
         """Return all startup inputs (at most ``MAX_PENDING_INPUTS``) in submission order."""

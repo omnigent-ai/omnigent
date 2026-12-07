@@ -4350,17 +4350,6 @@ def register_events_routes(
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
             return {"queued": True, "item_id": item_id}
-        native_admission = None
-        rollover = getattr(request.app.state, "factory_rollover", None)
-        if (
-            body.type == "message"
-            and _is_native_terminal_session(conv)
-            and not isinstance(request, StartupInputContext)
-            and startup is not None
-            and rollover is not None
-            and await rollover.needs_native_admission(conv)
-        ):
-            native_admission = (startup, request.headers)
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -4386,7 +4375,8 @@ def register_events_routes(
             # one; absent, the dispatch forwards as before.
             host_registry=getattr(request.app.state, "host_registry", None),
             startup_input=request if isinstance(request, StartupInputContext) else None,
-            native_admission=native_admission,
+            app_state=request.app.state,
+            input_headers=request.headers,
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)

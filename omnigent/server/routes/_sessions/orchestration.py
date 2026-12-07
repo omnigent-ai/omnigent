@@ -17,6 +17,7 @@ import secrets
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
@@ -7946,6 +7947,12 @@ def _build_native_terminal_message_event(
     return event
 
 
+@dataclass
+class _NativeForwardAttempt:
+    attempted: bool = False
+    refused: bool = False
+
+
 async def _forward_native_terminal_message(
     runner_client: httpx.AsyncClient,
     session_id: str,
@@ -7957,6 +7964,7 @@ async def _forward_native_terminal_message(
     input_delivery: Mapping[str, object] | None = None,
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
+    admission_attempt: _NativeForwardAttempt | None = None,
 ) -> None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -8045,6 +8053,8 @@ async def _forward_native_terminal_message(
 
         forward_options["headers"] = {CODEX_SHELL_AUTHORIZED_HEADER: "1"}
     try:
+        if admission_attempt is not None:
+            admission_attempt.attempted = True
         resp = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
             json=event,
@@ -8075,6 +8085,8 @@ async def _forward_native_terminal_message(
             detail=f"{display_name} terminal message delivery failed",
         ) from exc
     if resp.status_code >= 400:
+        if admission_attempt is not None and resp.status_code < 500:
+            admission_attempt.refused = True
         _logger.warning(
             "%s terminal message forward rejected for session=%s status=%s body=%s",
             display_name,
@@ -9545,6 +9557,8 @@ async def _dispatch_session_event_to_runner_impl(
     agent_revision: str | None = None,
     startup_input: StartupInputContext | None = None,
     native_admission: tuple[ManagedStartupInputs, Headers] | None = None,
+    app_state: Any | None = None,
+    input_headers: Headers | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -9640,6 +9654,15 @@ async def _dispatch_session_event_to_runner_impl(
         if side_result is not None:
             return side_result
     if body.type == "message" and _is_native_terminal_session(conv):
+        if native_admission is None and startup_input is None and app_state is not None:
+            rollover = getattr(app_state, "factory_rollover", None)
+            inputs = getattr(app_state, "session_inputs", None)
+            if (
+                rollover is not None
+                and inputs is not None
+                and await rollover.needs_native_admission(conv)
+            ):
+                native_admission = (inputs, input_headers or Headers())
         native_harness = await asyncio.to_thread(_native_pane_harness, conv)
         # Validate before touching the runner. The ensure probe is only
         # for syntactically valid user messages; assistant/system-shaped
@@ -9736,6 +9759,14 @@ async def _dispatch_session_event_to_runner_impl(
             repeated_pending_id = pending_inputs.pending_id_for_stable_id(
                 session_id, web_stable_id
             )
+            if repeated_pending_id is not None and native_admission is not None:
+                existing = await asyncio.to_thread(
+                    conversation_store.get_item, session_id, web_stable_id
+                )
+                if existing is None or existing.status != "incomplete":
+                    # Another replica may have refused or settled the durable attempt.
+                    pending_inputs.resolve(session_id, repeated_pending_id)
+                    repeated_pending_id = None
             if repeated_pending_id is not None:
                 # A client retry of a send the runner already received (its
                 # response was lost in flight). Forwarding it again would run
@@ -9901,6 +9932,8 @@ async def _dispatch_session_event_to_runner_impl(
         # already-running pane.
         forwarded = False
         admitted: ConversationItem | None = None
+        admission_attempt = _NativeForwardAttempt() if native_admission is not None else None
+        forward_error: BaseException | None = None
         try:
             if native_admission is not None and queues_message:
                 admission_inputs, admission_headers = native_admission
@@ -9921,6 +9954,13 @@ async def _dispatch_session_event_to_runner_impl(
 
                     try:
                         await await_cleanup_task(admission)
+                    except (Exception, asyncio.CancelledError) as cleanup_error:  # noqa: BLE001
+                        # Preserve the outer cancellation after joining a failed admission.
+                        _logger.exception(
+                            "Native admission failed during cancellation: %s",
+                            cleanup_error,
+                            exc_info=True,
+                        )
                     finally:
                         if (
                             admission.done()
@@ -9959,6 +9999,7 @@ async def _dispatch_session_event_to_runner_impl(
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
                 native_shell_authorized=native_shell_authorized,
+                admission_attempt=admission_attempt,
             )
             forwarded = True
             if pending_id is not None:
@@ -9971,6 +10012,7 @@ async def _dispatch_session_event_to_runner_impl(
                 outcome="forward_accepted",
             )
         except BaseException as exc:
+            forward_error = exc
             log_input_event(
                 _logger,
                 "native_input_forward_finished",
@@ -9982,20 +10024,38 @@ async def _dispatch_session_event_to_runner_impl(
             raise
         finally:
             if not forwarded:
-                if (
-                    admitted is not None
-                    and not admitted.deduplicated
-                    and native_admission is not None
-                ):
-                    from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+                try:
+                    if (
+                        admitted is not None
+                        and not admitted.deduplicated
+                        and native_admission is not None
+                    ):
+                        from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 
-                    await await_cleanup_task(
-                        asyncio.create_task(
-                            native_admission[0].fail_native_admission(session_id, admitted.id)
+                        assert admitted.position is not None
+                        await await_cleanup_task(
+                            asyncio.create_task(
+                                native_admission[0].fail_native_admission(
+                                    session_id,
+                                    admitted.id,
+                                    expected_position=admitted.position,
+                                    definitely_not_sent=admission_attempt is not None
+                                    and (
+                                        not admission_attempt.attempted
+                                        or admission_attempt.refused
+                                    ),
+                                )
+                            )
                         )
+                except BaseException:
+                    if forward_error is None:
+                        raise
+                    _logger.warning(
+                        "Could not settle native admission after forward failure", exc_info=True
                     )
-                if pending_id is not None:
-                    pending_inputs.resolve(session_id, pending_id)
+                finally:
+                    if pending_id is not None:
+                        pending_inputs.resolve(session_id, pending_id)
         # Emit the routing chip AFTER forwarding the message to the
         # terminal so the live SSE stream delivers the user bubble
         # (echoed back by the CLI) before the chip.
@@ -12293,6 +12353,7 @@ async def _wake_parent_for_blocked_child(
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
     agent_store: AgentStore | None = None,
+    app_state: Any | None = None,
 ) -> bool:
     """
     Deliver a parent-wake notice when a sub-agent blocks on an approval.
@@ -12377,6 +12438,7 @@ async def _wake_parent_for_blocked_child(
             agent_revision=mcp_selection_revision(parent_agent.bundle_location, parent_conv.labels)
             if parent_agent is not None
             else None,
+            **({"app_state": app_state} if app_state is not None else {}),
         )
     except (httpx.HTTPError, OmnigentError):
         _logger.warning(
@@ -12393,6 +12455,7 @@ def configure_subagent_block_notifier(
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
     agent_store: AgentStore | None = None,
+    app_state: Any | None = None,
 ) -> Callable[[], None]:
     """
     Install the parent-wake notifier on the elicitation publish path.
@@ -12438,6 +12501,7 @@ def configure_subagent_block_notifier(
             conversation_store=conversation_store,
             runner_router=runner_router,
             agent_store=agent_store,
+            app_state=app_state,
         )
 
     notifier = SubagentBlockNotifier(

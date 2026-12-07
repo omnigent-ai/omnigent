@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 from omnigent.entities import Conversation, Project
+from omnigent.entities.conversation import MessageData
 from omnigent.factory.instructions import fenced_data
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
@@ -198,6 +199,24 @@ class LeadRollover:
             ]
         except OmnigentError:
             return False
+
+    async def _answered_before_snapshot(self, conversation_id: str) -> bool:
+        """Native live status can lag both delivery and its unanswered transcript echo."""
+        store = self.factory.conversation_store
+        assert store is not None
+        if await asyncio.to_thread(store.has_incomplete_pending_input, conversation_id):
+            if self.inputs is not None:
+                await self.inputs.resume_receipt_watches(conversation_id)
+            return False
+        newest = await asyncio.to_thread(
+            store.list_items, conversation_id, type="message", order="desc", limit=1
+        )
+        return not any(
+            item.response_id != TRANSFERRED_INPUT_RESPONSE_ID
+            and isinstance(item.data, MessageData)
+            and item.data.role == "user"
+            for item in newest.data
+        )
 
     def register_delivery(self) -> None:
         """Install the handoff check without scheduling work or reading storage."""
@@ -405,6 +424,8 @@ class LeadRollover:
             "at": now_epoch(),
             "token": uuid.uuid4().hex,
         }
+        if not await self._answered_before_snapshot(old.id):
+            return False
         claim = json.dumps(state)
         if not await asyncio.to_thread(
             store.replace_label_if, old.id, RESERVATION, expected=previous_claim, value=claim
@@ -471,6 +492,10 @@ class LeadRollover:
             except asyncio.CancelledError:
                 try:
                     await await_cleanup_task(creation)
+                except BaseException:
+                    logging.getLogger(__name__).warning(
+                        "Rollover creation failed during cancellation", exc_info=True
+                    )
                 finally:
                     if (
                         creation.done()
@@ -525,7 +550,7 @@ class LeadRollover:
                 if not ready.joined:
                     await self.app.state.role_sessions.discard(ready.session_id)
                 return True
-            if not _idle(current_old):
+            if not _idle(current_old) or not await self._answered_before_snapshot(old.id):
                 if not ready.joined:
                     await self.app.state.role_sessions.discard(ready.session_id)
                 return False
@@ -755,9 +780,16 @@ class LeadRollover:
             for item in await asyncio.to_thread(store.list_pending_inputs, old.id)
             if item.status == "failed"
         ]
-        if failed and not await deliver(
+        unconfirmed = await asyncio.to_thread(
+            store.count_unconfirmed_inputs_since, old.id, state["position"]
+        )
+        failed_count = len(failed) + min(unconfirmed, MAX_PENDING_INPUTS)
+        count_text = (
+            f"more than {failed_count}" if unconfirmed > MAX_PENDING_INPUTS else str(failed_count)
+        )
+        if failed_count and not await deliver(
             "undelivered",
-            f"The previous Lead has {len(failed)} failed or unconfirmed inputs. "
+            f"The previous Lead has {count_text} failed or unconfirmed inputs. "
             f"Inspect archived session {old.id} and verify whether they ran "
             "before repeating them.",
         ):

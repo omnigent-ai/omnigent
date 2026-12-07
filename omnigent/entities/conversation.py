@@ -352,6 +352,7 @@ class StartupInputOptions(BaseModel):
     model_override: str | None = None
     tools: list[dict[str, Any]] | None = None
     background_titles_enabled: bool = False
+    native_admission: bool = Field(default=False, exclude_if=lambda value: not value)
     scheduled_run: ScheduledRunLogContext | None = None
     #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
     automatic: str | None = None
@@ -561,6 +562,10 @@ class ErrorData(BaseModel):
     level: Literal["error", "info"] | None = None
     title: str | None = None
     cause: str | None = None
+    # Retain uncertain native input for inspection without making it executable.
+    original_input: MessageData | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     remediation: str | None = None
 
     @field_validator("code", "message")
@@ -1037,6 +1042,8 @@ class ConversationItem(BaseModel):
     # when an idempotent append found this item already persisted under its
     # ``stable_id``, so the caller can skip a duplicate's side effects.
     deduplicated: bool = Field(default=False, exclude=True)
+    # Store metadata used to distinguish attempts reusing a native input ID.
+    position: int | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def check_type_matches_data(self) -> ConversationItem:

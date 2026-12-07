@@ -9065,6 +9065,7 @@ async def _dispatch_skill_slash_command_to_runner(
     response_id = f"turn_{uuid.uuid4().hex}"
     meta_content = [{"type": "input_text", "text": meta_text}]
     visible_item = NewConversationItem(
+        admit_input=True,
         type=_SLASH_COMMAND_TYPE,
         response_id=response_id,
         data=SlashCommandData(

@@ -3015,6 +3015,7 @@ async def _send_prompt(
             created_by=task.user_id or RESERVED_USER_LOCAL,
             runner_router=deps.runner_router,
             agent_revision=agent_revision,
+            **({"app_state": deps.app_state} if deps.app_state is not None else {}),
         )
         if result.accepted:
             log_prompt_sent(conv.id, dispatch_id=dispatch_id)

@@ -99,6 +99,7 @@ from omnigent.entities import (
     SlashCommandData,
     parse_item_data,
 )
+from omnigent.entities.conversation import ErrorData
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
@@ -141,6 +142,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     STARTUP_LABEL,
     TRANSFERRED_INPUT_RESPONSE_ID,
+    UNCONFIRMED_INPUT_RESPONSE_ID,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -944,6 +946,7 @@ def _to_item(row: SqlConversationItem, data_json: str) -> ConversationItem:
         created_at=row.created_at,
         data=parse_item_data(item_type, json.loads(data_json)),
         created_by=row.created_by,
+        position=row.position,
     )
 
 
@@ -3199,6 +3202,195 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_host_conversations") as session:
             return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
 
+    def replace_native_admission_with_error(
+        self, conversation_id: str, item_id: str, error: ErrorData, *, expected_position: int
+    ) -> ConversationItem | None:
+        if error.code != "input_unconfirmed":
+            raise ValueError("Native admission receipts require input_unconfirmed")
+        workspace_id = current_workspace_id()
+        with self._conv_session("prepare_native_input_error") as read:
+            row = read.scalar(
+                select(SqlConversationItem)
+                .where(
+                    SqlConversationItem.workspace_id == workspace_id,
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.id == item_id,
+                    SqlConversationItem.position == expected_position,
+                    SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                    SqlConversationItem.status == encode_item_status("incomplete"),
+                )
+                .limit(1)
+            )
+            if row is None:
+                return None
+            created_at, position, raw_data, author = (
+                row.created_at,
+                row.position,
+                row.data,
+                row.created_by,
+            )
+        # Encoding hooks may make remote calls; prepare before taking the write lock.
+        [decoded] = self._decode_item_data_batch([raw_data])
+        original = MessageData.model_validate_json(decoded)
+        if not original.startup_options or not original.startup_options.native_admission:
+            return None
+        text = "\n".join(
+            str(block.get("text", "")) for block in original.content if "text" in block
+        )
+        retained = error.model_copy(
+            update={
+                "original_input": original,
+                "cause": "Original request: " + text[:2000]
+                if text
+                else "The original request includes attachments.",
+            }
+        )
+        item = NewConversationItem(
+            type="error",
+            response_id=UNCONFIRMED_INPUT_RESPONSE_ID,
+            stable_id=item_id,
+            data=retained,
+            status="failed",
+            created_by=author,
+        )
+        encoded = self._encode_item_data(
+            strip_nul_bytes(json.dumps(retained.model_dump(exclude_none=True)))
+        )
+        values: dict[str, object] = {
+            "workspace_id": workspace_id,
+            "conversation_id": conversation_id,
+            "id": item_id,
+            "created_at": created_at,
+            "position": position,
+            "response_id": UNCONFIRMED_INPUT_RESPONSE_ID,
+            "type": encode_item_type("error"),
+            "status": encode_item_status("failed"),
+            "data": encoded,
+            "created_by": author,
+        }
+        search = self._item_search_text(item)
+        if search is not None:
+            values["search_text"] = search
+        stamp = now_epoch()
+
+        def write(session: Session) -> ConversationItem | None:
+            self._lock_conversation(session, conversation_id)
+            current = session.execute(
+                select(
+                    SqlConversationItem.created_at,
+                    SqlConversationItem.position,
+                    SqlConversationItem.data,
+                )
+                .where(
+                    SqlConversationItem.workspace_id == workspace_id,
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.id == item_id,
+                    SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                    SqlConversationItem.status == encode_item_status("incomplete"),
+                )
+                .limit(1)
+            ).one_or_none()
+            if current is None or tuple(current) != (created_at, position, raw_data):
+                return None
+            cancelled = session.scalar(
+                select(literal(1))
+                .where(
+                    SqlConversationLabel.workspace_id == workspace_id,
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key == STARTUP_LABEL,
+                    SqlConversationLabel.value == "cancelled",
+                )
+                .limit(1)
+            )
+            session.execute(
+                delete(SqlConversationItem).where(
+                    SqlConversationItem.workspace_id == workspace_id,
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.id == item_id,
+                    SqlConversationItem.created_at == created_at,
+                )
+            )
+            if cancelled:
+                return None
+            session.execute(insert(SqlConversationItem), [values])
+            if search:
+                insert_fts_bulk(session, [(item_id, conversation_id, search)])
+            self._fold_latest_activity_error(session, conversation_id, [(position, item)], stamp)
+            return ConversationItem(
+                id=item_id,
+                type="error",
+                response_id=UNCONFIRMED_INPUT_RESPONSE_ID,
+                created_at=created_at,
+                status="failed",
+                data=retained,
+                created_by=author,
+                position=position,
+            )
+
+        return run_write_transaction(
+            self._conv_session_immediate, "replace_native_input_with_error", write
+        )
+
+    def discard_native_admission(
+        self, conversation_id: str, item_id: str, *, expected_position: int
+    ) -> None:
+        def write(session: Session) -> None:
+            self._lock_conversation(session, conversation_id)
+            session.execute(
+                delete(SqlConversationItem).where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.id == item_id,
+                    SqlConversationItem.position == expected_position,
+                    (
+                        (SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID)
+                        & (SqlConversationItem.status == encode_item_status("incomplete"))
+                    )
+                    | (
+                        (SqlConversationItem.response_id == UNCONFIRMED_INPUT_RESPONSE_ID)
+                        & (SqlConversationItem.type == encode_item_type("error"))
+                    ),
+                )
+            )
+
+        run_write_transaction(self._conv_session_immediate, "discard_native_admission", write)
+
+    def count_unconfirmed_inputs_since(self, conversation_id: str, position: int) -> int:
+        with self._conv_session("count_unconfirmed_inputs_since") as session:
+            return len(
+                list(
+                    session.scalars(
+                        select(SqlConversationItem.position)
+                        .where(
+                            SqlConversationItem.workspace_id == current_workspace_id(),
+                            SqlConversationItem.conversation_id == conversation_id,
+                            SqlConversationItem.response_id == UNCONFIRMED_INPUT_RESPONSE_ID,
+                            SqlConversationItem.type == encode_item_type("error"),
+                            SqlConversationItem.position >= position,
+                        )
+                        .order_by(SqlConversationItem.position)
+                        .limit(MAX_PENDING_INPUTS + 1)
+                    )
+                )
+            )
+
+    def has_incomplete_pending_input(self, conversation_id: str) -> bool:
+        # The existing response-id index bounds the check to the capped pending queue.
+        with self._conv_session("has_incomplete_pending_input") as session:
+            return (
+                session.scalar(
+                    select(literal(1))
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == conversation_id,
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        SqlConversationItem.status == encode_item_status("incomplete"),
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+
     def list_pending_inputs_page(
         self,
         conversation_id: str,
@@ -4234,6 +4426,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         created_at=cast(int, values["created_at"]),
                         data=item.data,
                         created_by=item.created_by,
+                        position=position,
                     )
                 )
                 if item.stable_id is not None:
