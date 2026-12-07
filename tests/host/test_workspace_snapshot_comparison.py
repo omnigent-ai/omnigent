@@ -211,7 +211,44 @@ async def test_a_snapshot_whose_objects_went_missing_falls_back_to_committed_cha
 
     response = await _changes(root)
 
+    # Committed changes alone, so the page must read it as pending, never as clean.
     assert not response.base.snapshot.commit and list(response.files) == []
+    assert response.base.snapshot.captured_at_unix == 0 and response.base.snapshot.capturing
+    recaptured = await _captured(root)
+    assert recaptured.base.snapshot.commit and recaptured.base.snapshot.captured_at_unix > 0
+    assert [file.path for file in recaptured.files] == ["new.txt"]
+
+
+async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_its_changes(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Visiting more checkouts than the host keeps stores for, then coming back."""
+    monkeypatch.setattr(snapshot_store, "MAX_STORES", 1)
+    first = _repository(tmp_path / "first")
+    (first / "new.txt").write_text("new\n")
+    other = _repository(tmp_path / "other")
+    (other / "a.txt").write_text("edited\n")
+    assert (await _captured(first)).base.snapshot.commit
+    await _captured(other)  # its store takes the only place, so the first checkout's goes
+
+    returning = await _changes(first)
+    listed = await list_branch_commits(first, _commits_request())
+
+    for snapshot in (returning.base.snapshot, listed.working_copy):
+        assert not snapshot.commit and snapshot.captured_at_unix == 0 and snapshot.capturing
+    assert list(returning.files) == []
+    recaptured = await _captured(first)
+    assert recaptured.base.snapshot.commit and recaptured.base.snapshot.captured_at_unix > 0
+    assert [file.path for file in recaptured.files] == ["new.txt"]
+
+
+async def test_a_clean_capture_reads_as_finished(snapshots_on: None, tmp_path: Path) -> None:
+    root = _repository(tmp_path / "repo")
+
+    response = await _captured(root)
+
+    assert not response.base.snapshot.commit and response.base.snapshot.captured_at_unix > 0
+    assert list(response.files) == []
 
 
 async def test_with_the_flag_off_the_working_copy_is_listed_as_before(

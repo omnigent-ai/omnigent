@@ -222,6 +222,33 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
     }
   });
 
+  it("replaces a socket that is still connecting when the modal host resolves", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    const { resolveModalHost, setSessionHost } = await import("./sessionHost");
+    const { sessionUpdatesSocket: socket } = await import("./sessionUpdatesSocket");
+    try {
+      socket.start();
+      const first = latestWs();
+      socket.setWatched(["sess_open"]);
+
+      setSessionHost("sess_oss", "host_oss");
+      resolveModalHost(["host_oss"]);
+      socket.refreshRouting();
+      const second = latestWs();
+      expect(second).not.toBe(first);
+      expect(first.closeCount).toBe(1);
+      first.open();
+      expect(first.sent).toEqual([]);
+      second.open();
+      expect(second.sent.at(-1)).toEqual({ type: "watch", session_ids: ["sess_open"] });
+      expect(second.closeCount).toBe(0);
+    } finally {
+      socket.stop();
+      vi.resetModules();
+    }
+  });
+
   it("routes by the per-client key when no modal host was picked", async () => {
     vi.resetModules();
     vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");

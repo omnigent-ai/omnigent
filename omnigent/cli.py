@@ -12644,9 +12644,10 @@ def config_grp() -> None:
 
     \b
     Subcommands:
-      list   Show the effective defaults + configured credentials (by harness).
-      set    Set one or more defaults (KEY=VALUE).
-      unset  Remove one or more defaults.
+      list    Show the effective defaults + configured credentials (by harness).
+      server  Print the configured server, else the local one already running.
+      set     Set one or more defaults (KEY=VALUE).
+      unset   Remove one or more defaults.
     """
 
 
@@ -12668,6 +12669,34 @@ def config_list() -> None:
     _print_config_defaults()
     click.echo()
     _print_credentials_by_harness()
+
+
+@config_grp.command("server")
+@click.option("--json", "json_output", is_flag=True, help="Emit JSON.")
+def config_server(json_output: bool) -> None:
+    """Print the configured server, else the local one already running.
+
+    The configured ``server`` default is what remote commands such as
+    ``import`` contact, so a wrapper that routes the CLI to a server through
+    its config can read the result instead of repeating its rules. A
+    ``server`` of ``local`` counts as no remote server.
+
+    :param json_output: Emit ``{"api_base": ..., "org_id": ...}`` instead of a URL.
+    :returns: None.
+    :raises click.ClickException: When no server is configured or running.
+    """
+    configured = _load_effective_config().get("server")
+    if not isinstance(configured, str) or _is_local_server_request(configured):
+        configured = None
+    resolved = _resolve_attach_server_url(None, configured)
+    if resolved is None:
+        raise click.ClickException("No Omnigent server is configured or running locally.")
+    if json_output:
+        click.echo(json.dumps({"api_base": resolved.api_base, "org_id": resolved.org_id}))
+    elif resolved.org_id is not None:
+        click.echo(f"{resolved.api_base}?o={resolved.org_id}")
+    else:
+        click.echo(resolved.api_base)
 
 
 @config_grp.command("set")
@@ -14112,10 +14141,12 @@ def _resolve_server_url(server: str) -> ServerUrl:
     canonical = _workspace_api_server_url(candidate)
     if canonical == _probe_root(candidate) and not _databricks_root_is_usable(candidate):
         return _resolved(expanded)  # the canonical host is no better; keep what the user typed
+    # On stderr, like the expansion's notices, so machine-readable stdout stays parseable.
     click.echo(
         f"Note: {display_server_url(normalized)} did not answer as a workspace; "
         f"using its canonical host "
-        f"{display_server_url(f'{canonical}?o={org_id}' if org_id else canonical)}."
+        f"{display_server_url(f'{canonical}?o={org_id}' if org_id else canonical)}.",
+        err=True,
     )
     return _resolved(canonical)
 

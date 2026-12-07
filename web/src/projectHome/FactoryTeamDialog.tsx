@@ -2,7 +2,7 @@
 // project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
-import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { useId, useState, type FormEvent, type ReactNode, type Ref } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PlusIcon, UserIcon, UsersIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -135,17 +135,23 @@ export function FactoryTeamButton({
   projectName,
   access,
   betaAvailable = false,
+  buttonRef,
+  initialSelection,
+  onClosed,
 }: {
   projectId: string;
   projectName: string;
   access: TeamAccess;
   /** Whether the project's beta features, such as role KPIs, are available. */
   betaAvailable?: boolean;
+  buttonRef?: Ref<HTMLButtonElement>;
+  initialSelection?: string;
+  onClosed?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+      <Button ref={buttonRef} size="sm" variant="outline" onClick={() => setOpen(true)}>
         <UsersIcon /> Team
       </Button>
       {open && (
@@ -154,7 +160,11 @@ export function FactoryTeamButton({
           projectName={projectName}
           access={access}
           betaAvailable={betaAvailable}
-          onClose={() => setOpen(false)}
+          initialSelection={initialSelection}
+          onClose={() => {
+            setOpen(false);
+            onClosed?.();
+          }}
         />
       )}
     </>
@@ -167,6 +177,7 @@ export function FactoryTeamDialog({
   access,
   betaAvailable = false,
   onClose,
+  initialSelection,
 }: {
   projectId: string;
   projectName: string;
@@ -174,13 +185,14 @@ export function FactoryTeamDialog({
   /** Role KPIs are a beta feature: without it the dialog never asks for them. */
   betaAvailable?: boolean;
   onClose: () => void;
+  initialSelection?: string;
 }) {
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
   });
   // The new-member form or an identity's id; Routing opens over it without closing it.
-  const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
+  const [selected, setSelected] = useState<string>(initialSelection ?? LEAD_IDENTITY_ID);
   const [routingOpen, setRoutingOpen] = useState(false);
   const select = (id: string) => {
     setSelected(id);
