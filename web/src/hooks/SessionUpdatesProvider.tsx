@@ -452,21 +452,9 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     pushWatched();
   }, [pushWatched, activeId, sidebarIds]);
 
-  // Start the updates socket as soon as identity is known, without waiting for
-  // the session list: the open session and its sub-agents are watched from the
-  // route alone, and a slow or failing list must not hold back their pushes.
-  //
-  // The list still picks the fallback slice key (the modal host over all seen
-  // sessions), which `?omnigent_slice_key=` on the socket carries. The socket
-  // opens with the unlatched fallback key; once the first SUCCESSFUL own list
-  // freezes the modal host, `refreshRouting()` moves the socket onto it if the
-  // key changed. An error settle is NOT latched: freezing a null key there
-  // would pin the page even after a retry loads real hosts. The queryFn seeds
-  // `_sessionHosts` from every row before it resolves, so a success means the
-  // map already reflects this user's hosts (an empty map is then a genuinely
-  // zero-session user -> null fallback). The session list itself is NOT gated
-  // on the modal (it populates the map the modal reads; gating it would
-  // deadlock).
+  // Start on identity alone so a slow or failing list cannot delay pushes. The
+  // first successful own list latches the modal host; routing refreshes only if
+  // its key changes. An error settle must not latch (it would pin a null key).
   useEffect(() => {
     if (!identityReady) return;
     let cacheUnsub: (() => void) | null = null;

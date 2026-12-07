@@ -1,40 +1,122 @@
 // What a PR link in a session's chat adds as a PR reference: its menu (with ⌘K while focused)
-// around the link, and its hover card's one action. The same commands back both.
+// around the link, a plain click that opens it where the user chose, and its hover card's one
+// action, which offers the other place. The same commands back all three.
 
 import { ChevronRightIcon } from "lucide-react";
-import { type ReactElement, useMemo } from "react";
+import { type MouseEvent, type ReactElement, useMemo } from "react";
 
 import { Button } from "@/components/ui/button";
 import type { CodeHostPullRequest } from "@/lib/codeHosts";
+import { followLinkWithPopupFallback, parseHttpUrl } from "@/lib/openLinkInApp";
+import {
+  ALTERNATE_PULL_REQUEST_OPEN_DESTINATION,
+  PULL_REQUEST_OPEN_DESTINATIONS,
+  type PullRequestOpenDestination,
+  type PullRequestOpenIntent,
+  pullRequestOpenIntentPreference,
+  resolvePullRequestOpenDestination,
+  usePullRequestOpenPolicy,
+} from "@/lib/pullRequestOpenDestination";
 import type { PullRequestReferenceLinkBehavior } from "@/shell/pullRequestReferences/PullRequestReferenceLink";
 
 import { PULL_REQUEST_COMMAND_ICONS } from "../pullRequestCommands/icons";
-import { type PullRequestCommand, pullRequestCommands } from "../pullRequestCommands/model";
+import {
+  type PullRequestCommand,
+  type PullRequestCommandId,
+  pullRequestCommands,
+} from "../pullRequestCommands/model";
 import { runPullRequestCommand } from "../pullRequestCommands/runPullRequestCommand";
 import { ChatPullRequestLinkMenu } from "./ChatPullRequestLinkMenu";
 import { openChatPullRequestInSidebar, useShowsPullRequestTabsFor } from "./linkRequests";
 import { chatPullRequestTarget } from "./model";
 
+type LinkClick = Pick<
+  MouseEvent,
+  "defaultPrevented" | "button" | "shiftKey" | "altKey" | "metaKey" | "ctrlKey" | "preventDefault"
+>;
+
+/** The command that opens a pull request at each destination, the same one its menu and ⌘K run. */
+const DESTINATION_COMMANDS: Record<PullRequestOpenDestination, PullRequestCommandId> = {
+  omnigent: "open-in-workspace",
+  github: "open-on-provider",
+};
+
+/** Where a chat's PR link opens: the command a plain click runs, and the one its card offers. */
+export interface ChatPullRequestOpening {
+  destination: PullRequestOpenDestination;
+  click: PullRequestCommand;
+  /** The other destination, where it can open; null keeps the card without an action. */
+  card: PullRequestCommand | null;
+}
+
 /**
- * What a PR link's hover card offers, from the commands its menu has: Open in sidebar where the
- * chat shows PR tabs, else Open on its host, so a card is never without a way on. Null where
- * neither applies.
+ * Where a chat's PR link opens, from the user's choice, Automatic's policy and what this chat can
+ * show: Omnigent where its sidebar shows PR tabs. Null for a link that isn't a PR's.
  */
-export function cardCommand(
+export function chatPullRequestOpening(
   pullRequest: CodeHostPullRequest,
-  workspaceTab: boolean,
-): PullRequestCommand | null {
+  {
+    workspaceTab,
+    intent,
+    automatic,
+    linkHref,
+  }: {
+    workspaceTab: boolean;
+    intent: PullRequestOpenIntent;
+    automatic: PullRequestOpenDestination;
+    /** The page the link names, such as the PR's Files tab, which opening it on its host keeps. */
+    linkHref?: string;
+  },
+): ChatPullRequestOpening | null {
   const target = chatPullRequestTarget(pullRequest.url, pullRequest);
   if (!target) return null;
-  const commands = pullRequestCommands(target, {
+  const commands = pullRequestCommands(linkHref ? { ...target, linkUrl: linkHref } : target, {
     openable: false,
     reviewSite: null,
     removal: "hidden",
     workspaceTab,
   });
-  const available = (id: PullRequestCommand["id"]) =>
-    commands.find((command) => command.id === id && command.availability.available) ?? null;
-  return available("open-in-workspace") ?? available("open-on-provider");
+  const at = (destination: PullRequestOpenDestination) =>
+    commands.find(
+      (command) =>
+        command.id === DESTINATION_COMMANDS[destination] && command.availability.available,
+    ) ?? null;
+  const available = new Set(
+    PULL_REQUEST_OPEN_DESTINATIONS.filter((destination) => at(destination)),
+  );
+  const destination = resolvePullRequestOpenDestination({ intent, automatic, available });
+  const click = at(destination);
+  if (!click) return null;
+  return {
+    destination,
+    click,
+    card: at(ALTERNATE_PULL_REQUEST_OPEN_DESTINATION[destination]),
+  };
+}
+
+/**
+ * Open a plain click's PR where `command` opens it. A command with a page of its own leaves the
+ * link's click alone when that page is the link's, else follows it; modified clicks keep theirs.
+ */
+export function openPullRequestOnPlainClick(
+  event: LinkClick,
+  command: PullRequestCommand,
+  {
+    linkHref,
+    conversationId,
+    openInWorkspace,
+  }: { linkHref: string; conversationId: string; openInWorkspace: () => void },
+): void {
+  if (event.defaultPrevented || event.button !== 0) return;
+  if (event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
+  if (command.href !== undefined) {
+    if (command.href !== parseHttpUrl(linkHref)?.href) {
+      followLinkWithPopupFallback(event, command.href, conversationId);
+    }
+    return;
+  }
+  event.preventDefault();
+  runPullRequestCommand(command, { conversationId, openInWorkspace });
 }
 
 /** The card's one action, on the right of its foot. */
@@ -77,18 +159,24 @@ function CardAction({
   );
 }
 
-/** The menu and card action a session's chat gives its PR links; a click keeps the link's own. */
-export type ChatPullRequestLinkBehavior = Pick<
-  PullRequestReferenceLinkBehavior,
-  "wrapTrigger" | "cardAction"
->;
+/** How a session's chat wraps, opens and offers its PR links, and what a click's link says. */
+export interface ChatPullRequestLinkBehavior extends PullRequestReferenceLinkBehavior {
+  /** What a plain click does, for the link's title; undefined where it opens the link itself. */
+  clickTitle: (pullRequest: CodeHostPullRequest) => string | undefined;
+}
 
-/** How a session's chat wraps and offers its PR links, each as the chat recognized it. */
+/** How a session's chat wraps, opens and offers its PR links, each as the chat recognized it. */
 export function useChatPullRequestLinkBehavior(sessionId: string): ChatPullRequestLinkBehavior {
   // Read here, so a card knows its action before it decides whether to show at all.
   const workspaceTab = useShowsPullRequestTabsFor(sessionId);
-  return useMemo(
-    () => ({
+  const intent = pullRequestOpenIntentPreference.use();
+  const automatic = usePullRequestOpenPolicy();
+  return useMemo(() => {
+    const opening = (pullRequest: CodeHostPullRequest, linkHref?: string) =>
+      chatPullRequestOpening(pullRequest, { workspaceTab, intent, automatic, linkHref });
+    const openInWorkspace = (pullRequest: CodeHostPullRequest) => () =>
+      void openChatPullRequestInSidebar(sessionId, pullRequest.url);
+    return {
       wrapTrigger: (pullRequest: CodeHostPullRequest, trigger: ReactElement) => (
         <ChatPullRequestLinkMenu
           sessionId={sessionId}
@@ -98,13 +186,26 @@ export function useChatPullRequestLinkBehavior(sessionId: string): ChatPullReque
           {trigger}
         </ChatPullRequestLinkMenu>
       ),
+      onClick: (pullRequest: CodeHostPullRequest, event: MouseEvent<HTMLAnchorElement>) => {
+        const linkHref = event.currentTarget.href;
+        const click = opening(pullRequest, linkHref)?.click;
+        if (!click) return;
+        openPullRequestOnPlainClick(event, click, {
+          linkHref,
+          conversationId: sessionId,
+          openInWorkspace: openInWorkspace(pullRequest),
+        });
+      },
       cardAction: (pullRequest: CodeHostPullRequest) => {
-        const command = cardCommand(pullRequest, workspaceTab);
+        const command = opening(pullRequest)?.card;
         return command ? (
           <CardAction sessionId={sessionId} pullRequest={pullRequest} command={command} />
         ) : null;
       },
-    }),
-    [sessionId, workspaceTab],
-  );
+      clickTitle: (pullRequest: CodeHostPullRequest) =>
+        opening(pullRequest)?.destination === "omnigent"
+          ? "Opens in the workspace sidebar"
+          : undefined,
+    };
+  }, [sessionId, workspaceTab, intent, automatic]);
 }

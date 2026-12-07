@@ -12,6 +12,7 @@ import { XIcon } from "lucide-react";
 
 import { PendingApprovalCard, useApprovalVerdicts } from "@/components/approvals/pendingApprovals";
 import { Button } from "@/components/ui/button";
+import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { OWNS_COMMAND_ENTER_ATTRIBUTE } from "@/hooks/useApproveHotkey";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import type { InboxItem } from "@/lib/inbox";
@@ -21,8 +22,9 @@ import { cn } from "@/lib/utils";
 const WIDTH = 480;
 // The space chooses where the popover opens, so it could place an answer under a click the viewer
 // meant for the space. A pointer press reaches a control only when the popover hasn't changed for
-// this long: no DOM change, resize, move or held press since it was armed.
-export const SPACE_PENDING_INPUT_ARM_DELAY_MS = 600;
+// this long: no DOM change, resize, move or held press since it was armed. The popover shows this
+// wait as "Ready in a moment". A rejected press restarts it, so a stream of clicks never answers.
+export const SPACE_PENDING_INPUT_ARM_DELAY_MS = 250;
 
 // What a press can activate inside the cards.
 const CONTROLS =
@@ -32,12 +34,20 @@ function controlOf(target: EventTarget | null): Element | null {
   return target instanceof Element ? target.closest(CONTROLS) : null;
 }
 
+// A press on a label's text is pressed on the label, but its click is passed on to the input
+// inside it, so that click counts for the label's press too.
+function pressesControl(control: Element, target: EventTarget | null): boolean {
+  if (controlOf(target) === control) return true;
+  return control instanceof HTMLLabelElement && target instanceof Node && control.contains(target);
+}
+
 // Menus and dialogs a card opens render outside the popover; a click there stays in it.
 const CARD_LAYERS =
   '[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"], [role="dialog"]';
 
 /** Host-owned approval UI for a space's pending session, beside the element the space named. */
 export function SpacePendingInputPopover({
+  spaceName,
   title,
   items,
   failed = false,
@@ -46,6 +56,8 @@ export function SpacePendingInputPopover({
   areaRef,
   onClose,
 }: {
+  /** The space that asked, named first so the viewer knows what needs them. */
+  spaceName: string;
   /** The session's name, as the sidebar shows it. */
   title: string;
   /** The session's waiting prompts. */
@@ -61,6 +73,8 @@ export function SpacePendingInputPopover({
   onClose: () => void;
 }) {
   const isMobile = useIsMobileViewport();
+  // On iOS the docked keyboard covers the sheet's bottom, so the sheet sits above it.
+  const keyboardInset = useIOSNativeKeyboardInset(isMobile);
   const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
   const frameRef = useRef<HTMLDivElement>(null);
   const cardsRef = useRef<HTMLDivElement>(null);
@@ -184,10 +198,8 @@ export function SpacePendingInputPopover({
     if (!press.quiet) event.preventDefault();
   };
   const onClick = (event: MouseEvent) => {
-    const press = pressRef.current;
-    pressRef.current = null;
     if (event.detail === 0) return;
-    if (press?.quiet && controlOf(event.target) === press.control) return;
+    if (pressRef.current?.quiet && pressesControl(pressRef.current.control, event.target)) return;
     event.preventDefault();
     event.stopPropagation();
   };
@@ -198,7 +210,7 @@ export function SpacePendingInputPopover({
       tabIndex={-1}
       // The shell's Cmd/Ctrl+Enter would answer the open chat's prompt while this is open.
       {...{ [OWNS_COMMAND_ENTER_ATTRIBUTE]: "" }}
-      aria-label={`Answer ${title}`}
+      aria-label={`${spaceName} needs you`}
       data-testid="space-pending-input-popover"
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -207,7 +219,13 @@ export function SpacePendingInputPopover({
       }}
       style={
         isMobile
-          ? undefined
+          ? keyboardInset > 0
+            ? {
+                bottom: keyboardInset,
+                // The keyboard covers the bottom, so the sheet's header must stay above it.
+                maxHeight: `calc(100vh - ${keyboardInset}px - env(safe-area-inset-top, 0px))`,
+              }
+            : undefined
           : {
               left: position.left,
               top: position.top,
@@ -223,13 +241,17 @@ export function SpacePendingInputPopover({
       )}
     >
       <div className="flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground">
-        <span className="min-w-0 flex-1 truncate">{title}</span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate font-medium text-foreground">{spaceName} needs you</span>
+          <span className="block truncate text-xs">{title}</span>
+        </span>
         <Button
           type="button"
           variant="ghost"
           size="icon-xs"
           aria-label="Close"
           title="Close"
+          className="mobile-touch-target"
           componentId="spaces.pending_input_popover.close"
           onClick={closeToSpace}
         >
@@ -243,8 +265,13 @@ export function SpacePendingInputPopover({
         onPointerDownCapture={onPointerDown}
         onPointerUpCapture={onPointerUp}
         onClickCapture={onClick}
-        className="flex flex-col gap-3 p-3"
+        className="group flex flex-col gap-3 p-3 not-data-[armed]:opacity-50"
       >
+        {items.length > 0 && (
+          <p className="text-sm text-muted-foreground group-data-[armed]:invisible">
+            Ready in a moment
+          </p>
+        )}
         {items.length === 0 ? (
           failed ? (
             <p role="alert" className="text-sm text-destructive">

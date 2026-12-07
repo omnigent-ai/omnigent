@@ -9,6 +9,11 @@ import {
   getSpaceSessionStatus,
   listSpaceComments,
 } from "@/spaces/api/spaceApi";
+import {
+  beginSpaceOpening,
+  resetSpaceRailRequests,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
 import type { SpaceFrameProps } from "@/spaces/host/SpaceFrame";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceView } from "./SpaceView";
@@ -74,7 +79,10 @@ beforeEach(() => {
   });
   vi.mocked(listSpaceComments).mockResolvedValue({ items: [], canComment: true });
 });
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  resetSpaceRailRequests();
+});
 
 describe("a space beside a session", () => {
   it("closes its comments from their panel and hands focus back to the Comments button", async () => {
@@ -579,7 +587,16 @@ describe("a space beside a session", () => {
     expect(screen.getByLabelText("Frame input")).not.toBe(input);
   });
 
-  it("explains a page written for a newer SDK", async () => {
+  it("releases an opening screen when the page can't load, so its notice shows", async () => {
+    beginSpaceOpening("board", "Launch board");
+    vi.mocked(getSpaceContent).mockRejectedValue(new Error("upstream exploded"));
+    renderView();
+    expect(await screen.findByText("Couldn’t load the space")).toBeVisible();
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
+  });
+
+  it("explains a page written for a newer SDK, and releases an opening screen so it shows", async () => {
+    beginSpaceOpening("board", "Launch board");
     vi.mocked(getSpaceContent).mockResolvedValue({
       revision_id: "rev-1",
       html: "",
@@ -591,6 +608,7 @@ describe("a space beside a session", () => {
       "This space needs a newer version of Omnigent",
     );
     expect(screen.queryByTestId("space-frame")).toBeNull();
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
   });
 });
 
@@ -603,12 +621,17 @@ describe("a space with nothing published", () => {
     ["unknown", /may still be working on it; not all of its sessions could be checked/],
     ["interrupted", "Your space session stopped"],
     ["idle", "Tell this session what it should build."],
-  ])("shows a %s space session's state", async (status, text) => {
-    vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: "conv_1", status });
-    vi.mocked(getSpace).mockResolvedValue(draft);
-    renderView(draft);
-    expect(await screen.findByText(text)).toBeInTheDocument();
-  });
+  ])(
+    "shows a %s space session's state, and releases an opening screen so it shows",
+    async (status, text) => {
+      beginSpaceOpening("draft", "Draft");
+      vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: "conv_1", status });
+      vi.mocked(getSpace).mockResolvedValue(draft);
+      renderView(draft);
+      expect(await screen.findByText(text)).toBeInTheDocument();
+      expect(useSpaceRailRequest.getState().opening).toBeNull();
+    },
+  );
 
   it("tells viewers who can't edit that the owner hasn't published it", async () => {
     vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: null, status: "none" });

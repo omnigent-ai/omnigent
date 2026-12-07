@@ -1,8 +1,8 @@
-// A Factory project's Team: its mandate, its Lead and its roles with their
-// instructions for this project, and the owner's way into each role's session.
+// A Factory project's Team: its Lead and its roles with their instructions for this
+// project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode, type Ref } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlusIcon, UsersIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -28,12 +28,10 @@ import {
   retireIdentity,
   startIdentitySession,
   updateIdentity,
-  updateMandate,
   setFactoryRouter,
   setFactoryReviewer,
   setFactoryReviewers,
   writeErrorMessage,
-  type FactorySettings,
   type IdentityEdit,
   type IdentityPage,
   type ProjectIdentity,
@@ -52,17 +50,15 @@ import {
 /** Character caps; the server also validates UTF-8 byte and storage limits. */
 const NAME_MAX_CHARS = 60;
 const INSTRUCTIONS_MAX_CHARS = 8_000;
-const MANDATE_MAX_CHARS = 32_000;
 const RETIRE_REASON_MAX_CHARS = 200;
 
-/** Shown once the mandate or a role's instructions are saved. */
+/** Shown once a role's instructions are saved. */
 export const SNAPSHOT_NOTE =
   "Saved. Running sessions keep their current instructions until they’re restarted.";
 /** Shown once only a role's session settings are saved. */
 export const SETTINGS_NOTE =
   "Saved. Running sessions keep their current settings until they’re restarted.";
 
-const MANDATE = "mandate";
 const NEW_ROLE = "new";
 
 /** Ownership comes from the caller's own project listing, never their share level. */
@@ -79,27 +75,34 @@ export function teamAccess(owner: boolean, level: number): TeamAccess {
 export function FactoryTeamButton({
   projectId,
   projectName,
-  settings,
   access,
+  buttonRef,
+  initialSelection,
+  onClosed,
 }: {
   projectId: string;
   projectName: string;
-  settings: FactorySettings;
   access: TeamAccess;
+  buttonRef?: Ref<HTMLButtonElement>;
+  initialSelection?: string;
+  onClosed?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+      <Button ref={buttonRef} size="sm" variant="outline" onClick={() => setOpen(true)}>
         <UsersIcon /> Team
       </Button>
       {open && (
         <FactoryTeamDialog
           projectId={projectId}
           projectName={projectName}
-          settings={settings}
           access={access}
-          onClose={() => setOpen(false)}
+          initialSelection={initialSelection}
+          onClose={() => {
+            setOpen(false);
+            onClosed?.();
+          }}
         />
       )}
     </>
@@ -109,22 +112,22 @@ export function FactoryTeamButton({
 export function FactoryTeamDialog({
   projectId,
   projectName,
-  settings,
   access,
   onClose,
+  initialSelection,
 }: {
   projectId: string;
   projectName: string;
-  settings: FactorySettings;
   access: TeamAccess;
   onClose: () => void;
+  initialSelection?: string;
 }) {
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
   });
-  // The mandate, the new-role form, or an identity's id.
-  const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
+  // The new-role form, or an identity's id.
+  const [selected, setSelected] = useState<string>(initialSelection ?? LEAD_IDENTITY_ID);
   const all = identities.data?.data ?? [];
   const lead = all.find((identity) => identity.is_lead);
   const agentSelectionSupported =
@@ -135,11 +138,9 @@ export function FactoryTeamDialog({
     identities.data?.reviewer_identity_id === null ||
     typeof identities.data?.reviewer_identity_id === "string";
   const roles = all.filter((identity) => !identity.is_lead);
-  const current = all.find((identity) => identity.id === selected);
-  // A missing selection falls back to the mandate.
-  let pane = MANDATE;
-  if (selected === NEW_ROLE && access.canManage) pane = NEW_ROLE;
-  else if (current !== undefined) pane = current.id;
+  // A missing selection, such as a deleted role, falls back to the Lead.
+  const current = all.find((identity) => identity.id === selected) ?? lead;
+  const pane = selected === NEW_ROLE && access.canManage ? NEW_ROLE : current?.id;
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent
@@ -149,8 +150,7 @@ export function FactoryTeamDialog({
         <DialogHeader>
           <DialogTitle>Team</DialogTitle>
           <DialogDescription>
-            The roles that work in <span className="font-medium">{projectName}</span>, and the
-            mandate they all follow.
+            The roles that work in <span className="font-medium">{projectName}</span>.
           </DialogDescription>
         </DialogHeader>
         {identities.isError && identities.data !== undefined && (
@@ -175,9 +175,6 @@ export function FactoryTeamDialog({
         {identities.data !== undefined && (
           <div className="flex flex-col gap-4 sm:flex-row">
             <nav aria-label="Team" className="flex shrink-0 flex-col gap-1 sm:w-48">
-              <TeamNavItem active={pane === MANDATE} onClick={() => setSelected(MANDATE)}>
-                Mandate
-              </TeamNavItem>
               {lead && (
                 <TeamNavItem active={pane === lead.id} onClick={() => setSelected(lead.id)}>
                   {lead.name}
@@ -210,9 +207,6 @@ export function FactoryTeamDialog({
                 reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
                 reviewerIdentityIds={identities.data.reviewer_identity_ids}
               />
-              {pane === MANDATE && (
-                <MandateEditor projectId={projectId} settings={settings} access={access} />
-              )}
               {pane === NEW_ROLE && (
                 <NewRoleForm
                   projectId={projectId}
@@ -221,13 +215,13 @@ export function FactoryTeamDialog({
                   onCreated={setSelected}
                 />
               )}
-              {pane !== MANDATE && pane !== NEW_ROLE && current && (
+              {pane !== NEW_ROLE && current && (
                 <IdentityPane
                   key={current.id}
                   projectId={projectId}
                   identity={current}
                   access={access}
-                  onDeleted={() => setSelected(MANDATE)}
+                  onDeleted={() => setSelected(LEAD_IDENTITY_ID)}
                 />
               )}
             </div>
@@ -345,81 +339,6 @@ function useTeamCache(projectId: string) {
         };
       }),
   };
-}
-
-function MandateEditor({
-  projectId,
-  settings,
-  access,
-}: {
-  projectId: string;
-  settings: FactorySettings;
-  access: TeamAccess;
-}) {
-  const queryClient = useQueryClient();
-  const mutationKey = ["factory", projectId, "mandate-write"];
-  const mutationFilter = { mutationKey, exact: true };
-  const busy = useIsMutating(mutationFilter) > 0;
-  const [draft, setDraft] = useState(settings.mandate);
-  const [baseline, setBaseline] = useState(settings.mandate);
-  if (settings.mandate !== baseline) {
-    if (draft === baseline) setDraft(settings.mandate);
-    setBaseline(settings.mandate);
-  }
-  const [saved, setSaved] = useState(false);
-  const save = useMutation({
-    mutationKey,
-    mutationFn: () => updateMandate(projectId, draft),
-    onSuccess: (next) => {
-      queryClient.setQueryData(factoryKeys.settings(projectId), next);
-      setDraft(next.mandate);
-      setSaved(true);
-    },
-  });
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    if (access.canManage && queryClient.isMutating(mutationFilter) === 0) save.mutate();
-  }
-  return (
-    <form onSubmit={submit} className="flex flex-col gap-3">
-      <label className="flex flex-col gap-1 text-sm">
-        <span className="font-medium">Mandate</span>
-        <span className="text-muted-foreground">
-          What the project is for. Every role, the Lead included, follows it.
-        </span>
-        <Textarea
-          aria-label="Mandate"
-          value={draft}
-          rows={8}
-          maxLength={MANDATE_MAX_CHARS}
-          readOnly={!access.canManage || busy}
-          placeholder={access.canManage ? "e.g. Keep the payments service fast and safe." : ""}
-          onChange={(event) => {
-            setDraft(event.target.value);
-            setSaved(false);
-          }}
-        />
-      </label>
-      {access.canManage ? (
-        <div className="flex items-center gap-3">
-          <Button
-            type="submit"
-            size="sm"
-            loading={busy}
-            disabled={busy || draft === settings.mandate}
-          >
-            Save mandate
-          </Button>
-        </div>
-      ) : (
-        <p className="text-sm text-muted-foreground">
-          Only a Manager or the project owner changes the mandate.
-        </p>
-      )}
-      <InlineError error={save.error} />
-      {saved && <SavedNote>{SNAPSHOT_NOTE}</SavedNote>}
-    </form>
-  );
 }
 
 function NewRoleForm({

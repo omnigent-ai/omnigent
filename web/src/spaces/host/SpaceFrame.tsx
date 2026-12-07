@@ -28,11 +28,11 @@ import { withBasePath } from "@/lib/basePath";
 import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
 import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
-import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { randomUUID } from "@/lib/randomUUID";
 import { useNavigate, useRebasePath } from "@/lib/routing";
 import {
   noteSpaceFrameConnected,
+  noteSpaceFrameTimedOut,
   requestSpaceCreateSessionMenu,
   type SpacePromptReview,
   spaceFillsScreen,
@@ -59,6 +59,7 @@ import {
   retainedItemsBySession,
   spacePendingInputItems,
   type PendingInputTarget,
+  pendingInputSessionTitle,
 } from "./spacePendingInput";
 import { SpacePendingInputPopover } from "./SpacePendingInputPopover";
 import { SpaceComposerPopover } from "./SpaceComposerPopover";
@@ -1050,11 +1051,15 @@ export function SpaceFrame({
         });
   }, [HostFrame, mount, preview]);
 
-  // A document whose hello never arrives within the connect budget: its SDK did not connect.
+  // A document whose hello never arrives within the connect budget: its SDK did not connect. An
+  // opening screen waiting on the frame gives way (see `beginSpaceOpening`); a later hello still
+  // completes a handoff, which only a failed start ends.
   useEffect(() => {
     if (preview) return undefined;
     const timer = window.setTimeout(() => {
-      if (!handshakeDoneRef.current) reportFrameError("connect_timeout");
+      if (handshakeDoneRef.current) return;
+      reportFrameError("connect_timeout");
+      noteSpaceFrameTimedOut(latestRef.current.app.id);
     }, SPACE_LIMITS.connectTimeoutMs);
     return () => window.clearTimeout(timer);
   }, [mount, preview, reportFrameError]);
@@ -1102,6 +1107,7 @@ export function SpaceFrame({
       )}
       {shownPendingInput && (
         <ShownPendingInputPopover
+          spaceName={app.name}
           shown={shownPendingInput}
           rows={pendingRows}
           target={shownTarget}
@@ -1219,12 +1225,14 @@ export function SpaceFrame({
           <DialogFooter>
             <Button
               variant="outline"
+              className="mobile-touch-target"
               componentId="spaces.sessions_access.decline"
               onClick={() => settleSessionsAccess(false)}
             >
               Don’t allow
             </Button>
             <Button
+              className="mobile-touch-target"
               componentId="spaces.sessions_access.allow"
               onClick={() => settleSessionsAccess(true)}
             >
@@ -1239,6 +1247,7 @@ export function SpaceFrame({
 
 /** The answer UI for the session the frame named, with its title and waiting prompts. */
 function ShownPendingInputPopover({
+  spaceName,
   shown,
   rows,
   target,
@@ -1247,6 +1256,7 @@ function ShownPendingInputPopover({
   areaRef,
   onClose,
 }: {
+  spaceName: string;
   shown: ShownPendingInput;
   rows: Conversation[];
   /** Where the session's own waiting prompts are: its row, or the parent row mirroring them. */
@@ -1264,7 +1274,8 @@ function ShownPendingInputPopover({
   return (
     <SpacePendingInputPopover
       key={shown.token}
-      title={row ? conversationDisplayLabel(row) : "Session"}
+      spaceName={spaceName}
+      title={row ? pendingInputSessionTitle(row) : "Session"}
       items={[...(target?.items ?? [])]}
       failed={failed.includes(target?.rowId ?? shown.sessionId)}
       snapshotVersionKey={snapshotVersionKey}

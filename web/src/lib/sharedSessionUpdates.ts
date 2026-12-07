@@ -424,8 +424,23 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     }
   }
 
-  /** Moves this tab's own socket to a changed routing key; a tab on the leader's socket has none. */
+  /**
+   * Apply a routing key that changed after this tab connected. The key is part of the
+   * sharing scope, so a tab in a group (leader or follower) leaves it and joins the
+   * one for the new key; a tab on its own socket reconnects that socket.
+   */
   refreshRouting(): void {
+    if (this.mode === "stopped") return;
+    const environment = this.resolveEnvironment();
+    if (
+      environment !== null &&
+      this.environment !== null &&
+      environment.scope !== this.environment.scope
+    ) {
+      this.stop();
+      this.start();
+      return;
+    }
     this.transport.refreshRouting();
   }
 

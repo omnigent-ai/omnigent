@@ -53,6 +53,7 @@ from omnigent.entities.conversation import (
     FunctionCallData,
     FunctionCallOutputData,
     TerminalCommandSubmission,
+    external_item_id,
     parse_item_data,
 )
 from omnigent.entities.permission import SessionPermission
@@ -442,6 +443,7 @@ from omnigent.server.session_mcp_selection import (
     session_mcp_services,
     worker_sandbox,
 )
+from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
@@ -3956,12 +3958,7 @@ def _new_external_conversation_item(
                 code=ErrorCode.INVALID_INPUT,
             )
         item = item.model_copy(
-            update={
-                "stable_id": uuid.uuid5(
-                    uuid.NAMESPACE_URL,
-                    f"omnigent-external-item:{session_id}:{source_id.strip()}",
-                ).hex
-            }
+            update={"stable_id": external_item_id(session_id, source_id.strip())}
         )
     return item
 
@@ -7389,11 +7386,14 @@ async def _ensure_runner_session_initialized(
 
             resp = await runner_client.post(
                 "/v1/sessions",
-                json=await with_session_instructions(
-                    build_runner_session_init_payload(
+                json=await with_execution_source(
+                    await with_session_instructions(
+                        build_runner_session_init_payload(
+                            conv,
+                            server_version=VERSION,
+                            suppress_recovery_turn=suppress_recovery_turn,
+                        ),
                         conv,
-                        server_version=VERSION,
-                        suppress_recovery_turn=suppress_recovery_turn,
                     ),
                     conv,
                 ),

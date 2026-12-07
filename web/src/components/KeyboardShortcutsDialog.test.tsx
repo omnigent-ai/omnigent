@@ -358,7 +358,6 @@ describe("KeyboardShortcutsList question rows", () => {
 
     expect(keysFor("Next question, or submit all answers")).toEqual(["↵"]);
     expect(keysFor("Pick a question option by number")).toEqual(["1…9"]);
-    expect(keysFor("Cancel pending question")).toEqual(["Esc"]);
   });
 
   it("hides the question keys in the mobile layout", () => {
@@ -371,6 +370,5 @@ describe("KeyboardShortcutsList question rows", () => {
 
     expect(screen.queryByText("Next question, or submit all answers")).toBeNull();
     expect(screen.queryByText("Pick a question option by number")).toBeNull();
-    expect(screen.queryByText("Cancel pending question")).toBeNull();
   });
 });

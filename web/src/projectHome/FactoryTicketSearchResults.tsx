@@ -5,6 +5,9 @@ import { Spinner } from "@/components/ui/spinner";
 import {
   factoryKeys,
   searchTickets,
+  formatTicketCount,
+  type TicketCount,
+  type TicketActions,
   type FactoryStage,
   type TicketSearchResult,
 } from "@/lib/factoryApi";
@@ -71,20 +74,29 @@ function SearchResult({
 /** Search results replace the board lanes while a settled query is active. */
 export function FactoryTicketSearchResults({
   projectId,
+  actions,
+  viewerId,
+  count,
+  serverTotals,
   query,
   stages,
   selectedTicketId,
   overlayClearance,
 }: {
   projectId: string;
+  actions: TicketActions;
+  viewerId: string | null;
+  count?: TicketCount;
+  serverTotals: boolean;
   query: string;
   stages: FactoryStage[];
   selectedTicketId: string | null;
   overlayClearance?: string;
 }) {
   const search = useInfiniteQuery({
-    queryKey: [...factoryKeys.board(projectId), "search", query],
-    queryFn: ({ pageParam, signal }) => searchTickets(projectId, query, pageParam, signal),
+    queryKey: [...factoryKeys.boardView(projectId, viewerId, actions), "search", query],
+    queryFn: ({ pageParam, signal }) => searchTickets(projectId, query, pageParam, signal, actions),
+    gcTime: 0,
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
   });
@@ -94,7 +106,12 @@ export function FactoryTicketSearchResults({
     (ticket) => stageById.has(ticket.stage_id) && !seen.has(ticket.id) && seen.add(ticket.id),
   );
   const initialFailure = search.isError && search.data === undefined;
-  const status = searchStatus(search.isPending, initialFailure, results.length, search.hasNextPage);
+  const status =
+    !search.isPending && !initialFailure && serverTotals
+      ? count === undefined || count.count === null
+        ? "Count unavailable"
+        : `${formatTicketCount(count)} matching ${count.count === 1 && !count.more ? "ticket" : "tickets"}`
+      : searchStatus(search.isPending, initialFailure, results.length, search.hasNextPage);
   let content = (
     <>
       {results.length === 0 && (

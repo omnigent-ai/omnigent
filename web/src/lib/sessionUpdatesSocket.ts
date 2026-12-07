@@ -270,16 +270,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   refreshRouting(): void {
     const ws = this.ws;
     if (!this.started || ws === null || this.connectedUrl === buildUpdatesUrl(this.path)) return;
-    this.ws = null;
-    ws.onopen = null;
-    ws.onmessage = null;
-    ws.onerror = null;
-    ws.onclose = null;
-    ws.close();
-    this.clearWatchdog();
-    this.setConnected(false);
-    this.failedAttempts = 0;
-    this.connect();
+    this.stop();
+    this.start();
   }
 
   private connect(): void {
