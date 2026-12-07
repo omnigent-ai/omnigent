@@ -1484,9 +1484,11 @@ async def _auto_create_claude_terminal_for_test(
     )
 
 
+@pytest.mark.parametrize("command", ["claude", "/opt/tools/claude-pinned"])
 async def test_auto_launch_prepares_configured_caller_settings(
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
+    command: str,
 ) -> None:
     from unittest.mock import AsyncMock, Mock
 
@@ -1495,7 +1497,8 @@ async def test_auto_launch_prepares_configured_caller_settings(
     from omnigent.runner.resource_registry import SessionResourceRegistry
 
     registry = Mock(spec=SessionResourceRegistry)
-    monkeypatch.setattr(settings_validation, "validate_caller_settings", AsyncMock())
+    validator = AsyncMock()
+    monkeypatch.setattr(settings_validation, "validate_caller_settings", validator)
     monkeypatch.setattr(
         "omnigent.harness_startup_config.resolve_harness_args",
         lambda _harness, args, cfg=None: [
@@ -1505,7 +1508,7 @@ async def test_auto_launch_prepares_configured_caller_settings(
         ],
     )
     monkeypatch.setattr(
-        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: "claude"
+        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: command
     )
     observed = []
 
@@ -1540,6 +1543,7 @@ async def test_auto_launch_prepares_configured_caller_settings(
         )
     assert observed[0]["env"]["CALLER_VALUE"] == "configured"
     assert "UserPromptSubmit" in observed[0]["hooks"]
+    assert validator.await_args.kwargs["selected_command"] == command
 
 
 @pytest.mark.parametrize("portable_skill", [True, False], ids=["portable-skill", "no-skills"])

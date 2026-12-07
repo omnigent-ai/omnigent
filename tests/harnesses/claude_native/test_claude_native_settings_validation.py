@@ -77,6 +77,7 @@ def test_caller_settings_error_refuses_arbitrary_messages() -> None:
     "fault",
     [
         "none",
+        "renamed",
         "rejected",
         "unsupported-help",
         "ignored-settings",
@@ -91,6 +92,10 @@ async def test_validator_requires_complete_controls_and_keeps_the_full_document(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fault: str
 ) -> None:
     instance = _instance(tmp_path)
+    selected_command = None
+    if fault == "renamed":
+        instance.command = str(tmp_path / "claude-pinned")
+        selected_command = instance.command
     secret = "private-caller-value"
     settings = {
         "attribution": False,
@@ -104,7 +109,7 @@ async def test_validator_requires_complete_controls_and_keeps_the_full_document(
         monkeypatch.setattr(validation, "_VALIDATION_TIMEOUT", 0.05)
 
     async def doctor(command, args, *, cwd, env):
-        assert command == "claude"
+        assert command == instance.command
         assert "--bare" in args and args[args.index("--setting-sources") + 1] == ""
         assert cwd == instance.os_env.cwd
         assert Path(env["CLAUDE_CONFIG_DIR"]).is_relative_to(tmp_path)
@@ -144,8 +149,10 @@ async def test_validator_requires_complete_controls_and_keeps_the_full_document(
         return body, stderr
 
     monkeypatch.setattr(validation, "_run_doctor", doctor)
-    if fault == "none":
-        await validation.validate_caller_settings(instance, settings, wrapper_prefix=[])
+    if fault in {"none", "renamed"}:
+        await validation.validate_caller_settings(
+            instance, settings, wrapper_prefix=[], selected_command=selected_command
+        )
         assert documents == [{}, {"hooks": {"PreToolUse": [None]}}, settings]
     else:
         expected = "Claude rejected" if fault == "rejected" else "Cannot validate"
@@ -446,6 +453,9 @@ async def test_validator_preserves_selected_environment_wrapper_and_policy(
         "unsupported-env",
         "unsupported-nested-env",
         "missing-environment",
+        "unselected-renamed",
+        "selected-opaque-wrapper",
+        "selected-shell",
     ],
 )
 async def test_validator_refuses_unavailable_launch_context_without_starting_it(
@@ -454,6 +464,7 @@ async def test_validator_refuses_unavailable_launch_context_without_starting_it(
     instance = _instance(tmp_path)
     instance.command = "selected-wrapper"
     prefix = ["claude", "--"]
+    selected_command = None
     if mode == "unsupported-env":
         instance.command = "env"
         prefix = ["--unsupported-option", "claude"]
@@ -465,16 +476,40 @@ async def test_validator_refuses_unavailable_launch_context_without_starting_it(
         prefix = ["EXAMPLE=wrapper-value", "selected-wrapper", "--"]
     elif mode == "missing-environment":
         instance.os_env = None
+    elif mode == "unselected-renamed":
+        instance.command = str(tmp_path / "claude-pinned")
+        selected_command = "claude"
+        prefix = []
+    elif mode == "selected-opaque-wrapper":
+        selected_command = instance.command
+    elif mode == "selected-shell":
+        instance.command = selected_command = "sh"
+        prefix = []
     doctor = AsyncMock()
     monkeypatch.setattr(validation, "_run_doctor", doctor)
     with pytest.raises(validation.CallerSettingsError) as error:
-        await validation.validate_caller_settings(instance, {}, wrapper_prefix=prefix)
+        await validation.validate_caller_settings(
+            instance, {}, wrapper_prefix=prefix, selected_command=selected_command
+        )
     assert error.value.reason is (
         validation.CallerSettingsErrorReason.SANDBOX_REQUIRED
-        if mode in {"unknown-wrapper", "wrapped-unknown-command"}
+        if mode
+        in {
+            "unknown-wrapper",
+            "wrapped-unknown-command",
+            "unselected-renamed",
+            "selected-opaque-wrapper",
+            "selected-shell",
+        }
         else validation.CallerSettingsErrorReason.VALIDATION_UNAVAILABLE
     )
-    if mode in {"unknown-wrapper", "wrapped-unknown-command"}:
+    if mode in {
+        "unknown-wrapper",
+        "wrapped-unknown-command",
+        "unselected-renamed",
+        "selected-opaque-wrapper",
+        "selected-shell",
+    }:
         assert "requires an active sandbox" in error.value.client_message
     doctor.assert_not_awaited()
 

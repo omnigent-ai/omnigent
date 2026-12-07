@@ -121,7 +121,9 @@ def test_settings_shaped_operands_stay_literal(flag: str) -> None:
 
 
 @pytest.mark.parametrize("source", ["file", "inline"])
-@pytest.mark.parametrize("wrapper_kind", ["plain", "env-split", "env-expanded"])
+@pytest.mark.parametrize(
+    "wrapper_kind", ["plain", "renamed", "env-split", "env-selected", "env-expanded"]
+)
 @pytest.mark.asyncio
 async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
     tmp_path: Path,
@@ -137,9 +139,14 @@ async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
     instances = []
     for name in ("one", "two"):
         expanded = wrapper_kind == "env-expanded"
-        split_wrapper = wrapper_kind != "plain"
+        renamed = wrapper_kind in {"renamed", "env-selected"}
+        split_wrapper = wrapper_kind.startswith("env-")
+        selected_command = (
+            "env" if wrapper_kind == "env-selected" else "claude-pinned" if renamed else None
+        )
         token, argument = f"synthetic-token-{name}", f"synthetic-argument-{name}"
         executable = tmp_path / "claude"
+        target_command = str(executable) if expanded else "claude-pinned" if renamed else "claude"
         expansion = ""
         if expanded:
             executable.write_text(
@@ -167,26 +174,37 @@ async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
             [
                 "-S",
                 f"-i -u ERASE -C . EXAMPLE=wrapper {expansion}"
-                f"{shlex.quote(str(executable)) if expanded else 'claude'} "
+                f"{shlex.quote(target_command)} "
                 f"{'--model=${ARGUMENT_SRC} ' if expanded else ''}"
                 f"--settings {shlex.quote(value)}",
             ]
             if split_wrapper
             else ["--settings", value]
         )
-        instance = _instance(tmp_path, [*caller_args, "--settings", str(baseline)], name=name)
-        instance.command = "env" if split_wrapper else "claude"
+        invocation_args = ["--settings", '{"env":{"INVOCATION":"yes"}}'] if renamed else []
+        instance = _instance(
+            tmp_path, [*caller_args, *invocation_args, "--settings", str(baseline)], name=name
+        )
+        instance.command = "env" if split_wrapper else target_command
         if expanded:
             instance.env.update(SENTINEL_SRC=token, ARGUMENT_SRC=argument)
         wrapper = env_wrapper_launch(instance.command, instance.args, instance.env)
         args_start = settings.claude_settings_args_start(
-            instance.command, instance.args, len(caller_args), instance.env
+            instance.command,
+            instance.args,
+            len(caller_args),
+            instance.env,
+            selected_command=selected_command,
         )
         await settings.prepare_claude_caller_settings(
-            instance, bridge_dir=bridge, args_start=args_start
+            instance, bridge_dir=bridge, args_start=args_start, selected_command=selected_command
         )
         output = instance.private_dir / "claude-caller-settings.json"
-        assert json.loads(output.read_text())["env"] == {"CALLER": name, "BRIDGE": "yes"}
+        assert json.loads(output.read_text())["env"] == {
+            "CALLER": name,
+            "BRIDGE": "yes",
+            **({"INVOCATION": "yes"} if renamed else {}),
+        }
         assert output.stat().st_mode & 0o777 == 0o600
         expected = ["--settings", str(baseline), "--settings", str(output)]
         if wrapper is not None:
@@ -396,19 +414,32 @@ async def test_cancelled_writer_finishes_before_terminal_cleanup() -> None:
 
 
 @pytest.mark.parametrize(
-    ("command", "prefix", "expected"),
+    ("command", "prefix", "selected_command", "expected"),
     [
-        ("claude", ["--settings", "configured.json"], 0),
-        ("wrapper", ["--settings", "wrapper.json", "--"], 3),
-        ("wrapper", ["--settings", "wrapper.json"], 2),
-        ("env", ["-C", "sub", "claude", "--settings", "configured.json"], 3),
-        ("env", ["-S", "claude --settings configured.json"], 0),
-        ("env", ["--split-string=claude --settings='{}'"], 0),
-        ("sh", ["-c", "claude --settings hidden.json", "--"], 3),
+        ("claude", ["--settings", "configured.json"], None, 0),
+        (
+            "/opt/tools/claude-pinned",
+            ["--settings", "configured.json"],
+            "/opt/tools/claude-pinned",
+            0,
+        ),
+        ("claude-pinned", ["--settings", "configured.json"], "claude-pinned", 0),
+        ("wrapper", ["--settings", "wrapper.json", "--"], "wrapper", 3),
+        ("wrapper", ["--settings", "wrapper.json"], None, 2),
+        ("env", ["-C", "sub", "claude", "--settings", "configured.json"], None, 3),
+        ("env", ["-C", "sub", "claude-pinned", "--settings", "configured.json"], "env", 3),
+        ("env", ["-S", "claude --settings configured.json"], None, 0),
+        ("env", ["--split-string=claude --settings='{}'"], None, 0),
+        ("sh", ["-c", "claude --settings hidden.json", "--"], "sh", 3),
     ],
 )
 def test_known_argument_boundary_preserves_wrapper_options(
-    command: str, prefix: list[str], expected: int
+    command: str, prefix: list[str], selected_command: str | None, expected: int
 ) -> None:
     args = [*prefix, "--settings", "caller.json"]
-    assert settings.claude_settings_args_start(command, args, len(prefix), {}) == expected
+    assert (
+        settings.claude_settings_args_start(
+            command, args, len(prefix), {}, selected_command=selected_command
+        )
+        == expected
+    )

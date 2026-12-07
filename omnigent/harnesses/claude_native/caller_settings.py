@@ -20,10 +20,25 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 _CALLER_SETTINGS_MAX_BYTES = 1024 * 1024
+_SHELL_COMMANDS = frozenset(
+    {"sh", "bash", "dash", "zsh", "ksh", "fish", "pwsh", "powershell", "cmd"}
+)
+
+
+def _is_selected_claude_command(command: str, selected_command: str | None) -> bool:
+    name = Path(command).name.removesuffix(".exe")
+    return name == "claude" or (
+        command == selected_command and name not in _SHELL_COMMANDS and name != "env"
+    )
 
 
 def claude_settings_args_start(
-    command: str, args: list[str], configured_count: int, env: Mapping[str, str]
+    command: str,
+    args: list[str],
+    configured_count: int,
+    env: Mapping[str, str],
+    *,
+    selected_command: str | None = None,
 ) -> int:
     """Keep wrapper options and shell payloads outside Claude settings parsing."""
     from omnigent.host.harness_startup import env_wrapper_launch
@@ -34,17 +49,24 @@ def claude_settings_args_start(
         wrapper = env_wrapper_launch(command, args, env)
         if wrapper is None:
             return configured_count
+        if selected_command == command:
+            selected_command = wrapper.command
+        command = wrapper.command
         start = len(args) - len(wrapper.args)
         name = Path(wrapper.command).name.removesuffix(".exe")
         if start < 0 or args[start:] != wrapper.args:
             # Split strings need semantic argument preparation in the terminal env.
-            return 0 if name == "claude" else configured_count
+            return (
+                0 if _is_selected_claude_command(command, selected_command) else configured_count
+            )
     if name == "claude":
         return start
     prefix = args[start:configured_count]
-    if name not in {"sh", "bash", "dash", "zsh", "ksh", "fish", "pwsh", "powershell", "cmd"}:
+    if name not in _SHELL_COMMANDS:
         if "--" in prefix:
             return start + prefix.index("--") + 1
+        if _is_selected_claude_command(command, selected_command):
+            return start
     return configured_count
 
 
@@ -54,6 +76,7 @@ async def prepare_claude_caller_settings(
     bridge_dir: Path,
     args_start: int,
     active_harnesses: Collection[str] | None = None,
+    selected_command: str | None = None,
 ) -> None:
     """Compose into the new terminal's private directory without changing its baseline."""
     from omnigent.harnesses.claude_native.bridge import (
@@ -83,7 +106,17 @@ async def prepare_claude_caller_settings(
     wrapper_start = len(instance.args) - len(wrapper.args) if wrapper is not None else 0
     preserve_split_wrapper = False
     workspace: Path | None = environment.cwd
-    if wrapper is not None and Path(wrapper.command).name.removesuffix(".exe") == "claude":
+    selected_target = selected_command
+    if wrapper is not None and selected_command == instance.command:
+        selected_target = wrapper.command
+    if (
+        wrapper is not None
+        and _is_selected_claude_command(wrapper.command, selected_target)
+        and (
+            Path(wrapper.command).name.removesuffix(".exe") == "claude"
+            or args_start <= max(wrapper_start, 0)
+        )
+    ):
         args = wrapper.args
         if wrapper_start >= 0 and instance.args[wrapper_start:] == args:
             prefix = instance.args[:wrapper_start]
@@ -220,7 +253,9 @@ async def prepare_claude_caller_settings(
         insertions.append(len(launch_args))
     for position in reversed(insertions):
         launch_args[position:position] = ["--settings", str(output)]
-    await validate_caller_settings(instance, settings, wrapper_prefix=prefix)
+    await validate_caller_settings(
+        instance, settings, wrapper_prefix=prefix, selected_command=selected_command
+    )
     await _run_claude_settings_step(functools.partial(_atomic_write_user_json, output, settings))
     instance.args = launch_args
 

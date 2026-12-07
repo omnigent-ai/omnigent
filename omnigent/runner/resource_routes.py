@@ -622,12 +622,17 @@ def register_resource_routes(
             )
         prepare_settings = None
         settings_start = body.get("claude_settings_args_start")
+        settings_command = body.get("claude_settings_command")
         if body.get("bridge_inject_dir") and settings_start is not None:
             if (
                 type(settings_start) is not int
                 or not 0 <= settings_start <= len(env_spec.args)
                 or list(env_spec.args) != spec.get("args", [])
                 or env_spec.command != spec.get("command", "bash")
+                or (
+                    settings_command is not None
+                    and (not isinstance(settings_command, str) or not settings_command)
+                )
             ):
                 raise OmnigentError(
                     "Invalid Claude settings argument boundary", code=ErrorCode.INVALID_INPUT
@@ -647,6 +652,7 @@ def register_resource_routes(
                     bridge_dir=bridge_dir_for_bridge_id(bridge_id),
                     args_start=settings_start,
                     active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+                    selected_command=settings_command,
                 )
 
         bridge_inject = bool(body.get("bridge_inject_dir"))

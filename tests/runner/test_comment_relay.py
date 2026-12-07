@@ -402,11 +402,13 @@ async def _launch_terminal(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rejected", [False, True])
+@pytest.mark.parametrize("command", ["claude", "/opt/tools/claude-pinned"])
 async def test_cli_caller_settings_reach_terminal_preparation(
     relay_env: _RelayEnv,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     rejected: bool,
+    command: str,
 ) -> None:
     from omnigent.harnesses.claude_native import main as cli
     from omnigent.harnesses.claude_native import settings_validation as validation
@@ -447,8 +449,13 @@ async def test_cli_caller_settings_reach_terminal_preparation(
 
     monkeypatch.setattr(_StubResourceRegistry, "launch_required_terminal", launch)
     body = cli._claude_terminal_request(
-        ("--settings", '{"env":{"CALLER_VALUE":"preserved"}}'),
-        command="claude",
+        (
+            "--settings",
+            '{"env":{"CONFIGURED":"preserved"}}',
+            "--settings",
+            '{"env":{"CALLER_VALUE":"preserved"}}',
+        ),
+        command=command,
         bridge_dir=relay_env.bridge_dir,
     )
     response = await relay_env.client.post(
@@ -457,6 +464,7 @@ async def test_cli_caller_settings_reach_terminal_preparation(
     )
     assert len(instances) == 1
     instance = instances[0]
+    assert validator.await_args.kwargs["selected_command"] == command
     if rejected:
         assert response.status_code == 412
         assert "Claude rejected the merged caller settings" in response.json()["error"]["message"]
@@ -466,6 +474,7 @@ async def test_cli_caller_settings_reach_terminal_preparation(
         assert response.status_code == 200
         output = Path(instance.args[instance.args.index("--settings") + 3])
         assert json.loads(output.read_text())["env"]["CALLER_VALUE"] == "preserved"
+        assert json.loads(output.read_text())["env"]["CONFIGURED"] == "preserved"
         assert "UserPromptSubmit" in json.loads(output.read_text())["hooks"]
         await instance.close()
         assert not output.exists()

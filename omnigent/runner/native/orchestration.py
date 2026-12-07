@@ -10652,6 +10652,7 @@ async def _auto_create_claude_terminal(
         list(env_spec.args),
         len(launch_args) - len(claude_args),
         _claude_terminal_pre_wrapper_env(env_spec),
+        selected_command=launch_command,
     )
 
     async def prepare_settings(instance: TerminalInstance) -> None:
@@ -10660,6 +10661,7 @@ async def _auto_create_claude_terminal(
             bridge_dir=bridge_dir,
             args_start=settings_start,
             active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+            selected_command=launch_command,
         )
 
     timings.mark("prepare_terminal")

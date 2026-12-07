@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harnesses.claude_native.caller_settings import _is_selected_claude_command
 from omnigent.host.harness_startup import env_wrapper_launch
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import (
@@ -266,6 +267,7 @@ async def validate_caller_settings(
     settings: Mapping[str, object],
     *,
     wrapper_prefix: Sequence[str],
+    selected_command: str | None = None,
 ) -> None:
     """Check the entire document without loading caller hooks or changing the launch.
 
@@ -298,6 +300,8 @@ async def validate_caller_settings(
         if wrapper is None:
             raise CallerSettingsError(CallerSettingsErrorReason.VALIDATION_UNAVAILABLE)
         command, prefix = wrapper.command, wrapper.args
+        if selected_command == instance.command:
+            selected_command = wrapper.command
         selected_env = dict(bootstrap_env) if wrapper.environment.inherit else {}
         for name in wrapper.environment.unset:
             selected_env.pop(name, None)
@@ -305,7 +309,7 @@ async def validate_caller_settings(
         if wrapper.chdir is not None:
             cwd = cwd / wrapper.chdir
     if not (sandbox is not None and sandbox.active) and (
-        Path(command).name not in {"claude", "claude.exe"} or prefix
+        not _is_selected_claude_command(command, selected_command) or prefix
     ):
         raise CallerSettingsError(CallerSettingsErrorReason.SANDBOX_REQUIRED)
     try:
