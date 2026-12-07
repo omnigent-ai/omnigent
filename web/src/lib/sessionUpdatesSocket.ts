@@ -85,10 +85,11 @@ export const HEALTHY_CONNECTION_MS = 5_000;
  * the replica that published them, so the user's streams and the writes that publish them
  * share that replica, which also holds most of their sessions' tunnels.
  *
- * The modal host is resolved once and never changes for the page, so every
- * auto-reconnect rebuilds the identical URL (no connection churn). The provider
- * only calls `start()` once the modal host is resolved (see
- * `isModalHostResolved`), so this reads a settled value.
+ * The modal host is resolved once and never changes for the page, so after that
+ * every auto-reconnect rebuilds the identical URL (no connection churn). The provider
+ * may call `start()` before the modal host resolves (a slow or failing session
+ * list must not hold the stream back); it then calls `refreshRouting()` once the
+ * host resolves so the socket moves to the resolved key.
  *
  * @returns The fully-qualified WebSocket URL.
  */
@@ -106,6 +107,8 @@ function buildUpdatesUrl(path = "/v1/sessions/updates"): string {
  */
 export class SessionUpdatesSocket implements UpdatesTransport {
   private ws: WebSocket | null = null;
+  // The URL the current connection was opened with, to spot a stale routing key.
+  private connectedUrl: string | null = null;
   private watched: string[] = [];
   private watchedKey = "";
   private tickets: TicketWatch[] = [];
@@ -258,10 +261,32 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     return () => this.listeners.delete(listener);
   }
 
+  /**
+   * Reconnect right away when the routing key changed since this connection
+   * opened (the modal host resolves after the socket may already be up), so the
+   * stream lands on the replica that receives the user's discovery events.
+   * A no-op when stopped, between connections, or when the key is unchanged.
+   */
+  refreshRouting(): void {
+    const ws = this.ws;
+    if (!this.started || ws === null || this.connectedUrl === buildUpdatesUrl(this.path)) return;
+    this.ws = null;
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+    ws.close();
+    this.clearWatchdog();
+    this.setConnected(false);
+    this.failedAttempts = 0;
+    this.connect();
+  }
+
   private connect(): void {
     let ws: WebSocket;
     try {
-      ws = new WebSocket(buildUpdatesUrl(this.path));
+      this.connectedUrl = buildUpdatesUrl(this.path);
+      ws = new WebSocket(this.connectedUrl);
     } catch (err) {
       // Construction can throw on a malformed URL / blocked context; treat
       // it as a failed open and retry with backoff.

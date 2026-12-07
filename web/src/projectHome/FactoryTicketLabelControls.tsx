@@ -49,6 +49,10 @@ const LABEL_KEY_MAX_CHARS = 64;
 const LABEL_VALUE_MAX_CHARS = 256;
 /** The picker's value for a ticket with no assignee, which the default role takes. */
 const UNASSIGNED = "__unassigned__";
+const LABEL_ICONS = new Map<string, typeof TagIcon>([
+  [NEEDS_HUMAN_LABEL, HandIcon],
+  [ASSIGNEE_LABEL, UserRoundIcon],
+]);
 
 /** A ticket edit the panel runs, which refreshes the ticket and the board when it lands. */
 export type TicketEditWrite = UseMutationResult<unknown, Error, TicketEdit>;
@@ -146,7 +150,7 @@ export function TicketLabelChips({
   );
 }
 
-/** Compact card labels keep their full text accessible and available on hover. */
+/** Each provider keeps an open tooltip from blocking a neighboring label's hover. */
 function CompactLabel({
   label,
   ask,
@@ -160,12 +164,7 @@ function CompactLabel({
     label.key === NEEDS_HUMAN_LABEL
       ? `${needsChip(ask, viewerId).text}${label.value ? `: ${label.value}` : ""}`
       : `${label.key}${label.value ? `: ${label.value}` : ""}${label.retired ? " (retired)" : ""}`;
-  const Icon =
-    label.key === NEEDS_HUMAN_LABEL
-      ? HandIcon
-      : label.key === ASSIGNEE_LABEL
-        ? UserRoundIcon
-        : TagIcon;
+  const Icon = LABEL_ICONS.get(label.key) ?? TagIcon;
   return (
     <TooltipProvider delayDuration={0}>
       <Tooltip>

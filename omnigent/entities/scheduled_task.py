@@ -18,6 +18,7 @@ comments, and schema on "scheduled task"; only presentation strings say
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, get_args
 
@@ -27,6 +28,21 @@ from pydantic import BaseModel, ConfigDict
 # create that leaves them out gets on a server that supports retries.
 MAX_SCHEDULED_TASK_RETRIES = 5
 DEFAULT_SCHEDULED_TASK_RETRIES = 2
+
+# The project an agent-created automation's new sessions are filed into when the
+# call names none; the web dialog's DEFAULT_AUTOMATION_PROJECT uses the same name.
+DEFAULT_AUTOMATION_PROJECT_NAME = "Omnigent Automation"
+
+
+def create_uses_default_automation_project(args: Mapping[str, object]) -> bool:
+    """Whether a ``sys_scheduled_task_create`` call leaves its project to the default.
+
+    It names no project (``project_id: null`` opts out) and doesn't continue a session.
+    """
+    return (
+        "project_name" not in args and "project_id" not in args and args.get("session_id") is None
+    )
+
 
 # What a due occurrence can do while the task's previous run is still going.
 ScheduledTaskOverlapMode = Literal["allow", "skip", "queue"]
