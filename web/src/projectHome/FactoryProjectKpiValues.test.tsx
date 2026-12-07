@@ -1,7 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
-import { factoryKeys, type FactoryKpiValue, type FactoryKpiValues } from "@/lib/factoryApi";
+import {
+  factoryKeys,
+  getFactoryKpiValues,
+  type FactoryKpiValue,
+  type FactoryKpiValues,
+} from "@/lib/factoryApi";
 import { FactoryProjectKpiValues } from "./FactoryProjectKpiValues";
 
 const PROJECT = "project";
@@ -399,4 +404,41 @@ it.each([false, true])("recovers from a transient failure (cached values: %s)", 
   expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
   expect(screen.queryByText("Spend may miss usage.")).toBeNull();
   expect(screen.queryByText("Merged PRs come from saved records.")).toBeNull();
+});
+
+it("leaves a role's own read running when the project's values are refused", async () => {
+  let finishRole: (reply: Reply) => void = () => {};
+  const roleReply = new Promise<Reply>((resolve) => {
+    finishRole = resolve;
+  });
+  let roleSignal: AbortSignal | null | undefined;
+  const { client } = setup((url, signal) => {
+    if (url.searchParams.get("identity_id") === "role-1") {
+      roleSignal = signal;
+      return roleReply;
+    }
+    return [403, { error: { message: "No access" } }];
+  });
+  let roleRead: Promise<FactoryKpiValues> = Promise.resolve(values());
+  act(() => {
+    roleRead = client.fetchQuery({
+      queryKey: factoryKeys.kpiValues(PROJECT, 7, "role-1"),
+      queryFn: ({ signal }) => getFactoryKpiValues(PROJECT, 7, signal, "role-1"),
+    });
+  });
+  await waitFor(() => expect(roleSignal).toBeDefined());
+
+  fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
+  await waitFor(() =>
+    expect(client.getQueryData(factoryKeys.kpiValuesRefusal(PROJECT))).toBe("denied"),
+  );
+  expect(roleSignal?.aborted).toBe(false);
+  await act(async () => {
+    finishRole([200, values([metric({ name: "Role value" })])]);
+    await roleRead;
+  });
+  expect(
+    client.getQueryData<FactoryKpiValues>(factoryKeys.kpiValues(PROJECT, 7, "role-1"))?.kpis[0]
+      .name,
+  ).toBe("Role value");
 });

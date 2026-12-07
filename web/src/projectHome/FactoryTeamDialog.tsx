@@ -988,9 +988,6 @@ function IdentityPane({
         <InlineError error={save.error} />
         {saved && <SavedNote>{saved}</SavedNote>}
       </form>
-      {access.canManage && !identity.is_lead && (
-        <ManagerIdentityActions projectId={projectId} identity={identity} onDeleted={onDeleted} />
-      )}
       {betaAvailable && !identity.is_lead && (
         <section
           aria-label={`${identity.name} KPIs`}
@@ -1002,6 +999,9 @@ function IdentityPane({
           </p>
           <FactoryRoleKpiValues projectId={projectId} identityId={identity.id} />
         </section>
+      )}
+      {access.canManage && !identity.is_lead && (
+        <ManagerIdentityActions projectId={projectId} identity={identity} onDeleted={onDeleted} />
       )}
     </>
   );

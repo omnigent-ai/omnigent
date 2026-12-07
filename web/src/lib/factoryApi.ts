@@ -145,6 +145,8 @@ export interface FactoryKpiValues {
   partial: boolean;
   skipped: number;
   skipped_by_source: Record<string, number>;
+  /** On a role's read, how its values are attributed; null or absent for the project's. */
+  role_scope?: string | null;
 }
 
 export interface FactoryMergedPr {

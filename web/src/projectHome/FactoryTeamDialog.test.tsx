@@ -59,11 +59,11 @@ interface Recorded {
 
 type Reply = [status: number, body: unknown];
 
-function kpi(name: string, value: number): FactoryKpiValue {
+function kpi(name: string, value: number, metric = "tickets_shipped"): FactoryKpiValue {
   return {
     name,
     why: "Track the role's work",
-    metric: "tickets_shipped",
+    metric,
     target: null,
     direction: null,
     not_measured_reason: null,
@@ -183,7 +183,22 @@ function serve({
     if (fromOverride) return fromOverride;
     if (betaAvailable && path === `${PROJECT}/kpis/values`) {
       const identityId = search.get("identity_id");
-      return [200, kpiValues(identityId === null ? [] : (roleKpis[identityId] ?? []))];
+      if (identityId === null) return [200, kpiValues([])];
+      // As the server does, a role read lists every approximation and how roles are counted.
+      return [
+        200,
+        {
+          ...kpiValues(roleKpis[identityId] ?? []),
+          approximate: true,
+          approximation_reasons: [
+            "lossy_spend_collection",
+            "cached_pr_snapshot",
+            "undated_prs_excluded",
+          ],
+          partial: roleKpis[identityId]?.some((item) => item.name === "Partly read") ?? false,
+          role_scope: "Current assignee identity IDs and root-session role labels",
+        },
+      ];
     }
     if (path === "/v1/sessions/projects") {
       return [200, owned ? [{ id: PROJECT_ID, name: "Payments" }] : []];
@@ -2420,6 +2435,14 @@ describe("a role's KPIs in the Team", () => {
     const designer = await within(dialog).findByRole("region", { name: "Designer KPIs" });
     expect(await within(designer).findByText("Layouts shipped")).toBeInTheDocument();
     expect(designer).not.toHaveTextContent("Reviews done");
+    // A compact tile, with only the caveats that bear on this role's measures.
+    expect(designer).not.toHaveTextContent("Selected window");
+    expect(designer).not.toHaveTextContent("Trend");
+    expect(designer).toHaveTextContent(
+      "Counts work by the role’s current assignees; past ownership isn’t reconstructed.",
+    );
+    expect(designer).not.toHaveTextContent("Spend may miss usage.");
+    expect(designer).not.toHaveTextContent("Merged PRs come from saved records.");
     pick(dialog, "Reviewer");
     const reviewer = await within(dialog).findByRole("region", { name: "Reviewer KPIs" });
     expect(await within(reviewer).findByText("Reviews done")).toBeInTheDocument();
@@ -2427,6 +2450,23 @@ describe("a role's KPIs in the Team", () => {
       `${PROJECT}/kpis/values?days=7&identity_id=${DESIGNER_ID}`,
       `${PROJECT}/kpis/values?days=7&identity_id=${REVIEWER_ID}`,
     ]);
+  });
+
+  it("keeps the caveats that apply to a role's measures, and its partial-read notice", async () => {
+    serve({
+      owned: true,
+      betaAvailable: true,
+      roleKpis: { [DESIGNER_ID]: [kpi("Partly read", 2, "merged_prs")] },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    const tiles = await within(dialog).findByRole("region", { name: "Designer KPIs" });
+    await within(tiles).findByText("Partly read");
+    expect(within(tiles).getByRole("status")).toHaveTextContent("Values may be incomplete.");
+    expect(tiles).toHaveTextContent("Merged PRs come from saved records.");
+    expect(tiles).toHaveTextContent("PRs without a recorded merge date are excluded.");
+    expect(tiles).not.toHaveTextContent("Spend may miss usage.");
   });
 
   it("says quietly when a role has no KPIs yet", async () => {
