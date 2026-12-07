@@ -526,8 +526,17 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
     if replacement == "created-before-error":
         assert len(created_before_error) == 1
         failed_id = created_before_error[0]
-        assert env.tasks.get(failed_id) is None
-        assert env.app.state.permission_store.list_for_scheduled_task(failed_id)[0] == []
+        # An ambiguous creation may contain an accepted edit or grant; keep it stopped.
+        assert env.tasks.get(failed_id).state == "paused"
+        assert env.app.state.permission_store.list_for_scheduled_task(failed_id)[0]
+        assert env.tasks.get(task_id).state == "paused"
+        assert (
+            env.app.state.factory.beta.get_doc(env.project, "slack_binding", env.binding).payload[
+                "manager_task_id"
+            ]
+            == failed_id
+        )
+        return
     if replacement == "lost_binding":
         assert env.tasks.get(task_id).state == "paused"
         saved = env.app.state.factory.beta.get_doc(env.project, "slack_binding", env.binding)
@@ -628,6 +637,18 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
     assert continuation.labels[SCHEDULED_TASK_ORIGIN_LABEL_KEY] == created.id
     assert continuation.agent_id == created.agent_id == original.agent_id
     assert _usable_manager_session(env.app.state.factory, created) == continuation.id
+    if replacement == "post-retire-read":
+        # A failed marker release holds polling until an explicit stale-hold recovery.
+        assert "held" in pause_unbound_manager(
+            env.app.state.factory, env.tasks, created, (env.project, env.binding)
+        )
+        now = env.app.state.factory.beta.now()
+        monkeypatch.setattr(env.app.state.factory.beta, "_clock", lambda: now + 601)
+        recovered = await env.client.post(
+            f"/v1/projects/{env.project}/slack/links/{env.binding}/repair"
+        )
+        assert recovered.status_code == 200, recovered.text
+        assert recovered.json()["manager_task_id"] == created.id
     assert (
         pause_unbound_manager(
             env.app.state.factory, env.tasks, created, (env.project, env.binding)
@@ -652,7 +673,7 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure", ["none", "pause", "label", "binding", "delete", "grants", "resume", "sandbox"]
+    "failure", ["none", "hold", "label", "binding", "delete", "grants", "resume", "sandbox"]
 )
 async def test_manual_association_stops_displaced_automatic_manager(
     manager: Any,
@@ -693,17 +714,11 @@ async def test_manual_association_stops_displaced_automatic_manager(
         remove=removed_timers.append, update=lambda task: None
     )
     env.app.state.scheduled_task_dispatch_enabled = False
-    update = env.tasks.update
     labels = env.app.state.factory.conversation_store.set_labels
     metadata = env.app.state.factory.beta.update_claim_metadata
 
     def refuse(*args: Any, **kwargs: Any) -> Any:
         raise OmnigentError("Operation failed", code=ErrorCode.CONFLICT)
-
-    def pause(task_id: str, **kwargs: Any) -> Any:
-        if task_id == automatic_id and kwargs.get("state") == "paused":
-            return refuse()
-        return update(task_id, **kwargs)
 
     def label(session_id: str, values: Any) -> Any:
         if session_id == env.source:
@@ -739,8 +754,8 @@ async def test_manual_association_stops_displaced_automatic_manager(
         # A driver fault after binding commit must not leave the displaced manager behind.
         sa.event.listen(engine, "before_cursor_execute", refuse_resume)
     with monkeypatch.context() as fault:
-        if failure == "pause":
-            fault.setattr(env.tasks, "update", pause)
+        if failure == "hold":
+            fault.setattr(env.app.state.factory.beta, "update_claim_metadata", refuse)
         elif failure == "label":
             fault.setattr(env.app.state.factory.conversation_store, "set_labels", label)
         elif failure == "binding":
@@ -766,7 +781,7 @@ async def test_manual_association_stops_displaced_automatic_manager(
         assert env.tasks.get(automatic_id) is None
         assert permissions.list_for_scheduled_task(automatic_id)[0] == []
         return
-    if failure in ("pause", "label", "binding", "sandbox"):
+    if failure in ("hold", "label", "binding", "sandbox"):
         assert response.status_code in (400, 404, 409), response.text
         assert saved.payload["manager_task_id"] == automatic_id
         assert env.tasks.get(automatic_id).state == "active"

@@ -739,7 +739,7 @@ async def test_manager_drift_is_visible_and_repairable(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["damaged", "pause", "binding", "delete", "grants", "none"])
+@pytest.mark.parametrize("failure", ["damaged", "hold", "binding", "delete", "grants", "none"])
 async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
     make: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -771,19 +771,13 @@ async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
     tasks.create_run(uuid.uuid4().hex, task_id, "succeeded", 1)
     permissions = app.state.permission_store
     permissions.grant_for_scheduled_task(BOB, task_id, LEVEL_READ)
-    update = tasks.update
 
     def refuse(*args: Any, **kwargs: Any) -> Any:
         raise OmnigentError("Operation failed", code=ErrorCode.CONFLICT)
 
-    def pause(selected: str, **kwargs: Any) -> Any:
-        if selected == task_id and kwargs.get("state") == "paused":
-            return refuse()
-        return update(selected, **kwargs)
-
     with monkeypatch.context() as fault:
-        if failure == "pause":
-            fault.setattr(tasks, "update", pause)
+        if failure == "hold":
+            fault.setattr(app.state.factory.beta, "update_claim_metadata", refuse)
         elif failure == "binding":
             fault.setattr(app.state.factory.beta, "delete_with_claim", refuse)
         elif failure == "delete":
@@ -791,7 +785,7 @@ async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
         elif failure == "grants":
             fault.setattr(permissions, "delete_for_scheduled_task", refuse)
         response = await client.delete(path)
-    if failure in ("pause", "binding"):
+    if failure in ("hold", "binding"):
         assert response.status_code == 409, response.text
         assert tasks.get(task_id).state == "active"
         assert len(tasks.list_runs(task_id)[0]) == 1
@@ -1042,46 +1036,90 @@ async def test_manager_reservation_cannot_overwrite_a_changed_association(make: 
 
 
 @pytest.mark.asyncio
-async def test_repair_refuses_while_unlink_has_stopped_the_manager(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.parametrize("change", ["rollback-pause", "retargeted", "edit-before-retire"])
+async def test_unlink_preserves_accepted_manager_changes(make: Any, change: str) -> None:
+    """Unlink must not reactivate, delete or retire configuration accepted from the owner."""
     import asyncio
     import threading
 
+    from omnigent.factory.beta.slack_manager import manager_configuration
+
     app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
     binding = (await _link(client, project)).json()
     tasks = app.state.scheduled_task_store
     task_id = binding["manager_task_id"]
-    stopped, finish = threading.Event(), threading.Event()
-    update = tasks.update
-
-    def stop_then_wait(*args: Any, **kwargs: Any) -> Any:
-        result = update(*args, **kwargs)
-        if kwargs.get("state") == "paused":
-            stopped.set()
-            assert finish.wait(30), "Unlink was not released"
-        return result
-
-    monkeypatch.setattr(tasks, "update", stop_then_wait)
     path = f"{_links(project)}/{binding['id']}"
-    unlinking = asyncio.create_task(client.delete(path))
+    if change == "retargeted":
+        other = (await client.post(_links(project), json={"channel_id": "C0OTHER"})).json()
+        updated = await client.patch(
+            f"/v1/scheduled-tasks/{task_id}",
+            json={"prompt": manager_configuration(project, other["id"], "C0OTHER")["prompt"]},
+        )
+        assert updated.status_code == 200, updated.text
+        associated = await client.put(
+            f"{_links(project)}/{other['id']}/manager", json={"task_id": task_id}
+        )
+        assert associated.status_code == 200, associated.text
+        winner = tasks.get(task_id)
+        assert (await client.delete(path)).status_code == 200
+        assert tasks.get(task_id) == winner
+        assert (await client.get(_links(project))).json()["data"][0]["manager_task_id"] == task_id
+        return
+
+    reached, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    blocked = False
+    marked = False
+    engine = app.state.factory.beta._engine
+
+    def after_marker(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        nonlocal marked
+        if sql.lstrip().upper().startswith("UPDATE BETA_FACTORY_DOCS"):
+            marked = True
+
+    def before_unlink(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        nonlocal blocked
+        begins_removal = (
+            sql.strip().upper() == "BEGIN IMMEDIATE" and marked
+            if engine.dialect.name == "sqlite"
+            else sql.lstrip().upper().startswith("DELETE FROM BETA_FACTORY_DOCS")
+        )
+        if not blocked and begins_removal:
+            blocked = True
+            loop.call_soon_threadsafe(reached.set)
+            assert release.wait(30)
+            if change == "rollback-pause":
+                raise sa.exc.SQLAlchemyError("The binding removal failed")
+
+    sa.event.listen(engine, "after_cursor_execute", after_marker)
+    sa.event.listen(engine, "before_cursor_execute", before_unlink)
+    removing = asyncio.create_task(client.delete(path))
     try:
-        assert await asyncio.to_thread(stopped.wait, 30)
-        assert tasks.get(task_id).state == "paused"
-        repair = await client.post(f"{path}/repair")
+        await asyncio.wait_for(reached.wait(), 30)
+        assert (await client.post(f"{path}/repair")).status_code == 409
+        patch = {"state": "paused"} if change == "rollback-pause" else {"name": "Owner edit"}
+        edited = await client.patch(f"/v1/scheduled-tasks/{task_id}", json=patch)
+        assert edited.status_code == 200, edited.text
+        winner = tasks.get(task_id)
     finally:
-        finish.set()
-        removed = await unlinking
-    assert repair.status_code == 409, repair.text
-    assert removed.status_code == 200, removed.text
-    assert app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"]) is None
-    task = tasks.get(task_id)
-    assert task is None or task.state == "deleted"
+        release.set()
+        try:
+            removed = await removing
+        except sa.exc.SQLAlchemyError:
+            assert change == "rollback-pause"
+            removed = None
+        sa.event.remove(engine, "before_cursor_execute", before_unlink)
+        sa.event.remove(engine, "after_cursor_execute", after_marker)
+    if change != "rollback-pause":
+        assert removed is not None and removed.status_code == 200, removed.text if removed else ""
+    assert tasks.get(task_id) == winner
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["unlink", "repair"])
 async def test_unlink_recovers_an_abandoned_manager_operation_after_ten_minutes(
-    make: Any, monkeypatch: pytest.MonkeyPatch
+    make: Any, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
@@ -1096,15 +1134,37 @@ async def test_unlink_recovers_an_abandoned_manager_operation_after_ten_minutes(
         claim_kind=slack_link.CLAIM_KIND,
     )
     path = f"{_links(project)}/{binding['id']}"
-    assert (await client.delete(path)).status_code == 409
+
+    async def changing() -> httpx.Response:
+        return await (
+            client.delete(path) if operation == "unlink" else client.post(f"{path}/repair")
+        )
+
+    assert (await changing()).status_code == 409
+    held = (await client.get(_links(project))).json()["data"][0]
+    assert held["manager_state"] == "needs_repair" and "held" in held["manager_reason"]
     assert tasks.get(binding["manager_task_id"]).state == "active"
     assert (
         store.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload["manager_operation"]
         == marker
     )
     monkeypatch.setattr(store, "_clock", lambda: started + 10 * 60 + 1)
-    removed = await client.delete(path)
+    stale = (await client.get(_links(project))).json()["data"][0]
+    assert "previous repair did not finish" in stale["manager_reason"].lower()
+    from omnigent.factory.beta.slack_manager import pause_unbound_manager
+
+    before = tasks.get(binding["manager_task_id"])
+    assert "held" in pause_unbound_manager(
+        app.state.factory, tasks, before, (project, binding["id"])
+    )
+    assert tasks.get(before.id) == before
+    removed = await changing()
     assert removed.status_code == 200, removed.text
+    if operation == "repair":
+        current = store.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+        assert current.payload["manager_operation"] is None
+        assert tasks.get(current.payload["manager_task_id"]).state == "active"
+        return
     assert store.get_doc(project, slack_link.BINDING_KIND, binding["id"]) is None
     task = tasks.get(binding["manager_task_id"])
     assert task is None or task.state == "deleted"
@@ -1209,7 +1269,8 @@ async def test_link_retries_a_failed_initial_manager_creation(
         )
     else:
         assert attempted[0] != attempted[1] == retried.json()["manager_task_id"]
-    assert retried.json()["manager_state"] == ("paused" if creation == "committed" else "active")
+    # Adoption keeps the task's intended state; the marker held polling until attachment.
+    assert retried.json()["manager_state"] == "active"
     assert tasks.get(retried.json()["manager_task_id"]).session_id is not None
     assert len(tasks.list(owner_user_id=ALICE)) == 1
     assert len((await client.get(_links(project))).json()["data"]) == 1
@@ -1267,7 +1328,10 @@ def _mount_automations(app: FastAPI) -> None:
         "shared-edit",
         "shared-pause",
         "replacement-pause",
+        "replacement-edit",
+        "replacement-name",
         "shared-pause-intent-failure",
+        "shared-pause-beta-down",
         "manual-pause",
         "move-before-lease",
         "fire-before-lease",
@@ -1295,7 +1359,7 @@ async def test_owner_pause_wins_during_repair(
             {"created_manager_task_id": None},
             claim_kind=slack_link.CLAIM_KIND,
         )
-    if owner_action.startswith("shared-") or owner_action == "replacement-pause":
+    if owner_action.startswith(("shared-", "replacement-")):
         from omnigent.server.auth import LEVEL_READ
 
         app.state.permission_store.grant_for_scheduled_task(BOB, original.id, LEVEL_READ)
@@ -1346,20 +1410,22 @@ async def test_owner_pause_wins_during_repair(
             app.state.host_store.upsert_on_connect(host_b, "owner-second-host", ALICE)
             app.state.host_registry.online.add(host_b)
             move = {"host_id": host_b, "workspace": "/owner-moved"}
-        if owner_action == "replacement-pause":
+        if owner_action.startswith("replacement-"):
             selected = app.state.factory.beta.get_doc(
                 project, slack_link.BINDING_KIND, binding["id"]
             ).payload["manager_task_id"]
             assert selected != original.id
 
         def refuse_intent(_connection: Any, _cursor: Any, sql: str, *_args: Any) -> None:
-            if sql.lstrip().upper().startswith("UPDATE BETA_FACTORY_DOCS"):
+            if sql.lstrip().upper().startswith("UPDATE BETA_FACTORY_DOCS") or (
+                owner_action == "shared-pause-beta-down" and "beta_factory_docs" in sql
+            ):
                 from sqlalchemy.exc import SQLAlchemyError
 
                 raise SQLAlchemyError("The database cannot save this intent")
 
         engine = app.state.factory.beta._engine
-        if owner_action == "shared-pause-intent-failure":
+        if owner_action in ("shared-pause-intent-failure", "shared-pause-beta-down"):
             sa.event.listen(engine, "before_cursor_execute", refuse_intent)
         try:
             changed = None
@@ -1371,6 +1437,8 @@ async def test_owner_pause_wins_during_repair(
                     json=(
                         move
                         if move is not None
+                        else {"name": "Owner's replacement name"}
+                        if owner_action == "replacement-name"
                         else {"state": "paused"}
                         if owner_action == "pause" or "pause" in owner_action
                         else {"session_id": None}
@@ -1383,21 +1451,31 @@ async def test_owner_pause_wins_during_repair(
         finally:
             if owner_action == "shared-pause-intent-failure":
                 sa.event.remove(engine, "before_cursor_execute", refuse_intent)
-        if owner_action == "shared-pause-intent-failure":
-            assert changed is not None
-            assert changed.status_code == 409, changed.text
-            assert "Could not confirm" in changed.text and "try again" in changed.text
-        elif owner_action != "fire-before-lease":
+        if owner_action != "fire-before-lease":
             assert changed is not None
             assert changed.status_code == 200, changed.text
         winner = tasks.get(original.id)
+        replacement_winner = tasks.get(selected) if selected != original.id else None
     finally:
         release.set()
         release_database.set()
-        result = await repairing
+        try:
+            result = await repairing
+        except sa.exc.SQLAlchemyError:
+            assert owner_action == "shared-pause-beta-down"
+            result = None
+        finally:
+            if owner_action == "shared-pause-beta-down":
+                sa.event.remove(engine, "before_cursor_execute", refuse_intent)
         if before_lease:
             sa.event.remove(beta_engine, "checkout", hold_lease_checkout)
     saved = tasks.get(original.id)
+    if owner_action == "shared-pause-beta-down":
+        assert all(row.state != "active" for row in tasks.list(owner_user_id=ALICE))
+        held = (await client.get(_links(project))).json()["data"][0]
+        assert held["manager_state"] == "needs_repair" and "held" in held["manager_reason"]
+        return
+    assert result is not None
     if owner_action == "fire-before-lease":
         assert result.status_code == 200, result.text
         assert saved.last_run_at == winner.last_run_at
@@ -1410,9 +1488,23 @@ async def test_owner_pause_wins_during_repair(
         after = {row.id for row in conversations.list_conversations(limit=100).data}
         assert after - before_sessions == {winner.session_id}
     elif owner_action == "shared-pause-intent-failure":
-        assert result.status_code == 200, result.text
+        assert result.status_code == 409, result.text
+        assert all(row.state != "active" for row in tasks.list(owner_user_id=ALICE))
+    elif owner_action in ("replacement-edit", "replacement-pause", "replacement-name"):
+        assert result.status_code == 409, result.text
+        assert replacement_winner is not None
+        retained = tasks.get(replacement_winner.id)
+        assert retained is not None and retained.prompt == replacement_winner.prompt
+        assert retained.name == replacement_winner.name
+        assert retained.state == "paused"
+        assert tasks.get(original.id).state == "paused"
         current = (await client.get(_links(project))).json()["data"][0]
-        assert tasks.get(current["manager_task_id"]).state == "active"
+        assert current["manager_task_id"] == retained.id
+        assert "review" in current["manager_reason"].lower()
+        audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
+        conflict = next(row for row in audit if row["action"] == "manager_repair_conflict")
+        assert conflict["original_task_id"] == original.id
+        assert conflict["manager_task_id"] == retained.id
     elif owner_action in ("pause", "shared-pause", "replacement-pause", "manual-pause"):
         assert result.status_code in (200, 409), result.text
         current = (await client.get(_links(project))).json()["data"][0]
@@ -1441,6 +1533,44 @@ async def test_owner_pause_wins_during_repair(
             assert [row.id for row in tasks.list(owner_user_id=ALICE)] == [original.id]
             links = (await client.get(_links(project))).json()["data"]
             assert links[0]["manager_task_id"] == original.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["pause", "resume", "host-edit"])
+async def test_manager_pause_ignores_unavailable_beta(
+    make: Any, monkeypatch: pytest.MonkeyPatch, db_uri: str, action: str
+) -> None:
+    """Beta outages cannot prevent core edits; session replacement falls back to paused."""
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    binding = (await _link(client, project)).json()
+    task_id = binding["manager_task_id"]
+    tasks = app.state.scheduled_task_store
+    change: dict[str, Any] = {"state": "paused"}
+    if action == "resume":
+        tasks.update(task_id, state="paused")
+        change = {"state": "active"}
+    elif action == "host-edit":
+        change = {"host_id": _connect_manager_host(app, db_uri, monkeypatch)}
+    engine = app.state.factory.beta._engine
+
+    def refuse_binding(_connection: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if sql.lstrip().upper().startswith("SELECT") and "beta_factory_docs" in sql:
+            raise sa.exc.SQLAlchemyError("The binding is unavailable")
+
+    sa.event.listen(engine, "before_cursor_execute", refuse_binding)
+    try:
+        with recorded_statements(engines=[engine]) as statements:
+            paused = await client.patch(f"/v1/scheduled-tasks/{task_id}", json=change)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", refuse_binding)
+    assert paused.status_code == 200, paused.text
+    saved = tasks.get(task_id)
+    assert saved.state == ("active" if action == "resume" else "paused")
+    if action == "host-edit":
+        assert saved.host_id == change["host_id"] and saved.session_id is None
+    if action == "pause":
+        assert statements == []
 
 
 @pytest.mark.asyncio
@@ -1486,7 +1616,7 @@ async def test_privacy_repair_keeps_paused_until_owner_resumes(make: Any) -> Non
 @pytest.mark.asyncio
 @pytest.mark.parametrize("activation", ["sessionless-resume", "explicit-reset"])
 async def test_shared_automation_cannot_resume_as_manager(make: Any, activation: str) -> None:
-    """Shared-task conversion bypassed Resume's refusal; both paths escaped review."""
+    """Shared managers cannot prepare private continuations through Reset or Resume."""
     from omnigent.server.auth import LEVEL_READ
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
@@ -1852,7 +1982,6 @@ async def test_automation_reset_skips_manager_hook_without_beta_reads(
         pytest.fail("Manager routing must not run")
 
     app.state.factory.slack_manager_prepare_reset = unexpected
-    app.state.factory.slack_manager_record_pause = unexpected
     app.state.factory.slack_manager_check_host = unexpected_host_check
     before = tasks.get(task_id)
     with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
@@ -2144,7 +2273,8 @@ async def test_manager_keeps_a_valid_pin_when_the_lead_moves(
         monkeypatch.setattr(_workspace_validation, "_ask_host_stat", observed_stat)
         body = {"host_id": requested, "workspace": "/owner-chosen"}
         baseline = await client.patch(f"/v1/scheduled-tasks/{ordinary_id}", json=body)
-        # Ordinary host validation does not check registration generations at this head.
+        # Ordinary host validation checks ownership; manager placement also checks
+        # the registration generation.
         assert (
             baseline.status_code == 200
             if pin_state == "revoked"

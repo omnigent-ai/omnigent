@@ -30,7 +30,6 @@ from omnigent.factory.beta.slack_manager import (
     manager_binding_problem,
     pause_unbound_manager,
     prepare_manager_reset,
-    record_manager_pause,
 )
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.beta.usage import record_turn_end
@@ -76,9 +75,6 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
     previous_reset = runtime.slack_manager_prepare_reset
     reset = partial(prepare_manager_reset, runtime)
     runtime.slack_manager_prepare_reset = reset
-    previous_pause = runtime.slack_manager_record_pause
-    pause = partial(record_manager_pause, runtime)
-    runtime.slack_manager_record_pause = pause
     previous_resume = runtime.slack_manager_resume_problem
     resume = partial(manager_binding_problem, runtime)
     runtime.slack_manager_resume_problem = resume
@@ -100,8 +96,6 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
         runtime.slack_manager_loop = previous_loop
         if runtime.slack_manager_prepare_reset is reset:
             runtime.slack_manager_prepare_reset = previous_reset
-        if runtime.slack_manager_record_pause is pause:
-            runtime.slack_manager_record_pause = previous_pause
         if runtime.slack_manager_resume_problem is resume:
             runtime.slack_manager_resume_problem = previous_resume
         if runtime.slack_manager_preflight is preflight:

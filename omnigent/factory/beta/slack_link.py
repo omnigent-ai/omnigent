@@ -92,7 +92,11 @@ def claimed_binding(
         return None
     payload = binding.payload
     channel = payload.get("channel_id")
-    if payload.get("manager_task_id") != task_id or not isinstance(channel, str):
+    if (
+        payload.get("manager_operation") is not None
+        or payload.get("manager_task_id") != task_id
+        or not isinstance(channel, str)
+    ):
         return None
     if not CHANNEL_ID.fullmatch(channel):
         return None
@@ -124,8 +128,10 @@ def _cleaned(body: SlackLinkBody) -> tuple[str, str | None, str | None]:
     return channel_id, team_id, (body.channel_name or "").strip().lstrip("#") or None
 
 
-def _link_json(binding_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    return {
+def _link_json(
+    binding_id: str, payload: dict[str, Any], *, now: float | None = None
+) -> dict[str, Any]:
+    result = {
         "object": "project.slack_link",
         "id": binding_id,
         "channel_id": payload.get("channel_id"),
@@ -139,6 +145,18 @@ def _link_json(binding_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             else {}
         ),
     }
+    if now is not None and payload.get("manager_operation") is not None:
+        result["manager_state"] = "needs_repair"
+        result["manager_reason"] = (
+            "A previous repair did not finish; click Repair. Polling is held."
+            if manager_operation_expired(payload["manager_operation"], now)
+            else "Repair is in progress; polling is held."
+        )
+    elif payload.get("manager_repair_conflict"):
+        result["manager_reason"] = (
+            "Review the retained automation, then Repair and Resume from Automations."
+        )
+    return result
 
 
 def list_links(
@@ -151,7 +169,11 @@ def list_links(
     """One page of the project's links, in id order."""
     page = store.list_docs(project_id, BINDING_KIND, after=after, limit=limit)
     return Page(
-        [_link_json(doc.key, doc.payload) for doc in page.items if doc.payload["v"] == 1],
+        [
+            _link_json(doc.key, doc.payload, now=store.now())
+            for doc in page.items
+            if doc.payload["v"] == 1
+        ],
         page.next_cursor,
     )
 
@@ -175,6 +197,11 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
     Like every beta event, it can be lost: a refused or failed append is logged, and
     the change it records still stands.
     """
+    if action == "manager_reference_cleared":
+        detail.setdefault(
+            "reason",
+            "The automation now targets another Slack link; only this reference was removed.",
+        )
     try:
         store.append_events(project_id, AUDIT_STREAM, [{"v": 1, "action": action, **detail}])
     except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError) as error:
@@ -238,6 +265,14 @@ def link(
     return _link_json(binding_id, payload)
 
 
+def manager_operation_expired(operation: Any, now: float) -> bool:
+    return (
+        isinstance(operation, dict)
+        and type(operation.get("started_at")) is int
+        and operation["started_at"] <= int(now) - MANAGER_OPERATION_TIMEOUT_SECONDS
+    )
+
+
 @contextmanager
 def manager_operation(
     store: SqlAlchemyBetaFactoryStore, project_id: str, binding_id: str
@@ -274,20 +309,22 @@ def manager_operation(
             raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
         yield current.payload
     finally:
-        try:
-            store.cleanup_claim_metadata(
-                project_id,
-                BINDING_KIND,
-                binding_id,
-                {"manager_operation": None},
-                claim_kind=CLAIM_KIND,
-                expected_metadata={"manager_operation": marker},
-            )
-        except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError) as error:
-            # Cleanup must not replace the operation's result or its original error.
-            _logger.warning(
-                "Could not release the Slack manager operation (%s)", type(error).__name__
-            )
+        # Expiry permits takeover; it never releases polling on its own.
+        if not manager_operation_expired(marker, store.now()):
+            try:
+                store.cleanup_claim_metadata(
+                    project_id,
+                    BINDING_KIND,
+                    binding_id,
+                    {"manager_operation": None},
+                    claim_kind=CLAIM_KIND,
+                    expected_metadata={"manager_operation": marker},
+                )
+            except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError) as error:
+                # Cleanup must not replace the operation's result or its original error.
+                _logger.warning(
+                    "Could not release the Slack manager operation (%s)", type(error).__name__
+                )
 
 
 def unlink(
@@ -316,6 +353,11 @@ def _audit_json(event: Event) -> dict[str, Any]:
         **({"code": payload["code"]} if "code" in payload else {}),
         **({"reason": payload["reason"]} if "reason" in payload else {}),
         **(
+            {"original_task_id": payload["original_task_id"]}
+            if "original_task_id" in payload
+            else {}
+        ),
+        **(
             {"manager_task_id": payload["manager_task_id"]} if "manager_task_id" in payload else {}
         ),
         "created_at": event.created_at,
@@ -343,19 +385,21 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if task is not None:
                 scheduler.update(task)
 
-    def restore_before_commit(
-        request: Request, project_id: str, binding_id: str, previous: Any, operation: Any
-    ) -> None:
-        from omnigent.factory.beta.slack_manager import restore_manager
+    def retire_committed(*args: Any, **kwargs: Any) -> str:
+        from omnigent.factory.beta.slack_manager import (
+            _ManagerRetirementConflict,
+            _pause_repair_snapshot,
+            retire_manager,
+        )
 
         try:
-            current = beta(request).get_doc(project_id, BINDING_KIND, binding_id)
-            if current is not None and current.payload.get("manager_operation") == operation:
-                restore_manager(request.app.state.scheduled_task_store, previous, current.payload)
-        except Exception as error:  # noqa: BLE001 - Keep the original result.
-            _logger.warning(
-                "Could not restore Slack manager before binding commit (%s)", type(error).__name__
-            )
+            action = retire_manager(*args, **kwargs)
+            if action == "manager_removal_failed" and kwargs.get("snapshot") is not None:
+                _pause_repair_snapshot(args[0], kwargs["snapshot"])
+            return action
+        except _ManagerRetirementConflict:
+            _logger.warning("Retained an owner-edited Slack manager after binding commit")
+            return "manager_removal_failed"
 
     async def check_manager_host(
         request: Request, caller: BetaCaller, binding: dict[str, Any] | None
@@ -478,7 +522,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 lead_started=lead_started,
             )
             if found["manager_state"] in ("needs_repair", "lead_not_started"):
-                found["manager_reason"] = reason or "Use Repair to restore this Slack manager"
+                found["manager_reason"] = (
+                    found.get("manager_reason")
+                    or reason
+                    or "Use Repair to restore this Slack manager"
+                )
         return {"object": "list", "data": page.items, "next_cursor": page.next_cursor}
 
     @router.post(base + "/links")
@@ -551,7 +599,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, binding_id: str, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         """Remove a link, so any project can link its channel."""
-        from omnigent.factory.beta.slack_manager import pause_manager, retire_manager
+        from omnigent.factory.beta.slack_manager import _require_owner
 
         key = parse_id(binding_id)
         store = beta(request)
@@ -571,7 +619,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 tasks = request.app.state.factory.slack_manager_tasks()
                 if task_id and tasks is None:
                     raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
-                previous = pause_manager(tasks, payload, actor=caller.user_id) if task_id else None
+                previous = tasks.get(task_id) if task_id else None
+                if previous is not None:
+                    _require_owner(previous, caller.user_id)
                 try:
                     current = store.get_doc(caller.project.id, BINDING_KIND, key)
                     if (
@@ -588,17 +638,16 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                             "This project has no such Slack link", code=ErrorCode.NOT_FOUND
                         )
                 except Exception:
-                    restore_before_commit(
-                        request, caller.project.id, key, previous, payload.get("manager_operation")
-                    )
                     raise
                 if task_id:
-                    retired = retire_manager(
+                    retired = retire_committed(
                         tasks,
                         caller.project.id,
                         payload,
                         actor=caller.user_id,
                         permissions=request.app.state.factory.slack_manager_permissions,
+                        snapshot=previous,
+                        target=(caller.project.id, key),
                     )
                     record(
                         store,
@@ -723,7 +772,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             destination = project_router(state.factory, caller.project)
             if destination is None or destination.active_session_id is None:
                 raise _invalid("Start the Lead before associating this Slack manager")
-            from omnigent.factory.beta.slack_manager import pause_manager, retire_manager
+            from omnigent.factory.beta.slack_manager import _require_owner
 
             store = beta(request)
             previous = store.get_doc(caller.project.id, BINDING_KIND, key)
@@ -734,9 +783,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             displaced = previous.payload.get("created_manager_task_id")
             old_task = None
             if displaced and displaced != task.id:
-                old_task = pause_manager(
-                    tasks, {**previous.payload, "manager_task_id": displaced}, actor=caller.user_id
-                )
+                old_task = tasks.get(displaced)
+                if old_task is not None:
+                    _require_owner(old_task, caller.user_id)
             committed = False
             try:
                 # Mark the source before enabling delivery; the binding remains authoritative.
@@ -778,23 +827,17 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
                     tasks.update(task.id, state="active", guard=unchanged)
             except Exception:
-                if not committed:
-                    restore_before_commit(
-                        request,
-                        caller.project.id,
-                        key,
-                        old_task,
-                        previous.payload.get("manager_operation"),
-                    )
                 raise
             finally:
                 if committed and displaced and displaced != task.id:
-                    retired = retire_manager(
+                    retired = retire_committed(
                         tasks,
                         caller.project.id,
                         {**previous.payload, "manager_task_id": displaced},
                         actor=caller.user_id,
                         permissions=state.factory.slack_manager_permissions,
+                        snapshot=old_task,
+                        target=(caller.project.id, key),
                     )
                     stopped_tasks.append(displaced)
                     record(
