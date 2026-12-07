@@ -173,6 +173,8 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
         approximate: false,
         approximation_reasons: [],
       });
+    if (path === `${PROJECT}/factory/beta/spend/attribution/tickets/${TICKET_ID}`)
+      return json({ error: { code: "conflict", message: "Snapshot not calculated" } }, 409);
     if (path === `${PROJECT}/identities`) return json({ ...page(ROLES), router_identity_id: null });
     if (path === `${PROJECT}/tickets/summary`)
       return json({

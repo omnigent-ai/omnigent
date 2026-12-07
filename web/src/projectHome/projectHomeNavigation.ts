@@ -12,6 +12,8 @@ export function projectSessionPanelSearch(sessionId: string): string {
 
 /** The project home's query parameter naming the ticket in its side panel. */
 export const PROJECT_PANEL_TICKET_PARAM = "ticket";
+/** Reserved panel state; real ticket IDs are hexadecimal. */
+export const FACTORY_NEW_TICKET = "new";
 
 /** A relative link that opens a ticket in a Factory project home's side panel. */
 export function projectTicketPanelSearch(ticketId: string): string {
