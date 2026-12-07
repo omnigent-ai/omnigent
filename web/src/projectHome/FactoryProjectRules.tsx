@@ -1,6 +1,6 @@
 import { FactoryRulesOverview } from "./FactoryRulesOverview";
 import type { FactorySettings } from "@/lib/factoryApi";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Link, useSearchParams } from "@/lib/routing";
 import { useScrollRestore } from "@/shell/useScrollRestore";
@@ -28,6 +28,8 @@ export function FactoryProjectRules({
   onSettings?: () => void;
 }) {
   const [search] = useSearchParams();
+  const [opened, setOpened] = useState(active);
+  if (active && !opened) setOpened(true);
   const selected = search.get("rules_section") === "tools" ? "tools" : "overview";
   const scroll = useRef<HTMLDivElement>(null);
   const onScroll = useScrollRestore(
@@ -67,17 +69,19 @@ export function FactoryProjectRules({
         className="min-h-0 flex-1 overflow-y-auto pb-4"
       >
         <section aria-label="Rules overview" hidden={selected !== "overview"}>
-          <FactoryRulesOverview
-            projectId={projectId}
-            settings={settings}
-            owner={owner}
-            active={active}
-            onMandate={onMandate}
-            onTeam={onTeam}
-            onStages={onStages}
-            onShare={onShare}
-            onSettings={onSettings}
-          />
+          {opened && (
+            <FactoryRulesOverview
+              projectId={projectId}
+              settings={settings}
+              owner={owner}
+              active={active}
+              onMandate={onMandate}
+              onTeam={onTeam}
+              onStages={onStages}
+              onShare={onShare}
+              onSettings={onSettings}
+            />
+          )}
         </section>
         <section
           aria-label="Rules project tools"
