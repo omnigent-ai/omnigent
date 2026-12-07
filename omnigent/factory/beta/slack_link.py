@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
+from omnigent.entities import ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import (
@@ -443,7 +444,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         return replace(placement, guard=unchanged) if placement is not None else None
 
-    async def manager_agent(request: Request, caller: BetaCaller) -> str:
+    async def manager_agent(
+        request: Request, caller: BetaCaller, preferred: str | None = None
+    ) -> str:
         from omnigent.server.bundles import agent_for_user
         from omnigent.server.proactive_agent import reject_proactive_agent_id
         from omnigent.server.routes._session_create_validation import validate_session_agent
@@ -452,6 +455,28 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if state.factory.slack_manager_tasks() is None:
             raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
         agents = state.agent_store
+        if preferred is not None:
+            try:
+                reject_proactive_agent_id(preferred)
+                agent = await validate_session_agent(
+                    user_id=caller.user_id,
+                    agent_id=preferred,
+                    agent_store=agents,
+                    permission_store=state.permission_store,
+                    conversation_store=state.factory.conversation_store,
+                )
+            except OmnigentError as error:
+                if error.code not in (
+                    ErrorCode.NOT_FOUND,
+                    ErrorCode.FORBIDDEN,
+                    ErrorCode.INVALID_INPUT,
+                ):
+                    raise
+            else:
+                bound = await asyncio.to_thread(
+                    agent_for_user, agents, state.factory.artifact_store, agent, caller.user_id
+                )
+                return bound.id
         curation = state.picker_curation
         agent = (
             await asyncio.to_thread(agents.get_by_name, curation.default_agent_name)
@@ -718,8 +743,53 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             return binding
         loop = asyncio.get_running_loop()
 
-        def resolve_agent() -> str:
-            return asyncio.run_coroutine_threadsafe(manager_agent(request, caller), loop).result()
+        async def repair_agent(previous: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:
+            chosen = await manager_agent(request, caller, previous.agent_id if previous else None)
+            services = previous.mcp_services if previous is not None else ()
+            if previous is not None and chosen != previous.agent_id and services:
+                from omnigent.server.session_mcp_selection import mcp_selection_for
+
+                state = request.app.state
+                agent = await asyncio.to_thread(state.agent_store.get, chosen)
+                spec = None
+                if state.factory.agent_cache is not None:
+                    try:
+                        loaded = await asyncio.to_thread(
+                            state.factory.agent_cache.load,
+                            agent.id,
+                            agent.bundle_location,
+                            expand_env=agent.operator_authored,
+                        )
+                        spec = loaded.spec
+                    except (KeyError, AttributeError, ValueError, ImportError, OSError):
+                        # Match ordinary task edits when the new bundle cannot be loaded yet.
+                        pass
+                selection = mcp_selection_for(None)
+                valid = []
+                for service in services:
+                    try:
+                        accepted = await asyncio.to_thread(
+                            selection.validate,
+                            request,
+                            [service],
+                            spec=spec,
+                            user_id=caller.user_id,
+                        )
+                    except OmnigentError as error:
+                        if error.code not in (
+                            ErrorCode.INVALID_INPUT,
+                            ErrorCode.FORBIDDEN,
+                            ErrorCode.NOT_FOUND,
+                            ErrorCode.CONFLICT,
+                        ):
+                            raise
+                    else:
+                        valid.extend(accepted)
+                services = tuple(valid)
+            return chosen, services
+
+        def resolve_agent(previous: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:
+            return asyncio.run_coroutine_threadsafe(repair_agent(previous), loop).result()
 
         found = await request.app.state.factory.slack_manager_executor.run(
             ensure_manager,

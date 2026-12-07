@@ -1327,6 +1327,13 @@ def _features(app: FastAPI, features: str) -> None:
         "context-full",
         "archived",
         "archived-worktree",
+        "archived-customized",
+        "archived-missing-agent",
+        "scope-editor",
+        "scope-editor-name",
+        "scope-editor-many",
+        "retargeted-ordinary",
+        "private-customized",
         "offline-host",
         "private",
         "retargeted-associated",
@@ -1350,6 +1357,85 @@ async def test_manager_health_repair_and_private_resume(
     )
     original = tasks.get(binding["manager_task_id"])
     accepted = None
+    customized = None
+    unrelated = None
+    if drift in ("archived-customized", "private-customized", "archived-missing-agent"):
+        # Repair must preserve accepted edits even when it replaces the task or continuation.
+        from omnigent.factory.slack_trigger import trigger_config
+
+        agent = app.state.agent_store.get(original.agent_id)
+        selected = app.state.agent_store.create(
+            uuid.uuid4().hex, "owner-selected", agent.bundle_location
+        )
+        config = trigger_config(original.prompt)
+        assert config is not None
+        config.update(
+            instructions="Only forward urgent requests.",
+            conditions=[{"field": "text", "operator": "contains", "value": "urgent"}],
+            linkBack=True,
+        )
+        prompt = (
+            "<!-- omnigent-trigger v1 "
+            + json.dumps(config)
+            + " -->\nOwner's saved polling instructions."
+        )
+        customized = tasks.update(
+            original.id,
+            prompt=prompt,
+            agent_id=selected.id,
+            name="Owner's manager",
+            timezone="America/New_York",
+            notifications=False,
+            max_retries=2,
+            overlap_mode="skip",
+        )
+        if drift == "archived-missing-agent":
+            customized = tasks.update(
+                original.id,
+                agent_id=uuid.uuid4().hex,
+                model_override="old-harness-model",
+                reasoning_effort="high",
+                permission_mode="old-harness-mode",
+                mcp_services=("missing-service",),
+            )
+        runtime.conversation_store.update_conversation(original.session_id, archived=True)
+        if drift == "private-customized":
+            seed_legacy_manager_grant(permissions, original.id, BOB, LEVEL_READ)
+    if drift == "retargeted-ordinary":
+        unrelated = tasks.update(
+            original.id,
+            prompt="Run my unrelated report.",
+            name="Owner's unrelated report",
+            session_mode="new",
+            notifications=False,
+        )
+    if drift.startswith("scope-editor"):
+        from omnigent.factory.slack_trigger import trigger_config
+
+        config = trigger_config(original.prompt)
+        assert config is not None
+        old_scope, rendered_scope = {
+            "scope-editor": ("C0OTHER", "C0OTHER"),
+            "scope-editor-name": ("other-channel", "#other-channel"),
+            "scope-editor-many": ("other-channel, bugs", "#other-channel, #bugs"),
+        }[drift]
+        config["scope"] = old_scope
+        # These are the editor renderer's channel-bearing watch and search paragraphs.
+        body = (
+            "This automation watches Slack and starts one Omnigent session, its "
+            "continuing manager, which forwards matching requests to the project's "
+            "existing Factory router. Every run continues this same private manager.\n\n"
+            'Watch: new Slack messages in C0OTHER whose text contains "urgent", '
+            "then new replies in their threads\n\n"
+            f"This manager belongs to project {project}, binding {binding['id']}. "
+            f"The server validates this association.\n\n"
+            "3. Then use your Slack tools to read the top-level messages posted in "
+            "C0OTHER since that time, oldest first. Only forward urgent requests."
+        )
+        body = body.replace("C0OTHER", rendered_scope)
+        tasks.update(
+            original.id, prompt="<!-- omnigent-trigger v1 " + json.dumps(config) + " -->\n" + body
+        )
     if drift == "retargeted-associated":
         from omnigent.factory.beta.slack_manager import manager_configuration
 
@@ -1472,6 +1558,47 @@ async def test_manager_health_repair_and_private_resume(
         assert current.id != accepted.id and tasks.get(accepted.id) == accepted
         delivered, run = await _fire(app, accepted)
         assert delivered == [(accepted.session_id, accepted.prompt)] and run.status == "succeeded"
+    if customized is not None:
+        assert (
+            current.prompt,
+            current.name,
+            current.timezone,
+            current.notifications,
+            current.max_retries,
+            current.overlap_mode,
+        ) == (
+            customized.prompt,
+            customized.name,
+            customized.timezone,
+            customized.notifications,
+            customized.max_retries,
+            customized.overlap_mode,
+        )
+        if drift == "archived-missing-agent":
+            assert current.agent_id != customized.agent_id
+            assert (
+                current.model_override,
+                current.reasoning_effort,
+                current.permission_mode,
+                current.mcp_services,
+            ) == (None, None, None, ())
+        else:
+            assert current.agent_id == customized.agent_id
+    if unrelated is not None:
+        assert tasks.get(original.id) == unrelated
+        assert current.prompt == original.prompt and current.name != unrelated.name
+        assert current.source_session_id is None and current.notifications
+    if drift.startswith("scope-editor"):
+        assert rendered_scope not in current.prompt.split(" -->\n", 1)[1]
+        assert (
+            f"messages in {CHANNEL}" in current.prompt
+            and f"messages posted in {CHANNEL}" in current.prompt
+        )
+        assert "Only forward urgent requests." in current.prompt
+        from omnigent.factory.slack_trigger import trigger_config
+
+        repaired_config = trigger_config(current.prompt)
+        assert repaired_config is not None and "fingerprint" not in repaired_config
     assert _usable_manager_session(runtime, current) == current.session_id
     source = runtime.conversation_store.get_conversation(current.session_id)
     assert source.labels.get(MANAGER_TARGET_LABEL) == (
@@ -1493,6 +1620,10 @@ async def test_manager_health_repair_and_private_resume(
             "HEAD",
             "/repo-worktrees/repaired",
         )
+    if drift == "scope":
+        # Firing strips the header, so the generated body must use the repaired channel too.
+        assert f"manager for channel {CHANNEL}" in current.prompt.split(" -->\n", 1)[1]
+        assert "C0OTHER" not in current.prompt
     if drift in ("paused", "worktree", "scope"):
         assert (current.agent_id, current.session_id, current.host_id) == (
             original.agent_id,

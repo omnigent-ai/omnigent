@@ -9,6 +9,10 @@ from typing import TYPE_CHECKING, Any
 
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.slack_trigger import factory_target
+from omnigent.server.routes.scheduled_task_permissions import (
+    owns_scheduled_task,
+    scheduled_task_owner_id,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import ScheduledTask
@@ -48,7 +52,11 @@ async def manager_fire_problem(
     if factory is None or not factory.may_be_enabled() or not factory.enabled_for(task.user_id):
         return "Factory is disabled; this run was skipped.", "factory_disabled"
     project = await asyncio.to_thread(factory.project, target[0], refresh_gate=False)
-    if project is None or factory_settings(project.config).get("enabled") is not True:
+    if (
+        project is None
+        or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
+        or factory_settings(project.config).get("enabled") is not True
+    ):
         return "The Slack link or project is unavailable.", "factory_slack_binding_unavailable"
     preflight = factory.slack_manager_preflight
     if preflight is None:

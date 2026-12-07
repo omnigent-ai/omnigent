@@ -195,11 +195,13 @@ async def _ensure(env: Any) -> Any:
     )
 
 
-async def _fire(env: Any, task_id: str, *, persistent: bool = False) -> None:
+async def _fire(
+    env: Any, task_id: str, *, persistent: bool = False, due_at: int | None = None
+) -> None:
     if persistent:
         env.tasks.configure_dispatch(True)
         task = env.tasks.get(task_id)
-        timestamp = int(time.time())
+        timestamp = due_at if due_at is not None else int(time.time())
         if task.next_run_at is None:
             assert env.tasks.initialize_next_run_at(task, timestamp)
         task = env.tasks.get(task_id)
@@ -259,11 +261,48 @@ async def _private(env: Any, session: str) -> None:
         ("unshared", 2),
         ("missing-session", 0),
         ("wrong-owner", 0),
+        ("foreign-project", 0),
     ],
 )
 async def test_binding_security_and_read_budget(manager: Any, condition: str, reads: int) -> None:
     """Persisted corruption and sharing must fail closed in both firing engines."""
     env, store = manager, manager.beta
+    if condition == "foreign-project":
+        # A crafted marker must not reveal another owner's opt-in through either executor.
+        foreign = (
+            await env.client.post(
+                "/v1/projects", json={"name": "Foreign"}, headers={"X-Forwarded-Email": BOB}
+            )
+        ).json()["id"]
+        SqlAlchemyFactorySettingsStore(env.db_uri).update(
+            foreign, actor_user_id=BOB, changes={"enabled": True}
+        )
+        outcomes = []
+        for persistent in (False, True):
+            for target, enabled in ((foreign, False), (foreign, True), (uuid.uuid4().hex, None)):
+                if enabled is not None:
+                    SqlAlchemyFactorySettingsStore(env.db_uri).update(
+                        foreign, actor_user_id=BOB, changes={"enabled": enabled}
+                    )
+                task_id = await _create_task(
+                    env, prompt=manager_configuration(target, env.binding, "C0FORWARD")["prompt"]
+                )
+                await _fire(
+                    env, task_id, persistent=persistent, due_at=env.tasks.get(task_id).next_run_at
+                )
+                run = env.tasks.list_runs(task_id)[0][0]
+                outcomes.append(
+                    (env.tasks.get(task_id).state, run.status, run.error, run.error_code)
+                )
+        assert outcomes == [outcomes[-1]] * len(outcomes)
+        assert outcomes[-1] == (
+            "active",
+            "skipped",
+            "The Slack link or project is unavailable.",
+            "factory_slack_binding_unavailable",
+        )
+        assert not env.launched
+        return
     if condition == "missing-session":
         env.tasks.update(env.task_id, session_id=None)
     elif condition == "missing":

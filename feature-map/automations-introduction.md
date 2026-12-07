@@ -39,7 +39,7 @@ beside the Automations heading reopens it.
 - **Slack manager editor:** open Automations → manager → Edit. The editor keeps
   the Factory target and hides the server-owned schedule. The regression scenario
   `keeps a server-written Factory target on edit and hides its polling schedule`
-  in `web/src/components/scheduled/CreateScheduledTaskDialog.test.tsx` changes its
+  in `web/src/projectHome/FactorySmokeJourneys.test.tsx` changes its
   title and saves it with the target intact.
 
 ## Driving it with the repro environment

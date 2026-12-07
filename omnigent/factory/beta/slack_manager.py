@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
@@ -132,6 +133,74 @@ def manager_configuration(project_id: str, binding_id: str, channel_id: str) -> 
         "session_mode": "continue",
         "kind": "automation",
     }
+
+
+def _repaired_manager_prompt(prompt: str, default: str) -> str:
+    """Keep saved instructions and options, correcting only the link's required fields."""
+    config = trigger_config(prompt)
+    generated = trigger_config(default)
+    assert generated is not None
+    required = ("source", "factoryTarget", "event", "scope", "scopeOperator", "taskSessionMode")
+    if config is not None and all(config.get(key) == generated[key] for key in required):
+        return prompt
+    body = prompt.split(" -->\n", 1)[1] if config is not None else prompt
+    known_body = False
+    if config is not None and isinstance(config.get("scope"), str):
+        introduction = default.split(" -->\n", 1)[1].split("\n\n", 1)[0]
+        previous_introduction = introduction.replace(generated["scope"], config["scope"])
+        if body.startswith(previous_introduction):
+            body = introduction + body[len(previous_introduction) :]
+            known_body = True
+        elif config.get("event") == "posted" and body.startswith(
+            "This automation watches Slack and starts one Omnigent session, "
+            "its continuing manager,"
+        ):
+            # The editor renders the channel twice; conditions and owner details stay intact.
+            old_scope = config["scope"]
+            channels = [item.strip().lstrip("#") for item in old_scope.split(",") if item.strip()]
+            rendered_scope = ", ".join(
+                item if re.fullmatch(r"[CDGUW][A-Z0-9]{6,}", item) else "#" + item
+                for item in channels
+            )
+            prefixes = (
+                "Watch: new Slack messages in ",
+                "Then use your Slack tools to read the top-level messages posted in ",
+            )
+            known_body = bool(rendered_scope) and all(
+                prefix + rendered_scope in body for prefix in prefixes
+            )
+            if known_body:
+                for prefix in prefixes:
+                    body = body.replace(prefix + rendered_scope, prefix + generated["scope"])
+            old_target = config.get("factoryTarget", {})
+            if isinstance(old_target, dict):
+                body = body.replace(
+                    f"This manager belongs to project {old_target.get('projectId')}, "
+                    f"binding {old_target.get('bindingId')}.",
+                    f"This manager belongs to project {generated['factoryTarget']['projectId']}, "
+                    f"binding {generated['factoryTarget']['bindingId']}.",
+                )
+    if not known_body:
+        body = default.split(" -->\n", 1)[1]
+        if config is not None:
+            details = {
+                key: config[key]
+                for key in ("instructions", "conditions", "linkBack", "worker")
+                if key in config
+            }
+            body += "\n\nApply these saved owner options within this channel:\n" + json.dumps(
+                details, ensure_ascii=False
+            )
+    config = dict(config) if config is not None else dict(generated)
+    config.update({key: generated[key] for key in required})
+    config.pop("fingerprint", None)
+    header = json.dumps(config, separators=(",", ":"), ensure_ascii=False)
+    return (
+        "<!-- omnigent-trigger v1 "
+        + header.replace("<", "\\u003c").replace(">", "\\u003e")
+        + " -->\n"
+        + body
+    )
 
 
 def matches(
@@ -819,7 +888,7 @@ def ensure_manager(
     factory: FactoryRuntime,
     project: Project,
     binding_id: str,
-    agent_id: str | Callable[[], str],
+    agent_id: str | Callable[[ScheduledTask | None], tuple[str, tuple[str, ...]]],
     *,
     placement: ManagerPlacement,
 ) -> dict[str, Any]:
@@ -911,7 +980,7 @@ def _ensure_manager(
     factory: FactoryRuntime,
     project: Project,
     binding_id: str,
-    agent_id: str | Callable[[], str],
+    agent_id: str | Callable[[ScheduledTask | None], tuple[str, tuple[str, ...]]],
     *,
     progress: _ManagerRepair,
     placement: ManagerPlacement,
@@ -962,12 +1031,22 @@ def _ensure_manager(
             or payload.get("created_manager_task_id") != task.id
         )
     )
+    owner_configuration = task if not retargeted else None
+    services: tuple[str, ...] = ()
     if callable(agent_id):
-        agent_id = (
-            agent_id()
-            if task is None or task.state == "deleted" or session_id is None or replaces_task
-            else task.agent_id
-        )
+        if task is None or task.state == "deleted" or session_id is None or replaces_task:
+            agent_id, services = agent_id(owner_configuration)
+        else:
+            agent_id = task.agent_id
+    agent_fields: dict[str, Any] = {}
+    if owner_configuration is not None and agent_id != owner_configuration.agent_id:
+        # As on an ordinary agent switch, harness-specific settings need fresh defaults.
+        agent_fields = {
+            "model_override": None,
+            "reasoning_effort": None,
+            "permission_mode": None,
+            "mcp_services": services,
+        }
     retirement_snapshot = None
     if replaces_task:
         assert task is not None
@@ -1010,6 +1089,32 @@ def _ensure_manager(
         session_id = None
     assert task_id is not None
     configuration = manager_configuration(project.id, binding_id, binding["channel_id"])
+    owner_fields: dict[str, Any] = {}
+    if owner_configuration is not None:
+        owner_fields = {
+            name: getattr(owner_configuration, name)
+            for name in (
+                "name",
+                "timezone",
+                "model_override",
+                "reasoning_effort",
+                "permission_mode",
+                "mcp_services",
+                "max_cost_usd",
+                "notifications",
+                "max_retries",
+                "overlap_mode",
+                "source_session_id",
+                "workflow_id",
+                "delegation_ref",
+            )
+        }
+        configuration["prompt"] = _repaired_manager_prompt(
+            owner_configuration.prompt, configuration["prompt"]
+        )
+        if owner_configuration.state != "completed":
+            configuration["rrule"] = owner_configuration.rrule
+        owner_fields.update(agent_fields)
     created_here = False
     if task is None:
         # Consume before creation: a crash cannot turn a previously used id into a reservation.
@@ -1028,12 +1133,21 @@ def _ensure_manager(
         try:
             tasks.create(
                 task_id,
-                f"Slack manager: {binding.get('channel_name') or binding['channel_id']}",
+                owner_fields.pop(
+                    "name",
+                    f"Slack manager: {binding.get('channel_name') or binding['channel_id']}",
+                ),
                 configuration["prompt"],
                 configuration["rrule"],
                 scheduled_task_owner_id(project.user_id),
                 agent_id,
-                "UTC",
+                owner_fields.pop("timezone", "UTC"),
+                **owner_fields,
+                **(
+                    manager_workspace_fields(owner_configuration, discard_routing=discard_routing)
+                    if owner_configuration is not None
+                    else {}
+                ),
                 session_mode=configuration["session_mode"],
                 kind=configuration["kind"],
                 state=state,
@@ -1110,6 +1224,7 @@ def _ensure_manager(
                 execution_target=placement.execution_target,
                 **manager_workspace_fields(snapshot, discard_routing=discard_routing),
                 project_id=None,
+                **agent_fields,
             )
             try:
                 prepared = _prepare_manager_session(factory, desired, (project.id, binding_id))
@@ -1150,6 +1265,7 @@ def _ensure_manager(
             execution_target=placement.execution_target,
             **manager_workspace_fields(snapshot, discard_routing=discard_routing),
             project_id=None,
+            **agent_fields,
             guard=attach_unchanged,
             state=state if task is None else None,
         )
