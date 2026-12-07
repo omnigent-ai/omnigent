@@ -3,7 +3,9 @@ import { Link, useLocation } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { FactoryProjectInsights, INSIGHTS_DESCRIPTION } from "./FactoryProjectInsights";
 import { FactoryProjectKpiValues } from "./FactoryProjectKpiValues";
+import { FactoryProjectKpis } from "./FactoryProjectKpis";
 import { FactoryProjectPrMetrics } from "./FactoryProjectPrMetrics";
+import { teamAccess } from "./FactoryTeamDialog";
 
 const SECTIONS = [
   {
@@ -30,10 +32,12 @@ const SECTIONS = [
 export function FactoryProjectSummary({
   projectId,
   permissionLevel,
+  owner,
   active,
 }: {
   projectId: string;
   permissionLevel: number;
+  owner: boolean;
   active: boolean;
 }) {
   const { pathname, search } = useLocation();
@@ -79,9 +83,18 @@ export function FactoryProjectSummary({
               hidden={selected !== key}
               className={cn("space-y-5", selected !== key && "hidden")}
             >
-              <header>
-                <h2 className="text-lg font-medium">{label} · Beta</h2>
-                <p className="mt-1 text-sm text-muted-foreground">{about}</p>
+              <header className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-medium">{label} · Beta</h2>
+                  <p className="mt-1 text-sm text-muted-foreground">{about}</p>
+                </div>
+                {key === "kpis" && (
+                  <FactoryProjectKpis
+                    projectId={projectId}
+                    access={teamAccess(owner, permissionLevel)}
+                    active={active && selected === key}
+                  />
+                )}
               </header>
               {key === "kpis" && (
                 <FactoryProjectKpiValues

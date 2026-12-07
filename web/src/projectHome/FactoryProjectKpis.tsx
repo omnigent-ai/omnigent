@@ -47,13 +47,15 @@ function draft(kpi?: FactoryKpi): Draft {
   };
 }
 
-/** Definitions load only when opened from a beta-enabled Factory board. */
+/** Definitions load only when opened from the visible Summary KPI section. */
 export function FactoryProjectKpis({
   projectId,
   access,
+  active,
 }: {
   projectId: string;
   access: TeamAccess;
+  active: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<EditableKpis | null>(null);
@@ -64,7 +66,7 @@ export function FactoryProjectKpis({
   const kpis = useQuery({
     queryKey: factoryKeys.kpis(projectId),
     queryFn: () => getFactoryKpis(projectId),
-    enabled: open,
+    enabled: open && active,
     retry: false,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
@@ -73,6 +75,9 @@ export function FactoryProjectKpis({
   const denied = [kpis.error, reloadError].some(
     (error) => error instanceof ApiError && [401, 403, 404].includes(error.status),
   );
+  useEffect(() => {
+    if (!active) setOpen(false);
+  }, [active]);
   useEffect(() => {
     if (denied) {
       setOpen(false);
@@ -159,15 +164,15 @@ export function FactoryProjectKpis({
   }
   return (
     <Dialog
-      open={open}
+      open={open && active}
       onOpenChange={(next) => {
         if (busy) return;
         setOpen(next);
       }}
     >
       <DialogTrigger asChild>
-        <Button variant="ghost" size="xs">
-          KPIs · Beta
+        <Button variant="outline" size="sm">
+          KPI definitions
         </Button>
       </DialogTrigger>
       <DialogContent
@@ -209,6 +214,7 @@ function KpiEditor({
   async function acceptDefinitions(next: FactoryKpis) {
     await client.cancelQueries({ queryKey: factoryKeys.kpis(projectId), exact: true });
     client.setQueryData(factoryKeys.kpis(projectId), next);
+    void client.invalidateQueries({ queryKey: factoryKeys.kpiValuesAll(projectId) });
     onClose();
   }
   const save = useMutation({
@@ -232,7 +238,8 @@ function KpiEditor({
     saveError.code === "kpi_definitions_unreadable";
   const busy = save.isPending || reload.isPending;
   function conflictHint() {
-    if (unreadable) return " Saved definitions are preserved. Discard this draft and reload.";
+    if (unreadable)
+      return " Saved definitions are preserved, and your draft is kept. Copy any changes you want to keep before choosing Discard draft and reload.";
     if (refused)
       return " If definitions changed, discard this draft and reload before saving again. Otherwise retry when the reported limit is resolved.";
     return null;
@@ -285,7 +292,7 @@ function KpiEditor({
       </p>
       {saveError && (
         <p role="alert" className="text-sm text-destructive">
-          {writeErrorMessage(saveError)}
+          {unreadable ? "Saved KPI definitions cannot be read." : writeErrorMessage(saveError)}
           {conflictHint()}
         </p>
       )}
