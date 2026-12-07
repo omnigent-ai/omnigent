@@ -114,6 +114,7 @@ async def prepare_claude_caller_settings(
         and _is_selected_claude_command(wrapper.command, selected_target)
         and (
             Path(wrapper.command).name.removesuffix(".exe") == "claude"
+            or selected_command != instance.command
             or args_start <= max(wrapper_start, 0)
         )
     ):

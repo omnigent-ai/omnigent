@@ -412,6 +412,7 @@ async def test_cli_caller_settings_reach_terminal_preparation(
 ) -> None:
     from omnigent.harnesses.claude_native import main as cli
     from omnigent.harnesses.claude_native import settings_validation as validation
+    from omnigent.host.harness_startup import env_wrapper_launch
     from omnigent.inner.terminal import TerminalInstance
 
     monkeypatch.chdir(tmp_path)
@@ -448,6 +449,12 @@ async def test_cli_caller_settings_reach_terminal_preparation(
         return await original(self, **kwargs)
 
     monkeypatch.setattr(_StubResourceRegistry, "launch_required_terminal", launch)
+    if command != "claude" and not rejected:
+        monkeypatch.setattr(
+            cli,
+            "resolve_claude_launch",
+            lambda selected, args: ("env", ["-S", f"{selected} --verbose", *args]),
+        )
     body = cli._claude_terminal_request(
         (
             "--settings",
@@ -465,6 +472,11 @@ async def test_cli_caller_settings_reach_terminal_preparation(
     assert len(instances) == 1
     instance = instances[0]
     assert validator.await_args.kwargs["selected_command"] == command
+    if instance.command == "env":
+        wrapper = env_wrapper_launch(
+            "env", validator.await_args.kwargs["wrapper_prefix"], instance.env
+        )
+        assert wrapper is not None and wrapper.args == []
     if rejected:
         assert response.status_code == 412
         assert "Claude rejected the merged caller settings" in response.json()["error"]["message"]
@@ -472,7 +484,10 @@ async def test_cli_caller_settings_reach_terminal_preparation(
         assert not (relay_env.bridge_dir / _TOOL_RELAY_FILE).exists()
     else:
         assert response.status_code == 200
-        output = Path(instance.args[instance.args.index("--settings") + 3])
+        settings_index = max(
+            index for index, value in enumerate(instance.args) if value == "--settings"
+        )
+        output = Path(instance.args[settings_index + 1])
         assert json.loads(output.read_text())["env"]["CALLER_VALUE"] == "preserved"
         assert json.loads(output.read_text())["env"]["CONFIGURED"] == "preserved"
         assert "UserPromptSubmit" in json.loads(output.read_text())["hooks"]
