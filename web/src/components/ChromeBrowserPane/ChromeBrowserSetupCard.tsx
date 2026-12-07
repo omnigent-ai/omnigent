@@ -11,6 +11,10 @@ import type { ChromeBrowserProfile } from "./chromeBrowserProtocol";
 export const SETUP_NOT_SUPPORTED_TEXT =
   "This host's Omnigent is too old to set up the browser. Update Omnigent on the host, then try again.";
 
+/** Shown when the server predates the setup routes. */
+export const SERVER_SETUP_NOT_SUPPORTED_TEXT =
+  "This server's Omnigent is too old to set up the browser. Update the server, then try again.";
+
 export interface ChromeBrowserSetupCardProps {
   profile: ChromeBrowserProfile;
   /** Whether setup was started from this pane's session. */
@@ -19,8 +23,8 @@ export interface ChromeBrowserSetupCardProps {
   startedByTitle: string | null;
   /** A setup, cancel or try-again call is in flight. */
   busy: boolean;
-  /** The host is too old for setup, so the card offers none. */
-  notSupported: boolean;
+  /** Why setup can't run here, e.g. the host is too old; the card then offers none. */
+  unsupportedText: string | null;
   /** Why the last call didn't work, to show on the card. */
   error: string | null;
   onStart: () => void;
@@ -67,7 +71,7 @@ export function ChromeBrowserSetupCard({
   startedHere,
   startedByTitle,
   busy,
-  notSupported,
+  unsupportedText,
   error,
   onStart,
   onDismiss,
@@ -125,7 +129,7 @@ export function ChromeBrowserSetupCard({
           : "This site only opens in a Chrome profile signed in to your work account. Sign it in once and every session on this host can use it."}
       </p>
       <div className="mt-4 flex items-center gap-3">
-        {!notSupported && (
+        {unsupportedText === null && (
           <Button size="sm" onClick={onStart} disabled={busy}>
             {failed ? "Try again" : "Set up browser"}
           </Button>
@@ -134,7 +138,7 @@ export function ChromeBrowserSetupCard({
           Not now
         </Button>
       </div>
-      <CardError error={notSupported ? SETUP_NOT_SUPPORTED_TEXT : error} />
+      <CardError error={unsupportedText ?? error} />
       <p className="mt-3 text-muted-foreground text-xs">
         A Chrome window opens on the session's host. Your everyday Chrome isn't touched. Agents in
         your sessions will be able to use this signed-in browser.

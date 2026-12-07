@@ -128,6 +128,8 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "terminal_file_upload": False,
     }
     assert data["sibling_sessions"] is True
+    # The Chrome browser's setup routes follow its flag.
+    assert data["chrome_browser_profile_setup"] is False
     # Spaces are off: the top-level capabilities the web reads say so too.
     assert data["spaces"] is False
     assert data["space_sharing"] is False

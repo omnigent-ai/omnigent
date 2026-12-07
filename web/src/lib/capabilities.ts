@@ -481,6 +481,11 @@ export interface ServerInfo {
    */
   scheduled_task_run_pull_requests?: boolean;
   /**
+   * True when the Chrome browser tab's profile setup and reset routes are served;
+   * absent on older servers (off).
+   */
+  chrome_browser_profile_setup?: boolean;
+  /**
    * True when `POST /v1/scheduled-tasks/{id}/clone` copies an automation under a new ID;
    * absent on older servers (off).
    */
@@ -916,6 +921,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           inbox_mark_all_read: data.inbox_mark_all_read === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
           scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
+          chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
           scheduled_task_clone: data.scheduled_task_clone === true,
           scheduled_task_retries: data.scheduled_task_retries === true,
           scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)
