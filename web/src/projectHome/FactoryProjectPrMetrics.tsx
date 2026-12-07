@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { GitCommitHorizontalIcon, GitPullRequestIcon } from "lucide-react";
 import {
   skipToken,
   useInfiniteQuery,
@@ -214,9 +215,9 @@ export function FactoryProjectPrMetrics({
         {prs.length === 0 && (
           <p className="text-sm">No visible merged pull requests in these pages.</p>
         )}
-        <ul className="divide-y rounded-lg border">
+        <ul className="divide-y divide-border/60 rounded-xl border border-border/60 bg-background">
           {prs.map(({ pr, parsed }) => (
-            <li key={pr.url}>
+            <li key={pr.url} className="px-2 py-3">
               <TicketPullRequestLink url={pr.url} parsed={parsed} compact />
               <p className="px-2 pb-2 text-xs text-muted-foreground">
                 Recorded merge: {recordedDate(pr.merged_at)} · {pr.ticket_count} linked{" "}
@@ -253,9 +254,17 @@ export function FactoryProjectPrMetrics({
   }
   const content = (
     <>
-      <section aria-label="Recorded merged pull requests" className="space-y-3">
+      <section
+        aria-label="Recorded merged pull requests"
+        className="space-y-4 rounded-[16px] border border-border/60 bg-background p-4 shadow-sm"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-medium">Merged pull requests</h3>
+          <div className="flex items-center gap-2">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/5 text-primary">
+              <GitPullRequestIcon aria-hidden className="size-4" />
+            </span>
+            <h3 className="text-sm font-medium">Merged pull requests</h3>
+          </div>
           {canEditBoard(permissionLevel) && (
             <Button
               variant="outline"
@@ -296,8 +305,16 @@ export function FactoryProjectPrMetrics({
         )}
         {renderPrList()}
       </section>
-      <section aria-label="Recorded commit reports" className="space-y-3 border-t pt-4">
-        <h3 className="text-sm font-medium">Commit line counts</h3>
+      <section
+        aria-label="Recorded commit reports"
+        className="space-y-4 rounded-[16px] border border-border/60 bg-background p-4 shadow-sm"
+      >
+        <div className="flex items-center gap-2">
+          <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/5 text-primary">
+            <GitCommitHorizontalIcon aria-hidden className="size-4" />
+          </span>
+          <h3 className="text-sm font-medium">Commit line counts</h3>
+        </div>
         <p className="text-xs text-muted-foreground">
           Caller-reported counts, independent of individual PRs. Normal counts exclude generated
           lines; raw counts include them.
@@ -322,16 +339,16 @@ export function FactoryProjectPrMetrics({
         ) : commits.length === 0 ? (
           <p className="text-sm">No commit reports loaded.</p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto rounded-xl border border-border/60">
             <table
               aria-label="Commit line counts"
-              className="w-full text-left text-xs tabular-nums"
+              className="w-full text-left text-sm whitespace-nowrap tabular-nums"
             >
-              <thead>
+              <thead className="bg-muted/20 text-muted-foreground">
                 <tr>
                   {["Commit", "Added", "Removed", "Raw added", "Raw removed", "Files"].map(
                     (label) => (
-                      <th key={label} scope="col" className="p-2">
+                      <th key={label} scope="col" className="px-3 py-2 font-medium">
                         {label}
                       </th>
                     ),
@@ -340,12 +357,16 @@ export function FactoryProjectPrMetrics({
               </thead>
               <tbody>
                 {commits.map((row) => (
-                  <tr key={row.sha} className="border-t">
-                    <th scope="row" title={row.sha} className="p-2 font-mono font-normal">
+                  <tr key={row.sha} className="border-t border-border/60">
+                    <th
+                      scope="row"
+                      title={row.sha}
+                      className="px-3 py-3 font-mono text-xs font-normal"
+                    >
                       {row.sha.slice(0, 12)}
                     </th>
                     {LINE_FIELDS.map((field) => (
-                      <td key={field} className="p-2">
+                      <td key={field} className="px-3 py-3">
                         {row[field].toLocaleString()}
                       </td>
                     ))}
@@ -373,7 +394,7 @@ export function FactoryProjectPrMetrics({
       </section>
     </>
   );
-  if (embedded) return <div className="space-y-4">{content}</div>;
+  if (embedded) return <div className="space-y-6">{content}</div>;
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>

@@ -16,6 +16,7 @@ import {
   type Ticket,
   type TicketEdit,
   type TicketEvent,
+  type TicketPullRequestRead,
 } from "@/lib/factoryApi";
 import { resolveIdentity } from "@/lib/identity";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
@@ -121,6 +122,7 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     stages: structuredClone(STAGES),
     events: [comment(0, "Initial report")],
     outputs: [] as { url: string }[],
+    statuses: null as TicketPullRequestRead[] | null,
     shares: [] as FactoryShare[],
     links: [] as SlackLink[],
     seen: -1,
@@ -240,14 +242,15 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     if (path === `${TICKET}/pull-requests/status`)
       return json(
         page(
-          state.outputs.map(({ url }) => ({
-            url,
-            state: "OPEN",
-            is_draft: false,
-            merge_state_status: null,
-            checks_supported: true,
-            checks: { failing: 0, pending: 0, total: 1, partial: false },
-          })),
+          state.statuses ??
+            state.outputs.map(({ url }) => ({
+              url,
+              state: "OPEN" as const,
+              is_draft: false,
+              merge_state_status: null,
+              checks_supported: true,
+              checks: { failing: 0, pending: 0, total: 1, partial: false },
+            })),
         ),
       );
     if (
@@ -622,4 +625,41 @@ it.each([
   await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(screen.queryByRole("region", { name: /Slack channels/ })).toBeNull();
   expect(server.enabled).toBe(false);
+});
+
+// A mixed-provider journey guards URL matching, unavailable lifecycle claims and retry recovery.
+it("keeps mixed PR links usable while GitLab status fails and recovers", async () => {
+  const server = serve();
+  const publicMr = "https://gitlab.com/team/app/-/merge_requests/1";
+  const privateMr = "https://gitlab.com/team/app/-/merge_requests/2";
+  const brokenMr = "https://gitlab.example.test/team/nested/app/-/merge_requests/3";
+  server.outputs = [PR, publicMr, privateMr, brokenMr].map((url) => ({ url }));
+  const open = {
+    state: "OPEN" as const,
+    is_draft: false,
+    merge_state_status: null,
+    checks: { failing: 0, pending: 0, total: 0 },
+  };
+  server.statuses = [
+    { ...open, url: PR },
+    { ...open, url: publicMr, pipeline: { status: "manual" } },
+    { url: privateMr, availability: "unavailable", reason: "inaccessible" },
+    { url: brokenMr, availability: "unavailable", reason: "timeout" },
+  ];
+  await resolveIdentity();
+  mount(<TicketView />);
+  const region = await screen.findByRole("region", { name: "Pull requests" });
+  expect(await within(region).findByText("Pipeline manual")).toBeVisible();
+  const links = within(region).getAllByRole("link");
+  expect(links.map((link) => link.getAttribute("href"))).toEqual(
+    server.outputs.map(({ url }) => url),
+  );
+  expect(links[2]).toHaveTextContent("Unavailable: private or no access");
+  expect(links[2]).not.toHaveTextContent("Open");
+  expect(links[3]).toHaveTextContent("Status unavailable");
+  server.statuses[3] = { ...open, url: brokenMr, pipeline: { status: "success" } };
+  fireEvent.click(within(region).getByRole("button", { name: `Retry status for ${brokenMr}` }));
+  expect(await within(region).findByText("Pipeline success")).toBeVisible();
+  expect(within(region).queryByText("Status unavailable. Try again.")).not.toBeInTheDocument();
+  expect(within(region).getByText("Unavailable: private or no access")).toBeVisible();
 });

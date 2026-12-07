@@ -19,6 +19,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import {
   LEAD_IDENTITY_ID,
+  FACTORY_REVIEWERS_MAX,
   createIdentity,
   deleteIdentity,
   factoryKeys,
@@ -30,6 +31,7 @@ import {
   updateMandate,
   setFactoryRouter,
   setFactoryReviewer,
+  setFactoryReviewers,
   writeErrorMessage,
   type FactorySettings,
   type IdentityEdit,
@@ -129,6 +131,7 @@ export function FactoryTeamDialog({
     all.length > 0 &&
     all.every((identity) => identity.agent_id === null || typeof identity.agent_id === "string");
   const reviewerSupported =
+    Array.isArray(identities.data?.reviewer_identity_ids) ||
     identities.data?.reviewer_identity_id === null ||
     typeof identities.data?.reviewer_identity_id === "string";
   const roles = all.filter((identity) => !identity.is_lead);
@@ -205,6 +208,7 @@ export function FactoryTeamDialog({
                 access={access}
                 reviewerSupported={reviewerSupported}
                 reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
+                reviewerIdentityIds={identities.data.reviewer_identity_ids}
               />
               {pane === MANDATE && (
                 <MandateEditor projectId={projectId} settings={settings} access={access} />
@@ -314,11 +318,32 @@ function useTeamCache(projectId: string) {
             })),
           },
       ),
-    removeCachedIdentity: (identityId: string) =>
+    cacheReviewers: (identityIds: string[]) =>
       queryClient.setQueryData<IdentityPage>(
         queryKey,
-        (page) => page && { ...page, data: page.data.filter((item) => item.id !== identityId) },
+        (page) =>
+          page && {
+            ...page,
+            reviewer_identity_id: identityIds[0] ?? null,
+            reviewer_identity_ids: identityIds,
+            data: page.data.map((identity) => ({
+              ...identity,
+              reviewer: identityIds.includes(identity.id),
+            })),
+          },
       ),
+    removeCachedIdentity: (identityId: string) =>
+      queryClient.setQueryData<IdentityPage>(queryKey, (page) => {
+        if (!page) return page;
+        const reviewers = page.reviewer_identity_ids?.filter((id) => id !== identityId);
+        return {
+          ...page,
+          ...(reviewers !== undefined
+            ? { reviewer_identity_ids: reviewers, reviewer_identity_id: reviewers[0] ?? null }
+            : page.reviewer_identity_id === identityId && { reviewer_identity_id: null }),
+          data: page.data.filter((item) => item.id !== identityId),
+        };
+      }),
   };
 }
 
@@ -897,12 +922,14 @@ function RoutingChoices({
   access,
   reviewerSupported,
   reviewerIdentityId,
+  reviewerIdentityIds,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
   access: TeamAccess;
   reviewerSupported: boolean;
   reviewerIdentityId: string | null;
+  reviewerIdentityIds?: string[];
 }) {
   const { refresh, cacheAssignment } = useTeamCache(projectId);
   const router = useMutation({
@@ -939,26 +966,136 @@ function RoutingChoices({
           ))}
         </select>
       </label>
-      {reviewerSupported && (
-        <label className="flex flex-col gap-1">
-          Reviews changes
-          <select
-            aria-label="Reviews changes"
-            className="rounded-md border bg-background p-2"
-            value={reviewerIdentityId ?? ""}
-            disabled={!access.owner || reviewer.isPending}
-            onChange={(event) => reviewer.mutate(event.target.value)}
-          >
-            <option value="">Project owner</option>
-            {available.map((identity) => (
-              <option key={identity.id} value={identity.id}>
-                {identity.name}
-              </option>
-            ))}
-          </select>
-        </label>
+      {reviewerSupported && reviewerIdentityIds !== undefined ? (
+        <ReviewerChoices
+          projectId={projectId}
+          identities={identities}
+          identityIds={reviewerIdentityIds}
+          owner={access.owner}
+        />
+      ) : (
+        reviewerSupported && (
+          <label className="flex flex-col gap-1">
+            Reviews changes
+            <select
+              aria-label="Reviews changes"
+              className="rounded-md border bg-background p-2"
+              value={reviewerIdentityId ?? ""}
+              disabled={!access.owner || reviewer.isPending}
+              onChange={(event) => reviewer.mutate(event.target.value)}
+            >
+              <option value="">Project owner</option>
+              {available.map((identity) => (
+                <option key={identity.id} value={identity.id}>
+                  {identity.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )
       )}
       <InlineError error={router.error ?? reviewer.error} />
     </section>
+  );
+}
+
+function ReviewerChoices({
+  projectId,
+  identities,
+  identityIds,
+  owner,
+}: {
+  projectId: string;
+  identities: ProjectIdentity[];
+  identityIds: string[];
+  owner: boolean;
+}) {
+  const { refresh, cacheReviewers } = useTeamCache(projectId);
+  const queryClient = useQueryClient();
+  const mutationKey = ["factory", projectId, "reviewers-write"];
+  const mutationFilter = { mutationKey, exact: true };
+  const busy = useIsMutating(mutationFilter) > 0;
+  const reviewer = useMutation({
+    mutationKey,
+    mutationFn: (ids: string[]) => setFactoryReviewers(projectId, ids),
+    onSuccess: async (assigned) => {
+      cacheReviewers(assigned.identity_ids);
+      await refresh();
+    },
+  });
+  function choose(ids: string[]) {
+    if (
+      owner &&
+      ids.length <= FACTORY_REVIEWERS_MAX &&
+      queryClient.isMutating(mutationFilter) === 0
+    ) {
+      reviewer.mutate(ids);
+    }
+  }
+  const available = identities.filter(
+    (identity) =>
+      !identity.retired &&
+      !identityIds.includes(identity.id) &&
+      (identityIds.length === 0 || identity.created_by_session_id === null),
+  );
+  return (
+    <fieldset className="flex flex-col gap-2" disabled={!owner || busy}>
+      <legend className="mb-1">Reviews changes</legend>
+      <p className="text-muted-foreground">
+        Any selected role may approve changes. Tickets entering review go to the first role. Choose
+        up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a person.
+      </p>
+      {identityIds.length === 0 ? (
+        <p>Project owner only</p>
+      ) : (
+        <ol className="flex flex-col gap-2">
+          {identityIds.map((id, index) => {
+            const identity = identities.find((item) => item.id === id);
+            const name = identity?.name ?? id;
+            return (
+              <li key={id} className="flex items-center justify-between gap-2">
+                <span>
+                  {name}
+                  {index === 0 && " (first)"}
+                  {identity?.retired && " (retired)"}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  aria-label={`Remove reviewer ${name}`}
+                  onClick={() => choose(identityIds.filter((item) => item !== id))}
+                >
+                  Remove
+                </Button>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      <label className="flex flex-col gap-1">
+        Add reviewer
+        <select
+          aria-label="Add reviewer"
+          className="rounded-md border bg-background p-2"
+          value=""
+          disabled={identityIds.length >= FACTORY_REVIEWERS_MAX || available.length === 0}
+          onChange={(event) => {
+            if (available.some((identity) => identity.id === event.target.value)) {
+              choose([...identityIds, event.target.value]);
+            }
+          }}
+        >
+          <option value="">Choose a role…</option>
+          {available.map((identity) => (
+            <option key={identity.id} value={identity.id}>
+              {identity.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {busy && <p role="status">Saving reviewers…</p>}
+      <InlineError error={reviewer.error} />
+    </fieldset>
   );
 }
