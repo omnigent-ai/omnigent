@@ -143,6 +143,7 @@ from omnigent.host.frames import (
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
     HostWorkspaceCallFrame,
+    HostWorkspaceCancelFrame,
     ImportSessionChunkingUnsupportedError,
     decode_host_frame,
     encode_host_frame,
@@ -1523,6 +1524,9 @@ class HostProcess:
         # Strong refs to in-flight frame tasks (create_task results are
         # otherwise GC-able); each discards itself on completion.
         self._frame_tasks: set[asyncio.Task[None]] = set()
+        # Workspace calls in progress, by tunnel connection and request id, so the server can
+        # stop a streaming read whose caller left.
+        self._workspace_calls: dict[tuple[int, str], tuple[str, asyncio.Task[object]]] = {}
         # Background watcher that force-drops a stale tunnel on wake from system
         # suspend (laptop sleep) so the reconnect loop reattaches at once
         # instead of waiting out the ~90s keepalive timeout. See run() /
@@ -6104,6 +6108,44 @@ class HostProcess:
         if isinstance(frame, HostConnectionErrorFrame):
             self._raise_connection_error(frame)
 
+    async def _serve_workspace_call(
+        self, ws: websockets.asyncio.client.ClientConnection, frame: HostWorkspaceCallFrame
+    ) -> None:
+        """Answer a workspace call, kept findable by its request id until it ends."""
+        from omnigent.host.workspace_service import serve_tunnel_call
+
+        key = (id(ws), frame.request_id)
+        task = asyncio.current_task()
+        if task is not None:
+            self._workspace_calls[key] = (frame.method, task)
+        try:
+            # Closed on cancel too, so a stopped read releases what it holds.
+            async with contextlib.aclosing(
+                serve_tunnel_call(self._workspace_reader, frame)
+            ) as replies:
+                # Reply per message so a long ReadFile stays within the per-reply timeout.
+                async for reply in replies:
+                    await self._send_text(ws, self._encode_frame(reply))
+        finally:
+            if self._workspace_calls.get(key, (None, None))[1] is task:
+                del self._workspace_calls[key]
+
+    def _cancel_workspace_call(
+        self, ws: websockets.asyncio.client.ClientConnection, frame: HostWorkspaceCancelFrame
+    ) -> None:
+        """Stop a streaming read whose caller left; anything else runs on to its end."""
+        from omnigent.host.workspace_methods import CANCELLABLE_STREAMS
+
+        call = self._workspace_calls.get((id(ws), frame.request_id))
+        if call is None:
+            _logger.debug("No workspace call %s to cancel", frame.request_id)
+            return
+        method, task = call
+        if method not in CANCELLABLE_STREAMS:
+            _logger.debug("Workspace call %s (%s) can't be cancelled", frame.request_id, method)
+            return
+        task.cancel()
+
     def _start_frame_task(self, ws: websockets.asyncio.client.ClientConnection, raw: str) -> None:
         """Handle one inbound frame on its own task, off the receive loop.
 
@@ -6374,11 +6416,9 @@ class HostProcess:
         elif isinstance(frame, HostListWorktreesFrame):
             await self._send_text(ws, self._encode_frame(await self._handle_list_worktrees(frame)))
         elif isinstance(frame, HostWorkspaceCallFrame):
-            from omnigent.host.workspace_service import serve_tunnel_call
-
-            # Reply per message so a long ReadFile stays within the server's per-reply timeout.
-            async for reply in serve_tunnel_call(self._workspace_reader, frame):
-                await self._send_text(ws, self._encode_frame(reply))
+            await self._serve_workspace_call(ws, frame)
+        elif isinstance(frame, HostWorkspaceCancelFrame):
+            self._cancel_workspace_call(ws, frame)
         elif isinstance(frame, HostFsRequestFrame):
             # Git status and directory walks can block, so run the read
             # off the event loop and reply when it completes.

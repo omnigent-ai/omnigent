@@ -186,7 +186,6 @@ const HOTKEYS_WITHOUT_COMMANDS: Partial<Record<ShortcutId, string>> = {
   "slash.dismiss": WHERE_PRESSED,
   "question.pickOption": WHERE_PRESSED,
   "question.next": WHERE_PRESSED,
-  "question.cancel": WHERE_PRESSED,
   "fileViewer.exitFullScreen": WHERE_PRESSED,
   "tab.close": MENU_ITEM,
   "window.close": MENU_ITEM,

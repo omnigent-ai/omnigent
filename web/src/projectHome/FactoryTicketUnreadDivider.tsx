@@ -1,21 +1,27 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Separator } from "@/components/ui/separator";
-import { factoryKeys, getReadState, getTicket, type TicketReadState } from "@/lib/factoryApi";
+import {
+  factoryKeys,
+  getReadState,
+  getTicket,
+  type TicketReadPages,
+  type TicketReadState,
+} from "@/lib/factoryApi";
 import type { ActivityData } from "./ticketActivityPages";
-import type { LanePage } from "./FactoryTicketBoard";
 
 function cachedTicketReadState(
   client: QueryClient,
   projectId: string,
   ticketId: string,
+  viewerId: string | null,
 ): TicketReadState | undefined {
-  const laneKey = [...factoryKeys.board(projectId), "lane"];
+  const readKey = factoryKeys.boardReadState(projectId, viewerId);
   const rows: TicketReadState[] = [];
-  for (const lane of client.getQueryCache().findAll({ queryKey: laneKey })) {
-    const data = lane.state.data as InfiniteData<LanePage> | undefined;
-    const matching = (data?.pages ?? []).flatMap((page) =>
-      (page.readState ?? []).filter((readState) => readState.ticket_id === ticketId),
+  for (const snapshot of client.getQueryCache().findAll({ queryKey: readKey })) {
+    const data = snapshot.state.data as TicketReadPages | undefined;
+    const matching = Object.values(data ?? {}).flatMap((page) =>
+      page.filter((readState) => readState.ticket_id === ticketId),
     );
     rows.push(...matching);
   }
@@ -68,7 +74,7 @@ export function useInitialUnreadPosition(
   );
   const incarnation = useSyncExternalStore(subscribe, snapshot, snapshot);
   const capture = () => {
-    const readState = cachedTicketReadState(client, projectId, ticketId);
+    const readState = cachedTicketReadState(client, projectId, ticketId, viewerId);
     return {
       projectId,
       ticketId,
@@ -113,7 +119,7 @@ export function useInitialUnreadPosition(
     current = { ...current, incarnation, refreshing: true, position: undefined };
     setCaptured(current);
   } else if (current.position === undefined && !paused && !current.refreshing) {
-    const readState = cachedTicketReadState(client, projectId, ticketId);
+    const readState = cachedTicketReadState(client, projectId, ticketId, viewerId);
     current = {
       ...current,
       incarnation: readState?.incarnation ?? current.incarnation,

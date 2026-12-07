@@ -127,6 +127,7 @@ from omnigent.runner.identity import (
 from omnigent.runtime.harnesses.paths import HARNESS_TMP_PARENT_ENV_VAR
 from tests._helpers.polling import poll_until_async
 from tests._helpers.providers import isolate_provider_resolution
+from tests.budgets import budget
 
 pytestmark = pytest.mark.asyncio
 
@@ -8389,7 +8390,6 @@ async def test_host_diagnostics_correlate_real_socket_closes_and_reset_on_reconn
         decode_frame,
         encode_frame,
     )
-    from tests.budgets import budget
 
     monkeypatch.setattr("omnigent.host.connect.configured_harness_map", dict)
     monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", dict)

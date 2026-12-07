@@ -2886,3 +2886,121 @@ describe("question custom selection and editing", () => {
     },
   );
 });
+
+describe("ApprovalCard — shell command and working directory", () => {
+  const props = {
+    elicitationId: "elic_bash",
+    message: "Claude wants to call **Bash**",
+    phase: "pre_tool_use",
+    policyName: "claude_native_permission",
+    requestedSchema: {},
+    status: "pending" as const,
+    response: null,
+  };
+  const multiLineCommand = "git add web\ngit commit -m 'wip'";
+
+  it("shows the whole command with real line breaks, not the JSON preview", () => {
+    const contentPreview = `Bash(${JSON.stringify({ command: multiLineCommand })})`;
+    render(<ApprovalCard {...props} contentPreview={contentPreview} />);
+
+    const command = screen.getByTestId("approval-card-command");
+    expect(command.textContent).toBe(multiLineCommand);
+    expect(screen.queryByTestId("approval-card-command-truncated")).toBeNull();
+    expect(screen.queryByText(/"command"/)).toBeNull();
+  });
+
+  it("says the command was cut short when its preview ends early", () => {
+    const contentPreview = 'Bash({"command": "echo one\\ntwo and more';
+    render(<ApprovalCard {...props} contentPreview={contentPreview} />);
+
+    expect(screen.getByTestId("approval-card-command").textContent).toBe("echo one\ntwo and more");
+    expect(screen.getByTestId("approval-card-command-truncated")).toHaveTextContent(
+      "The command was cut off in the request",
+    );
+  });
+
+  it("keeps the received preview when no command can be recovered from it", () => {
+    render(<ApprovalCard {...props} contentPreview={'Bash({"description": "Lists the fi'} />);
+
+    expect(screen.queryByTestId("approval-card-command")).toBeNull();
+    expect(screen.getByText(/"description"/)).toBeInTheDocument();
+    expect(screen.getByTestId("approval-card-command-truncated")).toBeInTheDocument();
+  });
+
+  it("shows the request's other fields, including a sandbox override", () => {
+    const contentPreview = `Bash(${JSON.stringify({
+      command: "printf review-check",
+      dangerouslyDisableSandbox: true,
+    })})`;
+    render(<ApprovalCard {...props} contentPreview={contentPreview} />);
+
+    expect(screen.getByTestId("approval-card-sandbox-disabled")).toHaveTextContent(
+      "Runs outside the sandbox.",
+    );
+    expect(screen.getByText("dangerouslyDisableSandbox")).toBeInTheDocument();
+    expect(screen.getByText("true")).toBeInTheDocument();
+    expect(screen.queryByTestId("approval-card-command-truncated")).toBeNull();
+  });
+
+  it("says a later field was cut off when the command itself is whole", () => {
+    render(
+      <ApprovalCard
+        {...props}
+        contentPreview={'Bash({"command": "ls", "description": "Lists the fi'}
+      />,
+    );
+
+    expect(screen.getByTestId("approval-card-command").textContent).toBe("ls");
+    expect(screen.queryByTestId("approval-card-command-truncated")).toBeNull();
+    expect(screen.getByTestId("approval-card-request-truncated")).toBeInTheDocument();
+    expect(screen.getByTestId("approval-card-request-text")).toHaveTextContent('"description"');
+  });
+
+  it("shows the working directory on other Claude prompts too, not only shell commands", () => {
+    render(
+      <ApprovalCard
+        {...props}
+        message="Claude wants to call **Edit**"
+        contentPreview={`Edit(${JSON.stringify({ file_path: "/work/project/a.py" })})`}
+        cwd="/work/project"
+      />,
+    );
+
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/project");
+    expect(screen.queryByTestId("approval-card-command")).toBeNull();
+  });
+
+  it("carries the working directory from a streamed prompt to the chat card", () => {
+    const contentPreview = `Bash(${JSON.stringify({ command: "ls" })})`;
+    const events = parseEventLines([
+      JSON.stringify({
+        event: "response.elicitation_request",
+        data: {
+          type: "response.elicitation_request",
+          elicitation_id: props.elicitationId,
+          params: {
+            mode: "form",
+            message: props.message,
+            phase: props.phase,
+            policy_name: props.policyName,
+            content_preview: contentPreview,
+            requestedSchema: {},
+            cwd: "/work/project",
+          },
+        },
+      }),
+    ]);
+    const bubble = buildBubbles(new BlockStream().reduceSync([...events]), null)[0];
+    if (bubble.kind !== "assistant") throw new Error("Expected an assistant bubble");
+    const item = bubble.items[0];
+    if (item.kind !== "elicitation") throw new Error("Expected an elicitation card");
+
+    render(
+      <TooltipProvider>
+        <ElicitationCard item={item} />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/project");
+  });
+});

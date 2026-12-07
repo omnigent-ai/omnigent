@@ -6671,6 +6671,11 @@ def create_app(
     app.add_middleware(_RejectInternalPathsMiddleware, base_path=resolved_base_path)
 
     if plane != "all":
+        from omnigent.planes.routes import PROJECT_SERVED_NOW, SHARED_ROUTES, route_identity
+
+        app.state.project_served_routes = tuple(
+            route for route in app.routes if route_identity(route) in PROJECT_SERVED_NOW
+        )
         # Retain the existing endpoints and dependencies; only their ownership changes.
         # FastAPI GET routes do not implicitly add HEAD, so match GET exactly.
         project_route = "/v1/projects/{project_id}/factory"
@@ -6679,8 +6684,8 @@ def create_app(
             for route in app.routes
             if (
                 (
-                    getattr(route, "path", None) in (project_route, "/health")
-                    and getattr(route, "methods", None) == {"GET"}
+                    route_identity(route) in PROJECT_SERVED_NOW
+                    or route_identity(route) in SHARED_ROUTES
                 )
                 if plane == "project"
                 else not (

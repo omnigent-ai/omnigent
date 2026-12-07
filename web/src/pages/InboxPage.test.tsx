@@ -62,7 +62,7 @@ vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
   const actual = await importActual<typeof approvalCard>();
   return {
     ApprovalCard: (props: ComponentProps<typeof actual.ApprovalCard>) => {
-      if (props.nativeDelivery || props.permissionDirectories || props.askUserQuestion)
+      if (props.nativeDelivery || props.permissionDirectories || props.askUserQuestion || props.cwd)
         return <actual.ApprovalCard {...props} />;
       const { elicitationId, message, status, allowAutoMode, onSubmit, requester } = props;
       return (
@@ -462,6 +462,29 @@ describe("InboxPage approval items", () => {
     await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
     expect(toggle.textContent).toContain(message);
     expect(toggle.querySelector("strong")).toBeNull();
+  });
+
+  it("names the Bash command in the collapsed row instead of only the tool", async () => {
+    // WHY: a collapsed row must say what would run; "wants to call Bash" alone does not.
+    const row = conversation({ id: "sess_1" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [
+        rawElicitation("eli_1", "Claude wants to call **Bash**", {
+          content_preview: 'Bash({"command": "git push origin release\\n# later"})',
+          cwd: "/work/project",
+        }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-item");
+    expect(within(item).getByTestId("approval-card-cwd")).toHaveTextContent("/work/project");
+    const toggle = within(item).getByRole("button", { name: /My Session/ });
+    fireEvent.click(toggle);
+    await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
+    expect(toggle.textContent).toContain("Bash · git push origin release");
+    expect(toggle.textContent).not.toContain("wants to call");
   });
 
   it("submits an approve verdict via approve() and flips the card to responded", async () => {

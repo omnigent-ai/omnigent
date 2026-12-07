@@ -241,6 +241,22 @@ Firing is fire-and-forget: the guard steps run synchronously so a dead fire cost
 
 The transcript hides only the exact tagged unattended-run note appended by the scheduler. The agent still receives it, and stored messages retain it. Modified notes, other text inside the tags, and older untagged messages remain visible and copyable.
 
+## Telling tools whether a session is automated
+
+Every harness the runner launches for a session gets `OMNIGENT_EXECUTION_SOURCE` in its environment, so a CLI or script the session runs can check how the session came to exist. It has one of three values:
+
+| Value | Meaning |
+| --- | --- |
+| `automation` | The session, or a session it descends from through a parent link or a `sys_session_create` worker link, was started by an automation. |
+| `interactive` | The server walked the session's whole ancestry and found no automation. |
+| `unknown` | The server could not establish provenance: an ancestor is missing or unreadable, the ancestry is cyclic or too deep, the lookup failed, or the runner got no value from the server (for example from an older server). |
+
+The server derives the value when it initializes the session on its runner, from the same server-owned labels and links that refuse `needs_input` in automations. Sessions can't set those labels, and no session label sets the variable. The runner drops any value it inherited from its own environment and stamps the server's value on every launch, and the sandbox environment filters let it through to a session's shell tools.
+
+A tool that gates an action on a supervised session should act only on `interactive`, and treat `automation`, `unknown` and a missing variable alike. The variable is a guardrail against acting in the wrong context, not an authorization boundary: an agent that can run shell commands can set it for the commands it runs. It also reports provenance only, not whether a person is watching the session at that moment.
+
+The value is fixed when a harness launches, from the provenance the server found when it last initialized the session on its runner. When a `continue` automation picks an existing session whose harness is already running, that harness keeps the value it launched with until it relaunches.
+
 ## Runs
 
 `GET /v1/scheduled-tasks/{id}/runs` returns history in descending `scheduled_at` order as `{"runs": [...], "next_cursor": ...}`. The `limit` query parameter defaults to 100 and accepts 1–1,000. Pass the returned `next_cursor` as `after` to fetch the next page; a null cursor marks the end. For example, request `/runs?limit=1`, then `/runs?limit=1&after=<next_cursor>`.

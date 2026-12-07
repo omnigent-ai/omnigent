@@ -150,6 +150,24 @@ class Deadline:
         return self.remaining() <= 0
 
 
+def quoted_alternate(path: Path) -> str:
+    """``path`` as one C-quoted entry of ``GIT_ALTERNATE_OBJECT_DIRECTORIES``.
+
+    Git splits the variable at each colon unless an entry is quoted, so a checkout under a
+    path with a colon would name two directories.
+    """
+    quoted = bytearray(b'"')
+    for byte in os.fsencode(path):
+        if byte in b'"\\':
+            quoted += b"\\" + bytes([byte])
+        elif byte < 0x20 or byte == 0x7F:
+            quoted += b"\\%03o" % byte  # Git unquotes octal escapes
+        else:
+            quoted.append(byte)  # other bytes, UTF-8 included, pass through as they are
+    quoted += b'"'
+    return os.fsdecode(bytes(quoted))
+
+
 def is_object_name(text: str) -> bool:
     """Whether ``text`` is a full SHA-1 or SHA-256 object name."""
     return len(text) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in text)
@@ -816,7 +834,9 @@ class GitRepository:
             prefix="",
             store_environment={
                 "GIT_INDEX_FILE": str(index),
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(checkout.common_directory / "objects"),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": quoted_alternate(
+                    checkout.common_directory / "objects"
+                ),
                 **SNAPSHOT_IDENTITY,
             },
         )

@@ -4,6 +4,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import { collectInboxItems, type InboxSource } from "@/lib/inbox";
 
 import {
+  pendingInputSessionTitle,
   pendingInputTargets,
   retainedItemsBySession,
   spacePendingInputItems,
@@ -130,5 +131,21 @@ describe("spacePendingInputItems", () => {
     const replaced = retainedItemsBySession([row("a", 1, 3)], { a: [] }, kept);
     expect(replaced).toEqual({ a: [] });
     expect(retainedItemsBySession([row("a", 1, 3, { archived: true })], {}, kept)).toEqual({});
+  });
+});
+
+describe("pendingInputSessionTitle", () => {
+  it("names a titled session by its title", () => {
+    expect(pendingInputSessionTitle(row("s1", 1, 1, { title: "Deploy check" }))).toBe(
+      "Deploy check",
+    );
+  });
+
+  it("keeps a session whose own title is 'New session'", () => {
+    expect(pendingInputSessionTitle(row("s1", 1, 1, { title: "New session" }))).toBe("New session");
+  });
+
+  it("calls an untitled session 'Untitled session', not 'New session'", () => {
+    expect(pendingInputSessionTitle(row("s1", 1, 1))).toBe("Untitled session");
   });
 });
