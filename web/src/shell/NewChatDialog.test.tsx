@@ -2416,6 +2416,59 @@ describe("NewChatLandingScreen initial picker loading", () => {
   );
 });
 
+describe("NewChatLandingScreen remembered agent while the session list is pending", () => {
+  const pendingModels = { ...PENDING_QUERY_STATE, data: undefined };
+
+  beforeEach(() => {
+    setupLandingMocks();
+    mockHosts([host("online")]);
+    mockModelQueries(() => pendingModels);
+  });
+
+  /** The list holds only catalog rows; a pin is resolved once every pinned id is listed. */
+  function listWithPinsResolvedOnlyWhenListed() {
+    useAvailableAgentsMock.mockImplementation(
+      (options) =>
+        ({
+          ...SUCCESS_QUERY_STATE,
+          data: DEFAULT_LANDING_AGENTS,
+          isPlaceholderData: true,
+          pinnedAgentsResolved: (options?.pinnedAgentIds ?? []).every((id) =>
+            DEFAULT_LANDING_AGENTS.some((agent) => agent.id === id),
+          ),
+        }) as unknown as ReturnType<typeof useAvailableAgents>,
+    );
+  }
+
+  it("selects no other agent in place of a remembered one that is not yet resolved", () => {
+    localStorage.setItem(LAST_AGENT_KEY, "a_only_in_a_session");
+    listWithPinsResolvedOnlyWhenListed();
+    renderLanding();
+
+    expect(screen.getByTestId("new-chat-landing-agent-select")).not.toHaveTextContent(
+      DEFAULT_LANDING_AGENTS[0]!.display_name,
+    );
+  });
+
+  it("keeps waiting on the agent it mounted with when another tab changes the preference", () => {
+    localStorage.setItem(LAST_AGENT_KEY, "a_only_in_a_session");
+    listWithPinsResolvedOnlyWhenListed();
+    renderLanding();
+
+    localStorage.setItem(LAST_AGENT_KEY, DEFAULT_LANDING_AGENTS[1]!.id);
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), { target: { value: "hi" } });
+
+    const pinnedIds = useAvailableAgentsMock.mock.calls.flatMap(
+      ([options]) => options?.pinnedAgentIds ?? [],
+    );
+    expect(pinnedIds).toContain("a_only_in_a_session");
+    expect(pinnedIds).not.toContain(DEFAULT_LANDING_AGENTS[1]!.id);
+    expect(screen.getByTestId("new-chat-landing-agent-select")).not.toHaveTextContent(
+      DEFAULT_LANDING_AGENTS[0]!.display_name,
+    );
+  });
+});
+
 describe("NewChatLandingScreen cached picker preview", () => {
   const pendingModels = { ...PENDING_QUERY_STATE, data: undefined };
 

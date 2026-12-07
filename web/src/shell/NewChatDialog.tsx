@@ -2538,6 +2538,9 @@ function NewChatLandingContent({
     projectLaunch,
   ]);
 
+  // Read once, like the selection it seeds, so another tab's later pick doesn't change
+  // which agent's lookup this mount waits on.
+  const [mountedRememberedAgentId] = useState(readLastAgentId);
   // Preserve a configured agent through name deduplication when it is in the
   // catalog or first 30 Mine sessions. Templates render while Mine is loading.
   const {
@@ -2550,7 +2553,8 @@ function NewChatLandingContent({
     pinnedAgentIds: [
       prefillConfig?.agentId,
       prefillConfig?.launchAgentId,
-      readLastAgentId(),
+      mountedRememberedAgentId,
+      landingDraft?.pickedAgentId,
     ].filter((id): id is string => id != null && id !== ""),
   });
   // A slow or failing session list must not hold the composer: the catalog and the

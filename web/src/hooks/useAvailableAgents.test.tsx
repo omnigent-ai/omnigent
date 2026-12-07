@@ -2226,7 +2226,8 @@ describe("useAvailableAgents without waiting for the session list", () => {
     expect(result.current.pinnedAgentsResolved).toBe(false);
   });
 
-  it("resolves a stored agent the server reports as unreadable, without the session list", async () => {
+  it("keeps a stored agent unresolved when the detail route does not return it", async () => {
+    // The route omits legacy and other owners' agents that a session can still run.
     routeWithSessionList(() => new Promise<Response>(() => {}), {
       [AGENT_URL]: mockResponse({}, { ok: false, status: 404 }),
     });
@@ -2235,8 +2236,31 @@ describe("useAvailableAgents without waiting for the session list", () => {
       { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
     );
 
-    await waitFor(() => expect(result.current.pinnedAgentsResolved).toBe(true));
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some((call) => call[0] === AGENT_URL)).toBe(true),
+    );
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.pinnedAgentsResolved).toBe(false);
     expect(result.current.data?.map((a) => a.id)).not.toContain("ag_upload");
+  });
+
+  it("keeps the caller's ownership of an agent found only by id", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}), {
+      [AGENT_URL]: mockResponse({
+        id: "ag_upload",
+        name: "one-off",
+        harness: "claude-native",
+        user_owned: true,
+      }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => expect(result.current.pinnedAgentsResolved).toBe(true));
+    expect(result.current.data?.find((a) => a.id === "ag_upload")?.mine).toBe(true);
   });
 
   it("keeps a configured template that a newer same-named own agent supersedes", async () => {

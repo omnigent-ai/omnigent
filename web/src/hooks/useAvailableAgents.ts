@@ -377,18 +377,27 @@ export async function prefetchAvailableAgentDetails(
 
 const agentByIdQueryKey = (id: string) => ["available-agent-by-id", id] as const;
 
-/** One agent by id, `GET /v1/agents/{id}`; `null` when the caller cannot read it. */
+/**
+ * One agent by id, `GET /v1/agents/{id}`; `null` when the route doesn't return it.
+ * That route omits legacy and other owners' agents that a session can still run,
+ * so `null` says the agent isn't listed, not that it doesn't exist.
+ */
 async function fetchAgentById(id: string): Promise<AvailableAgent | null> {
   const res = await authenticatedFetch(`/v1/agents/${encodeURIComponent(id)}`);
   if (res.status === 404 || res.status === 403) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  return agentFromWire((await res.json()) as BuiltinAgentWire);
+  const body = (await res.json()) as BuiltinAgentWire & { user_owned?: boolean };
+  return {
+    ...agentFromWire(body),
+    updated_at: body.updated_at ?? null,
+    ...(body.user_owned === true ? { mine: true as const } : {}),
+  };
 }
 
 /**
  * Resolve stored agent ids directly, so a remembered agent that only a session
- * list shows doesn't wait on that list. Unreadable or hidden ids are omitted;
- * a failed request rejects, since it says nothing about whether the agent exists.
+ * list shows doesn't wait on that list. Ids the route doesn't return, and hidden
+ * ones, are omitted; a failed request rejects.
  */
 async function lookupAgentsById(
   ids: string[],
@@ -835,10 +844,14 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
     enabled: enabled && lookupPinnedAgents && unlistedPinnedIds.length > 0,
     staleTime: AVAILABLE_AGENTS_STALE_MS,
   });
+  // Resolved only once every stored id was found: an id the detail route doesn't
+  // return may still be a session's agent, so it waits for the session list.
   const pinnedAgentsResolved =
     catalog !== undefined &&
     userAgentsSettled &&
-    (unlistedPinnedIds.length === 0 || (lookupPinnedAgents && pinnedLookupQuery.isSuccess));
+    (unlistedPinnedIds.length === 0 ||
+      (lookupPinnedAgents &&
+        unlistedPinnedIds.every((id) => pinnedLookupQuery.data?.some((agent) => agent.id === id))));
   const pinnedLookupAgents = pinnedLookupQuery.data;
   // Catalog, the caller's agents and looked-up stored agents, merged with an empty
   // session discovery — the same rows a failing discovery degrades to — shown while
@@ -888,7 +901,7 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
   return {
     ...query,
     isLoading: query.isLoading || (enabled && query.isPending && catalogQuery.isPending),
-    /** Whether stored ids missing from a placeholder list were looked up, so they can be judged. */
+    /** Whether every stored id missing from a placeholder list was found by id, so it can be judged. */
     pinnedAgentsResolved,
   };
 }
