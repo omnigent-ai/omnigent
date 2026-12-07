@@ -54,6 +54,8 @@ const NAME_MAX_CHARS = 60;
 const RETIRE_REASON_MAX_CHARS = 200;
 /** The server's cap on a role's instructions, in UTF-8 bytes once trimmed. */
 const INSTRUCTIONS_MAX_BYTES = 8_000;
+/** The identity routes also cap the untrimmed text at this many characters. */
+const INSTRUCTIONS_MAX_CHARS = 8_000;
 // Show the size once the instructions near their limit.
 const INSTRUCTIONS_BYTES_SHOWN_FROM = Math.floor(INSTRUCTIONS_MAX_BYTES * 0.8);
 
@@ -694,6 +696,7 @@ function InstructionsField({
         aria-label={label}
         value={value}
         rows={8}
+        maxLength={INSTRUCTIONS_MAX_CHARS}
         readOnly={readOnly}
         placeholder={placeholder}
         aria-invalid={tooLarge || undefined}
@@ -1031,14 +1034,6 @@ function ManagerIdentityActions({
       await refresh();
     },
   });
-  const restore = useMutation({
-    mutationKey,
-    mutationFn: () => restoreIdentity(projectId, identity.id),
-    onSuccess: async (next) => {
-      cacheIdentity(next);
-      await refresh();
-    },
-  });
   const remove = useMutation({
     mutationKey,
     mutationFn: () => deleteIdentity(projectId, identity.id),
@@ -1053,20 +1048,9 @@ function ManagerIdentityActions({
       aria-label="Role actions"
       className="flex flex-col gap-2 border-t border-border/60 pt-3"
     >
-      <div className="flex flex-wrap gap-2">
-        {identity.retired ? (
-          <Button
-            size="sm"
-            variant="outline"
-            loading={restore.isPending}
-            disabled={busy}
-            onClick={() => {
-              if (canStartWrite()) restore.mutate();
-            }}
-          >
-            Restore
-          </Button>
-        ) : (
+      <div className="flex flex-wrap items-center gap-2">
+        {/* A retired role is restored from the Retired group in the team list. */}
+        {!identity.retired && (
           <Button
             size="sm"
             variant="outline"
@@ -1138,7 +1122,7 @@ function ManagerIdentityActions({
           </div>
         </div>
       )}
-      <InlineError error={retire.error ?? restore.error ?? remove.error} />
+      <InlineError error={retire.error ?? remove.error} />
     </section>
   );
 }

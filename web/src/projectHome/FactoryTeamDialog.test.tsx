@@ -1208,7 +1208,7 @@ describe("the Factory Team", () => {
       } else if (action === "delete") {
         fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
         fireEvent.click(within(dialog).getByRole("button", { name: "Delete Designer" }));
-      } else fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+      } else fireEvent.click(within(dialog).getByRole("button", { name: "Restore Designer" }));
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
       expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
       fireEvent.submit(within(dialog).getByRole("button", { name: "Save" }).closest("form")!);
@@ -1249,7 +1249,9 @@ describe("the Factory Team", () => {
           DESIGNER.instructions,
         );
         expect(
-          within(dialog).getByRole("button", { name: action === "retire" ? "Restore" : "Retire…" }),
+          within(dialog).getByRole("button", {
+            name: action === "retire" ? "Restore Designer" : "Retire…",
+          }),
         ).toBeEnabled();
       }
       expect(writes(recorded)).toHaveLength(1);
@@ -1354,7 +1356,7 @@ describe("the Factory Team", () => {
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "Retire Designer" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(2));
-    await within(dialog).findByRole("button", { name: "Restore" });
+    await within(dialog).findByRole("button", { name: "Restore Designer" });
     expect(within(dialog).getByText("Retired: Design is done")).toBeInTheDocument();
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
@@ -1422,7 +1424,7 @@ describe("the Factory Team", () => {
       }
       pick(dialog, action === "restore" ? "Designer(retired)" : "Designer");
       if (action === "restore") {
-        fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+        fireEvent.click(within(dialog).getByRole("button", { name: "Restore Designer" }));
       } else if (action === "delete") {
         fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
         fireEvent.click(within(dialog).getByRole("button", { name: "Delete Designer" }));
@@ -1468,7 +1470,7 @@ describe("the Factory Team", () => {
       } else if (action === "retire") {
         expect(within(dialog).getByText("Retired: Paused")).toBeInTheDocument();
         await waitFor(() =>
-          expect(within(dialog).getByRole("button", { name: "Restore" })).toBeEnabled(),
+          expect(within(dialog).getByRole("button", { name: "Restore Designer" })).toBeEnabled(),
         );
         expect(within(dialog).queryByRole("button", { name: "Retire…" })).toBeNull();
       } else {
@@ -1879,7 +1881,7 @@ describe("Factory routing and opt-in", () => {
     renderHome();
     const dialog = await openTeam();
     pick(dialog, "Designer(retired)");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore Designer" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(writes(recorded)[0]).toEqual({
       method: "POST",
@@ -2107,6 +2109,8 @@ describe("the Team's layout", () => {
     const retired = await within(nav).findByRole("group", { name: "Retired" });
     expect(within(retired).getByRole("button", { name: "Build engineer(retired)" })).toBeVisible();
     expect(within(dialog).getByText("Retired: Paused")).toBeInTheDocument();
+    // Restore lives in the Retired group only, not again in the role's pane.
+    expect(within(dialog).getAllByRole("button", { name: /^Restore/ })).toHaveLength(1);
     fireEvent.click(within(retired).getByRole("button", { name: "Restore Build engineer" }));
     await waitFor(() => expect(within(nav).queryByRole("group", { name: "Retired" })).toBeNull());
     expect(writes(recorded).slice(2)).toEqual([
@@ -2232,6 +2236,8 @@ describe("the Team's layout", () => {
     const dialog = await openTeam();
     pick(dialog, "Designer");
     const field = within(dialog).getByRole("textbox", { name: "Instructions" });
+    // The identity routes also cap the untrimmed text at 8,000 characters.
+    expect(field).toHaveAttribute("maxLength", "8000");
     fireEvent.change(field, { target: { value: "x".repeat(6_000) } });
     expect(within(dialog).queryByTestId("factory-team-instructions-size")).toBeNull();
     // Surrounding space doesn't count, as the server trims it.
