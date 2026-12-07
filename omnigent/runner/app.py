@@ -1776,6 +1776,7 @@ def create_runner_app(
     # still held a sub-agent result (typically: the server was down when the
     # child finished). The catch-up scan re-attempts these on tunnel reconnect.
     _stranded_wake_parents: set[str] = set()
+    _stranded_wake_kinds: dict[str, tuple[str, bool, int]] = {}
     # Single-flight holder for the paced stranded-wake retry loop, so
     # back-to-back reconnects don't stack concurrent retry loops.
     _stranded_wake_retry_task: list[asyncio.Task[None]] = []
@@ -4405,6 +4406,7 @@ def create_runner_app(
         _subagent_recovery_locks.pop(session_id, None)
         _subagent_wake_pending.discard(session_id)
         _stranded_wake_parents.discard(session_id)
+        _stranded_wake_kinds.pop(session_id, None)
         _last_rewake_notice.pop(session_id, None)
         _latest_async_results.pop(session_id, None)
         _deferred_async_result_wakes.discard(session_id)
@@ -5671,14 +5673,17 @@ def create_runner_app(
         created_by: str | None,
         *,
         is_rewake: bool = False,
+        stable_id: str,
+        notice_key: str,
     ) -> None:
         delivered = await _deliver_subagent_wake_post(
-            server_client, parent_id, notice, created_by=created_by
+            server_client, parent_id, notice, created_by=created_by, stable_id=stable_id
         )
         if delivered:
             _stranded_wake_parents.discard(parent_id)
+            _stranded_wake_kinds.pop(parent_id, None)
             if is_rewake:
-                _last_rewake_notice[parent_id] = notice
+                _last_rewake_notice[parent_id] = notice_key
         else:
             _subagent_wake_pending.discard(parent_id)
             _stranded_wake_parents.add(parent_id)
@@ -5697,6 +5702,7 @@ def create_runner_app(
         notice_for_pending: Callable[[int], str],
         *,
         source_id: str,
+        trigger_id: str,
         created_by: str | None,
         is_rewake: bool = False,
     ) -> None:
@@ -5709,17 +5715,31 @@ def create_runner_app(
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        notice = notice_for_pending(inbox.qsize())
-        if is_rewake and notice == _last_rewake_notice.get(session_id):
+        pending = inbox.qsize()
+        notice = notice_for_pending(pending)
+        notice_key = f"{notice}:{pending}"
+        # Reconnecting retries a failed wake's kind, even when its caller uses the default.
+        previous = _stranded_wake_kinds.get(session_id)
+        if previous and previous[0] == trigger_id:
+            identity_kind, identity_pending = previous[1:]
+        else:
+            identity_kind, identity_pending = is_rewake, pending if is_rewake else 0
+        if is_rewake and notice_key == _last_rewake_notice.get(session_id):
             return
         _subagent_wake_pending.add(session_id)
+        _stranded_wake_kinds[session_id] = (trigger_id, identity_kind, identity_pending)
         _wake_task = loop.create_task(
             _post_subagent_wake_notice(
                 session_id,
                 notice,
                 source_id,
                 created_by,
-                is_rewake=is_rewake,
+                is_rewake=identity_kind,
+                notice_key=f"{notice}:{identity_pending}" if identity_kind else notice_key,
+                stable_id=uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"inbox-wake:{session_id}:{trigger_id}:{identity_kind}:{identity_pending}",
+                ).hex,
             )
         )
         _wake_task.add_done_callback(_background_tasks.discard)
@@ -5732,13 +5752,14 @@ def create_runner_app(
             return
         _schedule_inbox_wake(
             entry.parent_session_id,
-            lambda pending: _format_subagent_wake_notice(
+            lambda _pending: _format_subagent_wake_notice(
                 agent=entry.agent,
                 title=entry.title,
                 status=entry.status,
-                pending=pending,
+                pending=None,
             ),
             source_id=entry.child_session_id,
+            trigger_id=f"subagent:{entry.work_id}:{entry.status}",
             created_by=entry.created_by,
             is_rewake=is_rewake,
         )
@@ -5750,10 +5771,11 @@ def create_runner_app(
         _finished_at, handle_id, tool_name, status = latest
         _schedule_inbox_wake(
             session_id,
-            lambda pending: _format_async_result_wake_notice(
-                handle_id=handle_id, tool_name=tool_name, status=status, pending=pending
+            lambda _pending: _format_async_result_wake_notice(
+                handle_id=handle_id, tool_name=tool_name, status=status, pending=None
             ),
             source_id=handle_id,
+            trigger_id=f"async:{handle_id}:{status}",
             created_by=None,
             is_rewake=is_rewake,
         )
@@ -5810,6 +5832,7 @@ def create_runner_app(
             # later episode's matching notice is wrongly deduped.
             _last_rewake_notice.pop(parent_session_id, None)
             _stranded_wake_parents.discard(parent_session_id)
+            _stranded_wake_kinds.pop(parent_session_id, None)
         # A parent whose wake POST exhausted its retries has no pending flag,
         # but its inbox still holds an undelivered result — rescue it too.
         stranded_retry = parent_session_id in _stranded_wake_parents
@@ -5840,6 +5863,7 @@ def create_runner_app(
                 _stranded_wake_parents.discard(parent_id)
                 inbox = _session_inboxes.get(parent_id)
                 if inbox is None or inbox.empty():
+                    _stranded_wake_kinds.pop(parent_id, None)
                     continue
                 _logger.info(
                     "Re-attempting stranded sub-agent wake for parent=%s after reconnect",

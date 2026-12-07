@@ -152,6 +152,11 @@ class _IdentityStart(_Arguments):
 
 
 class _ArtifactSave(_Arguments):
+    replace_id: str | None = Field(
+        default=None,
+        max_length=_ID_MAX_CHARS,
+        description="An existing artifact to update, keeping its id and URL.",
+    )
     filename: str = Field(
         min_length=1,
         max_length=files.FILENAME_MAX_CHARS,
@@ -368,6 +373,7 @@ async def _artifact_save(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         description=arguments.description,
         ticket_id=arguments.ticket_id,
         folder=arguments.folder,
+        replace_id=arguments.replace_id,
     )
     kept = ("id", "filename", "content_type", "bytes", "ticket_id", "folder")
     return {key: saved[key] for key in kept}

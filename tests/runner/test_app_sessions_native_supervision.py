@@ -1853,8 +1853,7 @@ async def test_background_task_result_wakes_session_whose_turn_ended(
             f"background task {handle['handle_id']} (sys_session_list) finished (completed)"
             in wake_text
         )
-    noun = "result" if pending == 1 else "results"
-    assert f"{pending} {noun} waiting in inbox" in wake_text
+    assert "results waiting in inbox" in wake_text
     assert "sys_read_inbox" in wake_text
 
 
@@ -2037,15 +2036,14 @@ async def test_parent_idle_with_stuck_wake_flag_posts_recovery_wake() -> None:
         f"{len(server_client.wake_posts)}."
     )
     # Recovery wake (3rd) names child B — the latest completed at turn end, not
-    # C — and reports the 2 results stranded then (A + B, before C).
+    # C. Its text stays unchanged when the inbox count changes during a retry.
     recovery_text = server_client.wake_posts[2]["data"]["content"][0]["text"]
     assert "sub-agent gpt/debate finished (completed)" in recovery_text, (
         f"Recovery wake should name child B (gpt/debate), the latest "
         f"completed child at turn end; got: {recovery_text!r}"
     )
-    assert "2 results waiting in inbox" in recovery_text, (
-        f"Recovery wake should report the 2 results stranded at turn end "
-        f"(A's + B's, before C); got: {recovery_text!r}"
+    assert "results waiting in inbox" in recovery_text, (
+        f"Recovery wake should say results are waiting; got: {recovery_text!r}"
     )
     assert "sys_read_inbox" in recovery_text
 
@@ -2414,7 +2412,7 @@ async def test_repeat_identical_recovery_wake_is_suppressed() -> None:
             )
             recovery_text = server_client.wake_posts[2]["data"]["content"][0]["text"]
             assert "sub-agent gp/fanout finished (completed)" in recovery_text
-            assert "2 results waiting in inbox" in recovery_text
+            assert "results waiting in inbox" in recovery_text
             await _wait_turn_idle()
 
             # 4. Start T2 (clears the flag). Drain one inbox item, then child C
@@ -2578,7 +2576,7 @@ async def test_recovery_wake_fires_again_for_an_episode_after_a_full_drain() -> 
                 f"{len(server_client.wake_posts)}."
             )
             assert (
-                "2 results waiting in inbox"
+                "results waiting in inbox"
                 in (server_client.wake_posts[2]["data"]["content"][0]["text"])
             )
 

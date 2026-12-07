@@ -91,6 +91,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
 )
+from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -555,12 +556,27 @@ def unattended_run_note(sent_at: float) -> str:
     )
 
 
+def _scheduled_input_identity() -> dict[str, str]:
+    """Keep the same input identity when a persisted scheduled run is recovered."""
+    run = current_scheduled_run()
+    if run is None:
+        return {}
+    key = f"scheduled-input:{run.task_workspace_id}:{run.run_id}:{run.trigger_key}"
+    return {"stable_id": uuid.uuid5(uuid.NAMESPACE_URL, key).hex}
+
+
 def _prompt_event(prompt: str) -> SessionEventInput:
     """Build the user-message event that carries a task's prompt to the runner."""
-    text = f"{strip_trigger_header(prompt).rstrip()}\n\n{unattended_run_note(time.time())}"
+    run = current_scheduled_run()
+    at = run.scheduled_at if run is not None else time.time()
+    text = f"{strip_trigger_header(prompt).rstrip()}\n\n{unattended_run_note(at)}"
     return SessionEventInput(
         type="message",
-        data={"role": "user", "content": [{"type": "input_text", "text": text}]},
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+            **_scheduled_input_identity(),
+        },
     )
 
 
@@ -575,6 +591,7 @@ def _task_event(task: ScheduledTask) -> SessionEventInput:
             type="message",
             data={
                 "role": "user",
+                **_scheduled_input_identity(),
                 "origin": "loop",
                 "content": [{"type": "input_text", "text": task.prompt}],
             },
@@ -584,6 +601,7 @@ def _task_event(task: ScheduledTask) -> SessionEventInput:
         type="message",
         data={
             "role": "user",
+            **_scheduled_input_identity(),
             "is_meta": True,
             "content": [{"type": "input_text", "text": task.prompt}],
         },

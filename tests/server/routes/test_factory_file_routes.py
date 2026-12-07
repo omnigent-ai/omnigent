@@ -796,3 +796,51 @@ async def test_saved_link_validation_and_failed_attachment_leave_no_file(
     )
     assert oversized.status_code == 400
     assert _ok(await client.get(f"{url}/{saved['id']}", headers=AS_ALICE))["description"] == ""
+
+
+@pytest.mark.parametrize("kind", ["file", "link"])
+async def test_replacement_save_keeps_identity_and_refuses_foreign_or_person_items(
+    board: Any, db_uri: str, kind: str
+) -> None:
+    """A real route journey guards duplicate saves and authorization before storage."""
+    client, app, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    agent = _from_agent(db_uri, ALICE)
+
+    async def save(headers: dict[str, str], version: str, **fields: str) -> httpx.Response:
+        if kind == "file":
+            return await _upload(client, url, content=version.encode(), headers=headers, **fields)
+        return await client.post(
+            url + "/links",
+            headers=headers,
+            json={"title": version, "link_url": f"https://example.com/{version}", **fields},
+        )
+
+    person = _created(await save(AS_ALICE, "person"))
+    original = _created(await save(agent, "first", folder="reports", description="Keep this note"))
+    store = app.state.factory.file_store
+    before = store.get(original["id"])
+    for _ in range(2):
+        replaced = _created(await save(agent, "revised", replace_id=original["id"]))
+        assert replaced["id"] == original["id"] and replaced["url"] == original["url"]
+        assert replaced["folder"] == "reports"
+        assert replaced["description"] == "Keep this note"
+        assert replaced["session_id"] == original["session_id"]
+    if kind == "file":
+        response = await client.get(original["url"], headers=AS_ALICE)
+        assert response.content == b"revised"
+        assert not _blobs(app).exists(before.blob_key or before.id)
+    else:
+        assert replaced["link_url"] == "https://example.com/revised"
+
+    # Project membership alone never authorizes an agent to overwrite a person's upload.
+    refused = await save(agent, "refused", replace_id=person["id"])
+    assert refused.status_code == 403, refused.text
+    other_project = await _project(client, db_uri)
+    foreign = _created(await _upload(client, f"/v1/projects/{other_project}/files"))
+    refused = await save(agent, "refused", replace_id=foreign["id"])
+    assert refused.status_code == 404, refused.text
+    listed = _ok(await client.get(url, headers=AS_ALICE))["data"]
+    assert {item["id"] for item in listed} == {original["id"], person["id"]}
+    assert app.state.factory.file_lifecycle._page(project_id, "pending", limit=10) == []
+    assert app.state.factory.file_lifecycle._page(project_id, "deleting", limit=10) == []

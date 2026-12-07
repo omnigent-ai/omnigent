@@ -61,6 +61,7 @@ class LinkEdit(BaseModel):
 
 
 class LinkCreate(LinkEdit):
+    replace_id: str | None = Field(default=None, max_length=64)
     ticket_id: str | None = Field(default=None, max_length=64)
     folder: str | None = Field(default=None, max_length=file_folders.FOLDER_PATH_MAX_CHARS)
 
@@ -128,7 +129,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         # Multipart bodies are CORS-safelisted, so a cross-site page could post one.
         require_trusted_origin(request)
         try:
-            async with request.form(max_files=1, max_fields=3) as form:
+            async with request.form(max_files=1, max_fields=4) as form:
                 sent = form.get("file")
                 if not isinstance(sent, UploadFile) or not sent.filename:
                     raise OmnigentError(
@@ -147,6 +148,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
                 new = files.Upload(sent.filename, sent.content_type, content)
                 title, description = _form_text(form, "title"), _form_text(form, "description")
                 folder = _form_text(form, "folder")
+                replace_id = _form_text(form, "replace_id")
         except FormParserError as exc:
             raise OmnigentError(
                 "Malformed multipart upload", code=ErrorCode.INVALID_INPUT
@@ -160,6 +162,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
             description=description,
             ticket_id=ticket_id,
             folder=folder,
+            replace_id=replace_id,
         )
 
     @router.post(files_path, status_code=201)
