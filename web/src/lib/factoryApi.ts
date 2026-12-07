@@ -35,8 +35,27 @@ export interface StageEdit {
   moves: Record<string, string>;
 }
 
+/** Stored profiles describe configuration, not the resolved sign-off policy for a ticket. */
+export interface FactoryWorkRules {
+  format: number;
+  kinds: {
+    id: string;
+    name: string;
+    file_by?: string;
+    start?: { instructions?: string };
+    land?: { owner?: FactoryLandingProfile | null; non_owner?: FactoryLandingProfile | null };
+  }[];
+}
+
+export interface FactoryLandingProfile {
+  allowed: boolean;
+  requires: string[];
+}
+
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
 export interface FactorySettings {
+  /** Completion identity from the same normalized stage settings as the final-result read. */
+  stage_settings_fingerprint?: string;
   enabled: boolean;
   /** Older servers omit this: beta views must wait for explicit availability. */
   beta_available?: boolean;
@@ -47,6 +66,9 @@ export interface FactorySettings {
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
   review_stage?: string | null;
   permission_level: number;
+  work_rules?: FactoryWorkRules;
+  /** Returned only to the project owner; absence does not mean no readers. */
+  board_readers?: string[];
   /** Whether this server filters tickets by owner; older servers omit it. */
   ticket_filters?: boolean;
   /**
@@ -971,13 +993,13 @@ function identityPath(projectId: string, identityId: string, rest = ""): string 
   return projectPath(projectId, `/identities/${encodeURIComponent(identityId)}${rest}`);
 }
 
-/** The project's identities, oldest first; one page holds them all. */
+/** One bounded page of project identities, oldest first, with optional cancellation. */
 export async function listIdentities(
   projectId: string,
-  signal?: AbortSignal,
+  { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
 ): Promise<IdentityPage> {
   const page = await request<IdentityPage>(
-    projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE })}`),
+    projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
     { signal },
   );
   return { ...page, data: page.data.map(normalizeIdentity) };
