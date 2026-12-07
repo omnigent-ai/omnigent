@@ -26,7 +26,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.stages import Stage
 from omnigent.factory.ticket_kinds import DEFAULT_LANDING_KINDS, normalize_kind
-from omnigent.factory.work_rules import WORK_RULES_SETTING, landing_policy
+from omnigent.factory.work_rules import WORK_RULES_SETTING, has_default_landing, landing_policy
 from omnigent.server.auth import LEVEL_MANAGE
 
 NEEDS_HUMAN_LABEL = "needs-human"
@@ -66,27 +66,14 @@ def pending_sign_offs(
 ) -> list[str]:
     """The sign-offs a ticket still owes, in :data:`GATE_LABELS` order."""
     values = label_values(labels)
-    profile, issue = landing_policy(
-        values.get(KIND_LABEL, ""), requested_by, owner, settings or {}
-    )
+    profile, _ = landing_policy(values.get(KIND_LABEL, ""), requested_by, owner, settings or {})
     required = set(profile.requires)
     if RISK_LABEL in values:
         required.add(RISK_OK_LABEL)
     if is_outside_requester(requested_by):
         required.add(OWNER_OK_LABEL)
-    # Review is reported by land_gate; pending_sign_offs routes human sign-off asks.
-    pending = [key for key in GATE_LABELS if key in required and key not in values]
-    if (
-        settings
-        and WORK_RULES_SETTING in settings
-        and OWNER_OK_LABEL in required
-        and OWNER_OK_LABEL in values
-        and values.get(APPROVED_LABEL) != values[OWNER_OK_LABEL]
-    ):
-        pending.append(OWNER_OK_LABEL)
-    if issue:
-        pending.append(issue)
-    return pending
+    # Landing blocks, review and commit matching never change a human ask's routing.
+    return [key for key in GATE_LABELS if key in required and key not in values]
 
 
 def _forbidden(message: str) -> OmnigentError:
@@ -190,7 +177,11 @@ def land_gate(
     profile, issue = landing_policy(
         values.get(KIND_LABEL, ""), requested_by, owner, settings or {}
     )
-    explicit = settings is not None and WORK_RULES_SETTING in settings
+    explicit = (
+        settings is not None
+        and WORK_RULES_SETTING in settings
+        and not has_default_landing(settings)
+    )
     if explicit:
         if issue:
             reasons.append(issue)

@@ -297,7 +297,7 @@ def landing_policy(
     blocked = LandingProfile(allowed=False, requires=["approved"])
     if isinstance(rules, InvalidWorkRules):
         return blocked, rules.error
-    explicit = WORK_RULES_SETTING in settings
+    explicit = WORK_RULES_SETTING in settings and not has_default_landing(settings)
     try:
         kind = rules.kind(kind_id)
     except OmnigentError:
@@ -316,3 +316,15 @@ def landing_policy(
         else None
     )
     return profile, issue
+
+
+def has_default_landing(settings: Mapping[str, Any]) -> bool:
+    """Whether the registry has the original profiles, independent of names and start text."""
+    rules = project_work_rules(settings)
+    if rules.error or {kind.id for kind in rules.kinds} != set(V1_KINDS):
+        return False
+    for kind in rules.kinds:
+        default = _builtin_landing(kind.id)
+        if _landing_weakened(kind.land, default) or _landing_weakened(default, kind.land):
+            return False
+    return True

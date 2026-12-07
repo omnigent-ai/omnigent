@@ -85,7 +85,9 @@ leave the stored document unchanged.
 Version 1 retains its original nine required IDs even if later versions add new
 built-ins. Unknown versions and malformed stored documents never use permissive
 defaults. Settings reads still succeed, with `work_rules: null` and an actionable
-`work_rules_error`. Landing is blocked and pending sign-offs report the problem.
+`work_rules_error`. Landing advice stays blocked and reports the problem. Pending sign-offs contain
+only human sign-off labels, so landing diagnostics never reroute questions or
+prevent an ordinary reply from answering them.
 The condition is logged once per document fingerprint, with a bounded cache.
 
 Only the owner may submit a complete, valid replacement. If the previous policy
@@ -94,3 +96,9 @@ cannot be validated, no last-valid policy is assumed: the replacement must set
 four requirements. Removing the invalid document is refused. This conservative
 repair does not grant a policy relaxation; that still needs the later reset flow.
 Unrelated settings remain editable under their existing permissions.
+
+Saving the default landing profiles preserves the same advice, asks and router
+text as having no rules, including tickets without a kind. Absent and saved-default policy keep
+the existing unknown-kind advice. Non-default configured policy blocks unknown
+and empty kinds, including owner-requested tickets and repaired strict policy. Start guidance uses its own
+`project_start_guidance` wrapper with the same defusing and UTF-8 bounds.

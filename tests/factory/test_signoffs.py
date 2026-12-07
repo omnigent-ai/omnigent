@@ -103,7 +103,12 @@ def test_reviewer_handover_journey(board: tuple[FactoryRuntime, str], db_uri: st
 
 def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:
     """A routed question persists its audience and clears only through its recipient's reply."""
+    from omnigent.factory.work_rules import default_work_rules
+
     factory, _project = board
+    factory.settings.update(
+        _project, actor_user_id=OWNER, changes={"work_rules": default_work_rules().document()}
+    )
     editor, owner = _caller(board, EDITOR), _caller(board, OWNER)
     ticket = tickets.create_ticket(factory, editor, title="Confirm the wording")["id"]
     raised = tickets.update_ticket(
@@ -126,6 +131,19 @@ def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:
     assert "needs-human" not in {label["key"] for label in answered["ticket"]["labels"]}
     events = tickets.list_events(factory, editor, ticket)["data"]
     assert events[-2]["payload"]["cleared_by"] == "comment"
+    # An unclassified ticket's landing advice must not hold an answered sign-off ask open.
+    raised = tickets.update_ticket(
+        factory,
+        owner,
+        ticket,
+        add_labels=[{"key": "risk", "value": "Check rollout"}, {"key": "needs-human"}],
+        comment="risk approval please",
+    )
+    assert raised["ask"]["reason"] == "risk-ok"
+    signed = tickets.update_ticket(
+        factory, _caller(board, MANAGER), ticket, add_labels=[{"key": "risk-ok"}]
+    )
+    assert signed["ask"] is None
 
     from omnigent.factory.work_rules import default_work_rules
 
@@ -217,7 +235,7 @@ def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
         owed = set() if supplied else required
         assert set(pending) & {"product-ok", "risk-ok", "owner-ok"} == owed
         blocked = profile is None or not profile["allowed"]
-        assert bool([reason for reason in pending if reason not in owed]) == blocked
+        assert set(pending) == owed
         decision = land_gate(labels, stage=default_stages().initial, sha=sha, **options)
         assert decision.may_land == (not blocked and not owed)
         ask = route_ask(
@@ -231,8 +249,6 @@ def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
             assert ask.reason == "owner-ok" and ask.responders == (OWNER,)
         elif owed & {"risk-ok", "product-ok"}:
             assert ask.reason in owed and MANAGER in ask.responders
-        elif blocked:
-            assert ask.responders == (OWNER,)
     # Reclassifying and renaming retain their existing authorities; a name isn't a profile.
     document["kinds"][-1]["name"] = "Fix"
     factory.settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": document})
@@ -252,5 +268,26 @@ def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
                 ),
             ]
             options = {"requested_by": requester, "owner": OWNER, "settings": {"work_rules": bad}}
-            assert pending_sign_offs(labels, **options)
+            assert pending_sign_offs(labels, **options) == []
             assert not land_gate(labels, stage=default_stages().initial, **options).may_land
+
+    # A valid strict policy still blocks an unclassified owner request, including local mode.
+    strict = default_work_rules().document()
+    for kind in strict["kinds"]:
+        kind["file_by"] = "owner"
+        for requester_class in ("owner", "non_owner"):
+            kind["land"][requester_class] = {
+                "allowed": False,
+                "requires": ["approved", "product-ok", "risk-ok", "owner-ok"],
+            }
+    for owner in (OWNER, None):
+        for kind_id in ("", "unknown"):
+            labels = [{"key": "approved", "value": sha}, {"key": "kind", "value": kind_id}]
+            decision = land_gate(
+                labels,
+                stage=default_stages().initial,
+                requested_by=owner,
+                owner=owner,
+                settings={"work_rules": strict},
+            )
+            assert not decision.may_land

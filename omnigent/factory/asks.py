@@ -33,7 +33,6 @@ from omnigent.factory.signoffs import (
     pending_sign_offs,
 )
 from omnigent.factory.ticket_store import TicketEvent
-from omnigent.factory.work_rules import WORK_RULES_SETTING
 from omnigent.server.auth import LEVEL_MANAGE
 
 ASK_EVENT = "ask"
@@ -145,11 +144,8 @@ def route_ask(
     if OWNER_OK_LABEL in pending:
         reason, routed = OWNER_OK_LABEL, [owner]
     elif pending and not product_question:
-        if PRODUCT_OK_LABEL in pending or RISK_OK_LABEL in pending:
-            reason = PRODUCT_OK_LABEL if PRODUCT_OK_LABEL in pending else RISK_OK_LABEL
-            routed = [owner, *sorted(managers)]
-        else:
-            reason, routed = pending[0], [owner]
+        reason = PRODUCT_OK_LABEL if PRODUCT_OK_LABEL in pending else RISK_OK_LABEL
+        routed = [owner, *sorted(managers)]
     else:
         reason = QUESTION
         others = [user for user in members if user != asker]
@@ -196,7 +192,7 @@ def open_ask(
     pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
     reason = next(
         (key for key in pending if key in (PRODUCT_OK_LABEL, RISK_OK_LABEL)),
-        pending[0] if pending and settings and WORK_RULES_SETTING in settings else QUESTION,
+        QUESTION,
     )
     return Ask(reason, (owner,) if owner else (), needs_human(labels) or None)
 

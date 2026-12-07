@@ -1056,6 +1056,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
             ).payload(),
         ]
 
+    saved_defaults = {"work_rules": rules.document()}
     rows = []
     for kind, spelling, requester, owner, risk, supplied, question in itertools.product(
         (*DEFAULT_KINDS, "unknown prose", ""),
@@ -1078,6 +1079,9 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
 
         row = read(labels, options, question, None)
         assert row == read(labels, options, question, {})
+        # Saving compatibility defaults must preserve human sign-offs and all ask bytes.
+        saved = read(labels, options, question, saved_defaults)
+        assert row == saved
         rows.append(row)
     rows.append(
         [
@@ -1090,3 +1094,17 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     assert digest == "c6225fbd3667e17f9c32b8de8eb2ee68a89b11684a75b28ea1dc7a340d5facf5"
+
+    # Review/SHA diagnostics belong to landing, not the human question's routing.
+    for approved in (None, "b" * 40):
+        labels = [
+            {"key": "kind", "value": "feature"},
+            {"key": "owner-ok", "value": "a" * 40},
+            {"key": "product-ok"},
+        ]
+        if approved:
+            labels.append({"key": "approved", "value": approved})
+        options = {"requested_by": "github:contributor", "owner": OWNER}
+        before = read(labels, options, "@Editor which wording?", None)
+        after = read(labels, options, "@Editor which wording?", saved_defaults)
+        assert before == after

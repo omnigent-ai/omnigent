@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
+from omnigent.factory.work_rules import WORK_RULES_SETTING, has_default_landing, project_work_rules
 
 if TYPE_CHECKING:
     from omnigent.factory.identity_store import ProjectIdentity
@@ -374,7 +374,11 @@ def for_session(
         text = ROUTER_GUIDANCE
     else:
         return TICKET_WORK_INSTRUCTIONS
-    if settings is not None and WORK_RULES_SETTING in settings:
+    if (
+        settings is not None
+        and WORK_RULES_SETTING in settings
+        and not has_default_landing(settings)
+    ):
         old_section = ROUTING_SECTION[ROUTING_SECTION.index("### Kind\n") :]
         return text.replace(old_section, kind_section(settings))
     return text
