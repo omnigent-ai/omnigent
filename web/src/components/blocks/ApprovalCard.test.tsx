@@ -2956,6 +2956,20 @@ describe("ApprovalCard — shell command and working directory", () => {
     expect(screen.getByTestId("approval-card-request-text")).toHaveTextContent('"description"');
   });
 
+  it("shows the working directory on other Claude prompts too, not only shell commands", () => {
+    render(
+      <ApprovalCard
+        {...props}
+        message="Claude wants to call **Edit**"
+        contentPreview={`Edit(${JSON.stringify({ file_path: "/work/project/a.py" })})`}
+        cwd="/work/project"
+      />,
+    );
+
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/project");
+    expect(screen.queryByTestId("approval-card-command")).toBeNull();
+  });
+
   it("carries the working directory from a streamed prompt to the chat card", () => {
     const contentPreview = `Bash(${JSON.stringify({ command: "ls" })})`;
     const events = parseEventLines([
