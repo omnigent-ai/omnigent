@@ -2,11 +2,12 @@
 // project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PlusIcon, UsersIcon } from "lucide-react";
+import { ChevronRightIcon, PlusIcon, UserIcon, UsersIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   Dialog,
   DialogContent,
@@ -39,6 +40,7 @@ import {
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { Link, useNavigate } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { FactoryAvatar } from "./FactoryAvatar";
 import {
   APPROVAL_SKIPPING_MODES,
   IdentitySessionSettings,
@@ -49,8 +51,49 @@ import {
 
 /** Character caps; the server also validates UTF-8 byte and storage limits. */
 const NAME_MAX_CHARS = 60;
-const INSTRUCTIONS_MAX_CHARS = 8_000;
 const RETIRE_REASON_MAX_CHARS = 200;
+/** The server's cap on a role's instructions, in UTF-8 bytes once trimmed. */
+const INSTRUCTIONS_MAX_BYTES = 8_000;
+// Show the size once the instructions near their limit.
+const INSTRUCTIONS_BYTES_SHOWN_FROM = Math.floor(INSTRUCTIONS_MAX_BYTES * 0.8);
+
+const encoder = new TextEncoder();
+
+function instructionBytes(text: string): number {
+  return encoder.encode(text.trim()).length;
+}
+
+interface RoleTemplate {
+  name: string;
+  instructions: string;
+}
+
+/** Starting points for a new team member; each prefills its name and instructions. */
+export const ROLE_TEMPLATES: readonly RoleTemplate[] = [
+  {
+    name: "Reviewer",
+    instructions:
+      "You are the code reviewer. Review each change for correctness, regressions and missing tests before it lands. Lead every comment with the exact commit you reviewed, separate blocking findings from suggestions, and approve only what you checked yourself.",
+  },
+  {
+    name: "Designer",
+    instructions:
+      "You are the product designer. Own how the product looks and feels: layouts, wording, states and accessibility. Turn requests into clear UI decisions, show before and after, and keep new screens consistent with the existing ones.",
+  },
+  {
+    name: "PM",
+    instructions:
+      "You are the product manager. Own scope, priorities and acceptance criteria. Turn requests into small, well-defined tickets with a clear done-when, keep the board ordered, and ask people for decisions only when they're really theirs to make. Write tickets, not code.",
+  },
+  {
+    name: "Engineer",
+    instructions:
+      "You are a software engineer. Take assigned tickets from plan to a tested, reviewable commit. Keep changes focused, run the relevant tests, and explain what changed and how you checked it when you hand off for review.",
+  },
+];
+
+/** Clears whatever a role template filled in, keeping the agent and session settings. */
+const BLANK_TEMPLATE: RoleTemplate = { name: "", instructions: "" };
 
 /** Shown once a role's instructions are saved. */
 export const SNAPSHOT_NOTE =
@@ -60,6 +103,7 @@ export const SETTINGS_NOTE =
   "Saved. Running sessions keep their current settings until they’re restarted.";
 
 const NEW_ROLE = "new";
+const ROUTING = "routing";
 
 /** Ownership comes from the caller's own project listing, never their share level. */
 export interface TeamAccess {
@@ -114,8 +158,10 @@ export function FactoryTeamDialog({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
   });
-  // The new-role form, or an identity's id.
+  // The new-member form, the routing settings, or an identity's id.
   const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
+  const retiredLabel = useId();
+  const routingLabel = useId();
   const all = identities.data?.data ?? [];
   const lead = all.find((identity) => identity.is_lead);
   const agentSelectionSupported =
@@ -125,10 +171,13 @@ export function FactoryTeamDialog({
     Array.isArray(identities.data?.reviewer_identity_ids) ||
     identities.data?.reviewer_identity_id === null ||
     typeof identities.data?.reviewer_identity_id === "string";
-  const roles = all.filter((identity) => !identity.is_lead);
+  const roles = all.filter((identity) => !identity.is_lead && !identity.retired);
+  const retired = all.filter((identity) => !identity.is_lead && identity.retired);
   // A missing selection, such as a deleted role, falls back to the Lead.
   const current = all.find((identity) => identity.id === selected) ?? lead;
-  const pane = selected === NEW_ROLE && access.canManage ? NEW_ROLE : current?.id;
+  let pane = current?.id;
+  if (selected === NEW_ROLE && access.canManage) pane = NEW_ROLE;
+  else if (selected === ROUTING) pane = ROUTING;
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent
@@ -138,7 +187,8 @@ export function FactoryTeamDialog({
         <DialogHeader>
           <DialogTitle>Team</DialogTitle>
           <DialogDescription>
-            The roles that work in <span className="font-medium">{projectName}</span>.
+            Add specialists to <span className="font-medium">{projectName}</span> and assign them
+            tickets from a ticket’s Assignee picker.
           </DialogDescription>
         </DialogHeader>
         {identities.isError && identities.data !== undefined && (
@@ -163,9 +213,15 @@ export function FactoryTeamDialog({
         {identities.data !== undefined && (
           <div className="flex flex-col gap-4 sm:flex-row">
             <nav aria-label="Team" className="flex shrink-0 flex-col gap-1 sm:w-48">
+              {access.canManage && (
+                <TeamNavItem active={pane === NEW_ROLE} onClick={() => setSelected(NEW_ROLE)}>
+                  <PlusIcon /> New team member
+                </TeamNavItem>
+              )}
               {lead && (
                 <TeamNavItem active={pane === lead.id} onClick={() => setSelected(lead.id)}>
-                  {lead.name}
+                  <FactoryAvatar name={lead.name} colorKey={lead.id} />
+                  <span className="truncate">{lead.name}</span>
                 </TeamNavItem>
               )}
               {roles.map((identity) => (
@@ -174,36 +230,69 @@ export function FactoryTeamDialog({
                   active={pane === identity.id}
                   onClick={() => setSelected(identity.id)}
                 >
-                  <span className={cn("truncate", identity.retired && "text-muted-foreground")}>
-                    {identity.name}
-                  </span>
-                  {identity.retired && <span className="sr-only"> (retired)</span>}
+                  <FactoryAvatar name={identity.name} colorKey={identity.id} />
+                  <span className="truncate">{identity.name}</span>
                 </TeamNavItem>
               ))}
-              {access.canManage && (
-                <TeamNavItem active={pane === NEW_ROLE} onClick={() => setSelected(NEW_ROLE)}>
-                  <PlusIcon /> New role
-                </TeamNavItem>
+              {retired.length > 0 && (
+                <div
+                  role="group"
+                  aria-labelledby={retiredLabel}
+                  className="mt-2 flex flex-col gap-1 border-t border-border/60 pt-2"
+                >
+                  <span
+                    id={retiredLabel}
+                    className="px-2 text-xs font-medium text-muted-foreground"
+                  >
+                    Retired
+                  </span>
+                  {retired.map((identity) => (
+                    <RetiredNavItem
+                      key={identity.id}
+                      projectId={projectId}
+                      identity={identity}
+                      active={pane === identity.id}
+                      canRestore={access.canManage}
+                      onSelect={() => setSelected(identity.id)}
+                    />
+                  ))}
+                </div>
               )}
+              <div className="mt-2 flex flex-col border-t border-border/60 pt-2">
+                <TeamNavItem active={pane === ROUTING} onClick={() => setSelected(ROUTING)}>
+                  Routing
+                  <ChevronRightIcon className="ml-auto" />
+                </TeamNavItem>
+              </div>
             </nav>
             <div className="flex min-w-0 flex-1 flex-col gap-3">
-              <RoutingChoices
-                projectId={projectId}
-                identities={all}
-                access={access}
-                reviewerSupported={reviewerSupported}
-                reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
-                reviewerIdentityIds={identities.data.reviewer_identity_ids}
-              />
+              {pane === ROUTING && (
+                <section aria-labelledby={routingLabel} className="flex flex-col gap-2">
+                  <h3 id={routingLabel} className="text-base font-medium">
+                    Routing
+                  </h3>
+                  <p className="text-sm text-muted-foreground">
+                    Who receives the board’s routed events, and who reviews changes.
+                  </p>
+                  <RoutingChoices
+                    projectId={projectId}
+                    identities={all}
+                    access={access}
+                    reviewerSupported={reviewerSupported}
+                    reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
+                    reviewerIdentityIds={identities.data.reviewer_identity_ids}
+                  />
+                </section>
+              )}
               {pane === NEW_ROLE && (
-                <NewRoleForm
+                <NewMemberForm
                   projectId={projectId}
                   owner={access.owner}
                   agentSelectionSupported={agentSelectionSupported}
                   onCreated={setSelected}
                 />
               )}
-              {pane !== NEW_ROLE && current && (
+              {pane !== NEW_ROLE && pane !== ROUTING && current && (
                 <IdentityPane
                   key={current.id}
                   projectId={projectId}
@@ -223,10 +312,14 @@ export function FactoryTeamDialog({
 function TeamNavItem({
   active,
   onClick,
+  className,
+  title,
   children,
 }: {
   active: boolean;
   onClick: () => void;
+  className?: string;
+  title?: string;
   children: ReactNode;
 }) {
   return (
@@ -234,12 +327,72 @@ function TeamNavItem({
       type="button"
       variant={active ? "secondary" : "ghost"}
       size="sm"
-      className="justify-start"
+      className={cn("justify-start", className)}
       aria-current={active ? "true" : undefined}
+      title={title}
       onClick={onClick}
     >
       {children}
     </Button>
+  );
+}
+
+/** A retired role in the nav: it still opens, and a Manager restores it in place. */
+function RetiredNavItem({
+  projectId,
+  identity,
+  active,
+  canRestore,
+  onSelect,
+}: {
+  projectId: string;
+  identity: ProjectIdentity;
+  active: boolean;
+  canRestore: boolean;
+  onSelect: () => void;
+}) {
+  const { refresh, cacheIdentity } = useTeamCache(projectId);
+  const { mutationKey, busy, canStartWrite } = useIdentityWriteState(projectId, identity.id);
+  const restore = useMutation({
+    mutationKey,
+    mutationFn: () => restoreIdentity(projectId, identity.id),
+    onSuccess: async (next) => {
+      cacheIdentity(next);
+      await refresh();
+    },
+  });
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center gap-1">
+        <TeamNavItem
+          active={active}
+          onClick={onSelect}
+          className="min-w-0 flex-1"
+          title={identity.retired?.reason}
+        >
+          <FactoryAvatar name={identity.name} colorKey={identity.id} className="opacity-60" />
+          <span className="truncate text-muted-foreground">{identity.name}</span>
+          <span className="sr-only"> (retired)</span>
+        </TeamNavItem>
+        {canRestore && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 shrink-0 px-2"
+            aria-label={`Restore ${identity.name}`}
+            loading={restore.isPending}
+            disabled={busy}
+            onClick={() => {
+              if (canStartWrite()) restore.mutate();
+            }}
+          >
+            Restore
+          </Button>
+        )}
+      </div>
+      <InlineError error={restore.error} />
+    </div>
   );
 }
 
@@ -329,7 +482,7 @@ function useTeamCache(projectId: string) {
   };
 }
 
-function NewRoleForm({
+function NewMemberForm({
   projectId,
   owner,
   agentSelectionSupported,
@@ -346,6 +499,7 @@ function NewRoleForm({
   const [overrides, setOverrides] = useState<SessionOverrides>({});
   const [agentId, setAgentId] = useState<string | null>(null);
   const submittedOverrides = normalizedOverrides(overrides);
+  const tooLarge = instructionBytes(instructions) > INSTRUCTIONS_MAX_BYTES;
   const create = useMutation({
     mutationFn: () =>
       createIdentity(projectId, {
@@ -364,86 +518,214 @@ function NewRoleForm({
   });
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!create.isPending && name.trim()) create.mutate();
+    if (!create.isPending && name.trim() && !tooLarge) create.mutate();
   }
   return (
     <form onSubmit={submit} className="flex flex-col gap-3">
-      <h3 className="text-base font-medium">New role</h3>
-      <NameField value={name} onChange={setName} readOnly={create.isPending} />
+      <MemberHeader
+        name={name}
+        caption="New team member"
+        editable
+        readOnly={create.isPending}
+        onNameChange={setName}
+      />
+      <TemplateChoices
+        name={name}
+        instructions={instructions}
+        disabled={create.isPending}
+        onChoose={(template) => {
+          setName(template.name);
+          setInstructions(template.instructions);
+        }}
+      />
       <InstructionsField
+        label="Instructions"
+        placeholder="e.g. You are the product manager. Own scope, priorities and acceptance criteria; write tickets, don’t write code."
         value={instructions}
         onChange={setInstructions}
         readOnly={create.isPending}
       />
-      <IdentitySessionSettings
-        projectId={projectId}
-        overrides={overrides}
-        agentId={agentId}
-        onAgentChange={setAgentId}
-        agentSelectionSupported={agentSelectionSupported}
-        onChange={setOverrides}
-        owner={owner}
-        canEdit={!create.isPending}
-      />
+      <AgentAndModel custom={agentId !== null || Object.keys(submittedOverrides).length > 0}>
+        <IdentitySessionSettings
+          projectId={projectId}
+          overrides={overrides}
+          agentId={agentId}
+          onAgentChange={setAgentId}
+          agentSelectionSupported={agentSelectionSupported}
+          onChange={setOverrides}
+          owner={owner}
+          canEdit={!create.isPending}
+          className="border-0 p-0"
+        />
+      </AgentAndModel>
       <InlineError error={create.error} />
+      <p className="text-sm text-muted-foreground">All team members follow the project mandate.</p>
       <div>
-        <Button type="submit" size="sm" loading={create.isPending} disabled={!name.trim()}>
-          Add role
+        <Button
+          type="submit"
+          size="sm"
+          loading={create.isPending}
+          disabled={!name.trim() || tooLarge}
+        >
+          Add member
         </Button>
       </div>
     </form>
   );
 }
 
-function NameField({
-  value,
-  onChange,
-  readOnly,
+/** "Start from a role": each template fills in the name and instructions. */
+function TemplateChoices({
+  name,
+  instructions,
+  disabled,
+  onChoose,
 }: {
-  value: string;
-  onChange: (value: string) => void;
-  readOnly: boolean;
+  name: string;
+  instructions: string;
+  disabled: boolean;
+  onChoose: (template: RoleTemplate) => void;
+}) {
+  const labelId = useId();
+  return (
+    <div role="group" aria-labelledby={labelId} className="flex flex-col gap-1.5 text-sm">
+      <span id={labelId}>
+        Start from a role <span className="text-muted-foreground">(optional)</span>
+      </span>
+      <div className="flex flex-wrap gap-1.5">
+        {[BLANK_TEMPLATE, ...ROLE_TEMPLATES].map((template) => (
+          <Button
+            key={template.name || "blank"}
+            type="button"
+            variant="outline"
+            size="xs"
+            aria-pressed={name === template.name && instructions === template.instructions}
+            className="aria-pressed:border-brand-accent/40 aria-pressed:bg-brand-accent/10 aria-pressed:text-brand-accent dark:aria-pressed:border-brand-accent/40 dark:aria-pressed:bg-brand-accent/15"
+            disabled={disabled}
+            onClick={() => onChoose(template)}
+          >
+            {template.name || "Blank"}
+          </Button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** A team member's avatar and name; roles other than the Lead rename it in place. */
+function MemberHeader({
+  name,
+  colorKey,
+  caption,
+  editable,
+  readOnly = false,
+  formId,
+  onNameChange,
+  children,
+}: {
+  name: string;
+  colorKey?: string;
+  caption: string;
+  editable: boolean;
+  readOnly?: boolean;
+  /** The form the name saves with, when the header sits outside it. */
+  formId?: string;
+  onNameChange?: (value: string) => void;
+  children?: ReactNode;
 }) {
   return (
-    <label className="flex flex-col gap-1 text-sm">
-      <span className="font-medium">Name</span>
-      <Input
-        aria-label="Name"
-        value={value}
-        maxLength={NAME_MAX_CHARS}
-        readOnly={readOnly}
-        placeholder="e.g. Reviewer"
-        onChange={(event) => onChange(event.target.value)}
-      />
-    </label>
+    <div className="flex flex-wrap items-center gap-3">
+      {name.trim() ? (
+        <FactoryAvatar name={name} colorKey={colorKey} className="size-7" />
+      ) : (
+        <span
+          aria-hidden
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-dashed border-muted-foreground/50 text-muted-foreground"
+        >
+          <UserIcon className="size-3.5" />
+        </span>
+      )}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {editable ? (
+          <Input
+            aria-label="Name"
+            form={formId}
+            value={name}
+            maxLength={NAME_MAX_CHARS}
+            readOnly={readOnly}
+            placeholder="Name, e.g. Designer"
+            onChange={(event) => onNameChange?.(event.target.value)}
+            className="-ml-2 h-8 border-transparent px-2 text-base font-medium hover:border-input md:text-base"
+          />
+        ) : (
+          <h3 className="truncate text-base font-medium">{name}</h3>
+        )}
+        <span className="text-xs text-muted-foreground">{caption}</span>
+      </div>
+      {children}
+    </div>
   );
 }
 
 function InstructionsField({
+  label,
+  helper,
+  note,
+  placeholder,
   value,
   onChange,
   readOnly,
 }: {
+  label: string;
+  helper?: string;
+  note?: string;
+  placeholder?: string;
   value: string;
   onChange: (value: string) => void;
   readOnly: boolean;
 }) {
+  const bytes = instructionBytes(value);
+  const tooLarge = bytes > INSTRUCTIONS_MAX_BYTES;
   return (
     <label className="flex flex-col gap-1 text-sm">
-      <span className="font-medium">Instructions for this project</span>
-      <span className="text-muted-foreground">
-        What this role does here. Guidance for every project belongs in its agent’s own
-        instructions.
-      </span>
+      <span className="font-medium">{label}</span>
+      {helper && <span className="text-muted-foreground">{helper}</span>}
       <Textarea
-        aria-label="Instructions"
+        aria-label={label}
         value={value}
         rows={8}
-        maxLength={INSTRUCTIONS_MAX_CHARS}
         readOnly={readOnly}
+        placeholder={placeholder}
+        aria-invalid={tooLarge || undefined}
         onChange={(event) => onChange(event.target.value)}
       />
+      {bytes >= INSTRUCTIONS_BYTES_SHOWN_FROM && (
+        <span
+          data-testid="factory-team-instructions-size"
+          className={tooLarge ? "text-xs text-destructive" : "text-xs text-muted-foreground"}
+        >
+          {bytes.toLocaleString()} / {INSTRUCTIONS_MAX_BYTES.toLocaleString()} bytes
+          {tooLarge ? ". Shorten it to save." : ""}
+        </span>
+      )}
+      {note && <span className="text-xs text-muted-foreground">{note}</span>}
     </label>
+  );
+}
+
+/** The folded agent and session settings, saying at a glance whether any differ. */
+function AgentAndModel({ custom, children }: { custom: boolean; children: ReactNode }) {
+  return (
+    <Collapsible className="rounded-lg border border-border/60">
+      <CollapsibleTrigger className="group flex w-full cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-left text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
+        <span>
+          Agent &amp; model{" "}
+          <span className="text-muted-foreground">· {custom ? "Custom" : "Project defaults"}</span>
+        </span>
+        <ChevronRightIcon className="ml-auto size-4 shrink-0 text-muted-foreground transition-transform duration-200 ease-out group-data-[state=open]:rotate-90" />
+      </CollapsibleTrigger>
+      <CollapsibleContent className="px-3 pb-3">{children}</CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -490,6 +772,7 @@ function IdentityPane({
   const { refresh, cacheIdentity } = useTeamCache(projectId);
   const { mutationKey, busy, canStartWrite } = useIdentityWriteState(projectId, identity.id);
   const canEdit = access.canManage;
+  const formId = useId();
   const [name, setName] = useState(identity.name);
   const [instructions, setInstructions] = useState(identity.instructions);
   const [overrides, setOverrides] = useState<SessionOverrides>(identity.session_overrides);
@@ -520,6 +803,11 @@ function IdentityPane({
     edit.session_overrides !== undefined &&
     typeof overrides.permission_mode === "string" &&
     APPROVAL_SKIPPING_MODES.has(overrides.permission_mode);
+  const tooLarge = instructionBytes(instructions) > INSTRUCTIONS_MAX_BYTES;
+  const customSettings =
+    agentId !== null ||
+    Object.keys(submittedOverrides).length > 0 ||
+    (identity.owner_set?.length ?? 0) > 0;
   const save = useMutation({
     mutationKey,
     mutationFn: (change: IdentityEdit) => updateIdentity(projectId, identity.id, change),
@@ -537,18 +825,35 @@ function IdentityPane({
   });
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (canStartWrite() && !blockedSettings && Object.keys(edit).length > 0 && name.trim())
+    if (
+      canStartWrite() &&
+      !blockedSettings &&
+      !tooLarge &&
+      Object.keys(edit).length > 0 &&
+      name.trim()
+    )
       save.mutate(edit);
   }
   return (
     <>
-      <div className="flex flex-wrap items-center gap-2">
-        <h3 className="text-base font-medium">{identity.name}</h3>
-        {identity.is_lead && <Badge variant="outline">Lead</Badge>}
-        {identity.router && !identity.is_lead && <Badge variant="outline">Routes events</Badge>}
-        {identity.reviewer && <Badge variant="outline">Reviewer</Badge>}
-        {identity.retired && <Badge variant="outline">Retired</Badge>}
-      </div>
+      <MemberHeader
+        name={!identity.is_lead && canEdit ? name : identity.name}
+        colorKey={identity.id}
+        caption={identity.is_lead ? "Built-in coordinator · can’t be renamed" : "Team member"}
+        editable={!identity.is_lead && canEdit}
+        readOnly={busy}
+        formId={formId}
+        onNameChange={(value) => {
+          setName(value);
+          setSaved(null);
+        }}
+      >
+        <div className="flex flex-wrap gap-2">
+          {identity.router && !identity.is_lead && <Badge variant="outline">Routes events</Badge>}
+          {identity.reviewer && <Badge variant="outline">Reviewer</Badge>}
+          {identity.retired && <Badge variant="outline">Retired</Badge>}
+        </div>
+      </MemberHeader>
       {identity.retired && (
         <p className="text-sm text-muted-foreground">Retired: {identity.retired.reason}</p>
       )}
@@ -558,18 +863,24 @@ function IdentityPane({
         owner={access.owner}
         hasUnsavedChanges={Object.keys(edit).length > 0 || busy}
       />
-      <form onSubmit={submit} className="flex flex-col gap-3">
-        {!identity.is_lead && (
-          <NameField
-            value={name}
-            onChange={(value) => {
-              setName(value);
-              setSaved(null);
-            }}
-            readOnly={!canEdit || busy}
-          />
-        )}
+      <form id={formId} onSubmit={submit} className="flex flex-col gap-3">
         <InstructionsField
+          label={identity.is_lead ? "Charter" : "Instructions"}
+          helper={
+            identity.is_lead
+              ? "How the Lead coordinates this project."
+              : `What ${identity.name} is responsible for and how it works.`
+          }
+          note={
+            identity.is_lead
+              ? "The project mandate also applies. Changes apply from the Lead’s next session; agents can’t edit the charter."
+              : `The project mandate also applies. Changes apply from ${identity.name}’s next session.`
+          }
+          placeholder={
+            identity.is_lead
+              ? "e.g. Batch reviews into one daily summary. Prefer fewer, larger tickets."
+              : undefined
+          }
           value={instructions}
           onChange={(value) => {
             setInstructions(value);
@@ -577,23 +888,26 @@ function IdentityPane({
           }}
           readOnly={!canEdit || busy}
         />
-        <IdentitySessionSettings
-          projectId={projectId}
-          overrides={overrides}
-          agentId={agentId}
-          agentSelectionSupported={agentSelectionSupported}
-          ownerSet={identity.owner_set}
-          onAgentChange={(next) => {
-            setAgentId(next);
-            setSaved(null);
-          }}
-          onChange={(next) => {
-            setOverrides(next);
-            setSaved(null);
-          }}
-          owner={access.owner}
-          canEdit={canEdit && !busy}
-        />
+        <AgentAndModel custom={customSettings}>
+          <IdentitySessionSettings
+            projectId={projectId}
+            overrides={overrides}
+            agentId={agentId}
+            agentSelectionSupported={agentSelectionSupported}
+            ownerSet={identity.owner_set}
+            onAgentChange={(next) => {
+              setAgentId(next);
+              setSaved(null);
+            }}
+            onChange={(next) => {
+              setOverrides(next);
+              setSaved(null);
+            }}
+            owner={access.owner}
+            canEdit={canEdit && !busy}
+            className="border-0 p-0"
+          />
+        </AgentAndModel>
         {identity.created_by_session_id && (
           <p className="text-sm text-muted-foreground">
             An agent created this role, so agents can edit it too.
@@ -605,7 +919,13 @@ function IdentityPane({
               type="submit"
               size="sm"
               loading={save.isPending}
-              disabled={busy || blockedSettings || Object.keys(edit).length === 0 || !name.trim()}
+              disabled={
+                busy ||
+                blockedSettings ||
+                tooLarge ||
+                Object.keys(edit).length === 0 ||
+                !name.trim()
+              }
             >
               Save
             </Button>
@@ -855,7 +1175,7 @@ function RoutingChoices({
   });
   const available = identities.filter((identity) => !identity.retired);
   return (
-    <section aria-label="Routing" className="flex flex-col gap-2 border-b pb-3 text-sm">
+    <div className="flex flex-col gap-2 text-sm">
       <label className="flex flex-col gap-1">
         Receives routed events
         <select
@@ -902,7 +1222,7 @@ function RoutingChoices({
         )
       )}
       <InlineError error={router.error ?? reviewer.error} />
-    </section>
+    </div>
   );
 }
 
