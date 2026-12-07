@@ -1606,8 +1606,8 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/harnesses/codex_native/forwarder/test_turn_errors.py::test_error_during_compaction_reports_the_previous_model_it_ran_on`
   covers detection and the relaunch record;
   `tests/runner/test_app_sessions_native_terminals_runtime.py::test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure`
-  and `::test_codex_relaunches_after_compaction_failed_on_the_previous_model`
-  cover replacing the live backend on the next ensure;
+  and `tests/runner/test_codex_model_pick_fallback.py::test_compaction_failure_relaunches_from_history_on_the_selected_model`
+  cover replacing the live backend on the next ensure, including after a `/clear` rotation;
   `tests/server/integration/test_sessions_endpoints.py::test_native_failures_are_coded_live_and_after_reload`
   (plain `uv run pytest`) covers the card live and after reload, including
   retryable and expired-login failures that keep their own codes;

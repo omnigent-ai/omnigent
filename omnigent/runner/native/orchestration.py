@@ -526,22 +526,23 @@ def codex_native_bridge_dir(session_id: str) -> Path:
 
 
 def _codex_launch_serving_session(session_id: str) -> tuple[str, Path]:
-    """Return the registry key and bridge directory of the launch serving a session.
+    """Return the backend registry key and bridge directory serving a session.
 
     A session that took over a terminal through rotation is named by the bridge state
-    of the launch it inherited, whose backend stays registered under the launching session.
+    of the launch it inherited. Earlier launches into that directory stay registered,
+    so its backend is found by the state's socket, as the launch path finds it.
 
     :param session_id: Session/conversation id, e.g. ``"conv_new"``.
-    :returns: The launching session's id and bridge directory for a rotated session,
-        else *session_id* and its :func:`codex_native_bridge_dir`.
+    :returns: The backend's registry key and the bridge directory for a rotated
+        session, else *session_id* and its :func:`codex_native_bridge_dir`.
     """
     from omnigent.harnesses.codex_native.bridge import read_bridge_state
 
     if session_id not in _AUTO_CODEX_APP_SERVERS and session_id not in _AUTO_CODEX_BRIDGE_DIRS:
-        for launch_session_id, bridge_dir in list(_AUTO_CODEX_BRIDGE_DIRS.items()):
+        for bridge_dir in list(_AUTO_CODEX_BRIDGE_DIRS.values()):
             state = read_bridge_state(bridge_dir)
             if state is not None and state.session_id == session_id:
-                return launch_session_id, bridge_dir
+                return _codex_backend_key_for_session(session_id, state), bridge_dir
     return session_id, codex_native_bridge_dir(session_id)
 
 
@@ -8561,9 +8562,9 @@ def _is_runner_owned_codex_terminal(
     would fail fast on the saved startup error until the terminal is recreated.
     Reporting it as not owned makes the ensure close it and launch again,
     which also clears the saved error. A pane whose backend is alive (for
-    example one still waiting on a sign-in prompt) stays reusable, unless that
-    backend failed compacting on its previous model: it retries that model
-    before every turn, so only a relaunch from Omnigent's history recovers.
+    example one still waiting on a sign-in prompt) stays reusable. A pane whose
+    backend failed compacting on its previous model never is: Codex retries that
+    model before every turn, so only a relaunch from Omnigent's history recovers.
     Both records are read from the bridge directory of the launch serving the session.
 
     :param resource_registry: Runner resource registry that owns private
@@ -8583,12 +8584,12 @@ def _is_runner_owned_codex_terminal(
     ):
         return False
     backend_key, bridge_dir = _codex_launch_serving_session(resource.session_id)
+    if compaction_model_failure_recorded(bridge_dir):
+        return False
     app_server = _AUTO_CODEX_APP_SERVERS.get(backend_key)
     if app_server is not None:
         process = getattr(app_server, "proc", None)
-        return (
-            process is None or process.returncode is None
-        ) and not compaction_model_failure_recorded(bridge_dir)
+        return process is None or process.returncode is None
     return read_bridge_startup_error(bridge_dir) is None
 
 

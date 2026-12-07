@@ -5069,13 +5069,16 @@ async def test_codex_discover_thread_and_forward_ends_a_still_starting_record_on
         ("codex-native", True, True, False, True),
         # Backend gone after a recorded startup failure: replace on the next ensure.
         ("codex-native", False, True, False, False),
-        # A live backend that failed compacting on its previous model retries it every turn.
+        # A backend that failed compacting on its previous model retries it every turn.
         ("codex-native", True, False, True, False),
+        ("codex-native", False, False, True, False),
         # A generic terminal that merely shares the id is never the native TUI.
         ("generic", True, False, False, False),
     ],
 )
-@pytest.mark.parametrize("launch", ["session-dir", "label-dir", "transferred"])
+@pytest.mark.parametrize(
+    "launch", ["session-dir", "label-dir", "transferred", "transferred-after-relaunch"]
+)
 def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -5096,8 +5099,11 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     A rotated session's record lives in the directory its launch used, its bridge
     id label's. A record under the session's own id (an earlier launch's) is stale
     and must not count either way. A session that took over another session's
-    terminal is served by that session's backend and launch directory.
+    terminal is served by that session's backend and launch directory. After a relaunch
+    and another transfer, the earlier launch stays registered without a backend.
     """
+    from types import SimpleNamespace
+
     from omnigent.runner.app import _AUTO_CODEX_APP_SERVERS
     from omnigent.runner.native.orchestration import (
         _AUTO_CODEX_BRIDGE_DIRS,
@@ -5107,20 +5113,27 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
 
     session_id = "6f2e1d0c9b8a47f6a5e4d3c2b1a09f8e"
     transferred_from = "0c1d2e3f405162738495a6b7c8d9e0f1"
-    launch_session_id = transferred_from if launch == "transferred" else session_id
+    relaunched_by = "1d2e3f405162738495a6b7c8d9e0f1a2"
+    launch_session_id = {
+        "transferred": transferred_from,
+        "transferred-after-relaunch": relaunched_by,
+    }.get(launch, session_id)
+    socket_path = "ws://127.0.0.1:1"
     monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
     bridge_id = session_id if launch == "session-dir" else _ROTATED_BRIDGE_ID
     bridge_dir = codex_native_bridge.prepare_bridge_dir(bridge_id)
-    if launch == "transferred":
+    if launch.startswith("transferred"):
         codex_native_bridge.write_bridge_state(
             bridge_dir,
             codex_native_bridge.CodexNativeBridgeState(
                 session_id=session_id,
-                socket_path="ws://127.0.0.1:1",
+                socket_path=socket_path,
                 thread_id="019e96aa-1111-7222-8333-444455556666",
                 codex_home=str(tmp_path / "codex-home"),
             ),
         )
+    if launch == "transferred-after-relaunch":
+        _AUTO_CODEX_BRIDGE_DIRS[transferred_from] = bridge_dir
     if launch != "session-dir":
         _AUTO_CODEX_BRIDGE_DIRS[launch_session_id] = bridge_dir
         if not startup_error and not compaction_failed:
@@ -5148,12 +5161,14 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
         id="terminal_codex_main", type="terminal", session_id=session_id, name="Codex"
     )
     if backend_alive:
-        _AUTO_CODEX_APP_SERVERS[launch_session_id] = object()  # type: ignore[assignment]
+        backend = SimpleNamespace(listen_url=socket_path)
+        _AUTO_CODEX_APP_SERVERS[launch_session_id] = backend  # type: ignore[assignment]
     try:
         assert _is_runner_owned_codex_terminal(_Registry(), view) is expected  # type: ignore[arg-type]
     finally:
         _AUTO_CODEX_APP_SERVERS.pop(launch_session_id, None)
         _AUTO_CODEX_BRIDGE_DIRS.pop(launch_session_id, None)
+        _AUTO_CODEX_BRIDGE_DIRS.pop(transferred_from, None)
 
 
 @pytest.mark.asyncio
@@ -6019,76 +6034,6 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
         assert launch.await_args.kwargs["app_server"] is fake_server
         assert launch.await_args.kwargs["thread_id"] == thread_id
         assert launch.await_args.kwargs["bridge_dir"] == bridge_dir
-    finally:
-        forwarder.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await forwarder
-        native._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
-        native._AUTO_FORWARDER_TASKS.pop(session_id, None)
-
-
-@pytest.mark.asyncio
-async def test_codex_relaunches_after_compaction_failed_on_the_previous_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A live app-server that failed compacting on its previous model is not reattached.
-
-    It keeps that model in memory and compacts on it before every turn, so the ensure
-    takes the cold launch, which resumes from Omnigent's history on the selected model.
-    """
-    from types import SimpleNamespace
-
-    import omnigent.harnesses.codex_native.app_server as codex_app_mod
-    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
-    from omnigent.runner.native import orchestration as native
-    from omnigent.runner.native.orchestration import _CodexNativeLaunchConfig
-
-    class _ColdLaunchStarted(Exception):
-        pass
-
-    def cold_launch(**_kwargs: Any) -> None:
-        raise _ColdLaunchStarted
-
-    session_id = "compaction-relaunch-test-session"
-    server_url = "ws://127.0.0.1:9876"
-    thread_id = "thread-live-1234"
-    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path)
-    bridge_dir = codex_native_bridge.prepare_bridge_dir(session_id)
-    codex_native_bridge.write_bridge_state(
-        bridge_dir,
-        CodexNativeBridgeState(
-            session_id=session_id,
-            socket_path=server_url,
-            thread_id=thread_id,
-            codex_home=str(tmp_path),
-        ),
-    )
-    codex_native_bridge.record_compaction_model_failure(bridge_dir, "system.ai.gpt-6-astra")
-    config = _CodexNativeLaunchConfig(
-        workspace=tmp_path,
-        policy_server_url="http://localhost",
-        terminal_launch_args=None,
-        model_override="system.ai.gpt-6-1-sol",
-        external_session_id=thread_id,
-        fork_source_id=None,
-        fork_source_external_id=None,
-        fork_carry_history=False,
-        bypass_sandbox=False,
-    )
-    fake_server = SimpleNamespace(
-        proc=SimpleNamespace(returncode=None), listen_url=server_url, codex_home=tmp_path
-    )
-    forwarder = asyncio.create_task(asyncio.Event().wait())
-    monkeypatch.setitem(native._AUTO_CODEX_APP_SERVERS, session_id, fake_server)
-    monkeypatch.setitem(native._AUTO_FORWARDER_TASKS, session_id, forwarder)
-    monkeypatch.setattr(native, "_codex_native_launch_config", AsyncMock(return_value=config))
-    reattach = AsyncMock()
-    monkeypatch.setattr(native, "_launch_codex_native_tui", reattach)
-    monkeypatch.setattr(codex_app_mod, "resolve_native_codex_launch", cold_launch)
-    try:
-        with pytest.raises(_ColdLaunchStarted):
-            await native._auto_create_codex_terminal(session_id, cast(Any, None), lambda *_: None)
-        reattach.assert_not_awaited()
     finally:
         forwarder.cancel()
         with contextlib.suppress(asyncio.CancelledError):
