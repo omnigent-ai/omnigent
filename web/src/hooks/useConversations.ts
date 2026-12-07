@@ -2543,6 +2543,7 @@ class IncompleteArchivedProjectScanError extends Error {}
 
 export async function fetchAllArchivedProjectNames(signal?: AbortSignal): Promise<string[]> {
   const names = new Set<string>();
+  const seenCursors = new Set<string>();
   // First-class memberships to resolve to names once the scan is done.
   const memberProjectIds = new Set<string>();
   let after: string | undefined;
@@ -2573,11 +2574,12 @@ export async function fetchAllArchivedProjectNames(signal?: AbortSignal): Promis
       if (conv.project_id) memberProjectIds.add(conv.project_id);
     }
     if (!page.has_more) break;
-    if (!page.last_id || page.last_id === after) {
+    if (!page.last_id || seenCursors.has(page.last_id)) {
       throw new IncompleteArchivedProjectScanError(
         "Archived project scan returned an incomplete page",
       );
     }
+    seenCursors.add(page.last_id);
     after = page.last_id;
   }
   if (memberProjectIds.size > 0) {

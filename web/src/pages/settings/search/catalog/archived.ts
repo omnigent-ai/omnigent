@@ -53,6 +53,7 @@ export const ARCHIVED_SESSIONS_ENTRY = settingsEntry({
     expiredConfirm: "Delete expired sessions",
     loadMore: "Load more",
     retry: "Retry",
+    retryProjects: "Retry project filters",
   },
   partChoices: { retention: ARCHIVED_RETENTION_OPTIONS.map((option) => option.label) },
   // The selection bar replaces Select while choosing; the rest show only when they apply.
@@ -68,6 +69,7 @@ export const ARCHIVED_SESSIONS_ENTRY = settingsEntry({
     expiredConfirm: { overlay: "deleteExpired" },
     loadMore: { states: ["more pages"] },
     retry: { states: ["load failed"] },
+    retryProjects: { states: ["project scan failed"] },
   },
   nameAlternatives: {
     selectAll: { deselect: "Deselect all" },

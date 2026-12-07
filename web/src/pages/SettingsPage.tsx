@@ -3698,6 +3698,22 @@ function ArchivedSection() {
           )}
         </div>
 
+        {namesQuery.isError && (
+          <div role="alert" className="mb-3 flex items-center gap-3">
+            <p className="text-ui text-muted-foreground">Couldn't load archived project filters.</p>
+            <Button
+              {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "retryProjects")}
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={namesQuery.isFetching}
+              onClick={() => void namesQuery.refetch()}
+            >
+              Retry project filters
+            </Button>
+          </div>
+        )}
+
         {selectionMode && (
           <ArchivedBulkActionBar
             selectedIds={selectedIds}

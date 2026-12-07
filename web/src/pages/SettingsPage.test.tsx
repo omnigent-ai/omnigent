@@ -91,6 +91,8 @@ const mocks = vi.hoisted(() => ({
   // Picker options come from useArchivedProjectNames (a dedicated scan), not
   // from the loaded rows — so tests set them independently of `conversations`.
   projectNames: [] as string[],
+  projectNamesError: false,
+  refetchProjectNames: vi.fn(),
   hasNextPage: false,
   fetchNextPage: vi.fn(),
   // The search text each list fetch was keyed by, kept apart from conversationQuery.
@@ -220,7 +222,12 @@ vi.mock("@/hooks/useConversations", async () => {
     },
     // Picker options are sourced from this dedicated scan, decoupled from the
     // loaded rows so archived-only projects on later pages still appear.
-    useArchivedProjectNames: () => ({ data: mocks.projectNames }),
+    useArchivedProjectNames: () => ({
+      data: mocks.projectNames,
+      isError: mocks.projectNamesError,
+      isFetching: false,
+      refetch: mocks.refetchProjectNames,
+    }),
     useLeaveSession: () => ({ mutate: vi.fn(), isPending: false }),
     // Only mutateAsync: per-call mutate callbacks never run in the app, because the
     // unarchived row unmounts before the request settles.
@@ -400,6 +407,8 @@ beforeEach(() => {
   mocks.conversations = [];
   mocks.pages = undefined;
   mocks.projectNames = [];
+  mocks.projectNamesError = false;
+  mocks.refetchProjectNames.mockReset();
   mocks.hasNextPage = false;
   mocks.conversationSearch.mockReset();
   mocks.listError = false;
@@ -2399,6 +2408,18 @@ describe("SettingsPage", () => {
 
     expect(screen.queryByTestId("archived-project-filter")).toBeNull();
     expect(screen.getByTestId("archived-row")).toBeInTheDocument();
+  });
+
+  it("keeps archived rows visible when project filters fail and retries only the filters", () => {
+    mocks.projectNamesError = true;
+    mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
+    renderPage("/settings/archived");
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't load archived project filters.");
+    expect(screen.getByTestId("archived-row")).toHaveTextContent("Old chat");
+    fireEvent.click(screen.getByRole("button", { name: "Retry project filters" }));
+    expect(mocks.refetchProjectNames).toHaveBeenCalledOnce();
+    expect(mocks.refetch).not.toHaveBeenCalled();
   });
 
   it("shows the empty state (and no filter) when there are no archived sessions", () => {

@@ -621,17 +621,25 @@ describe("superseded list fetches", () => {
 });
 
 describe("fetchAllArchivedProjectNames", () => {
-  it("does not retry an incomplete scan from page one", async () => {
-    fetchMock
-      .mockResolvedValueOnce(mockResponse({ data: [], last_id: "a", has_more: true }))
-      .mockResolvedValueOnce(mockResponse({ data: [], last_id: "a", has_more: true }));
+  it.each([
+    { kind: "repeated cursor", cursors: ["a", "a"] },
+    { kind: "cursor cycle", cursors: ["a", "b", "a"] },
+  ])("does not retry an incomplete $kind scan from page one", async ({ cursors }) => {
+    for (const cursor of cursors) {
+      fetchMock.mockResolvedValueOnce(mockResponse({ data: [], last_id: cursor, has_more: true }));
+    }
     const queryClient = new QueryClient();
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
     const { result } = renderHook(() => useArchivedProjectNames(), { wrapper });
 
     await waitFor(() => expect(result.current.isError).toBe(true));
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(cursors.length);
+    expect(
+      fetchMock.mock.calls.map(([url]) =>
+        new URL(String(url), "http://localhost").searchParams.get("after"),
+      ),
+    ).toEqual([null, ...cursors.slice(0, -1)]);
   });
 
   it.each([
