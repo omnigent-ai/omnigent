@@ -2547,8 +2547,10 @@ function NewChatLandingContent({
   const [rememberedAgentId, setRememberedAgentId] = useState(readLastAgentId);
   // Preserve a configured agent through name deduplication when it is in the
   // catalog or first 30 Mine sessions. Templates render while Mine is loading.
-  const restoredPickedAgentId =
-    landingDraft?.project === projectParam ? landingDraft.pickedAgentId : null;
+  // The draft's selection this visit restored; a project reset discards it with the pick.
+  const [restoredPickedAgentId, setRestoredPickedAgentId] = useState(() =>
+    landingDraft?.project === projectParam ? landingDraft.pickedAgentId : null,
+  );
   const {
     data: agents,
     isLoading: agentsLoading,
@@ -3471,6 +3473,7 @@ function NewChatLandingContent({
     setSelectedHostId(null);
     const remembered = readLastAgentId();
     setRememberedAgentId(remembered);
+    setRestoredPickedAgentId(null);
     setPickedAgentId(projectParam !== "" ? null : remembered);
     agentExplicitlySelectedRef.current = false;
     setWorkspace("");

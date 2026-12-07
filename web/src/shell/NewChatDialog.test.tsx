@@ -1452,6 +1452,9 @@ function LandingNavigationProbe() {
       <button type="button" onClick={() => navigate("/")}>
         Open a plain new chat
       </button>
+      <button type="button" onClick={() => navigate("/?project=Beta")}>
+        Open project Beta
+      </button>
       <button type="button" onClick={() => navigate("?prompt=Another+request")}>
         Open another prompt link
       </button>
@@ -2441,6 +2444,34 @@ describe("NewChatLandingScreen initial picker loading", () => {
     expect(expectReadyPicker()).toHaveAccessibleName(
       new RegExp(DEFAULT_LANDING_AGENTS.find((agent) => agent.id === "a2")!.display_name),
     );
+  });
+
+  it("does not let a draft another project discarded stand in for the project's own agent", () => {
+    localStorage.setItem(LAST_AGENT_KEY, "a2");
+    landingDrafts.set(null, {
+      draft: { project: "Beta", message: "", pickedAgentId: "a1", mcpRegistryServices: [] },
+      revision: 0,
+    } as unknown as ReturnType<typeof landingDrafts.get> & object);
+    writeProjectLaunchDefaults("proj_beta", { agentId: "a_beta_start" }, { host_id: "host_1" });
+    openProject();
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [
+        { id: "proj_alpha", name: "Alpha" },
+        { id: "proj_beta", name: "Beta" },
+      ],
+    });
+    mockPendingListWith({ a1: "found", a2: "found", a_beta_start: "pending" });
+    try {
+      renderLanding({}, "/?project=Alpha");
+      // Moving to Beta without remounting discards the draft's agent, so Beta's own
+      // last start is still the one waited on.
+      fireEvent.click(screen.getByText("Open project Beta"));
+
+      expectLoading();
+    } finally {
+      landingDrafts.delete(null);
+    }
   });
 
   it("ignores a stale global preference when the project's last start agent is known", () => {
