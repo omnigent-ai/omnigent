@@ -410,6 +410,9 @@ class PreparedCodexTerminal:
         observes the TUI-created ``thread/started`` event; resumed sessions
         retain the preload subscription until forwarder teardown.
     :param reattached: ``True`` when an existing terminal was reused.
+    :param remote_host_id: The host serving the session when it isn't this
+        machine, e.g. a remote sandbox. Its runner's tmux is on that host, so
+        the CLI attaches over the terminal WebSocket. ``None`` for this machine.
     """
 
     session_id: str
@@ -422,6 +425,7 @@ class PreparedCodexTerminal:
     app_server: CodexNativeAppServer | None
     event_client: CodexAppServerClient | None
     reattached: bool
+    remote_host_id: str | None = None
 
 
 def _require_codex_app_server_url(prepared: PreparedCodexTerminal) -> str:
@@ -866,7 +870,9 @@ def _run_with_remote_server(
 
                 :returns: None.
                 """
-                new_headers = _remote_headers(server_url=base_url, host_id=host_id)
+                new_headers = await asyncio.to_thread(
+                    _remote_headers, server_url=base_url, host_id=host_id
+                )
                 headers.clear()
                 headers.update(new_headers)
 
@@ -944,6 +950,9 @@ async def _prepare_codex_terminal_via_daemon(
     :returns: Prepared terminal details for attaching.
     :raises click.ClickException: If setup fails.
     """
+    from omnigent.cli_auth import databricks_request_headers
+    from omnigent.session_host import get_session_host, set_session_host
+
     persist_args = list(codex_args)
     timeout = httpx.Timeout(30.0, read=120.0)
     async with open_daemon_client(base_url, headers, host_id, timeout=timeout) as client:
@@ -974,8 +983,21 @@ async def _prepare_codex_terminal_via_daemon(
                 raise click.ClickException(
                     f"Conversation {session_id!r} is not a codex-native session."
                 )
+            session_host = payload.get("host_id") if isinstance(payload, dict) else None
+            remote_host_id = (
+                session_host
+                if isinstance(session_host, str) and session_host and session_host != host_id
+                else None
+            )
+            if remote_host_id:
+                # Only the replica holding the session host's tunnels serves its terminal.
+                client.headers.update(
+                    databricks_request_headers(str(client.base_url), host_id=remote_host_id)
+                )
             existing_terminal = await _find_running_codex_terminal(client, session_id)
             if existing_terminal is not None:
+                if remote_host_id:
+                    set_session_host(session_id, remote_host_id)
                 external_session_id = payload.get("external_session_id")
                 thread_id = external_session_id if isinstance(external_session_id, str) else None
                 if persist_args or model is not None:
@@ -997,6 +1019,12 @@ async def _prepare_codex_terminal_via_daemon(
                     app_server=None,
                     event_client=None,
                     reattached=True,
+                    remote_host_id=remote_host_id,
+                )
+            if remote_host_id:
+                # The runner launch below picks its own host.
+                client.headers.update(
+                    databricks_request_headers(str(client.base_url), host_id=host_id)
                 )
             patch: _JsonObject = {}
             if persist_args:
@@ -1044,6 +1072,7 @@ async def _prepare_codex_terminal_via_daemon(
         )
         record_startup_event("terminal_available", session_id=session_id)
         _update_startup_progress(startup_progress, "Codex terminal ready.")
+    runner_host = get_session_host(session_id)
     return PreparedCodexTerminal(
         session_id=session_id,
         terminal_id=terminal.terminal_id,
@@ -1055,6 +1084,7 @@ async def _prepare_codex_terminal_via_daemon(
         app_server=None,
         event_client=None,
         reattached=reattached,
+        remote_host_id=runner_host if runner_host and runner_host != host_id else None,
     )
 
 
@@ -1535,16 +1565,17 @@ async def _attach_terminal_resource(
     :param recover: Optional reconnect recovery callback.
     :returns: None after the attach exits.
     """
-    direct_tmux_error = _direct_tmux_unavailable_reason(prepared)
-    if direct_tmux_error is None:
-        if prepared.tmux_socket is None or prepared.tmux_target is None:
-            raise click.ClickException("Codex tmux attach metadata was incomplete.")
-        await _attach_direct_tmux(prepared.tmux_socket, prepared.tmux_target)
-        return
-    if prepared.app_server_url is None:
-        raise click.ClickException(
-            f"Runner-owned Codex terminal requires direct tmux attach, but {direct_tmux_error}"
-        )
+    if prepared.remote_host_id is None:
+        direct_tmux_error = _direct_tmux_unavailable_reason(prepared)
+        if direct_tmux_error is None:
+            if prepared.tmux_socket is None or prepared.tmux_target is None:
+                raise click.ClickException("Codex tmux attach metadata was incomplete.")
+            await _attach_direct_tmux(prepared.tmux_socket, prepared.tmux_target)
+            return
+        if prepared.app_server_url is None:
+            raise click.ClickException(
+                f"Runner-owned Codex terminal requires direct tmux attach, but {direct_tmux_error}"
+            )
     await _attach_with_reconnect(
         attach=attach_local_terminal,
         attach_url=_attach_url(base_url, prepared.session_id, prepared.terminal_id),
@@ -2117,6 +2148,7 @@ class _CodexResumeHistoryUnavailableError(click.ClickException):
 
 _CODEX_HISTORY_FETCH_ATTEMPTS = 3
 _CODEX_HISTORY_RETRY_MAX_DELAY_S = 10.0
+_CODEX_HISTORY_RETRY_STATUSES = frozenset({429, 499, 500, 502, 503, 504})
 
 
 async def _codex_history_retry_sleep(delay: float) -> None:
@@ -2145,6 +2177,8 @@ async def _fetch_all_session_items_for_codex_resume(
         params: dict[str, str | int] = {"limit": 1000, "order": "asc"}
         if after is not None:
             params["after"] = after
+        resp: httpx.Response | None = None
+        transport_error: httpx.TransportError | None = None
         for attempt in range(1, _CODEX_HISTORY_FETCH_ATTEMPTS + 1):
             try:
                 resp = await client.get(
@@ -2152,10 +2186,10 @@ async def _fetch_all_session_items_for_codex_resume(
                     params=params,
                 )
             except httpx.TransportError as exc:
-                raise _CodexResumeHistoryUnavailableError(
-                    f"Failed to fetch history for {session_id!r}: {exc}"
-                ) from exc
-            if resp.status_code != 429 or attempt == _CODEX_HISTORY_FETCH_ATTEMPTS:
+                resp, transport_error = None, exc
+            if (resp is not None and resp.status_code not in _CODEX_HISTORY_RETRY_STATUSES) or (
+                attempt == _CODEX_HISTORY_FETCH_ATTEMPTS
+            ):
                 break
             delay = jittered_retry_delay(
                 resp,
@@ -2165,15 +2199,20 @@ async def _fetch_all_session_items_for_codex_resume(
             if delay is None:
                 break
             _logger.warning(
-                "Session history throttled for %r (attempt %d/%d); retrying in %.2fs",
+                "Session history read failed for %r (%s, attempt %d/%d); retrying in %.2fs",
                 session_id,
+                resp.status_code if resp is not None else "transport error",
                 attempt,
                 _CODEX_HISTORY_FETCH_ATTEMPTS,
                 delay,
                 extra={"session_id": session_id},
             )
             await _codex_history_retry_sleep(delay)
-        if resp.status_code == 429 or resp.status_code >= 500:
+        if resp is None:
+            raise _CodexResumeHistoryUnavailableError(
+                f"Failed to fetch history for {session_id!r}: {transport_error}"
+            ) from transport_error
+        if resp.status_code in {429, 499} or resp.status_code >= 500:
             raise _CodexResumeHistoryUnavailableError(
                 f"Failed to fetch history for {session_id!r} "
                 f"({resp.status_code}): {error_text(resp)}"

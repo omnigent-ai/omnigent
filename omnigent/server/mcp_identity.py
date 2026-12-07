@@ -8,15 +8,20 @@ from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.server.routes._sessions.helpers import _build_actor
 
 
+def runner_authorized(request: Request, conversation: Conversation) -> bool:
+    """Whether the caller is the session's own runner, or one the server authorized."""
+    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    allowed = getattr(request.app.state, "runner_tunnel_tokens", None)
+    return bool(token) and (
+        token_bound_runner_id(token) == conversation.runner_id
+        or (allowed is not None and token in allowed)
+    )
+
+
 def mcp_policy_actor(
     request: Request, conversation: Conversation, caller: str | None
 ) -> dict[str, str] | None:
     """Use the recorded turn actor only for a server-authorized runner."""
-    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
-    allowed = getattr(request.app.state, "runner_tunnel_tokens", None)
-    if token and (
-        token_bound_runner_id(token) == conversation.runner_id
-        or (allowed is not None and token in allowed)
-    ):
+    if runner_authorized(request, conversation):
         return _build_actor(conversation.labels.get(_TURN_ACTOR_LABEL) or caller)
     return _build_actor(caller)

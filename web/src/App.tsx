@@ -13,6 +13,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { AppShell } from "@/shell/AppShell";
 import { FLOATING_COMPOSER_PATH } from "@/lib/floatingComposer/floatingComposerRoute";
 import { isElectronShell } from "@/lib/nativeBridge";
+import { CANVAS_SESSION_ROUTE, CHAT_SESSION_ROUTE } from "@/lib/sessionRoutes";
 import { ExtensionPageRoute } from "@/extensions/ExtensionPageRoute";
 
 // Bind a page component to its analytics page-view id. Declaring the id here,
@@ -110,6 +111,32 @@ const WorkflowDetailPage = withPageView(
   withPaneLoading(
     lazy(() =>
       import("@/pages/WorkflowDetailPage").then((m) => ({ default: m.WorkflowDetailPage })),
+    ),
+  ),
+);
+const SpaceListPage = withPageView(
+  "spaces",
+  withPaneLoading(
+    lazy(() => import("@/spaces/ui/SpaceListPage").then((m) => ({ default: m.SpaceListPage }))),
+  ),
+);
+const SpaceStartPage = withPageView(
+  "spaces.new",
+  withPaneLoading(
+    lazy(() => import("@/spaces/ui/SpaceStart").then((m) => ({ default: m.SpaceStartPage }))),
+  ),
+);
+const SpaceOpenPage = withPageView(
+  "spaces.open",
+  withPaneLoading(
+    lazy(() => import("@/spaces/ui/SpaceOpenPage").then((m) => ({ default: m.SpaceOpenPage }))),
+  ),
+);
+const SpaceTemplatePage = withPageView(
+  "spaces.template",
+  withPaneLoading(
+    lazy(() =>
+      import("@/spaces/ui/SpaceTemplatePage").then((m) => ({ default: m.SpaceTemplatePage })),
     ),
   ),
 );
@@ -259,7 +286,7 @@ function AppRoutes({ basename }: AppProps) {
         />
         <Route element={<AppShell />}>
           <Route path={prefix || "/"} element={<ChatPage />} />
-          <Route path={`${prefix}/c/:conversationId`} element={<ChatPage />} />
+          <Route path={`${prefix}${CHAT_SESSION_ROUTE}`} element={<ChatPage />} />
           <Route
             path={`${prefix}/grid/:gridId`}
             element={
@@ -286,7 +313,7 @@ function AppRoutes({ basename }: AppProps) {
             }
           />
           <Route
-            path={`${prefix}/canvas/c/:conversationId`}
+            path={`${prefix}${CANVAS_SESSION_ROUTE}`}
             element={
               <FeatureGatedPage feature="canvas">
                 <ChatPage />
@@ -331,6 +358,38 @@ function AppRoutes({ basename }: AppProps) {
             element={
               <FeatureGatedPage feature="workflows">
                 <WorkflowDetailPage />
+              </FeatureGatedPage>
+            }
+          />
+          <Route
+            path={`${prefix}/space`}
+            element={
+              <FeatureGatedPage feature="spaces">
+                <SpaceListPage />
+              </FeatureGatedPage>
+            }
+          />
+          <Route
+            path={`${prefix}/space/new`}
+            element={
+              <FeatureGatedPage feature="spaces">
+                <SpaceStartPage />
+              </FeatureGatedPage>
+            }
+          />
+          <Route
+            path={`${prefix}/space/template/:templateId`}
+            element={
+              <FeatureGatedPage feature="spaces">
+                <SpaceTemplatePage />
+              </FeatureGatedPage>
+            }
+          />
+          <Route
+            path={`${prefix}/space/:spaceId`}
+            element={
+              <FeatureGatedPage feature="spaces">
+                <SpaceOpenPage />
               </FeatureGatedPage>
             }
           />

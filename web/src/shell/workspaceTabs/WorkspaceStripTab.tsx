@@ -28,11 +28,7 @@ import { TabsTrigger, tabsTriggerClassName } from "@/components/ui/tabs";
 import { useInertRef } from "@/hooks/useInertRef";
 import { SuppressBrowserView } from "@/hooks/useSuppressBrowserView";
 import { cn } from "@/lib/utils";
-import {
-  type ShortcutId,
-  shortcutAriaKeys,
-  shortcutKeys,
-} from "@/shell/workspaceTabs/workspaceSidebarShortcuts";
+import { type ShortcutId, shortcutAriaKeys, shortcutKeys } from "@/lib/shortcuts/registry";
 import { TAB_BADGE_BASE } from "@/shell/railTabs";
 import { WorkspaceTabTooltip } from "@/shell/WorkspacePanel";
 import { closeTabLabel } from "@/shell/workspaceCommands/model";
@@ -258,6 +254,8 @@ export interface StripTabMenuItem {
   id: string;
   label: string;
   disabled: boolean;
+  /** Why a disabled row can't run, shown under its label. */
+  description?: string;
   shortcut?: ShortcutId;
   onSelect: () => void;
   separatorBefore?: boolean;
@@ -278,6 +276,7 @@ export function StripTabMenu({
       <ContextMenuItem
         {...(item.id === target ? MENU_FILTER_TARGET_PROPS : {})}
         disabled={item.disabled}
+        description={item.description}
         onSelect={item.onSelect}
       >
         {item.label}

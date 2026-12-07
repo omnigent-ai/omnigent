@@ -12,6 +12,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import shutil
 import subprocess
 import threading
 from collections.abc import Sequence
@@ -139,6 +140,18 @@ def test_gh_keeps_a_callers_timeout_and_starts_nothing_past_its_deadline(
     ]
 
 
+def test_a_gh_invocation_never_shows_its_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: False)
+    # The environment it copies is synthetic, so a failure can't print real credentials.
+    monkeypatch.setattr(os, "environ", dict(SYNTHETIC_ENVIRONMENT))
+    invocation = github_resource._gh_invocation(["api", "user"], token="gho_secret", host=None)
+
+    assert invocation.env is not None and invocation.env["GH_TOKEN"] == "gho_secret"
+    shown = repr(invocation)
+    assert [value for value in invocation.env.values() if value in shown] == []
+    assert "api" in shown
+
+
 def test_concurrent_steps_keep_their_own_target_host(
     monkeypatch: pytest.MonkeyPatch, gh_starts: list[dict[str, object]]
 ) -> None:
@@ -231,38 +244,54 @@ def _run(argv: list[str], cwd: Path) -> None:
     subprocess.run(argv, cwd=cwd, check=True, capture_output=True, env=_git_env())
 
 
+@pytest.fixture(scope="module")
+def repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Builds :func:`repo`'s history once; each test works on its own copy."""
+    template = tmp_path_factory.mktemp("repo-template")
+    _run(["git", "init"], template)
+    (template / "fileA.py").write_text("A base")
+    (template / "fileB.py").write_text("B base")
+    (template / "fileC.py").write_text("C base")
+    _run(["git", "add", "."], template)
+    _run(["git", "commit", "-m", "base"], template)
+    _run(["git", "branch", "-M", "main"], template)
+
+    _run(["git", "checkout", "-b", "feature"], template)
+    (template / "fileA.py").write_text("A changed")
+    (template / "newfile.py").write_text("new content")
+    _run(["git", "rm", "fileB.py"], template)
+    _run(["git", "add", "."], template)
+    _run(["git", "commit", "-m", "feature"], template)
+    return template
+
+
 @pytest.fixture
-def repo(tmp_path: Path) -> Path:
+def repo(tmp_path: Path, repo_template: Path) -> Path:
     """A repo with a ``main`` base and a ``feature`` branch that adds/edits/deletes.
 
     ``main``: fileA="A base", fileB="B base", fileC="C base".
     ``feature``: fileA→"A changed", fileB deleted, newfile added, fileC untouched.
     """
-    _run(["git", "init"], tmp_path)
-    (tmp_path / "fileA.py").write_text("A base")
-    (tmp_path / "fileB.py").write_text("B base")
-    (tmp_path / "fileC.py").write_text("C base")
-    _run(["git", "add", "."], tmp_path)
-    _run(["git", "commit", "-m", "base"], tmp_path)
-    _run(["git", "branch", "-M", "main"], tmp_path)
-
-    _run(["git", "checkout", "-b", "feature"], tmp_path)
-    (tmp_path / "fileA.py").write_text("A changed")
-    (tmp_path / "newfile.py").write_text("new content")
-    _run(["git", "rm", "fileB.py"], tmp_path)
-    _run(["git", "add", "."], tmp_path)
-    _run(["git", "commit", "-m", "feature"], tmp_path)
+    shutil.copytree(repo_template, tmp_path, symlinks=True, dirs_exist_ok=True)
     return tmp_path
 
 
-def test_github_info_gh_not_installed(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def remote_repo(repo: Path) -> Path:
+    """:func:`repo` with an ``origin`` remote on github.com."""
+    _run(["git", "remote", "add", "origin", "https://github.com/example/app.git"], repo)
+    return repo
+
+
+def test_github_info_gh_not_installed(remote_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Without ``gh`` there's no PR knowable, so base/pr/repo are null.
 
     ``available`` still reflects "is a git repo" and reports the branch; the tab
     is a pure PR view, so ``base_ref`` is null until a PR resolves it.
     """
     monkeypatch.setattr(github_resource.shutil, "which", lambda _name: None)
-    info = github_info(str(repo))
+    info = github_info(str(remote_repo))
+    assert "reason" not in info
     assert info["available"] is True
     assert info["gh_available"] is False
     assert info["authenticated"] is False
@@ -429,6 +458,8 @@ def test_github_info_pr_via_commit_fork_fallback(
     assert info["pr"]["number"] == 77
     assert info["pr"]["head_ref"] == "daniellok-db/feature"
     assert info["base_ref"] == "main"
+    # With no default set yet, gh's default becomes the PR's base, passed after `--`.
+    assert ("repo", "set-default", "--", "acme/repo") in calls
     # Resolved via the FORK's commits/{sha}/pulls, never a base-repo branch list.
     assert any(c[0] == "api" and "daniellok-db/repo/commits/" in c[1] for c in calls)
 
@@ -674,7 +705,7 @@ def test_head_commit_shas_includes_head(repo: Path) -> None:
 
 
 def test_github_info_enumerates_accounts_only_when_repo_unreachable(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    remote_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Accounts (for the selector) are enumerated only when the repo can't be
     reached — no PR resolves AND `gh repo view` fails."""
@@ -700,11 +731,136 @@ def test_github_info_enumerates_accounts_only_when_repo_unreachable(
     monkeypatch.setattr(github_resource, "_gh", fake_gh)
     monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
 
-    info = github_info(str(repo))
+    info = github_info(str(remote_repo))
     assert {a["login"] for a in info["accounts"]} == {"alice", "bob"}
     # No stored preference → the active account is selected. No `remotes` field.
     assert info["selected_account"] == "alice"
     assert "remotes" not in info and "default_remote" not in info
+    assert "reason" not in info
+
+
+def test_github_info_without_a_remote_says_so_instead_of_offering_accounts(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A checkout with no remote has no repo to reach, so no account could help."""
+    calls: list[tuple[str, ...]] = []
+
+    def fake_gh(
+        argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        calls.append(tuple(argv[:2]))
+        return (1, "", "no git remotes found")
+
+    monkeypatch.setattr(github_resource, "_gh", fake_gh)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
+
+    info = github_info(str(repo))
+
+    assert info["available"] is True
+    assert info["reason"] == "no_remote"
+    assert info["branch"] == "feature"
+    assert info["repo"] is None and info["pr"] is None
+    assert "accounts" not in info
+    # gh's sign-in check goes over the network and can't change the answer.
+    assert ("auth", "status") not in calls
+
+
+def test_github_info_without_a_remote_or_gh_says_there_is_no_remote(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Installing gh wouldn't help a checkout with no remote, so the info names the remote."""
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: None)
+
+    info = github_info(str(repo))
+
+    assert info["available"] is True
+    assert info["gh_available"] is False
+    assert info["reason"] == "no_remote"
+    assert info["branch"] == "feature"
+
+
+def test_github_info_without_a_remote_keeps_the_repo_gh_resolves(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gh can name a repo with no remote, e.g. from ``GH_REPO``; that answer stands."""
+
+    def fake_gh(
+        argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        if tuple(argv[:2]) == ("repo", "view"):
+            view = {"nameWithOwner": "example/app", "url": "https://github.com/example/app"}
+            return (0, json.dumps(view), "")
+        return (1, "", "no pull requests found")
+
+    monkeypatch.setattr(github_resource, "_gh", fake_gh)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
+
+    info = github_info(str(repo))
+
+    assert info["repo"]["name_with_owner"] == "example/app"
+    assert "reason" not in info
+
+
+def _two_accounts_unreachable_repo(monkeypatch: pytest.MonkeyPatch, *, saved: str | None) -> None:
+    """gh signed in as alice (active) and bob, a saved login, and a repo that can't be reached."""
+    hosts = {
+        "hosts": {
+            "github.com": [
+                {"login": "alice", "active": True, "state": "success"},
+                {"login": "bob", "active": False, "state": "success"},
+            ]
+        }
+    }
+    monkeypatch.setattr(github_resource, "_workspace_key", lambda _root: "/ws/x")
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _key: saved)
+
+    def fake_gh(
+        argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        if list(argv[:4]) == ["auth", "status", "--json", "hosts"]:
+            return (0, json.dumps(hosts), "")
+        return (1, "", "no access")
+
+    monkeypatch.setattr(github_resource, "_gh", fake_gh)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
+
+
+def test_github_info_in_a_sandbox_names_only_the_account_its_writes_use(
+    remote_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sandbox writes as gh's active account whatever is saved, so the info names only it."""
+    _two_accounts_unreachable_repo(monkeypatch, saved="bob")
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: True)
+
+    info = github_info(str(remote_repo))
+
+    assert [a["login"] for a in info["accounts"]] == ["alice"]
+    assert info["selected_account"] == "alice"
+
+
+def test_github_info_outside_a_sandbox_names_the_saved_account(
+    remote_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_accounts_unreachable_repo(monkeypatch, saved="bob")
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: False)
+
+    info = github_info(str(remote_repo))
+
+    assert {a["login"] for a in info["accounts"]} == {"alice", "bob"}
+    assert info["selected_account"] == "bob"
+
+
+def test_reference_info_in_a_sandbox_names_only_the_account_its_writes_use(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_accounts_unreachable_repo(monkeypatch, saved="bob")
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: True)
+    reference = PullRequestRef.from_url("https://github.com/example/app/pull/7")
+
+    info = github_resource._reference_info(str(repo), reference)
+
+    assert [a["login"] for a in info["accounts"]] == ["alice"]
+    assert info["selected_account"] == "alice"
 
 
 def test_github_info_skips_account_enumeration_on_happy_path(
@@ -881,11 +1037,10 @@ def test_github_file_diff_deleted(repo: Path) -> None:
     assert diff["after"] is None
 
 
-@pytest.fixture
-def diverged_repo(tmp_path: Path) -> Path:
-    """Two branch tips share a base with an older parent for shallow-clone tests."""
-    source = tmp_path / "source"
-    source.mkdir()
+@pytest.fixture(scope="module")
+def diverged_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Builds :func:`diverged_repo`'s history once; each test works on its own copy."""
+    source = tmp_path_factory.mktemp("diverged-template")
     _run(["git", "init", "-b", "main"], source)
     for content in ("A old", "A base"):
         (source / "fileA.py").write_text(content)
@@ -898,6 +1053,14 @@ def diverged_repo(tmp_path: Path) -> Path:
     (source / "fileA.py").write_text("A main advanced")
     _run(["git", "commit", "-am", "main advanced"], source)
     _run(["git", "checkout", "feature"], source)
+    return source
+
+
+@pytest.fixture
+def diverged_repo(tmp_path: Path, diverged_repo_template: Path) -> Path:
+    """Two branch tips share a base with an older parent for shallow-clone tests."""
+    source = tmp_path / "source"
+    shutil.copytree(diverged_repo_template, source, symlinks=True)
     return source
 
 
@@ -1552,8 +1715,9 @@ def test_account_token_for_none_without_preference(monkeypatch: pytest.MonkeyPat
     assert github_resource._account_token_for("/root") is None
 
 
+@pytest.mark.parametrize("remote", ["fork", "-fork"])
 def test_set_github_preference_sets_default_and_account(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path, monkeypatch: pytest.MonkeyPatch, remote: str
 ) -> None:
     """A selection runs ``gh repo set-default`` (remote) and stores the account pref
     keyed by the workspace, not the base repo."""
@@ -1574,8 +1738,9 @@ def test_set_github_preference_sets_default_and_account(
         return (0, "", "")
 
     monkeypatch.setattr(github_resource, "_gh", fake_gh)
-    out = github_resource.set_github_preference(str(repo), account="bob", remote="fork")
-    assert ("repo", "set-default", "fork") in calls
+    out = github_resource.set_github_preference(str(repo), account="bob", remote=remote)
+    # After `--`, a remote named like a flag still reaches gh as the remote.
+    assert ("repo", "set-default", "--", remote) in calls
     assert saved == {"key": "/ws/omnigent", "login": "bob"}
     assert out == {"stub": True}
 
@@ -1726,8 +1891,7 @@ def test_github_info_includes_body_and_comments(
             assert "pushedDate" not in query
             assert "afterCommit { oid url }" in query
             assert argv[argv.index("--cache") + 1] == "30s"
-            assert "includeComments=false" in argv
-            assert "comments(last: 100) @include(if: $includeComments)" in query
+            assert "viewerCanUpdate viewerCanDelete viewerDidAuthor" in query
             return (
                 0,
                 json.dumps({"data": {"repository": {"pullRequest": {"timelineItems": timeline}}}}),
@@ -2131,7 +2295,10 @@ def test_commit_fallback_fetch_retries_without_forbidden_checks_field(
 @pytest.mark.parametrize("failure", [None, "api", "enterprise_auth", "invalid_json"])
 def test_busy_pr_reads_latest_comments_without_losing_feed_on_failure(monkeypatch, failure):
     old = [{"body": f"old-{i}", "createdAt": "2026-01-01"} for i in range(100)]
-    latest = [{"body": f"new-{i}", "createdAt": "2026-10-26"} for i in range(100)]
+    latest = [
+        {"id": f"IC_{i}", "body": f"new-{i}", "createdAt": "2026-10-26", **_RIGHTS}
+        for i in range(100)
+    ]
     calls = []
     host = "ghe.example.com" if failure == "enterprise_auth" else "github.com"
     monkeypatch.setattr(github_resource, "_list_accounts", lambda _root: (False, []))
@@ -2192,13 +2359,15 @@ def test_busy_pr_reads_latest_comments_without_losing_feed_on_failure(monkeypatc
         return
     assert calls[1][0][:4] == ["api", "--hostname", "github.com", "graphql"]
     assert "--cache" not in calls[1][0]
-    assert "includeComments=true" in calls[1][0]
     assert "number=17" in calls[1][0]
     assert calls[1][1]["token"] == "selected-token"
     assert github_resource._comments_payload(data)["comments_partial"] is True
     shaped = github_resource._shape_comments(old + latest)
     assert len(shaped) == 100
     assert shaped[-1]["body"] == "new-99"
+    # The busy tail's IDs and the account's rights come from the same read.
+    assert shaped[-1]["id"] == "IC_99"
+    assert shaped[-1]["can_update"] is True
 
 
 @pytest.mark.parametrize("fields", ["title,url", "reviewRequests,latestReviews"])
@@ -2245,3 +2414,161 @@ def test_head_repository_url(
 ) -> None:
     reference = PullRequestRef.from_url(pr_url)
     assert github_resource._head_repository_url(reference, head, owner) == expected
+
+
+def _conversation_read(
+    monkeypatch: pytest.MonkeyPatch, *, listed: list[dict], latest: list[dict]
+) -> dict:
+    """The overview's comments for a PR whose ``gh`` view lists ``listed`` and whose GraphQL
+    conversation read answers ``latest``."""
+    url = "https://github.com/o/r/pull/8"
+    queries: list[list[str]] = []
+
+    def gh(argv: Sequence[str], **_kwargs: object) -> tuple[int, str, str]:
+        if list(argv[:2]) == ["pr", "view"]:
+            return 0, json.dumps({"url": url, "comments": listed, "reviews": []}), ""
+        if "graphql" in argv:
+            queries.append(list(argv))
+            pull_request = {
+                "comments": {"nodes": latest},
+                "timelineItems": {"nodes": [], "pageInfo": {"hasPreviousPage": False}},
+            }
+            return 0, json.dumps({"data": {"repository": {"pullRequest": pull_request}}}), ""
+        return 1, "", "no stub"
+
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    monkeypatch.setattr(github_resource, "_list_accounts", lambda _root: (False, []))
+    data = github_resource._gh_pr_view(["8"], "url,comments,reviews", cwd="/workspace", token=None)
+    assert data is not None
+    assert len(queries) == 1
+    return {"query": queries[0], "comments": github_resource._comments_payload(data)["comments"]}
+
+
+def test_a_changed_conversation_is_read_past_ghs_cache_until_its_copy_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a comment or reaction change, gh's cached read would undo it for up to 30s."""
+    url = "https://github.com/o/r/pull/8"
+    now = [1000.0]
+    monkeypatch.setattr(github_resource, "_CHANGED_CONVERSATIONS", {})
+    monkeypatch.setattr(github_resource.time, "monotonic", lambda: now[0])
+
+    def read() -> list[str]:
+        return _conversation_read(monkeypatch, listed=[], latest=[])["query"]
+
+    assert "--cache" in read()
+    github_resource.conversation_changed(url)
+    github_resource.conversation_changed("https://github.com/o/r/pull/9")
+    assert "--cache" not in read()
+    now[0] += 29.9
+    assert "--cache" not in read()
+    now[0] += 0.2
+    assert "--cache" in read()
+    # An expired mark is dropped once read, so marks don't pile up.
+    assert list(github_resource._CHANGED_CONVERSATIONS) == ["https://github.com/o/r/pull/9"]
+
+
+def test_marking_a_changed_conversation_drops_the_expired_marks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The table stays bounded by what changed in the last 30s, even when nothing reads it."""
+    now = [1000.0]
+    monkeypatch.setattr(github_resource, "_CHANGED_CONVERSATIONS", {})
+    monkeypatch.setattr(github_resource.time, "monotonic", lambda: now[0])
+    github_resource.conversation_changed("https://github.com/o/r/pull/1")
+    now[0] += 10
+    github_resource.conversation_changed("https://github.com/o/r/pull/2")
+    now[0] += 25
+    github_resource.conversation_changed("https://github.com/o/r/pull/3")
+    assert list(github_resource._CHANGED_CONVERSATIONS) == [
+        "https://github.com/o/r/pull/2",
+        "https://github.com/o/r/pull/3",
+    ]
+
+
+_RIGHTS = {
+    "viewerCanReact": True,
+    "viewerCanUpdate": True,
+    "viewerCanDelete": False,
+    "viewerDidAuthor": True,
+    "reactionGroups": [
+        {"content": "THUMBS_UP", "viewerHasReacted": True, "reactors": {"totalCount": 2}},
+        {"content": "EYES", "viewerHasReacted": False, "reactors": {"totalCount": 0}},
+    ],
+}
+
+
+def test_conversation_comments_carry_their_ids_reactions_and_the_accounts_rights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each listed comment keeps gh's fresher text, and gains what GitHub's read says of it."""
+    anchor = "https://github.com/o/r/pull/8#issuecomment-"
+    listed = [
+        {
+            "id": "IC_1",
+            "author": {"login": "amy"},
+            "body": "edited just now",
+            "createdAt": "2026-11-01T00:00:00Z",
+            "url": anchor + "501",
+            "isMinimized": False,
+        },
+        # Posted after the cached conversation read: it has an ID, but nothing GitHub says of it.
+        {
+            "id": "IC_2",
+            "author": {"login": "bo"},
+            "body": "new",
+            "createdAt": "2026-11-02T00:00:00Z",
+            "url": anchor + "502",
+            "isMinimized": False,
+        },
+    ]
+    latest = [{**listed[0], "body": "before the edit", **_RIGHTS}]
+    read = _conversation_read(monkeypatch, listed=listed, latest=latest)
+    assert "--cache" in read["query"]
+    assert read["comments"] == [
+        {
+            "author": "amy",
+            "body": "edited just now",
+            "created_at": "2026-11-01T00:00:00Z",
+            "url": anchor + "501",
+            "id": "IC_1",
+            "database_id": 501,
+            "reactions": [{"content": "THUMBS_UP", "count": 2, "viewer_reacted": True}],
+            "can_react": True,
+            "can_update": True,
+            "can_delete": False,
+            "viewer_did_author": True,
+        },
+        {
+            "author": "bo",
+            "body": "new",
+            "created_at": "2026-11-02T00:00:00Z",
+            "url": anchor + "502",
+            "id": "IC_2",
+            "database_id": 502,
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("anchor", "expected"),
+    [
+        ("1", 1),
+        ("9007199254740991", 9007199254740991),
+        ("9" * 19, None),
+        ("1" * 20, None),
+        ("0", None),
+        ("12a", None),
+    ],
+)
+def test_a_conversation_comments_number_comes_only_from_a_bounded_anchor(
+    anchor: str, expected: int | None
+) -> None:
+    """An anchor too long or too large for an exact ID names no comment."""
+    url = f"https://github.com/o/r/pull/8#issuecomment-{anchor}"
+    assert github_resource._issue_comment_number(url) == expected
+
+
+@pytest.mark.parametrize("url", [None, 5, "https://github.com/o/r/pull/8"])
+def test_a_conversation_comment_without_an_anchor_has_no_number(url: object) -> None:
+    assert github_resource._issue_comment_number(url) is None

@@ -454,7 +454,16 @@ def test_attachment_cache_defaults_to_omnigent_folder(
 
 @pytest.mark.parametrize(
     "filename",
-    ["archive.zip", "report.docx", "sheet.xlsx", "deck.pptx", "app.sqlite3", "clip.MP4"],
+    [
+        "archive.zip",
+        "report.docx",
+        "sheet.xlsx",
+        "deck.pptx",
+        "app.sqlite3",
+        "clip.MP4",
+        "Screen Recording.mov",
+        "demo.WEBM",
+    ],
 )
 def test_requires_filesystem_allowed(filename: str) -> None:
     """Default binary formats are delivered through filesystem tools."""
@@ -549,6 +558,8 @@ def test_uses_filesystem_delivery(filename: str, metadata: object, expected: boo
         (["a.zip", "b.docx"], CAP_FILESYSTEM_ATTACHMENTS),
         (["a.zip", "trace.gz"], CAP_FILESYSTEM_ATTACHMENT_DELIVERY),
         (["clip.MP4"], CAP_FILESYSTEM_ATTACHMENT_DELIVERY),
+        (["a.zip", "Screen Recording.mov"], CAP_FILESYSTEM_ATTACHMENT_DELIVERY),
+        (["demo.webm"], CAP_FILESYSTEM_ATTACHMENT_DELIVERY),
     ],
 )
 def test_filesystem_attachment_capability(filenames: list[str], capability: str) -> None:

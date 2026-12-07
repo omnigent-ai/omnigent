@@ -1,15 +1,16 @@
 /**
  * Typed client for the `/v1/sessions/{id}/permissions`,
- * `/v1/scheduled-tasks/{id}/permissions` and `/v1/workflows/{id}/permissions`
- * endpoints. Mirrors the handlers in
+ * `/v1/scheduled-tasks/{id}/permissions`, `/v1/workflows/{id}/permissions` and
+ * `/v1/spaces/{id}/permissions` endpoints. Mirrors the handlers in
  * `omnigent/server/routes/sessions/routes_permissions.py`,
- * `omnigent/server/routes/scheduled_task_permissions.py` and
- * `omnigent/server/routes/workflow_permissions.py`.
+ * `omnigent/server/routes/scheduled_task_permissions.py`,
+ * `omnigent/server/routes/workflow_permissions.py` and the space sharing routes.
  */
 
 import { isTempConvId } from "@/lib/tempConversationId";
 import type { Conversation } from "@/hooks/useConversations";
 import {
+  isFeatureEnabled,
   isSharingOff,
   isSingleUserMode,
   SHARING_OFF_REASON,
@@ -21,12 +22,14 @@ import { authenticatedFetch } from "./identity";
 
 /**
  * What a share dialog shares: a session, an automation whose runs' sessions follow
- * it, or a saved workflow, which people it is shared with can view, run and copy.
+ * it, a saved workflow, which people it is shared with can view, run and copy, or a
+ * space, which they can view, edit or manage.
  */
 export type ShareTarget =
   | { kind: "session"; id: string }
   | { kind: "automation"; id: string }
-  | { kind: "workflow"; id: string };
+  | { kind: "workflow"; id: string }
+  | { kind: "space"; id: string };
 
 /** Numeric read level, the only level an automation or a workflow can be shared at. */
 export const LEVEL_READ = 1;
@@ -73,6 +76,9 @@ export function isOwnerLevel(level: number | null): boolean {
  * workspace. Mirrors ``LEVEL_EDIT`` in ``omnigent/server/auth.py``.
  */
 export const LEVEL_EDIT = 2;
+
+/** Numeric Manager level, also held by project owners. */
+export const LEVEL_MANAGE = 3;
 
 /**
  * Return whether a permission level grants edit access — mutating the
@@ -201,6 +207,12 @@ export interface WorkflowPermission extends ShareGrant {
   display_name: string;
 }
 
+/** One grant on a space; each carries the grantee's display name. */
+export interface SpacePermission extends ShareGrant {
+  space_id: string;
+  display_name: string;
+}
+
 /** The viewer's automation that sets a session's sharing on each run. */
 export interface ManagingAutomation {
   id: string;
@@ -221,6 +233,7 @@ const PERMISSION_COLLECTIONS: Record<ShareTarget["kind"], string> = {
   session: "sessions",
   automation: "scheduled-tasks",
   workflow: "workflows",
+  space: "spaces",
 };
 
 function permissionsPath(target: ShareTarget): string {
@@ -276,6 +289,11 @@ export async function listWorkflowPermissions(
   workflowId: string,
 ): Promise<GrantList<WorkflowPermission>> {
   return listAllGrants<WorkflowPermission>({ kind: "workflow", id: workflowId });
+}
+
+/** Everyone a space is shared with, which only its managers may list. */
+export async function listSpacePermissions(spaceId: string): Promise<GrantList<SpacePermission>> {
+  return listAllGrants<SpacePermission>({ kind: "space", id: spaceId });
 }
 
 export async function getSessionOwner(sessionId: string): Promise<string | null> {
@@ -406,4 +424,46 @@ export const UNSHAREABLE_WORKFLOW_MESSAGE =
  */
 export function workflowSharingAvailable(info: ServerInfo | "loading"): boolean {
   return info !== "loading" && info.workflow_sharing === true && !isSingleUserMode(info);
+}
+
+/**
+ * Whether the server has spaces, keeps their grants and has other users to share
+ * them with; a viewer also needs manage access to the space.
+ */
+/** Whether the server makes copies of spaces; an older server that doesn't say can't. */
+export function spaceCopyAvailable(info: ServerInfo | "loading"): boolean {
+  return isFeatureEnabled(info, "spaces") && info !== "loading" && info.space_copy === true;
+}
+
+/** Whether spaces can be shared as templates: space sharing, on a server that says it can. */
+/**
+ * Whether templates can be shared with the viewer: the server says so, through its own grants
+ * or a deployment's access rules, so not only where it keeps space grants (space_sharing).
+ */
+export function spaceTemplatesAvailable(info: ServerInfo | "loading"): boolean {
+  return (
+    isFeatureEnabled(info, "spaces") &&
+    info !== "loading" &&
+    info.space_template_links === true &&
+    !isSingleUserMode(info)
+  );
+}
+
+/**
+ * Whether New space lists the viewer's own templates, and those shared with them. Owners make and
+ * use their templates without sharing, so this holds on a single-user server too.
+ */
+export function spaceOwnTemplatesAvailable(info: ServerInfo | "loading"): boolean {
+  return (
+    isFeatureEnabled(info, "spaces") && info !== "loading" && info.space_template_links === true
+  );
+}
+
+export function spaceSharingAvailable(info: ServerInfo | "loading"): boolean {
+  return (
+    isFeatureEnabled(info, "spaces") &&
+    info !== "loading" &&
+    info.space_sharing === true &&
+    !isSingleUserMode(info)
+  );
 }

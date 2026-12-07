@@ -113,6 +113,13 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 
 ## Features
 
+- [Factory ticket creation and media](./factory-ticket-media.md) covers inline
+  filing and image/video context in descriptions and comments.
+- [Factory ticket cost](./factory-ticket-cost.md) covers the ticket property and its access/recovery states.
+
+- [Factory project Summary](./factory-summary.md) covers KPI values, activity
+  insights and recorded PR metrics under one project view.
+
 - [Automation failure visibility](./automation-failures.md) covers failed-run card
   warnings, Inbox surfacing, session deduplication and browser-local dismissal.
 
@@ -131,6 +138,10 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   GitHub threads and replies through Workspace, composer, mobile and Canvas, and
   PR reference links in chat messages.
 
+- [Pull request page](./pull-request-page.md) covers the new pull request page
+  behind `pull_requests_v2`: host recovery, comment recovery, Finish and Discard
+  for a pending review, and the commit history.
+
 - [Pull request review navigation](./pull-request-review-navigation.md) covers the
   Changes tab's path filter, find in the fetched patch, copy and open actions, and
   browser-local viewed marks with progress and hide-viewed.
@@ -140,6 +151,9 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 
 - [Workspace content search](./workspace-content-search.md) covers runner-backed
   text search, result navigation and its release flag.
+
+- [Vega-Lite charts](./vega-lite-charts.md) covers agent chart fences in chat,
+  chart file previews, downloads, safety limits and the release flag.
 
 - [Harness acceptance](./harness-acceptance.md) standardizes the SDK/native
   checklist, connects existing bench probes to user journeys, and records
@@ -185,7 +199,7 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   request proof and live resource/network enforcement.
 - [Floating New Agent panel](./floating-new-agent.md) covers the macOS desktop
   app's ⇧⌘Space panel: opening it from any app, hiding it with its draft, launching
-  on This Mac or a new sandbox, and its release flag.
+  on an online host, This Mac or a new sandbox, and its release flag.
 
 - [GitLab merge requests](./gitlab.md) covers the shared MR panel, composer,
   Canvas links, and native tracking.

@@ -387,6 +387,27 @@ describe("planOpen", () => {
           ok: true,
           plan: expect.objectContaining({ action: "navigate", tabId: "D", place: head }),
         });
+        // The folder that showed a comparison travels with it, and a stale one goes.
+        const inWorktree = { ...head, comparisonRoot: "/repo/.worktrees/feature" } as const;
+        const stale: PlanTab = {
+          ...shown,
+          place: {
+            ...diffFile,
+            comparison: { kind: "saved", intent: "branch-point" },
+            comparisonRoot: "/repo/.worktrees/other",
+          },
+        };
+        for (const [tab, asked] of [
+          [shown, inWorktree],
+          [stale, inWorktree],
+          [stale, head],
+          [stale, diffFile],
+        ] as const) {
+          expect(plan(state([changes, tab], "C"), asked, reuse)).toEqual({
+            ok: true,
+            plan: expect.objectContaining({ action: "navigate", tabId: "D", place: asked }),
+          });
+        }
       });
 
       it("refuses at the tab cap", () => {
@@ -487,6 +508,56 @@ describe("planOpen", () => {
       expect(plan(state([files], "F", { maxTabs: 1 }), { kind: "pulls" })).toEqual({
         ok: false,
         reason: TAB_CAP_REASON,
+      });
+    });
+  });
+
+  describe("several Files tabs", () => {
+    const second: PlanTab = { ...files, id: "F2", place: { kind: "files", path: "b.ts" } };
+
+    it("shows the tree in the Files tab used last, and opens one when there's none", () => {
+      const snapshot = state([files, second, changes], "C", { recentlySelected: ["C", "F2", "F"] });
+      expect(plan(snapshot, { kind: "files" })).toMatchObject({
+        plan: { action: "navigate", tabId: "F2", place: { kind: "files" }, select: true },
+      });
+      expect(plan(state([fileTab, changes], "A"), { kind: "files" })).toMatchObject({
+        plan: { action: "create", place: { kind: "files" }, role: "files" },
+      });
+    });
+
+    it("makes any new tab opened on the tree a Files tab", () => {
+      expect(
+        plan(
+          state([files, changes], "C"),
+          { kind: "files" },
+          { opener: "user", disposition: "new" },
+        ),
+      ).toMatchObject({ plan: { action: "create", role: "files" } });
+    });
+
+    it("keeps a tree click in the Files tab it came from", () => {
+      const snapshot = state([files, second], "F2", { recentlySelected: ["F2", "F"] });
+      const click: OpenOptions = { opener: "user", origin: "files-tree" };
+      expect(plan(snapshot, { kind: "files", path: "c.ts" }, click, { tab: "F" })).toMatchObject({
+        plan: { action: "navigate", tabId: "F", place: { kind: "files", path: "c.ts" } },
+      });
+      // A click that doesn't name its tab lands in the Files tab on screen.
+      expect(plan(snapshot, { kind: "files", path: "c.ts" }, click)).toMatchObject({
+        plan: { action: "navigate", tabId: "F2" },
+      });
+    });
+
+    it("shows a file link in whichever Files tab is selected", () => {
+      expect(
+        plan(state([files, second, changes], "F2"), { kind: "files", path: "c.ts" }),
+      ).toMatchObject({ plan: { action: "navigate", tabId: "F2", select: true } });
+    });
+
+    it("never moves any Files tab for an agent", () => {
+      const snapshot = state([files, second, changes], "C");
+      expect(plan(snapshot, { kind: "files", path: "c.ts" }, agent, { tab: "F2" })).toEqual({
+        ok: true,
+        plan: { action: "attention", tabId: "F2", place: { kind: "files", path: "c.ts" } },
       });
     });
   });

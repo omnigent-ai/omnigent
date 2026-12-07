@@ -134,6 +134,24 @@ describe("useAvailableAgents", () => {
     expect(urls.some((url) => url.includes("kind=session"))).toBe(false);
   });
 
+  it("keeps a failing Mine list out of a disabled agent reader", async () => {
+    routeFetch({ [MINE_URL]: sessionResponse({ detail: "boom" }, { ok: false, status: 503 }) });
+
+    const { result } = renderHook(
+      () => ({ landing: useAgents(), session: useAgents({ enabled: false }) }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.landing.error).not.toBeNull());
+
+    // An open session's composer reads the disabled list; Mine's outage must not lock it.
+    expect(result.current.session).toEqual({
+      data: undefined,
+      error: null,
+      isError: false,
+      refetch: expect.any(Function),
+    });
+  });
+
   it("limits discovery to 30 Mine sessions and updates when that cache refreshes", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const mineKey = ["conversations", "", false, null, "mine"];

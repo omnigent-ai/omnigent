@@ -680,6 +680,14 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                 request=httpx.Request("GET", url),
             )
 
+    relay_ready = False
+
+    async def _ensure_relay(sid: str, **kwargs: Any) -> None:
+        nonlocal relay_ready
+        assert sid == session_id
+        assert kwargs == {"explicit_bridge_dir": bridge_dir, "await_notify": False}
+        relay_ready = True
+
     class _FakeCodexAppServer:
         """Minimal app-server object used by ``codex_terminal_env``."""
 
@@ -704,6 +712,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                 "Codex resume rollout must be synthesized in app-server CODEX_HOME "
                 "before app-server start"
             )
+            assert relay_ready, "MCP relay must precede app-server startup"
             self.started = True
 
         async def close(self) -> None:
@@ -859,6 +868,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         :param loaded_thread_id: Thread id passed to ``thread/resume``.
         :returns: None.
         """
+        assert relay_ready, "MCP relay must precede thread resume"
         assert codex_native_bridge.read_bridge_state(bridge_dir) is None, (
             "stale bridge state must be cleared until the new app-server has "
             "loaded the resume thread"
@@ -889,10 +899,12 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         codex_app_mod, "apply_codex_thread_collaboration_mode", _fake_apply_collaboration_mode
     )
     monkeypatch.setattr(runner_app_mod, "_codex_forward_known_thread", _fake_forward_known_thread)
-    configured_args = list(_FULL_ACCESS_ARGS) if codex_args_only else ["codex", "--"]
-    harness_override = (
-        {"args": configured_args} if codex_args_only else {"command": "codex-wrapper"}
+    wrapper_prefix = ["--", "MODE=test", "launcher", "--sandbox", "wrapper-only", "codex", "--"]
+    wrapper_codex_args = ["-c", 'approvals_reviewer="auto_review"', "--no-alt-screen"]
+    configured_args = (
+        list(_FULL_ACCESS_ARGS) if codex_args_only else [*wrapper_prefix, *wrapper_codex_args]
     )
+    harness_override = {"args": configured_args} if codex_args_only else {"command": "env"}
     monkeypatch.setattr(
         startup_config_mod,
         "resolve_harness_config",
@@ -911,7 +923,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     async def _fake_codex_cli_version(*argv: str) -> tuple[int, int, int] | None:
         if argv == (app_server.codex_path,):
             return app_server.codex_cli_version
-        assert argv == ("codex-wrapper", "codex", "--"), f"unexpected version probe: {argv!r}"
+        assert argv == ("env", *configured_args), f"unexpected version probe: {argv!r}"
         wrapper_probes.append(argv)
         return version
 
@@ -951,6 +963,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                     agent_spec=agent_spec,
                     server_client=_SnapshotServerClient(),  # type: ignore[arg-type]
                     session_init=session_init,
+                    ensure_comment_relay=_ensure_relay,
                 )
             assert retained_client.closed is retain_subscription
             assert app_server.closed
@@ -973,6 +986,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             agent_spec=agent_spec,
             server_client=_SnapshotServerClient(),  # type: ignore[arg-type]
             session_init=session_init,
+            ensure_comment_relay=_ensure_relay,
         )
         await asyncio.sleep(0)
         remembered_dir = orchestration._AUTO_CODEX_BRIDGE_DIRS.get(session_id)
@@ -1002,12 +1016,21 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     )
     assert len(launched_specs) == 1
     launched = launched_specs[0]
-    expected_command = app_server.codex_path if codex_args_only else "codex-wrapper"
+    expected_command = app_server.codex_path if codex_args_only else "env"
     assert launched.command == expected_command
-    assert wrapper_probes == ([] if codex_args_only else [("codex-wrapper", "codex", "--")])
+    assert wrapper_probes == ([] if codex_args_only else [("env", *configured_args)])
     # Older TUIs still need permission flags; Codex 0.154+ rejects them.
+    if codex_args_only:
+        expected_prefix = []
+        preload_config_args = _FULL_ACCESS_ARGS
+    elif retain_subscription:
+        expected_prefix = [*wrapper_prefix, "--no-alt-screen"]
+        preload_config_args = wrapper_codex_args
+    else:
+        expected_prefix = configured_args
+        preload_config_args = []
     assert launched.args == [
-        *([] if codex_args_only else ["codex", "--"]),
+        *expected_prefix,
         "-c",
         "check_for_update_on_startup=false",
         "--dangerously-bypass-hook-trust",
@@ -1047,7 +1070,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             app_server.listen_url,
             thread_id,
             [
-                *(_FULL_ACCESS_ARGS if codex_args_only else []),
+                *preload_config_args,
                 "--config",
                 "approval_policy=on-request",
             ],
@@ -2247,7 +2270,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
     rotated: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The tool relay is started at session creation, non-blocking.
+    """The first MCP tool list sees the relay without waiting for a notification.
 
     Root-cause fix for the ~30s first-turn stall: the relay (which writes
     ``tool_relay.json`` codex reads via serve-mcp) must be started when the
@@ -2257,6 +2280,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
     on codex's MCP bridge ``server.json`` — a file that only appears once
     codex runs the turn — until ``post_tools_changed``'s 30s timeout.
 
+    The app-server can list tools as soon as it starts.
     Asserts ``_auto_create_codex_terminal`` invokes the injected
     ``ensure_comment_relay`` exactly once, for this session's bridge dir,
     with ``await_notify=False``. If the call regressed to the first-turn
@@ -2332,6 +2356,8 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
 
         async def start(self) -> None:
             """:returns: None."""
+            tools = claude_native_bridge._read_relay_tool_specs(bridge_dir)
+            assert "sys_session_get_info" in {tool["name"] for tool in tools}
 
         async def close(self) -> None:
             """:returns: None."""
@@ -2415,10 +2441,21 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
         )
 
     relay_calls: list[dict[str, Any]] = []
+    relays: list[claude_native_bridge.ClaudeNativeToolRelay] = []
 
     async def _spy_ensure_relay(sid: str, **kwargs: Any) -> None:
         """Record the relay-start invocation."""
+        from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
+
         relay_calls.append({"session_id": sid, **kwargs})
+        relays.append(
+            claude_native_bridge.start_tool_relay(
+                bridge_dir=kwargs["explicit_bridge_dir"],
+                tools=build_native_relay_tool_schemas(agent_spec),
+                tool_executor=AsyncMock(return_value={}),
+                loop=asyncio.get_running_loop(),
+            )
+        )
 
     agent_spec = AgentSpec(
         spec_version=1,
@@ -2440,6 +2477,8 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
         )
         await asyncio.sleep(0)
     finally:
+        for relay in relays:
+            relay.close()
         runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
 
@@ -3713,7 +3752,10 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
 
     captured_spec: dict[str, Any] = {}
 
-    snapshot = {"workspace": str(tmp_path / "workspace")}
+    snapshot = {
+        "workspace": str(tmp_path / "workspace"),
+        "labels": {"omnigent.test/source": "web"},
+    }
 
     class _SnapshotServerClient:
         async def get(self, url: str, **_kwargs: Any) -> httpx.Response:
@@ -3767,6 +3809,7 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     assert relay_calls[0]["session_id"] == session_id
     assert relay_calls[0]["explicit_bridge_dir"] == bridge_dir
     assert relay_calls[0]["await_notify"] is False
+    assert relay_calls[0]["session_labels"] == {"omnigent.test/source": "web"}
 
     # 2) The relay mcp_config.json landed in the ISOLATED agy HOME, not ~/.gemini.
     mcp_config = iso_home / ".gemini" / "config" / "mcp_config.json"
@@ -3780,7 +3823,7 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
         "serve-mcp",
     ]
     assert str(bridge_dir) in server["args"]
-    assert "sys_session_create" in server["enabledTools"]
+    assert "enabledTools" not in server
     # The bridge token the shared relay needs was written into the bridge dir.
     assert (bridge_dir / "bridge.json").is_file()
 
@@ -3790,15 +3833,14 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     assert "HOME" not in captured_spec["env"]
     assert captured_spec["env"]["AGY_ENV"] == "1"
 
-    # 4) The session workspace is pre-trusted AND the feedback survey is disabled
-    #    in the SAME isolated settings.json agy reads under --gemini_dir (#1598 +
-    #    #1494), proving the trust seed and the survey-disable compose in the
-    #    isolated dir without one clobbering the other (the rebase conflict point).
+    # 4) The session workspace is pre-trusted, the Omnigent MCP relay is allowed,
+    #    and the feedback survey is disabled in the SAME isolated settings.json.
     settings = iso_gemini / "antigravity-cli" / "settings.json"
     assert settings.is_file()
     settings_data = json.loads(settings.read_text(encoding="utf-8"))
     workspace_key = str((tmp_path / "workspace").resolve())
     assert workspace_key in settings_data.get("trustedWorkspaces", [])
+    assert "mcp(omnigent/*)" in settings_data.get("permissions", {}).get("allow", [])
     assert settings_data.get("showFeedbackSurvey") is False
 
 
@@ -4113,14 +4155,20 @@ async def test_codex_known_thread_forwarder_closes_retained_subscription(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("forward_path", ["discovered", "resumed"])
 @pytest.mark.parametrize("dependency", ["construction", "refresh"])
+@pytest.mark.parametrize("bound_runner", [False, True], ids=["legacy", "bound"])
 async def test_codex_forwarder_auth_keeps_tunnel_pings_responsive(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     forward_path: str,
     dependency: str,
+    bound_runner: bool,
 ) -> None:
     from omnigent.harnesses.codex_native import forwarder
     from omnigent.runner import _entry
+    from omnigent.runner.identity import (
+        RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+    )
     from omnigent.runner.native import orchestration
     from omnigent.runner.transports.ws_tunnel.frames import (
         PingFrame,
@@ -4171,6 +4219,10 @@ async def test_codex_forwarder_auth_keeps_tunnel_pings_responsive(
         lambda *_a, **_k: asyncio.sleep(0, result="thread-test"),
     )
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    if bound_runner:
+        monkeypatch.setenv(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, "fixture-runner-binding")
+    else:
+        monkeypatch.delenv(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, raising=False)
     monkeypatch.setattr(
         httpx,
         "AsyncClient",
@@ -4211,7 +4263,10 @@ async def test_codex_forwarder_auth_keeps_tunnel_pings_responsive(
 
     assert ping_during_auth == [True], f"{dependency} blocked the runner event loop"
     assert decode_frame(sent[0]) == PongFrame(ts=123)
-    assert forwarded[0]["headers"] == {"Authorization": "Bearer mock-forwarder-token"}
+    assert forwarded[0]["headers"] == {
+        "Authorization": "Bearer mock-forwarder-token",
+        **({RUNNER_TUNNEL_TOKEN_HEADER: "fixture-runner-binding"} if bound_runner else {}),
+    }
     assert forwarded[0]["client"] is client
     assert forwarded[0]["auth"]._factory is token
 

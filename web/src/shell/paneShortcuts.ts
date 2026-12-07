@@ -1,9 +1,8 @@
 // The panes view's own keys: split, move between, resize, equalize and maximize panes. They
 // extend the app's registry without joining it, so they bind only where a panes view is mounted.
 
-import { type Chord, chordKeys, chordMatches } from "@/lib/shortcuts/chord";
+import { type Chord, chordAriaShortcut, chordKeys, chordMatches } from "@/lib/shortcuts/chord";
 import { currentShortcutEnvironment, type ShortcutEnvironment } from "@/lib/shortcuts/registry";
-import { chordAriaShortcut } from "@/shell/workspaceTabs/workspaceSidebarShortcuts";
 
 import { type PaneCommandId, paneCommandLabel } from "./paneCommandTable";
 
@@ -46,19 +45,19 @@ const PANE_BINDINGS = {
     macOnly({ mod: true, alt: true, key: "ArrowDown" }),
   ),
   "terminal.resizeLeft": {
-    label: "Move Divider Left",
+    label: "Move divider left",
     chords: macOnly({ mod: true, ctrl: true, key: "ArrowLeft" }),
   },
   "terminal.resizeRight": {
-    label: "Move Divider Right",
+    label: "Move divider right",
     chords: macOnly({ mod: true, ctrl: true, key: "ArrowRight" }),
   },
   "terminal.resizeUp": {
-    label: "Move Divider Up",
+    label: "Move divider up",
     chords: macOnly({ mod: true, ctrl: true, key: "ArrowUp" }),
   },
   "terminal.resizeDown": {
-    label: "Move Divider Down",
+    label: "Move divider down",
     chords: macOnly({ mod: true, ctrl: true, key: "ArrowDown" }),
   },
   "terminal.equalize": labeled(
