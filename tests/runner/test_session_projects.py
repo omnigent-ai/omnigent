@@ -1,6 +1,10 @@
 """Runner-side argument handling and error mapping for the project tools."""
 
 import json
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -27,6 +31,50 @@ CHECKED_INFO = {"session_move_source_checks": True}
 
 def _client(handler) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://server")
+
+
+@contextmanager
+def _real_http_server(respond):
+    requests: list[dict[str, object]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _dispatch(self) -> None:
+            parsed = urlsplit(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b""
+            body = json.loads(raw) if raw else None
+            query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+            request = {
+                "method": self.command,
+                "path": parsed.path,
+                "query": query,
+                "body": body,
+            }
+            requests.append(request)
+            status, payload = respond(request)
+            encoded = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        do_GET = _dispatch
+        do_POST = _dispatch
+        do_PATCH = _dispatch
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 @pytest.mark.parametrize(
@@ -1005,3 +1053,29 @@ async def test_update_only_archives_another_sub_agent(session_id, args, error):
         )
     assert error in result["error"], result
     assert not [r for r in requests if r.method != "GET"]
+
+
+async def test_incomplete_live_project_lookup_does_not_promote_or_update():
+    def respond(request):
+        if request["path"] == "/v1/info":
+            return 200, {"session_organize_source_checks": True}
+        if request["path"] == "/v1/projects" and request["method"] == "GET":
+            cursor = request["query"].get("after")
+            if cursor is None:
+                return 200, {"data": [], "has_more": True, "last_id": "stalled-project"}
+            return 200, {"data": [], "has_more": True, "last_id": "stalled-project"}
+        return 404, {"detail": "unexpected route"}
+
+    with _real_http_server(respond) as (base_url, requests):
+        async with httpx.AsyncClient(base_url=base_url) as client:
+            result = json.loads(
+                await execute_project_update({"project": "Q3", "name": "Q4"}, client, SOURCE)
+            )
+
+    assert "pagination did not advance" in result["error"]
+    project_reads = [request for request in requests if request["path"] == "/v1/projects"]
+    assert [request["query"].get("after") for request in project_reads] == [
+        None,
+        "stalled-project",
+    ]
+    assert all(request["method"] == "GET" for request in requests)
