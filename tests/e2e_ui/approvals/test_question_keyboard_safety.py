@@ -49,7 +49,8 @@ def test_keys_on_the_page_and_in_the_custom_answer_do_not_answer_the_question(
     page.keyboard.press("Enter")
     page.keyboard.press("Escape")
     page.keyboard.press("2")
-    page.wait_for_timeout(1000)
+    # A key that answered would reach the hook within milliseconds; the window lets it land first.
+    page.wait_for_timeout(1000)  # custom-lint: disable=sleep-then-assert -- absence is checked
     assert "response" not in holder and "error" not in holder, "a page key answered the question"
     assert _pending_elicitations(base_url, session_id), "the server dropped the pending question"
     expect(form.get_by_role("radio", name=_OPTION_TWO)).not_to_be_checked()
