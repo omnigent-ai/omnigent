@@ -3959,6 +3959,7 @@ describe("a side chat's pending question", () => {
     expect(toolCard!.contains(form)).toBe(false);
     expect(follows(toolCard!, form)).toBe(true);
     expect(form.closest('[data-testid="bottom-elicitation"]')).not.toBeNull();
+    expect(follows(form, screen.getByTestId("working-indicator"))).toBe(true);
     expect(follows(form, screen.getByTestId("side-chat-input"))).toBe(true);
 
     const submitApproval = vi.fn();
