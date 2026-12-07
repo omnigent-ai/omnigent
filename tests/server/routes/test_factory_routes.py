@@ -739,3 +739,43 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     assert (await client.get(url.removesuffix("/settings"), headers=AS_ALICE)).json()[
         "work_rules"
     ] == rules
+
+    # Corrupt stored policy must stay readable and repairable without relaxing any gate.
+    from omnigent.db.db_models import SqlProject
+    from omnigent.stores.project_store.sqlalchemy_store import encode_config
+
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.get(project_id, user_id=ALICE)
+    assert project is not None
+    config = project.config
+    config["factory"]["work_rules"]["format"] = 99
+    with projects._session_immediate("seed_invalid_work_rules") as session:
+        row = session.get(SqlProject, (0, project_id))
+        row.config = encode_config(config)
+    for headers in (AS_ALICE, AS_BOB):
+        readable = await client.get(url.removesuffix("/settings"), headers=headers)
+        assert readable.status_code == 200, readable.text
+        assert readable.json()["work_rules_error"]
+    for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
+        _share(db_uri, project_id, level)
+        assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).status_code == 200
+        assert (
+            await client.patch(url, json={"work_rules": rules}, headers=AS_BOB)
+        ).status_code == 403
+    assert (
+        await client.patch(url, json={"mandate": "Keep review."}, headers=AS_ALICE)
+    ).status_code == 200
+    assert (await client.patch(url, json={"work_rules": rules}, headers=AS_BOB)).status_code == 403
+    assert (
+        await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    ).status_code == 409
+    for kind in rules["kinds"]:
+        kind["file_by"] = "owner"
+        for profile in ("owner", "non_owner"):
+            kind["land"][profile] = {
+                "allowed": False,
+                "requires": ["approved", "product-ok", "risk-ok", "owner-ok"],
+            }
+    repaired = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["work_rules"] == rules

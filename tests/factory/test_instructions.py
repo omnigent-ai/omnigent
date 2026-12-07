@@ -145,6 +145,26 @@ def test_each_session_gets_the_mandate_then_only_its_own_identity(
     for unrelated in (None, elsewhere.id, uuid.uuid4().hex, "not-an-id"):
         assert text(unrelated) == f"{mandate}\n\n{TICKET_WORK_INSTRUCTIONS}"
 
+    # Start text is owner-written identity-level guidance, bounded and unable to replace gates.
+    from omnigent.errors import OmnigentError
+    from omnigent.factory.work_rules import default_work_rules
+
+    rules = default_work_rules().document()
+    rules["kinds"][6]["start"]["instructions"] = "é" * 256
+    runtime.settings.update(project_id, actor_user_id=None, changes={"work_rules": rules})
+    for role in (None, reviewer.id, LEAD_IDENTITY_UUID):
+        guidance = text(role)
+        assert "Kind fix:" in guidance and "é" * 256 in guidance
+        assert "never widen it" in guidance and "or remove any structured gate" in guidance
+        assert "approved" in guidance
+    rules["kinds"][6]["start"]["instructions"] += "é"
+    with pytest.raises(OmnigentError, match="512 bytes"):
+        runtime.settings.update(project_id, actor_user_id=None, changes={"work_rules": rules})
+    rules["kinds"][6]["start"]["instructions"] = BREAKOUTS[0]
+    runtime.settings.update(project_id, actor_user_id=None, changes={"work_rules": rules})
+    assert text(reviewer.id).count("<project_mandate>") == 1
+    assert text(reviewer.id).endswith(TICKET_WORK_INSTRUCTIONS)
+
 
 def test_the_notice_is_fixed_text_of_factory_s_own() -> None:
     assert hashlib.sha256(UNTRUSTED_INPUT_NOTICE.encode()).hexdigest() == NOTICE_SHA256
