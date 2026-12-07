@@ -346,7 +346,34 @@ def _main_with(monkeypatch: pytest.MonkeyPatch, argv: list[str], liveness_fd: in
     return _liveness_exec.main()
 
 
+@pytest.fixture
+def _record_main_signals(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """Keep both group and census cleanup harmless when main runs inside pytest."""
+    signals: list[tuple[int, int]] = []
+    private_os = SimpleNamespace(**vars(os))
+    private_os.kill = lambda pid, sig: signals.append((pid, sig))
+    private_os.killpg = lambda pgid, sig: signals.append((pgid, sig))
+
+    def process(pid: int) -> SimpleNamespace:
+        real = psutil.Process(pid)
+        return SimpleNamespace(
+            pid=real.pid,
+            _proc=getattr(real, "_proc", None),
+            create_time=real.create_time,
+            children=real.children,
+            status=real.status,
+            send_signal=lambda sig: signals.append((pid, sig)),
+        )
+
+    private_psutil = SimpleNamespace(**vars(psutil))
+    private_psutil.Process = process
+    monkeypatch.setattr(_liveness_exec, "os", private_os)
+    monkeypatch.setattr(_liveness_exec, "psutil", private_psutil)
+    return signals
+
+
 @posix_only
+@pytest.mark.usefixtures("_record_main_signals")
 def test_main_in_process_returns_worker_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
     read_fd, write_fd = os.pipe()
     try:
@@ -359,12 +386,14 @@ def test_main_in_process_returns_worker_exit_code(monkeypatch: pytest.MonkeyPatc
 
 
 @posix_only
+@pytest.mark.usefixtures("_record_main_signals")
 def test_main_in_process_reaps_leftovers_with_both_signals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     read_fd, write_fd = os.pipe()
     members_calls: list[int] = []
     census_calls: list[int] = []
+    monkeypatch.setattr(_liveness_exec.os, "getpgrp", os.getpid)
     monkeypatch.setattr(_liveness_exec, "_group_members", lambda pgid: [424242])
     monkeypatch.setattr(_liveness_exec, "_census_alive", lambda census: True)
     monkeypatch.setattr(
@@ -384,6 +413,7 @@ def test_main_in_process_reaps_leftovers_with_both_signals(
 
 
 @posix_only
+@pytest.mark.usefixtures("_record_main_signals")
 def test_main_in_process_tears_down_when_the_pipe_closes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -408,6 +438,7 @@ def test_main_in_process_tears_down_when_the_pipe_closes(
 
 
 @posix_only
+@pytest.mark.usefixtures("_record_main_signals")
 def test_main_in_process_tears_down_on_a_broken_liveness_fd(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -431,6 +462,7 @@ def test_main_in_process_tears_down_on_a_broken_liveness_fd(
 
 
 @posix_only
+@pytest.mark.usefixtures("_record_main_signals")
 def test_main_in_process_without_a_command_returns_2(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _main_with(monkeypatch, [], 0) == 2
 
