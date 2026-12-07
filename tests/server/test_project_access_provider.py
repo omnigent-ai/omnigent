@@ -200,6 +200,7 @@ def _build_app(
     features: str | FeatureFlags = "",
     *,
     project_store: SqlAlchemyProjectStore | None = None,
+    plane: str | None = None,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -217,6 +218,7 @@ def _build_app(
             else resolve_feature_flags({"OMNIGENT_FEATURES": features})
         ),
         project_access_provider=provider,
+        **({"plane": plane} if plane is not None else {}),
     )
 
 

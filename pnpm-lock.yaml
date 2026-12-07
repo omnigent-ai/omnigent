@@ -256,9 +256,6 @@ importers:
       '@streamdown/cjk':
         specifier: ^1.0.4
         version: 1.0.4(@types/mdast@4.0.4)(micromark-util-types@2.0.3)(micromark@4.0.3(supports-color@10.2.2))(react@18.3.1)(supports-color@10.2.2)(unified@11.0.5)
-      '@streamdown/code':
-        specifier: ^1.1.1
-        version: 1.1.1(react@18.3.1)
       '@streamdown/math':
         specifier: ^1.0.2
         version: 1.0.2(react@18.3.1)(supports-color@10.2.2)
@@ -4208,11 +4205,6 @@ packages:
 
   '@streamdown/cjk@1.0.4':
     resolution: {integrity: sha512-l5IVxqNhQDj9bDTu6h1sqxeEjZI7pW1uZ6Yu79l+9DqfmOkfGF0AJ0+y8oFi1hrFdscGqhXVNGjSgFJgh6Xh3A==}
-    peerDependencies:
-      react: ^18.2.0
-
-  '@streamdown/code@1.1.1':
-    resolution: {integrity: sha512-i7HTNuDgZWb+VdrNVOam9gQhIc5MSSDXKWXgbUrn/4vSRaSMM+Rtl10MQj4wLWPNpF7p80waJsAqFP8HZfb0Jg==}
     peerDependencies:
       react: ^18.2.0
 
@@ -13995,11 +13987,6 @@ snapshots:
       - micromark-util-types
       - supports-color
       - unified
-
-  '@streamdown/code@1.1.1(react@18.3.1)':
-    dependencies:
-      react: 18.3.1
-      shiki: 4.5.0
 
   '@streamdown/math@1.0.2(react@18.3.1)(supports-color@10.2.2)':
     dependencies:

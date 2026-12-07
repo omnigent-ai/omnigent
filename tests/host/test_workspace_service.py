@@ -42,7 +42,10 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     CHANGE_STATUS_MODIFIED,
     CONTENT_ENCODING_UTF8,
     ENTRY_TYPE_DIRECTORY,
+    ENTRY_TYPE_FILE,
     FILE_SEARCH_MODE_SUBSTRING,
+    FILE_SEARCH_SOURCE_GIT_INDEX,
+    FILE_SEARCH_SOURCE_WORKING_TREE,
     GetCapabilitiesRequest,
     ListBranchCommitsRequest,
     ListDirectoryRequest,
@@ -803,7 +806,11 @@ async def test_search_files_matches_the_rest_file_search(
 
     response = await client.search_files(
         SearchFilesRequest(
-            query=query, mode=FILE_SEARCH_MODE_SUBSTRING, include_git_ignored=True, **fields
+            query=query,
+            mode=FILE_SEARCH_MODE_SUBSTRING,
+            source=FILE_SEARCH_SOURCE_WORKING_TREE,
+            include_git_ignored=True,
+            **fields,
         )
     )
 
@@ -821,6 +828,46 @@ async def test_search_files_matches_the_rest_file_search(
         for r in response.results
     ] == [(e["path"], e["type"], e["bytes"]) for e in cast("list[dict[str, Any]]", rest["data"])]
     assert response.truncated is bool(rest["has_more"])
+
+
+@pytest.mark.parametrize("include_git_ignored", [False, True])
+async def test_only_a_working_tree_search_finds_untracked_and_ignored_files(
+    tmp_path: Path, client_for: ClientFor, include_git_ignored: bool
+) -> None:
+    """A request that names no source searches Git's index alone, as one asking for it does."""
+    root = _workspace(tmp_path)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "add", "notes.md", "src"], check=True)
+    (root / ".gitignore").write_text("build.log\n")
+    (root / "build.log").write_text("x")
+    (root / "notes_draft.md").write_text("x")
+    client = client_for(root)
+
+    def search(**fields: Any) -> Any:
+        request = SearchFilesRequest(
+            query="o",
+            mode=FILE_SEARCH_MODE_SUBSTRING,
+            include_git_ignored=include_git_ignored,
+            **fields,
+        )
+        return client.search_files(request)
+
+    working_tree = await search(source=FILE_SEARCH_SOURCE_WORKING_TREE)
+    unnamed = await search()
+    indexed = await search(source=FILE_SEARCH_SOURCE_GIT_INDEX)
+
+    def paths(response: Any) -> set[str]:
+        return {r.entry.path for r in response.results if r.entry.type == ENTRY_TYPE_FILE}
+
+    assert {"notes.md", "notes_draft.md"} <= paths(working_tree)
+    assert ("build.log" in paths(working_tree)) is include_git_ignored
+    assert not working_tree.untracked_unavailable
+    assert working_tree.source == FILE_SEARCH_SOURCE_WORKING_TREE
+    for index_only in (unnamed, indexed):
+        assert "notes.md" in paths(index_only)
+        assert not paths(index_only) & {"notes_draft.md", "build.log", ".gitignore"}
+        assert index_only.untracked_unavailable
+        assert index_only.source == FILE_SEARCH_SOURCE_GIT_INDEX
 
 
 @pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
@@ -1018,6 +1065,8 @@ async def test_capabilities_list_the_served_methods(tmp_path: Path, client_for: 
         "ReadLinkText",
         "SearchFiles",
         "search_files.substring",
+        "search_files.git_index",
+        "search_files.working_tree",
         "search_files.fuzzy",
         "search_files.browse",
         "SearchText",

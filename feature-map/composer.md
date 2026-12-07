@@ -891,10 +891,9 @@ composer with its prompt`).
   ladder and precedence cases in `web/src/shell/ProjectSettingsDialog.test.tsx`
   and `web/src/shell/NewChatDialog.projectPrefill.test.tsx`.
 - **`project-factory-slack-links`:**
-  `web/src/projectHome/FactorySlackLinksSettings.test.tsx` covers owner and
-  capability gating, pagination, immediate link/unlink, conflicts, retained
-  drafts, reconciliation and failures; the server authorization and uniqueness
-  contract is covered by `tests/server/test_factory_beta_slack_link.py`.
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers the main link/unlink
+  flow and the project Factory opt-in boundary. The server authorization and
+  uniqueness contract is covered by `tests/server/test_factory_beta_slack_link.py`.
 - **`effort-picker`, SDK in-session composer:**
   `tests/e2e_ui/chat/test_sdk_effort_dial.py::test_claude_sdk_session_offers_the_effort_dial`
   covers selection, persistence and reload. The stale-catalog cases in

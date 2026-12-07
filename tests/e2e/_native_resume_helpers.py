@@ -254,7 +254,8 @@ class PtyHandle:
         _reap(self.pid)
         # The next subprocess may reuse this descriptor for its captured stdout.
         if self._drain_thread is not None:
-            self._drain_thread.join()
+            self._drain_thread.join(timeout=5)
+            assert not self._drain_thread.is_alive(), "The PTY drain thread did not stop."
         with contextlib.suppress(OSError):
             os.close(self.fd)
         self._closed = True

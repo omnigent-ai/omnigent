@@ -69,11 +69,11 @@ check that they exist at the checkout revision before using them.
 
 Choose evidence for the changed behavior, not a video for every PR:
 
-| Change | Default evidence in the PR's Demo section |
-| --- | --- |
+| Change                                          | Default evidence in the PR's Demo section                                                           |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | Interactive UI or user-visible harness workflow | Short recording of the real app or terminal, ideally 30–90 seconds, showing the action and outcome. |
-| Static visual change | Screenshots of the changed state; before/after when useful. |
-| Nonvisual backend, docs or tests | Test results, logs or transcripts in Test Plan; Demo may be N/A. Video is optional. |
+| Static visual change                            | Screenshots of the changed state; before/after when useful.                                         |
+| Nonvisual backend, docs or tests                | Test results, logs or transcripts in Test Plan; Demo may be N/A. Video is optional.                 |
 
 - Record the actual candidate build. For bugs, show before/after when practical
   and label each revision. Generated illustrations are explanations, not proof.
@@ -112,6 +112,16 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 [Keeping the map current](#keeping-the-map-current) for everything it enforces.
 
 ## Features
+
+- [Factory ticket responsibility](./factory-ticket-owner.md) covers the ticket property and its access/recovery states.
+- [Factory ticket creation and media](./factory-ticket-media.md) covers inline
+  filing and image/video context in descriptions and comments.
+- [Factory ticket cost](./factory-ticket-cost.md) covers the ticket property and its access/recovery states.
+
+- [Factory Rules navigation](./factory-rules.md) covers the Factory-only Rules shell,
+  stable views and existing dialog shortcuts.
+- [Factory project Summary](./factory-summary.md) covers KPI values, activity
+  insights and recorded PR metrics under one project view.
 
 - [Automation failure visibility](./automation-failures.md) covers failed-run card
   warnings, Inbox surfacing, session deduplication and browser-local dismissal.

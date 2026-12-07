@@ -1082,6 +1082,21 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_replays_a
     )
     assert forged.status_code == 400, forged.text
     assert all_session_ids(db_uri) == before_native
+    # Plainly useful: the native create reads the saved cap apart from the clear and rewind
+    # routes, so this is its only check that an unreadable cap refuses the replacement.
+    store.set_labels(old_id, {_TURN_LEVEL_CAP_LABEL: "3"})
+    damaged = (await client.get(f"/v1/sessions/{old_id}")).json()
+    unreadable = await client.post(
+        "/v1/sessions",
+        json=clear_replacement_create_body(
+            damaged, agent_id=damaged["agent_id"], labels=dict(damaged["labels"])
+        ),
+        headers=headers,
+    )
+    assert unreadable.status_code == 403, unreadable.text
+    assert "level cap can't be read" in unreadable.text
+    assert all_session_ids(db_uri) == before_native
+    store.set_labels(old_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
     from omnigent.harnesses.claude_native import forwarder
     from omnigent.harnesses.claude_native.bridge import (
         BRIDGE_ID_LABEL_KEY,

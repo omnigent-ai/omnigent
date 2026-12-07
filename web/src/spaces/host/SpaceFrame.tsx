@@ -25,13 +25,15 @@ import { useAutomationsEnabled, type Conversation } from "@/hooks/useConversatio
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
-import { getOmnigentSpaceFrame } from "@/lib/host";
+import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
+import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { randomUUID } from "@/lib/randomUUID";
 import { useNavigate, useRebasePath } from "@/lib/routing";
 import {
   noteSpaceFrameConnected,
+  noteSpaceFrameTimedOut,
   requestSpaceCreateSessionMenu,
   type SpacePromptReview,
   spaceFillsScreen,
@@ -44,7 +46,7 @@ import type {
   SpacePendingInputShowRequest,
   SpaceSelection,
 } from "./spaceBridge";
-import { BridgeError, startSpaceBridge } from "./spaceBridge";
+import { BridgeError, SELECTION_TEXT_LIMIT, startSpaceBridge } from "./spaceBridge";
 import { SPACE_CACHED_READS_MAX_BYTES, spaceWatchCache } from "./spaceWatchCache";
 import {
   composeSpaceContextPrompt,
@@ -52,7 +54,7 @@ import {
   spaceNewSessionUrl,
   spaceSessionUrl,
 } from "./spacePages";
-import { createPreviewRpc } from "./previewRpc";
+import { type PreviewRecords, createPreviewRpc } from "./previewRpc";
 import {
   pendingInputTargets,
   retainedItemsBySession,
@@ -76,20 +78,35 @@ import {
   spaceSelectionQuote,
 } from "./spaceSession";
 import type { Space, SpaceContent } from "../api/spaceApi";
-import { callSpaceRpc, getSpaceActionProgress, listViewerSessions } from "../api/spaceApi";
+import {
+  callSpaceRpc,
+  getSpaceActionProgress,
+  listViewerSessions,
+  reportSpaceFrameError,
+} from "../api/spaceApi";
 import type {
   SpaceCapability,
+  SpaceFrameErrorCategory,
   SpaceInitContext,
   SpaceMethod,
   SpaceSessionListRequest,
+  SpaceTheme,
 } from "../sdk/spaceProtocol";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
+  SPACE_ERROR_CODES,
   SPACE_HELLO_MESSAGE_TYPE,
   SPACE_LEAVING_MESSAGE_TYPE,
+  SPACE_LIMITS,
   SPACE_PROTOCOL_VERSION,
 } from "../sdk/spaceProtocol";
+import {
+  createFrameErrorReporter,
+  isFrameErrorReportFor,
+  type FrameErrorReporter,
+} from "./spaceFrameErrors";
 import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource";
+import { SPACE_DESIGN_KIT_CSS, readSpaceTheme } from "../sdk/spaceDesignKit";
 
 /**
  * Policy for the uploaded document. Inline script and style only (the space is one
@@ -120,15 +137,56 @@ export const SPACE_FRAME_SANDBOX = "allow-scripts";
 const LEADING_DOCTYPE = /^\s*<!doctype[^>]*>/i;
 
 /**
- * The frame's document: the CSP and SDK bootstrap precede the space's content (after its
- * doctype, for standards mode), and DNS prefetching is off. A later frame navigation closes the
- * bridge (`handleFrameLoad`).
+ * The frame's document: the CSP, the design kit and the SDK bootstrap precede the space's content
+ * (after its doctype, for standards mode), and DNS prefetching is off. The kit's token values
+ * arrive from the host after connecting. A later frame navigation closes the bridge
+ * (`handleFrameLoad`).
  */
 export function buildSpaceFrameDocument(html: string, bootstrapScript: string): string {
   const doctype = LEADING_DOCTYPE.exec(html)?.[0].trim() ?? "<!DOCTYPE html>";
   const body = html.replace(LEADING_DOCTYPE, "");
   const policy = SPACE_CONTENT_SECURITY_POLICY.replace(/"/g, "&quot;");
-  return `${doctype}<meta http-equiv="Content-Security-Policy" content="${policy}"><meta http-equiv="x-dns-prefetch-control" content="off"><script>${bootstrapScript}</script>\n${body}`;
+  return `${doctype}<meta http-equiv="Content-Security-Policy" content="${policy}"><meta http-equiv="x-dns-prefetch-control" content="off"><style id="omni-kit">${SPACE_DESIGN_KIT_CSS}</style><style id="omni-theme"></style><script>${bootstrapScript}</script>\n${body}`;
+}
+
+/**
+ * The app's current look. An embedded app puts its theme on scoped roots rather than on the
+ * document, so the innermost root holds the values and the scheme may be on either root.
+ */
+export function currentSpaceTheme(): SpaceTheme {
+  const roots = getThemeRoots();
+  const root = roots[roots.length - 1] ?? document.documentElement;
+  // The document's own size is fixed for the layout grid; the app's text size lives on the body.
+  const text = root === document.documentElement ? document.body : root;
+  return readSpaceTheme({
+    root,
+    dark: roots.some((candidate) => candidate.classList.contains("dark")),
+    text,
+    computed: (element) => getComputedStyle(element as Element),
+  });
+}
+
+/**
+ * Calls `onChange` when a theme root or the document's own look changes, including the app's
+ * text size crossing its desktop/mobile breakpoint. Returns a stop function.
+ */
+export function watchSpaceTheme(onChange: () => void): () => void {
+  const observer = new MutationObserver(onChange);
+  const targets = new Set<Element>([document.documentElement, ...getThemeRoots()]);
+  for (const target of targets) {
+    observer.observe(target, {
+      attributes: true,
+      attributeFilter: ["class", "data-theme", "style"],
+    });
+  }
+  // The app's mobile breakpoint (index.css `--breakpoint-md`) changes the body's text size.
+  const mobileQuery =
+    typeof window.matchMedia === "function" ? window.matchMedia(UI_FONT_SIZE_MOBILE_QUERY) : null;
+  mobileQuery?.addEventListener("change", onChange);
+  return () => {
+    observer.disconnect();
+    mobileQuery?.removeEventListener("change", onChange);
+  };
 }
 
 /**
@@ -264,6 +322,8 @@ export interface SpaceFrameProps {
   onRevisionChanged: () => void;
   /** A template preview: data lives in memory, and actions, navigation and selections are off. */
   preview?: boolean;
+  /** A preview's starting records. Remount the frame (by `key`) to start it with other records. */
+  previewRecords?: PreviewRecords;
   /**
    * The session the space shows beside, in that session's side panel. Its actions and quotes go
    * there; without it they go to the viewer's space session.
@@ -376,12 +436,14 @@ export function SpaceFrame({
   content,
   onRevisionChanged,
   preview = false,
+  previewRecords,
   sessionId,
   onAddComment,
   commentsStacked = false,
 }: SpaceFrameProps) {
   const HostFrame = getOmnigentSpaceFrame();
-  const previewRpc = useMemo(() => createPreviewRpc(), []);
+  // A preview's data is seeded once, when its frame mounts; a new set of records remounts it.
+  const [previewRpc] = useState(() => createPreviewRpc(undefined, previewRecords));
   const colorScheme = useResolvedThemeMode();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const frameWindowRef = useRef<Window | null>(null);
@@ -404,6 +466,22 @@ export function SpaceFrame({
   // Read through refs so a re-render (for example a theme toggle) does not tear down the port.
   const latestRef = useRef({ app, content, onRevisionChanged, colorScheme, sessionId });
   latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
+
+  // Errors this mount reports to the server, checked and throttled. A new mount gets a new
+  // reporter (see the effect below); a preview reports nothing.
+  const reporterRef = useRef<FrameErrorReporter | null>(null);
+  const reportFrameError = useCallback(
+    (category: SpaceFrameErrorCategory, detail?: string) => {
+      if (!preview) reporterRef.current?.report(category, detail);
+    },
+    [preview],
+  );
+
+  // A change of the app's scheme or palette reaches the frame live, without reloading it.
+  useEffect(() => watchSpaceTheme(() => bridgeRef.current?.setTheme(currentSpaceTheme())), []);
+  useEffect(() => {
+    bridgeRef.current?.setTheme(currentSpaceTheme());
+  }, [colorScheme]);
 
   const htmlContent = useMemo(
     () => buildSpaceFrameDocument(content.html, buildOmnigentSdkBootstrapScript(mount)),
@@ -766,12 +844,16 @@ export function SpaceFrame({
       ? undefined
       : pendingInputTargets(serverPendingRows, retainedItems).get(shownPendingInput.sessionId);
 
-  const settleSessionsAccess = useCallback((allowed: boolean) => {
-    setSessionsAccess((pending) => {
-      pending?.resolve(allowed);
-      return null;
-    });
-  }, []);
+  const settleSessionsAccess = useCallback(
+    (allowed: boolean) => {
+      if (!allowed) reportFrameError("consent_declined", "sessions_read");
+      setSessionsAccess((pending) => {
+        pending?.resolve(allowed);
+        return null;
+      });
+    },
+    [reportFrameError],
+  );
 
   const connect = useCallback(
     (frameWindow: Window) => {
@@ -782,6 +864,7 @@ export function SpaceFrame({
       const latest = latestRef.current;
       const context: SpaceInitContext = {
         protocol: SPACE_PROTOCOL_VERSION,
+        theme: currentSpaceTheme(),
         app: { id: latest.app.id, name: latest.app.name },
         revisionId: latest.content.revision_id,
         // Space code never learns who the viewer is: the server's space-scoped ID and a real
@@ -847,10 +930,16 @@ export function SpaceFrame({
         onSelection: preview ? undefined : showSelection,
         listSessions: preview ? undefined : listSessions,
         pendingInput: preview ? undefined : { read: readPendingInput, show: showPendingInput },
-        onRevisionChanged: () => latestRef.current.onRevisionChanged(),
+        onRevisionChanged: () => {
+          reportFrameError("revision_changed", "REVISION_CHANGED");
+          latestRef.current.onRevisionChanged();
+        },
+        onRpcFailed: (code) =>
+          reportFrameError("rpc_failed", SPACE_ERROR_CODES.has(code) ? code : "other"),
         onClosed: (reason) => {
           if (reason === "protocol_violations") {
             setClosedReason("protocol_violations");
+            reportFrameError("protocol_violations", "protocol_violations");
           }
         },
       });
@@ -874,6 +963,7 @@ export function SpaceFrame({
       preview,
       previewRpc,
       readPendingInput,
+      reportFrameError,
       requestAction,
       showPendingInput,
       showSelection,
@@ -897,6 +987,11 @@ export function SpaceFrame({
         stopLeavingFrame();
         return;
       }
+      if (isFrameErrorReportFor(data, mount)) {
+        // Only enumerated values pass; the reporter checks them and the throttle.
+        if (!preview) reporterRef.current?.report(data.category, data.detail);
+        return;
+      }
       if (handshakeDoneRef.current || !isHelloFor(data, mount.frameId, mount.nonce)) {
         return;
       }
@@ -908,7 +1003,7 @@ export function SpaceFrame({
       pendingHelloRef.current = undefined;
       connect(frameWindow);
     },
-    [connect, mount, stopLeavingFrame],
+    [connect, mount, preview, stopLeavingFrame],
   );
 
   const handleFrameLoad = useCallback(
@@ -937,13 +1032,37 @@ export function SpaceFrame({
     });
   }, [appId, preview]);
 
-  // A new mount is a new document: start its handshake from scratch.
+  // A new mount is a new document: start its handshake from scratch, with its own reports.
   useEffect(() => {
     handshakeDoneRef.current = false;
     loadsRef.current = 0;
     frameWindowRef.current = HostFrame ? null : (iframeRef.current?.contentWindow ?? null);
     pendingHelloRef.current = undefined;
-  }, [HostFrame, mount]);
+    // A preview's frame reports nothing: its space is a template's, not a viewer's.
+    reporterRef.current = preview
+      ? null
+      : createFrameErrorReporter({
+          send: ({ category, detail }) => {
+            void reportSpaceFrameError(latestRef.current.app.id, {
+              category,
+              ...(detail !== undefined ? { detail } : {}),
+            }).catch(() => undefined);
+          },
+        });
+  }, [HostFrame, mount, preview]);
+
+  // A document whose hello never arrives within the connect budget: its SDK did not connect. An
+  // opening screen waiting on the frame gives way (see `beginSpaceOpening`); a later hello still
+  // completes a handoff, which only a failed start ends.
+  useEffect(() => {
+    if (preview) return undefined;
+    const timer = window.setTimeout(() => {
+      if (handshakeDoneRef.current) return;
+      reportFrameError("connect_timeout");
+      noteSpaceFrameTimedOut(latestRef.current.app.id);
+    }, SPACE_LIMITS.connectTimeoutMs);
+    return () => window.clearTimeout(timer);
+  }, [mount, preview, reportFrameError]);
 
   // The default frame's messages; a host frame reports its own through `onMessage`.
   useEffect(() => {
@@ -1007,6 +1126,11 @@ export function SpaceFrame({
           onReply={() => quoteSelection("reply")}
           onAskInSideChat={() => quoteSelection("side_chat")}
           onAddComment={onAddComment && selection ? () => onAddComment(selection) : undefined}
+          note={
+            selection !== null && selection.text.length >= SELECTION_TEXT_LIMIT
+              ? "Quoted up to 4,000 characters; the end of a longer selection is left out."
+              : undefined
+          }
         />
       )}
       {closedReason === "protocol_violations" && (
@@ -1058,6 +1182,8 @@ export function SpaceFrame({
               ref={iframeRef}
               id={mount.frameId}
               title={title}
+              // A preview's frame is not a tab stop, so Tab moves on from the dialog's controls.
+              tabIndex={preview ? -1 : undefined}
               sandbox={SPACE_FRAME_SANDBOX}
               allow=""
               referrerPolicy="no-referrer"
@@ -1096,10 +1222,19 @@ export function SpaceFrame({
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => settleSessionsAccess(false)}>
+            <Button
+              variant="outline"
+              componentId="spaces.sessions_access.decline"
+              onClick={() => settleSessionsAccess(false)}
+            >
               Don’t allow
             </Button>
-            <Button onClick={() => settleSessionsAccess(true)}>Allow</Button>
+            <Button
+              componentId="spaces.sessions_access.allow"
+              onClick={() => settleSessionsAccess(true)}
+            >
+              Allow
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

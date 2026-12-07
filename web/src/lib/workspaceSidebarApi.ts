@@ -12,6 +12,7 @@ import {
   type ListedEntry,
   listRepositoryRefsViaWorkspaceApi,
   listWorkingCopyChangesViaWorkspaceApi,
+  servesWorkingCopySnapshotsViaWorkspaceApi,
   readBaseFileViaWorkspaceApi,
   readFileViaWorkspaceApi,
   readLinkTextViaWorkspaceApi,
@@ -150,6 +151,17 @@ export interface WorkingCopyBase {
   baseDisplay: string;
   headDisplay: string;
   headIsWorkingCopy: boolean;
+  /** For a working-copy comparison, the snapshot commit its files were listed from. */
+  snapshot?: WorkingCopySnapshot;
+}
+
+/** The working copy captured as a commit in the host's private store; see the proto. */
+export interface WorkingCopySnapshot {
+  /** Empty when the working copy has no uncommitted changes, or before the first capture. */
+  commit: string;
+  capturedAtUnix: bigint;
+  capturing: boolean;
+  skippedFiles: number;
 }
 
 /** A working file's own metadata at listing time; any change means the file changed. */
@@ -211,6 +223,8 @@ export interface ListBranchCommitsResponse {
   base?: WorkingCopyBase;
   commits: BranchCommit[];
   truncated: boolean;
+  /** HEAD's uncommitted changes as a commit above its own, where the host captures them. */
+  workingCopy?: WorkingCopySnapshot;
 }
 
 export interface RepositoryRemote {
@@ -285,6 +299,8 @@ export interface WorkspaceSidebarApi {
     /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
     repository?: string,
   ) => Promise<ListWorkingCopyChangesResponse | null>;
+  /** Whether the host lists the working copy from snapshot commits. */
+  servesWorkingCopySnapshots: (sessionId: string, signal?: AbortSignal) => Promise<boolean>;
   readBaseFile: (
     sessionId: string,
     file: { commit: string; path: string; object: string },
@@ -327,6 +343,7 @@ export const DEFAULT_WORKSPACE_SIDEBAR_API: WorkspaceSidebarApi = {
   searchText: searchTextViaWorkspaceApi,
   resolveWorkingCopyBase: resolveWorkingCopyBaseViaWorkspaceApi,
   listWorkingCopyChanges: listWorkingCopyChangesViaWorkspaceApi,
+  servesWorkingCopySnapshots: servesWorkingCopySnapshotsViaWorkspaceApi,
   readBaseFile: readBaseFileViaWorkspaceApi,
   readLinkText: readLinkTextViaWorkspaceApi,
   listRepositoryRefs: listRepositoryRefsViaWorkspaceApi,

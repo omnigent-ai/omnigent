@@ -1,9 +1,15 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { factoryKeys, listTicketEvents, type Ticket } from "@/lib/factoryApi";
+import {
+  factoryFilesUnsupported,
+  factoryKeys,
+  listTicketEvents,
+  type Ticket,
+} from "@/lib/factoryApi";
 import { readActivityPage, type ActivityData } from "./ticketActivityPages";
 import { useTicketActivityPush } from "./useTicketActivityPush";
+import { ticketFinalResultKey } from "@/lib/factoryTicketResults";
 
 /** Pages keep their history boundaries while the newest end gains committed events. */
 export function useFactoryTicketActivity(projectId: string, ticketId: string) {
@@ -80,10 +86,10 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
         queryKey: factoryKeys.ticket(projectId, ticketId),
         exact: true,
       });
+      void client.invalidateQueries({ queryKey: ticketFinalResultKey(projectId, ticketId) });
     }
   }, [latest, client, projectId, ticketId, push.removed]);
-  // An output newer than any event seen before linked a pull request, so the ticket's
-  // listing reads again; an older page's outputs are already listed.
+  // New outputs refresh file and pull-request listings; older pages are already listed.
   const latestOutput =
     cached?.pages.reduce(
       (position, page) =>
@@ -99,10 +105,13 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
     const previous = seenNewest.current?.ticketId === ticketId ? seenNewest.current : null;
     seenNewest.current = { ticketId, position: Math.max(latest, previous?.position ?? -1) };
     if (previous !== null && latestOutput > previous.position) {
-      void client.invalidateQueries({
-        queryKey: factoryKeys.ticketPullRequests(projectId, ticketId),
-        exact: true,
-      });
+      for (const listingKey of [
+        factoryKeys.ticketPullRequests(projectId, ticketId),
+        factoryKeys.ticketAttachments(projectId, ticketId),
+      ]) {
+        if (factoryFilesUnsupported(client.getQueryState(listingKey)?.error)) continue;
+        void client.invalidateQueries({ queryKey: listingKey, exact: true });
+      }
     }
   }, [latest, latestOutput, client, projectId, ticketId, push.removed]);
   const pages = query.data?.pages;

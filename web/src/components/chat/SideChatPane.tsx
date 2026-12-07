@@ -1,3 +1,5 @@
+import { isTempConvId } from "@/lib/tempConversationId";
+import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
 import { SelectionPopup } from "./SelectionPopup";
 import { EditSentMessageContext, useEditSentMessage } from "./editSentMessage";
 import { SideChatSettings } from "./SideChatSettings";
@@ -291,6 +293,17 @@ const NO_TAGGED_MENTIONS: TaggedMentions = { files: [], sessions: [] };
 // thread. It is NOT reliably ephemeral — a non-Codex side chat is a persisted
 // fork (hidden from the sidebar), so the copy doesn't promise it disappears.
 const EMPTY_STATE_BODY = "Ask a question here without affecting the main conversation.";
+
+/** A side chat's own session: its links and `#123` act for it, and its PR links read through its host. */
+function SideChatScopes({ childId, children }: { childId: string; children: ReactNode }) {
+  return (
+    <ConversationScopeContext.Provider value={childId}>
+      <ChatPullRequestReferenceScope sessionId={isTempConvId(childId) ? null : childId}>
+        {children}
+      </ChatPullRequestReferenceScope>
+    </ConversationScopeContext.Provider>
+  );
+}
 
 /**
  * A scoped chat surface for a side-chat, rendered as a Workspace-rail tab beside
@@ -604,7 +617,7 @@ export function SideChatPane({
   };
 
   return (
-    <ConversationScopeContext.Provider value={childId}>
+    <SideChatScopes childId={childId}>
       {/* Keys pressed in here belong to the side chat, not the parent's question. */}
       {/* Focusable, so a click in a side chat's transcript keeps the keyboard in it. */}
       <div
@@ -754,7 +767,7 @@ export function SideChatPane({
           </div>
         )}
       </div>
-    </ConversationScopeContext.Provider>
+    </SideChatScopes>
   );
 }
 
