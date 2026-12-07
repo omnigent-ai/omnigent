@@ -716,7 +716,9 @@ class TunnelRegistry:
                         frame, session.outbound_queue.qsize(), frame.queued_at
                     )
 
-        _call_session_soon_threadsafe(session, _enqueue)
+        # Runs while the caller unwinds: a loop already closed must not replace its error.
+        with contextlib.suppress(RuntimeError):
+            _call_session_soon_threadsafe(session, _enqueue)
 
     def request_is_open(self, session: RunnerSession, req_id: str) -> bool:
         """Return whether a request is still in flight on ``session``.

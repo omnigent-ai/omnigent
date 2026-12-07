@@ -22,6 +22,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
 )
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runner.transports.ws_tunnel.transport import (
+    CANCEL_ON_ABANDON,
     WSTunnelTransport,
     _TunneledByteStream,
 )
@@ -339,9 +340,12 @@ class _RecordingWS:
         return await asyncio.Future()
 
 
-async def _abandon_post(transport: WSTunnelTransport, body: bytes) -> None:
+async def _abandon_post(
+    transport: WSTunnelTransport, body: bytes, *, cancel_on_abandon: bool = True
+) -> None:
     """A POST whose caller gives up before the runner answers, as a deadline does."""
-    request = httpx.Request("POST", "http://runner/files", content=body)
+    extensions = {CANCEL_ON_ABANDON: True} if cancel_on_abandon else {}
+    request = httpx.Request("POST", "http://runner/files", content=body, extensions=extensions)
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.05):
             await transport.handle_async_request(request)
@@ -386,4 +390,18 @@ async def test_a_request_abandoned_after_it_was_written_asks_the_runner_to_stop(
     assert isinstance(request_frame, RequestFrame)
     assert isinstance(cancel, RequestCancelFrame)
     assert cancel.id == request_frame.id
+    assert session.in_flight == {}
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_didnt_ask_is_still_delivered_after_its_caller_gives_up() -> None:
+    """A session event given up on the server must still reach the runner, as before."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    transport = WSTunnelTransport(reg, "r1")
+
+    await _abandon_post(transport, b"event", cancel_on_abandon=False)
+
+    queued = [session.outbound_queue.get_nowait() for _ in range(session.outbound_queue.qsize())]
+    assert [type(decode_frame(frame.data)) for frame in queued] == [RequestFrame]
     assert session.in_flight == {}

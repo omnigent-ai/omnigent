@@ -5028,6 +5028,7 @@ def register_resources_routes(
         :param terminal_id: Terminal resource id, e.g. ``"terminal_bash_s1"``.
         :returns: ``{"path"}``, the staged file's absolute path on the host.
         """
+        from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
         from omnigent.server import terminal_file_upload
         from omnigent.server.routes._agent_origin import is_agent_connection
         from omnigent.server.terminal_file_upload import (
@@ -5085,10 +5086,14 @@ def register_resources_routes(
 
         with upload_slots().hold(session_id, _get_user_id(request, auth_provider)):
             probe_deadline = terminal_file_upload.RUNNER_PROBE_DEADLINE_S
+            # Past a deadline the file is dropped from the tunnel, not delivered late.
+            abandonable = {CANCEL_ON_ABANDON: True}
             try:
                 # Asked before any body byte is read: an old runner has no such route.
                 async with asyncio.timeout(probe_deadline):
-                    probe = await runner_client.get(runner_path, timeout=probe_deadline)
+                    probe = await runner_client.get(
+                        runner_path, timeout=probe_deadline, extensions=abandonable
+                    )
             except (httpx.HTTPError, ConnectionError, TimeoutError) as exc:
                 raise refused(503, "runner_unavailable") from exc
             if probe.status_code != 200:
@@ -5105,6 +5110,7 @@ def register_resources_routes(
                             "X-Omnigent-Filename": encoded_name,
                         },
                         timeout=stage_deadline,
+                        extensions=abandonable,
                     )
             except (TimeoutError, httpx.TimeoutException) as exc:
                 raise refused(504, "runner_timeout") from exc

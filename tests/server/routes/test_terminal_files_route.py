@@ -700,8 +700,12 @@ class _SilentRunner(httpx.AsyncBaseTransport):
     def __init__(self, stalls: str) -> None:
         self.stalls = stalls
         self.waiting = asyncio.Event()
+        self.abandonable: list[bool] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
+
+        self.abandonable.append(request.extensions.get(CANCEL_ON_ABANDON) is True)
         if request.method == self.stalls:
             self.waiting.set()
             await asyncio.Event().wait()
@@ -737,5 +741,7 @@ async def test_a_runner_that_never_answers_is_refused_in_time_and_frees_the_slot
         # The slot is free again: the session's next file is taken, not told to wait.
         silent.stalls = "nothing"
         assert (await _post(app)).status_code == 200
+        # Each runner call asks the tunnel to drop it, not deliver it late, once given up.
+        assert silent.abandonable and all(silent.abandonable)
     finally:
         await client.aclose()
