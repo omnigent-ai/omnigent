@@ -544,6 +544,7 @@ def _with_ask(
             latest,
             requested_by=ticket.requested_by,
             owner=caller.project.user_id,
+            settings=factory_settings(caller.project.config),
         )
     return {
         **_shown(factory, caller.project, ticket),
@@ -639,7 +640,10 @@ def _settle(
         from_reviewer=reads.from_reviewer,
         from_router=reads.from_router,
     )
-    current = open_ask(before, latest_ask, requested_by=requested_by, owner=owner)
+    settings = factory_settings(caller.project.config)
+    current = open_ask(
+        before, latest_ask, requested_by=requested_by, owner=owner, settings=settings
+    )
     routing_labels = original_labels if original_labels is not None else after
     # Raw secret equality is not stored, so resubmitting a redacted question refreshes routing.
     if raises_ask(before, routing_labels):
@@ -654,6 +658,7 @@ def _settle(
             if routing_question is not None
             else needs_human(routing_labels),
             roles=reads.role_names,
+            settings=settings,
         )
         stored_question = comment if comment is not None else needs_human(after)
         ask = replace(ask, question=normalize_question(stored_question))
@@ -664,7 +669,9 @@ def _settle(
     signed = [key for key in given if key in GATE_LABELS]
     if comment is not None:
         cleared_by = "comment"
-    elif signed and not pending_sign_offs(after, requested_by=requested_by, owner=owner):
+    elif signed and not pending_sign_offs(
+        after, requested_by=requested_by, owner=owner, settings=settings
+    ):
         cleared_by = signed[-1]
     else:
         return _Settled(after, previous=current, acted=True)
@@ -1336,6 +1343,7 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
             latest,
             requested_by=ticket.requested_by,
             owner=caller.project.user_id,
+            settings=factory_settings(caller.project.config),
         )
         if needs_human(ticket.labels) is not None
         else None

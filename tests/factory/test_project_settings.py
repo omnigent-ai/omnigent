@@ -976,8 +976,7 @@ def test_work_rules_settings_validation_grid(
     accepted = settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": document})
     assert accepted is not None and project_work_rules(factory_settings(accepted.config)) == rules
     for bad_stored in (None, {}, {"format": 2, "kinds": []}):
-        with pytest.raises(OmnigentError, match="work_rules"):
-            project_work_rules({"work_rules": bad_stored})
+        assert project_work_rules({"work_rules": bad_stored}).error
 
 
 def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> None:
@@ -1000,6 +999,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     assert project_kinds({}) == frozenset(expected)
     assert project_kinds({"factory": {"kinds": ["incident"]}}) == {"incident"}
     rules = project_work_rules({})
+    assert rules.kind(" FEATURE ").id == "feature"
     stage = default_stages().initial
     sha = "a" * 40
     for kind, (allowed, product) in expected.items():
@@ -1015,10 +1015,104 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
             assert decision.may_land == (
                 requester == OWNER or (requester == MANAGER and allowed and not product)
             )
-    for kind in ("unknown prose", " FEATURE ", ""):
+    assert land_gate(
+        [
+            {"key": "kind", "value": " FEATURE "},
+            {"key": "approved", "value": sha},
+            {"key": "product-ok"},
+        ],
+        stage=stage,
+        requested_by=MANAGER,
+        owner=OWNER,
+    ).may_land
+    for kind in ("unknown prose", ""):
         labels = [{"key": "kind", "value": kind}, {"key": "approved", "value": sha}]
         assert land_gate(labels, stage=stage, requested_by=OWNER, owner=OWNER).may_land
         assert not land_gate(labels, stage=stage, requested_by=MANAGER, owner=OWNER).may_land
     assert land_gate(
         [{"key": "approved", "value": sha}], stage=stage, requested_by=None, owner=None
     ).may_land
+
+    # Golden bytes from cd836d6d cover every default, requester, overlay and spelling together.
+    import dataclasses
+    import hashlib
+    import itertools
+
+    from omnigent.factory import asks, role_guidance
+    from omnigent.factory.ticket_kinds import DEFAULT_KINDS
+
+    def read(labels: Any, options: Any, question: Any, settings: Any) -> list[Any]:
+        return [
+            pending_sign_offs(labels, **options, settings=settings),
+            dataclasses.asdict(
+                land_gate(labels, stage=default_stages().initial, **options, settings=settings)
+            ),
+            asks.open_ask(
+                [*labels, {"key": "needs-human"}], None, **options, settings=settings
+            ).payload(),
+            asks.route_ask(
+                labels,
+                members={"owner@example.com": LEVEL_MANAGE, "editor@example.com": LEVEL_EDIT},
+                asker=None,
+                question=question,
+                **options,
+                settings=settings,
+            ).payload(),
+        ]
+
+    saved_defaults = {"work_rules": rules.document()}
+    rows = []
+    for kind, spelling, requester, owner, risk, supplied, question in itertools.product(
+        (*DEFAULT_KINDS, "unknown prose", ""),
+        range(3),
+        ("owner@example.com", "editor@example.com", "github:contributor", None),
+        ("owner@example.com", None),
+        (False, True),
+        (False, True),
+        (None, "product approval please", "@Editor which wording?"),
+    ):
+        value = (kind, kind.upper(), f" {kind.upper()} ")[spelling]
+        labels = [{"key": "kind", "value": value}, {"key": "approved", "value": "a" * 40}]
+        if risk:
+            labels.append({"key": "risk", "value": "review needed"})
+        if supplied:
+            labels.extend(
+                {"key": key, "value": "a" * 40} for key in ("product-ok", "risk-ok", "owner-ok")
+            )
+        options = {"requested_by": requester, "owner": owner}
+
+        row = read(labels, options, question, None)
+        assert row == read(labels, options, question, {})
+        # Saving compatibility defaults must preserve human sign-offs and all ask bytes.
+        saved = read(labels, options, question, saved_defaults)
+        assert row == saved
+        # Invalid stored policy must not drop human gates while landing remains blocked.
+        invalid = read(labels, options, question, {"work_rules": {"format": 99, "kinds": []}})
+        assert [invalid[index] for index in (0, 2, 3)] == [row[index] for index in (0, 2, 3)]
+        assert not invalid[1]["may_land"]
+        rows.append(row)
+    rows.append(
+        [
+            role_guidance.LEAD_SKILL,
+            role_guidance.ROUTER_GUIDANCE,
+            role_guidance.for_session(None, router_id=None),
+        ]
+    )
+    digest = hashlib.sha256(
+        json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert digest == "c6225fbd3667e17f9c32b8de8eb2ee68a89b11684a75b28ea1dc7a340d5facf5"
+
+    # Review/SHA diagnostics belong to landing, not the human question's routing.
+    for approved in (None, "b" * 40):
+        labels = [
+            {"key": "kind", "value": "feature"},
+            {"key": "owner-ok", "value": "a" * 40},
+            {"key": "product-ok"},
+        ]
+        if approved:
+            labels.append({"key": "approved", "value": approved})
+        options = {"requested_by": "github:contributor", "owner": OWNER}
+        before = read(labels, options, "@Editor which wording?", None)
+        after = read(labels, options, "@Editor which wording?", saved_defaults)
+        assert before == after

@@ -91,6 +91,7 @@ def settings_view(
     mandate = settings.get("mandate")
     stages = project_stages(settings)
     reviewed = review_stage(settings, stages)
+    rules = project_work_rules(settings)
     view: dict[str, Any] = {
         "project_id": snapshot.project_id,
         "enabled": factory_turned_on(snapshot),
@@ -99,13 +100,15 @@ def settings_view(
         "mandate": mandate if isinstance(mandate, str) else "",
         "stages": stages.view(),
         "review_stage": reviewed.id if reviewed is not None else None,
-        "work_rules": project_work_rules(settings).document(),
+        "work_rules": rules.document(),
         "permission_level": caller.level,
         # This server filters tickets; ticket_filter_groups names the fields it compares
         # exactly here, which leaves out owner on MySQL until that column is exact.
         "ticket_filters": True,
         "ticket_filter_groups": list(filter_groups()),
     }
+    if error := rules.error:
+        view["work_rules_error"] = error
     if caller.is_owner:
         view["board_readers"] = list(settings.get("board_readers") or [])
     return view
