@@ -101,7 +101,7 @@ from omnigent.factory.ticket_store import (
     ticket_cursor,
     ticket_filter,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
 logger = logging.getLogger(__name__)
 
@@ -469,6 +469,7 @@ def ticket_view(ticket: Ticket, roles: Roles) -> dict[str, Any]:
         "related_ids": list(ticket.related_ids),
         "latest_update": ticket.latest_update,
         "requested_by": ticket.requested_by,
+        "owner_id": ticket.owner_id,
         "comment_count": ticket.comment_count,
         "last_position": ticket.next_event_position - 1,
         "created_at": ticket.created_at,
@@ -1054,6 +1055,65 @@ def unlink_session(
     require_level(caller, LEVEL_EDIT)
     factory.require_coordination(caller.source_session_id, "Unlinking sessions from tickets")
     return factory.tickets.unlink_session(caller.project.id, ticket_id, session_id)
+
+
+def reassign_owner(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    ticket_id: str,
+    *,
+    owner_id: str,
+    expected_owner_id: str | None,
+) -> dict[str, Any]:
+    """A human Manager hands responsibility to an existing project member, atomically."""
+    require_level(caller, LEVEL_MANAGE)
+    if caller.source_session_id is not None:
+        raise OmnigentError("Ticket ownership needs a person", code=ErrorCode.FORBIDDEN)
+    if not isinstance(owner_id, str) or not owner_id or len(owner_id) > 256:
+        raise _invalid("Choose an existing project member")
+
+    def edit(project: Project | None, ticket: Ticket, _latest: TicketEvent | None) -> TicketChange:
+        if project is None or (factory.project_level(project, caller.user_id) or 0) < LEVEL_MANAGE:
+            raise OmnigentError("Manager access is required", code=ErrorCode.FORBIDDEN)
+        if factory.project_level(project, owner_id) is None:
+            raise _invalid("That person no longer has access to this project")
+        if ticket.owner_id != expected_owner_id:
+            raise OmnigentError(
+                "Ticket owner changed; reload before reassigning", code=ErrorCode.CONFLICT
+            )
+        return TicketChange(
+            owner_id=owner_id,
+            payload={
+                "changes": {"owner_id": owner_id},
+                "owner": {"before": ticket.owner_id, "after": owner_id},
+            },
+        )
+
+    with _store_errors():
+        result = factory.tickets.edit_ticket(
+            caller.project.id, ticket_id, actor=caller.actor, edit=edit, lock_project=True
+        )
+    if result is None:
+        raise _ticket_not_found()
+    if result[1]:
+        factory.ticket_events_written(result[0])
+    return ticket_view(result[0], _roles_for(factory, caller.project, [result[0].labels]))
+
+
+def owner_candidates(
+    factory: FactoryRuntime, caller: FactoryCaller, *, after: str | None, limit: int
+) -> dict[str, Any]:
+    """Page existing project users, without offering a grant or an agent identity."""
+    require_level(caller, LEVEL_MANAGE)
+    if caller.source_session_id is not None:
+        raise OmnigentError("Ticket ownership needs a person", code=ErrorCode.FORBIDDEN)
+    page = factory.project_grants(caller.project, after=after, limit=limit)
+    people = [grant.user_id for grant in page.items if grant.level >= LEVEL_READ]
+    if after is None and caller.project.user_id is not None:
+        people = [caller.project.user_id] + [
+            user for user in people if user != caller.project.user_id
+        ]
+    return {"data": [{"user_id": user} for user in people], "next_cursor": page.next_cursor}
 
 
 # ── Reads ───────────────────────────────────────────────────────────────────

@@ -143,6 +143,54 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri
     assert (await call("POST", ":delete-all", user=AS_BOB))["remaining"] == 0
 
 
+async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_revoked_targets(
+    board: Any, db_uri: str
+) -> None:
+    call = board.request
+    created = await call("POST", title="Owned work")
+    path = "/" + created["id"]
+    assert created["owner_id"] == created["requested_by"] == ALICE
+    _share(db_uri, board.project, LEVEL_READ)
+    candidates = await call("GET", "/owner-candidates?limit=1")
+    assert {p["user_id"] for p in candidates["data"]} == {ALICE, BOB}
+    change = {"owner_id": BOB, "expected_owner_id": ALICE}
+    for level in (LEVEL_READ, LEVEL_EDIT):
+        _share(db_uri, board.project, level)
+        await call("POST", path + "/owner", user=AS_BOB, status=403, **change)
+        await call("GET", "/owner-candidates", user=AS_BOB, status=403)
+    await call("POST", path + "/owner", user=_from_agent(db_uri, ALICE), status=403, **change)
+    await call(
+        "POST",
+        path + "/owner",
+        owner_id="outsider@example.test",
+        expected_owner_id=ALICE,
+        status=400,
+    )
+    assigned = await call("POST", path + "/owner", **change)
+    assert assigned["owner_id"] == BOB and assigned["requested_by"] == ALICE
+    events = (await call("GET", path + "/events"))["data"]
+    handoff = next(e for e in events if "owner" in e["payload"])
+    assert handoff["user_id"] == ALICE
+    assert handoff["payload"]["owner"] == {"before": ALICE, "after": BOB}
+    await call("POST", path + "/owner", status=409, **change)
+    await call("POST", path + "/owner", owner_id=BOB, expected_owner_id=BOB)
+    assert (await call("GET", path + "/events"))["data"] == events
+    _share(db_uri, board.project, LEVEL_MANAGE)
+    handed_back = await call(
+        "POST", path + "/owner", user=AS_BOB, owner_id=ALICE, expected_owner_id=BOB
+    )
+    assert handed_back["owner_id"] == ALICE
+    await call("POST", path + "/owner", **change)
+    await call("PATCH", path, title="Edited by requester", stage_id="in_progress")
+    await call("POST", path + "/comments", text="Ordinary comment")
+    reread = await call("GET", path)
+    assert reread["owner_id"] == BOB and reread["requested_by"] == ALICE
+    project = board.factory.project(board.project)
+    assert project is not None
+    board.factory.revoke_project(project, BOB, actor=ALICE)
+    await call("POST", path + "/owner", owner_id=BOB, expected_owner_id=BOB, status=400)
+
+
 async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> None:
     """Guards the role and ticket lifecycle across routes, settings and stored activity."""
     call = board.request

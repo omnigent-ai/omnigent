@@ -24,6 +24,7 @@ from sqlalchemy import (
     LargeBinary,
     delete,
     func,
+    inspect,
     select,
     text,
     tuple_,
@@ -273,6 +274,7 @@ class Ticket:
     next_event_position: int
     created_at: int
     updated_at: int
+    owner_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -411,6 +413,7 @@ class TicketChange:
     the same write, so the reply and those marks are saved or fail together.
     """
 
+    owner_id: str | None = None
     title: str | None = None
     description: str | None = None
     stage_id: str | None = None
@@ -502,6 +505,7 @@ def _ticket(row: SqlProjectTicket) -> Ticket:
         related_ids=_unpack_related(row.related_ids),
         latest_update=row.latest_update,
         requested_by=row.requested_by,
+        owner_id=row.owner_id,
         comment_count=row.comment_count,
         next_event_position=row.next_event_position,
         created_at=row.created_at,
@@ -2375,7 +2379,8 @@ def _keep_filter_columns(session: Session, row: SqlProjectTicket) -> None:
     from omnigent.factory.assignees import assigned_identity
 
     labels = {label["key"]: label.get("value", "") for label in row.labels}
-    row.owner_id = owner_filter_id(row.requested_by)
+    if inspect(row).transient:
+        row.owner_id = owner_filter_id(row.requested_by)
     row.assignee_id = assigned_identity(labels.get("assignee"))
     kind = labels.get("kind")
     config: dict[str, Any] = {}
@@ -2400,7 +2405,7 @@ def _lock_project(session: Session, project_id: str) -> Project | None:
 def _changed_fields(row: SqlProjectTicket, change: TicketChange) -> dict[str, Any]:
     """The columns *change* sets to a new value, in their stored form."""
     changed: dict[str, Any] = {}
-    for name in ("title", "description", "stage_id"):
+    for name in ("title", "description", "stage_id", "owner_id"):
         value = getattr(change, name)
         if value is not None and value != getattr(row, name):
             changed[name] = value
