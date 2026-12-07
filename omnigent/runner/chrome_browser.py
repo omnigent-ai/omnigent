@@ -74,6 +74,8 @@ _MAX_COORDINATE: Final[float] = 100_000.0
 _MAX_KEY_FIELD_CHARS: Final[int] = 64
 _MAX_INSERT_TEXT_CHARS: Final[int] = 64 * 1024
 _MAX_URL_CHARS: Final[int] = 8192
+# New tabs to try when other sessions keep claiming them first.
+_CREATE_TAB_ATTEMPTS: Final[int] = 3
 
 _MOUSE_EVENT_TYPES: Final[Mapping[str, str]] = {
     "move": "mouseMoved",
@@ -592,14 +594,30 @@ class ChromeBrowserSession:
         for target_id in self._shown_tab_ids():
             if await self._attach(target_id):
                 return
-        created = await self._cdp.command("Target.createTarget", {"url": "about:blank"})
-        created_id = str(created["targetId"])
-        if self._ownership is not None and await self._ownership.add(created_id):
-            self._owned.add(created_id)
+        created_id = await self._create_own_tab()
         if not await self._attach(created_id):
             raise ChromeBrowserError(
                 "Chrome refused to show any tab", close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE
             )
+
+    async def _create_own_tab(self) -> str:
+        """Open a blank tab and record it as this session's.
+
+        Another session's viewer may claim a new tab before it is recorded here;
+        that tab stays theirs and this session opens another.
+        """
+        for _attempt in range(_CREATE_TAB_ATTEMPTS):
+            created = await self._cdp.command("Target.createTarget", {"url": "about:blank"})
+            created_id = str(created["targetId"])
+            if self._ownership is None:
+                return created_id
+            if await self._ownership.add(created_id):
+                self._owned.add(created_id)
+                return created_id
+        raise ChromeBrowserError(
+            "Chrome browser tabs kept going to other sessions",
+            close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+        )
 
     async def _adopt_opened_tab(self, target: Mapping[str, Any]) -> None:
         """Take a tab one of this session's tabs opened, such as a pop-up."""

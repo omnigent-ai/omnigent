@@ -2693,7 +2693,11 @@ class HostProcess:
         # freeze the daemon's control handler.
         await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
         _logger.info("Stopped runner %s", frame.runner_id)
-        if self._chrome_browser is not None and handle.session_id:
+        if (
+            self._chrome_browser is not None
+            and handle.session_id
+            and self._session_ended(handle.session_id)
+        ):
             # The session has ended; its tabs in the shared Chrome go with it.
             try:
                 await self._chrome_browser.close_session_tabs(handle.session_id)
@@ -2708,6 +2712,10 @@ class HostProcess:
             request_id=frame.request_id,
             status="stopped",
         )
+
+    def _session_ended(self, session_id: str) -> bool:
+        """Whether no runner is left for *session_id*, unlike a relaunch's retired runner."""
+        return all(handle.session_id != session_id for handle in self._runners.values())
 
     def _spawn_superseded_stop(
         self, runner_id: str, handle: _RunnerHandle, session_id: str
@@ -6997,15 +7005,25 @@ def _serve_host_until_exit(
     configure_host_databricks(server_url, identity.host_id)
     _generate_ucode_configs()
 
-    from omnigent.host.chrome_browser_host import configure_chrome_browser_host
+    from omnigent.host.chrome_browser_host import (
+        ChromeProfileInUseError,
+        configure_chrome_browser_host,
+    )
     from omnigent.process_logging import data_dir
 
     # Before anything spawns runners, which read the Chrome's address from the env.
-    chrome_browser_host = configure_chrome_browser_host(
-        data_dir(), config_path=path, requested=chrome_browser
-    )
+    chrome_browser_host: ChromeBrowserHost | None = None
+    try:
+        chrome_browser_host = configure_chrome_browser_host(
+            data_dir(), config_path=path, requested=chrome_browser
+        )
+    except ChromeProfileInUseError as exc:
+        # Launching would kill the other host's Chrome and wipe its tab records.
+        _print_host_status(f"✗ Chrome browser: {exc}", stderr=True)
     if chrome_browser_host is not None:
         _print_host_status(f"Chrome browser: host-owned Chrome on {chrome_browser_host.cdp_url}")
+        # A stop signal ends the host without its async teardown; stop Chrome then too.
+        crash_reporting.set_signal_exit_callback(chrome_browser_host.stop_for_signal_exit)
 
     if lifecycle_lock is None and daemon_target is not None:
         lifecycle_lock = DaemonLifecycleLock.for_target(daemon_target)
@@ -7038,4 +7056,5 @@ def _serve_host_until_exit(
         # Serving is over: drop the callback so a hangup during the exit-drain
         # window cannot signal runners through a torn-down host.
         crash_reporting.set_hangup_callback(None)
+        crash_reporting.set_signal_exit_callback(None)
     return host.lifecycle_lost

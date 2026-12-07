@@ -31,6 +31,7 @@ from typing import Final
 import httpx
 import psutil
 import yaml
+from filelock import FileLock, Timeout
 
 from omnigent.runner.chrome_browser import CHROME_BROWSER_CDP_URL_ENV
 from omnigent.runner.chrome_browser_state import (
@@ -51,6 +52,8 @@ _LOOPBACK: Final[str] = "127.0.0.1"
 _STARTUP_TIMEOUT_S: Final[float] = 45.0
 _STARTUP_POLL_S: Final[float] = 0.15
 _STOP_GRACE_S: Final[float] = 3.0
+# Shorter on a stop signal, whose exit watchdog allows a few seconds in all.
+_SIGNAL_STOP_GRACE_S: Final[float] = 1.0
 _PROBE_TIMEOUT_S: Final[float] = 2.0
 _RESTART_BACKOFF_S: Final[tuple[float, ...]] = (1.0, 2.0, 5.0, 15.0, 30.0, 60.0)
 # A Chrome that ran this long before exiting restarts from the shortest delay.
@@ -84,6 +87,14 @@ class ChromeBrowserMode(enum.Enum):
 
 class ChromeLaunchError(Exception):
     """Chrome could not be started; the message is shown in the tab."""
+
+
+class ChromeProfileInUseError(Exception):
+    """Another host on this machine owns the Chrome browser profile."""
+
+
+class _LaunchAbandoned(Exception):
+    """The mode left ``running`` while Chrome was starting."""
 
 
 def chrome_browser_enabled(config_path: Path) -> bool:
@@ -166,8 +177,8 @@ def _owns_profile(process: psutil.Process, profile_dir: Path) -> bool:
         return False
 
 
-def _terminate_tree(process: psutil.Process) -> None:
-    """Stop *process* and its children, waiting for them to exit."""
+def _terminate_tree(process: psutil.Process, grace_s: float = _STOP_GRACE_S) -> None:
+    """Stop *process* and its children, waiting up to *grace_s* before killing them."""
     try:
         processes = [process, *process.children(recursive=True)]
     except psutil.Error:
@@ -175,11 +186,11 @@ def _terminate_tree(process: psutil.Process) -> None:
     for each in processes:
         with contextlib.suppress(psutil.Error):
             each.terminate()
-    _gone, alive = psutil.wait_procs(processes, timeout=_STOP_GRACE_S)
+    _gone, alive = psutil.wait_procs(processes, timeout=grace_s)
     for each in alive:
         with contextlib.suppress(psutil.Error):
             each.kill()
-    psutil.wait_procs(alive, timeout=_STOP_GRACE_S)
+    psutil.wait_procs(alive, timeout=grace_s)
 
 
 def _lock_pid(profile_dir: Path) -> int | None:
@@ -226,6 +237,7 @@ def configure_chrome_browser_host(
     :param config_path: The host's ``config.yaml``.
     :param requested: Whether ``--chrome-browser`` was passed.
     :param environ: The environment runners inherit; ``os.environ`` by default.
+    :raises ChromeProfileInUseError: If another host on this machine owns the profile.
     """
     env = os.environ if environ is None else environ
     if not (requested or chrome_browser_enabled(config_path)):
@@ -261,11 +273,14 @@ class ChromeBrowserHost:
         :param backoff_s: Delays between restarts after Chrome exits.
         :param startup_timeout_s: How long Chrome may take to open its port.
         """
-        self._root = chrome_browser_dir(data_dir)
+        # Resolved, so a leftover Chrome's --user-data-dir matches however the path is spelled.
+        self._root = chrome_browser_dir(data_dir.expanduser().resolve())
         self._profile_dir = self._root / "profile"
         self._pid_file = self._root / "chrome.pid"
         self._log_file = self._root / "chrome.log"
-        self._state_file = state_file_path(data_dir)
+        self._state_file = state_file_path(data_dir.expanduser().resolve())
+        # Held while this host owns the profile, so a second host on the machine can't.
+        self._profile_lock = FileLock(str(self._root / "host.lock"), timeout=0, thread_local=False)
         self._binary = binary
         self._command_builder = command_builder
         self._backoff_s = tuple(backoff_s) or _RESTART_BACKOFF_S
@@ -319,12 +334,24 @@ class ChromeBrowserHost:
         }
 
     def prepare(self) -> None:
-        """Create the ``0700`` profile folder and choose the port, once per host."""
-        if self._port is not None:
-            return
+        """Claim the ``0700`` profile folder and choose the port, once per host.
+
+        :raises ChromeProfileInUseError: If another host holds the profile.
+        """
         self._profile_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self._root, 0o700)
         os.chmod(self._profile_dir, 0o700)
+        if not self._profile_lock.is_locked:
+            try:
+                self._profile_lock.acquire()
+            except Timeout:
+                raise ChromeProfileInUseError(
+                    f"Another Omnigent host on this machine owns the Chrome browser profile "
+                    f"in {self._root}, so this host runs without its own Chrome. Stop that "
+                    "host to give this one the Chrome browser tab."
+                ) from None
+        if self._port is not None:
+            return
         chosen: list[int] = []
 
         def ensure_port(state: ChromeBrowserState) -> None:
@@ -358,6 +385,22 @@ class ChromeBrowserHost:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await supervisor
         await self._stop_process()
+        self._profile_lock.release(force=True)
+
+    def stop_for_signal_exit(self) -> None:
+        """Kill our Chrome now, from the thread that ends the host on a stop signal.
+
+        The event loop is not running teardown then, so this neither awaits nor
+        takes the process lock; it stops whichever Chrome on our profile is recorded.
+        """
+        process = self._process
+        for pid in {process.pid if process is not None else None, _read_pid(self._pid_file)}:
+            if pid is None:
+                continue
+            with contextlib.suppress(psutil.Error):
+                chrome = psutil.Process(pid)
+                if _owns_profile(chrome, self._profile_dir):
+                    _terminate_tree(chrome, grace_s=_SIGNAL_STOP_GRACE_S)
 
     async def hold_for_setup(self) -> None:
         """Stop Chrome and keep it stopped, so setup can use the profile.
@@ -400,12 +443,18 @@ class ChromeBrowserHost:
         while self._mode is not ChromeBrowserMode.STOPPED:
             if self._mode is not ChromeBrowserMode.RUNNING:
                 await self._wait_for_mode_change()
+                # A release starts from the shortest delay, whatever failed before the hold.
+                failures = 0
                 continue
             started = time.monotonic()
             try:
                 process = await self._launch()
+            except _LaunchAbandoned:
+                continue
             except ChromeLaunchError as exc:
-                _logger.error("Chrome browser could not start: %s", exc)
+                # The first line only: Chrome's log tail may name pages.
+                _logger.error("Chrome browser could not start: %s", str(exc).partition("\n")[0])
+                _logger.debug("Chrome browser launch failure: %s", exc)
                 await asyncio.to_thread(self._record_launch_error, str(exc))
                 process = None
             except Exception as exc:
@@ -453,6 +502,9 @@ class ChromeBrowserHost:
 
     async def _launch(self) -> asyncio.subprocess.Process:
         async with self._process_lock:
+            # A hold or stop that came while this waited for the lock wins.
+            if self._mode is not ChromeBrowserMode.RUNNING:
+                raise _LaunchAbandoned
             await asyncio.to_thread(self._stop_leftover)
             port = self.port
             if not await asyncio.to_thread(_port_is_free, port):
@@ -501,6 +553,8 @@ class ChromeBrowserHost:
         deadline = time.monotonic() + self._startup_timeout_s
         async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT_S, trust_env=False) as client:
             while time.monotonic() < deadline:
+                if self._mode is not ChromeBrowserMode.RUNNING:
+                    raise _LaunchAbandoned
                 if process.returncode is not None:
                     raise ChromeLaunchError(
                         f"Chrome exited during startup (code {process.returncode})."

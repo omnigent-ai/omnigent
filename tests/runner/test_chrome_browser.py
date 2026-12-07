@@ -791,6 +791,27 @@ async def test_sessions_on_one_chrome_each_get_their_own_tab_and_picker(tmp_path
     await _finish(second, second_task)
 
 
+async def test_a_new_tab_another_session_claims_first_stays_theirs(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    # Another session's viewer claimed the first new tab before this session recorded it.
+    update_state(state_file, lambda state: state.tabs.update({"session-b": ["created-1"]}))
+    chrome = _FakeChrome(targets=[])
+    created_ids = iter(["created-1", "created-2"])
+    answer = chrome._result
+
+    def result(method: str) -> dict[str, Any]:
+        return (
+            {"targetId": next(created_ids)} if method == "Target.createTarget" else answer(method)
+        )
+
+    chrome._result = result  # type: ignore[method-assign]
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+
+    assert _attached_targets(chrome) == ["created-2"]
+    assert read_state(state_file).tabs == {"session-b": ["created-1"], "session-a": ["created-2"]}
+    await _finish(viewer, task)
+
+
 async def test_a_pop_up_belongs_to_the_session_whose_tab_opened_it(tmp_path: Path) -> None:
     state_file = tmp_path / "state.json"
     update_state(state_file, lambda state: state.tabs.update({"session-b": ["page-2"]}))

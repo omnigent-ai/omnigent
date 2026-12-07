@@ -4992,6 +4992,50 @@ async def test_handle_stop_terminates_process(tmp_path: Path) -> None:
     assert "runner_aaa" not in host._runners
 
 
+@pytest.mark.parametrize(
+    ("other_runner_session", "closed"),
+    [("conv_a", []), ("conv_b", ["conv_a"])],
+    ids=["relaunch-retires-old-runner", "last-runner-stops"],
+)
+async def test_handle_stop_closes_chrome_tabs_only_when_the_session_ends(
+    tmp_path: Path, other_runner_session: str, closed: list[str]
+) -> None:
+    """A relaunch retires the old runner while the new one still uses the session's tabs."""
+
+    class _RecordingChrome:
+        def __init__(self) -> None:
+            self.closed: list[str] = []
+
+        async def close_session_tabs(self, session_id: str) -> None:
+            self.closed.append(session_id)
+
+    host = _make_host_process()
+    chrome = _RecordingChrome()
+    host._chrome_browser = chrome  # type: ignore[assignment]
+    procs = [
+        subprocess.Popen(["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(2)
+    ]
+    try:
+        host._runners["runner_old"] = _RunnerHandle(
+            proc=procs[0], log_path=tmp_path / "old.log", session_id="conv_a"
+        )
+        host._runners["runner_other"] = _RunnerHandle(
+            proc=procs[1], log_path=tmp_path / "other.log", session_id=other_runner_session
+        )
+
+        result = await host._handle_stop(
+            HostStopRunnerFrame(request_id="req_stop", runner_id="runner_old")
+        )
+
+        assert result.status == "stopped"
+        assert chrome.closed == closed
+    finally:
+        for proc in procs:
+            proc.kill()
+            proc.wait()
+
+
 async def test_handle_stop_unknown_runner() -> None:
     """
     Verify that _handle_stop returns status='failed' for an

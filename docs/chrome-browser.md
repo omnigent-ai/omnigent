@@ -45,11 +45,16 @@ default. The host then:
   `<data dir>/chrome-browser/state.json` and reuses it on every launch, so
   sessions keep the same address when Chrome restarts;
 - restarts Chrome with a growing delay if it exits, stops a Chrome an earlier
-  host left running on the profile, and stops Chrome when the host stops.
+  host left running on the profile, and stops Chrome when the host stops,
+  including on `SIGTERM` or `SIGHUP`.
+
+Only one host on a machine owns the profile. A second host using the same data
+folder, such as a local host next to a remote one, reports that the profile is
+in use and runs without its own Chrome.
 
 If something else is listening on the saved port, the host does not move to
-another one: the tab shows which port is taken, and Chrome starts once the
-port is free. To choose a new port, stop the host, remove `"port"` from
+another one: the tab briefly shows which port is taken each time it reconnects,
+and Chrome starts once the port is free. To choose a new port, stop the host, remove `"port"` from
 `state.json` and start it again.
 
 The host looks for `google-chrome`, `chromium` and the usual macOS install
@@ -63,9 +68,11 @@ Each session works in its own tabs of that one Chrome:
 - Pop-ups and links opened in a new tab belong to the session whose tab opened
   them.
 - A tab no session owns, such as one an agent opened directly, goes to the next
-  session whose Chrome browser tab connects.
-- When the server stops a session's runner, that session's tabs are closed.
-  When Chrome restarts, every session gets a fresh tab.
+  session whose Chrome browser tab connects, and that session's user can drive
+  it.
+- When a session ends and its last runner stops, that session's tabs are
+  closed. Relaunching a session keeps its tabs. When Chrome restarts, every
+  session gets a fresh tab.
 
 Agents reach Chrome over its DevTools port directly, so keeping to their
 session's tabs is a convention for them, not something the host enforces.

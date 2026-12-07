@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import socket
 import stat
 import subprocess
 import sys
+import textwrap
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ import pytest
 from omnigent.host.chrome_browser_host import (
     ChromeBrowserHost,
     ChromeBrowserMode,
+    ChromeProfileInUseError,
     chrome_command,
     configure_chrome_browser_host,
 )
@@ -139,18 +142,24 @@ async def test_a_crashed_chrome_restarts_on_the_same_address_and_the_runner_reat
 async def test_a_new_host_keeps_the_port_and_stops_the_chrome_the_last_one_left(
     tmp_path: Path,
 ) -> None:
-    first = _new_host(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    first = _new_host(data_dir)
     await first.start()
     assert await first.wait_until_launched(timeout=15)
     leftover_pid, port = first.pid, first.port
     assert leftover_pid is not None
-    # The host dies without stopping its Chrome.
+    # The host dies without stopping its Chrome, which releases its profile claim.
     supervisor = first._supervisor
     assert supervisor is not None
     supervisor.cancel()
     first._process = None
+    first._profile_lock.release(force=True)
 
-    second = _new_host(tmp_path)
+    # The same folder spelled through a symlink is still recognised as ours.
+    link = tmp_path / "link"
+    link.symlink_to(data_dir)
+    second = _new_host(link)
     try:
         await second.start()
         assert await second.wait_until_launched(timeout=15)
@@ -161,6 +170,123 @@ async def test_a_new_host_keeps_the_port_and_stops_the_chrome_the_last_one_left(
         )
     finally:
         await second.stop()
+
+
+async def test_a_second_host_on_the_machine_leaves_the_first_hosts_chrome_alone(
+    host: ChromeBrowserHost, tmp_path: Path
+) -> None:
+    await host.start()
+    assert await host.wait_until_launched(timeout=15)
+    pid = host.pid
+    config = tmp_path / "config.yaml"
+    config.write_text("host:\n  chrome_browser: host\n")
+    environ: dict[str, str] = {}
+
+    with pytest.raises(ChromeProfileInUseError, match="Another Omnigent host"):
+        configure_chrome_browser_host(
+            tmp_path, config_path=config, requested=False, environ=environ
+        )
+
+    assert environ == {}
+    assert host.pid == pid
+    assert await _answers(host.cdp_url)
+    await host.stop()
+    # Once the first host stops, the profile is free for another.
+    assert configure_chrome_browser_host(
+        tmp_path, config_path=config, requested=False, environ=environ
+    )
+
+
+async def test_a_live_process_that_is_not_our_chrome_is_never_stopped(
+    host: ChromeBrowserHost,
+) -> None:
+    host.prepare()
+    bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        # A reused pid in both of the places a leftover Chrome is looked up.
+        (host.profile_dir.parent / "chrome.pid").write_text(str(bystander.pid))
+        os.symlink(f"{socket.gethostname()}-{bystander.pid}", host.profile_dir / "SingletonLock")
+
+        await host.start()
+        assert await host.wait_until_launched(timeout=15)
+
+        assert bystander.poll() is None
+    finally:
+        bystander.kill()
+        bystander.wait()
+
+
+async def test_a_hold_during_startup_stops_the_launch_without_waiting_it_out(
+    tmp_path: Path,
+) -> None:
+    def never_answers(_binary: str, **_kwargs: Any) -> Sequence[str]:
+        return [sys.executable, "-c", "import time; time.sleep(60)"]
+
+    chrome_host = ChromeBrowserHost(
+        tmp_path, binary="chrome", command_builder=never_answers, startup_timeout_s=30
+    )
+    try:
+        await chrome_host.start()
+        pid_file = tmp_path / "chrome-browser" / "chrome.pid"
+        await poll_until_async(pid_file.exists)
+        starting = psutil.Process(int(pid_file.read_text()))
+
+        await asyncio.wait_for(chrome_host.hold_for_setup(), timeout=5)
+
+        assert chrome_host.mode is ChromeBrowserMode.HELD_FOR_SETUP
+        assert not starting.is_running() or starting.status() == psutil.STATUS_ZOMBIE
+        assert read_state(chrome_host.state_file).launch_error is None
+    finally:
+        await chrome_host.stop()
+
+
+_SIGNALLED_HOST = """
+import asyncio, sys, time
+from pathlib import Path
+from omnigent.host import crash_reporting
+from omnigent.host.chrome_browser_host import ChromeBrowserHost, chrome_command
+
+def command(_binary, **kwargs):
+    return [sys.executable, sys.argv[2], *chrome_command("chrome", **kwargs)[1:]]
+
+async def main():
+    host = ChromeBrowserHost(Path(sys.argv[1]), binary="chrome", command_builder=command)
+    await host.start()
+    assert await host.wait_until_launched(timeout=15)
+    crash_reporting.set_signal_exit_callback(host.stop_for_signal_exit)
+    crash_reporting.install_host_signal_handlers()
+    print(host.pid, flush=True)
+    while True:
+        await asyncio.sleep(0.05)
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_a_stop_signal_to_the_host_stops_its_chrome(tmp_path: Path, signum: int) -> None:
+    proc = subprocess.Popen(
+        [sys.executable, "-c", textwrap.dedent(_SIGNALLED_HOST), str(tmp_path), str(_FAKE_CHROME)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    chrome_pid = None
+    try:
+        assert proc.stdout is not None
+        chrome_pid = int(proc.stdout.readline())
+        chrome = psutil.Process(chrome_pid)
+
+        proc.send_signal(signum)
+        proc.wait(timeout=15)
+
+        assert proc.returncode == -signum
+        assert not chrome.is_running() or chrome.status() == psutil.STATUS_ZOMBIE
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        if chrome_pid is not None:
+            with contextlib.suppress(psutil.Error):
+                psutil.Process(chrome_pid).kill()
 
 
 async def test_a_stale_profile_lock_is_cleared_before_launch(
