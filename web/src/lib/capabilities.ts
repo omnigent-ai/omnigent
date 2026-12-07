@@ -16,7 +16,11 @@
  */
 
 import { hostFetch } from "./host";
-import { effectiveQuickPickEnabled, readUiFeatureOverrides } from "./uiFeatureOverrides";
+import {
+  effectiveQuickPickEnabled,
+  followedUiFeatureOverride,
+  readUiFeatureOverrides,
+} from "./uiFeatureOverrides";
 
 /**
  * Server session-sharing policy (mirrors the backend ``SharingMode``):
@@ -85,8 +89,11 @@ export type FeatureKey =
   | "floating_panes"
   | "spaces"
   | "pull_requests_v2"
+  | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
-  | "factory";
+  | "factory"
+  | "terminal_theme_colors"
+  | "terminal_file_upload";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -421,11 +428,18 @@ export interface ServerInfo {
   space_templates?: boolean;
   /** Share modes and template links (`/v1/spaces/templates/<id>`); absent on older servers. */
   space_template_links?: boolean;
+  /** `sample_data` on template use; absent on older servers, which always copy the sample records. */
+  space_template_sample_data?: boolean;
   /**
    * The server lists the spaces shared with the caller; when false, Shared with you holds the
    * ones they opened. Absent on older servers, which list them.
    */
   space_shared_listing?: boolean;
+  /**
+   * The server keeps an unsent build as a draft (`draft` on a space). Absent on older servers,
+   * where leaving New session removes the space it made.
+   */
+  space_drafts?: boolean;
   /** Spaces can be shared with the caller at all (Shared with you); absent on older servers. */
   space_shared_list?: boolean;
   /**
@@ -684,7 +698,7 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
   if (info.features && Object.hasOwn(info.features, feature)) {
     const overrides = readUiFeatureOverrides();
     if (feature === "quick_pick_palette" || effectiveQuickPickEnabled(info, overrides)) {
-      const override = overrides[feature];
+      const override = overrides[feature] ?? followedUiFeatureOverride(info, feature, overrides);
       if (override !== undefined) return override;
     }
   }
@@ -883,7 +897,9 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           space_copy: data.space_copy === true,
           space_templates: data.space_templates === true,
           space_template_links: data.space_template_links === true,
+          space_template_sample_data: data.space_template_sample_data === true,
           space_shared_listing: data.space_shared_listing !== false,
+          space_drafts: data.space_drafts === true,
           space_shared_list: data.space_shared_list === true,
           session_title_instructions: data.session_title_instructions === true,
           admin_view: data.admin_view === true,

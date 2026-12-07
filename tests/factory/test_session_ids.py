@@ -12,10 +12,12 @@ from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS
 from omnigent.factory.ticket_store import (
+    NOTIFICATION_DIGEST_PENDING,
     EventActor,
     SqlAlchemyProjectTicketStore,
     TicketChange,
     TicketStoreError,
+    notification_singleton_recipient,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.factory.test_project_settings import _stages
@@ -24,15 +26,32 @@ OWNER = "owner@example.com"
 
 
 class DecimalSessionIds:
-    """Session ids that are decimal numbers, stored as their 16 bytes."""
+    """Decimal session ids with public padding or a prefix, stored as 16 bytes."""
+
+    def __init__(
+        self,
+        public_width: int = 0,
+        public_prefix: str = "",
+        public_aliases: dict[int, str] | None = None,
+    ) -> None:
+        self.public_width = public_width
+        self.public_prefix = public_prefix
+        self.public_aliases = public_aliases or {}
 
     def to_stored(self, session_id: str | None) -> str | None:
+        for number, alias in self.public_aliases.items():
+            if session_id == alias:
+                return f"{number:032x}"
+        session_id = session_id.removeprefix(self.public_prefix) if session_id else None
         if not session_id or not session_id.isdigit() or int(session_id) >= 1 << 128:
             return None
         return f"{int(session_id):032x}"
 
     def to_public(self, stored: str) -> str:
-        return str(int(stored, 16))
+        number = int(stored, 16)
+        return self.public_aliases.get(
+            number, self.public_prefix + str(number).zfill(self.public_width)
+        )
 
 
 DECIMAL = DecimalSessionIds()
@@ -48,7 +67,9 @@ def _project(db_uri: str, *, enabled: bool = True) -> str:
     return project_id
 
 
-def test_a_deployments_session_ids_round_trip_through_every_factory_store(db_uri: str) -> None:
+def test_a_deployments_session_ids_round_trip_through_every_factory_store(
+    db_uri: str,
+) -> None:
     project_id = _project(db_uri)
     tickets = SqlAlchemyProjectTicketStore(db_uri, session_ids=DECIMAL)
     settings = SqlAlchemyFactorySettingsStore(db_uri, session_ids=DECIMAL)
@@ -59,8 +80,36 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(db_uri
     )
     [created] = tickets.list_events(project_id, ticket.id).items
     assert created.actor.session_id == "42"
+    updated = tickets.update_ticket(project_id, ticket.id, actor=agent, title="Renamed")
+    assert updated is not None and updated.title == "Renamed"
+    assert tickets.latest_event(project_id, ticket.id, "updated").actor.session_id == "42"
     appended = tickets.append_event(project_id, ticket.id, kind="comment", payload={}, actor=agent)
     assert appended is not None and appended.actor.session_id == "42"
+    [filtered] = tickets.list_events_of_kind(project_id, ticket.id, "comment").items
+    assert filtered.id == appended.id and filtered.actor.session_id == "42"
+
+    # Compact metadata uses the deployment codec, then keeps its public id opaque.
+    candidate = tickets.append_event(
+        project_id,
+        ticket.id,
+        kind="created",
+        payload={"title": "Compact"},
+        actor=agent,
+        notification_state=NOTIFICATION_DIGEST_PENDING,
+    )
+    assert candidate is not None
+    reserved = tickets.reserve_notification_singleton(candidate, session_id="00012")
+    assert reserved is not None
+    assert notification_singleton_recipient(reserved) == "12"
+    replay = tickets.reserve_notification_singleton(candidate, session_id="17")
+    assert replay == reserved
+    [loaded] = [
+        event
+        for event in tickets.list_events(project_id, ticket.id).items
+        if event.id == candidate.id
+    ]
+    assert notification_singleton_recipient(loaded) == "12"
+    assert loaded.actor == agent and loaded.created_at == candidate.created_at
 
     # Links page in stored order with decimal cursors, and unlink by decimal id.
     for session_id in ("17", "3", "123456789012345678901234567890"):
@@ -135,6 +184,9 @@ def test_a_session_id_the_codec_cant_store_is_refused_not_dropped(db_uri: str) -
     a_uuid = "a" * 32
     with pytest.raises(TicketStoreError):
         tickets.link_session(project_id, ticket.id, a_uuid)
+    [created] = tickets.list_events(project_id, ticket.id).items
+    with pytest.raises(TicketStoreError):
+        tickets.reserve_notification_singleton(created, session_id=a_uuid)
     with pytest.raises(TicketStoreError):
         tickets.append_event(
             project_id, ticket.id, kind="comment", payload={}, actor=EventActor(session_id=a_uuid)

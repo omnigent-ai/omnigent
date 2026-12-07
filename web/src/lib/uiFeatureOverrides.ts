@@ -65,7 +65,37 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     label: "Import review",
     description: "Open the import review automatically when a new host connects.",
   },
+  {
+    feature: "workspace_sidebar_v2",
+    label: "Workspace sidebar v2",
+    description:
+      "Show the workspace sidebar as tabs, with the session's panes floating as cards. Pane corners turns the floating off.",
+  },
+  {
+    feature: "pull_requests_v2",
+    label: "Pull Requests v2",
+    description: "Open pull requests on the new page and list, in the workspace sidebar's tabs.",
+  },
+  {
+    feature: "terminal_theme_colors",
+    label: "Terminal theme colors",
+    description: "Color terminal panes from the active theme, including custom themes.",
+  },
+  {
+    feature: "terminal_file_upload",
+    label: "Files in terminals",
+    description: "Take files pasted or dropped on a terminal instead of losing them.",
+  },
 ];
+
+/**
+ * Features that take another's override, as they follow it on the server: `floating_panes`
+ * comes with Workspace sidebar v2, and `pull_request_open_in_omnigent` with Pull Requests v2. Each mirrors a server `follows`; a server test checks.
+ */
+export const UI_FEATURE_FOLLOWS: Readonly<Partial<Record<FeatureKey, FeatureKey>>> = {
+  floating_panes: "workspace_sidebar_v2",
+  pull_request_open_in_omnigent: "pull_requests_v2",
+};
 
 export type UiFeatureOverrides = Readonly<Partial<Record<FeatureKey, boolean>>>;
 const OVERRIDABLE = new Set<string>(OVERRIDABLE_UI_FEATURES.map(({ feature }) => feature));
@@ -173,6 +203,25 @@ export function activeUiFeatureOverrides(info: ServerInfo | "loading") {
       ? [{ ...entry, value }]
       : [];
   });
+}
+
+/**
+ * The override `feature` takes from the one it follows, if any. The server's resolved values
+ * differing shows it set `feature` explicitly, so the server's value stands then. An explicit
+ * value equal to the leader's looks the same as following it, so the override drives it too.
+ */
+export function followedUiFeatureOverride(
+  info: ServerInfo,
+  feature: FeatureKey,
+  overrides: UiFeatureOverrides,
+): boolean | undefined {
+  const leader = UI_FEATURE_FOLLOWS[feature];
+  if (leader === undefined || !info.features) return undefined;
+  if (!Object.hasOwn(info.features, feature) || !Object.hasOwn(info.features, leader)) {
+    return undefined;
+  }
+  if (info.features[feature] !== info.features[leader]) return undefined;
+  return overrides[leader];
 }
 
 export function resetUiFeatureOverridesForTests(): void {

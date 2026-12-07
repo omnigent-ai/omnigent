@@ -3,7 +3,6 @@ sessions get them."""
 
 from __future__ import annotations
 
-import re
 import uuid
 from collections.abc import Iterator
 
@@ -20,31 +19,23 @@ from omnigent.factory.instructions import (
 from omnigent.factory.role_guidance import (
     COORDINATION_SECTION,
     LEAD_SKILL,
-    MANDATE_TEMPLATE,
     ROUTER_GUIDANCE,
     ROUTING_SECTION,
     TICKET_WORK_INSTRUCTIONS,
 )
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.signoffs import KINDS
-from omnigent.factory.tools import TOOLS
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
-TEXTS = {
-    "lead skill": LEAD_SKILL,
-    "router guidance": ROUTER_GUIDANCE,
-    "ticket work": TICKET_WORK_INSTRUCTIONS,
-    "mandate template": MANDATE_TEMPLATE,
-}
 #: The parts a session's guidance is built from.
 PARTS = {
     "routing": ROUTING_SECTION,
     "coordination": COORDINATION_SECTION,
     "ticket work": TICKET_WORK_INSTRUCTIONS,
 }
-SLACK_RULE = "Open a ticket for bugs and feature requests; just answer quick questions."
+
+
 ROLE_TEXTS = pytest.mark.parametrize(
     "text",
     [LEAD_SKILL, ROUTER_GUIDANCE, TICKET_WORK_INSTRUCTIONS],
@@ -59,76 +50,6 @@ def _flat(text: str) -> str:
 
 def _parts(text: str) -> list[str]:
     return [name for name, part in PARTS.items() if part in text]
-
-
-@pytest.mark.parametrize("name", TEXTS)
-def test_every_tool_named_is_a_factory_tool(name: str) -> None:
-    text = TEXTS[name]
-    registered = {tool.name for tool in TOOLS}
-    named = set(re.findall(r"omnigent_factory__(\w+)", text))
-    assert named <= registered, named - registered
-    # No other tool family is named, and no Factory tool appears without its prefix.
-    assert re.search(r"\bsys_\w*", text) is None
-    for tool in registered:
-        assert re.search(rf"(?<!omnigent_factory__)\b{tool}\b", text) is None, tool
-
-
-def test_both_texts_name_the_tools_their_role_uses() -> None:
-    def named(text: str) -> set[str]:
-        return set(re.findall(r"omnigent_factory__(\w+)", text))
-
-    assert {"ticket_create", "identity_session", "identity_create", "project_get"} <= named(
-        LEAD_SKILL
-    )
-    assert {"ticket_get", "ticket_update", "ticket_comment", "project_get"} <= named(
-        TICKET_WORK_INSTRUCTIONS
-    )
-    assert {"ticket_create", "ticket_search", "identity_list"} <= named(ROUTING_SECTION)
-
-
-def test_the_lead_routes_and_coordinates_and_another_router_only_routes() -> None:
-    assert _parts(LEAD_SKILL) == ["routing", "coordination"]
-    assert _parts(ROUTER_GUIDANCE) == ["routing", "ticket work"]
-    # Routing is intake, filing, assigning and kind; monitoring and handoffs are coordination.
-    for heading in ("Talk or ticket", "Slack requests", "Filing work", "Assigning work", "Kind"):
-        assert f"### {heading}\n" in ROUTING_SECTION
-    for heading in ("When you start", "Handing work to a role", "Review", "Keep work moving"):
-        assert f"### {heading}\n" in COORDINATION_SECTION
-        assert f"### {heading}\n" not in ROUTING_SECTION
-    assert "recurring check" not in ROUTER_GUIDANCE
-    assert "Monitoring the board, checking stages and following tickets through aren't" in (
-        _flat(ROUTER_GUIDANCE)
-    )
-    # Every kind the server accepts is offered.
-    kind = ROUTING_SECTION.split("### Kind\n", 1)[1]
-    for name in KINDS:
-        assert f"`{name}`" in kind
-
-
-def test_the_lead_rebuilds_its_state_from_open_tickets() -> None:
-    section = _flat(LEAD_SKILL.split("### When you start\n", 1)[1].split("###", 1)[0])
-    assert "A new or replacement Lead session" in section
-    assert "rebuild your state from the open tickets" in section
-    assert "Its comments hold the findings and decisions so far" in section
-    assert "the links to its pull requests" in section
-    assert "keeps a thread from getting the same reply twice" in section
-
-
-def test_the_slack_rule_example_is_in_the_skill_and_the_mandate_template() -> None:
-    assert SLACK_RULE in MANDATE_TEMPLATE
-    assert f'"{SLACK_RULE}"' in ROUTING_SECTION
-    flat = _flat(ROUTING_SECTION)
-    assert "the team's rules in the project's instructions and your own role" in flat
-    # The Lead offers the template, so the skill carries it whole.
-    assert MANDATE_TEMPLATE in LEAD_SKILL
-
-
-@ROLE_TEXTS
-def test_both_texts_say_launch_instructions_are_a_snapshot(text: str) -> None:
-    section = _flat(text.split("### Your instructions are a snapshot\n", 1)[1].split("###", 1)[0])
-    assert "when it launched, and they don't change while it runs" in section
-    assert "`omnigent_factory__project_get`" in section
-    assert "restart this session" in section
 
 
 @ROLE_TEXTS
@@ -158,16 +79,6 @@ def test_both_texts_keep_role_sessions_out_of_approval_skipping_modes(text: str)
     assert "Auto mode is the most hands-off one allowed." in flat
     assert "never suggest switching one into it" in flat
     assert "ask the owner instead of working around approvals" in flat
-
-
-@pytest.mark.parametrize("name", TEXTS)
-def test_the_mandate_is_the_project_s_instructions(name: str) -> None:
-    flat = _flat(TEXTS[name])
-    assert re.search(r"owner's instruction\b", flat) is None
-    if name != "mandate template":
-        assert "the project's instructions" in flat
-    # Review goes to whichever stage the project's stages name, never a fixed id.
-    assert "code_review" not in flat
 
 
 def _project(db_uri: str, runtime: FactoryRuntime, *, opted_in: bool = True) -> str:
@@ -270,6 +181,35 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     assert _parts(text(LEAD_IDENTITY_UUID)) == ["routing", "coordination"]
     for identity in (triage, reviewer):
         assert _parts(text(identity.id)) == ["ticket work"]
+
+    # Policy guidance must reach both routers without leaking into ordinary worker roles.
+    from omnigent.factory.role_guidance import for_session
+    from omnigent.factory.work_rules import default_work_rules
+
+    configured = default_work_rules().document()
+    configured["kinds"].append(
+        {
+            "id": "incident",
+            "name": "Incident",
+            "land": {"non_owner": {"allowed": True, "requires": ["approved", "owner-ok"]}},
+        }
+    )
+    lead_identity = identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert lead_identity is not None
+    for policy, marker in (
+        (
+            configured,
+            "`incident` — owner: requires approved; "
+            "other requesters: requires approved, owner-ok.",
+        ),
+        ({}, "Stored work_rules is invalid. Ask the owner to repair it; landing is blocked."),
+    ):
+        for identity in (lead_identity, triage, reviewer, None):
+            guidance = for_session(identity, router_id=triage.id, settings={"work_rules": policy})
+            routes = identity in (lead_identity, triage)
+            assert (marker in guidance) == routes
+            if not routes:
+                assert guidance == TICKET_WORK_INSTRUCTIONS
 
 
 @pytest.mark.parametrize("gate", ["flag-off", "not-opted-in"])

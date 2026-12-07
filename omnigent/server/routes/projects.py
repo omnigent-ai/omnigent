@@ -15,6 +15,7 @@ projects share that scope.
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from typing import Any
 
@@ -37,6 +38,7 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, apply_project_order
 
+_logger = logging.getLogger(__name__)
 _DEFAULT_PROJECT_PAGE = 50
 _MAX_PROJECT_PAGE = 200
 
@@ -282,32 +284,59 @@ def create_projects_router(
         """Delete one of the caller's projects.
 
         Member sessions are not deleted; they are left for the caller to
-        unfile (clearing their ``project_id``).
+        unfile (clearing their ``project_id``). Factory tickets must first be
+        explicitly removed through POST ``/projects/{project_id}/tickets:delete-all``
+        until its ``remaining`` count is zero; this DELETE never removes tickets.
 
         :param request: The incoming request, used to identify the user.
         :param project_id: The project to delete.
         :returns: ``{"id": ..., "object": "project.deleted", "deleted": True}``.
         :raises OmnigentError: 401 if unauthenticated, 404 if not found / not
-            owned by the caller.
+            owned by the caller; 409 if tickets remain or another bounded
+            share-cleanup batch requires retrying DELETE.
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
-        # Factory data goes first, so a failed cleanup can be retried with the project.
-        factory = getattr(request.app.state, "factory", None)
-        if factory is not None:
-            project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
-            if project is not None and not await asyncio.to_thread(
-                factory.delete_project_data, project
-            ):
-                raise OmnigentError(
-                    "This project's board is still being removed; try deleting it again",
-                    code=ErrorCode.CONFLICT,
+        with project_store.project_deletion_scope():
+            factory = getattr(request.app.state, "factory", None)
+            project = None
+            cleanup_users = None
+            if factory is not None:
+                project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+                if factory.tables_ready() and project is not None and "factory" in project.config:
+                    remaining = await asyncio.to_thread(
+                        factory.tickets.count_project_tickets, project.id, limit=1
+                    )
+                    if remaining:
+                        raise OmnigentError(
+                            "Delete this project's tickets first",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
+                    if not await asyncio.to_thread(factory.prepare_project_deletion, project):
+                        raise OmnigentError(
+                            "Project cleanup is incomplete; retry deletion",
+                            code=ErrorCode.CONFLICT,
+                        )
+            deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
+            if not deleted:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            if factory is not None and project is not None:
+                # The project is committed; collect cleanup failures without leaking their content.
+                (cleanup,) = await asyncio.gather(
+                    asyncio.to_thread(
+                        factory.delete_project_data, project, user_ids=cleanup_users
+                    ),
+                    return_exceptions=True,
                 )
-        deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
-        if not deleted:
-            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        # Drop the folder from the owner's other connected clients live.
-        announce_projects_changed(user_id)
-        return {"id": project_id, "object": "project.deleted", "deleted": True}
+                if isinstance(cleanup, Exception):
+                    _logger.warning(
+                        "Post-delete Factory cleanup failed for project %s (%s)",
+                        project_id,
+                        type(cleanup).__name__,
+                    )
+            # Drop the folder from the owner's other connected clients live.
+            announce_projects_changed(user_id)
+            return {"id": project_id, "object": "project.deleted", "deleted": True}
 
     return router

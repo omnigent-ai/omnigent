@@ -2,7 +2,7 @@
 
 With Factory present but the flag off, the init carries empty text, which clears what
 the runner kept: no Factory store is read and native launches are what they are on a
-server without any provider. A server without Factory registers nothing.
+server without any provider. A server without Factory registers no Factory provider.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_instructions
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -135,11 +136,13 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
             body = await _init_body(conversation, monkeypatch)
     assert not session_instructions.has_session_instructions_providers()
 
+    # Every server registers the fork provider, which skips this non-fork session.
+    assert sum(isinstance(p, ForkEnvironmentInstructionsProvider) for p in registered) == 1
+    factory_providers = [p for p in registered if isinstance(p, FactoryInstructionsProvider)]
     if server == "no-factory":
-        assert app.state.factory is None and registered == []
+        assert app.state.factory is None and factory_providers == []
     else:
-        [provider] = registered
-        assert isinstance(provider, FactoryInstructionsProvider)
+        [provider] = factory_providers
         assert provider._runtime is app.state.factory
     envelope = json.loads(body)[SESSION_INIT_PAYLOAD_KEY]
     text = envelope.pop("session_instructions", None)
@@ -153,7 +156,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
         )
     )
     enabled = server in {"factory", "allowlisted-owner"}
-    assert text == (expected if enabled else None if server == "no-factory" else "")
+    assert text == (expected if enabled else "")
     if server == "flag-off":
         # No Factory or project table is read, and no Factory store is even opened.
         tables = (*FACTORY_TABLES, "beta_factory", "projects")
@@ -162,8 +165,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
 
     # The runner keeps the text from each init. A Factory session's earlier text is
     # replaced, or cleared with the flag off, so that launch matches a provider-less one.
-    if server != "no-factory":
-        runner_instructions.remember_session_instructions(conversation.id, "Earlier text.")
+    runner_instructions.remember_session_instructions(conversation.id, "Earlier text.")
     parsed = parse_runner_session_init_envelope(json.loads(body))
     assert parsed is not None
     runner_instructions.remember_session_instructions(conversation.id, parsed.session_instructions)

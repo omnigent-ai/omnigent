@@ -547,11 +547,13 @@ async def test_handle_model_options_serves_the_claude_catalog(
             "system.ai.claude-sonnet-5[1m]",
         ),
     )
-    monkeypatch.setattr(
-        claude_native,
-        "resolve_native_claude_config",
-        lambda *, spec, refresh_models=True: config,
-    )
+    discovery_max_ages: list[float] = []
+
+    def _resolve(*, spec: object, refresh_models: bool = True) -> object:
+        discovery_max_ages.append(claude_native._live_discovery_max_age_s.get())
+        return config
+
+    monkeypatch.setattr(claude_native, "resolve_native_claude_config", _resolve)
     probe_calls: list[int] = []
 
     async def _fake_probe(_config: object) -> claude_native.ClaudeModelProbe:
@@ -577,6 +579,9 @@ async def test_handle_model_options_serves_the_claude_catalog(
     second = await host._handle_model_options(
         HostModelOptionsFrame(request_id="req_2", harness="claude-native"),
     )
+    # The picker accepts a recent live model discovery; nothing outside it does.
+    assert discovery_max_ages == [claude_native.PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S] * 2
+    assert claude_native._live_discovery_max_age_s.get() == 0.0
 
     assert first == HostModelOptionsResultFrame(
         request_id="req_1",
@@ -4227,6 +4232,8 @@ async def test_run_prewarms_zygote_during_capability_discovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Runner prewarming and connection setup overlap the pending startup probe."""
+    from tests.budgets import budget
+
     host = _make_host_process()
     host._zygote = _FakeZygote(fail_at="none", running=True)  # type: ignore[assignment]
     host._zygote_disabled = False
@@ -4251,11 +4258,13 @@ async def test_run_prewarms_zygote_during_capability_discovery(
     monkeypatch.setattr(host, "_reap_orphans_once", lambda _child_pids=None: 0)
     run_task = asyncio.create_task(host.run())
     try:
+        # Discovery and connection stay pending, so the events prove overlap.
+        # This hang guard allows for executor scheduling on a busy runner.
         await asyncio.wait_for(
             asyncio.gather(
                 discovery_started.wait(), connection_started.wait(), prewarm_started.wait()
             ),
-            timeout=1.0,
+            timeout=budget(10.0),
         )
         assert host._capability_init_task is not None
         assert not host._capability_init_task.done()

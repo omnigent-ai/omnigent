@@ -9,6 +9,24 @@ const id = (max: number) => ({ type: "string", minLength: 1, maxLength: max });
 const text = (max: number) => ({ type: "string", maxLength: max });
 const time = { type: "string", minLength: 10, maxLength: 40 };
 
+/**
+ * The server's byte limits. Each value mirrors a server constant: spaceServiceLimits.json holds
+ * the same numbers, a Python test checks that file against the server, and the guide contract
+ * test checks the guides' numbers against these values.
+ */
+export const SPACE_SERVICE_LIMITS = {
+  /** A single record's serialized size; the store refuses a larger value. */
+  documentBytes: 32 * 1024,
+  /** A guarded write's derived state (the rule guard); the write is refused above it. */
+  guardBytes: 30 * 1024,
+} as const;
+
+/**
+ * The per-record budget the guides give the session for records under rules, leaving guard
+ * headroom for operation metadata. Nothing enforces it on the page; the session keeps to it.
+ */
+export const SPACE_RECORD_BUDGET_BYTES = 26 * 1024;
+
 // What the session designed: the structure it chose and why, and the revisions it moved between.
 export const SPACE_LAYOUT_SCHEMA = {
   type: "object",
@@ -515,7 +533,8 @@ export const SPACE_INTERACTION_HELPERS = `
         });
         if (!match) continue;
         unresolved.delete(key); unresolvedTargets.delete(key); unresolvedRequests.delete(key);
-        errs.set(key, { message: recoveredMessage });
+        // The earlier request finished: a status note, not an error.
+        errs.set(key, { message: recoveredMessage, neutral: true });
         changed = true;
       }
       return changed;
@@ -564,6 +583,20 @@ export const SPACE_INTERACTION_HELPERS = `
       return null;
     }
 
+    // The newest action of these kinds in the space's ledger, including ones this page did not send
+    // (after a reload), so a failure stays visible. belongs(action) keeps other targets' actions out.
+    function latestAction(names, belongs) {
+      if (hideProgress()) return null;
+      let found = null, foundAt = -Infinity;
+      for (const a of actions.values()) {
+        if (!names.includes(a.action) || (belongs && !belongs(a))) continue;
+        const at = Date.parse(a.requestedAt || a.requested_at || "");
+        const time = isFinite(at) ? at : -Infinity;
+        if (!found || time >= foundAt) { found = a; foundAt = time; }
+      }
+      return found;
+    }
+
     async function act(key, name, params, idem, onAccepted, retrying, originalBinding) {
       const preStart = isProtected(key);
       const keyProtected = isKeyProtected(key, name);
@@ -591,7 +624,8 @@ export const SPACE_INTERACTION_HELPERS = `
       let receipt;
       try {
         receipt = await client.agent.request(name, params, idem ? { idempotencyKey: idem } : undefined);
-        actions.set(receipt.actionId, { id: receipt.actionId, status: "pending", action: name, params, summary: null, sessionIds: [] });
+        // Stamped with the send time, so this request sorts after any older outcome until the watch replaces it.
+        actions.set(receipt.actionId, { id: receipt.actionId, status: "pending", action: name, params, summary: null, sessionIds: [], requestedAt: new Date().toISOString() });
         track(receipt.actionId);
         if (pending) pending.delete(key);
         if (preStart) { unresolvedTargets.delete(key); unresolvedRequests.delete(key); }
@@ -617,7 +651,7 @@ export const SPACE_INTERACTION_HELPERS = `
       if (onAccepted && (!preStart || samePreStartBinding(key, binding, theClimb()))) await onAccepted();
       return receipt;
     }
-    return { act, track, watchTracked, mergeActions, openAction, lastTracked, reconcileUnresolved };
+    return { act, track, watchTracked, mergeActions, openAction, lastTracked, latestAction, reconcileUnresolved };
   }
   function confirmInline(h, clearConfirmation, scheduleRender, prompt, yesLabel, onYes, disabled) {
     return h("span", { class: "confirm" }, prompt,
@@ -721,7 +755,7 @@ export const SPACE_TASK_HELPERS = `
       const hasAsk = typeof v.ask === "string" && !!v.ask.trim();
       return h("div", Object.assign({ class: "needs-item" + (flashing ? " flash" : ""), id: "needs-" + t.id }, refAttrs(t, v.title)),
         h("div", { class: "row" }, badge(TASK[v.status][0], "warn"), h("span", { class: "t" }, v.title)),
-        hasAsk ? md(v.ask) : v.status === "blocked" && v.detail ? md(v.detail) : null,
+        hasAsk ? md(v.ask) : v.status === "blocked" && v.detail ? md(v.detail) : h("p", { class: "sub small-text" }, typeof v.session_id === "string" && v.session_id ? "Open its session to see what it needs." : "No question was recorded for this task."),
         v.detail && (hasAsk || v.status !== "blocked") ? h("details", {}, h("summary", {}, "Details"), md(v.detail, "small-text")) : null,
         h("div", { class: "row", style: "margin-top:6px" }, answerControls(t)),
         errLine("answer:" + t.id));
@@ -900,7 +934,7 @@ export function checkingForStallsGuide(options: StallCheckGuideOptions): string[
     "",
     "A copied " +
       work +
-      "'s source timer is not this session's: clear its ID without cancelling it. Only the owning space session may run, cancel, or restart its hourly stall check with sys_timer_set. Its timers are saved on the server and wake it after its runner stops; a child session's timer is kept only in that runner, so the " +
+      "'s source timer is not this session's: omit its ID without cancelling it. Only the owning space session may run, cancel, or restart its hourly stall check with sys_timer_set. Its timers are saved on the server and wake it after its runner stops; a child session's timer is kept only in that runner, so the " +
       coordinator +
       " session must not own it.",
     "",
@@ -927,7 +961,7 @@ export function checkingForStallsGuide(options: StallCheckGuideOptions): string[
       work +
       " " +
       options.stopCondition +
-      ", including when a firing finds it so, cancel the timer and clear `stall_timer_id`.",
+      ", including when a firing finds it so, cancel the timer and omit `stall_timer_id`.",
     "",
   ];
 }

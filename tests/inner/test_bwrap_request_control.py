@@ -44,6 +44,12 @@ _LAUNCHER_FD = 42
 _Result = TypeVar("_Result")
 
 
+@pytest.fixture(autouse=True)
+def _private_os(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep OS patches local so other threads' closes and waits run normally.
+    monkeypatch.setattr(request_control, "os", SimpleNamespace(**vars(os)))
+
+
 def _start_worker(
     action: Callable[[], _Result], *, daemon: bool | None = None
 ) -> tuple[threading.Thread, Future[_Result]]:

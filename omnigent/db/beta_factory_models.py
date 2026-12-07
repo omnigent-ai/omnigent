@@ -1,7 +1,7 @@
 """SQLAlchemy models for the ``beta_factory_*`` tables.
 
 Beta Factory features keep versioned payloads in three generic tables: documents,
-day-bucketed event streams, and a leased work queue. The tables have no foreign
+day-bucketed event streams, and the beta workers' leases. The tables have no foreign
 keys. Core owns their shape, as it owns the migration, and ``omnigent.db``
 registers them on the shared metadata; only ``omnigent.factory.beta`` reads or
 writes them. Beta data may be lost or reset, and a breaking change makes a new
@@ -18,7 +18,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.db_models import OmnigentBase, Uuid16, current_workspace_id, sqlite_value_checks
-from omnigent.db.envelope import EnvelopedJSON
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopedJSON
 
 # Byte caps for each column, envelope framing included.
 BETA_FACTORY_DOC_KEY_MAX_BYTES = 128
@@ -55,7 +55,8 @@ class SqlBetaFactoryDoc(OmnigentBase):
         BoundedBinary(BETA_FACTORY_DOC_KEY_MAX_BYTES), primary_key=True
     )
     payload: Mapped[dict[str, Any]] = mapped_column(
-        EnvelopedJSON(BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES), nullable=False
+        EnvelopedJSON(BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     # Unix epoch seconds.
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -116,7 +117,8 @@ class SqlBetaFactoryEvent(OmnigentBase):
     day: Mapped[int] = mapped_column(Integer, primary_key=True)
     id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     payload: Mapped[dict[str, Any]] = mapped_column(
-        EnvelopedJSON(BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES), nullable=False
+        EnvelopedJSON(BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -153,15 +155,15 @@ class SqlBetaFactoryQueue(OmnigentBase):
     """
     SQLAlchemy model for the ``beta_factory_queue`` table.
 
-    Leased background work, such as outgoing relay messages or compaction. A
-    worker claims due rows, sets ``lease_until``, and deletes each row when done.
+    The beta workers' leases and saved progress. A worker takes or renews its
+    lease under code 0, and deletes the row when its pass is complete.
 
-    :param queue: Queue code from the beta kind registry.
-    :param project_id: The project the work is for.
-    :param due_at: Unix epoch seconds after which the work may run.
+    :param queue: The reserved worker-lease code, 0.
+    :param project_id: The reserved workspace scope.
+    :param due_at: Unix epoch seconds when the lease expires.
     :param lease_until: Unix epoch seconds until which a worker holds the row, or NULL.
-    :param attempts: Times a worker has claimed the row.
-    :param payload: The work item as one storage envelope.
+    :param attempts: Unused for worker leases; kept at 0.
+    :param payload: The lease holder and saved progress in a default-domain envelope.
     """
 
     __tablename__ = "beta_factory_queue"
@@ -177,7 +179,8 @@ class SqlBetaFactoryQueue(OmnigentBase):
     lease_until: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     attempts: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     payload: Mapped[dict[str, Any]] = mapped_column(
-        EnvelopedJSON(BETA_FACTORY_QUEUE_PAYLOAD_MAX_STORED_BYTES), nullable=False
+        EnvelopedJSON(BETA_FACTORY_QUEUE_PAYLOAD_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -189,6 +192,6 @@ class SqlBetaFactoryQueue(OmnigentBase):
             uuids=("id", "project_id"),
             integers=("workspace_id", "queue", "due_at", "lease_until", "attempts", "created_at"),
         ),
-        # A worker's bounded claim of one queue's due rows, earliest first.
+        # The bounded purge of abandoned worker leases, earliest expiry first.
         Index("ix_beta_factory_queue_due", "workspace_id", "queue", "due_at", "id"),
     )

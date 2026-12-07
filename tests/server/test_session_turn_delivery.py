@@ -4,7 +4,14 @@ with the session access projects confer."""
 from __future__ import annotations
 
 import asyncio
+import linecache
+import sys
+import threading
+import time
+import traceback
 import uuid
+from collections.abc import Awaitable, Iterator, Sequence
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -13,6 +20,7 @@ import pytest
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.permissions import project_session_levels
 from omnigent.server.schemas import SessionEventInput
@@ -22,8 +30,12 @@ from omnigent.server.startup_inputs import (
     StartupInputContext,
     deliver_turn,
 )
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.test_factory_lifecycle import client_for as client_for
@@ -31,8 +43,87 @@ from tests.server.test_factory_lifecycle import client_for as client_for
 RUNNER = "runner-1"
 
 
-async def _settled(inputs: ManagedStartupInputs) -> None:
-    await poll_until_async(lambda: not inputs._drains, timeout_s=5)
+@contextmanager
+def _input_wait(
+    inputs: ManagedStartupInputs, session_id: str, sent: Sequence[str] = ()
+) -> Iterator[None]:
+    try:
+        yield
+    except (AssertionError, TimeoutError) as error:
+        details = [f"failure_monotonic={time.monotonic():.6f}"]
+        try:
+            trace = error.__traceback__
+            while trace is not None:
+                if trace.tb_frame.f_code is poll_until_async.__code__:
+                    timing = trace.tb_frame.f_locals
+                    started = timing["deadline"] - timing["timeout_s"]
+                    details.append(f"wait_started_monotonic={started:.6f}")
+                trace = trace.tb_next
+            state = {
+                name: list(getattr(inputs, name))
+                for name in ("_drains", "_deliveries", "_receipt_watches", "_runner_workers")
+            }
+            details.extend([f"{state=}", f"{sent=}"])
+            # Show what each remaining drain is awaiting when a delivery assertion fails.
+            for task, _wake in inputs._drains.values():
+                awaiting: list[Any] = [task]
+                seen: set[int] = set()
+                frames_seen: set[int] = set()
+                while awaiting and len(frames_seen) < 20:
+                    current = awaiting.pop()
+                    if current is None or id(current) in seen:
+                        continue
+                    seen.add(id(current))
+                    if isinstance(current, asyncio.Task):
+                        details.append(f"Drain task: {current!r}")
+                        frames = current.get_stack(limit=20 - len(frames_seen))
+                        awaiting.extend(
+                            [getattr(current, "_fut_waiter", None), current.get_coro()]
+                        )
+                    else:
+                        frame = getattr(current, "cr_frame", None) or getattr(
+                            current, "gi_frame", None
+                        )
+                        frames = [frame] if frame is not None else []
+                        awaiting.append(
+                            getattr(current, "cr_await", None)
+                            or getattr(current, "gi_yieldfrom", None)
+                        )
+                    for frame in frames:
+                        if id(frame) in frames_seen:
+                            continue
+                        frames_seen.add(id(frame))
+                        if frame.f_code.co_name == "_drain":
+                            statement = linecache.getline(
+                                frame.f_code.co_filename, frame.f_lineno
+                            ).strip()
+                            details.append(
+                                f"Drain backoff={frame.f_locals.get('delay')!r}; "
+                                f"current_statement={statement}"
+                            )
+                        details.extend(traceback.format_stack(frame, limit=1))
+            pending = [
+                (item.status, item.id)
+                for item in inputs.conversations.list_pending_inputs(session_id)
+            ]
+            failed_stable_ids = [item_id for status, item_id in pending if status == "failed"]
+            details.extend([f"{pending=}", f"{failed_stable_ids=}"])
+            names = {thread.ident: thread.name for thread in threading.enumerate()}
+            for ident, frame in sys._current_frames().items():
+                details.append(f"Thread {ident} ({names.get(ident, 'unknown')}):")
+                details.extend(traceback.format_stack(frame))
+        except Exception as capture_error:
+            details.append(
+                f"State capture failed: {type(capture_error).__name__}: {capture_error}"
+            )
+        raise AssertionError(f"{type(error).__name__}: {error}\n" + "\n".join(details)) from error
+
+
+async def _settled(
+    inputs: ManagedStartupInputs, session_id: str, sent: Sequence[str] = ()
+) -> None:
+    with _input_wait(inputs, session_id, sent):
+        await poll_until_async(lambda: not inputs._drains, timeout_s=5)
 
 
 @pytest.mark.asyncio
@@ -77,11 +168,75 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
     )
     assert conversations.list_pending_inputs(session.id) == []
     try:
+        if recovery == "reconnect":
+            hosts = HostStore(db_uri)
+            elsewhere.state.host_store = hosts
+            elsewhere.state.host_sharded = True
+            elsewhere.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+            # Nothing live still leaves the turn with its caller.
+            assert (
+                await deliver_turn(
+                    elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
+                )
+                is None
+            )
+            if host_id is not None:
+                hosts.upsert_on_connect(host_id, "Remote host", "owner@example.com")
+            else:
+                conversations.touch_runner_liveness([RUNNER], int(time.time()))
+            elsewhere.state.host_sharded = False
+            with recorded_statements(db_uri) as single_server_statements:
+                assert (
+                    await deliver_turn(
+                        elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
+                    )
+                    is None
+                )
+            assert not any(
+                "runner_last_seen" in sql or "hosts" in sql for sql in single_server_statements
+            )
+            elsewhere.state.host_sharded = True
+            elsewhere.state.feature_flags = FeatureFlags()
+            with recorded_statements(db_uri) as off_statements:
+                assert (
+                    await deliver_turn(
+                        elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
+                    )
+                    is None
+                )
+            # Flag off keeps the existing saved-input lookup, without liveness reads.
+            assert not any("runner_last_seen" in sql or "hosts" in sql for sql in off_statements)
+            assert conversations.get_item(session.id, "9" * 32) is None
+            elsewhere.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+            for _ in range(2):
+                assert await deliver_turn(
+                    elsewhere,
+                    inputs,
+                    session,
+                    "Remote",
+                    user_id=None,
+                    stable_id="9" * 32,
+                    automatic="ticket_update",
+                )
+            [saved] = conversations.list_pending_inputs(session.id)
+            assert saved.id == "9" * 32
+            assert saved.data.startup_options.automatic == "ticket_update"
+            # A different service instance on the tunnel owner recovers the saved input.
+            receiver = ManagedStartupInputs(conversations, HostRegistry())
+            receiver.dispatch = dispatch
+            try:
+                receiver.runner_changed(here, RUNNER)
+                await poll_until_async(lambda: sent == ["Remote"], timeout_s=5)
+                await _settled(receiver, session.id, sent)
+                assert conversations.list_pending_inputs(session.id) == []
+            finally:
+                await receiver.shutdown()
+            sent.clear()
         for text, stable_id in (("One", first), ("One, retried", first), ("Two", second)):
             assert await deliver_turn(
                 here, inputs, session, text, user_id=None, stable_id=stable_id
             )
-        await _settled(inputs)
+        await _settled(inputs, session.id, sent)
         assert await deliver_turn(elsewhere, inputs, session, "One", user_id=None, stable_id=first)
         entered = asyncio.Event()
 
@@ -100,7 +255,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         assert await deliver_turn(
             here, inputs, session, "After Stop", user_id=None, stable_id="f" * 32
         )
-        await _settled(inputs)
+        await _settled(inputs, session.id, sent)
         submitted = asyncio.Event()
 
         async def delay_receipt(context, session_id, event):
@@ -117,7 +272,8 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             here, inputs, session, "Submitted", user_id=None, stable_id=delayed_id
         )
         await asyncio.wait_for(submitted.wait(), timeout=5)
-        await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
+        with _input_wait(inputs, session.id, sent):
+            await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
         assert conversations.get_labels(session.id, (STARTUP_LABEL,)) == {
             STARTUP_LABEL: "cancelled"
         }
@@ -144,7 +300,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                 )
             ],
         )
-        await _settled(inputs)
+        await _settled(inputs, session.id, sent)
         submitted.clear()
         inputs.dispatch = delay_receipt
         assert await deliver_turn(
@@ -157,7 +313,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             here, inputs, session, "After reconnect", user_id=None, stable_id="4" * 32
         )
         here.state.tunnel_registry.pop(RUNNER)
-        await _settled(inputs)
+        await _settled(inputs, session.id, sent)
         if "restart" in recovery:
             await inputs.shutdown()
             inputs = ManagedStartupInputs(conversations, HostRegistry())
@@ -180,10 +336,12 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             await inputs._recover_session(here, session.id, SimpleNamespace(host_id=host_id))
         else:
             inputs.runner_changed(here, RUNNER)
-            await poll_until_async(lambda: bool(inputs._drains), timeout_s=5)
+            with _input_wait(inputs, session.id, sent):
+                await poll_until_async(lambda: bool(inputs._drains), timeout_s=5)
         assert sent[-1] == "Before disconnect"
         if recovery.endswith("no-receipt"):
-            await poll_until_async(lambda: bool(inputs._receipt_watches), timeout_s=5)
+            with _input_wait(inputs, session.id, sent):
+                await poll_until_async(lambda: bool(inputs._receipt_watches), timeout_s=5)
             if not managed_recovery:
                 inputs.runner_changed(here, RUNNER)
             inputs._watch_receipt(session.id, "3" * 32)
@@ -206,31 +364,106 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                 ],
             )
         if managed_recovery:
-            async with asyncio.timeout(5):
-                while sent[-1] != "After reconnect":
-                    await inputs._recover_session(
-                        here, session.id, SimpleNamespace(host_id=host_id)
-                    )
-                    await asyncio.sleep(0.01)
+            with _input_wait(inputs, session.id, sent):
+                async with asyncio.timeout(5):
+                    while sent[-1] != "After reconnect":
+                        await inputs._recover_session(
+                            here, session.id, SimpleNamespace(host_id=host_id)
+                        )
+                        await asyncio.sleep(0.01)
         else:
-            await poll_until_async(lambda: sent[-1] == "After reconnect", timeout_s=5)
-        await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
-        await _settled(inputs)
+            with _input_wait(inputs, session.id, sent):
+                await poll_until_async(lambda: sent[-1] == "After reconnect", timeout_s=5)
+        with _input_wait(inputs, session.id, sent):
+            await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
+        await _settled(inputs, session.id, sent)
+        with _input_wait(inputs, session.id, sent):
+            assert sent == [
+                "One",
+                "Two",
+                "After Stop",
+                "Submitted",
+                "After receipt",
+                "Before disconnect",
+                "After reconnect",
+            ]
+            pending = conversations.list_pending_inputs(session.id)
+            assert [(item.id, item.status) for item in pending] == (
+                [("3" * 32, "failed")] if recovery == "restart-no-receipt" else []
+            )
     finally:
         await inputs.shutdown()
-    assert sent == [
-        "One",
-        "Two",
-        "After Stop",
-        "Submitted",
-        "After receipt",
-        "Before disconnect",
-        "After reconnect",
-    ]
-    pending = conversations.list_pending_inputs(session.id)
-    assert [(item.id, item.status) for item in pending] == (
-        [("3" * 32, "failed")] if recovery == "restart-no-receipt" else []
-    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["shutdown", "enqueue"])
+async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """Guard shutdown and late saves while a completed database read is waiting to resume."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    loop = asyncio.get_running_loop()
+    read_ready, release_read = asyncio.Event(), threading.Event()
+    list_pending = conversations.list_pending_inputs
+    reads = 0
+    sent: list[str] = []
+
+    def pause_final_read(session_id: str):
+        nonlocal reads
+        items = list_pending(session_id)
+        reads += 1
+        if reads == 2:
+            loop.call_soon_threadsafe(read_ready.set)
+            assert release_read.wait(budget(10)), "The final read was not released"
+        return items
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        assert await context.claim(conversations, session_id)
+        sent.append(event.data["content"][0]["text"])
+        return {"queued": True}
+
+    monkeypatch.setattr(conversations, "list_pending_inputs", pause_final_read)
+    inputs.dispatch = dispatch
+    assert await inputs.deliver_pending(app, session.id)
+    drain = next(iter(inputs._drains.values()))[0]
+    drains = {drain}
+
+    async def wait_for(awaitable: Awaitable[Any], description: str) -> Any:
+        try:
+            async with asyncio.timeout(budget(5)):
+                return await awaitable
+        except TimeoutError as error:
+            raise AssertionError(f"Timed out waiting for {description}") from error
+
+    try:
+        await wait_for(read_ready.wait(), "the drain's final database read")
+        if action == "shutdown":
+            await wait_for(inputs.shutdown(), "shutdown to join the paused drain")
+            assert drain.done()
+        else:
+            assert await deliver_turn(
+                app, inputs, session, "Two", user_id=None, stable_id="b" * 32
+            )
+            drains.update(task for task, _wake in inputs._drains.values())
+            release_read.set()
+            await wait_for(asyncio.gather(*drains), "the late turn's drains to finish")
+            assert sent == ["Two"]
+            assert conversations.list_pending_inputs(session.id) == []
+    finally:
+        original_error = sys.exception()
+        release_read.set()
+        try:
+            async with asyncio.timeout(budget(5)):
+                await inputs.shutdown()
+                await asyncio.gather(*drains, return_exceptions=True)
+        except TimeoutError as error:
+            message = "Timed out waiting for cleanup to stop the drain tasks"
+            if original_error is None:
+                raise AssertionError(message) from error
+            original_error.add_note(message)
 
 
 @pytest.mark.asyncio
@@ -260,6 +493,7 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
     async def refuse(*_args: Any) -> dict[str, bool | str]:
         raise RuntimeError("the runner went away")
 
+    sent: list[str] = []
     inputs.dispatch = refuse
     runner = _stub_runner(monkeypatch)
     monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
@@ -267,7 +501,7 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
         assert await deliver_turn(
             app, inputs, session, "Update", user_id=None, stable_id="c" * 32, automatic=automatic
         )
-        await _settled(inputs)
+        await _settled(inputs, session.id, sent)
         left = conversations.list_pending_inputs(session.id)
         errors = [
             item for item in conversations.list_items(session.id).data if item.type == "error"
@@ -278,7 +512,6 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
             snapshot = await client.get(f"/v1/sessions/{session.id}")
             assert snapshot.status_code == 200, snapshot.text
             assert len(snapshot.json()["failed_inputs"]) == 1
-            sent: list[str] = []
 
             async def dispatch(
                 context: StartupInputContext, session_id: str, event: SessionEventInput
@@ -292,14 +525,14 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
                 f"/v1/sessions/{session.id}/events", json={"type": "retry_session"}
             )
             assert retried.status_code == 202, retried.text
-            await _settled(inputs)
+            await _settled(inputs, session.id, sent)
             assert sent == ["Update"]
             assert conversations.list_pending_inputs(session.id) == []
             inputs.dispatch = refuse
             assert await deliver_turn(
                 app, inputs, session, "Cancel this", user_id=None, stable_id="d" * 32
             )
-            await _settled(inputs)
+            await _settled(inputs, session.id, sent)
             stopped = await client.post(
                 f"/v1/sessions/{session.id}/events", json={"type": "interrupt"}
             )
@@ -348,9 +581,89 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
         assert await deliver_turn(
             app, inputs, session, "Hi", user_id="editor@example.com", stable_id="d" * 32
         )
-        await _settled(inputs)
+        await _settled(inputs, session.id)
     finally:
         await inputs.shutdown()
     # The turn is the member's own, with the session access their project gives them.
     levels = {session.id: LEVEL_EDIT} if projects else {}
     assert seen == [("editor@example.com", levels)]
+
+
+@pytest.mark.asyncio
+async def test_a_full_queue_retries_new_inputs_and_accepts_saved_duplicates(db_uri: str) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    try:
+        entered = asyncio.Event()
+
+        async def hold(*_args):
+            entered.set()
+            await asyncio.Future()
+
+        inputs.dispatch = hold
+        queued = [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                stable_id=f"{number:032x}",
+                status="in_progress",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "Waiting"}]),
+            )
+            for number in range(100)
+        ]
+        conversations.append(session.id, queued)
+        fresh = "e" * 32
+        assert inputs.drains_here(app, session)
+        assert (
+            await deliver_turn(
+                app,
+                inputs,
+                session,
+                "Fresh digest",
+                user_id="editor@example.com",
+                stable_id=fresh,
+                automatic="ticket_update",
+            )
+            is None
+        )
+        assert conversations.get_item(session.id, fresh) is None
+        assert len(conversations.list_pending_inputs(session.id)) == 100
+        # A duplicate is accepted because its input exists, even while the queue is full.
+        assert await deliver_turn(
+            app,
+            inputs,
+            session,
+            "Retry",
+            user_id="editor@example.com",
+            stable_id="0" * 32,
+        )
+        await asyncio.wait_for(entered.wait(), 5)
+        conversations.append(
+            session.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="received",
+                    stable_id="0" * 32,
+                    replaces_pending_id="0" * 32,
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "Waiting"}]
+                    ),
+                )
+            ],
+        )
+        assert await deliver_turn(
+            app,
+            inputs,
+            session,
+            "Fresh digest",
+            user_id="editor@example.com",
+            stable_id=fresh,
+            automatic="ticket_update",
+        )
+        saved = conversations.get_item(session.id, fresh)
+        assert saved is not None and saved.data.startup_options.automatic == "ticket_update"
+    finally:
+        await inputs.shutdown()

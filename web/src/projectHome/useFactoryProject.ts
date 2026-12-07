@@ -9,6 +9,7 @@ import {
   listSharedFactoryProjects,
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
+import { dropDraftsOnRefusal, factoryDraftSender } from "./factoryTicketDrafts";
 
 /** Probe shared projects only when the server can serve an enabled Factory owner. */
 export function useFactoryFeature(): boolean {
@@ -16,6 +17,9 @@ export function useFactoryFeature(): boolean {
   if (info === "loading") return false;
   return info.factory_available === true;
 }
+
+/** The prefix of every shared-project lookup by name. */
+export const FACTORY_SHARED_PROJECT_KEY = ["factory-shared-project"] as const;
 
 export class AmbiguousFactoryProjectError extends Error {
   constructor() {
@@ -44,10 +48,26 @@ async function findSharedProject(
   return findSharedProject(projectName, page.next_cursor, cursors, projectId);
 }
 
+/**
+ * A project's Factory settings, as every view of them reads them, so a refusal (403 or 404)
+ * drops the unsent ticket text of whoever made the read, even after a switch of person.
+ */
+export async function readFactorySettings(projectId: string) {
+  const reader = factoryDraftSender();
+  try {
+    return await getFactorySettings(projectId);
+  } catch (error) {
+    dropDraftsOnRefusal(error, reader, projectId);
+    throw error;
+  }
+}
+
 /** Resolve the name-based project route, then let the server decide its Factory opt-in. */
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
   canEdit: boolean;
+  /** The caller's level on the project, as its Factory settings report it, once read. */
+  permissionLevel: number | null;
   canCreateSession: boolean;
   owner: boolean;
   pending: boolean;
@@ -64,7 +84,7 @@ export function useFactoryProject(projectName: string): {
   const ownId = ownerFeatureOn ? (ownProject?.id ?? null) : null;
   const lookShared = featureOn && projects.data !== undefined && ownProject === undefined;
   const shared = useQuery({
-    queryKey: ["factory-shared-project", projectName],
+    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
     queryFn: () => findSharedProject(projectName),
     enabled: lookShared,
     retry: false,
@@ -78,7 +98,7 @@ export function useFactoryProject(projectName: string): {
   const candidateId = ownId ?? (lookShared && !sharedAmbiguous ? shared.data : null) ?? null;
   const settings = useQuery({
     queryKey: factoryKeys.settings(candidateId ?? ""),
-    queryFn: () => getFactorySettings(candidateId!),
+    queryFn: () => readFactorySettings(candidateId!),
     enabled: featureOn && candidateId !== null,
     retry: false,
     staleTime: 30_000,
@@ -104,6 +124,8 @@ export function useFactoryProject(projectName: string): {
       !denied &&
       settings.data !== undefined &&
       canEditBoard(settings.data.permission_level),
+    permissionLevel:
+      featureOn && !denied && settings.data !== undefined ? settings.data.permission_level : null,
     pending:
       serverInfo === "loading" ||
       (featureOn &&

@@ -258,6 +258,8 @@ interface ActionRow {
   action: string;
   status: string;
   summary?: string | null;
+  requestedAt?: string | null;
+  params?: Record<string, unknown> | null;
 }
 interface ActionFailure {
   message: string;
@@ -279,6 +281,7 @@ interface ActionTools {
   mergeActions: (items: ActionRow[]) => void;
   openAction: (name: string) => ActionRow | null;
   lastTracked: (...names: string[]) => ActionRow | null;
+  latestAction: (names: string[], belongs?: (action: ActionRow) => boolean) => ActionRow | null;
   reconcileUnresolved: (items: unknown[]) => boolean;
 }
 interface FreshDoc extends Doc {
@@ -1134,6 +1137,23 @@ describe("task and conversation helpers", () => {
     },
   );
 
+  it.each([
+    { session_id: "w1", line: "Open its session to see what it needs." },
+    { session_id: undefined, line: "No question was recorded for this task." },
+  ])("explains a waiting task that has no ask text", ({ session_id, line }) => {
+    const task: TaskRecord = {
+      id: "t1",
+      value: { title: "Task 90", status: "needs_input", ask: "", session_id },
+    };
+    const panel = taskCardsFor(
+      [task],
+      taskKit.createPendingInput(null, new Map(), () => {}, String),
+    ).needsPanel([task]);
+    document.body.append(panel);
+    expect(panel.textContent).toContain("Task 90");
+    expect(panel.textContent).toContain(line);
+  });
+
   it("offers Answer only for a task whose session Omnigent reports waiting", async () => {
     const sessions = fakeSessions();
     const render = vi.fn();
@@ -1258,7 +1278,7 @@ describe("task and conversation helpers", () => {
 describe("task guide sections", () => {
   it("preserves the full Hill climber guide byte-for-byte", () => {
     expect(createHash("sha256").update(HILL_CLIMBER_GUIDE).digest("hex")).toBe(
-      "ff2a34d0d1dc998a67f1a500100e916dde6a6d28cf556a4b7241f874b2f2ec7f",
+      "b67cf5b6ef2e0514a0ff24dc45ce0d6f1865b0902d3ee7c34c4534e759b8b6b9",
     );
   });
 
@@ -1301,7 +1321,7 @@ describe("task guide sections", () => {
     expect(guide).toContain("the shepherd session must not own it");
     expect(guide).toContain("a child session's timer is kept only in that runner");
     expect(guide).toContain("sys_session_send only reaches direct children");
-    expect(guide).toContain("cancel the timer and clear `stall_timer_id`");
+    expect(guide).toContain("cancel the timer and omit `stall_timer_id`");
     expect(guide).toContain("Check the PR's review status.");
   });
 
@@ -1403,5 +1423,64 @@ describe("bounded metric chart helpers", () => {
         .map((ref) => ref.label),
     ).toEqual(["Baseline", "Target", "Threshold"]);
     expect(chartKit.metricChartReferences({ baseline: 0 }).map((ref) => ref.v)).toEqual([0]);
+  });
+});
+
+describe("latest action", () => {
+  const row = (id: string, requestedAt: string | null, status: string, params = {}): ActionRow => ({
+    id,
+    action: "evaluate",
+    status,
+    requestedAt,
+    params,
+  });
+
+  it("picks the newest request by time, not by arrival order", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([
+      row("late", "2026-12-02T10:02:00Z", "failed"),
+      row("early", "2026-12-02T10:01:00Z", "done"),
+    ]);
+    expect(tools.latestAction(["evaluate"])?.id).toBe("late");
+  });
+
+  it("lets a later success supersede an earlier failure", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([
+      row("failed", "2026-12-02T10:01:00Z", "failed"),
+      row("done", "2026-12-02T10:03:00Z", "done"),
+    ]);
+    expect(tools.latestAction(["evaluate"])?.status).toBe("done");
+  });
+
+  it("skips actions that belong to another target", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([
+      row("mine", "2026-12-02T10:01:00Z", "failed", { climb_id: "c1" }),
+      row("theirs", "2026-12-02T10:05:00Z", "failed", { climb_id: "c2" }),
+    ]);
+    expect(
+      tools.latestAction(["evaluate"], (action: ActionRow) => action.params?.climb_id === "c1")?.id,
+    ).toBe("mine");
+  });
+
+  it("falls back to arrival order when a request has no time", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([row("first", null, "failed"), row("second", null, "done")]);
+    expect(tools.latestAction(["evaluate"])?.id).toBe("second");
+  });
+
+  it("returns nothing when no action has one of the names", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([row("only", "2026-12-02T10:01:00Z", "failed")]);
+    expect(tools.latestAction(["revise"])).toBeNull();
+  });
+
+  it("sorts a request this page just sent after an older failure", async () => {
+    const { tools, actions } = actionHarness(() => Promise.resolve({ actionId: "receipt-1" }));
+    tools.mergeActions([row("old", "2000-01-01T00:00:00Z", "failed")]);
+    await tools.act("eval", "evaluate", { climb_id: "c1" }, undefined, undefined, false, undefined);
+    expect(actions.get("receipt-1")?.requestedAt).toBeTruthy();
+    expect(tools.latestAction(["evaluate"])?.id).toBe("receipt-1");
   });
 });

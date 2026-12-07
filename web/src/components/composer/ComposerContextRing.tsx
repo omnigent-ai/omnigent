@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useFlyoutBoundary } from "@/hooks/useFlyoutBoundary";
 import { formatTokenCount } from "@/lib/formatCost";
 import { getSessionContextBreakdown } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
@@ -57,6 +58,7 @@ export function ComposerContextRing({
   const [tooltipOpen, setTooltipOpen] = useState(false);
   // The breakdown is session-local: a conversation switch starts closed.
   useEffect(() => setOpen(false), [sessionId]);
+  const [setTrigger, tooltipBoundary] = useFlyoutBoundary<HTMLButtonElement>();
 
   const usedPct = contextUsedPercent(contextWindow, tokensUsed);
   if (contextWindow == null || tokensUsed == null || usedPct === null) return null;
@@ -67,6 +69,7 @@ export function ComposerContextRing({
 
   const ring = (
     <button
+      ref={setTrigger}
       type="button"
       data-testid="composer-context-ring"
       className={cn(
@@ -96,7 +99,11 @@ export function ComposerContextRing({
     </button>
   );
   const tooltip = (
-    <TooltipContent side="top" className="flex-col items-start gap-0 px-3 py-2 text-left text-sm">
+    <TooltipContent
+      side="top"
+      collisionBoundary={tooltipBoundary}
+      className="flex-col items-start gap-0 px-3 py-2 text-left text-sm"
+    >
       <p className="tabular-nums text-ui leading-tight">{usedPct}% context used</p>
       <p className="tabular-nums text-neutral-400 leading-tight dark:text-muted-foreground">
         {formatTokenCount(tokensUsed)} / {formatTokenCount(contextWindow)} tokens

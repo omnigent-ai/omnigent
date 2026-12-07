@@ -157,7 +157,7 @@ def _build_app(
                     + (",automation_overlap_queue" if queue else "")
                     + (",session_timers" if timers else "")
                     + (",session_loops" if loops else "")
-                    + (",workflows" if workflows else "")
+                    + (",workflows" if workflows else ",-workflows")
                 )
             }
         ),
@@ -8617,8 +8617,10 @@ async def test_clone_copies_no_setting_whose_release_feature_is_off(
 
 @pytest.mark.parametrize("auth_app", ["retries"], indirect=True)
 async def test_run_history_numbers_the_retries_of_an_occurrence(
-    auth_client: httpx.AsyncClient, db_uri: str
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
+    # Keep the retry waiting while its history and cancellation are checked.
+    await auth_app.state.scheduled_task_scheduler.stop()
     created = (
         await auth_client.post(
             "/v1/scheduled-tasks",

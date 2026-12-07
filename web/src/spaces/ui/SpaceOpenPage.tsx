@@ -4,21 +4,26 @@
  * for a link opened fresh.
  */
 import { useCallback, useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
 
 import { PageScroll } from "@/components/PageScroll";
 import { Link, useLocation, useNavigate, useParams } from "@/lib/routing";
-import { withSpaceFullScreen } from "@/lib/spaceRailTabs";
+import { beginSpaceOpening, endSpaceOpening, withSpaceFullScreen } from "@/lib/spaceRailTabs";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SpaceUnavailable } from "./SpaceUnavailable";
 import { appPathFromUrl, spaceOpenKeepsSidebar } from "./spaceNavigation";
-import { useSpace } from "./spaceQueries";
+import { spaceContentQuery, useLinkedSpacesSync, useSpace } from "./spaceQueries";
 
 export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
   const location = useLocation();
   const keepSidebar = spaceOpenKeepsSidebar(location);
   const space = useSpace(spaceId);
+  // Showing the space here links it to the session it opens; that session's panel must list it
+  // before the page moves there, so the link's answer is kept in the cache.
+  useLinkedSpacesSync();
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const go = useCallback(
     (url: string) =>
@@ -33,6 +38,23 @@ export function SpaceOpenPage() {
   const [attempt, setAttempt] = useState(0);
 
   const data = space.data;
+  const error = space.isError ? space.error : openError;
+  const failed = error !== undefined;
+  // A link opened in this tab shows the opening screen until the space is on screen beside its
+  // session, instead of the session it moves to (see `opening` in the space rail's store). Each
+  // attempt begins it again, so Retry is covered too.
+  useEffect(() => {
+    if (!keepSidebar && !failed) beginSpaceOpening(spaceId, data?.name ?? null);
+  }, [spaceId, keepSidebar, data?.name, attempt, failed]);
+  useEffect(() => {
+    if (failed) endSpaceOpening(spaceId);
+  }, [failed, spaceId]);
+  // The content loads while the viewer's session is looked up, so its frame finds it there.
+  useEffect(() => {
+    if (data?.published_revision) {
+      void queryClient.prefetchQuery(spaceContentQuery(data, data.published_revision));
+    }
+  }, [data, queryClient]);
   useEffect(() => {
     if (data === undefined) return undefined;
     let cancelled = false;
@@ -40,15 +62,14 @@ export function SpaceOpenPage() {
     const open = (url: string) => {
       if (!cancelled) go(url);
     };
-    openSpaceFullScreen(data, open, { keepSidebar }).catch((error: unknown) => {
-      if (!cancelled) setOpenError(error);
+    openSpaceFullScreen(data, open, { keepSidebar }).catch((failure: unknown) => {
+      if (!cancelled) setOpenError(failure);
     });
     return () => {
       cancelled = true;
     };
   }, [data, go, keepSidebar, attempt]);
 
-  const error = space.isError ? space.error : openError;
   if (error === undefined) {
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center gap-2 text-ui text-muted-foreground">
@@ -67,7 +88,14 @@ export function SpaceOpenPage() {
       <SpaceUnavailable
         spaceId={spaceId}
         error={error}
-        onRetry={() => (space.isError ? void space.refetch() : setAttempt((n) => n + 1))}
+        onRetry={() => {
+          if (space.isError) void space.refetch();
+          else {
+            // Cleared here, so the opening screen begins before the attempt opens the space.
+            setOpenError(undefined);
+            setAttempt((n) => n + 1);
+          }
+        }}
       />
     </PageScroll>
   );

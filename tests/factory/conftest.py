@@ -13,7 +13,6 @@ from omnigent.factory.beta.kinds import (
     DocKind,
     EventStream,
     Scope,
-    WorkQueue,
     external_id,
     key_format,
 )
@@ -36,8 +35,6 @@ def _beta_registry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         monkeypatch.setitem(kinds.DOC_KINDS, name, kind)
     stream = EventStream(code=901, ttl_days=30, day_cap=8, rows_per_second=1.0, burst=6)
     monkeypatch.setitem(kinds.EVENT_STREAMS, "usage", stream)
-    jobs = WorkQueue(code=901, max_attempts=3, lease_seconds=60, backoff_seconds=10)
-    monkeypatch.setitem(kinds.QUEUES, "jobs", jobs)
     with workspace_scope(0):
         yield
 

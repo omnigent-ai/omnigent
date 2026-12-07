@@ -14,7 +14,6 @@ from omnigent.server.feature_flags import (
     FeatureDefinition,
     FeatureFlags,
     FeatureIntent,
-    factory_enabled,
     harness_install_enabled,
     resolve_effective_features,
     resolve_feature_flags,
@@ -40,6 +39,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.SIBLING_SESSIONS,
             Feature.SIDEBAR_GROUPING_UI,
             Feature.USER_INBOX,
+            Feature.WORKFLOWS,
             Feature.WORKSPACE_CONTENT_SEARCH,
         }
     )
@@ -57,7 +57,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": False,
         "chat_composer_codemirror": False,
-        "workflows": False,
+        "workflows": True,
         "session_overview": False,
         "project_kanban": True,
         "vega_lite_charts": False,
@@ -75,7 +75,10 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "floating_panes": False,
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
+        "pull_request_open_in_omnigent": False,
         "factory": False,
+        "terminal_theme_colors": False,
+        "terminal_file_upload": False,
     }
 
 
@@ -100,6 +103,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "sidebar_grouping_ui",
         "usage_page",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -127,6 +131,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     ],
 )
@@ -149,6 +154,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "sidebar_grouping_ui",
         "usage_page",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     } - {feature}
 
@@ -171,6 +177,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -232,6 +239,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -273,6 +281,26 @@ def test_pull_requests_v2_is_opt_in_and_does_not_follow_workspace_sidebar_v2() -
     assert flags.frontend_dict()["pull_requests_v2"] is True
 
 
+def test_terminal_theme_colors_is_an_opt_in_frontend_feature() -> None:
+    assert not resolve_feature_flags({}).enabled(Feature.TERMINAL_THEME_COLORS)
+    assert resolve_feature_flags({}).frontend_dict()["terminal_theme_colors"] is False
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "terminal_theme_colors"})
+
+    assert flags.enabled(Feature.TERMINAL_THEME_COLORS)
+    assert flags.frontend_dict()["terminal_theme_colors"] is True
+
+
+def test_terminal_file_upload_is_an_opt_in_frontend_feature() -> None:
+    assert not resolve_feature_flags({}).enabled(Feature.TERMINAL_FILE_UPLOAD)
+    assert resolve_feature_flags({}).frontend_dict()["terminal_file_upload"] is False
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "terminal_file_upload"})
+
+    assert flags.enabled(Feature.TERMINAL_FILE_UPLOAD)
+    assert flags.frontend_dict()["terminal_file_upload"] is True
+
+
 def test_shared_session_updates_socket_is_an_opt_in_frontend_feature() -> None:
     assert not resolve_feature_flags({}).enabled(Feature.SHARED_SESSION_UPDATES_SOCKET)
 
@@ -292,24 +320,48 @@ def test_sidebar_saved_views_is_an_opt_in_frontend_feature() -> None:
 
 
 @pytest.mark.parametrize(
-    ("override", "enabled", "intent"),
+    ("override", "enabled", "intent", "page_sees_equal"),
     [
-        ("", False, FeatureIntent.AUTOMATIC),
-        ("workspace_sidebar_v2", True, FeatureIntent.AUTOMATIC),
-        ("workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF),
-        ("-floating_panes,workspace_sidebar_v2", False, FeatureIntent.OFF),
-        ("floating_panes", True, FeatureIntent.ON),
-        ("floating_panes,-floating_panes", False, FeatureIntent.OFF),
+        ("", False, FeatureIntent.AUTOMATIC, True),
+        ("workspace_sidebar_v2", True, FeatureIntent.AUTOMATIC, True),
+        ("workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF, False),
+        ("-floating_panes,workspace_sidebar_v2", False, FeatureIntent.OFF, False),
+        ("floating_panes", True, FeatureIntent.ON, False),
+        ("floating_panes,-floating_panes", False, FeatureIntent.OFF, True),
+        ("-workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF, True),
+        ("workspace_sidebar_v2,floating_panes", True, FeatureIntent.ON, True),
     ],
 )
 def test_floating_panes_follows_workspace_sidebar_v2_unless_named(
-    override: str, enabled: bool, intent: FeatureIntent
+    override: str, enabled: bool, intent: FeatureIntent, page_sees_equal: bool
 ) -> None:
     flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
 
     assert flags.enabled(Feature.FLOATING_PANES) is enabled
     assert flags.frontend_dict()["floating_panes"] is enabled
     assert flags.intent(Feature.FLOATING_PANES) is intent
+    # The page sees only resolved values: equal ones take a device's sidebar override, an
+    # explicit value equal to the sidebar's too; only a difference shows an explicit one.
+    page = flags.frontend_dict()
+    assert (page["floating_panes"] == page["workspace_sidebar_v2"]) is page_sees_equal
+
+
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [
+        ("", False),
+        ("pull_requests_v2", True),
+        ("pull_requests_v2,-pull_request_open_in_omnigent", False),
+        ("pull_request_open_in_omnigent", True),
+    ],
+)
+def test_pull_request_open_in_omnigent_follows_pull_requests_v2_unless_named(
+    override: str, enabled: bool
+) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.PULL_REQUEST_OPEN_IN_OMNIGENT) is enabled
+    assert flags.frontend_dict()["pull_request_open_in_omnigent"] is enabled
 
 
 def test_a_following_feature_on_automatic_takes_its_policys_new_value() -> None:
@@ -358,6 +410,26 @@ def test_sibling_sessions_explicit_enable_preserves_default_features() -> None:
     flags = resolve_feature_flags({FEATURES_ENV_VAR: "sibling_sessions"})
     assert flags.enabled_features == resolve_feature_flags({}).enabled_features
     assert flags.frontend_dict()["sibling_sessions"] is True
+
+
+@pytest.mark.parametrize(
+    ("override", "enabled", "intent"),
+    [
+        ("", False, FeatureIntent.AUTOMATIC),
+        ("factory", True, FeatureIntent.AUTOMATIC),
+        ("factory,-factory_digest_writes", False, FeatureIntent.OFF),
+        ("factory_digest_writes", True, FeatureIntent.ON),
+        ("factory,-factory", False, FeatureIntent.AUTOMATIC),
+    ],
+)
+def test_digest_writes_follow_factory_unless_explicitly_overridden(
+    override: str, enabled: bool, intent: FeatureIntent
+) -> None:
+    """The deployment policy keeps explicit intents distinct from inherited defaults."""
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+    assert flags.enabled(Feature.FACTORY_DIGEST_WRITES) is enabled
+    assert flags.intent(Feature.FACTORY_DIGEST_WRITES) is intent
+    assert "factory_digest_writes" not in flags.frontend_dict()
 
 
 @pytest.mark.parametrize(
@@ -482,33 +554,3 @@ def test_memory_is_opt_in_and_backend_only() -> None:
     assert not resolve_feature_flags({}).enabled(Feature.MEMORY)
     assert resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).enabled(Feature.MEMORY)
     assert "memory" not in resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).frontend_dict()
-
-
-def test_factory_is_off_by_default_and_frontend_visible() -> None:
-    flags = resolve_feature_flags({})
-
-    assert not flags.enabled(Feature.FACTORY)
-    assert not factory_enabled(flags)
-    assert flags.frontend_dict()["factory"] is False
-
-
-@pytest.mark.parametrize(
-    ("override", "enabled"),
-    [("factory", True), ("factory,-factory", False), ("-factory", False)],
-)
-def test_factory_resolves_from_the_environment(override: str, enabled: bool) -> None:
-    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
-
-    assert flags.enabled(Feature.FACTORY) is enabled
-    assert factory_enabled(flags) is enabled
-    assert flags.frontend_dict()["factory"] is enabled
-
-
-def test_factory_gate_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
-    class Failing(FeatureFlags):
-        def enabled(self, feature: Feature) -> bool:
-            raise RuntimeError("rollout service unavailable")
-
-    with caplog.at_level(logging.WARNING):
-        assert not factory_enabled(Failing())
-    assert "factory gate failed" in caplog.text

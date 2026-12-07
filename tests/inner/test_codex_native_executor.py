@@ -118,6 +118,10 @@ class _FakeCodexNativeClient:
         """
         self.closed = True
 
+    def discard_transport(self) -> None:
+        """The failed fake connection is no longer usable before cleanup/reconnect."""
+        self.connected = False
+
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """
         Capture a Codex JSON-RPC request and return a canned response.

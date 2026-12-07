@@ -66,10 +66,19 @@ function startPage({
   const { listeners, writes, collection: rawCollection, failing, pages } = recordingCollections();
   const collectionWatches: { name: string; options: { intervalMs?: number; limit?: number } }[] =
     [];
+  /** Reads of the queue that fail next, to exercise the confirming read. */
+  const failingReads = { count: 0 };
   const collection = (name: string) => {
     const inner = rawCollection(name);
     return {
       ...inner,
+      get: (id: string) => {
+        if (name === "queues" && failingReads.count > 0) {
+          failingReads.count -= 1;
+          return Promise.reject(new Error("read failed"));
+        }
+        return inner.get(id);
+      },
       watch: (listener: TemplateListener, options: { intervalMs?: number; limit?: number }) => {
         collectionWatches.push({ name, options });
         return inner.watch(listener);
@@ -136,6 +145,9 @@ function startPage({
   };
   bootTemplatePage(BUG_BURNDOWN_HTML, client);
   return {
+    failReads: (count: number) => {
+      failingReads.count = count;
+    },
     pendingInput,
     requests,
     requestOptions,
@@ -188,6 +200,10 @@ afterEach(async () => {
 });
 
 describe("bug burndown page", () => {
+  it("declares its language", () => {
+    expect(BUG_BURNDOWN_HTML).toMatch(/^<!doctype html><html lang="en">/);
+  });
+
   it("suggests targets without writing and accepts a named query", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));
@@ -228,7 +244,7 @@ describe("bug burndown page", () => {
     button("Use this queue")?.click();
     await waitFor(() => expect(button("Evaluate")).toBeDefined());
     expect(button("Evaluate")?.disabled).toBe(false);
-    expect(button("Pick a different queue")?.disabled).toBe(false);
+    expect(button("Delete this queue")?.disabled).toBe(false);
     expect(button("Retry")).toBeDefined();
     const queueId = page.writes.find((write) => write.collection === "queues")!.id;
     const next = await page.collection("queues").replace(queueId, planned);
@@ -236,7 +252,7 @@ describe("bug burndown page", () => {
     await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
     expect(button("Go: start the burndown")?.disabled).toBe(false);
     expect(button("Revise plan")?.disabled).toBe(false);
-    expect(button("Pick a different queue")?.disabled).toBe(false);
+    expect(button("Delete this queue")?.disabled).toBe(false);
     button("Retry")?.click();
     await waitFor(() =>
       expect(page.requests.filter((call) => call.action === "scan_queues")).toHaveLength(2),
@@ -375,6 +391,31 @@ describe("bug burndown page", () => {
     button("Retry")?.click();
     expect(page.requests).toHaveLength(1);
   });
+  it("shows a recovered earlier request as a status note, not a red alert", async () => {
+    const page = startPage({
+      request: () =>
+        Promise.reject(Object.assign(new Error("timeout"), { operationId: "evaluation-op" })),
+    });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: { ...planned, stage: "new" } } });
+    await waitFor(() => expect(button("Evaluate")).toBeDefined());
+    button("Evaluate")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    page.progress({
+      id: "a1",
+      action: "evaluate_queue",
+      status: "done",
+      params: page.requests[0].params,
+    });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The earlier request finished."),
+    );
+    const note = [...document.querySelectorAll("p")].find((node) =>
+      node.textContent?.includes("The earlier request finished."),
+    );
+    expect(note?.classList.contains("error")).toBe(false);
+    expect(note?.getAttribute("role")).not.toBe("alert");
+  });
   it("dismisses a suggestion without consuming open capacity", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));
@@ -436,7 +477,7 @@ describe("bug burndown page", () => {
     ).toContain("Plan");
     const actions = button("Go: start the burndown")?.parentElement;
     expect(actions?.textContent).toContain("Revise plan");
-    expect(actions?.textContent).toContain("Pick a different queue");
+    expect(actions?.textContent).toContain("Delete this queue");
     expect(document.querySelector("#needs-top button")?.classList.contains("needs-pill")).toBe(
       true,
     );
@@ -967,6 +1008,109 @@ describe("bug burndown page", () => {
       action: "control_queue",
       params: { queue_id: "q1", command: "resume" },
     });
+  });
+});
+
+describe("bug burndown failed checks", () => {
+  const CHECKING = { ...planned, stage: "evaluating" };
+
+  it("offers Check again, and no discard, when a check stopped before a verdict", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: CHECKING } });
+    page.progress({
+      id: "a-eval",
+      action: "evaluate_queue",
+      status: "failed",
+      params: { queue_id: "q1" },
+      summary: "The tracker returned HTTP 503.",
+    });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The tracker returned HTTP 503."),
+    );
+    expect(document.body.textContent).toContain("Check queue ended: failed");
+    await waitFor(() => expect(button("Check again")).toBeDefined());
+    expect(button("Delete this queue")).toBeUndefined();
+    expect(button("Go: start the burndown")).toBeUndefined();
+  });
+
+  it("waits for the check's status before offering Check again", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: CHECKING } });
+    await waitFor(() => expect(document.body.textContent).toContain("The check is still running"));
+    expect(button("Check again")).toBeUndefined();
+    expect(button("Delete this queue")).toBeUndefined();
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("shows a saved verdict instead of offering Check again when the check finishes before the queue updates", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: CHECKING } });
+    // The verdict is saved, but this page has not received the record yet.
+    await page.collection("queues").replace("q1", planned);
+    page.progress({
+      id: "a-eval",
+      action: "evaluate_queue",
+      status: "done",
+      params: { queue_id: "q1" },
+      summary: "Plan drafted.",
+    });
+    await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
+    expect(button("Check again")).toBeUndefined();
+    expect(document.body.textContent).not.toContain("did not finish");
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("keeps Check again unavailable until the confirming read succeeds", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: CHECKING } });
+    page.failReads(1);
+    page.progress({
+      id: "a-eval",
+      action: "evaluate_queue",
+      status: "failed",
+      params: { queue_id: "q1" },
+      summary: "The tracker returned HTTP 503.",
+    });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The tracker returned HTTP 503."),
+    );
+    expect(button("Check again")).toBeUndefined();
+    await waitFor(() => expect(button("Check again")).toBeDefined(), { timeout: 4000 });
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("Check again asks for a fresh check of the same queue", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: CHECKING } });
+    page.progress({
+      id: "a-eval",
+      action: "evaluate_queue",
+      status: "failed",
+      params: { queue_id: "q1" },
+      summary: "The tracker returned HTTP 503.",
+    });
+    await waitFor(() => expect(button("Check again")).toBeDefined());
+    type("context", "Use the staging tracker");
+    button("Check again")?.click();
+    await waitFor(() => expect(page.requests).toHaveLength(1));
+    expect(page.requests[0].action).toBe("evaluate_queue");
+    expect(page.requests[0].params).toMatchObject({
+      queue_id: "q1",
+      context: "Use the staging tracker",
+    });
+  });
+
+  it("tells the agent what to leave behind when a check, revision or start fails", () => {
+    const guide = BUG_BURNDOWN_GUIDE;
+    expect(guide).toContain("## When an action fails");
+    expect(guide).toMatch(/evaluate_queue`: restore the stage it had before/);
+    expect(guide).toMatch(/revise_plan`: leave the plan and its revision unchanged/);
+    expect(guide).toMatch(/start_queue`: if the burndown was not started, leave stage `planned`/);
   });
 });
 

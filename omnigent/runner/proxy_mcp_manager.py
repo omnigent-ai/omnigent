@@ -33,6 +33,7 @@ from typing import cast
 import httpx
 
 from omnigent.debug_logging import debug_event
+from omnigent.mcp_selection import mcp_service_path
 from omnigent.runner import pending_approvals
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
@@ -228,7 +229,7 @@ class ProxyMcpManager:
         }
         try:
             resp = await self._omnigent_client.post(
-                f"/v1/mcp/{service}" if service else self._mcp_url,
+                mcp_service_path(service) if service else self._mcp_url,
                 json=payload,
                 headers={"X-Omnigent-Session-Id": self._session_id} if service else {},
                 timeout=30.0,
@@ -363,7 +364,7 @@ class ProxyMcpManager:
         service, separator, upstream_name = tool_name.partition("__")
         managed = bool(separator and service in self._registry_services)
         wire_name = upstream_name if managed else tool_name
-        url = f"/v1/mcp/{service}" if managed else self._mcp_url
+        url = mcp_service_path(service) if managed else self._mcp_url
 
         def _record_failure(
             exc: BaseException | None,

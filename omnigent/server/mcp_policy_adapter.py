@@ -9,15 +9,22 @@ from typing import Any
 from fastapi import HTTPException, Request, Response
 
 from omnigent.entities import Conversation
+from omnigent.errors import OmnigentError
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.mcp_gateway import gateway_backend
 from omnigent.server.mcp_identity import mcp_policy_actor, runner_authorized
 from omnigent.server.mcp_registry import McpRegistry, McpService
+from omnigent.server.mcp_validation import validate_rpc_header, validate_tool_call
 from omnigent.server.permissions import session_owner_id
 from omnigent.server.registry_gateway import execute_registry_tool, registry_user
 from omnigent.server.routes._auth_helpers import require_access, require_user
-from omnigent.server.routes._sessions.helpers import _build_actor, _load_agent_spec_for_session
+from omnigent.server.routes._sessions.helpers import (
+    _build_actor,
+    _load_agent_spec_for_session,
+    _mcp_error_response,
+    _mcp_ok_response,
+)
 from omnigent.server.routes._sessions.orchestration import _handle_mcp_tools_call
 from omnigent.server.routes.connections_base import ConnectionError
 from omnigent.spec.types import MCPServerConfig
@@ -33,6 +40,8 @@ class McpPolicyContext:
     service: McpService | None
     credential_user: str
     policy_actor: dict[str, str] | None
+    #: Return this refusal without running the tool or its policies.
+    tool_error: str | None = None
 
 
 class McpPolicyAdapter:
@@ -50,8 +59,56 @@ class McpPolicyAdapter:
         self.auth_provider = auth_provider
         self.permission_store = permission_store
 
+    async def preflight(
+        self, request: Request, service_id: str, *, bound_runner_only: bool = False
+    ) -> Response | None:
+        """Check Factory's gate, deferring target reads when a bound runner is required."""
+        if service_id != FACTORY_MCP_SERVICE:
+            return None
+        factory = getattr(request.app.state, "factory", None)
+        if factory is None:
+            return None
+        require_user(request, self.auth_provider)
+        tool_error = await factory.preflight_tool_request(request, gate_only=bound_runner_only)
+        if tool_error is None and not bound_runner_only:
+            return None
+        try:
+            body = await request.json()
+        except ValueError:
+            return _mcp_error_response(None, -32700, "Parse error: invalid JSON")
+        error = validate_rpc_header(body)
+        if error is not None:
+            return error
+        rpc_id = body.get("id")
+        params = body.get("params", {})
+        if not isinstance(params, dict):
+            return _mcp_error_response(rpc_id, -32602, "Expected object params")
+        if bound_runner_only and body.get("method") != "tools/call":
+            return None
+        error = validate_tool_call(params, rpc_id)
+        if error is not None:
+            return error
+        if bound_runner_only:
+            from omnigent.factory.tools import parse_tool_arguments
+
+            try:
+                parse_tool_arguments(params["name"], params.get("arguments", {}))
+            except OmnigentError as exc:
+                tool_error = exc.message
+        if tool_error is None:
+            return None
+        return _mcp_ok_response(
+            rpc_id,
+            {"content": [{"type": "text", "text": tool_error}], "isError": True},
+        )
+
     async def authorize(
-        self, request: Request, session_id: str, service_id: str
+        self,
+        request: Request,
+        session_id: str,
+        service_id: str,
+        *,
+        bound_runner_only: bool = False,
     ) -> McpPolicyContext:
         caller = require_user(request, self.auth_provider)
         await require_access(
@@ -61,7 +118,9 @@ class McpPolicyAdapter:
         if conv is None or conv.archived:
             raise HTTPException(404, "MCP session is unavailable")
         if service_id == FACTORY_MCP_SERVICE:
-            return await self._authorize_factory(request, conv, caller)
+            return await self._authorize_factory(
+                request, conv, caller, bound_runner_only=bound_runner_only
+            )
         spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, self.agent_store)
         config = (
             next(
@@ -90,7 +149,12 @@ class McpPolicyAdapter:
         )
 
     async def _authorize_factory(
-        self, request: Request, conv: Conversation, caller: str | None
+        self,
+        request: Request,
+        conv: Conversation,
+        caller: str | None,
+        *,
+        bound_runner_only: bool = False,
     ) -> McpPolicyContext:
         """Only the session's runner may reach Factory tools, and only while its gate is open.
 
@@ -100,19 +164,23 @@ class McpPolicyAdapter:
         factory = getattr(request.app.state, "factory", None)
         if factory is None or not factory.has_tool_providers():
             raise HTTPException(404, "MCP service is unavailable")
-        if not runner_authorized(request, conv):
+        if not runner_authorized(request, conv, bound_only=bound_runner_only):
             raise HTTPException(403, "Factory tools require the session's runner")
-        owner = await asyncio.to_thread(
-            session_owner_id, self.conversation_store, self.permission_store, conv
-        )
-        if not await asyncio.to_thread(factory.session_active, conv, owner):
-            raise HTTPException(403, "Factory isn't on for this session")
+        actor = mcp_policy_actor(request, conv, caller)
+        tool_error = await factory.preflight_tool_request(request, conv, actor)
+        if tool_error is None:
+            owner = await asyncio.to_thread(
+                session_owner_id, self.conversation_store, self.permission_store, conv
+            )
+            if not await asyncio.to_thread(factory.session_active, conv, owner):
+                raise HTTPException(403, "Factory isn't on for this session")
         return McpPolicyContext(
             conv,
             MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry"),
             None,
             registry_user(_build_actor(caller)),
-            mcp_policy_actor(request, conv, caller),
+            actor,
+            tool_error,
         )
 
     async def list_tools(
@@ -136,6 +204,14 @@ class McpPolicyAdapter:
         rpc_id: int | str | None,
         params: dict[str, Any],
     ) -> Response:
+        if context.tool_error is not None:
+            return _mcp_ok_response(
+                rpc_id,
+                {
+                    "content": [{"type": "text", "text": context.tool_error}],
+                    "isError": True,
+                },
+            )
         name = f"{context.config.name}__{params['name']}"
 
         async def execute(arguments: dict[str, Any]) -> dict[str, Any]:

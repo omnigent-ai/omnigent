@@ -24,12 +24,12 @@ answer, how a pending review is finished or discarded, and the commit history.
   which keeps the text.
 - `finish-review`: With a pending review, the **Review** button reads **Finish
   review · N**, where N is the number of pending comments. It opens the menu
-  that submits the review. ⌘K lists **Finish Review…**. While a change to the
+  that submits the review. ⌘K lists **Finish review…**. While a change to the
   review isn't confirmed, the button reads **Review unconfirmed**, and the
   review can't be submitted.
-- `discard-review`: The Review menu offers **Discard Review…**, and ⌘K offers
-  **Discard Pending Review…**. Both ask **Discard your pending review?**, with
-  the number of comments to delete, before **Discard Review** deletes them. The
+- `discard-review`: The Review menu offers **Discard review…**, and ⌘K offers
+  **Discard pending review…**. Both ask **Discard your pending review?**, with
+  the number of comments to delete, before **Discard review** deletes them. The
   Review button reads **Discarding review…** until GitHub answers. Where the
   number of comments is unknown, both are off. Only ⌘K gives the reason
   **Discard it on GitHub.**
@@ -46,6 +46,27 @@ answer, how a pending review is finished or discarded, and the commit history.
   account, it is a menu headed **For owner/repo on this session’s host**. Its
   choice applies to that repository for every session on the host. The menu
   waits while a change to the repository is unconfirmed.
+- `sub-agent-pull-request`: A pull request that only one of the session's
+  sub-agents links, opened from the session's Pull Requests list, shows
+  **<sub-agent> linked this pull request.** in place of its details. The
+  session's host doesn't read a pull request the session doesn't link.
+  **Open <sub-agent>** opens that sub-agent's session, where the pull request
+  shows in full, and **Open on GitHub** opens the pull request there. The list
+  row's menu offers the same **Open <sub-agent>**.
+- `changes-viewed-progress`: The Changes tab's toolbar starts with how many of the
+  pull request's files are viewed, in place of its file count: a ring that fills as
+  files are marked **Viewed**, and **3 / 6 viewed**. It counts every file whatever the
+  filters show, except one whose changes can never be compared, and adds **· 4 shown**
+  while filters or a search list fewer. It reads to assistive tech as **3 of 6 files
+  viewed**. The tabs sidebar's Diffs review (`workspace_sidebar_v2`) shows the same; a
+  review without viewed marks, such as a stack's, keeps **6 files**.
+- `changes-narrow-toolbar`: With `pull_requests_v2` on, a Changes or Diffs review under
+  440 px wide keeps only its counts, **Diff options**, find, the conversation arrows
+  and the tree toggle in its toolbar. **Diff options** lists the filters (languages,
+  test files, generated and owned files, **Clear filters**), then the whitespace and
+  collapse toggles, sorting and **Wrap long lines**, and lights up while any of them
+  is on. ⌘K's **Filter changed files** opens it. With the flag off, the narrow toolbar
+  keeps its filter button and **More view options** menu.
 
 - `chat-link-menu`: A pull request link in chat opens a menu that links it to
   the session, opens it in a tab of the workspace sidebar or on GitHub, or copies
@@ -97,12 +118,19 @@ manual steps after them check the labels.
   (“lets the owner delete a draft and discard the review”) and
   `web/src/pullRequestReviews/usePendingFinish.hosts.test.tsx`. Manually, start
   a review with one comment, open the **Review** menu and choose **Discard
-  Review…**. Confirm the dialog names one comment. Choose **Discard Review** and
+  review…**. Confirm the dialog names one comment. Choose **Discard review** and
   confirm that GitHub shows no pending review.
 - `commit-history`:
   `web/src/pullRequestCommitHistory/PullRequestCommitHistory.test.tsx`.
   Manually, open Commits, type part of a commit SHA in **Find commits**, and
   open the matching card. Its changes show.
+- `changes-viewed-progress`: `web/src/components/diff-review/DiffReview.test.tsx`,
+  `web/src/components/diff-review/viewedFiles.test.ts`,
+  `tests/e2e_ui/github/test_new_pull_request_page.py` and
+  `tests/e2e_ui/files/test_diffs_review.py`. Manually, open Changes and mark a file
+  **Viewed**: the ring at the toolbar's left fills by one file's share and the count
+  goes up by one. Choose **Skip test files**: the count stays and notes how many are
+  shown.
 - `header-account`: unit tests only, in
   `web/src/pullRequestPage/PullRequestAccountTrigger.test.tsx` and the header's
   account tests in `web/src/newPullRequestPage/shell/PullRequestPanel.test.tsx`.

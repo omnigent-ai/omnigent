@@ -5213,10 +5213,8 @@ class _CodexTerminalCli:
 
     :param command: Configured ``harness.codex-native.command`` wrapper, e.g.
         ``"user-codex-wrapper"``, or ``None`` to run the app-server's Codex binary.
-    :param wrapper_args: Configured args that prefix *command* verbatim, e.g.
-        ``("codex", "--")``. Empty without a configured command.
-    :param codex_args: Configured args passed to Codex itself when there is
-        no wrapper, e.g. ``("--sandbox", "danger-full-access")``.
+    :param wrapper_args: Arguments passed verbatim to the wrapper, e.g. ``("codex", "--")``.
+    :param codex_args: Configured Codex arguments whose permissions can be applied at preload.
     :param codex_cli_version: Probed wrapper Codex version on a wrapped resume,
         otherwise the app-server's, e.g. ``(0, 154, 0)``; ``None`` when unknown.
     """
@@ -5250,6 +5248,9 @@ async def _resolve_codex_terminal_cli(
         resolve_harness_args,
         resolve_harness_config,
     )
+    from omnigent.harnesses.codex_native.app_server import (
+        codex_remote_resume_omits_permission_args,
+    )
     from omnigent.inner.codex_executor import _codex_cli_version
 
     # Read project config from the session workspace; the runner's cwd may be gone.
@@ -5267,6 +5268,7 @@ async def _resolve_codex_terminal_cli(
             codex_args=configured_args,
             codex_cli_version=app_server.codex_cli_version,
         )
+    wrapper_end = len(configured_args)
     if not resume:
         codex_cli_version = app_server.codex_cli_version
     else:
@@ -5278,10 +5280,16 @@ async def _resolve_codex_terminal_cli(
                 "retaining the app-server-based compatibility fallback",
                 command,
             )
+        if codex_remote_resume_omits_permission_args(codex_cli_version):
+            # An outer launcher can have its own "--" and permission-like flags.
+            for index in range(1, len(configured_args)):
+                if configured_args[index - 1 : index + 1] == ("codex", "--"):
+                    wrapper_end = index + 1
+                    break
     return _CodexTerminalCli(
         command=command,
-        wrapper_args=configured_args,
-        codex_args=(),
+        wrapper_args=configured_args[:wrapper_end],
+        codex_args=configured_args[wrapper_end:],
         codex_cli_version=codex_cli_version,
     )
 
@@ -6709,6 +6717,18 @@ async def _apply_codex_launch_plan_mode(
         raise RuntimeError(message) from exc
 
 
+def _codex_forwarder_auth_headers(auth_token: str | None) -> dict[str, str]:
+    """Keep the runner's binding on its own transcript and child-registration requests."""
+    from omnigent.runner._entry import _runner_tunnel_binding_token_from_env
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+
+    headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+    binding_token = _runner_tunnel_binding_token_from_env()
+    if binding_token is not None:
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
+    return headers
+
+
 async def _codex_discover_thread_and_forward(
     *,
     session_id: str,
@@ -7045,7 +7065,7 @@ async def _codex_discover_thread_and_forward(
         server_url = _required_runner_env("RUNNER_SERVER_URL")
         auth_factory = await asyncio.to_thread(_make_auth_token_factory)
         auth_token = await asyncio.to_thread(auth_factory) if auth_factory is not None else None
-        headers: dict[str, str] = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+        headers = _codex_forwarder_auth_headers(auth_token)
 
         # Mirror the discovered Codex thread id onto the Omnigent session as its
         # external_session_id, the same way claude-native records its
@@ -7184,7 +7204,7 @@ async def _codex_forward_known_thread(
         server_url = _required_runner_env("RUNNER_SERVER_URL")
         auth_factory = await asyncio.to_thread(_make_auth_token_factory)
         auth_token = await asyncio.to_thread(auth_factory) if auth_factory is not None else None
-        headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+        headers = _codex_forwarder_auth_headers(auth_token)
         await supervise_forwarder(
             base_url=server_url,
             headers=headers,
@@ -8813,6 +8833,21 @@ def _claude_terminal_launch_env(
     """
     Return the environment the native Claude terminal process starts with.
 
+    See :func:`_resolve_claude_terminal_launch_env`.
+
+    :param spec: The Claude terminal launch spec.
+    :param require_resolved: Refuse unmodeled wrappers for strict MCP discovery.
+    :returns: The effective environment.
+    """
+    return _resolve_claude_terminal_launch_env(spec, require_resolved=require_resolved)[0]
+
+
+def _resolve_claude_terminal_launch_env(
+    spec: TerminalEnvSpec, *, require_resolved: bool = False
+) -> tuple[dict[str, str], bool]:
+    """
+    Return the environment the native Claude terminal process starts with.
+
     Mirrors the pane launch: the runner environment (when inherited), the
     spec's overrides and removals, then the options and assignments of an
     ``env`` wrapper command. Trust seeding uses it so the runner writes the
@@ -8822,7 +8857,8 @@ def _claude_terminal_launch_env(
         ``command="env"`` and ``args=["CLAUDE_CONFIG_DIR=/srv/claude", "claude"]``.
     :param require_resolved: Refuse unmodeled wrappers for strict MCP discovery.
     :returns: The effective environment, e.g.
-        ``{"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/srv/claude"}``.
+        ``{"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/srv/claude"}``, and
+        ``True`` only when the command is Claude or a modeled ``env`` wrapper of it.
     """
     env = _claude_terminal_pre_wrapper_env(spec)
     wrapper = env_wrapper_environment(spec.command or "", list(spec.args), env)
@@ -8850,7 +8886,16 @@ def _claude_terminal_launch_env(
         for key in wrapper.unset:
             env.pop(key, None)
         env.update(wrapper.variables)
-    return env
+    # Only Claude itself, directly or as the target of a modeled env wrapper,
+    # is positively resolved; other wrappers may change the environment.
+    target = (
+        env_wrapper_command(
+            spec.command or "", list(spec.args), _claude_terminal_pre_wrapper_env(spec)
+        )
+        if wrapper is not None
+        else (spec.command or "", [])
+    )
+    return env, target is not None and Path(target[0]).name == "claude"
 
 
 def _publish_terminal_pending(
@@ -10583,7 +10628,7 @@ async def _auto_create_claude_terminal(
         from omnigent.mcp_inheritance import resolve_mcp_inheritance
 
         launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env)
-        launch_env = _claude_terminal_launch_env(
+        launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
             env_spec, require_resolved=not resolve_mcp_inheritance("claude-native").inherit
         )
         wrapped_command = env_wrapper_command(
@@ -10595,6 +10640,7 @@ async def _auto_create_claude_terminal(
             env=launch_env,
             active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
             claude_args=wrapped_command[1] if wrapped_command is not None else env_spec.args,
+            launch_env_resolved=launch_env_resolved,
         )
         ensure_claude_workspace_trusted(launch_cwd, env=launch_env, added_dirs=trusted_added_dirs)
     except BaseException as seed_error:
@@ -10634,6 +10680,28 @@ async def _auto_create_claude_terminal(
         env_spec.scrollback,
         extra={"session_id": session_id},
     )
+    from omnigent.harnesses.claude_native.caller_settings import (
+        claude_settings_args_start,
+        prepare_claude_caller_settings,
+    )
+
+    settings_start = claude_settings_args_start(
+        env_spec.command or "",
+        list(env_spec.args),
+        len(launch_args) - len(claude_args),
+        _claude_terminal_pre_wrapper_env(env_spec),
+        selected_command=launch_command,
+    )
+
+    async def prepare_settings(instance: TerminalInstance) -> None:
+        await prepare_claude_caller_settings(
+            instance,
+            bridge_dir=bridge_dir,
+            args_start=settings_start,
+            active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+            selected_command=launch_command,
+        )
+
     timings.mark("prepare_terminal")
     try:
         terminal_view = await resource_registry.launch_required_terminal(
@@ -10645,6 +10713,7 @@ async def _auto_create_claude_terminal(
             # Mark this as the claude-native agent terminal so its pane
             # activity drives the session's PTY-derived working status.
             resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
+            prepare_terminal=prepare_settings,
         )
     except (Exception, asyncio.CancelledError) as launch_error:
         release_offer()

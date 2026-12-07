@@ -8,10 +8,9 @@ import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { type Conversation, useProjects } from "@/hooks/useConversations";
 import { useActiveRootSessionId } from "@/hooks/useSession";
 import { useSessionActionRestrictions } from "@/hooks/useSessionActionRestrictions";
-import { SidebarDataContext } from "@/hooks/useSidebarData";
+import { SidebarDataContext, useSidebarViewerId } from "@/hooks/useSidebarData";
 import { useOpenSessionWindow } from "@/hooks/useOpenSessionWindow";
 import { useConversationReadState } from "@/hooks/useUnseenConversations";
-import { useViewerId } from "@/hooks/useViewerId";
 import { canCreateAutomationFromSession } from "@/lib/automationFromSession";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSingleUserMode } from "@/lib/capabilities";
@@ -30,7 +29,7 @@ export function useSessionCommandFacts(
   conversation: Conversation | null,
 ): SessionCommandFacts | null {
   const sessionId = conversation?.id ?? null;
-  const viewerId = useViewerId();
+  const viewerId = useSidebarViewerId();
   const serverInfo = useServerInfo();
   const { data: projects } = useProjects();
   const atPinCapacity = useContext(PinCapacityContext);
