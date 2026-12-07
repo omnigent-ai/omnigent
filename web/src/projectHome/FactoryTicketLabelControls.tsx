@@ -146,7 +146,7 @@ export function TicketLabelChips({
   );
 }
 
-/** Card labels expand on keyboard focus and retain their chip text in the tooltip. */
+/** Compact card labels keep their full text accessible and available on hover. */
 function CompactLabel({
   label,
   ask,
@@ -173,10 +173,10 @@ function CompactLabel({
           <span
             role="img"
             aria-label={text}
-            className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md bg-muted/60 text-muted-foreground group-focus-visible/ticket-card:h-auto group-focus-visible/ticket-card:w-auto group-focus-visible/ticket-card:max-w-full group-focus-visible/ticket-card:px-1.5 group-focus-visible/ticket-card:py-1 pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1"
+            className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md bg-muted/60 text-muted-foreground pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1"
           >
             <Icon aria-hidden className="size-3.5 shrink-0" />
-            <span className="sr-only group-focus-visible/ticket-card:not-sr-only group-focus-visible/ticket-card:min-w-0 group-focus-visible/ticket-card:text-xs group-focus-visible/ticket-card:break-words pointer-coarse:not-sr-only pointer-coarse:min-w-0 pointer-coarse:text-xs pointer-coarse:break-words">
+            <span className="sr-only pointer-coarse:not-sr-only pointer-coarse:min-w-0 pointer-coarse:text-xs pointer-coarse:break-words">
               {text}
             </span>
           </span>
