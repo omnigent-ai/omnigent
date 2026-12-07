@@ -1140,7 +1140,6 @@ describe("Factory project KPI definitions", () => {
   });
 
   it("creates an unmeasured definition and can explicitly clear the complete set", async () => {
-    vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
     let current = { revision: 0, kpis: [] as (typeof unmeasured)[] };
     const recorded = serve({
       owned: true,

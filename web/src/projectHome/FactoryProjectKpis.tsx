@@ -80,6 +80,79 @@ export function FactoryProjectKpis({
   if (denied) return null;
   const current = kpis.data;
   const revision = current?.revision;
+  function renderBody() {
+    if (editing && access.owner)
+      return (
+        <KpiEditor
+          projectId={projectId}
+          current={editing}
+          rows={rows}
+          setRows={setRows}
+          saveError={saveError}
+          setSaveError={setSaveError}
+          onClose={() => {
+            setEditing(null);
+            setSaveError(null);
+          }}
+        />
+      );
+    if (kpis.isPending) return <p role="status">Loading KPIs…</p>;
+    if (kpis.isError)
+      return (
+        <div className="space-y-2">
+          <p role="alert">KPI definitions unavailable.</p>
+          <Button variant="outline" onClick={() => void kpis.refetch()}>
+            Retry KPIs
+          </Button>
+        </div>
+      );
+    if (current?.readable === false)
+      return (
+        <p role="alert">These saved KPI definitions cannot be read. They have been preserved.</p>
+      );
+    if (current)
+      return (
+        <>
+          {current.kpis.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No KPI definitions yet.</p>
+          ) : (
+            <ul className="grid gap-3 @lg/kpis:grid-cols-2">
+              {current.kpis.map((kpi) => (
+                <li key={kpi.name} className="space-y-2 rounded-lg border p-3">
+                  <h3 className="font-medium wrap-break-word">{kpi.name}</h3>
+                  <p className="text-sm text-muted-foreground">{kpi.why}</p>
+                  <p className="text-sm">{FACTORY_KPI_METRICS[kpi.metric]?.label ?? kpi.metric}</p>
+                  {kpi.target !== null && (
+                    <p className="text-sm">
+                      Target: {kpi.direction === "at_most" ? "At most" : "At least"}{" "}
+                      {kpi.target.toLocaleString()} {FACTORY_KPI_METRICS[kpi.metric]?.unit ?? ""}
+                    </p>
+                  )}
+                  {kpi.not_measured_reason && (
+                    <p className="text-sm text-muted-foreground">{kpi.not_measured_reason}</p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          <p className="text-xs text-muted-foreground">
+            Definitions only. Measured values and trends are not shown here.
+          </p>
+          {access.owner && typeof revision === "number" && Number.isSafeInteger(revision) && (
+            <Button
+              variant="outline"
+              onClick={() => {
+                setRows(current.kpis.length ? current.kpis.map(draft) : [draft()]);
+                setEditing({ ...current, revision });
+              }}
+            >
+              {current.kpis.length ? "Edit KPIs" : "Add KPIs"}
+            </Button>
+          )}
+        </>
+      );
+    return null;
+  }
   return (
     <Dialog
       open={open}
@@ -103,72 +176,7 @@ export function FactoryProjectKpis({
             Targets for this project. Only the project owner or its Lead can change them.
           </DialogDescription>
         </DialogHeader>
-        {editing && access.owner ? (
-          <KpiEditor
-            projectId={projectId}
-            current={editing}
-            rows={rows}
-            setRows={setRows}
-            saveError={saveError}
-            setSaveError={setSaveError}
-            onClose={() => {
-              setEditing(null);
-              setSaveError(null);
-            }}
-          />
-        ) : kpis.isPending ? (
-          <p role="status">Loading KPIs…</p>
-        ) : kpis.isError ? (
-          <div className="space-y-2">
-            <p role="alert">KPI definitions unavailable.</p>
-            <Button variant="outline" onClick={() => void kpis.refetch()}>
-              Retry KPIs
-            </Button>
-          </div>
-        ) : current?.readable === false ? (
-          <p role="alert">These saved KPI definitions cannot be read. They have been preserved.</p>
-        ) : current ? (
-          <>
-            {current.kpis.length === 0 ? (
-              <p className="text-sm text-muted-foreground">No KPI definitions yet.</p>
-            ) : (
-              <ul className="grid gap-3 @lg/kpis:grid-cols-2">
-                {current.kpis.map((kpi) => (
-                  <li key={kpi.name} className="space-y-2 rounded-lg border p-3">
-                    <h3 className="font-medium wrap-break-word">{kpi.name}</h3>
-                    <p className="text-sm text-muted-foreground">{kpi.why}</p>
-                    <p className="text-sm">
-                      {FACTORY_KPI_METRICS[kpi.metric]?.label ?? kpi.metric}
-                    </p>
-                    {kpi.target !== null && (
-                      <p className="text-sm">
-                        Target: {kpi.direction === "at_most" ? "At most" : "At least"}{" "}
-                        {kpi.target.toLocaleString()} {FACTORY_KPI_METRICS[kpi.metric]?.unit ?? ""}
-                      </p>
-                    )}
-                    {kpi.not_measured_reason && (
-                      <p className="text-sm text-muted-foreground">{kpi.not_measured_reason}</p>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-            <p className="text-xs text-muted-foreground">
-              Definitions only. Measured values and trends are not shown here.
-            </p>
-            {access.owner && typeof revision === "number" && Number.isSafeInteger(revision) && (
-              <Button
-                variant="outline"
-                onClick={() => {
-                  setRows(current.kpis.length ? current.kpis.map(draft) : [draft()]);
-                  setEditing({ ...current, revision });
-                }}
-              >
-                {current.kpis.length ? "Edit KPIs" : "Add KPIs"}
-              </Button>
-            )}
-          </>
-        ) : null}
+        {renderBody()}
       </DialogContent>
     </Dialog>
   );
@@ -216,6 +224,12 @@ function KpiEditor({
     saveError.status === 409 &&
     saveError.code === "kpi_definitions_unreadable";
   const busy = save.isPending || reload.isPending;
+  function conflictHint() {
+    if (unreadable) return " Saved definitions are preserved. Discard this draft and reload.";
+    if (refused)
+      return " If definitions changed, discard this draft and reload before saving again. Otherwise retry when the reported limit is resolved.";
+    return null;
+  }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || !event.currentTarget.reportValidity()) return;
@@ -265,10 +279,7 @@ function KpiEditor({
       {saveError && (
         <p role="alert" className="text-sm text-destructive">
           {writeErrorMessage(saveError)}
-          {unreadable
-            ? " Saved definitions are preserved. Discard this draft and reload."
-            : refused &&
-              " If definitions changed, discard this draft and reload before saving again. Otherwise retry when the reported limit is resolved."}
+          {conflictHint()}
         </p>
       )}
       {reload.error && (
@@ -315,6 +326,10 @@ function KpiFields({
 }) {
   const label = (name: string) => `KPI ${index + 1} ${name}`;
   const metricInfo = FACTORY_KPI_METRICS[row.metric];
+  let targetLabel = "Target";
+  if (row.metric === "none") targetLabel = "Target (optional)";
+  else if (metricInfo?.unit) targetLabel = `Target (${metricInfo.unit})`;
+
   return (
     <fieldset disabled={disabled} className="grid gap-3 rounded-lg border p-3 @lg/kpis:grid-cols-2">
       <legend className="px-1 text-sm font-medium">KPI {index + 1}</legend>
@@ -388,11 +403,7 @@ function KpiFields({
         </Select>
       </div>
       <label className="space-y-1 text-sm">
-        {row.metric === "none"
-          ? "Target (optional)"
-          : metricInfo?.unit
-            ? `Target (${metricInfo.unit})`
-            : "Target"}
+        {targetLabel}
         <Input
           aria-label={label("target")}
           type="number"
