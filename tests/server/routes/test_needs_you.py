@@ -358,7 +358,7 @@ async def test_an_otto_card_prompt_asks_the_person_to_confirm_on_otto(
     ]
 
 
-async def test_a_permission_prompt_in_otto_links_to_otto_and_others_keep_their_page(
+async def test_a_prompt_in_otto_links_to_otto_and_others_keep_their_page(
     server: Any, db_uri: str
 ) -> None:
     _, client = server
@@ -369,16 +369,18 @@ async def test_a_permission_prompt_in_otto_links_to_otto_and_others_keep_their_p
     ordinary = _session(db_uri, ALICE, "Fix the nightly sync")
     _approval(otto, "elicit_shell_otto")
     _approval(ordinary, "elicit_shell_ordinary")
+    _question(otto, "elicit_question_otto", "Which folder?")
+    _question(ordinary, "elicit_question_ordinary", "Which branch?")
 
     alice = await _needs_you(client, ALICE)
 
-    hrefs = {
-        item["refs"]["session_id"]: item["href"]
-        for item in alice["items"]
-        if item["kind"] == "approval"
+    hrefs = {item["refs"]["elicitation_id"]: item["href"] for item in alice["items"]}
+    assert hrefs == {
+        "elicit_shell_otto": "/otto",
+        "elicit_question_otto": "/otto",
+        "elicit_shell_ordinary": f"/approve/{ordinary}/elicit_shell_ordinary",
+        "elicit_question_ordinary": f"/c/{ordinary}",
     }
-    assert hrefs == {otto: "/otto", ordinary: f"/approve/{ordinary}/elicit_shell_ordinary"}
-    assert _titles(alice) == [APPROVAL_TITLE, APPROVAL_TITLE]
 
 
 async def test_approvals_come_before_questions_and_the_cap_reports_more(

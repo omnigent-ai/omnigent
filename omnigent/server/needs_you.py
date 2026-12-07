@@ -429,7 +429,9 @@ def read_session_prompts(inputs: NeedsYouInputs) -> SourceRead:
                     title=f"Reply to {session_label or 'a session'}",
                     where=_where(project.name if project else None, session_label),
                     waiting_since=raised_at,
-                    href=f"/c/{quote(holder, safe='')}",
+                    href="/otto"
+                    if _is_otto_session(conversation)
+                    else f"/c/{quote(holder, safe='')}",
                     project=project_ref,
                     refs=refs,
                 )
