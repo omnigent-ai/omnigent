@@ -49,9 +49,9 @@ def classify_response(response: httpx.Response) -> CallOutcome:
 class CredentialRejections:
     """Report once when every recent server call failed on credentials.
 
-    Calls count only while the runner's tunnel is connected. During an outage a
-    missing token says nothing about the sign-in, and the reconnect handles its own
-    rejections while the runner waits for a new login.
+    Calls count only while the runner's tunnel is connected, and each connection
+    starts a new window. During an outage a missing token says nothing about the
+    sign-in, and the reconnect handles its own rejections.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
@@ -63,21 +63,27 @@ class CredentialRejections:
         self._first_failure_at: float | None = None
         self._failure_count = 0
         self._on_rejected: Callable[[], None] | None = None
-        self._tunnel_connected: Callable[[], bool] = lambda: False
+        self._tunnel_connection: Callable[[], int | None] = lambda: None
+        self._failures_connection: int | None = None
 
     def watch(
-        self, *, on_rejected: Callable[[], None], tunnel_connected: Callable[[], bool]
+        self,
+        *,
+        on_rejected: Callable[[], None],
+        tunnel_connection: Callable[[], int | None],
     ) -> None:
         """Start reporting persistent rejection.
 
         :param on_rejected: Called once, from any thread, when the rejection persisted.
-        :param tunnel_connected: Whether the runner's tunnel is connected right now.
+        :param tunnel_connection: Number of the runner's open tunnel connection, or
+            ``None`` while it is disconnected.
         """
         with self._lock:
             self._first_failure_at = None
             self._failure_count = 0
+            self._failures_connection = None
             self._on_rejected = on_rejected
-            self._tunnel_connected = tunnel_connected
+            self._tunnel_connection = tunnel_connection
 
     def unwatch(self) -> None:
         """Stop reporting."""
@@ -91,11 +97,14 @@ class CredentialRejections:
                 self._first_failure_at = None
                 self._failure_count = 0
                 return
-            if outcome is CallOutcome.INCONCLUSIVE or not self._tunnel_connected():
+            connection = self._tunnel_connection()
+            if outcome is CallOutcome.INCONCLUSIVE or connection is None:
                 return
             now = self._clock()
-            if self._first_failure_at is None:
+            if self._first_failure_at is None or connection != self._failures_connection:
                 self._first_failure_at = now
+                self._failure_count = 0
+                self._failures_connection = connection
             self._failure_count += 1
             callback = self._on_rejected
             if (

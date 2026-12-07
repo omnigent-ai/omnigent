@@ -26,13 +26,13 @@ class _Clock:
 
 
 def _watched(
-    *, connected: list[bool] | None = None
+    *, connection: list[int | None] | None = None
 ) -> tuple[CredentialRejections, _Clock, list[str]]:
     clock = _Clock()
     tracker = CredentialRejections(clock=clock)
     fired: list[str] = []
-    state = connected if connected is not None else [True]
-    tracker.watch(on_rejected=lambda: fired.append("rejected"), tunnel_connected=lambda: state[0])
+    state = connection if connection is not None else [1]
+    tracker.watch(on_rejected=lambda: fired.append("rejected"), tunnel_connection=lambda: state[0])
     return tracker, clock, fired
 
 
@@ -88,17 +88,33 @@ def test_a_forbidden_call_neither_counts_nor_restarts() -> None:
 
 
 def test_failures_are_ignored_while_the_tunnel_is_disconnected() -> None:
-    connected = [False]
-    tracker, clock, fired = _watched(connected=connected)
+    connection: list[int | None] = [None]
+    tracker, clock, fired = _watched(connection=connection)
     for outcome in [CallOutcome.NO_TOKEN, CallOutcome.REFUSED] * 3:
         tracker.record(outcome)
         clock.now += CREDENTIAL_REJECTION_WINDOW_S
     assert fired == []
-    connected[0] = True
+    connection[0] = 1
     tracker.record(CallOutcome.NO_TOKEN)
     clock.now += CREDENTIAL_REJECTION_WINDOW_S
     tracker.record(CallOutcome.REFUSED)
     tracker.record(CallOutcome.NO_TOKEN)
+    assert fired == ["rejected"]
+
+
+def test_a_reconnect_restarts_the_window() -> None:
+    connection: list[int | None] = [1]
+    tracker, clock, fired = _watched(connection=connection)
+    tracker.record(CallOutcome.NO_TOKEN)
+    tracker.record(CallOutcome.NO_TOKEN)
+    connection[0] = None
+    clock.now += CREDENTIAL_REJECTION_WINDOW_S * 2
+    connection[0] = 2
+    tracker.record(CallOutcome.REFUSED)
+    assert fired == []
+    tracker.record(CallOutcome.REFUSED)
+    clock.now += CREDENTIAL_REJECTION_WINDOW_S
+    tracker.record(CallOutcome.REFUSED)
     assert fired == ["rejected"]
 
 

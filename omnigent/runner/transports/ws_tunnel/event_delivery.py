@@ -55,6 +55,7 @@ class RunnerEventDispatcher:
     def __init__(self) -> None:
         self._state = "disconnected"
         self._state_changed = asyncio.Event()
+        self._connections = 0
         self._ever_ready = False
         self._send: Callable[[str], Awaitable[None]] | None = None
         self._pending: dict[str, asyncio.Future[EventAckFrame]] = {}
@@ -73,9 +74,9 @@ class RunnerEventDispatcher:
         return self._outstanding > 0
 
     @property
-    def tunnel_connected(self) -> bool:
-        """Whether a tunnel connection to the server is open."""
-        return self._state != "disconnected"
+    def tunnel_connection(self) -> int | None:
+        """Number of the open tunnel connection, or ``None`` while disconnected."""
+        return None if self._state == "disconnected" else self._connections
 
     @property
     def last_dispatch_at(self) -> float | None:
@@ -95,6 +96,7 @@ class RunnerEventDispatcher:
     def connected(self, send: Callable[[str], Awaitable[None]]) -> None:
         """Start capability negotiation for this connection generation."""
         self._send = send
+        self._connections += 1
         self._set_state("negotiating")
 
     async def _mode(self, *, initial_fallback: bool, preview: bool = False) -> bool:

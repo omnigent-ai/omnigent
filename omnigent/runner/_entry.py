@@ -2465,11 +2465,13 @@ async def _run_tunnel_from_env() -> None:
         wait_tasks.add(idle_task)
 
     def _report_credentials_rejected() -> None:
-        loop.call_soon_threadsafe(credentials_rejected.set)
+        # An auth worker thread can report after this loop has closed.
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(credentials_rejected.set)
 
     credential_rejections.tracker.watch(
         on_rejected=_report_credentials_rejected,
-        tunnel_connected=lambda: event_dispatcher.tunnel_connected,
+        tunnel_connection=lambda: event_dispatcher.tunnel_connection,
     )
     try:
         done, _ = await asyncio.wait(
