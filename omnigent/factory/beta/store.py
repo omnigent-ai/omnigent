@@ -1117,21 +1117,12 @@ class SqlAlchemyBetaFactoryStore:
         try:
             return self._write("put_attention", write)
         except BetaCapError as exc:
-            # The transaction rolled back; retain human attention even without scan progress.
+            # A notification needs its scan watermark to survive marker eviction.
             _logger.warning("Skipped attention progress over its cap: %s", exc)
             if scan is not None:
                 from omnigent.factory.beta.hooks import count_refused
 
                 count_refused("AttentionCursorCap")
-                if message_id is not None:
-                    return self.put_attention(
-                        project_id,
-                        owner_id,
-                        session_id,
-                        message_id,
-                        status,
-                        before_position=before_position,
-                    )
             return False
 
     def clear_attention(self, owner_id: str | None, session_id: str, message_id: str) -> bool:

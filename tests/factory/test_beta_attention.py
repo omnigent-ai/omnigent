@@ -157,6 +157,7 @@ def test_ttl_purge_frees_the_entry(
         cap = {"project_total_cap": 1} if kind == "cursor-total" else {"cap": 1}
         kind = "attention_cursor"
         monkeypatch.setitem(DOC_KINDS, kind, replace(DOC_KINDS[kind], **cap))
+        monkeypatch.setitem(DOC_KINDS, "attention", replace(DOC_KINDS["attention"], cap=1))
         key = "session:" + "a" * 32
         progress = {"v": 1, "completed": 10, "target": 10, "before": None, "status": "completed"}
         assert not store.put_attention(
@@ -164,7 +165,7 @@ def test_ttl_purge_frees_the_entry(
         )
         cursor = store.get_doc(project, kind, key)
         assert cursor.expires_day == day_of(clock.now) + 30
-        assert store.put_attention(
+        notified = store.put_attention(
             project,
             None,
             "other",
@@ -173,10 +174,22 @@ def test_ttl_purge_frees_the_entry(
             scan=("other:" + "a" * 32, None, progress, 5),
         )
         assert store.get_doc(project, kind, "other:" + "a" * 32) is None
-        marker = store.get_doc(_scope(store, None), "attention", "other")
-        assert marker is not None and marker.payload["pending"] is True
-        assert marker.payload["message_id"] == "new-human"
+        # Clear and real eviction must not let a refused cursor replay the same completion.
+        assert store.clear_attention(None, "other", "new-human") == notified
+        clock.now += 1
+        assert store.put_attention(project, None, "newer", "another-human", "completed")
+        assert store.get_doc(_scope(store, None), "attention", "other") is None
+        assert not store.put_attention(
+            project,
+            None,
+            "other",
+            "new-human",
+            "completed",
+            scan=("other:" + "a" * 32, None, progress, 5),
+        )
+        assert store.get_doc(_scope(store, None), "attention", "other") is None
         assert store.put_doc(project, "mandate_proposal", "a" * 32, {"v": 1})
+        assert not notified
         clock.now += 31 * 86400
         assert store.purge_steps()[0]().deleted >= 1
         assert store.get_doc(project, kind, key) is None
