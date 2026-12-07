@@ -89,6 +89,7 @@ import { getCurrentUserId } from "@/lib/identity";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
 import { TICKET_ASK_PARAM, ticketPanelSearch } from "./projectHomeNavigation";
 import { TicketAgents } from "./TicketAgents";
+import { TicketAskButton } from "./TicketAskButton";
 import {
   ASSIGNEE_LABEL_KEY,
   assigneeChanges,
@@ -846,6 +847,7 @@ function TicketDetails({
               <TicketCommentComposer
                 projectId={projectId}
                 ticketId={ticketId}
+                ticket={ticket}
                 comment={comment}
                 prefill={composerPrefill}
               />
@@ -1123,11 +1125,13 @@ interface ComposerPrefill {
 function TicketCommentComposer({
   projectId,
   ticketId,
+  ticket,
   comment,
   prefill,
 }: {
   projectId: string;
   ticketId: string;
+  ticket: ProjectTicket;
   comment: ReturnType<typeof useTicketActions>["comment"];
   prefill?: ComposerPrefill | null;
 }) {
@@ -1291,6 +1295,7 @@ function TicketCommentComposer({
               Attach link
             </Button>
             <TicketImageAttachButton onFiles={images.attach} disabled={comment.isPending} />
+            <TicketAskButton projectId={projectId} ticket={ticket} disabled={comment.isPending} />
           </div>
           <Button
             type="submit"

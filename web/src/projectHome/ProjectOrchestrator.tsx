@@ -10,13 +10,7 @@ import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { useSessionAgent } from "@/hooks/useAgents";
 import { useCanStartSideChat } from "@/hooks/usePermissions";
 import { useSession } from "@/hooks/useSession";
-import {
-  newPendingSideChatId,
-  SIDE_CHAT_COMMAND_PREFIX,
-  supportsSideChat,
-  usesNativeSideChatFork,
-} from "@/lib/sideChat";
-import { useChatStore } from "@/store/chatStore";
+import { supportsSideChat } from "@/lib/sideChat";
 import { getSessionSlim, rolloverOrchestrator } from "@/lib/sessionsApi";
 import { showToast } from "@/components/ui/toast";
 import { mergeTaggedDrafts } from "@/lib/composerMentions";
@@ -34,6 +28,7 @@ import { TicketError } from "./TicketControls";
 import { Link, useNavigate } from "@/lib/routing";
 import { useProjectOrchestratorSession } from "./useProjectAgentSession";
 import { addTicketToSessionDraft } from "./projectTicketDraft";
+import { startSideChat } from "./startSideChat";
 
 /** Resolve the saved session, or offer the normal composer for explicit replacement. */
 export function ProjectOrchestrator({
@@ -303,20 +298,7 @@ function LeadSideChatButton({ sessionId }: { sessionId: string }) {
       aria-label="Side chat with the Lead"
       title="Side chat: talk to a private copy of the Lead without interrupting it"
       data-testid="lead-side-chat"
-      onClick={() => {
-        if (usesNativeSideChatFork(session?.harness)) {
-          // Codex forks in-process from a typed /side, so prefill the command.
-          const existing = getSessionDraft(sessionId) ?? { text: "", files: [] };
-          setSessionDraft(sessionId, { ...existing, text: SIDE_CHAT_COMMAND_PREFIX });
-        } else {
-          // The rail opens this empty tab on the Lead's page; its first send creates the fork.
-          const pendingId = newPendingSideChatId();
-          const store = useChatStore.getState();
-          store.requestSideChatFocus(pendingId);
-          store.openSideChatWithDraft(pendingId, "", sessionId);
-        }
-        navigate(`/c/${encodeURIComponent(sessionId)}`);
-      }}
+      onClick={() => startSideChat(navigate, { sessionId, harness: session?.harness })}
     >
       <MessagesSquareIcon />
     </Button>
