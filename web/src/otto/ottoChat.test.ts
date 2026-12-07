@@ -4,6 +4,7 @@ import type { ConversationItem, FunctionCallItem, MessageItem } from "@/lib/conv
 import {
   baseToolName,
   latestTurnIsPersons,
+  ottoTranscriptView,
   statusSummary,
   toOttoChatEntries,
   toolStepLabel,
@@ -289,5 +290,57 @@ describe("tool labels", () => {
     expect(
       statusSummary([step("Read web-app"), step("Messaged Lead"), step("Listed sessions")]),
     ).toBe("Read web-app and 2 more");
+  });
+
+  it("hides Otto's background work in the normal chat, but not what it told the person", () => {
+    const asked = message("user", "What needs me?");
+    const reply = message("assistant", "Two things.");
+    const bell = doorbell();
+    const note = message("assistant", "Working note.");
+    const [tellCall, toldMessage] = told("The Lead replied.", [
+      { type: "receipt", direction: "from", label: "web-app Lead" },
+    ]);
+    const peer = message("user", "[Message from session abc123]\nThe build is queued.");
+    const answered = message("assistant", "Noted.");
+
+    const view = ottoTranscriptView([
+      asked,
+      reply,
+      bell,
+      note,
+      tellCall,
+      toldMessage,
+      peer,
+      answered,
+    ]);
+
+    expect([...view.hiddenItemIds].sort()).toEqual(
+      [bell.id, note.id, tellCall.id, peer.id, answered.id].sort(),
+    );
+    expect(view.extrasByItemId.get(toldMessage.id)?.receipts).toMatchObject([
+      { direction: "from", label: "web-app Lead" },
+    ]);
+  });
+
+  it("keeps the person's own turn, tool calls included, and shows cards under Otto's messages", () => {
+    const asked = message("user", "Turn on Factory for docs.");
+    const read = call("assistant_project_read", { project: "docs" });
+    const reply = message("assistant", "Only you can do that.");
+    const proposed = call("assistant_propose", { kind: "you_do_it", title: "Turn on Factory" });
+    const nextAsk = message("user", "And the other one?");
+    const early = call("assistant_propose", { kind: "you_do_it", title: "Reply on T-12" });
+    const after = message("assistant", "Here it is.");
+
+    const view = ottoTranscriptView([asked, read, reply, proposed, nextAsk, early, after]);
+
+    expect([...view.hiddenItemIds].sort()).toEqual([proposed.id, early.id].sort());
+    expect(view.extrasByItemId.get(reply.id)?.cards).toMatchObject([
+      { id: proposed.id, card: { title: "Turn on Factory" } },
+    ]);
+    // A card right after the person's message waits for Otto's next shown item.
+    expect(view.extrasByItemId.get(after.id)?.cards).toMatchObject([
+      { card: { title: "Reply on T-12" } },
+    ]);
+    expect(view.extrasByItemId.has(nextAsk.id)).toBe(false);
   });
 });

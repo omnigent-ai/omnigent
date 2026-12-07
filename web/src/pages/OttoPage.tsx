@@ -1,9 +1,10 @@
-// /otto: the person's chat with Otto beside Needs you, the short list of what they
-// have to act on. On a phone, Needs you opens as a bottom sheet from a pill above the
-// composer.
-import { useEffect, useMemo, useRef, useState } from "react";
+// /otto: the person's chat with Otto, in the normal session chat, beside Needs you, the
+// short list of what they have to act on. On a phone, Needs you opens as a bottom sheet
+// from a pill above the chat.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronUpIcon, HistoryIcon } from "lucide-react";
 
+import { FullSessionChat } from "@/components/chat/FullSessionChat";
 import { OttoIcon } from "@/components/icons/OttoIcon";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -13,22 +14,19 @@ import { useAppWindowFocused } from "@/lib/windowFocus";
 import { ActivityDrawer } from "@/otto/ActivityDrawer";
 import { NeedsYouList, NeedsYouPanel } from "@/otto/NeedsYouPanel";
 import { OttoAlertsBlockedNote } from "@/otto/OttoNotificationSettings";
-import { OttoChatEntries, OttoGreeting } from "@/otto/OttoChatView";
-import { OttoComposer } from "@/otto/OttoComposer";
+import type { ConversationItem } from "@/lib/conversationItems";
+import { getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
+import { OttoGreeting } from "@/otto/OttoChatView";
 import { markOttoOpened } from "@/otto/ottoApi";
-import { OttoConfirmCard, type OttoPromptAnswer } from "@/otto/OttoConfirmCard";
-import type { OttoPrompt } from "@/otto/ottoPrompts";
 import {
-  useAnswerOttoPrompt,
   useMarkOttoSeen,
   useOpenOtto,
   useOttoItems,
-  useOttoPrompts,
   useOttoStatus,
   useSendToOtto,
 } from "@/otto/ottoQueries";
-import { latestTurnIsPersons, toOttoChatEntries } from "@/otto/ottoChat";
-import { OttoTurnStatus } from "@/otto/OttoTurnStatus";
+import { toOttoChatEntries } from "@/otto/ottoChat";
+import { useOttoPresentation } from "@/otto/ottoSessionPresentation";
 
 export const OTTO_OFFLINE_TITLE = "Otto can't reach its computer.";
 
@@ -68,14 +66,7 @@ function useNewestOttoAnnouncement(
   return newest.text;
 }
 
-/** Text for the live region when an "Ask first" card arrives after the page first loaded. */
-function useNewestPromptAnnouncement(prompts: OttoPrompt[] | undefined): string {
-  const firstSeen = useRef<Set<string> | undefined>(undefined);
-  if (prompts === undefined) return "";
-  firstSeen.current ??= new Set(prompts.map((prompt) => prompt.elicitationId));
-  const fresh = prompts.findLast((prompt) => !firstSeen.current?.has(prompt.elicitationId));
-  return fresh ? `Otto asks you to confirm: ${fresh.title}` : "";
-}
+const EMPTY_ITEMS: ConversationItem[] = [];
 
 export function OttoPage() {
   const opened = useOpenOtto();
@@ -83,22 +74,16 @@ export function OttoPage() {
   const sessionId = status.data?.sessionId ?? null;
   const items = useOttoItems(status.data);
   const send = useSendToOtto(sessionId);
-  const prompts = useOttoPrompts(status.data);
-  const answerMutation = useAnswerOttoPrompt(sessionId);
-  const [answers, setAnswers] = useState<Record<string, OttoPromptAnswer>>({});
-  const [failedPromptId, setFailedPromptId] = useState<string | null>(null);
-  const promptAnnouncement = useNewestPromptAnnouncement(prompts.data);
   const isMobile = useIsMobileViewport();
-  const [draft, setDraft] = useState("");
-  const [images, setImages] = useState<File[]>([]);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [activity, setActivity] = useState<{ open: boolean; counterpart: string | null }>({
     open: false,
     counterpart: null,
   });
-  const openActivity = (counterpart: string | null) => setActivity({ open: true, counterpart });
-  const inputRef = useRef<HTMLTextAreaElement>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const openActivity = useCallback(
+    (counterpart: string | null) => setActivity({ open: true, counterpart }),
+    [],
+  );
   const entries = useMemo(() => toOttoChatEntries(items.data ?? []), [items.data]);
   const announcement = useNewestOttoAnnouncement(entries, items.isSuccess);
   const { mutate: markSeen } = useMarkOttoSeen();
@@ -116,42 +101,34 @@ export function OttoPage() {
     void markOttoOpened();
   }, []);
 
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (scroller) scroller.scrollTop = scroller.scrollHeight;
-  }, [entries.length, prompts.data?.length]);
-
-  const answerPrompt = (elicitationId: string, answer: OttoPromptAnswer) => {
-    setFailedPromptId(null);
-    answerMutation.mutate(
-      { elicitationId, action: answer === "accept" ? "accept" : "decline" },
-      {
-        onSuccess: () => {
-          setAnswers((current) => ({ ...current, [elicitationId]: answer }));
-          if (answer === "change") inputRef.current?.focus();
-        },
-        onError: () => setFailedPromptId(elicitationId),
-      },
-    );
-  };
-
-  const sendText = (text: string, attached: File[] = []) => {
-    send.mutate(
-      { text, images: attached },
-      {
-        onSuccess: () => {
-          setDraft("");
-          if (attached.length) setImages([]);
-        },
-        // A starter chip sends without the box, so a failed send puts its text there.
-        onError: () => setDraft((current) => current || text),
-      },
-    );
-  };
-  const startDraft = (text: string) => {
-    setDraft(text);
-    inputRef.current?.focus();
-  };
+  // A starter chip that finishes a message puts its start in the composer.
+  const startDraft = useCallback(
+    (text: string) => {
+      if (sessionId === null) return;
+      setSessionDraft(sessionId, { ...getSessionDraft(sessionId), text, files: [] });
+    },
+    [sessionId],
+  );
+  const sendStarter = send.mutate;
+  const needsYouCount = status.data?.needsYouCount ?? 0;
+  const starting = status.data?.state === "starting" || status.data?.state === "not_started";
+  const greeting = useMemo(
+    () =>
+      status.data?.firstRun ? (
+        <OttoGreeting
+          needsYouCount={needsYouCount}
+          starting={starting}
+          onSend={(text) => sendStarter({ text })}
+          onDraft={startDraft}
+        />
+      ) : null,
+    [status.data?.firstRun, needsYouCount, starting, sendStarter, startDraft],
+  );
+  const presentation = useOttoPresentation({
+    items: items.data ?? EMPTY_ITEMS,
+    greeting,
+    onOpenThread: openActivity,
+  });
 
   if (status.isPending || (opened.isPending && status.data?.state === "not_started")) {
     return (
@@ -177,10 +154,8 @@ export function OttoPage() {
     );
   }
 
-  const { state, needsYouCount, firstRun, offlineReason } = status.data;
-  const starting = state === "starting" || state === "not_started";
+  const { state, offlineReason } = status.data;
   const working = state === "working" || starting;
-  const showGreeting = firstRun && entries.length === 0;
 
   return (
     <div className="flex h-full min-h-0" data-testid="otto-page">
@@ -202,62 +177,7 @@ export function OttoPage() {
         {state === "offline" && (
           <OfflineBanner reason={offlineReason} onRetry={() => void status.refetch()} />
         )}
-        <div
-          ref={scrollRef}
-          className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 py-3 md:px-6"
-          data-testid="otto-chat"
-        >
-          {showGreeting && (
-            <OttoGreeting
-              needsYouCount={needsYouCount}
-              starting={starting}
-              onSend={sendText}
-              onDraft={startDraft}
-            />
-          )}
-          {items.isError && (
-            <div role="alert" className="flex items-center gap-2 text-sm">
-              Couldn't load your conversation.
-              <Button size="xs" variant="outline" onClick={() => void items.refetch()}>
-                Try again
-              </Button>
-            </div>
-          )}
-          <OttoChatEntries entries={entries} onOpenThread={openActivity} />
-          {(prompts.data ?? []).map((prompt) => (
-            <OttoConfirmCard
-              key={prompt.elicitationId}
-              prompt={prompt}
-              answered={answers[prompt.elicitationId] ?? null}
-              busy={
-                answerMutation.isPending &&
-                answerMutation.variables?.elicitationId === prompt.elicitationId
-              }
-              failed={failedPromptId === prompt.elicitationId}
-              onAnswer={(answer) => answerPrompt(prompt.elicitationId, answer)}
-            />
-          ))}
-          {sessionId !== null && (
-            <OttoTurnStatus
-              sessionId={sessionId}
-              personsTurn={latestTurnIsPersons(items.data ?? [])}
-              sending={send.isPending}
-              waitingOnCard={(prompts.data ?? []).some(
-                (prompt) => answers[prompt.elicitationId] === undefined,
-              )}
-              errorShown={entries.at(-1)?.kind === "error"}
-            />
-          )}
-          {send.isError && (
-            <p role="alert" className="text-sm text-destructive">
-              Your message wasn't sent. It's still in the box below, so you can try again.
-            </p>
-          )}
-        </div>
-        <div aria-live="polite" className="sr-only" data-testid="otto-announcer">
-          {promptAnnouncement || announcement}
-        </div>
-        <div className="flex flex-col gap-2 px-4 pb-4 md:px-6">
+        <div className="flex flex-col gap-2 px-4 md:px-6">
           <OttoAlertsBlockedNote className="text-sm text-muted-foreground" />
           {isMobile && (
             <Button
@@ -270,16 +190,28 @@ export function OttoPage() {
               <ChevronUpIcon aria-hidden className="size-4" />
             </Button>
           )}
-          <OttoComposer
-            sessionId={sessionId}
-            images={images}
-            onImagesChange={setImages}
-            value={draft}
-            onChange={setDraft}
-            onSend={sendText}
-            sending={send.isPending}
-            inputRef={inputRef}
-          />
+          {send.isError && (
+            <p role="alert" className="text-sm text-destructive">
+              That message wasn't sent. Try again.
+            </p>
+          )}
+        </div>
+        <div className="flex min-h-0 flex-1 flex-col" data-testid="otto-chat">
+          {sessionId === null ? (
+            <div className="px-4 py-3 md:px-6">{greeting}</div>
+          ) : (
+            <FullSessionChat
+              sessionId={sessionId}
+              sessionComposer
+              evenComposerPadding
+              presentation={presentation}
+              workspaceDetails={false}
+              hostReadOnly
+            />
+          )}
+        </div>
+        <div aria-live="polite" className="sr-only" data-testid="otto-announcer">
+          {announcement}
         </div>
       </section>
       <ActivityDrawer

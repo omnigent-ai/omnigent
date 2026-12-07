@@ -31,6 +31,8 @@ export function FullSessionChat({
   transcriptTopInset,
   sessionComposer = false,
   presentation,
+  workspaceDetails = true,
+  hostReadOnly = false,
 }: {
   sessionId: string;
   /** Space below the composer matches its sides, for a pane that frames it on all edges. */
@@ -40,6 +42,10 @@ export function FullSessionChat({
   /** Reuse the full session's draft and session-scoped composer controls. */
   sessionComposer?: boolean;
   presentation?: ChatPresentation;
+  /** Show the working directory, branch, worktree and PR above the composer. */
+  workspaceDetails?: boolean;
+  /** Show the host without the menu that reconnects or moves the session. */
+  hostReadOnly?: boolean;
 }) {
   const { session } = useSession(sessionId);
   const canEdit = useCanEdit(sessionId);
@@ -56,7 +62,12 @@ export function FullSessionChat({
     <>
       <div className="min-h-0 flex-1">
         {sessionComposer ? (
-          <SessionChatPane {...pane} session={session} />
+          <SessionChatPane
+            {...pane}
+            session={session}
+            workspaceDetails={workspaceDetails}
+            hostReadOnly={hostReadOnly}
+          />
         ) : (
           <SideChatPane {...pane} />
         )}
@@ -70,8 +81,14 @@ export function FullSessionChat({
 
 function SessionChatPane({
   session,
+  workspaceDetails,
+  hostReadOnly,
   ...pane
-}: ComponentProps<typeof SideChatPane> & { session: Session | null }) {
+}: ComponentProps<typeof SideChatPane> & {
+  session: Session | null;
+  workspaceDetails: boolean;
+  hostReadOnly: boolean;
+}) {
   const sessionId = pane.childId;
   useSharedSessionDraft(sessionId);
   const state = useConversationEntryState(sessionId);
@@ -104,13 +121,15 @@ function SessionChatPane({
     <SideChatPane
       {...pane}
       gridComposer={{
-        workspace: session && <SessionWorkspace session={session} />,
+        workspace: session && (
+          <SessionWorkspace session={session} workspaceDetails={workspaceDetails} />
+        ),
         leading: session && (
           <>
             <HostBadge
               sessionId={sessionId}
               appearance="composer"
-              readOnly={pane.readOnly}
+              readOnly={pane.readOnly || hostReadOnly}
               launch={state.sandboxStatus}
             />
             <SessionPermissionPicker permission={permission} />
@@ -138,7 +157,13 @@ function SessionChatPane({
   );
 }
 
-function SessionWorkspace({ session }: { session: Session }) {
+function SessionWorkspace({
+  session,
+  workspaceDetails,
+}: {
+  session: Session;
+  workspaceDetails: boolean;
+}) {
   const isMobile = useIsMobileViewport();
   const context = composerContextFromLabels(session.labels);
   const workspace =
@@ -152,6 +177,15 @@ function SessionWorkspace({ session }: { session: Session }) {
   });
   const state = useConversationEntryState(session.id);
   if (isMobile) return null;
+  if (!workspaceDetails) {
+    return (
+      <ComposerWorkspaceBar>
+        <div className="ml-auto">
+          <ComposerContextRing contextWindow={state.contextWindow} tokensUsed={state.tokensUsed} />
+        </div>
+      </ComposerWorkspaceBar>
+    );
+  }
   return (
     <ComposerWorkspaceBar>
       <ComposerWorkspaceStatus

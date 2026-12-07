@@ -1,7 +1,9 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { ChatPresentation } from "@/components/chat/assistantPresentation";
 import type { ConversationItem } from "@/lib/conversationItems";
+import type { Bubble } from "@/lib/renderItems";
 import { OttoPage } from "@/pages/OttoPage";
 import { type ActivityPage, listOttoActivity } from "./activityApi";
 import {
@@ -30,6 +32,19 @@ vi.mock("./ottoApi", async (importOriginal) => ({
   listNeedsYou: vi.fn(),
   listOttoItems: vi.fn(),
   markOttoSeen: vi.fn(),
+}));
+
+// The session chat has its own tests; this stand-in shows one row with all of Otto's extras.
+vi.mock("@/components/chat/FullSessionChat", () => ({
+  FullSessionChat: ({ presentation }: { presentation?: ChatPresentation }) => (
+    <div data-testid="session-chat">
+      {presentation
+        ?.responseExtras?.([
+          { kind: "assistant", stableId: "row", itemIds: ["told"] } as unknown as Bubble,
+        ])
+        .get("row")}
+    </div>
+  ),
 }));
 
 const LEAD_THREAD: ActivityPage = {
@@ -185,21 +200,16 @@ describe("Otto's Activity", () => {
         content: [{ type: "input_text", text: "Ask the Lead" }],
       },
       {
-        id: "c",
-        type: "function_call",
-        response_id: "r",
-        status: "completed",
-        name: "assistant_send",
-        arguments: JSON.stringify({ to: "web-app Lead", text: "Hi" }),
-        call_id: "c1",
-      },
-      {
-        id: "a",
+        id: "told",
         type: "message",
         response_id: "r",
         status: "completed",
         role: "assistant",
-        content: [{ type: "output_text", text: "Done." }],
+        origin: "tell_person",
+        content: [
+          { type: "output_text", text: "The Lead replied." },
+          { type: "receipt", direction: "to", label: "web-app Lead" },
+        ],
       },
     ] as ConversationItem[]);
     renderWithOtto(<OttoPage />, { path: "/otto" });

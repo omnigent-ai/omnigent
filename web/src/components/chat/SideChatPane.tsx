@@ -15,7 +15,7 @@ import {
 import { CornerUpLeftIcon, MessagesSquareIcon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
-import { orderedTranscriptItemIds } from "@/lib/blocks";
+import { type AnyBlock, orderedTranscriptItemIds } from "@/lib/blocks";
 import { getCurrentAuthorId } from "@/lib/identity";
 import type {
   ComposerKeyboardEvent,
@@ -362,6 +362,18 @@ const EMPTY_STATE_BODY = "Ask a question here without affecting the main convers
  * @param childId The child conversation id, or a `pending:` placeholder.
  * @param onStart Create the fork from a pending tab's first message.
  */
+/** *blocks* without those from the items in *hidden*; the same array when none are hidden. */
+export function withoutHiddenItems(
+  blocks: AnyBlock[],
+  hidden: ReadonlySet<string> | undefined,
+): AnyBlock[] {
+  if (!hidden || hidden.size === 0) return blocks;
+  return blocks.filter((block) => {
+    const id = (block as CopiedBlock).ctx?.itemId;
+    return !(typeof id === "string" && hidden.has(id));
+  });
+}
+
 export function SideChatPane({
   childId,
   selectionParentId,
@@ -536,14 +548,16 @@ export function SideChatPane({
     writeInheritedBoundary(childId, boundaryRef.current.ids);
   }
   const inherited = session?.sideChatParentId ? null : (boundaryRef.current.ids ?? null);
+  const hiddenItemIds = presentation?.hiddenItemIds;
   const visibleBlocks = useMemo(() => {
     if (awaitingRule) return [];
-    if (!filterHistory) return blocks;
-    return blocks.filter((b) => {
+    const shown = withoutHiddenItems(blocks, hiddenItemIds);
+    if (!filterHistory) return shown;
+    return shown.filter((b) => {
       const id = (b as CopiedBlock).ctx?.itemId;
       return !(typeof id === "string" && (id.startsWith(copiedIdPrefix) || inherited?.has(id)));
     });
-  }, [blocks, inherited, filterHistory, copiedIdPrefix, awaitingRule]);
+  }, [blocks, hiddenItemIds, inherited, filterHistory, copiedIdPrefix, awaitingRule]);
 
   const bubbleCacheRef = useRef<BubbleCache>(createBubbleCache());
   const bubbles = useMemo<Bubble[]>(() => {

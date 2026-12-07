@@ -12,7 +12,12 @@
 // it carries `origin: "tell_person"`, or, from a server without the marker, the call's text.
 import type { ConversationItem, FunctionCallItem, MessageItem } from "@/lib/conversationItems";
 import { automaticContentKind } from "@/lib/backgroundTurns";
-import { isErrorItem, isFunctionCallItem, isMessageItem } from "@/lib/conversationItems";
+import {
+  isErrorItem,
+  isFunctionCallItem,
+  isFunctionCallOutputItem,
+  isMessageItem,
+} from "@/lib/conversationItems";
 import { isInAppPath } from "./ottoApi";
 
 export const TELL_PERSON_TOOL = "tell_person";
@@ -314,4 +319,97 @@ export function statusSummary(steps: OttoStatusStep[]): string {
   if (steps.length === 0) return "";
   if (steps.length === 1) return steps[0].label;
   return `${steps[0].label} and ${steps.length - 1} more`;
+}
+
+/** What Otto adds under one message in the normal session chat. */
+export interface OttoTranscriptExtras {
+  receipts: OttoReceipt[];
+  cards: { id: string; card: OttoCard }[];
+}
+
+/** How Otto's session reads in the normal session chat. */
+export interface OttoTranscriptView {
+  /** Items left out: background work Otto didn't tell the person, and its own speaking calls. */
+  hiddenItemIds: Set<string>;
+  /** Receipts and cards, keyed by the shown item they sit under. */
+  extrasByItemId: Map<string, OttoTranscriptExtras>;
+}
+
+function extrasFor(view: OttoTranscriptView, itemId: string): OttoTranscriptExtras {
+  let extras = view.extrasByItemId.get(itemId);
+  if (!extras) {
+    extras = { receipts: [], cards: [] };
+    view.extrasByItemId.set(itemId, extras);
+  }
+  return extras;
+}
+
+/**
+ * Otto's session as the normal chat shows it. Background turns show only what Otto told
+ * the person; `tell_person` and `assistant_propose` calls are shown as their message and
+ * card instead of as tool calls. A card sits under the last shown item before it.
+ */
+export function ottoTranscriptView(items: ConversationItem[]): OttoTranscriptView {
+  const view: OttoTranscriptView = { hiddenItemIds: new Set(), extrasByItemId: new Map() };
+  const told = toldTexts(items);
+  const speakingCalls = new Set<string>();
+  let background = false;
+  let started = false;
+  let anchor: string | null = null;
+  const waitingCards: { id: string; card: OttoCard }[] = [];
+  const hide = (item: ConversationItem) => view.hiddenItemIds.add(item.id);
+  const show = (item: ConversationItem) => {
+    anchor = item.id;
+    if (waitingCards.length) extrasFor(view, item.id).cards.push(...waitingCards.splice(0));
+  };
+
+  for (const item of items) {
+    if (isMessageItem(item) && item.role === "user") {
+      if (item.is_meta === true) {
+        if (!(item.user_authored === true && started && !background)) background = true;
+        hide(item);
+      } else if (automaticContentKind(item.content) !== null) {
+        background = true;
+        hide(item);
+      } else {
+        // Cards after the person's message wait for Otto's next shown item.
+        background = false;
+        anchor = null;
+      }
+      started = true;
+      continue;
+    }
+    if (isFunctionCallItem(item)) {
+      const name = baseToolName(item.name);
+      if (name === TELL_PERSON_TOOL || name === PROPOSE_TOOL) {
+        speakingCalls.add(item.call_id);
+        hide(item);
+        const card = name === PROPOSE_TOOL ? cardFromArguments(parseArguments(item)) : null;
+        if (card) {
+          const entry = { id: item.id, card };
+          if (anchor) extrasFor(view, anchor).cards.push(entry);
+          else waitingCards.push(entry);
+        }
+        continue;
+      }
+    }
+    if (isFunctionCallOutputItem(item) && speakingCalls.has(item.call_id)) {
+      hide(item);
+      continue;
+    }
+    const isTold =
+      isMessageItem(item) &&
+      item.role === "assistant" &&
+      (item.origin === TELL_ORIGIN || told.has(messageText(item)));
+    if (background && !isTold) {
+      hide(item);
+      continue;
+    }
+    show(item);
+    if (isTold && isMessageItem(item)) {
+      const refs = item.content.filter(isReceiptBlock);
+      if (refs.length) extrasFor(view, item.id).receipts.push(...receiptsFromRefs(refs, item.id));
+    }
+  }
+  return view;
 }

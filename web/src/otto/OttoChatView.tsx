@@ -31,6 +31,42 @@ function receiptText(receipt: OttoReceipt): string {
     : `${who} · ${formatMessageTimestamp(Math.floor(receipt.atMs / 1000))}`;
 }
 
+/** Quiet lines under an Otto message: who it messaged or heard from, each opening Activity. */
+export function OttoReceipts({
+  receipts,
+  onOpenThread,
+}: {
+  receipts: OttoReceipt[];
+  onOpenThread?: (counterpart: string) => void;
+}) {
+  return (
+    <>
+      {receipts.map((receipt) =>
+        onOpenThread ? (
+          <button
+            key={receipt.id}
+            type="button"
+            onClick={() => onOpenThread(receipt.label)}
+            className="self-start text-left text-sm text-muted-foreground hover:text-foreground hover:underline"
+            data-testid="otto-receipt"
+            aria-label={`${receiptText(receipt)}. Show in Activity`}
+          >
+            ↳ {receiptText(receipt)}
+          </button>
+        ) : (
+          <span
+            key={receipt.id}
+            className="text-sm text-muted-foreground"
+            data-testid="otto-receipt"
+          >
+            ↳ {receiptText(receipt)}
+          </span>
+        ),
+      )}
+    </>
+  );
+}
+
 function OttoMessage({
   entry,
   onOpenThread,
@@ -43,28 +79,7 @@ function OttoMessage({
       <OttoAvatar />
       <div className="flex min-w-0 flex-col gap-1">
         <ProseMarkdown className="text-ui">{entry.text}</ProseMarkdown>
-        {entry.receipts.map((receipt) =>
-          onOpenThread ? (
-            <button
-              key={receipt.id}
-              type="button"
-              onClick={() => onOpenThread(receipt.label)}
-              className="self-start text-left text-sm text-muted-foreground hover:text-foreground hover:underline"
-              data-testid="otto-receipt"
-              aria-label={`${receiptText(receipt)}. Show in Activity`}
-            >
-              ↳ {receiptText(receipt)}
-            </button>
-          ) : (
-            <span
-              key={receipt.id}
-              className="text-sm text-muted-foreground"
-              data-testid="otto-receipt"
-            >
-              ↳ {receiptText(receipt)}
-            </span>
-          ),
-        )}
+        <OttoReceipts receipts={entry.receipts} onOpenThread={onOpenThread} />
       </div>
     </div>
   );
