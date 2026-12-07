@@ -325,8 +325,8 @@ the server with `OMNIGENT_FEATURES=comment_replies`; the server then advertises 
 `comment_replies` and `comment_send_cards` capabilities. Select a file comment in
 the Comments panel to read its thread. Replies remain oldest-first; long threads initially
 show the latest three with **Show earlier replies** above them. Unselected cards
-show the reply count and last author. Local PR review comments use their existing
-review conversation UI instead.
+show the reply count, with **· last: Agent** only when the latest reply is from
+an agent. Local PR review comments use their existing review conversation UI instead.
 
 Focus **Reply…** to expand the composer. **Reply** (or Command/Ctrl+Enter) saves
 without starting an agent turn. **Ask agent** saves first, then sends that comment's

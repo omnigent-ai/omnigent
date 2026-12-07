@@ -170,6 +170,7 @@ export const ReadOnlyAddressedTab: Story = {
 const threadComment = comment({
   id: "thread-comment",
   reply_count: 4,
+  last_reply: { author_kind: "user", created_at: 1_718_450_580_000_000 },
   body: "Why sort by character offset rather than line number?",
 });
 const threadClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });

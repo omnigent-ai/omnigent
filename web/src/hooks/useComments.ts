@@ -43,7 +43,6 @@ export interface Comment {
   reply_count?: number;
   last_reply?: {
     author_kind: "user" | "agent";
-    created_by: string | null;
     /** Epoch microseconds. */
     created_at: number;
   } | null;

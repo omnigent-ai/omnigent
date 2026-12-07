@@ -153,7 +153,7 @@ function ThreadDraft({ comment, selected, onSelect, ...props }: CommentThreadPro
           {count ? (
             <>
               {count} {count === 1 ? "reply" : "replies"}
-              {comment.last_reply && ` · last ${replyName(comment.last_reply)}`}
+              {comment.last_reply?.author_kind === "agent" && " · last: Agent"}
             </>
           ) : (
             "Reply…"

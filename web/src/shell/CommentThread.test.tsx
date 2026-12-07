@@ -53,7 +53,7 @@ const comment = {
   id: "comment",
   conversation_id: "session",
   reply_count: 4,
-  last_reply: { author_kind: "agent", created_by: null, created_at: 0 },
+  last_reply: { author_kind: "agent", created_at: 0 },
 } as Comment;
 const now = new Date("2024-06-15T12:00:00Z");
 function panel(props = {}) {
@@ -99,7 +99,7 @@ it("shows the latest three, expands earlier replies, and collapses to a summary"
   fireEvent.click(screen.getByText("Show 1 earlier reply"));
   expect(screen.getByText("Body 1")).toBeTruthy();
   rerender(panel({ selected: false }));
-  expect(screen.getByText("4 replies · last Agent")).toBeTruthy();
+  expect(screen.getByText("4 replies · last: Agent")).toBeTruthy();
   expect(screen.queryByRole("textbox")).toBeNull();
 });
 it("allows deleting only own user replies, including null authors", () => {
@@ -190,11 +190,24 @@ it("hides Ask agent without an agent and disables empty or pending replies", () 
   expect(screen.getByRole("button", { name: "Reply" })).toBeDisabled();
 });
 
-it("does not fetch unselected threads and uses only parent summary metadata", () => {
+it.each([
+  { last_reply: { author_kind: "agent", created_at: 0 }, label: "4 replies · last: Agent" },
+  { last_reply: { author_kind: "user", created_at: 0 }, label: "4 replies" },
+  { last_reply: null, label: "4 replies" },
+  { last_reply: undefined, label: "4 replies" },
+  {
+    last_reply: { author_kind: "agent", created_at: 0, created_by: "assistant@example.test" },
+    label: "4 replies · last: Agent",
+  },
+  {
+    last_reply: { author_kind: "user", created_at: 0, created_by: "reviewer@example.test" },
+    label: "4 replies",
+  },
+])("uses only parent summary metadata for $last_reply", ({ last_reply, label }) => {
   mocks.replies = [];
-  render(panel({ selected: false }));
+  render(panel({ selected: false, comment: { ...comment, last_reply } }));
   expect(mocks.query).not.toHaveBeenCalled();
-  expect(screen.getByText("4 replies · last Agent")).toBeTruthy();
+  expect(screen.getByRole("button", { name: label })).toBeTruthy();
 });
 it("hides absent reply metadata on older servers", () => {
   render(
@@ -214,7 +227,7 @@ it.each([0, 4])(
     const view = render(panel({ selected: false, comment: { ...comment, reply_count }, onSelect }));
     expect(mocks.query).not.toHaveBeenCalled();
     const button = screen.getByRole("button", {
-      name: reply_count ? "4 replies · last Agent" : "Reply…",
+      name: reply_count ? "4 replies · last: Agent" : "Reply…",
     });
     await user.tab();
     expect(button).toHaveFocus();
@@ -447,7 +460,7 @@ it.each(["summary", "loaded replies"])(
         panel({
           comment: {
             ...comment,
-            last_reply: { author_kind: "agent", created_by: null, created_at },
+            last_reply: { author_kind: "agent", created_at },
           },
         }),
       );
