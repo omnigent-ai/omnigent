@@ -682,10 +682,12 @@ def test_a_link_to_another_pr_in_a_description_opens_it_in_its_own_tab(
     page: Page, built_spa: None, tmp_path: Path
 ) -> None:
     """A plain click on a description's link to another PR shows that PR in a sidebar tab of
-    its own, not on GitHub; clicking it again from the first PR selects that same tab."""
+    its own, not on GitHub; clicking it again from the first PR selects that same tab, and a
+    link to its Files moves that tab to Changes."""
     other = 12
     others = {other: "Split words on any whitespace"}
-    body = f"Follows up on [the split fix](https://github.com/{_REPO}/pull/{other})."
+    other_url = f"https://github.com/{_REPO}/pull/{other}"
+    body = f"Follows up on [the split fix]({other_url}), see [its files]({other_url}/files)."
     with _pull_request_stack(tmp_path, others=others, body=body) as session:
         sidebar = _open_pull_request_list(page, session)
         _open_listed_pull_request(sidebar, _NUMBER)
@@ -716,6 +718,15 @@ def test_a_link_to_another_pr_in_a_description_opens_it_in_its_own_tab(
         link.click()
         expect(selected).to_have_attribute("data-workspace-tab-id", other_tab or "")
         expect(tabs).to_have_count(tab_count + 1)
+
+        # Its tab is open on Overview; a link to its Files moves that same tab to Changes.
+        sidebar.locator(f'[data-workspace-tab-id="{first_tab}"]').click()
+        sidebar.get_by_role("link", name=re.compile("^its files")).filter(visible=True).click()
+        expect(selected).to_have_attribute("data-workspace-tab-id", other_tab or "")
+        expect(tabs).to_have_count(tab_count + 1)
+        # The header may fold its sections into a picker, so this checks the section shown.
+        changes = sidebar.get_by_role("tabpanel", name=re.compile(r"^Changes"))
+        expect(changes.filter(visible=True)).to_have_count(1, timeout=30_000)
         assert len(page.context.pages) == pages_before
         _assert_no_gh_call_failed(session.gh_binary)
 

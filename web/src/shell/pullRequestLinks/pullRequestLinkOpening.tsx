@@ -188,7 +188,7 @@ export function pullRequestLinkBehavior({
       openPullRequestOnPlainClick(event, click, {
         linkHref,
         conversationId,
-        // The clicked URL, so a link to the PR's Files or Commits opens that section.
+        // The clicked URL, so a PR view's link to another PR's Files or Commits opens that section.
         openInWorkspace: () => openInWorkspace(linkHref),
       });
     },
