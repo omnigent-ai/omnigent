@@ -14,11 +14,12 @@ import omnigent
 from omnigent.db.beta_factory_models import (
     SqlBetaFactoryDoc,
 )
-from omnigent.db.utils import get_or_create_engine
+from omnigent.db.utils import create_small_pool_engine, get_or_create_engine
 from omnigent.factory.beta import slack_reply
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.store import (
     POOL_SIZE,
+    POOL_TIMEOUT_SECONDS,
     BetaStoreError,
     SqlAlchemyBetaFactoryStore,
     WorkerLease,
@@ -161,6 +162,35 @@ def test_beta_pool_saturation_leaves_the_core_pool_free(
     finally:
         for connection in held:
             connection.close()
+
+
+def test_supplied_engine_serves_beta_storage_and_is_disposed(
+    db_uri: str, project: str, clock: FakeClock
+) -> None:
+    """A real engine verifies factory ownership through storage and pool disposal."""
+    created: list[tuple[str, sa.Engine]] = []
+
+    def engine_factory(uri: str) -> sa.Engine:
+        engine = create_small_pool_engine(
+            uri, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
+        )
+        created.append((uri, engine))
+        return engine
+
+    supplied = SqlAlchemyBetaFactoryStore(
+        db_uri, gate=lambda _: True, clock=clock, engine_factory=engine_factory
+    )
+    engine = created[0][1]
+    pool = engine.pool
+    try:
+        assert supplied._engine is engine
+        assert supplied.put_doc(project, "note", "k", {"v": 1}) is True
+        doc = supplied.get_doc(project, "note", "k")
+        assert doc is not None and doc.payload == {"v": 1}
+        assert created == [(db_uri, engine)]
+    finally:
+        supplied.close()
+    assert engine.pool is not pool
 
 
 def test_a_closed_gate_drops_every_call_without_a_query(
