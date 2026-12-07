@@ -32,7 +32,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.exc import SQLAlchemyError, StatementError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 from sqlalchemy.orm import Session, defer
 from sqlalchemy.orm.attributes import set_committed_value
 
@@ -70,6 +70,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.entities import Project
+from omnigent.factory.external_refs import EXTERNAL_CREATE_KEY, ExternalRef, ExternalTicketCreate
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.stages import STAGES_MAX
 from omnigent.factory.ticket_kinds import project_kinds
@@ -177,6 +178,14 @@ class TicketValueTooLargeError(TicketStoreError):
     """A value exceeds its column's stored-size limit."""
 
 
+class ExternalTicketConflict(TicketStoreError):
+    """The derived id belongs to another reference or create intent."""
+
+
+class ExternalTicketUnavailable(TicketStoreError):
+    """The ticket's original event is missing during deletion or recovery."""
+
+
 @dataclass(frozen=True)
 class Page(Generic[_ItemT]):
     """One keyset page.
@@ -276,6 +285,25 @@ class Ticket:
 
 
 @dataclass(frozen=True)
+class TicketDraft:
+    title: str
+    description: str
+    stage_id: str
+    actor: EventActor
+    labels: Sequence[dict[str, str]]
+    related_ids: Sequence[str]
+    requested_by: str | None
+    payload: dict[str, Any]
+    events: Sequence[tuple[str, dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class TicketCreation:
+    ticket: Ticket
+    created: bool
+
+
+@dataclass(frozen=True)
 class TicketEvent:
     """One activity entry. ``workspace_id`` is set so the cross-workspace worker can act."""
 
@@ -296,7 +324,7 @@ def public_event_payload(event: TicketEvent) -> dict[str, Any]:
     return {
         key: value
         for key, value in event.payload.items()
-        if key not in (HANDOFF_PAYLOAD_KEY, BATCH_PAYLOAD_KEY)
+        if key not in (HANDOFF_PAYLOAD_KEY, BATCH_PAYLOAD_KEY, EXTERNAL_CREATE_KEY)
     }
 
 
@@ -663,7 +691,7 @@ class SqlAlchemyProjectTicketStore:
         _check_kinds(kind for kind, _ in events)
         ticket_id = uuid.uuid4().hex
         checked_labels = _labels(labels)
-        packed_related = _pack_related(related_ids)
+        _pack_related(related_ids)
         _check_actor(actor, self._session_ids)
 
         # Rows are built per attempt: a retried transaction must add fresh objects.
@@ -673,34 +701,161 @@ class SqlAlchemyProjectTicketStore:
                 if choose_stage is not None
                 else (stage_id or "", {})
             )
-            now = now_epoch()
-            row = SqlProjectTicket(
-                project_id=project_id,
-                id=ticket_id,
-                title=title,
-                description=description,
-                stage_id=stage,
-                labels=checked_labels,
-                related_ids=packed_related,
-                latest_update="",
-                requested_by=requested_by,
-                comment_count=0,
-                next_event_position=1,
-                created_at=now,
-                updated_at=now,
+            return self._insert_ticket(
+                session,
+                project_id,
+                ticket_id,
+                TicketDraft(
+                    title,
+                    description,
+                    stage,
+                    actor,
+                    checked_labels,
+                    related_ids,
+                    requested_by,
+                    {**(payload or {}), **recorded},
+                    events,
+                ),
             )
-            _keep_filter_columns(session, row)
-            session.add(row)
-            created = {**(payload or {}), **recorded}
-            session.add(_event_row(row, 0, "created", created, actor, now, self._session_ids))
-            for kind, event_payload in events:
-                _append(session, row, kind, event_payload, actor, session_ids=self._session_ids)
-            flush_envelope_rows(session)
-            return _ticket(row)
 
         return _sized(
             lambda: run_write_transaction(self._session_immediate, "insert_ticket", write)
         )
+
+    def _insert_ticket(
+        self,
+        session: Session,
+        project_id: str,
+        ticket_id: str,
+        draft: TicketDraft,
+        external: ExternalTicketCreate | None = None,
+    ) -> Ticket:
+        now = now_epoch()
+        row = SqlProjectTicket(
+            project_id=project_id,
+            id=ticket_id,
+            title=draft.title,
+            description=draft.description,
+            stage_id=draft.stage_id,
+            labels=_labels(draft.labels),
+            related_ids=_pack_related(draft.related_ids),
+            latest_update="",
+            requested_by=draft.requested_by,
+            comment_count=0,
+            next_event_position=1,
+            created_at=now,
+            updated_at=now,
+        )
+        _keep_filter_columns(session, row)
+        session.add(row)
+        payload = dict(draft.payload)
+        if external is not None:
+            payload[EXTERNAL_CREATE_KEY] = external.metadata()
+        first = _event_row(row, 0, "created", payload, draft.actor, now, self._session_ids)
+        if external is not None:
+            # The initial import event is reachable by its complete primary key.
+            first.id = ticket_id
+        session.add(first)
+        for kind, event_payload in draft.events:
+            _append(session, row, kind, event_payload, draft.actor, session_ids=self._session_ids)
+        flush_envelope_rows(session)
+        return _ticket(row)
+
+    def create_external_ticket(
+        self,
+        project_id: str,
+        external: ExternalTicketCreate,
+        prepare: Callable[[Project | None], TicketDraft],
+    ) -> TicketCreation:
+        """Atomically bind an external item, retaining the original create intent."""
+        project_id = _require_id(project_id, "project")
+        ticket_id = external.reference.ticket_id(project_id)
+
+        def write(session: Session) -> TicketCreation:
+            project = _lock_project(session, project_id)
+            existing = self._external_ticket(session, project_id, external.reference, external)
+            if existing is not None:
+                return TicketCreation(existing, False)
+            draft = prepare(project)
+            _check_actor(draft.actor, self._session_ids)
+            _check_kinds(kind for kind, _ in draft.events)
+            return TicketCreation(
+                self._insert_ticket(session, project_id, ticket_id, draft, external), True
+            )
+
+        try:
+            return _sized(
+                lambda: run_write_transaction(self._session_immediate, "import_ticket", write)
+            )
+        except IntegrityError:
+            # A failed insert has rolled back, including PostgreSQL's aborted transaction.
+            with self._session_immediate("recover_import_ticket") as session:
+                existing = self._external_ticket(session, project_id, external.reference, external)
+            if existing is None:
+                raise
+            return TicketCreation(existing, False)
+
+    def _external_ticket(
+        self,
+        session: Session,
+        project_id: str,
+        reference: ExternalRef,
+        external: ExternalTicketCreate | None = None,
+    ) -> Ticket | None:
+        ticket_id = reference.ticket_id(project_id)
+        key = (current_workspace_id(), project_id, ticket_id)
+        row = get_envelope_row(session, SqlProjectTicket, key)
+        if row is None:
+            return None
+        event = get_envelope_row(session, SqlProjectTicketEvent, (*key, ticket_id))
+        if event is None:
+            raise ExternalTicketUnavailable(
+                "The ticket's first event is unavailable; retry the request"
+            )
+        metadata = event.payload.get(EXTERNAL_CREATE_KEY)
+        if (
+            event.position != 0
+            or event.kind != EVENT_KINDS["created"]
+            or not isinstance(metadata, dict)
+            or metadata.get("v") != 1
+            or metadata.get("reference") != reference.model_dump()
+            or not isinstance(metadata.get("fingerprint"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", metadata["fingerprint"]) is None
+            or (external is not None and metadata != external.metadata())
+        ):
+            raise ExternalTicketConflict(f"External reference conflicts with ticket {ticket_id}")
+        return _ticket(row)
+
+    def lookup_external_ticket(self, project_id: str, reference: ExternalRef) -> Ticket | None:
+        project_id = _require_id(project_id, "project")
+        with self._session("lookup_external_ticket") as session:
+            return self._external_ticket(session, project_id, reference)
+
+    def external_reference(self, project_id: str, ticket_id: str) -> dict[str, Any] | None:
+        """Read import metadata by primary key; ordinary tickets have no such event."""
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None:
+            return None
+        with self._session("read_ticket_external_reference") as session:
+            event = get_envelope_row(session, SqlProjectTicketEvent, (*key, key[2]))
+            if event is None:
+                return None
+            metadata = event.payload.get(EXTERNAL_CREATE_KEY)
+            if (
+                event.position != 0
+                or event.kind != EVENT_KINDS["created"]
+                or not isinstance(metadata, dict)
+            ):
+                return None
+            try:
+                reference = ExternalRef.model_validate(metadata.get("reference"))
+            except ValueError as exc:
+                raise ExternalTicketUnavailable(
+                    "The ticket's external reference is unavailable"
+                ) from exc
+            if metadata.get("v") != 1 or reference.ticket_id(key[1]) != key[2]:
+                raise ExternalTicketUnavailable("The ticket's external reference is unavailable")
+            return reference.model_dump()
 
     def get_ticket(self, project_id: str, ticket_id: str) -> Ticket | None:
         """The ticket by primary key, or ``None``."""

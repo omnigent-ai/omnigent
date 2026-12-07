@@ -30,6 +30,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
+from pydantic import ValidationError
+
 from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopeDecodeError, get_envelope_cipher
 from omnigent.db.envelope_rows import record_unreadable_row
@@ -57,6 +59,7 @@ from omnigent.factory.assignees import (
     shown_labels,
     stored_assignee,
 )
+from omnigent.factory.external_refs import ExternalRef, ExternalTicketCreate
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -89,8 +92,11 @@ from omnigent.factory.ticket_store import (
     RELATED_IDS_MAX,
     TICKET_EVENT_CAP,
     TICKET_PAGE_MAX,
+    ExternalTicketConflict,
+    ExternalTicketUnavailable,
     Ticket,
     TicketChange,
+    TicketDraft,
     TicketEvent,
     TicketEventCapError,
     TicketFilter,
@@ -180,6 +186,10 @@ def _store_errors(cap_hint: str = "") -> Iterator[None]:
         yield
     except TicketEventCapError as exc:
         raise OmnigentError(f"{exc}{cap_hint}", code=ErrorCode.CONFLICT) from exc
+    except ExternalTicketConflict as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+    except ExternalTicketUnavailable as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.STORAGE_UNAVAILABLE) from exc
     except TicketStoreError as exc:
         raise _invalid(str(exc)) from exc
 
@@ -215,11 +225,7 @@ def _labels(
     factory: FactoryRuntime, project: Project, labels: Sequence[Mapping[str, Any]]
 ) -> list[dict[str, str]]:
     """*labels* checked, with an assignee in its stored form."""
-    checked = [_label(label) for label in labels]
-    if len({label["key"] for label in checked}) != len(checked):
-        raise _invalid("Label keys must be unique")
-    if len(checked) > LABELS_MAX:
-        raise _invalid(f"A ticket can have at most {LABELS_MAX} labels")
+    checked = _checked_labels(labels)
     if any(label["key"] == ASSIGNEE_LABEL for label in checked):
         roles = project_roles(factory.identities, project)
         checked = [
@@ -228,6 +234,15 @@ def _labels(
             else label
             for label in checked
         ]
+    return checked
+
+
+def _checked_labels(labels: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    checked = [_label(label) for label in labels]
+    if len({label["key"] for label in checked}) != len(checked):
+        raise _invalid("Label keys must be unique")
+    if len(checked) > LABELS_MAX:
+        raise _invalid(f"A ticket can have at most {LABELS_MAX} labels")
     return checked
 
 
@@ -699,22 +714,15 @@ def _ask_events(
 # ── Writes ──────────────────────────────────────────────────────────────────
 
 
-def create_ticket(
+def _ticket_draft(
     factory: FactoryRuntime,
     caller: FactoryCaller,
     *,
     title: str,
     description: str = "",
-    stage_id: str | None = None,
     labels: Sequence[Mapping[str, Any]] = (),
     related_ids: Sequence[str] = (),
-) -> dict[str, Any]:
-    """File a ticket, in the project's initial stage unless *stage_id* names another.
-
-    Filing needs Editor, as do its labels, related tickets and another stage.
-    """
-    require_level(caller, LEVEL_EDIT)
-    factory.require_coordination(caller.source_session_id, "Filing tickets")
+) -> TicketDraft:
     found: list[dict[str, Any]] = []
     title = _scanned(
         caller, "title", _text(title, "title", TITLE_MAX_CHARS), TITLE_MAX_CHARS, found
@@ -739,6 +747,44 @@ def create_ticket(
         explicit=True,
         original_labels=validated_labels,
     )
+    return TicketDraft(
+        title,
+        description,
+        "",
+        caller.actor,
+        stored,
+        related,
+        caller.user_id,
+        created,
+        _ask_events(settled),
+    )
+
+
+def _reference(caller: FactoryCaller, value: Mapping[str, Any]) -> ExternalRef:
+    try:
+        reference = ExternalRef.model_validate(value)
+    except ValidationError as exc:
+        raise _invalid("Invalid external_ref") from exc
+    for text in (json.dumps(value), reference.canonical().decode()):
+        if _scanned(caller, "external_ref", text, len(text), []) != text:
+            raise _invalid("The external reference matched the secret scan")
+    return reference
+
+
+def create_ticket(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    *,
+    title: str,
+    description: str = "",
+    stage_id: str | None = None,
+    labels: Sequence[Mapping[str, Any]] = (),
+    related_ids: Sequence[str] = (),
+    external_ref: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """File a ticket, or recover an identical import without recording another creation."""
+    require_level(caller, LEVEL_EDIT)
+    factory.require_coordination(caller.source_session_id, "Filing tickets")
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
         stages = _stages(project)
@@ -747,19 +793,60 @@ def create_ticket(
             require_level(caller, LEVEL_EDIT)
         return stage.id, {"stage": stage.snapshot()}
 
-    with _store_errors():
-        ticket = factory.tickets.create_ticket(
-            caller.project.id,
+    if external_ref is not None:
+        reference = _reference(caller, external_ref)
+        external = ExternalTicketCreate.from_intent(
+            reference,
+            {
+                "title": _text(title, "title", TITLE_MAX_CHARS),
+                "description": _description(description),
+                "stage_id": stage_id,
+                "labels": sorted(_checked_labels(labels), key=lambda label: label["key"]),
+                "related_ids": sorted(_related(None, related_ids)),
+                "requested_by": caller.user_id,
+                "agent": caller.source_session_id is not None,
+            },
+        )
+
+        def prepare(project: Project | None) -> TicketDraft:
+            stage, recorded = choose(project)
+            draft = _ticket_draft(
+                factory,
+                caller,
+                title=title,
+                description=description,
+                labels=labels,
+                related_ids=related_ids,
+            )
+            return replace(draft, stage_id=stage, payload={**draft.payload, **recorded})
+
+        with _store_errors():
+            result = factory.tickets.create_external_ticket(caller.project.id, external, prepare)
+        ticket = result.ticket
+        if not result.created:
+            return _with_ask(factory, caller, ticket)
+    else:
+        draft = _ticket_draft(
+            factory,
+            caller,
             title=title,
             description=description,
-            choose_stage=choose,
-            actor=caller.actor,
-            labels=stored,
-            related_ids=related,
-            requested_by=caller.user_id,
-            payload=created,
-            events=_ask_events(settled),
+            labels=labels,
+            related_ids=related_ids,
         )
+        with _store_errors():
+            ticket = factory.tickets.create_ticket(
+                caller.project.id,
+                title=draft.title,
+                description=draft.description,
+                choose_stage=choose,
+                actor=draft.actor,
+                labels=draft.labels,
+                related_ids=draft.related_ids,
+                requested_by=draft.requested_by,
+                payload=draft.payload,
+                events=draft.events,
+            )
     factory.ticket_events_written(ticket)
     factory.queue_usage(
         "ticket.filed",
@@ -769,6 +856,19 @@ def create_ticket(
         subject_id=ticket.id,
     )
     return _with_ask(factory, caller, ticket)
+
+
+def lookup_external_ticket(
+    factory: FactoryRuntime, caller: FactoryCaller, external_ref: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Resolve an external item only inside a project the caller may already read."""
+    require_level(caller, LEVEL_READ)
+    reference = _reference(caller, external_ref)
+    with _store_errors():
+        ticket = factory.tickets.lookup_external_ticket(caller.project.id, reference)
+    if ticket is None:
+        raise _ticket_not_found()
+    return {**_with_ask(factory, caller, ticket), "external_ref": reference.model_dump()}
 
 
 def update_ticket(
@@ -1161,8 +1261,11 @@ def _view_roles(
 def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
     """A ticket, with its open ask and when it finished (see :func:`completed_at`)."""
     require_level(caller, LEVEL_READ)
+    with _store_errors():
+        reference = factory.tickets.external_reference(caller.project.id, ticket_id)
     if get_envelope_cipher(domain=FACTORY_ENVELOPE_DOMAIN) is None:
-        return _with_ask(factory, caller, _found(factory, caller, ticket_id))
+        view = _with_ask(factory, caller, _found(factory, caller, ticket_id))
+        return {**view, "external_ref": reference} if reference is not None else view
     ticket, names, latest = factory.tickets.get_ticket_with_context(caller.project.id, ticket_id)
     if ticket is None:
         raise _ticket_not_found()
@@ -1184,6 +1287,7 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
         **ticket_view(ticket, _view_roles(caller.project, names, [ticket.labels])),
         "ask": ask.view() if ask is not None else None,
         "completed_at": completed_at(factory, ticket, _stages(caller.project)),
+        **({"external_ref": reference} if reference is not None else {}),
     }
 
 

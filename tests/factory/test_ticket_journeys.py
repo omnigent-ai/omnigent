@@ -66,6 +66,157 @@ async def board(server: Any, db_uri: str) -> Any:
     )
 
 
+async def test_external_reference_replay_survives_edits(board: Any, db_uri: str) -> None:
+    """Guards durable import retries, private metadata and access across the HTTP boundary."""
+    reference = {
+        "provider": "gitlab",
+        "host": "gitlab.example.com",
+        "project": "group/subgroup/repository",
+        "item": "issue:42",
+    }
+    body = {"title": "Imported work", "external_ref": reference}
+    ticket = await board.request("POST", **body)
+    path = "/" + ticket["id"]
+    events = await board.request("GET", path + "/events")
+    assert [event["kind"] for event in events["data"]] == ["created"]
+    assert "external_ref" not in repr(events)
+    await board.request("PATCH", path, title="Edited locally", stage_id="done")
+    before_replay = await board.request("GET", path + "/events")
+    replay = await board.request("POST", **body)
+    assert replay["id"] == ticket["id"] and replay["title"] == "Edited locally"
+    assert (await board.request("GET", path + "/events")) == before_replay
+    assert (await board.request("GET", path))["external_ref"] == reference
+    assert all("external_ref" not in item for item in (await board.request("GET"))["data"])
+    lookup = await board.request("POST", ":lookup-external-ref", external_ref=reference)
+    assert lookup["id"] == ticket["id"] and lookup["external_ref"] == reference
+    await board.request("POST", **{**body, "title": "Different intent"}, status=409)
+    await board.request("PATCH", path, external_ref=reference, status=422)
+    await board.request("POST", **body, requested_by="other@example.com", status=422)
+    await board.request("POST", **body, user=_from_agent(db_uri, ALICE), status=409)
+    await board.request(
+        "POST", ":lookup-external-ref", external_ref=reference, user=AS_BOB, status=404
+    )
+    _share(db_uri, board.project, LEVEL_READ)
+    assert (await board.request("GET", path, user=AS_BOB))["external_ref"] == reference
+    assert (
+        await board.request("POST", ":lookup-external-ref", external_ref=reference, user=AS_BOB)
+    )["id"] == ticket["id"]
+    await board.request("POST", **body, user=AS_BOB, status=403)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("provider", ""),
+        ("provider", 12),
+        ("provider", "a" * 33),
+        ("provider", "kelvinK"),
+        ("provider", "git.lab"),
+        ("host", "https://gitlab.example.com"),
+        ("host", "user@example.com"),
+        ("host", "example.com/path"),
+        ("host", "127.0.0.1"),
+        ("host", "example.com:0"),
+        ("host", "example.com:65536"),
+        ("host", "a" * 64 + ".example.com"),
+        ("host", "example..com"),
+        ("host", "K.example.com"),
+        ("project", "a/../b"),
+        ("project", "a//b"),
+        ("project", "group/repository/"),
+        ("project", " group"),
+        ("project", "é" * 129),
+        ("project", "a\x00b"),
+        ("item", "a/b"),
+        ("item", "é" * 65),
+        ("item", None),
+        ("unexpected", "value"),
+    ],
+)
+async def test_external_reference_validation_grid(board: Any, field: str, value: Any) -> None:
+    """Guards identity aliasing, strict types and UTF-8 limits at the public API boundary."""
+    reference = {
+        "provider": "gitlab",
+        "host": "gitlab.example.com",
+        "project": "123",
+        "item": "issue:42",
+        field: value,
+    }
+    await board.request("POST", title="Invalid import", external_ref=reference, status=422)
+    await board.request("POST", ":lookup-external-ref", external_ref=reference, status=422)
+
+
+@pytest.mark.parametrize(
+    "changes,status",
+    [
+        ({"provider": "a" * 32}, 200),
+        ({"host": ".".join(["a" * 63] * 3 + ["b" * 61]) + ":65535"}, 200),
+        ({"project": "é" * 128, "item": "é" * 64}, 200),
+        (
+            {
+                "project": "\\" * 256,
+                "item": "\\" * 128,
+                "host": ".".join(["a" * 63] * 3 + ["b" * 61]),
+            },
+            422,
+        ),
+    ],
+)
+async def test_external_reference_byte_boundaries(
+    board: Any, changes: dict[str, str], status: int
+) -> None:
+    """Guards accepted UTF-8 maxima and the aggregate escaped-JSON byte budget."""
+    reference = {
+        "provider": "gitlab",
+        "host": "gitlab.example.com",
+        "project": "123",
+        "item": "issue:42",
+        **changes,
+    }
+    created = await board.request(
+        "POST", title="Boundary import", external_ref=reference, status=status
+    )
+    if status == 200:
+        assert (await board.request("GET", "/" + created["id"]))["external_ref"] == reference
+
+
+@pytest.mark.parametrize(
+    "damage,status", [("missing", 503), ("fingerprint", 409), ("reference", 409), ("kind", 409)]
+)
+async def test_external_reference_damaged_first_event(
+    board: Any, damage: str, status: int
+) -> None:
+    """Guards HTTP failure semantics when partial deletion or collisions destroy retry evidence."""
+    from omnigent.db.db_models import SqlProjectTicketEvent
+    from omnigent.db.envelope_rows import flush_envelope_rows, get_envelope_row
+    from omnigent.factory.external_refs import EXTERNAL_CREATE_KEY
+
+    reference = {
+        "provider": "gitlab",
+        "host": "gitlab.example.com",
+        "project": "123",
+        "item": "issue:42",
+    }
+    body = {"title": "Imported work", "external_ref": reference}
+    ticket = await board.request("POST", **body)
+    store = board.factory.tickets
+    key = (0, board.project, ticket["id"], ticket["id"])
+    with store._session_immediate("damage_import_evidence") as session:
+        event = get_envelope_row(session, SqlProjectTicketEvent, key)
+        if damage == "missing":
+            session.delete(event)
+        elif damage == "kind":
+            event.kind = ticket_store.EVENT_KINDS["comment"]
+        else:
+            metadata = {**event.payload[EXTERNAL_CREATE_KEY], damage: "changed"}
+            event.payload = {**event.payload, EXTERNAL_CREATE_KEY: metadata}
+            flush_envelope_rows(session)
+    await board.request("POST", **body, status=status)
+    if damage == "missing":
+        await board.request("POST", ":lookup-external-ref", external_ref=reference, status=503)
+    assert len(store.list_tickets(board.project).items) == 1
+
+
 async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri: str) -> None:
     """Guards critical access grids across HTTP, source identity, sharing and disabled flags."""
     call = board.request

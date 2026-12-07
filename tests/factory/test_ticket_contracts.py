@@ -15,6 +15,7 @@ from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, works
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
+from omnigent.factory.external_refs import EXTERNAL_CREATE_KEY, ExternalRef
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import (
@@ -31,6 +32,12 @@ from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
 from tests.server.test_project_access_provider import ALICE
 
 ACTOR = EventActor(user_id=ALICE)
+REFERENCE = {
+    "provider": "gitlab",
+    "host": "gitlab.example.com",
+    "project": "group/subgroup/repository",
+    "item": "issue:42",
+}
 
 
 @pytest.fixture
@@ -716,6 +723,188 @@ def test_creation_retries_the_whole_transaction(
     assert [(row.kind, row.position) for row in store.list_events(project, ticket.id).items] == [
         ("created", 0)
     ]
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_external_reference_round_trip_and_lifetime(
+    service: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, encrypted: bool
+) -> None:
+    """Guards encrypted import identity, canonical retries, scoped keys and deletion lifetime."""
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    if encrypted:
+        monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    factory, owner = service
+    alias = {**REFERENCE, "provider": "GITLAB", "host": "GITLAB.EXAMPLE.COM."}
+    arguments = {
+        "title": " Import ",
+        "external_ref": alias,
+        "labels": [{"key": "z", "value": "last"}, {"key": "a", "value": "first"}],
+    }
+    first = tickets.create_ticket(factory, owner, **arguments)
+    stored = factory.tickets.list_events(owner.project.id, first["id"]).items
+    assert len(stored) == 1 and stored[0].payload[EXTERNAL_CREATE_KEY]["reference"] == REFERENCE
+    assert stored[0].id == first["id"]
+    assert tickets.get_ticket(factory, owner, first["id"])["external_ref"] == REFERENCE
+    with queries(factory.tickets) as captured:
+        listed = tickets.list_tickets(factory, owner)
+    assert all("external_ref" not in item for item in listed["data"])
+    assert all("project_ticket_events" not in str(query) for query in captured)
+    replay = tickets.create_ticket(
+        factory,
+        owner,
+        **{
+            **arguments,
+            "title": "Import",
+            "external_ref": REFERENCE,
+            "labels": list(reversed(arguments["labels"])),
+        },
+    )
+    assert replay == first
+    assert factory.tickets.list_events(owner.project.id, first["id"]).items == stored
+    other_project = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(other_project, "Another board", ALICE)
+    other = factory.settings.update(other_project, actor_user_id=ALICE, changes={"enabled": True})
+    other_ticket = tickets.create_ticket(factory, replace(owner, project=other), **arguments)
+    assert other_ticket["id"] != first["id"]
+    with workspace_scope(99):
+        SqlAlchemyProjectStore(db_uri).create(owner.project.id, "Another workspace", ALICE)
+        project = factory.settings.update(
+            owner.project.id, actor_user_id=ALICE, changes={"enabled": True}
+        )
+        assert factory.tickets.lookup_external_ticket(project.id, ExternalRef(**REFERENCE)) is None
+        other_workspace = tickets.create_ticket(
+            factory, replace(owner, project=project), **arguments
+        )
+        assert other_workspace["id"] not in (first["id"], other_ticket["id"])
+    for reference in (
+        {**REFERENCE, "project": REFERENCE["project"].upper()},
+        {**REFERENCE, "item": "Issue:42"},
+    ):
+        assert (
+            factory.tickets.lookup_external_ticket(owner.project.id, ExternalRef(**reference))
+            is None
+        )
+    assert factory.tickets.delete_ticket(owner.project.id, first["id"])
+    assert (
+        factory.tickets.lookup_external_ticket(owner.project.id, ExternalRef(**REFERENCE)) is None
+    )
+    recreated = tickets.create_ticket(factory, owner, title="Fresh import", external_ref=REFERENCE)
+    assert recreated["id"] == first["id"] and recreated["title"] == "Fresh import"
+    ordinary = [
+        tickets.create_ticket(factory, owner, title="Ordinary", external_ref=value)
+        for value in (None, None)
+    ]
+    assert ordinary[0]["id"] != ordinary[1]["id"]
+    assert all(
+        "external_ref" not in tickets.get_ticket(factory, owner, item["id"]) for item in ordinary
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"title": "Changed"},
+        {"description": "Changed"},
+        {"stage_id": "done"},
+        {"labels": [{"key": "kind", "value": "feature"}]},
+        {"related_ids": ["a" * 32]},
+        {"requester": "other@example.com"},
+    ],
+)
+def test_external_reference_conflicting_intent(service: Any, change: dict[str, Any]) -> None:
+    """Guards immutable original intent and requester authority after local ticket edits."""
+    factory, owner = service
+    arguments = {"title": "Original", "external_ref": REFERENCE}
+    first = tickets.create_ticket(factory, owner, **arguments)
+    tickets.update_ticket(factory, owner, first["id"], title="Changed", stage_id="done")
+    before = factory.tickets.list_events(owner.project.id, first["id"])
+    caller = replace(owner, user_id=change["requester"]) if "requester" in change else owner
+    with pytest.raises(OmnigentError) as error:
+        tickets.create_ticket(
+            factory,
+            caller,
+            **{**arguments, **{key: value for key, value in change.items() if key != "requester"}},
+        )
+    assert error.value.http_status == 409 and first["id"] in str(error.value)
+    assert tickets.create_ticket(factory, owner, **arguments)["id"] == first["id"]
+    assert factory.tickets.list_events(owner.project.id, first["id"]) == before
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_external_reference_concurrent_create(service: Any, conflicting: bool) -> None:
+    """Guards real connection races: one durable ticket and one creation event on every dialect."""
+    factory, owner = service
+    barrier = threading.Barrier(4, timeout=20)
+
+    def create(index: int) -> tuple[int, str]:
+        with workspace_scope(0):
+            barrier.wait()
+            try:
+                result = tickets.create_ticket(
+                    factory,
+                    owner,
+                    title=f"Import {index if conflicting else 0}",
+                    external_ref=REFERENCE,
+                )
+                return 200, result["id"]
+            except OmnigentError as error:
+                return error.http_status, ""
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        results = list(workers.map(create, range(4)))
+    assert [status for status, _ in results].count(200) == (1 if conflicting else 4)
+    assert all(status in (200, 409) for status, _ in results)
+    rows = factory.tickets.list_tickets(owner.project.id).items
+    assert len(rows) == 1
+    assert {ticket_id for status, ticket_id in results if status == 200} == {rows[0].id}
+    assert [
+        (event.kind, event.position)
+        for event in factory.tickets.list_events(owner.project.id, rows[0].id).items
+    ] == [("created", 0)]
+
+
+def test_external_reference_recovers_a_lost_insert(service: Any) -> None:
+    """Guards rollback and fresh snapshots after an independent writer wins the primary key."""
+    factory, owner = service
+    store = factory.tickets
+    if store._dialect == "sqlite":
+        pytest.skip("BEGIN IMMEDIATE prevents an independent writer during the read transaction")
+    arguments = {"title": "Import", "external_ref": REFERENCE}
+    winner = tickets.create_ticket(factory, owner, **arguments)
+    models = (SqlProjectTicket, SqlProjectTicketEvent)
+    with store._engine.connect() as connection:
+        templates = [
+            dict(connection.execute(sa.select(model.__table__)).mappings().one())
+            for model in models
+        ]
+    assert store.delete_ticket(owner.project.id, winner["id"])
+    inserted = False
+
+    def independent_writer(_connection: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        nonlocal inserted
+        if (
+            inserted
+            or not sql.lstrip().upper().startswith("SELECT")
+            or "FROM project_tickets " not in sql
+        ):
+            return
+        inserted = True
+        with store._engine.begin() as connection:
+            for model, values in zip(models, templates, strict=True):
+                connection.execute(sa.insert(model.__table__).values(**values))
+
+    sa.event.listen(store._engine, "after_cursor_execute", independent_writer)
+    try:
+        recovered = tickets.create_ticket(factory, owner, **arguments)
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", independent_writer)
+    assert inserted and recovered == winner
+    assert [
+        (event.kind, event.position)
+        for event in store.list_events(owner.project.id, winner["id"]).items
+    ] == [("created", 0)]
 
 
 @pytest.mark.parametrize("field", ["title", "description"])

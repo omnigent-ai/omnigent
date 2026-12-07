@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from omnigent.factory import inbox, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
+from omnigent.factory.external_refs import ExternalRef
 from omnigent.factory.module import gate
 from omnigent.factory.ticket_outputs import OUTPUT_URL_MAX_CHARS, OUTPUTS_MAX
 from omnigent.factory.ticket_store import (
@@ -91,6 +92,15 @@ class TicketCreate(BaseModel):
     stage_id: Id | None = None
     labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
+    external_ref: ExternalRef | None = None
+
+
+class ExternalRefLookup(BaseModel):
+    """A provider item to resolve within an authorized project's tickets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    external_ref: ExternalRef
 
 
 class TicketEdit(BaseModel):
@@ -271,6 +281,15 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         """File a ticket, with any labels, related tickets or later stage (Editor)."""
         fields = body.model_dump()
         return await run(request, caller, tickets.create_ticket, **fields)
+
+    @router.post(tickets_path + ":lookup-external-ref")
+    async def lookup_external_ticket(
+        request: Request, body: ExternalRefLookup, caller: reader
+    ) -> dict[str, Any]:
+        """Find an imported ticket by its external identity (Viewer)."""
+        return await run(
+            request, caller, tickets.lookup_external_ticket, body.external_ref.model_dump()
+        )
 
     # Before the ticket routes, so these sub-paths aren't read as ticket ids.
     @router.get(tickets_path + "/search")
