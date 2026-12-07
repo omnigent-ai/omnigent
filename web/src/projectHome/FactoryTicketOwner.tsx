@@ -25,6 +25,8 @@ export function FactoryTicketOwner({
 }) {
   const [open, setOpen] = useState(false);
   const [expected, setExpected] = useState<string | null>(null);
+  const [reloading, setReloading] = useState(false);
+  const [reloadError, setReloadError] = useState<Error | null>(null);
   const client = useQueryClient();
   const people = useInfiniteQuery({
     queryKey: ["factory", projectId, "ticket-owner-candidates"],
@@ -49,9 +51,10 @@ export function FactoryTicketOwner({
             open={open}
             onOpenChange={(next) => {
               if (write.isPending) return;
-              if (next) {
+              if (next && !conflict) {
                 setExpected(owner ?? null);
                 write.reset();
+                setReloadError(null);
               }
               setOpen(next);
             }}
@@ -125,19 +128,36 @@ export function FactoryTicketOwner({
               {(stale || conflict) && (
                 <>
                   <p className="text-xs">The owner changed. Reload before choosing again.</p>
+                  {reloadError && (
+                    <p role="alert" className="text-xs text-destructive">
+                      {writeErrorMessage(reloadError)}
+                    </p>
+                  )}
                   <Button
                     size="sm"
-                    onClick={() =>
+                    disabled={reloading}
+                    onClick={() => {
+                      setReloading(true);
+                      setReloadError(null);
                       void client
-                        .refetchQueries({
-                          queryKey: factoryKeys.ticket(projectId, ticket.id),
-                          exact: true,
-                        })
+                        .refetchQueries(
+                          { queryKey: factoryKeys.ticket(projectId, ticket.id), exact: true },
+                          { throwOnError: true },
+                        )
                         .then(() => {
+                          const state = client.getQueryState(
+                            factoryKeys.ticket(projectId, ticket.id),
+                          );
+                          if (state?.status !== "success" || state.fetchStatus !== "idle") {
+                            throw new Error("The ticket could not be reloaded. Try again.");
+                          }
                           write.reset();
+                          setReloadError(null);
                           setOpen(false);
                         })
-                    }
+                        .catch((error: Error) => setReloadError(error))
+                        .finally(() => setReloading(false));
+                    }}
                   >
                     Reload ticket
                   </Button>

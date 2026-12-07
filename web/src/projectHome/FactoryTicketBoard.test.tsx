@@ -971,6 +971,7 @@ describe("Factory ticket owner", () => {
   it("pages existing people, refuses stale changes and keeps mounted drafts through handoff", async () => {
     let owner = "owner@example.com";
     let refuse = true;
+    let reloadFails = false;
     const target = "next@example.test";
     const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
     const recorded = serve({
@@ -984,7 +985,10 @@ describe("Factory ticket owner", () => {
               ? { data: [{ user_id: target }], next_cursor: null }
               : { data: [{ user_id: "owner@example.com" }], next_cursor: "next" },
           ];
-        if (path === ticketPath && method === "GET") return [200, ticket({ owner_id: owner })];
+        if (path === ticketPath && method === "GET")
+          return reloadFails
+            ? [503, { error: { code: "unavailable", message: "Reload unavailable" } }]
+            : [200, ticket({ owner_id: owner })];
         if (path === ticketPath + "/owner") {
           if (refuse) {
             owner = "changed@example.test";
@@ -1009,6 +1013,19 @@ describe("Factory ticket owner", () => {
     fireEvent.click(await within(chooser).findByRole("button", { name: "More people" }));
     fireEvent.click(await within(chooser).findByRole("button", { name: target }));
     expect(await within(chooser).findByRole("alert")).toHaveTextContent("Owner changed");
+    reloadFails = true;
+    fireEvent.click(within(chooser).getByRole("button", { name: "Reload ticket" }));
+    expect(await within(chooser).findByText("Reload unavailable")).toBeInTheDocument();
+    expect(within(chooser).getByRole("button", { name: target })).toBeDisabled();
+    fireEvent.keyDown(chooser, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Choose ticket owner" })).toBeNull(),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "Ticket owner" }));
+    chooser = await screen.findByRole("dialog", { name: "Choose ticket owner" });
+    expect(within(chooser).getByText("Reload unavailable")).toBeInTheDocument();
+    expect(within(chooser).getByRole("button", { name: target })).toBeDisabled();
+    reloadFails = false;
     fireEvent.click(within(chooser).getByRole("button", { name: "Reload ticket" }));
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Choose ticket owner" })).toBeNull(),

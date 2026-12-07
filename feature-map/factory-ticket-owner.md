@@ -18,7 +18,9 @@ an existing project member. Viewers, Editors and older servers are read-only.
 ## Driving it with the repro environment
 
 Preconditions: Factory is available, the project exists and all its ticket
-writers run the owner-preserving version. Run `just dev` from this checkout,
+writers run the owner-preserving version. The existing ticket-filter migration
+(`7a1d9c4e82b6`) must already be applied: current readers load the stored owner,
+and writers already require these columns. Run `just dev` from this checkout,
 using the shared local database. Use an existing project and ticket.
 
 Inspect Owner and open its picker without changing any grant. Only existing
@@ -38,5 +40,7 @@ without performing a handoff; multi-user behavior is exercised by those tests.
 Ticket ownership grants no sign-off or project authority. Candidate listing
 never creates or upgrades a grant, and the write rechecks target eligibility.
 Every writer must be upgraded before handoffs are used: older writers reset
-owner to requester. Rollback retains owner-preserving behavior. Legacy NULL
+owner to requester. A failed reload keeps choices blocked, including after
+dismissing and reopening the picker. Rollback retains the existing columns and
+owner-preserving behavior. Legacy NULL
 owners and candidate-list refinements are separate non-blocking follow-ups.
