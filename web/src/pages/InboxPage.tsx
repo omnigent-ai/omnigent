@@ -79,6 +79,7 @@ import { useProactiveInbox } from "@/hooks/useProactiveInbox";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
 import { ElicitationMessage } from "@/components/blocks/ElicitationMessage";
+import { approvalActionSummary } from "@/lib/approvalSubject";
 import { PageScroll } from "@/components/PageScroll";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -528,7 +529,7 @@ export function InboxPage() {
   const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
-  const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
+  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
 
   // "Settled" gating for the empty state: while the session list is
   // still paging or ANY snapshot is in flight, an empty `items` only
@@ -745,9 +746,10 @@ export function InboxPage() {
           kindLabel={item.elicitation.askUserQuestion ? "Question" : "Approval needed"}
           title={title}
           preview={
-            item.elicitation.message ? (
+            approvalActionSummary(item.elicitation) ??
+            (item.elicitation.message ? (
               <ElicitationMessage message={item.elicitation.message} />
-            ) : undefined
+            ) : undefined)
           }
           at={entry.at}
           unread={false}
@@ -758,6 +760,7 @@ export function InboxPage() {
           <PendingApprovalCard
             item={item}
             verdict={verdict}
+            sendFailure={failureFor(item)}
             onSubmit={makeSubmit(item)}
             className="border-0 bg-transparent p-0"
           />

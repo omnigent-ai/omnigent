@@ -134,15 +134,11 @@ export function FactoryTeamButton({
   projectName,
   access,
   buttonRef,
-  initialSelection,
-  onClosed,
 }: {
   projectId: string;
   projectName: string;
   access: TeamAccess;
   buttonRef?: Ref<HTMLButtonElement>;
-  initialSelection?: string;
-  onClosed?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   return (
@@ -155,11 +151,7 @@ export function FactoryTeamButton({
           projectId={projectId}
           projectName={projectName}
           access={access}
-          initialSelection={initialSelection}
-          onClose={() => {
-            setOpen(false);
-            onClosed?.();
-          }}
+          onClose={() => setOpen(false)}
         />
       )}
     </>
@@ -171,20 +163,18 @@ export function FactoryTeamDialog({
   projectName,
   access,
   onClose,
-  initialSelection,
 }: {
   projectId: string;
   projectName: string;
   access: TeamAccess;
   onClose: () => void;
-  initialSelection?: string;
 }) {
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
   });
   // The new-member form or an identity's id; Routing opens over it without closing it.
-  const [selected, setSelected] = useState<string>(initialSelection ?? LEAD_IDENTITY_ID);
+  const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
   const [routingOpen, setRoutingOpen] = useState(false);
   const select = (id: string) => {
     setSelected(id);

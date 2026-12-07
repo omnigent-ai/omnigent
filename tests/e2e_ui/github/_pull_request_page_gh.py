@@ -141,8 +141,9 @@ if args[:2] == ["pr", "ready"]:
     state.setdefault("draft_changes", []).append(state["draft"])
     state_file.write_text(json.dumps(state))
     finish(0, text="")
-# The checkout's branch has this one PR.
-if args[:1] == ["api"] and f"repos/{repo}/pulls" in args and f"head={owner}:feature" in args:
+# The checkout's branch has this one PR, from its fork's owner when it has one.
+head_label = f"head={config['pr']['headRepositoryOwner']['login']}:{config['pr']['headRefName']}"
+if args[:1] == ["api"] and f"repos/{repo}/pulls" in args and head_label in args:
     answer([pull()] if on_branch() else [])
 # Each other PR is the one PR on its own branch, with one commit and no changed files.
 for other in config.get("others", []):
@@ -159,6 +160,11 @@ for other in config.get("others", []):
         answer([[commit]] if "--slurp" in args else [commit])
     if args[:2] == ["pr", "diff"] and other_number in args:
         finish(0, text="")
+# Any other branch has no PRs, as GitHub answers, such as a fork's branch looked up in ``repo``.
+if args[:1] == ["api"] and f"repos/{repo}/pulls" in args and any(
+    arg.startswith("head=") for arg in args
+):
+    answer([])
 # The PR's REST read, which a pinned read checks its head and base against.
 if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}" in args:
     answer({**pull(), "changed_files": len(revision["files"])})
@@ -239,6 +245,8 @@ def pull_request_config(
     merged: frozenset[int] = frozenset(),
     stats: dict[int, dict[str, Any]] | None = None,
     other_logins: list[str] | None = None,
+    head_owner: str | None = None,
+    head_ref: str | None = None,
 ) -> dict[str, Any]:
     """One open PR on the checkout's ``feature`` branch, signed in as ``login``.
 
@@ -248,8 +256,12 @@ def pull_request_config(
     :param stats: By number, the ``additions``, ``deletions`` and ``updatedAt`` the list's
         stats read answers; a PR without an entry is one GitHub doesn't answer for.
     :param other_logins: More github.com accounts gh is signed in to, after the active ``login``.
+    :param head_owner: The owner of the fork the PR's head branch is in; ``repo``'s own by default.
+    :param head_ref: The head branch's name as GitHub reports it; ``feature`` by default.
     """
-    pr = _overview(repo, number, title, draft=draft, branch="feature")
+    pr = _overview(repo, number, title, draft=draft, branch=head_ref or "feature")
+    if head_owner is not None:
+        pr["headRepositoryOwner"] = {"login": head_owner}
     return {
         "repo": repo,
         "login": login,
@@ -268,7 +280,13 @@ def pull_request_config(
             "state": "open",
             "html_url": pr["url"],
             "merge_commit_sha": None,
-            "head": {"sha": HEAD, "ref": "feature", "repo": {"full_name": repo}},
+            "head": {
+                "sha": HEAD,
+                "ref": pr["headRefName"],
+                "repo": {
+                    "full_name": f"{pr['headRepositoryOwner']['login']}/{repo.split('/')[1]}"
+                },
+            },
             "base": {"sha": BASE, "ref": "main", "repo": {"full_name": repo}},
         },
     }

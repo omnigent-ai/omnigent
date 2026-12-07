@@ -59,7 +59,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { SHARING_OFF_REASON } from "@/lib/capabilities";
 import { copyText } from "@/lib/clipboard";
 import { updateSession } from "@/lib/sessionsApi";
-import { getOmnigentUserSearch } from "@/lib/host";
+import { getOmnigentUserSearch, type UserSuggestion } from "@/lib/host";
 import { getSessionSharePath, getShareableSessionLink } from "@/lib/shareLink";
 import { workspaceSharingBlocked } from "@/lib/permissionsApi";
 import { useRebasePath } from "@/lib/routing";
@@ -961,17 +961,43 @@ export function AddUserField({ value, onChange, disabled, id = "perm-user" }: Ad
 // Rendering the list as an absolutely-positioned descendant of the dialog keeps
 // it inside the scroll-lock's allow-list (wheel works) and lets us own the
 // combobox a11y roles + keyboard handling directly.
-function AddUserCombobox({ value, onChange, disabled, id }: AddUserFieldProps) {
+function AddUserCombobox(props: AddUserFieldProps) {
+  const results = useUserSearch(props.value);
+  return <UserSuggestionCombobox {...props} {...results} />;
+}
+
+/** Suggests only the people supplied by the caller, without performing a directory search. */
+export function UserSuggestionCombobox({
+  value,
+  onChange,
+  disabled,
+  id,
+  suggestions,
+  isLoading = false,
+  isSearchSettled = true,
+  requireSuggestionSelection = false,
+  searchError,
+}: AddUserFieldProps & {
+  suggestions: UserSuggestion[];
+  isLoading?: boolean;
+  /** Factory waits through debounce and lookup before Enter can submit a typed ID. */
+  isSearchSettled?: boolean;
+  /** Keep Enter in the open list until a suggestion is selected or no matches remain. */
+  requireSuggestionSelection?: boolean;
+  /** Optional lookup recovery, supplied by Factory sharing only. */
+  searchError?: { retry: () => void };
+}) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
-  const { suggestions, isLoading } = useUserSearch(value);
   const hasQuery = value.trim().length > 0;
   // `disabled` can flip on while the list is open (the sharing policy resolves
   // after the dialog mounts), so close it rather than leave it clickable.
   const isOpen = open && hasQuery && !disabled;
 
   const listId = useId();
+  const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const showSuggestions = suggestions.length > 0 && (!isLoading || requireSuggestionSelection);
 
   // Reset the active option whenever the result set changes.
   useEffect(() => {
@@ -1006,13 +1032,18 @@ function AddUserCombobox({ value, onChange, disabled, id }: AddUserFieldProps) {
     } else if (e.key === "ArrowUp") {
       if (!isOpen) return;
       e.preventDefault();
-      setActiveIndex((i) => Math.max(i - 1, 0));
+      setActiveIndex((i) => (suggestions.length > 0 ? Math.max(i - 1, 0) : -1));
     } else if (e.key === "Enter") {
-      // Only intercept Enter to pick a highlighted suggestion; otherwise let it
-      // fall through to submit the grant form with the typed value.
-      if (isOpen && activeIndex >= 0) {
+      // Ordinary sharing permits typed IDs; callers can opt into stricter selection.
+      if (isOpen && suggestions[activeIndex]) {
         e.preventDefault();
-        commit(activeIndex);
+        if (!requireSuggestionSelection || !isLoading) commit(activeIndex);
+      } else if (
+        requireSuggestionSelection &&
+        (!isSearchSettled || (isOpen && (isLoading || suggestions.length > 0)))
+      ) {
+        e.preventDefault();
+        setOpen(true);
       }
     } else if (e.key === "Escape") {
       // When the dropdown is open, Escape dismisses only the suggestions.
@@ -1027,23 +1058,49 @@ function AddUserCombobox({ value, onChange, disabled, id }: AddUserFieldProps) {
   }
 
   return (
-    <div className="relative">
+    <div
+      className="relative"
+      data-factory-suggestions-open={requireSuggestionSelection && isOpen ? true : undefined}
+      onKeyDown={
+        requireSuggestionSelection
+          ? (event) => {
+              if (event.key === "Escape" && isOpen) {
+                event.preventDefault();
+                event.stopPropagation();
+                inputRef.current?.focus();
+                setOpen(false);
+              }
+            }
+          : undefined
+      }
+      onBlur={
+        requireSuggestionSelection
+          ? (event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+            }
+          : undefined
+      }
+    >
       <Input
+        ref={inputRef}
         id={id}
         role="combobox"
         aria-expanded={isOpen}
         aria-controls={listId}
         aria-autocomplete="list"
-        aria-activedescendant={activeId}
+        aria-activedescendant={isOpen ? activeId : undefined}
         value={value}
         onChange={(e) => {
           onChange(e.target.value);
+          if (requireSuggestionSelection) setActiveIndex(-1);
           setOpen(true);
         }}
         onFocus={() => setOpen(true)}
         // Closes when focus leaves the field. Option clicks use `mousedown` +
         // preventDefault below, so they don't blur the input before committing.
-        onBlur={() => setOpen(false)}
+        onBlur={() => {
+          if (!requireSuggestionSelection) setOpen(false);
+        }}
         onKeyDown={handleKeyDown}
         placeholder="alice@example.com"
         className="mt-1 h-8"
@@ -1053,11 +1110,35 @@ function AddUserCombobox({ value, onChange, disabled, id }: AddUserFieldProps) {
       {isOpen && (
         // Wider than the (narrow) field so suggested emails aren't truncated.
         <div className="absolute left-0 top-full z-50 mt-1 w-96 rounded-[12px] border border-border bg-popover p-2 text-popover-foreground shadow-menu">
-          {isLoading ? (
+          {requireSuggestionSelection && !isSearchSettled && !searchError && (
+            <p role="status" className="pb-2 text-ui text-muted-foreground">
+              Enter waits for people search. Use Share to submit this ID now.
+            </p>
+          )}
+          {searchError ? (
+            <div role="status" className="py-3 text-center text-ui text-muted-foreground">
+              <p>People search failed. Retry, or use Share to submit this ID.</p>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="mt-2"
+                disabled={disabled}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  inputRef.current?.focus();
+                  searchError.retry();
+                }}
+              >
+                Retry search
+              </Button>
+            </div>
+          ) : isLoading ? (
             <div className="py-6 text-center text-ui text-muted-foreground">Searching…</div>
           ) : suggestions.length === 0 ? (
             <div className="py-6 text-center text-ui text-muted-foreground">No matches</div>
-          ) : (
+          ) : null}
+          {showSuggestions && (
             <div ref={listRef} id={listId} role="listbox" className="max-h-72 overflow-y-auto">
               {suggestions.map((s, index) => (
                 <div

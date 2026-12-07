@@ -701,23 +701,7 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     project_id = await _project(client, db_uri)
     _share(db_uri, project_id, LEVEL_MANAGE)
     url = f"/v1/projects/{project_id}/factory/settings"
-    kinds = []
-    for kind in ("feature", "bug", "chore", "design", "docs", "ops", "fix", "perf", "ux"):
-        kinds.append(
-            {
-                "id": kind,
-                "name": kind.title(),
-                "land": {
-                    "owner": {"allowed": True, "requires": ["approved"]},
-                    "non_owner": {
-                        "allowed": kind in {"fix", "perf", "ux", "feature"},
-                        "requires": ["approved", "product-ok"]
-                        if kind == "feature"
-                        else ["approved"],
-                    },
-                },
-            }
-        )
+    kinds = default_work_rules().document()["kinds"]
     document = {"format": 1, "kinds": [*kinds, {"id": "incident", "name": "Incident"}]}
     saved = await client.patch(url, json={"work_rules": document}, headers=AS_ALICE)
     assert saved.status_code == 200, saved.text

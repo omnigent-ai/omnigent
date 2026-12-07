@@ -42,7 +42,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { paneCornersSetting } from "@/shell/settingsCommands";
+import { paneCornersSetting, pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
 import { usePaneCorners } from "@/shell/useFloatingPanes";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
@@ -116,6 +116,7 @@ import {
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
+  PULL_REQUEST_OPEN_DESTINATION_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
@@ -417,7 +418,9 @@ import {
   readOpenInDesktopApp,
   writeOpenInDesktopApp,
 } from "@/lib/desktopAppHandoff";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { readOpenLinksInApp, writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
+import { usePullRequestOpenDestinationState } from "@/lib/pullRequestOpenDestination";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
 import { cn } from "@/lib/utils";
 import {
@@ -2084,6 +2087,47 @@ function OpenLinksInAppControl() {
   );
 }
 
+/** Where a click on a chat's pull request link opens it; the same setting as ⌘K's row. */
+function PullRequestOpenDestinationControl() {
+  const setting = pullRequestOpenDestinationSetting(usePullRequestOpenDestinationState());
+  const current = setting.choices.find((choice) => choice.value === setting.current);
+  return (
+    <SettingsItem
+      entry={PULL_REQUEST_OPEN_DESTINATION_ENTRY}
+      className="flex items-center justify-between gap-4"
+    >
+      <SettingsEntryLabel entry={PULL_REQUEST_OPEN_DESTINATION_ENTRY} className="flex-1" />
+      <SettingsOwner entry={PULL_REQUEST_OPEN_DESTINATION_ENTRY}>
+        <Select
+          value={setting.current}
+          onValueChange={(next) => void setting.choose(next)}
+          componentId="settings.general.pull_request_open_destination"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(PULL_REQUEST_OPEN_DESTINATION_ENTRY)}
+            data-testid="pull-request-open-destination-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{current?.label}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(PULL_REQUEST_OPEN_DESTINATION_ENTRY)}>
+            {setting.choices.map((choice) => (
+              <SelectItem
+                key={choice.value}
+                value={choice.value}
+                data-testid={`pull-request-open-destination-${choice.value}`}
+              >
+                {choice.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
 /**
  * Whether a conversation link opened in this browser moves to the running
  * desktop app. Ordinary browsers only; off until the user accepts the page's offer.
@@ -2302,6 +2346,7 @@ function GeneralSection() {
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
+  const pullRequestsV2 = usePullRequestsV2();
   return (
     <Section title="General" description="Configure general Omnigent behavior.">
       <div className="flex flex-col gap-6">
@@ -2334,9 +2379,10 @@ function GeneralSection() {
           <TerminalClipboardControl />
         </SettingsGroup>
         <ProactiveAgentGroup />
-        {supportsBrowser() && (
+        {(supportsBrowser() || pullRequestsV2) && (
           <SettingsGroup title="Links" testId="settings-group-links">
-            <OpenLinksInAppControl />
+            {supportsBrowser() && <OpenLinksInAppControl />}
+            {pullRequestsV2 && <PullRequestOpenDestinationControl />}
           </SettingsGroup>
         )}
         {desktopAppHandoffSupported() && (
