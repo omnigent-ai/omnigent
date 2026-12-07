@@ -813,7 +813,10 @@ describe("useIdleNotifications launch hand-over", () => {
     expect(showMock).toHaveBeenCalledOnce();
   });
 
-  it("notifies a held launch turn-end once the startup label clears", async () => {
+  it.each([
+    ["the startup label clears", false],
+    ["the server would have failed its unconfirmed input", true],
+  ] as const)("notifies a held launch turn-end once %s", async (_, unconfirmed) => {
     setConversations([launching("running", "pending")]);
     const { rerender } = renderHook(() => useIdleNotifications());
     setConversations([launching("idle", "ready")]);
@@ -821,8 +824,35 @@ describe("useIdleNotifications launch hand-over", () => {
     await settle();
     expect(showMock).not.toHaveBeenCalled();
 
+    if (unconfirmed) {
+      act(() => vi.advanceTimersByTime(10 * 60_000));
+    } else {
+      setConversations([launching("idle")]);
+      rerender();
+    }
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it("times each hand-over's lapse from its own hold", async () => {
+    setConversations([launching("running", "pending")]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([launching("idle", "ready")]);
+    rerender();
     setConversations([launching("idle")]);
     rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+
+    // The session leaves the list, then hands over another input a minute later.
+    setConversations([]);
+    rerender();
+    act(() => vi.advanceTimersByTime(50_000));
+    setConversations([launching("running", "pending")]);
+    rerender();
+    setConversations([launching("idle", "ready")]);
+    rerender();
+    act(() => vi.advanceTimersByTime(10 * 60_000 - 60_000));
     await settle();
     expect(showMock).toHaveBeenCalledOnce();
   });
@@ -855,19 +885,27 @@ describe("useIdleNotifications launch hand-over", () => {
     expect(showMock).toHaveBeenCalledTimes(2);
   });
 
-  it.each([{ readWhileHeld: false }, { readWhileHeld: true }])(
-    "holds one turn-end per startup label, so a label a failed input keeps can't silence later turns (%o)",
-    async ({ readWhileHeld }) => {
-      setConversations([{ ...launching("running", "pending"), updated_at: 60 }]);
-      const { rerender } = renderHook(() => useIdleNotifications());
-      setConversations([{ ...launching("idle", "ready"), updated_at: 100 }]);
-      rerender();
+  it.each(["held", "read while held", "listed on mount", "viewed"] as const)(
+    "holds one turn-end per startup label, so a label a failed input keeps can't silence later turns (hand-over %s)",
+    async (handOver) => {
+      const handingOver = { ...launching("idle", "ready"), updated_at: 100 };
+      setWindowFocused(handOver === "viewed");
+      setConversations([
+        handOver === "listed on mount"
+          ? handingOver
+          : { ...launching("running", "pending"), updated_at: 60 },
+      ]);
+      const { rerender } = renderHook(({ active }) => useIdleNotifications(active), {
+        initialProps: { active: handOver === "viewed" ? "a" : undefined },
+      });
+      setConversations([handingOver]);
+      rerender({ active: handOver === "viewed" ? "a" : undefined });
       // Reading the session drops its held turn-end before the input's turn starts.
-      if (readWhileHeld) act(() => markConversationSeen("a", 100));
+      if (handOver === "read while held") act(() => markConversationSeen("a", 100));
       setConversations([{ ...launching("running", "ready"), updated_at: 100 }]);
-      rerender();
+      rerender({ active: undefined });
       setConversations([{ ...launching("idle", "ready"), updated_at: 200 }]);
-      rerender();
+      rerender({ active: undefined });
       await settle();
       expect(showMock).toHaveBeenCalledOnce();
     },

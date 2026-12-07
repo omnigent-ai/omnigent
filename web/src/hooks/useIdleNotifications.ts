@@ -81,6 +81,10 @@ const ELICITATION_BODY = "Agent is asking for your input.";
 // fire a notification per step.
 const IDLE_SETTLE_MS = 10_000;
 
+// The server fails a launch input its agent hasn't confirmed after ten minutes without
+// changing the session's status, so a launch's hold lapses then.
+const LAUNCH_HOLD_MS = 10 * 60_000;
+
 /** Whether a managed launch is still handing over its queued first input. */
 function isHandingOverLaunch(row: Conversation): boolean {
   const startup = row.labels?.["omnigent.startup"];
@@ -175,10 +179,11 @@ export function useIdleNotifications(activeConversationId?: string): void {
   // input, each with its time and whether it was already read when held; scheduled like
   // a fresh turn-end once the hold ends.
   const heldTurnEnds = useRef<Map<string, { updatedAt: number; seenWhenHeld: boolean }>>(new Map());
-  // Launches that held a turn-end, and those whose hand-over has since ended, so a
-  // startup label a failed input leaves behind can't hold later turn-ends. Reset once it clears.
-  const launchHeld = useRef<Set<string>>(new Set());
+  // Launches listed idle during their hand-over, and those whose hand-over has since ended,
+  // so a startup label a failed input leaves behind can't hold later turn-ends. Reset once it clears.
+  const launchListedIdle = useRef<Set<string>>(new Set());
   const launchHoldsSpent = useRef<Set<string>>(new Set());
+  const launchHoldLapses = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   // A launch going idle before its queued input starts isn't a finished turn.
   const isHeldForLaunch = (row: Conversation) =>
     isHandingOverLaunch(row) && !launchHoldsSpent.current.has(row.id);
@@ -188,7 +193,16 @@ export function useIdleNotifications(activeConversationId?: string): void {
       updatedAt: row.updated_at,
       seenWhenHeld: hasSeenSince(row.id, row.updated_at),
     });
-    if (isHeldForLaunch(row)) launchHeld.current.add(row.id);
+    const id = row.id;
+    if (!isHeldForLaunch(row) || launchHoldLapses.current.has(id)) return;
+    launchHoldLapses.current.set(
+      id,
+      setTimeout(() => {
+        launchHoldLapses.current.delete(id);
+        launchHoldsSpent.current.add(id);
+        settleHeldTurnEnds();
+      }, LAUNCH_HOLD_MS),
+    );
   };
 
   useLazyPermissionRequest();
@@ -233,9 +247,11 @@ export function useIdleNotifications(activeConversationId?: string): void {
   // into a torn-down tree.
   useEffect(() => {
     const timers = idleNotifyTimers.current;
+    const lapses = launchHoldLapses.current;
     return () => {
-      for (const timer of timers.values()) clearTimeout(timer);
+      for (const timer of [...timers.values(), ...lapses.values()]) clearTimeout(timer);
       timers.clear();
+      lapses.clear();
     };
   }, []);
 
@@ -394,15 +410,22 @@ export function useIdleNotifications(activeConversationId?: string): void {
       if (isSessionMuted(conversation)) mutedSessions.current.add(conversation.id);
       else mutedSessions.current.delete(conversation.id);
     }
-    // A hand-over ends when the launch fails or runs after its hold, even if the held
-    // turn-end was dropped, so a lingering label can't hold a later turn-end.
+    // A hand-over ends when the launch fails or runs after being listed idle, whether or
+    // not its turn-end was held, so a lingering label can't hold a later turn-end.
     for (const conversation of conversations) {
       const { id, status } = conversation;
       if (!isHandingOverLaunch(conversation)) {
-        launchHeld.current.delete(id);
+        launchListedIdle.current.delete(id);
         launchHoldsSpent.current.delete(id);
-      } else if (status === "failed" || (status === "running" && launchHeld.current.has(id))) {
+        clearTimeout(launchHoldLapses.current.get(id));
+        launchHoldLapses.current.delete(id);
+      } else if (
+        status === "failed" ||
+        (status === "running" && launchListedIdle.current.has(id))
+      ) {
         launchHoldsSpent.current.add(id);
+      } else if (status === "idle") {
+        launchListedIdle.current.add(id);
       }
     }
 
