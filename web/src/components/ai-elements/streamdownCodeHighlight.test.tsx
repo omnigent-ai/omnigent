@@ -23,7 +23,7 @@ describe("Streamdown code highlighting via lazyCodePlugin", () => {
   it("re-renders with syntax-highlighted token spans after the callback fires", async () => {
     const { container } = render(<MessageResponse>{MARKDOWN}</MessageResponse>);
 
-    // Once the lazily-imported @streamdown/code engine tokenizes and fires the
+    // Once the lazily-imported Shiki plugin tokenizes and fires the
     // callback, Streamdown re-renders each token as its own span carrying a
     // per-token Shiki color via the `--sdm-c` CSS custom property. Before that
     // the raw path emits a single uncolored line span.

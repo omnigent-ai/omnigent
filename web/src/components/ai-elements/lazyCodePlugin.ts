@@ -4,11 +4,11 @@ import type { CodeHighlighterPlugin, HighlightOptions, ThemeInput } from "stream
 // recover it from the highlight method's signature.
 type HighlightResult = NonNullable<ReturnType<CodeHighlighterPlugin["highlight"]>>;
 
-// Streamdown's `code` plugin (@streamdown/code) statically imports Shiki's
-// engine, including its WASM regex engine. Importing it eagerly pulls that
-// engine into the main entry chunk even when no code block ever renders.
+// The Shiki code plugin (shikiCodePlugin) statically imports Shiki's engine,
+// including its WASM regex engine. Importing it eagerly pulls that engine into
+// the main entry chunk even when no code block ever renders.
 //
-// This wrapper defers the @streamdown/code import until the first highlight
+// This wrapper defers the shikiCodePlugin import until the first highlight
 // call, mirroring the lazy Monaco/Shiki pattern elsewhere in the app, so the
 // engine splits into its own chunk loaded on demand. It satisfies the same
 // CodeHighlighterPlugin contract Streamdown consumes: getThemes() returns the
@@ -22,9 +22,9 @@ let codePromise: Promise<CodeHighlighterPlugin> | null = null;
 
 const loadCode = (): Promise<CodeHighlighterPlugin> => {
   // oxlint-disable-next-line eslint-plugin-promise(prefer-await-to-then)
-  codePromise ??= import("@streamdown/code").then(({ code }) => {
-    realCode = code;
-    return code;
+  codePromise ??= import("./shikiCodePlugin").then(({ shikiCodePlugin }) => {
+    realCode = shikiCodePlugin;
+    return shikiCodePlugin;
   });
   return codePromise;
 };
