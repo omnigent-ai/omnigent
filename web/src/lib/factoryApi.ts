@@ -397,6 +397,8 @@ export const factoryKeys = {
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
   files: (projectId: string) => ["factory", projectId, "files"] as const,
   fileList: (projectId: string) => ["factory", projectId, "files", "list"] as const,
+  savedLinksAvailable: (projectId: string) =>
+    ["factory", projectId, "files", "links-available"] as const,
   folders: (projectId: string) => ["factory", projectId, "files", "folders"] as const,
   file: (projectId: string, fileId: string) =>
     ["factory", projectId, "files", "detail", fileId] as const,

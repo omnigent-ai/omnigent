@@ -1334,7 +1334,7 @@ describe("Factory files", () => {
   });
 });
 
-it("saves a link in the current folder and retains a failed form for correction", async () => {
+it("retains refused and reopened link drafts across delayed saves", async () => {
   let refuse = true;
   let completeSave: ((response: Response) => void) | undefined;
   const writes: unknown[] = [];
@@ -1349,7 +1349,9 @@ it("saves a link in the current folder and retains a failed form for correction"
     }
     return undefined;
   });
-  show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+  const client = show(
+    <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+  );
   fireEvent.click(screen.getByRole("button", { name: "Save link" }));
   fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Design doc" } });
   fireEvent.change(screen.getByLabelText("URL"), { target: { value: "https://example.com/doc" } });
@@ -1363,8 +1365,18 @@ it("saves a link in the current folder and retains a failed form for correction"
   expect(screen.getByLabelText("URL")).toBeDisabled();
   expect(screen.getByLabelText("Description (optional)")).toBeDisabled();
   await waitFor(() => expect(completeSave).toBeDefined());
-  completeSave!(json({ ...file, type: "link", link_url: "https://example.com/doc" }, 201));
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
   await waitFor(() => expect(screen.queryByLabelText("URL")).not.toBeInTheDocument());
+  fireEvent.click(screen.getByRole("button", { name: "Save link" }));
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Another draft" } });
+  fireEvent.change(screen.getByLabelText("URL"), {
+    target: { value: "https://example.com/another" },
+  });
+  completeSave!(json({ ...file, type: "link", link_url: "https://example.com/doc" }, 201));
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  expect(screen.getByLabelText("Title")).toHaveValue("Another draft");
+  expect(screen.getByLabelText("URL")).toHaveValue("https://example.com/another");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(writes).toEqual(
     Array(2).fill({
       title: "Design doc",
@@ -1438,3 +1450,48 @@ it("keeps saved links read-only for viewers and refuses unsafe stored destinatio
   expect(screen.queryByRole("button", { name: "Edit link" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Delete file…" })).not.toBeInTheDocument();
 });
+
+it.each([405, 501])(
+  "disables unsupported saved links across surfaces while keeping uploads available (%s)",
+  async (status) => {
+    serve((path, init) =>
+      path === `${base}/files/links` && init?.method === "POST"
+        ? json({ detail: "Method not available" }, status)
+        : undefined,
+    );
+    show(
+      <>
+        <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />
+        <FactoryTicketAttachments
+          projectId="project"
+          ticketId="ticket"
+          level={LEVEL_EDIT}
+          canEdit
+        />
+      </>,
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "Save link" })[0]!);
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Document" } });
+    fireEvent.change(screen.getByLabelText("URL"), {
+      target: { value: "https://example.com/doc" },
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save link" }).at(-1)!);
+    await screen.findAllByText("Saved links are not available on this server. Uploads still work.");
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole("button", { name: "Save link" })
+          .every((button) => button.hasAttribute("disabled")),
+      ).toBe(true),
+    );
+    expect(screen.getByLabelText("Title")).toHaveValue("Document");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: "Upload" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Upload file" })).toBeEnabled();
+    expect(
+      screen
+        .getAllByRole("button", { name: "Save link" })
+        .every((button) => button.hasAttribute("disabled")),
+    ).toBe(true);
+  },
+);

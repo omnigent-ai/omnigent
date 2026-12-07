@@ -1,6 +1,6 @@
 import { LinkIcon } from "lucide-react";
 import { useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -18,6 +18,19 @@ import {
   type ProjectFile,
 } from "@/lib/factoryApi";
 import { FileError, refreshProjectFileLists } from "./ProjectFiles";
+import { ApiError } from "@/lib/sessionsApi";
+
+const UNAVAILABLE_MESSAGE = "Saved links are not available on this server. Uploads still work.";
+
+function useSavedLinksAvailable(projectId: string): boolean {
+  return (
+    useQuery<boolean>({
+      queryKey: factoryKeys.savedLinksAvailable(projectId),
+      queryFn: skipToken,
+      initialData: true,
+    }).data ?? true
+  );
+}
 
 export function ProjectLinkCreate({
   projectId,
@@ -28,15 +41,31 @@ export function ProjectLinkCreate({
   ticketId?: string;
   folder?: string;
 }) {
-  const [open, setOpen] = useState(false);
+  const [dialogInstance, setDialogInstance] = useState<object | null>(null);
+  const available = useSavedLinksAvailable(projectId);
   return (
     <>
-      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={!available}
+        onClick={() => setDialogInstance({})}
+      >
         <LinkIcon className="size-4" />
         Save link
       </Button>
-      {open && (
-        <Dialog open onOpenChange={setOpen}>
+      {!available && !dialogInstance && (
+        <p role="status" className="text-sm text-muted-foreground">
+          {UNAVAILABLE_MESSAGE}
+        </p>
+      )}
+      {dialogInstance && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setDialogInstance(null);
+          }}
+        >
           <DialogContent>
             <DialogHeader>
               <DialogTitle>Save link</DialogTitle>
@@ -48,7 +77,9 @@ export function ProjectLinkCreate({
               projectId={projectId}
               ticketId={ticketId}
               folder={folder}
-              onDone={() => setOpen(false)}
+              onDone={() =>
+                setDialogInstance((current) => (current === dialogInstance ? null : current))
+              }
             />
           </DialogContent>
         </Dialog>
@@ -74,6 +105,7 @@ export function ProjectLinkForm({
   const [url, setUrl] = useState(file?.link_url ?? "");
   const [description, setDescription] = useState(file?.description ?? "");
   const client = useQueryClient();
+  const available = useSavedLinksAvailable(projectId);
   const save = useMutation({
     mutationFn: () => {
       const fields = { title, link_url: url, description };
@@ -88,13 +120,18 @@ export function ProjectLinkForm({
         void client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, saved.ticket_id) });
       onDone();
     },
+    onError: (error) => {
+      if (!file && error instanceof ApiError && [405, 501].includes(error.status)) {
+        client.setQueryData(factoryKeys.savedLinksAvailable(projectId), false);
+      }
+    },
   });
   return (
     <form
       className="flex flex-col gap-3"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!save.isPending) save.mutate();
+        if (!save.isPending && (file || available)) save.mutate();
       }}
     >
       <label className="text-sm">
@@ -128,9 +165,19 @@ export function ProjectLinkForm({
           onChange={(event) => setDescription(event.target.value)}
         />
       </label>
-      {save.isError && <FileError error={save.error} />}
+      {!file && !available ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          {UNAVAILABLE_MESSAGE}
+        </p>
+      ) : (
+        save.isError && <FileError error={save.error} />
+      )}
       <div className="flex gap-2">
-        <Button type="submit" size="sm" disabled={save.isPending || !title.trim() || !url.trim()}>
+        <Button
+          type="submit"
+          size="sm"
+          disabled={save.isPending || (!file && !available) || !title.trim() || !url.trim()}
+        >
           {save.isPending ? "Saving…" : "Save link"}
         </Button>
         <Button type="button" size="sm" variant="ghost" disabled={save.isPending} onClick={onDone}>
