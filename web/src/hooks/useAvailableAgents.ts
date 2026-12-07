@@ -846,14 +846,6 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
       ),
     [pinnedLookupAgents, acpHarnessIds, harnessLabels],
   );
-  // A lookup still on its way, whatever the session list has done: an absent stored
-  // agent may be about to resolve, so a consumer must not pick another one yet.
-  const pinnedLookupPending =
-    pinnedKey !== "" &&
-    !pinnedAgentsResolved &&
-    ((catalog === undefined && !catalogQuery.isError) ||
-      !userAgentsSettled ||
-      (lookupPinnedAgents && pinnedLookups.some(({ settled }) => !settled)));
   // Render catalog, owned, and resolved pinned agents while session discovery loads.
   // Consumers check `pinnedAgentsResolved` before judging stored ids.
   const placeholderData = useMemo(() => {
@@ -892,6 +884,20 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
     placeholderData,
     select,
   });
+  // A lookup still on its way, whatever the session list has done: an absent stored
+  // agent may be about to resolve, so a consumer must not pick another one yet.
+  // A finished list that already holds the agent makes its lookup moot.
+  const finishedList = query.isPlaceholderData ? undefined : query.data;
+  const pinnedLookupPending =
+    pinnedKey !== "" &&
+    !pinnedAgentsResolved &&
+    ((catalog === undefined && !catalogQuery.isError) ||
+      !userAgentsSettled ||
+      (lookupPinnedAgents &&
+        pinnedLookups.some(
+          ({ settled }, index) =>
+            !settled && !finishedList?.some((agent) => agent.id === unlistedPinnedIds[index]),
+        )));
   return {
     ...query,
     isLoading: query.isLoading || (enabled && query.isPending && catalogQuery.isPending),

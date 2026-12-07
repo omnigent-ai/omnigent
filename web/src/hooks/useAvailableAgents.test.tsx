@@ -2338,6 +2338,35 @@ describe("useAvailableAgents without waiting for the session list", () => {
     expect(result.current.pinnedAgentsResolved).toBe(true);
   });
 
+  it("does not wait on a pending lookup once the session list holds the stored agent", async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url === MINE_URL)
+        return Promise.resolve(
+          sessionResponse({
+            object: "list",
+            data: [{ id: "ag_upload", name: "one-off", created_at: 5 }],
+            has_more: false,
+          }),
+        );
+      if (url === AGENT_URL) return new Promise<Response>(() => {});
+      if (url === BUILTINS_URL) return Promise.resolve(catalog());
+      if (url === USER_AGENTS_URL)
+        return Promise.resolve(mockResponse({ data: [], has_more: false }));
+      return Promise.reject(new Error(`unrouted fetch: ${url}`));
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.isPlaceholderData).toBe(false);
+    });
+    expect(result.current.data?.map((a) => a.id)).toContain("ag_upload");
+    expect(result.current.pinnedLookupPending).toBe(false);
+  });
+
   it("keeps the caller's ownership of an agent found only by id", async () => {
     routeWithSessionList(() => new Promise<Response>(() => {}), {
       [AGENT_URL]: mockResponse({
