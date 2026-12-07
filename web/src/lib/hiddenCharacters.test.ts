@@ -47,4 +47,15 @@ describe("hidden characters", () => {
       "Ship weekly.⟨U+E0069⟩⟨U+E0067⟩⟨U+E006E⟩⟨U+E006F⟩⟨U+E0072⟩⟨U+E0065⟩",
     );
   });
+
+  it("exempts only the one selector or joiner an emoji needs", () => {
+    // Tags after a black flag still count, as they can spell text there too.
+    const tagged = `${char(0x1f3f4)}${[..."hi"].map((letter) => char(0xe0000 + letter.charCodeAt(0))).join("")}${char(0xe007f)}`;
+    expect(countHiddenCharacters(tagged)).toBe(3);
+    expect(revealHiddenCharacters(tagged)).toBe(`${char(0x1f3f4)}⟨U+E0068⟩⟨U+E0069⟩⟨U+E007F⟩`);
+    // A second presentation selector isn't next to the emoji, so it's hidden.
+    const doubled = char(0x2764, 0xfe0f, 0xfe0f);
+    expect(countHiddenCharacters(doubled)).toBe(1);
+    expect(revealHiddenCharacters(doubled)).toBe(`${char(0x2764, 0xfe0f)}⟨U+FE0F⟩`);
+  });
 });
