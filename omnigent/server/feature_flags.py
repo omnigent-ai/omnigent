@@ -80,6 +80,7 @@ class Feature(StrEnum):
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
+    WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
 
 
 class FeatureIntent(StrEnum):
@@ -514,6 +515,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Take files pasted or dropped on a terminal instead of losing them",
         owner="web",
         review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKING_COPY_SNAPSHOT,
+        description=(
+            "Capture each checkout's uncommitted work as a commit in a host-private Git store, "
+            "and serve the Diffs page's working-copy comparisons from it"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
     ),
 )
 
