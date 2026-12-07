@@ -2903,7 +2903,7 @@ describe("ApprovalCard — a prompt only the terminal shows", () => {
           params: {
             mode: "form",
             message: "The agent is waiting for an answer in its terminal",
-            phase: "tool_call",
+            phase: "terminal_prompt",
             policy_name: "terminal_prompt",
             content_preview: "Hook PreToolUse:Bash requires confirmation",
             requestedSchema: null,
@@ -2967,7 +2967,7 @@ describe("ApprovalCard — a prompt only the terminal shows", () => {
           <ApprovalCard
             elicitationId="elicit_terminal_other"
             message="The agent is waiting for an answer in its terminal"
-            phase="tool_call"
+            phase="terminal_prompt"
             policyName="terminal_prompt"
             contentPreview="Hook PreToolUse:Bash requires confirmation"
             requestedSchema={{}}

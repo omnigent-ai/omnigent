@@ -27,6 +27,8 @@ from omnigent.server.schemas import ElicitationRequestEvent, ElicitationRequestP
 # Long enough for the harness's own permission card to publish first.
 TERMINAL_PROMPT_GRACE_S = 15.0
 TERMINAL_PROMPT_POLICY = "terminal_prompt"
+# Not a policy phase, so a runner attaching to the terminal opens no approval popup for it.
+TERMINAL_PROMPT_PHASE = "terminal_prompt"
 TERMINAL_PROMPT_MESSAGE = "The agent is waiting for an answer in its terminal"
 TERMINAL_PROMPT_ID_PREFIX = "elicit_terminal_"
 # Reasons that aren't a prompt to show: a dialog the user opened, such as
@@ -180,7 +182,7 @@ class TerminalPromptTracker:
                 message=TERMINAL_PROMPT_MESSAGE,
                 requestedSchema=None,
                 url=None,
-                phase="tool_call",
+                phase=TERMINAL_PROMPT_PHASE,
                 policy_name=TERMINAL_PROMPT_POLICY,
                 content_preview=prompt.reason,
                 terminal_prompt=True,
