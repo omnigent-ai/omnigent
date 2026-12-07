@@ -313,6 +313,10 @@ import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatal
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
+import {
+  ComposerContextTray,
+  useComposerContextTray,
+} from "@/components/composer/ComposerContextTray";
 import { ComposerGitStatusSource } from "@/components/composer/ComposerGitStatusSource";
 import type { ComposerGitStatus } from "@/hooks/useComposerGitStatus";
 import { composerContextFromLabels } from "@/lib/composerContextAdapters";
@@ -4217,6 +4221,12 @@ function ComposerImpl(
     clearText: () => setValue(""),
   });
   const showMcpServers = mcpPanelRequested && !slashCompletion.inline;
+  // The context tray and the slash menu share the slot above the card: one opening closes the other.
+  const contextTray = useComposerContextTray(conversationId ?? null);
+  const { setOpen: setContextTrayOpen } = contextTray;
+  useEffect(() => {
+    if (slashCompletion.open) setContextTrayOpen(false);
+  }, [slashCompletion.open, setContextTrayOpen]);
   // Clear on both edges: a popup that rejects after the panel closes would
   // otherwise greet the next open with a stale message.
   const { clearError: clearLiveMcpReconnectError } = liveMcpReconnect;
@@ -5109,6 +5119,9 @@ function ComposerImpl(
                   <ComposerContextRing
                     contextWindow={composerContextWindow}
                     tokensUsed={composerTokensUsed}
+                    onToggleBreakdown={conversationId ? contextTray.toggle : undefined}
+                    breakdownOpen={contextTray.open}
+                    triggerRef={contextTray.ringRef}
                   />
                 </div>
               </ComposerWorkspaceBar>
@@ -5263,6 +5276,23 @@ function ComposerImpl(
                   mcpReconnectError={liveMcpReconnect.error}
                 />
               )}
+              {/* Context usage — the ring's tray, in the slash menu's slot when that is closed. */}
+              {contextTray.open &&
+                !slashCompletion.open &&
+                !isMobile &&
+                conversationId &&
+                composerContextWindow != null &&
+                composerContextWindow > 0 &&
+                composerTokensUsed != null && (
+                  <ComposerContextTray
+                    sessionId={conversationId}
+                    turnActive={computeIsTurnActive(sessionStatus, isStreaming)}
+                    contextWindow={composerContextWindow}
+                    tokensUsed={composerTokensUsed}
+                    anchorRef={contextTray.ringRef}
+                    onClose={contextTray.close}
+                  />
+                )}
               {/* "@"-file-mention browser - sessions gated by ``mentionEnabled``.
             Also shown (as a loading row) while the listing is still fetching,
             so "@" isn't silently dead during runner cold-boot or a drill-in. */}
