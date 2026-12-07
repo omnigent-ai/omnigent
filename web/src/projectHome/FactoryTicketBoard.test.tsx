@@ -5239,79 +5239,142 @@ describe("Factory board retained state", () => {
     expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
   });
 
-  it("opens a role's chat in the ticket's place, and Escape or Close returns to the ticket and its draft", async () => {
-    serve({
-      owned: true,
-      level: LEVEL_EDIT,
-      override: (method, path) =>
-        path.endsWith("/read-state")
-          ? [
+  // Guards the unread boundary after disposable lane pages leave for another board view.
+  it.each(["stage", "search", "Owner"] as const)(
+    "keeps the unread divider through %s navigation and a role chat round trip",
+    async (view) => {
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        extraSettings: () => ({ ticket_filters: true, ticket_filter_groups: ["owner"] }),
+        override: (method, path) => {
+          if (path.endsWith("/tickets/search"))
+            return [
               200,
               {
-                object: "list",
-                data: [
-                  {
-                    ticket_id: TICKET_ID,
-                    last_position: 1,
-                    seen_position: 0,
-                    unread: true,
-                  },
-                ],
+                data: [{ ...ticket(), match: { field: "title", snippet: "" } }],
                 next_cursor: null,
               },
-            ]
-          : serveLead(method, path),
-    });
-    renderHome(true);
-    const panel = await openTicketCard();
-    const initialDivider = await within(panel).findByTestId("factory-ticket-unread-divider");
-    expect(initialDivider.nextElementSibling).toHaveAttribute("data-ticket-event-position", "1");
-    await waitFor(() =>
-      expect(screen.getByRole("link", { name: /Fix the login redirect/ })).not.toHaveTextContent(
+            ];
+          if (path.endsWith("/tickets/lanes"))
+            return [
+              200,
+              {
+                group: "owner",
+                lanes: [{ value: "owner@example.com" }],
+                has_more: false,
+                next_cursor: null,
+              },
+            ];
+          if (path.endsWith("/tickets/counts"))
+            return [
+              200,
+              {
+                group: "owner",
+                lanes: [
+                  {
+                    value: "owner@example.com",
+                    stages: [
+                      { id: "open", count: 1, more: false },
+                      { id: "done", count: 0, more: false },
+                    ],
+                  },
+                ],
+              },
+            ];
+          return path.endsWith("/read-state")
+            ? [
+                200,
+                {
+                  object: "list",
+                  data: [
+                    {
+                      ticket_id: TICKET_ID,
+                      last_position: 1,
+                      seen_position: 0,
+                      unread: true,
+                    },
+                  ],
+                  next_cursor: null,
+                },
+              ]
+            : serveLead(method, path);
+        },
+      });
+      const client = renderHome(true);
+      expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
         "Unread",
-      ),
-    );
-    fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
-      target: { value: "Half-typed" },
-    });
-    const openChat = async () => {
-      fireEvent.click(await within(panel).findByRole("link", { name: /Lead.*Open chat/ }));
-      expect(await screen.findByTestId("project-session-panel")).toHaveTextContent("lead-1");
-      expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}&chat=lead-1`);
-      expect(panel).not.toBeVisible();
-    };
-    await openChat();
-    // Escape closes the chat even from its composer, as the sessions board's panel does.
-    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Escape" });
-    expect(screen.queryByTestId("project-session-panel")).toBeNull();
-    expect(panel).toBeVisible();
-    expect(within(panel).getByRole("textbox", { name: "Comment" })).toHaveValue("Half-typed");
-    const restoredDivider = await within(panel).findByTestId("factory-ticket-unread-divider");
-    expect(restoredDivider).not.toBe(initialDivider);
-    expect(restoredDivider.nextElementSibling).toHaveAttribute("data-ticket-event-position", "1");
-    await waitFor(() =>
-      expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
-    );
-    await openChat();
-    fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
-    expect(panel).toBeVisible();
-    expect(screen.getByTestId("location")).toHaveTextContent(`?ticket=${TICKET_ID}`);
-    expect(screen.getByTestId("location")).not.toHaveTextContent("chat=");
-    await waitFor(() =>
-      expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
-    );
-    // Filing a ticket from an open chat opens the new ticket, not the old chat over it.
-    await openChat();
-    fireEvent.click(screen.getByRole("button", { name: /New ticket/ }));
-    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
-      target: { value: "Follow-up" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
-    await waitFor(() =>
-      expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${NEW_TICKET_ID}`),
-    );
-    expect(screen.getByTestId("location")).not.toHaveTextContent("chat=");
-  });
+      );
+      if (view === "search") {
+        act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+        await screen.findByRole("region", { name: "Ticket search results" });
+      } else if (view === "Owner") {
+        fireEvent.keyDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+          key: "ArrowDown",
+        });
+        fireEvent.click(await screen.findByRole("menuitemradio", { name: "Owner" }));
+        await screen.findByTestId("factory-ticket-groups");
+      }
+      if (view !== "stage") {
+        await waitFor(() =>
+          expect(
+            client.getQueryCache().findAll({
+              queryKey: [...factoryKeys.boardView(PROJECT_ID, "owner@example.com", {}), "lane"],
+            }),
+          ).toHaveLength(0),
+        );
+      }
+      fireEvent.click(await screen.findByRole("link", { name: /Fix the login redirect/ }));
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      const initialDivider = await within(panel).findByTestId("factory-ticket-unread-divider");
+      expect(initialDivider.nextElementSibling).toHaveAttribute("data-ticket-event-position", "1");
+      await waitFor(() =>
+        expect(screen.getByRole("link", { name: /Fix the login redirect/ })).not.toHaveTextContent(
+          "Unread",
+        ),
+      );
+      fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
+        target: { value: "Half-typed" },
+      });
+      const openChat = async () => {
+        fireEvent.click(await within(panel).findByRole("link", { name: /Lead.*Open chat/ }));
+        expect(await screen.findByTestId("project-session-panel")).toHaveTextContent("lead-1");
+        expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}&chat=lead-1`);
+        expect(panel).not.toBeVisible();
+      };
+      await openChat();
+      // Escape closes the chat even from its composer, as the sessions board's panel does.
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Escape" });
+      expect(screen.queryByTestId("project-session-panel")).toBeNull();
+      expect(panel).toBeVisible();
+      expect(within(panel).getByRole("textbox", { name: "Comment" })).toHaveValue("Half-typed");
+      const restoredDivider = await within(panel).findByTestId("factory-ticket-unread-divider");
+      expect(restoredDivider).not.toBe(initialDivider);
+      expect(restoredDivider.nextElementSibling).toHaveAttribute("data-ticket-event-position", "1");
+      await waitFor(() =>
+        expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
+      );
+      await openChat();
+      fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+      expect(panel).toBeVisible();
+      expect(screen.getByTestId("location")).toHaveTextContent(`?ticket=${TICKET_ID}`);
+      expect(screen.getByTestId("location")).not.toHaveTextContent("chat=");
+      await waitFor(() =>
+        expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
+      );
+      // Filing a ticket from an open chat opens the new ticket, not the old chat over it.
+      await openChat();
+      fireEvent.click(screen.getByRole("button", { name: /New ticket/ }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+        target: { value: "Follow-up" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${NEW_TICKET_ID}`),
+      );
+      expect(screen.getByTestId("location")).not.toHaveTextContent("chat=");
+    },
+  );
 
   it("focuses the ticket when the closed chat has no card to return to", async () => {
     serve({ owned: true, level: LEVEL_EDIT });

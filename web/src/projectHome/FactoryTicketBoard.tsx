@@ -11,7 +11,13 @@ import {
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  skipToken,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   FolderIcon,
   ChevronsLeftIcon,
@@ -46,6 +52,7 @@ import {
   type Ticket,
   type TicketGroup,
   type TicketReadState,
+  type TicketReadPages,
 } from "@/lib/factoryApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
@@ -1034,6 +1041,11 @@ function TicketLane({
   selectedTicketId: string | null;
   overlayClearance?: string;
 }) {
+  const queryClient = useQueryClient();
+  const readKey = [...factoryKeys.boardReadState(projectId, viewerId), stage.id];
+  // Keep the small marker snapshots through view switches, with normal inactive retention.
+  // Ticket pages still expire immediately so their cursors and cards always restart.
+  useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
   const lane = useInfiniteQuery({
     queryKey: [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id],
     gcTime: 0,
@@ -1048,6 +1060,13 @@ function TicketLane({
               next_cursor: null,
             })),
       ]);
+      signal.throwIfAborted();
+      if (reads.data.length > 0) {
+        queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
+          ...previous,
+          [JSON.stringify(pageParam)]: reads.data,
+        }));
+      }
       return {
         tickets: tickets.data,
         readState: reads.data,

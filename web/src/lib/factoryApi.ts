@@ -320,6 +320,9 @@ export type TicketPullRequestRead =
       reason: "unsupported_host" | "inaccessible" | "rate_limited" | "timeout" | "provider_error";
     };
 
+/** Read markers retained independently of disposable ticket pages, indexed by source cursor. */
+export type TicketReadPages = Record<string, TicketReadState[]>;
+
 export interface TicketReadState {
   ticket_id: string;
   last_position: number;
@@ -432,6 +435,16 @@ export const factoryKeys = {
       viewer,
       actions.needs ?? null,
       actions.mine === true,
+    ] as const,
+  boardReadState: (projectId: string, viewer: string | null) =>
+    [
+      "factory",
+      projectId,
+      "board",
+      "read-state",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
     ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>

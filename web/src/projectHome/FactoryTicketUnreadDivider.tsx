@@ -1,8 +1,7 @@
 import { useState } from "react";
-import { useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Separator } from "@/components/ui/separator";
-import { factoryKeys, type TicketReadState } from "@/lib/factoryApi";
-import type { LanePage } from "./FactoryTicketBoard";
+import { factoryKeys, type TicketReadPages, type TicketReadState } from "@/lib/factoryApi";
 
 function cachedTicketReadState(
   client: QueryClient,
@@ -10,12 +9,12 @@ function cachedTicketReadState(
   ticketId: string,
   viewerId: string | null,
 ): TicketReadState | undefined {
-  const laneKey = [...factoryKeys.boardView(projectId, viewerId, {}), "lane"];
+  const readKey = factoryKeys.boardReadState(projectId, viewerId);
   const rows: TicketReadState[] = [];
-  for (const lane of client.getQueryCache().findAll({ queryKey: laneKey })) {
-    const data = lane.state.data as InfiniteData<LanePage> | undefined;
-    const matching = (data?.pages ?? []).flatMap((page) =>
-      (page.readState ?? []).filter((readState) => readState.ticket_id === ticketId),
+  for (const snapshot of client.getQueryCache().findAll({ queryKey: readKey })) {
+    const data = snapshot.state.data as TicketReadPages | undefined;
+    const matching = Object.values(data ?? {}).flatMap((page) =>
+      page.filter((readState) => readState.ticket_id === ticketId),
     );
     rows.push(...matching);
   }

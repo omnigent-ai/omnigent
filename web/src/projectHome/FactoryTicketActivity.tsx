@@ -18,6 +18,7 @@ import { Spinner } from "@/components/ui/spinner";
 import {
   factoryKeys,
   markTicketSeen,
+  type TicketReadPages,
   type ProjectIdentity,
   type TicketEvent,
   type TicketLabel,
@@ -474,6 +475,25 @@ function useMarkSeen(
           queryKey: laneKey,
           predicate: (query) => interruptedKeys.has(query.queryHash),
         });
+        queryClient.setQueriesData<TicketReadPages>(
+          { queryKey: factoryKeys.boardReadState(projectId, viewerId) },
+          (pages) =>
+            pages &&
+            Object.fromEntries(
+              Object.entries(pages).map(([cursor, rows]) => [
+                cursor,
+                rows.map((row) => {
+                  if (row.ticket_id !== ticketId) return row;
+                  const effectiveSeen = Math.max(row.seen_position ?? -1, seen_position);
+                  return {
+                    ...row,
+                    seen_position: effectiveSeen,
+                    unread: row.last_position > effectiveSeen,
+                  };
+                }),
+              ]),
+            ),
+        );
         queryClient.setQueriesData<InfiniteData<LanePage>>(
           { queryKey: laneKey },
           (data) =>
