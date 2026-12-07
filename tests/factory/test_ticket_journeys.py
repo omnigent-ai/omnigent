@@ -2,6 +2,8 @@
 
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -15,6 +17,7 @@ from omnigent.factory import ticket_store, tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.feature_flags import resolve_feature_flags
 
 # Reuse the existing ASGI server fixtures.
 from tests._helpers.statements import recorded_statements
@@ -141,6 +144,105 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri
     assert board.factory.tickets.count_project_tickets(board.project) == before
     await call("POST", ":delete-all", user=_from_agent(db_uri, ALICE), status=403)
     assert (await call("POST", ":delete-all", user=AS_BOB))["remaining"] == 0
+
+
+async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_revoked_targets(
+    board: Any, db_uri: str
+) -> None:
+    """Handoffs preserve exact identities even with case-insensitive share lookups."""
+    call = board.request
+    created = await call("POST", title="Owned work")
+    path = "/" + created["id"]
+    assert created["owner_id"] == created["requested_by"] == ALICE
+    _share(db_uri, board.project, LEVEL_READ)
+    settings_path = f"/v1/projects/{board.project}/factory"
+
+    async def handoffs_available() -> bool:
+        response = await board.client.get(settings_path, headers=AS_ALICE)
+        assert response.status_code == 200
+        return response.json()["ticket_owner_handoffs"]
+
+    @contextmanager
+    def single_connection() -> Iterator[None]:
+        engine = board.factory.tickets._engine
+        active = 0
+
+        def checkout(connection: Any, record: Any, proxy: Any) -> None:
+            nonlocal active
+            active += 1
+            assert active == 1, "Handoff must not need a second pooled connection"
+
+        def checkin(connection: Any, record: Any) -> None:
+            nonlocal active
+            active -= 1
+
+        sa.event.listen(engine, "checkout", checkout)
+        sa.event.listen(engine, "checkin", checkin)
+        try:
+            yield
+        finally:
+            sa.event.remove(engine, "checkout", checkout)
+            sa.event.remove(engine, "checkin", checkin)
+        assert active == 0
+
+    change = {"owner_id": BOB, "expected_owner_id": ALICE}
+    before = (await call("GET", path + "/events"))["data"]
+    assert not await handoffs_available()
+    await call("GET", "/owner-candidates", status=404)
+    await call("POST", path + "/owner", status=404, **change)
+    assert (await call("GET", path))["owner_id"] == ALICE
+    assert (await call("GET", path + "/events"))["data"] == before
+    board.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_owner_handoffs"}
+    )
+    assert await handoffs_available()
+    candidates = await call("GET", "/owner-candidates?limit=1")
+    assert {p["user_id"] for p in candidates["data"]} == {ALICE, BOB}
+    for level in (LEVEL_READ, LEVEL_EDIT):
+        _share(db_uri, board.project, level)
+        await call("POST", path + "/owner", user=AS_BOB, status=403, **change)
+        await call("GET", "/owner-candidates", user=AS_BOB, status=403)
+    await call("POST", path + "/owner", user=_from_agent(db_uri, ALICE), status=403, **change)
+    before = (await call("GET", path + "/events"))["data"]
+    for invalid_owner in ("outsider@example.test", BOB.upper(), BOB.replace("o", "ó", 1)):
+        await call(
+            "POST", path + "/owner", owner_id=invalid_owner, expected_owner_id=ALICE, status=400
+        )
+        assert (await call("GET", path))["owner_id"] == ALICE
+        assert (await call("GET", path + "/events"))["data"] == before
+    with single_connection():
+        assigned = await call("POST", path + "/owner", **change)
+    assert assigned["owner_id"] == BOB and assigned["requested_by"] == ALICE
+    assert [item["id"] for item in (await call("GET", "?owner=" + BOB))["data"]] == [created["id"]]
+    events = (await call("GET", path + "/events"))["data"]
+    handoff = next(e for e in events if "owner" in e["payload"])
+    assert handoff["user_id"] == ALICE
+    assert handoff["payload"]["owner"] == {"before": ALICE, "after": BOB}
+    await call("POST", path + "/owner", status=409, **change)
+    _share(db_uri, board.project, LEVEL_MANAGE)
+    with single_connection():
+        await call("POST", path + "/owner", user=AS_BOB, owner_id=BOB, expected_owner_id=BOB)
+    assert (await call("GET", path + "/events"))["data"] == events
+    with single_connection():
+        handed_back = await call(
+            "POST", path + "/owner", user=AS_BOB, owner_id=ALICE, expected_owner_id=BOB
+        )
+    assert handed_back["owner_id"] == ALICE
+    await call("POST", path + "/owner", **change)
+    board.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    assert not await handoffs_available()
+    await call("POST", path + "/owner", owner_id=ALICE, expected_owner_id=BOB, status=404)
+    await call("PATCH", path, title="Edited by requester", stage_id="in_progress")
+    await call("POST", path + "/comments", text="Ordinary comment")
+    reread = await call("GET", path)
+    assert reread["owner_id"] == BOB and reread["requested_by"] == ALICE
+    board.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_owner_handoffs"}
+    )
+    project = board.factory.project(board.project)
+    assert project is not None
+    board.factory.revoke_project(project, BOB, actor=ALICE)
+    await call("POST", path + "/owner", owner_id=BOB, expected_owner_id=BOB, status=400)
 
 
 async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> None:

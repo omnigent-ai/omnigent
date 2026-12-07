@@ -541,7 +541,8 @@ def test_safe_filter_projections(
         ticket = _create(store, project, labels=labels, requested_by="BuildBot")
         with store._session_immediate("seed_stale_filter_columns") as session:
             row = session.get(SqlProjectTicket, (0, project, ticket.id))
-            row.owner_id = row.assignee_id = None
+            row.owner_id = "responsible@example.test"
+            row.assignee_id = None
             row.kind = None if expected is not None else "bug"
     if writer == "create":
         ticket = _create(store, project, labels=labels, requested_by="BuildBot")
@@ -567,7 +568,7 @@ def test_safe_filter_projections(
                 session_ids=UUID_SESSION_IDS,
             )
     assert _filter_columns(store, ticket, "owner_id", "assignee_id", "kind") == (
-        "BuildBot",
+        "BuildBot" if writer == "create" else "responsible@example.test",
         role,
         expected,
     )

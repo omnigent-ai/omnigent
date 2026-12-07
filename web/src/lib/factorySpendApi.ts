@@ -1,7 +1,5 @@
 // Bounded snapshot reads; rebuilding is always an explicit Editor action.
-import { authenticatedFetch } from "./identity";
-import { apiErrorFromResponse } from "./sessionsApi";
-import type { ProjectIdentity } from "./factoryApi";
+import { factoryRequest as request } from "./factoryApi";
 
 export type SpendDimension = "role" | "ticket";
 export interface SpendAttributionPage {
@@ -44,11 +42,6 @@ export const spendKeys = {
   refusal: (projectId: string) => [...root(projectId), "refusal"] as const,
 };
 
-async function request<T>(path: string, signal?: AbortSignal, method = "GET"): Promise<T> {
-  const response = await authenticatedFetch(path, { signal, method });
-  if (!response.ok) throw await apiErrorFromResponse(response);
-  return response.json();
-}
 const path = (projectId: string) => `/v1/projects/${encodeURIComponent(projectId)}`;
 
 export function getSpendAttribution(
@@ -60,18 +53,10 @@ export function getSpendAttribution(
 ): Promise<SpendAttributionPage> {
   const query = new URLSearchParams({ dimension, days: String(days), limit: "50" });
   if (after !== null) query.set("after", after);
-  return request(`${path(projectId)}/factory/beta/spend/attribution?${query}`, signal);
+  return request(`${path(projectId)}/factory/beta/spend/attribution?${query}`, { signal });
 }
 export function buildSpendAttribution(projectId: string, days: number): Promise<SpendBuild> {
-  return request(
-    `${path(projectId)}/factory/beta/kpis/attribution/refresh?days=${days}`,
-    undefined,
-    "POST",
-  );
-}
-export function getSpendRoleNames(projectId: string, signal?: AbortSignal) {
-  return request<{
-    data: Pick<ProjectIdentity, "id" | "name" | "retired">[];
-    next_cursor: string | null;
-  }>(`${path(projectId)}/identities?limit=100`, signal);
+  return request(`${path(projectId)}/factory/beta/kpis/attribution/refresh?days=${days}`, {
+    method: "POST",
+  });
 }

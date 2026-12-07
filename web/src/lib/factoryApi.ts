@@ -40,6 +40,8 @@ export interface FactorySettings {
   enabled: boolean;
   /** Older servers omit this: beta views must wait for explicit availability. */
   beta_available?: boolean;
+  /** Explicit deployment opt-in after all ticket writers preserve independent owners. */
+  ticket_owner_handoffs?: boolean;
   mandate: string;
   stages: { stages: FactoryStage[] };
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
@@ -281,6 +283,8 @@ export interface Ticket {
   labels: TicketLabel[];
   latest_update: string | null;
   requested_by: string | null;
+  /** Recorded responsibility, independent of requester; older servers omit it. */
+  owner_id?: string | null;
   comment_count: number;
   last_position: number;
   updated_at: number;
@@ -410,6 +414,7 @@ export const factoryKeys = {
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
+  highlightsRefusal: (projectId: string) => ["factory", projectId, "highlights-refused"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
   ticketSpend: (projectId: string, ticketId: string, days: number) =>
     ["factory", projectId, "ticket-spend", ticketId, days] as const,
@@ -428,6 +433,8 @@ export const factoryKeys = {
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
+  ticketOwnerReload: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "ticket-owner-reload", ticketId] as const,
   /** The ticket's linked pull requests, under its `ticket` key. */
   ticketPullRequests: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId, "pull-requests"] as const,
@@ -504,6 +511,8 @@ function query(
   return text ? `?${text}` : "";
 }
 
+export { request as factoryRequest };
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await authenticatedFetch(path, init);
   if (!res.ok) throw await apiErrorFromResponse(res);
@@ -516,6 +525,30 @@ function send<T>(path: string, method: string, body: unknown): Promise<T> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+}
+
+export interface TicketOwnerChange {
+  owner_id: string;
+  expected_owner_id: string | null;
+}
+
+export function reassignTicketOwner(
+  projectId: string,
+  ticketId: string,
+  change: TicketOwnerChange,
+): Promise<Ticket> {
+  return send(
+    projectPath(projectId, `/tickets/${encodeURIComponent(ticketId)}/owner`),
+    "POST",
+    change,
+  );
+}
+
+export function listTicketOwnerCandidates(
+  projectId: string,
+  after: string | null,
+): Promise<Page<{ user_id: string }>> {
+  return request(projectPath(projectId, `/tickets/owner-candidates${query({ after, limit: 50 })}`));
 }
 
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
@@ -981,9 +1014,13 @@ function identityPath(projectId: string, identityId: string, rest = ""): string 
 }
 
 /** The project's identities, oldest first; one page holds them all. */
-export async function listIdentities(projectId: string): Promise<IdentityPage> {
+export async function listIdentities(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<IdentityPage> {
   const page = await request<IdentityPage>(
     projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE })}`),
+    { signal },
   );
   return { ...page, data: page.data.map(normalizeIdentity) };
 }

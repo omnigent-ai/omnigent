@@ -49,6 +49,7 @@ from omnigent.factory.ticket_routes import (
     TicketEdit,
 )
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
+from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
 from omnigent.runtime.content_resolver import MAX_TEXT_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_READ
 from omnigent.stores.conversation_store import (
@@ -295,7 +296,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         if identity_id
         else None
     )
-    return {
+    result: dict[str, Any] = {
         "project_id": project.id,
         "name": project.name,
         "mandate": mandate if isinstance(mandate, str) else "",
@@ -310,6 +311,13 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
             else None
         ),
     }
+
+    if WORK_RULES_SETTING in settings:
+        rules = project_work_rules(settings)
+        result["work_rules"] = rules.document()
+        if rules.error:
+            result["work_rules_error"] = rules.error
+    return result
 
 
 async def _link(call: _Call, arguments: BaseModel) -> Any:
