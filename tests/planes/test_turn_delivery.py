@@ -1,5 +1,6 @@
 """Real queue and transport grids guard lost acknowledgements and tenant isolation."""
 
+import json
 import time
 import uuid
 from pathlib import Path
@@ -9,7 +10,13 @@ import httpx
 import pytest
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.planes.api import TurnDeliveryRequest
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.planes.api import (
+    PLANE_API_HEADER,
+    PLANE_API_VERSION,
+    RoleSessionRequest,
+    TurnDeliveryRequest,
+)
 from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
@@ -26,6 +33,14 @@ TOKEN = "plane-test-token"
 PROJECT = "a" * 32
 WORKSPACE = 41
 FIXTURE_HASHES = {
+    "role-created.request.json": (
+        "509cfa78d832d93fa9476cfd4d3a903170ab0f419a3b0240e014626758cb08b8"
+    ),
+    "role-created.reply.json": "e89db14908e40f0cbec12af6680d82651c7377f5fbb1f6f29acf0327e400a7f4",
+    "role-existing.request.json": (
+        "30a74b4fb1da7e9a55d2897516b6bfdc3fcdf03a0f06f703dda697628630f6f7"
+    ),
+    "role-existing.reply.json": "aa34328c44b4a70786b4c189aeddb3a071fda964afc23b7af68680e77391ddf0",
     "turn-delivering.reply.json": (
         "744a8a80d3788412cbbca4c665e200ef481fffedc629c760c022899d9acae381"
     ),
@@ -144,7 +159,10 @@ async def test_delivery_acceptance_grid(
 
 
 @pytest.mark.asyncio
-async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -> None:
+@pytest.mark.parametrize(
+    "path", ["/internal/v1/sessions/missing/turns", "/internal/v1/role-sessions"]
+)
+async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, path: str) -> None:
     # Malformed bodies and foreign tenant IDs must not trigger reads before authentication.
     from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 
@@ -162,7 +180,7 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -
         for token in (None, "wrong-token"):
             with recorded_statements(db_uri) as statements:
                 response = await client.post(
-                    "/internal/v1/sessions/missing/turns",
+                    path,
                     content=b"not json",
                     headers={} if token is None else {"X-Omnigent-Plane-Token": token},
                 )
@@ -178,11 +196,13 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -
         app.state.feature_flags = FeatureFlags()
         with recorded_statements(db_uri) as statements:
             response = await client.post(
-                "/internal/v1/sessions/missing/turns",
+                path,
                 json={"workspace_id": 41},
                 headers={"X-Omnigent-Plane-Token": TOKEN},
             )
-        assert response.status_code == 404 and response.json()["code"] == "gone"
+        disabled_status = 503 if path == "/internal/v1/role-sessions" else 404
+        assert response.status_code == disabled_status
+        assert response.json()["code"] == ("retry" if disabled_status == 503 else "gone")
         assert statements == []
 
         class WorkspaceFlags(FeatureFlags):
@@ -195,17 +215,20 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str) -
         app.state.feature_flags = WorkspaceFlags()
         with recorded_statements(db_uri) as statements:
             response = await client.post(
-                "/internal/v1/sessions/missing/turns",
+                path,
                 json={
                     "workspace_id": WORKSPACE + 1,
                     "project_id": PROJECT,
                     "stable_id": "c" * 32,
                     "text": "Disabled workspace",
+                    "identity_id": "b" * 32,
+                    "start_key": "b" * 32 + ":none",
+                    "title": "Role",
                     "user_id": None,
                 },
                 headers={"X-Omnigent-Plane-Token": TOKEN},
             )
-        assert response.status_code == 404 and statements == []
+        assert response.status_code == disabled_status and statements == []
 
 
 @pytest.mark.asyncio
@@ -434,6 +457,7 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
                 "/internal/",
                 "/internal/v1/sessions/x/turns",
                 "/internal/v1/projects/x/session-events",
+                "/internal/v1/role-sessions",
                 "/internal/existing.txt",
             ]
             if paths == "canonical"
@@ -469,4 +493,121 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
 
 def test_v1_wire_fixtures_are_immutable() -> None:
     # Keep old-wire bytes fixed; breaking edits belong in a new version directory.
-    assert_fixture_hashes("turn-", FIXTURE_HASHES)
+    for prefix in ("turn-", "role-"):
+        assert_fixture_hashes(
+            prefix,
+            {name: digest for name, digest in FIXTURE_HASHES.items() if name.startswith(prefix)},
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,budget",
+    [
+        (401, 1),
+        (403, 1),
+        (404, 1),
+        (409, 1),
+        (422, 1),
+        (503, 2),
+        ("timeout", 2),
+        ("invalid-reply", 1),
+        ("bare-404", 1),
+        ("bare-422", 1),
+        ("bare-409", 1),
+        ("future-major-409", 1),
+        ("unexpected-code-409", 1),
+        ("unknown-route-404", 1),
+        ("unknown-route-405", 1),
+        ("invalid-json-422", 1),
+        ("future-major-404", 1),
+        ("future-minor-422", 1),
+        ("request-error", 2),
+        ("discard", 0),
+    ],
+)
+async def test_role_transport_failure_grid_preserves_the_claim(
+    failure: int | str, budget: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Transport faults guard retry budgets and stable ids when acknowledgements are lost.
+    from omnigent.planes.http_client import HttpRoleSessions
+
+    attempts: list[str] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        attempts.append(json.loads(request.content)["start_key"])
+        if failure == "timeout":
+            raise httpx.ReadTimeout("Acknowledgement lost", request=request)
+        if failure == "invalid-reply":
+            return httpx.Response(200, json={"unexpected": True})
+        if failure == "request-error":
+            raise httpx.DecodingError("Proxy decoding failed", request=request)
+        status = failure if isinstance(failure, int) else int(failure.rsplit("-", 1)[-1])
+        headers = {PLANE_API_HEADER: PLANE_API_VERSION}
+        code = {404: "gone", 409: "conflict", 422: "invalid"}.get(status, "error")
+        if str(failure).startswith("bare-"):
+            headers = {}
+        elif failure == "unexpected-code-409":
+            code = "error"
+        elif failure in {"unknown-route-404", "unknown-route-405"}:
+            code = "not_found"
+        elif failure == "invalid-json-422":
+            return httpx.Response(status, content=b"invalid json", headers=headers)
+        elif failure in {"future-major-404", "future-major-409"}:
+            headers[PLANE_API_HEADER] = "2.0"
+        elif failure == "future-minor-422":
+            headers[PLANE_API_HEADER] = "1.99"
+        return httpx.Response(status, json={"code": code, "message": "Refused"}, headers=headers)
+
+    request = RoleSessionRequest(
+        workspace_id=WORKSPACE,
+        project_id=PROJECT,
+        identity_id="b" * 32,
+        start_key="b" * 32 + ":none",
+        user_id="owner@example.com",
+        title="Role",
+    )
+    async with HttpRoleSessions(token=TOKEN, transport=httpx.MockTransport(server)) as client:
+        if failure == "discard":
+            # The split's intentional leftover must be counted without sending a delete.
+            from opentelemetry import metrics
+            from opentelemetry.sdk.metrics import MeterProvider
+            from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+            reader = InMemoryMetricReader()
+            provider = MeterProvider(metric_readers=[reader])
+            monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
+            monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
+            try:
+                await client.discard("unused-session")
+                data = reader.get_metrics_data()
+                assert data is not None
+                counters = {
+                    metric.name: sum(point.value for point in metric.data.data_points)
+                    for resource in data.resource_metrics
+                    for scope in resource.scope_metrics
+                    for metric in scope.metrics
+                }
+                assert counters["omnigent.planes.role_sessions.kept"] == 1
+                assert attempts == []
+            finally:
+                provider.shutdown()
+            return
+        with pytest.raises(OmnigentError) as error:
+            await client.create(request)
+        assert error.value.code == {
+            401: ErrorCode.FORBIDDEN,
+            403: ErrorCode.FORBIDDEN,
+            404: ErrorCode.NOT_FOUND,
+            409: ErrorCode.CONFLICT,
+            422: ErrorCode.INVALID_INPUT,
+            "future-minor-422": ErrorCode.INVALID_INPUT,
+            "unknown-route-404": ErrorCode.INVALID_INPUT,
+            "unknown-route-405": ErrorCode.INVALID_INPUT,
+        }.get(failure, ErrorCode.RUNNER_UNAVAILABLE)
+        if failure in {"unknown-route-404", "unknown-route-405"}:
+            assert "too old to start role sessions" in str(error.value)
+        if failure in (401, 403):
+            with pytest.raises(OmnigentError):
+                await client.create(request)
+    assert attempts == [request.start_key] * budget

@@ -394,6 +394,26 @@ def test_sibling_sessions_explicit_enable_preserves_default_features() -> None:
 
 
 @pytest.mark.parametrize(
+    ("override", "enabled", "intent"),
+    [
+        ("", False, FeatureIntent.AUTOMATIC),
+        ("factory", True, FeatureIntent.AUTOMATIC),
+        ("factory,-factory_digest_writes", False, FeatureIntent.OFF),
+        ("factory_digest_writes", True, FeatureIntent.ON),
+        ("factory,-factory", False, FeatureIntent.AUTOMATIC),
+    ],
+)
+def test_digest_writes_follow_factory_unless_explicitly_overridden(
+    override: str, enabled: bool, intent: FeatureIntent
+) -> None:
+    """The deployment policy keeps explicit intents distinct from inherited defaults."""
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+    assert flags.enabled(Feature.FACTORY_DIGEST_WRITES) is enabled
+    assert flags.intent(Feature.FACTORY_DIGEST_WRITES) is intent
+    assert "factory_digest_writes" not in flags.frontend_dict()
+
+
+@pytest.mark.parametrize(
     "feature", [Feature.AUTOMATIONS, Feature.CLAUDE_OSC_STATUS, Feature.PEER_SESSION_MESSAGING]
 )
 def test_backend_features_are_not_frontend_visible(feature: Feature) -> None:
