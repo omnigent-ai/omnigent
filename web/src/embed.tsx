@@ -1,3 +1,4 @@
+import { ServerRestartBanner } from "@/components/ServerRestartBanner";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { appConfig, type SidebarConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
@@ -302,6 +303,7 @@ export function OmnigentApp({
       <ExtensionProvider>
         <EmbeddedProvider isDarkMode={isDarkMode}>
           <ThemeProvider embedded>
+            <ServerRestartBanner />
             <OmnigentProviders
               routing={routingApi}
               basename={basename}

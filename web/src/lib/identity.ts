@@ -15,6 +15,12 @@
  * into a login redirect.
  */
 
+import {
+  isNetworkFailure,
+  isRestartResponse,
+  notifyServerAnswer,
+  SERVER_RESTART_MESSAGE,
+} from "./serverRestart";
 import { stripBasePath, withBasePath } from "./basePath";
 import { isAdminViewEnabled } from "./adminView";
 import { getCachedServerInfo } from "./capabilities";
@@ -687,6 +693,23 @@ export interface AuthenticatedRequestInit extends RequestInit {
 }
 
 export async function authenticatedFetch(
+  input: RequestInfo | URL,
+  options?: AuthenticatedRequestInit,
+): Promise<Response> {
+  try {
+    const response = await fetchWithIdentity(input, options);
+    notifyServerAnswer(isRestartResponse(response));
+    return response;
+  } catch (error) {
+    if (!options?.signal?.aborted && isNetworkFailure(error)) {
+      notifyServerAnswer(true);
+      throw new TypeError(SERVER_RESTART_MESSAGE, { cause: error });
+    }
+    throw error;
+  }
+}
+
+async function fetchWithIdentity(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
 ): Promise<Response> {

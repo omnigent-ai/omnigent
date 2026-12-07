@@ -1,0 +1,83 @@
+import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Spinner } from "@/components/ui/spinner";
+import { authenticatedFetch } from "@/lib/identity";
+import { queryRetryDelay } from "@/lib/queryRetry";
+import {
+  SERVER_ANSWER_EVENT,
+  SERVER_RESTART_EVENT,
+  SERVER_RESTART_MESSAGE,
+} from "@/lib/serverRestart";
+
+/** Show sustained restart failures, then refresh the app when the server returns. */
+export function ServerRestartBanner() {
+  const queryClient = useQueryClient();
+  const [restarting, setRestarting] = useState(false);
+
+  useEffect(() => {
+    let failuresInARow = 0;
+    const onRestart = () => {
+      if (++failuresInARow >= 3) setRestarting(true);
+    };
+    const onAnswer = () => {
+      failuresInARow = 0;
+    };
+    window.addEventListener(SERVER_RESTART_EVENT, onRestart);
+    window.addEventListener(SERVER_ANSWER_EVENT, onAnswer);
+    return () => {
+      window.removeEventListener(SERVER_RESTART_EVENT, onRestart);
+      window.removeEventListener(SERVER_ANSWER_EVENT, onAnswer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!restarting) return;
+    let cancelled = false;
+    let attempts = 1;
+    let timer: ReturnType<typeof setTimeout>;
+    let controller: AbortController | undefined;
+    const schedule = () => {
+      timer = setTimeout(() => void check(), queryRetryDelay(attempts, null));
+    };
+    const check = async () => {
+      controller = new AbortController();
+      const timeout = setTimeout(() => controller?.abort(), 5_000);
+      let back = false;
+      try {
+        // No session parameters: this existing liveness check does no database reads.
+        const response = await authenticatedFetch("/health", { signal: controller.signal });
+        back = response.ok;
+        await response.body?.cancel();
+      } catch {
+        // A dropped or stalled probe waits for the next backoff interval.
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (cancelled) return;
+      if (back) {
+        setRestarting(false);
+        void queryClient.invalidateQueries();
+      } else {
+        attempts += 1;
+        schedule();
+      }
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      controller?.abort();
+    };
+  }, [restarting, queryClient]);
+
+  if (!restarting) return null;
+  return (
+    <div
+      role="status"
+      className="fixed top-3 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-border bg-background px-4 py-2 text-sm shadow-md"
+    >
+      <Spinner aria-hidden className="size-3.5" />
+      {SERVER_RESTART_MESSAGE}
+    </div>
+  );
+}

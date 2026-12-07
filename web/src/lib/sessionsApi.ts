@@ -1,3 +1,4 @@
+import { isRestartResponse, SERVER_RESTART_MESSAGE } from "./serverRestart";
 import type { SandboxProfile } from "./sandboxProfilesApi";
 // Typed client for the four `/v1/sessions` endpoints introduced in
 // commit `e64a490` ("Migrate session ↔ client interactions to
@@ -522,7 +523,9 @@ export function parseRetryAfterMs(value: string | null, now: number = Date.now()
  * workspace storage refuses), so that shape is read as well.
  */
 export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
-  let message = `${res.status} ${res.statusText}`.trim();
+  let message = isRestartResponse(res)
+    ? SERVER_RESTART_MESSAGE
+    : `${res.status} ${res.statusText}`.trim();
   let code: string | null = null;
   try {
     const body = (await res.json()) as {
