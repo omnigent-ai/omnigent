@@ -184,6 +184,18 @@ RUN set -eu; \
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /build /build
 
+# HOST_OMNIGENT_EXTRAS (comma-separated pip-extra names, off by default) adds
+# the SDK-harness extras to the host venv — `harness: copilot` and the other
+# extra-gated SDK harnesses (cursor, antigravity) import lazily on first turn
+# and fail closed in a managed session when the venv lacks the SDK. Mirrors
+# deploy/docker/Dockerfile; the editable install stays editable.
+ARG PYPI_INDEX_URL=https://pypi.org/simple
+ARG HOST_OMNIGENT_EXTRAS=
+RUN if [ -n "${HOST_OMNIGENT_EXTRAS}" ]; then \
+        pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} \
+          -e "/build[${HOST_OMNIGENT_EXTRAS}]"; \
+    fi
+
 RUN echo 'export PATH="/opt/venv/bin:${PATH}"' > /etc/profile.d/omnigent-venv.sh
 
 # Optional extra harness CLIs, off by default — see install-harness-cli.sh and
