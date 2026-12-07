@@ -1307,20 +1307,23 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "delivery_error",
+    "delivery_error, creation_state",
     [
-        None,
-        envelope.EnvelopeCipherUnavailableError,
-        envelope.EnvelopeDecodeError,
-        envelope.EnvelopeWorkspaceError,
+        (None, "settled"),
+        (None, "pending"),
+        (None, "manifest"),
+        (envelope.EnvelopeCipherUnavailableError, "settled"),
+        (envelope.EnvelopeDecodeError, "settled"),
+        (envelope.EnvelopeWorkspaceError, "settled"),
     ],
 )
 async def test_notification_page_batches_and_retains_outages_but_skips_damage(
     board: _Board,
     monkeypatch: pytest.MonkeyPatch,
     delivery_error: type[Exception] | None,
+    creation_state: str,
 ) -> None:
-    """Unavailable ciphertext stays pending; damaged events are skipped without losing peers."""
+    """Key outages retry; a damaged first comment cannot poison healthy notification peers."""
     from sqlalchemy import LargeBinary, type_coerce, update
 
     from omnigent.db.db_models import SqlProjectTicketEvent
@@ -1332,9 +1335,23 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
     project = board.project()
     if delivery_error is None:
         board.lead(project)
-    ticket = board.ticket(project)
+    peer = None
+    if creation_state == "settled":
+        ticket = board.ticket(project)
+    else:
+        ticket = tickets.create_ticket(board.factory, board.person(project), title="Creation")[
+            "id"
+        ]
+        if creation_state == "manifest":
+            await board.worker.run_pass()
+            metadata = board.factory.tickets.first_event(project.id, ticket, "created")
+            assert metadata is not None
+            created = board.factory.tickets.notification_event(metadata)
+            assert created is not None and ticket_store.BATCH_PAYLOAD_KEY in created.payload
+            board.sent.turns.clear()
+        peer = tickets.create_ticket(board.factory, board.person(project), title="Healthy peer")
     bad = board.comment(project, ticket, "bad")
-    good = board.comment(project, ticket, "good")
+    good = board.comment(project, ticket, "@Lead good" if peer else "good")
     with get_or_create_engine(board.db_uri).begin() as connection:
         connection.execute(
             update(SqlProjectTicketEvent)
@@ -1363,6 +1380,23 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         assert delivered == []
         assert board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items == pending
         cipher.failure = None
+        if peer is not None:
+            for _ in range(3):
+                await board.worker.run_pass()
+            assert any("@Lead good" in turn.text for turn in board.sent.turns)
+            assert any(peer["id"] in turn.text for turn in board.sent.turns)
+            settled = {
+                event.id: event.notification_state
+                for event in board.factory.tickets.pending_notifications(
+                    [NOTIFICATION_QUEUED, NOTIFICATION_SKIPPED]
+                ).items
+            }
+            for ticket_id in (ticket, peer["id"]):
+                created = board.factory.tickets.first_event(project.id, ticket_id, "created")
+                assert created is not None and created.notification_state == NOTIFICATION_QUEUED
+            assert settled[bad["id"]] == NOTIFICATION_SKIPPED
+            assert settled[good["id"]] == NOTIFICATION_QUEUED
+            return
         assert await board.worker.run_pass()
         assert board.sent.turns == []
         assert good["id"] in {
@@ -1403,7 +1437,14 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "first_comment, refused",
-    [(None, False), (OWNER, False), (EDITOR, False), (OWNER, True), ("multi", False)],
+    [
+        (None, False),
+        (OWNER, False),
+        (EDITOR, False),
+        (OWNER, True),
+        ("multi", False),
+        ("inserted", False),
+    ],
 )
 @pytest.mark.parametrize("first_lane", [0, 1])
 async def test_new_tickets_reach_the_configured_router_without_a_comment(
@@ -1432,7 +1473,7 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
         second = tickets.create_ticket(
             board.factory, board.person(project), title="Another ticket"
         )
-    else:
+    elif first_comment != "inserted":
         board.share(project, EDITOR, LEVEL_EDIT)
         if first_comment == "multi":
             other_role = board.role(project, "Worker")
@@ -1460,6 +1501,21 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
     replica = FactoryNotifications(
         board.factory, board.sent, clock=lambda: clock[0], batch_writes_enabled=lambda: True
     )
+    if first_comment == "inserted":
+        reserve = board.factory.tickets.reserve_notification_batch
+        inserted = False
+
+        def insert_before_reservation(events, **options):
+            nonlocal inserted
+            if not inserted and any(event.ticket_id == first["id"] for event in events):
+                # Commit after the final absent-comment read, before the creation freeze.
+                inserted = True
+                board.comment(project, first["id"], "@Coordinator please triage this new ticket")
+            return reserve(events, **options)
+
+        monkeypatch.setattr(
+            board.factory.tickets, "reserve_notification_batch", insert_before_reservation
+        )
     if refused:
         board.sent.refused.add(router.active_session_id)
         await board.worker.run_pass()
@@ -1477,7 +1533,9 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
         read = Event()
         release = Event()
         first_event = board.factory.tickets.first_event
-        comment = first_event(project.id, first["id"], "comment")
+        metadata = first_event(project.id, first["id"], "comment")
+        assert metadata is not None
+        comment = board.factory.tickets.notification_event(metadata)
         assert comment is not None
 
         def pause_creation_read(*args):
@@ -1518,7 +1576,7 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
     assert first["id"] in turn.text
     if second is not None:
         assert second["id"] in turn.text
-    if first_comment == OWNER:
+    if first_comment in (OWNER, "inserted"):
         assert "please triage this new ticket" in turn.text
         assert board.states(project, first["id"]) == [NOTIFICATION_QUEUED]
     assert "New < < < ticket" in turn.text
@@ -1774,10 +1832,13 @@ async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement
     )
     second = tickets.create_ticket(board.factory, board.person(project), title="Second")
     monkeypatch.setattr(board.factory.tickets, "settle_notification_batch", settle)
-    replica = FactoryNotifications(board.factory, board.sent)
+    replica = FactoryNotifications(
+        board.factory, board.sent, batch_writes_enabled=lambda: mention == "after"
+    )
     await replica.run_pass()
-    assert all(second["id"] not in turn.text for turn in board.sent.turns)
-    assert board.states(project, second["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
+    if mention != "after":
+        assert all(second["id"] not in turn.text for turn in board.sent.turns)
+        assert board.states(project, second["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
     monkeypatch.setattr(replica, "_batch_writes_enabled", lambda: True)
     await replica.run_pass()
     first_turns = [turn for turn in board.sent.turns if turn.stable_id in accepted]
@@ -2075,6 +2136,7 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
         await worker.run_pass()
     assert board.states(project, pair["id"]) == [NOTIFICATION_SKIPPED]
     assert board.states(project, pair["id"], "created") == [NOTIFICATION_SKIPPED]
+    assert pair_attempts == 2
     assert board.sent.turns == before
 
 

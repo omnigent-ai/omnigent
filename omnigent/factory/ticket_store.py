@@ -16,7 +16,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar, cast
 
@@ -523,6 +523,24 @@ def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEve
             agent_id=row.agent_id,
         ),
         payload=dict(row.payload or {}),
+        created_at=row.created_at,
+        notification_state=row.notification_state,
+    )
+
+
+def _pending_event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> PendingNotification:
+    return PendingNotification(
+        workspace_id=row.workspace_id,
+        project_id=row.project_id,
+        ticket_id=row.ticket_id,
+        id=row.id,
+        position=row.position,
+        kind=_EVENT_KIND_NAMES.get(row.kind, "unknown"),
+        actor=EventActor(
+            user_id=row.user_id,
+            session_id=public_session_id(session_ids, row.session_id),
+            agent_id=row.agent_id,
+        ),
         created_at=row.created_at,
         notification_state=row.notification_state,
     )
@@ -1420,19 +1438,19 @@ class SqlAlchemyProjectTicketStore:
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
         return Page([_event(row, self._session_ids) for row in page], next_cursor)
 
-    def first_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
-        """Read the first event of a kind through the bounded ticket-kind index."""
+    def first_event(
+        self, project_id: str, ticket_id: str, kind: str
+    ) -> PendingNotification | None:
+        """Read the real first event's metadata before deciding whether to open its payload."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None or kind not in EVENT_KINDS:
             return None
-        query = (
-            _latest_event_query(key, kind)
-            .order_by(None)
-            .order_by(SqlProjectTicketEvent.position, SqlProjectTicketEvent.id)
+        query = _first_event_query(key, kind).options(
+            defer(SqlProjectTicketEvent.payload, raiseload=True)
         )
         with self._session("select_first_ticket_event") as session:
-            rows = select_envelope_rows(session, query, SqlProjectTicketEvent)
-            return _event(rows[0], self._session_ids) if rows else None
+            row = session.execute(query).scalars().first()
+            return _pending_event(row, self._session_ids) if row is not None else None
 
     def latest_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
         """The ticket's latest event of *kind*, served by ``ix_project_ticket_events_kind``."""
@@ -1559,24 +1577,7 @@ class SqlAlchemyProjectTicketStore:
                 f"{last.workspace_id}:{last.project_id}:{last.ticket_id}:{last.position}:{last.id}"
             )
         return Page(
-            [
-                PendingNotification(
-                    workspace_id=row.workspace_id,
-                    project_id=row.project_id,
-                    ticket_id=row.ticket_id,
-                    id=row.id,
-                    position=row.position,
-                    kind=_EVENT_KIND_NAMES.get(row.kind, "unknown"),
-                    actor=EventActor(
-                        user_id=row.user_id,
-                        session_id=public_session_id(self._session_ids, row.session_id),
-                        agent_id=row.agent_id,
-                    ),
-                    created_at=row.created_at,
-                    notification_state=row.notification_state,
-                )
-                for row in page
-            ],
+            [_pending_event(row, self._session_ids) for row in page],
             next_cursor,
         )
 
@@ -1710,6 +1711,7 @@ class SqlAlchemyProjectTicketStore:
         session_id: str,
         text: str,
         creation_comment: bool = False,
+        creation_comments: Mapping[str, str | None] | None = None,
     ) -> NotificationBatch | None:
         """Reserve a bounded, single-author batch atomically, or lose an overlapping claim.
 
@@ -1719,6 +1721,8 @@ class SqlAlchemyProjectTicketStore:
         tickets are deleted or an explicit rollback cleanup removes the metadata.
         With *creation_comment*, claim a creation and its first comment before either
         lane delivers; ordinary digest reservations still require digest-pending rows.
+        *creation_comments* records the first comment observed for each creation;
+        a changed identity under the append lock makes this reservation lose.
         """
         if not events or len(events) > OUTBOX_PAGE_MAX:
             raise TicketStoreError("notification batch exceeds its bound")
@@ -1758,7 +1762,13 @@ class SqlAlchemyProjectTicketStore:
                 events[1].id: (NOTIFICATION_PENDING,),
             }
 
+        observed_comments = dict(creation_comments or {})
+        if creation_comment:
+            observed_comments[events[0].id] = events[1].id
+
         def write(session: Session) -> NotificationBatch | None:
+            if not self._lock_creation_comments(session, events, observed_comments):
+                return None
             rows = select_envelope_rows(
                 session, self._batch_rows(batch).with_for_update(), SqlProjectTicketEvent
             )
@@ -1781,12 +1791,13 @@ class SqlAlchemyProjectTicketStore:
         )
 
     def reserve_notification_singleton(
-        self, event: TicketEvent, *, session_id: str
+        self, event: TicketEvent, *, session_id: str, first_comment_id: str | None = None
     ) -> TicketEvent | None:
         """Freeze one recipient and its pending state under the core event's row lock.
 
         The compact manifest copies no event text. If it cannot fit, the write
         rolls back and the worker retries only until the original event expires.
+        A creation also holds the append lock and rechecks *first_comment_id*.
         """
         if current_workspace_id() != event.workspace_id:
             raise EnvelopeWorkspaceError("notification reservation requires its workspace scope")
@@ -1795,6 +1806,8 @@ class SqlAlchemyProjectTicketStore:
         )
 
         def write(session: Session) -> TicketEvent | None:
+            if not self._lock_creation_comments(session, [event], {event.id: first_comment_id}):
+                return None
             row = get_envelope_row(
                 session,
                 SqlProjectTicketEvent,
@@ -1822,6 +1835,42 @@ class SqlAlchemyProjectTicketStore:
                 self._session_immediate, "reserve_ticket_notification_singleton", write
             )
         )
+
+    @staticmethod
+    def _lock_creation_comments(
+        session: Session,
+        events: Sequence[TicketEvent],
+        observed: Mapping[str, str | None],
+    ) -> bool:
+        """Recheck first-comment identity under the ticket lock used by event insertion."""
+        for event in sorted(events, key=lambda item: (item.ticket_id, item.id)):
+            if (
+                event.kind != "created"
+                or event.position != 0
+                or event.actor.session_id
+                or event.actor.agent_id
+            ):
+                continue
+            key = (event.workspace_id, event.project_id, event.ticket_id)
+            ticket = session.execute(
+                select(SqlProjectTicket.id)
+                .where(
+                    SqlProjectTicket.workspace_id == event.workspace_id,
+                    SqlProjectTicket.project_id == event.project_id,
+                    SqlProjectTicket.id == event.ticket_id,
+                )
+                .with_for_update()
+            ).first()
+            if ticket is None:
+                return False
+            first_comment = session.execute(
+                _first_event_query(key, "comment")
+                .with_only_columns(SqlProjectTicketEvent.id)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if first_comment != observed.get(event.id):
+                return False
+        return True
 
     @staticmethod
     def _batch_rows(batch: NotificationBatch) -> Any:
@@ -2465,6 +2514,14 @@ def _latest_event_query(key: tuple[int, str, str], kind: str) -> Any:
         )
         .order_by(SqlProjectTicketEvent.position.desc(), SqlProjectTicketEvent.id.desc())
         .limit(1)
+    )
+
+
+def _first_event_query(key: tuple[int, str, str], kind: str) -> Any:
+    return (
+        _latest_event_query(key, kind)
+        .order_by(None)
+        .order_by(SqlProjectTicketEvent.position, SqlProjectTicketEvent.id)
     )
 
 

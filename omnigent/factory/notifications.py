@@ -73,7 +73,6 @@ from omnigent.factory.responder import (
 )
 from omnigent.factory.stages import project_stages, review_stage
 from omnigent.factory.ticket_store import (
-    BATCH_PAYLOAD_KEY,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_BATCH_PENDING,
     NOTIFICATION_DIGEST,
@@ -461,16 +460,19 @@ class FactoryNotifications:
 
     async def _digest_events(self, project: Project, events: list[TicketEvent]) -> bool:
         groups: dict[tuple[str | None, int, int], list[TicketEvent]] = {}
+        creation_comments: dict[str, str | None] = {}
         again = False
         for event in events:
             if (
                 event.kind == "created"
                 and event.notification_state == NOTIFICATION_DIGEST_PENDING
                 and self._clock() - event.created_at < NO_ROUTER_MAX_AGE_SECONDS
-                and await self._coalesce_creation(project, event)
             ):
-                again = True
-                continue
+                coalesced, first_comment = await self._coalesce_creation(project, event)
+                if coalesced:
+                    again = True
+                    continue
+                creation_comments[event.id] = first_comment
             if event.notification_state == NOTIFICATION_BATCH_PENDING:
                 try:
                     batch = notification_batch(event)
@@ -508,11 +510,15 @@ class FactoryNotifications:
             group = [event for event in group if event.actor.session_id != router.id]
             if not group:
                 continue
-            again |= await self._reserve_digest(project, group, router.id)
+            again |= await self._reserve_digest(project, group, router.id, creation_comments)
         return again
 
     async def _reserve_digest(
-        self, project: Project, events: list[TicketEvent], session_id: str
+        self,
+        project: Project,
+        events: list[TicketEvent],
+        session_id: str,
+        creation_comments: dict[str, str | None] | None = None,
     ) -> bool:
         if not await asyncio.to_thread(self._batch_writes_enabled):
             return True
@@ -526,13 +532,16 @@ class FactoryNotifications:
                 events,
                 session_id=session_id,
                 text=ticket_batch_turn(events),
+                creation_comments=creation_comments,
             )
         except TicketValueTooLargeError:
             if len(events) > 1:
                 again = False
                 middle = len(events) // 2
                 for part in (events[:middle], events[middle:]):
-                    again |= await self._reserve_digest(project, part, session_id)
+                    again |= await self._reserve_digest(
+                        project, part, session_id, creation_comments
+                    )
                 return again
             event = events[0]
             try:
@@ -540,6 +549,7 @@ class FactoryNotifications:
                     self._runtime.tickets.reserve_notification_singleton,
                     event,
                     session_id=session_id,
+                    first_comment_id=(creation_comments or {}).get(event.id),
                 )
             except EnvelopeWorkspaceError:
                 raise
@@ -695,9 +705,11 @@ class FactoryNotifications:
         """Deliver *event*; its new state, or ``None`` while nobody could take it."""
         if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
             return NOTIFICATION_SKIPPED
-        if event.kind in ("created", "comment") and await self._coalesce_creation(project, event):
-            # The reservation now owns both events, including their settlement.
-            return None
+        if event.kind in ("created", "comment"):
+            coalesced, _ = await self._coalesce_creation(project, event)
+            if coalesced:
+                # The reservation now owns both events, including their settlement.
+                return None
         plan = await asyncio.to_thread(self._plan, project, event)
         if isinstance(plan, int):
             return plan
@@ -754,23 +766,23 @@ class FactoryNotifications:
                 return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
         return None
 
-    async def _coalesce_creation(self, project: Project, event: TicketEvent) -> bool:
-        """Reserve an existing first router mention together with its creation."""
+    async def _coalesce_creation(
+        self, project: Project, event: TicketEvent
+    ) -> tuple[bool, str | None]:
+        """Reserve a first router mention, or return its identity for the creation freeze."""
         if event.actor.session_id or event.actor.agent_id:
-            return False
+            return False, None
         if not await asyncio.to_thread(self._batch_writes_enabled):
-            return False
+            return False, None
         created = await asyncio.to_thread(
             self._runtime.tickets.first_event, project.id, event.ticket_id, "created"
         )
-        if created is None or (
-            created.notification_state not in (NOTIFICATION_PENDING, NOTIFICATION_DIGEST_PENDING)
-            and BATCH_PAYLOAD_KEY not in created.payload
-        ):
-            return False
+        if created is None:
+            return False, None
         comment = await asyncio.to_thread(
             self._runtime.tickets.first_event, project.id, event.ticket_id, "comment"
         )
+        first_comment = comment.id if comment is not None else None
         if (
             comment is None
             or event.id not in (created.id, comment.id)
@@ -778,48 +790,59 @@ class FactoryNotifications:
             or created.actor.session_id
             or created.actor.agent_id
         ):
-            return False
+            return False, first_comment
         if comment.notification_state != NOTIFICATION_PENDING:
-            if (
+            return (
                 event.kind == "comment"
-                and comment.notification_state != NOTIFICATION_HANDOFF_PENDING
-            ):
-                return True
-            try:
-                batch = notification_batch(comment)
-            except EnvelopeDecodeError:
-                return False
-            # The comment can be reserved after our earlier read of the creation.
-            return (created.ticket_id, created.id) in batch.members
+                and comment.notification_state != NOTIFICATION_HANDOFF_PENDING,
+                first_comment,
+            )
         if created.notification_state not in (NOTIFICATION_PENDING, NOTIFICATION_DIGEST_PENDING):
-            return False
+            return False, first_comment
+        opened = await asyncio.to_thread(
+            self._runtime.tickets.notification_events, [created, comment]
+        )
+        damaged = [
+            candidate
+            for candidate in (created, comment)
+            if isinstance(opened.get(candidate.id), EnvelopeDecodeError)
+        ]
+        if damaged:
+            await self._settle_all(damaged, NOTIFICATION_SKIPPED)
+            return False, first_comment
+        creation_event = opened.get(created.id)
+        comment_event = opened.get(comment.id)
+        if not isinstance(creation_event, TicketEvent) or not isinstance(
+            comment_event, TicketEvent
+        ):
+            return True, first_comment
         roles = await asyncio.to_thread(self._roles, project)
         router_id = effective_router(factory_settings(project.config), list(roles))
         mentioned = mentioned_roles(
-            str(comment.payload.get("text") or ""),
+            str(comment_event.payload.get("text") or ""),
             {role.id: role.name for role in roles.values()},
         )
         if set(mentioned) != {router_id}:
-            return False
+            return False, first_comment
         router = await asyncio.to_thread(self._role_session, project, roles.get(router_id or ""))
         if router is None:
-            return False
+            return False, first_comment
         if (
             await asyncio.to_thread(
                 turn_level, self._runtime, project, TurnActor(event.actor.user_id)
             )
             is None
         ):
-            return False
-        input_id = self._singleton_input_id(created)
+            return False, first_comment
+        input_id = self._singleton_input_id(creation_event)
         if self._clock() < self._retry_at.get(input_id, 0):
-            return True
+            return True, first_comment
         try:
             batch = await asyncio.to_thread(
                 self._runtime.tickets.reserve_notification_batch,
-                [created, comment],
+                [creation_event, comment_event],
                 session_id=router.id,
-                text=ticket_batch_turn([created, comment]),
+                text=ticket_batch_turn([creation_event, comment_event]),
                 creation_comment=True,
             )
         except EnvelopeWorkspaceError:
@@ -833,11 +856,11 @@ class FactoryNotifications:
             # Splitting this pair would restore the two independent delivery lanes.
             _logger.warning("Could not reserve creation handoff for event %s", created.id)
             self._defer_batch(input_id)
-            return True
+            return True, first_comment
         if batch is not None:
             await self._deliver_batch(project, batch)
         # A competing reservation may have won; reload before choosing either lane.
-        return True
+        return True, first_comment
 
     # ── Planning, on a worker thread ────────────────────────────────────────
 
