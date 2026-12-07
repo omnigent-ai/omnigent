@@ -224,7 +224,10 @@ export function FactoryProjectKpiValues({
   useEffect(() => {
     if (denied) setOpen(false);
   }, [denied]);
-  if (denied) return null;
+  if (denied)
+    return embedded ? (
+      <p role="status">KPIs are unavailable. Reload the page to check access again.</p>
+    ) : null;
   const historyTooLarge = refusal.data === "history";
   const data = values.data;
   function renderBody() {

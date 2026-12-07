@@ -138,7 +138,10 @@ export function FactoryProjectPrMetrics({
   useEffect(() => {
     if (refused) setOpen(false);
   }, [refused]);
-  if (refused) return null;
+  if (refused)
+    return embedded ? (
+      <p role="status">Pull requests are unavailable. Reload the page to check access again.</p>
+    ) : null;
   const pages = merged.data?.pages ?? [];
   const cursorRefused =
     pages.length > 0 &&

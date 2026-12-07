@@ -13,6 +13,7 @@ import { factoryKeys, formatUtcDay, getFactoryTelemetry } from "@/lib/factoryApi
 import { ApiError } from "@/lib/sessionsApi";
 
 const DAYS = 7;
+export const INSIGHTS_DESCRIPTION = `Recorded project activity over the last ${DAYS} days, including today (UTC).`;
 const REFRESH_MS = 60_000;
 const GROUPS = [
   {
@@ -67,7 +68,10 @@ export function FactoryProjectInsights({
   // Keep a restored permission or cache refresh from reopening a refused dialog.
   if (open && denied) setOpen(false);
   if (embedded && denied && !refused) setRefused(true);
-  if (denied || (embedded && refused)) return null;
+  if (denied || (embedded && refused))
+    return embedded ? (
+      <p role="status">Insights are unavailable. Reload the page to check access again.</p>
+    ) : null;
   const data = telemetry.data;
   const empty =
     data &&
@@ -136,9 +140,7 @@ export function FactoryProjectInsights({
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>Project insights · last {DAYS} days · Beta</DialogTitle>
-          <DialogDescription>
-            Recorded activity in this project, including today (UTC).
-          </DialogDescription>
+          <DialogDescription>{INSIGHTS_DESCRIPTION}</DialogDescription>
         </DialogHeader>
         {renderBody()}
       </DialogContent>

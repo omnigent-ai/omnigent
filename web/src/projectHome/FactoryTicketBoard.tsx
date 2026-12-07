@@ -185,13 +185,13 @@ function FactoryProjectHome({
   const filesOpen = searchParams.get("view") === "files" && ticketId === null && !composerOpen;
   const summaryOpen =
     settings.data?.beta_available === true &&
-    searchParams.get("view") === "summary" &&
+    searchParams.get("tab") === "summary" &&
     ticketId === null &&
     !composerOpen;
   function viewHref(summary: boolean) {
     const next = new URLSearchParams(searchParams);
-    if (summary) next.set("view", "summary");
-    else next.delete("view");
+    if (summary) next.set("tab", "summary");
+    else next.delete("tab");
     next.delete(PROJECT_PANEL_TICKET_PARAM);
     next.delete(PROJECT_PANEL_CHAT_PARAM);
     return `?${next}`;

@@ -9,6 +9,7 @@ above it on narrow layouts.
 
 - `navigation`: Board / Summary and section links preserve URL state, support
   direct links and keep the KPI window and expanded daily values when switching.
+  Files opens and closes independently of the selected Board / Summary tab.
 - `lazy-reads`: Only the selected Summary section starts reads; hidden insights
   stop polling. Factory and beta availability still gate the entire view.
 - `kpis`: Seven or thirty completed UTC days, daily details, target comparisons,
@@ -17,14 +18,15 @@ above it on narrow layouts.
   collection notices, empty state and explicit retry after errors.
 - `pull-requests`: Recorded merged PRs and separate commit reports, pagination,
   snapshot consistency and explicit Editor-only Rebuild / Continue rebuild.
-- `refusal`: Denied reads hide cached section data and stop further reads;
-  navigation cannot restore access.
+- `refusal`: Denied reads hide cached section data, explain that the section is
+  unavailable and stop further reads. Switching sections or Board / Summary
+  does not restart refused reads.
 
 ## How to get to it (user POV)
 
 - Open a Factory project with beta availability and choose Summary. KPIs opens
   by default; choose Insights or Pull requests in Summary sections.
-- Open a project URL with `view=summary` and optional `section=kpis`,
+- Open a project URL with `tab=summary` and optional `section=kpis`,
   `section=insights` or `section=prs`. Unknown sections fall back to KPIs.
 - Choose Board to return to tickets. Summary remembers its section in the URL.
 
@@ -50,6 +52,8 @@ Viewers can read, while Editors can explicitly rebuild recorded PR lists.
 - Summary reads recorded data; opening a section does not rebuild PR metrics.
 - KPI values exclude today; insights include today in UTC. Commit counts are
   separate caller-reported records and are not attributed to individual PRs.
-- Access restoration after a refused section requires reloading the page.
+- After access is restored, reload the page to check again. Insights also
+  checks again when the project view is unmounted and reopened; KPI and PR
+  refusals persist for the lifetime of the page's per-project cache.
 - The KPI definitions editor is a separate follow-up; Summary does not add a
   definitions write path. Spend retains its existing toolbar action.

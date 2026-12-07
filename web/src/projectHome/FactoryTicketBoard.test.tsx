@@ -1029,7 +1029,7 @@ describe("Factory project insights", () => {
     { status: 404, initial: false },
     { status: 404, initial: true },
   ])(
-    "hides refused insights (status $status, initial $initial) and stays closed",
+    "explains refused insights (status $status, initial $initial) and stops reads",
     async ({ status, initial }) => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       let failed = initial;
@@ -1053,9 +1053,8 @@ describe("Factory project insights", () => {
           await client.invalidateQueries({ queryKey: factoryKeys.telemetry(PROJECT_ID, 7) });
         });
       }
-      await waitFor(() =>
-        expect(screen.queryByRole("region", { name: "Work started" })).toBeNull(),
-      );
+      await screen.findByText("Insights are unavailable. Reload the page to check access again.");
+      expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(true);
       expect(screen.queryByRole("region", { name: "Work started" })).toBeNull();
 
       const reads = recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
@@ -1068,10 +1067,11 @@ describe("Factory project insights", () => {
       await act(async () => {
         client.setQueryData(factoryKeys.telemetry(PROJECT_ID, 7), telemetry);
       });
-      const button = await screen.findByRole("link", { name: "Summary" });
-
       fireEvent.click(screen.getByRole("link", { name: "Board" }));
-      fireEvent.click(button);
+      fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+      expect(screen.getByRole("region", { name: "Insights" })).toHaveTextContent(
+        "Insights are unavailable. Reload the page to check access again.",
+      );
       expect(screen.queryByRole("region", { name: "Work started" })).toBeNull();
       expect(recorded.filter(({ path }) => path.startsWith(telemetryPath))).toHaveLength(reads);
     },
@@ -1203,7 +1203,15 @@ describe("Factory Summary navigation", () => {
   it.each([LEVEL_READ, LEVEL_EDIT])(
     "keeps section state, reads lazily and respects access level %s",
     async (level) => {
-      const recorded = serve({ owned: false, level, betaAvailable: true, override: reply });
+      const recorded = serve({
+        owned: false,
+        level,
+        betaAvailable: true,
+        override: (method, path) =>
+          path === `/v1/projects/${PROJECT_ID}/factory/beta/spend`
+            ? [404, { detail: "Not found" }]
+            : reply(method, path),
+      });
       renderHome(false, undefined, { factoryAvailable: true });
       const summary = await screen.findByRole("link", { name: "Summary" });
       const reads = () =>
@@ -1213,6 +1221,8 @@ describe("Factory Summary navigation", () => {
       expect(reads()).toEqual([]);
       fireEvent.click(summary);
       await screen.findByRole("region", { name: "Shipped" });
+      expect(screen.getByRole("heading", { name: "KPIs · Beta" })).toBeVisible();
+      expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
       expect(reads().map(({ path }) => path)).toEqual([`${valuesPath}?days=7`]);
       fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
       await waitFor(() => expect(reads()).toHaveLength(2));
@@ -1221,9 +1231,16 @@ describe("Factory Summary navigation", () => {
       detail.open = true;
       fireEvent.click(screen.getByRole("link", { name: "Insights" }));
       await screen.findByRole("region", { name: "Work started" });
+      expect(screen.getByRole("heading", { name: "Insights · Beta" })).toBeVisible();
+      expect(reads().map(({ path }) => path)).toEqual([
+        `${valuesPath}?days=7`,
+        `${valuesPath}?days=30`,
+        `${telemetryPath}?days=7`,
+      ]);
       expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
       fireEvent.click(screen.getByRole("link", { name: "Pull requests" }));
       await screen.findByText("No commit reports loaded.");
+      expect(screen.getByRole("heading", { name: "Pull requests · Beta" })).toBeVisible();
       expect(screen.queryByRole("button", { name: "Rebuild PR list" }) !== null).toBe(
         level === LEVEL_EDIT,
       );
@@ -1237,7 +1254,7 @@ describe("Factory Summary navigation", () => {
         "https://example.test",
       );
       expect(Object.fromEntries(summaryUrl.searchParams)).toEqual({
-        view: "summary",
+        tab: "summary",
         section: "prs",
       });
       fireEvent.click(screen.getByRole("link", { name: "Summary" }));
@@ -1261,7 +1278,7 @@ describe("Factory Summary navigation", () => {
         betaAvailable: true,
         override: reply,
       });
-      renderHome(true, `/projects/Payments?view=summary&section=${section}&folder=notes`);
+      renderHome(true, `/projects/Payments?tab=summary&section=${section}&folder=notes`);
       if (section === "prs") await screen.findByText("No commit reports loaded.");
       else await screen.findByRole("region", { name: "Shipped" });
       const chosen = section === "prs" ? "Pull requests" : "KPIs";
@@ -1272,6 +1289,63 @@ describe("Factory Summary navigation", () => {
       expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
       expect(recorded.some(({ path }) => path.startsWith(valuesPath))).toBe(section !== "prs");
       expect(recorded.some(({ path }) => path.startsWith(prsPath))).toBe(section === "prs");
+    },
+  );
+
+  it("keeps Files independent of Board and Summary and retains section controls", async () => {
+    serve({ owned: true, level: LEVEL_MANAGE, betaAvailable: true, override: reply });
+    renderHome(true, "/projects/Payments?tab=summary&folder=notes");
+    await screen.findByRole("region", { name: "Shipped" });
+    fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+    await screen.findByRole("region", { name: "Shipped" });
+    fireEvent.click(screen.getByRole("button", { name: "Files" }));
+    const files = await screen.findByRole("complementary", { name: "Files" });
+    expect(screen.getByRole("link", { name: "Summary" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+    expect(screen.getByRole("complementary", { name: "Files" })).toBe(files);
+    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
+    expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Summary" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
+    expect(Object.fromEntries(location.searchParams)).toEqual({ tab: "summary", folder: "notes" });
+  });
+
+  it.each(
+    [
+      { section: "kpis", path: valuesPath, label: "KPIs" },
+      { section: "prs", path: prsPath, label: "Pull requests" },
+    ].flatMap((section) => [401, 403, 404].map((status) => ({ ...section, status }))),
+  )(
+    "explains a $status refusal in embedded $section without rereading after navigation",
+    async ({ section, path, label, status }) => {
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: (method, requested) =>
+          requested === path ? [status, { detail: "Not found" }] : reply(method, requested),
+      });
+      const client = renderHome(true, `/projects/Payments?tab=summary&section=${section}`);
+      await screen.findByText(`${label} are unavailable. Reload the page to check access again.`);
+      const reads = recorded.filter(({ path: requested }) => requested.startsWith(path)).length;
+      expect(reads).toBe(1);
+      expect(screen.queryByRole("button", { name: "Refresh values" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Rebuild PR list" })).toBeNull();
+      fireEvent.click(screen.getByRole("link", { name: "Board" }));
+      fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID] });
+      });
+      expect(screen.getByRole("region", { name: label })).toHaveTextContent(
+        `${label} are unavailable. Reload the page to check access again.`,
+      );
+      expect(recorded.filter(({ path: requested }) => requested.startsWith(path))).toHaveLength(
+        reads,
+      );
     },
   );
 });

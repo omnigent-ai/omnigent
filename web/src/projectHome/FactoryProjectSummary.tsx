@@ -1,7 +1,7 @@
 import { BarChart3Icon, GitPullRequestIcon, TargetIcon } from "lucide-react";
 import { Link, useLocation } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import { FactoryProjectInsights } from "./FactoryProjectInsights";
+import { FactoryProjectInsights, INSIGHTS_DESCRIPTION } from "./FactoryProjectInsights";
 import { FactoryProjectKpiValues } from "./FactoryProjectKpiValues";
 import { FactoryProjectPrMetrics } from "./FactoryProjectPrMetrics";
 
@@ -16,7 +16,7 @@ const SECTIONS = [
     key: "insights",
     label: "Insights",
     icon: BarChart3Icon,
-    about: "Recorded project activity over the last seven days, including today (UTC).",
+    about: INSIGHTS_DESCRIPTION,
   },
   {
     key: "prs",
@@ -80,7 +80,7 @@ export function FactoryProjectSummary({
               className={cn("space-y-5", selected !== key && "hidden")}
             >
               <header>
-                <h2 className="text-lg font-medium">{label}</h2>
+                <h2 className="text-lg font-medium">{label} · Beta</h2>
                 <p className="mt-1 text-sm text-muted-foreground">{about}</p>
               </header>
               {key === "kpis" && (
