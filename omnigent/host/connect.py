@@ -14,9 +14,11 @@ import binascii
 import contextlib
 import errno
 import functools
+import importlib
 import json
 import logging
 import os
+import random
 import re
 import subprocess
 import sys
@@ -254,6 +256,8 @@ from omnigent.util.tunnel_limits import (
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
+    from omnigent.host.mcp_tools import HostMcpTools
+    from omnigent.host.workspace_binding import WorkspaceSocketBinding
     from omnigent.host.workspace_service import WorkspaceSocket
     from omnigent.workspace_fs import WorkspaceReader
 
@@ -548,9 +552,20 @@ def _connection_refused(exc: BaseException) -> bool:
     return bool(errnos) and all(int(n) == errno.ECONNREFUSED for n in errnos)
 
 
+# Warm-up and capability discovery compete with the first dial for the
+# interpreter, so they start once it settles. The cap keeps a slow dial (a
+# credential helper, a distant server) from holding them back for long.
+_FIRST_DIAL_WARMUP_MAX_WAIT_S = 0.5
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
 _RECONNECT_JITTER = 0.5
+# A refused connection means nothing is listening yet (a restarting server) and
+# costs neither side anything, so it is retried on a short cadence instead of
+# the backoff ladder. The window covers a restart; past it the ladder applies.
+_REFUSED_RETRY_S = 0.25
+_REFUSED_PROMPT_WINDOW_LOOPBACK_S = 20.0
+# Shorter for a remote server, where many hosts may be retrying the same address.
+_REFUSED_PROMPT_WINDOW_REMOTE_S = 5.0
 # How often the lifecycle monitor re-checks that this daemon still owns its
 # registry record. Cheap local-file read; a stale daemon retiring within a
 # minute is prompt enough, and 60s keeps polling churn negligible.
@@ -575,10 +590,9 @@ _RECYCLE_PROMPT_MAX_STREAK = 10
 # Fresh hosts get a short auth-retry window for Databricks OAuth refreshes.
 # Established hosts retry auth failures indefinitely to preserve sessions.
 _MAX_CONSECUTIVE_AUTH_ERRORS = 3
-# Consecutive connection-refused failures against a loopback server before the
-# host exits (~5 minutes at the backoff cap). Refused on loopback means no
-# process listens on the port — the local server is gone, not unreachable.
-_LOOPBACK_REFUSED_FATAL_ATTEMPTS = 100
+# Loopback refusals before exit (~5 min: prompt window, then backoff cap);
+# nothing listens on the port, so the local server is gone.
+_LOOPBACK_REFUSED_FATAL_ATTEMPTS = 160
 
 # Consecutive post-connect 401/403 (or 404) rejections (~90 s at the backoff
 # cap) before the retry loop escalates its operator message from a transient
@@ -978,6 +992,18 @@ def _log_capability_discovery_failure(task: asyncio.Task[None]) -> None:
     """Log an unexpected startup discovery error; the next connection retries it."""
     if not task.cancelled() and (error := task.exception()) is not None:
         _logger.error("Host startup capability discovery failed", exc_info=error)
+
+
+def _log_deferred_warmup_failure(task: asyncio.Task[None]) -> None:
+    """Log an unexpected warm-up error; the host serves without the warm-up."""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        _logger.error("Host startup warm-up failed", exc_info=error)
+
+
+def _import_model_probe_modules() -> None:
+    """Load the modules the model-options probes import on first use."""
+    importlib.import_module("omnigent.harnesses.codex_native.app_server")
+    importlib.import_module("omnigent.harnesses.claude_native.main")
 
 
 class HostConnectError(Exception):
@@ -1388,9 +1414,8 @@ class HostProcess:
         from omnigent.host.mcp_inventory import HostMcpInventory
 
         self._mcp_inventory = HostMcpInventory()
-        from omnigent.host.mcp_tools import HostMcpTools
-
-        self._mcp_tools = HostMcpTools()
+        # Built on first use: its imports are not needed to reach the server.
+        self._mcp_tools: HostMcpTools | None = None
         # Retain the host's refreshable auth context after the first tunnel
         # handshake so runner launches can reuse its warm bearer. Failed or
         # unavailable resolution is not latched, allowing a later reconnect
@@ -1444,6 +1469,8 @@ class HostProcess:
         # upgrade or any non-refused error. Fatal past a bounded streak only
         # when the server URL is loopback (the local server is gone).
         self._refused_streak = 0
+        # When the current run of refused connections began; None outside one.
+        self._refused_since: float | None = None
         # Consecutive post-connect 404s (a proxy answering for a restarting
         # backend); reset by an accepted upgrade or any non-404 error. Never
         # fatal — bounds only how loudly the retry loop escalates.
@@ -1542,6 +1569,12 @@ class HostProcess:
         self._suspend_task: asyncio.Task[None] | None = None
         # The owner-only workspace API socket, when workspace_direct_access is on.
         self._workspace_socket: WorkspaceSocket | None = None
+        # The socket the hello names; served by _workspace_socket once it starts.
+        self._workspace_binding: WorkspaceSocketBinding | None = None
+        self._workspace_socket_task: asyncio.Task[None] | None = None
+        # Set once the first registration is sent or the first dial fails.
+        self._first_dial_settled = asyncio.Event()
+        self._deferred_warmup_task: asyncio.Task[None] | None = None
         # Set by _on_resume_from_suspend when it aborts a live tunnel after a
         # detected resume; read+cleared in run()'s reconnect handler to force a
         # prompt reconnect (skip the backoff).
@@ -3998,18 +4031,62 @@ class HostProcess:
             ],
         )
 
-    async def _start_workspace_socket(self) -> WorkspaceSocket | None:
-        """Open the direct workspace socket when its extra is installed, else ``None``.
+    def _bind_workspace_socket(self) -> WorkspaceSocketBinding | None:
+        """Bind the direct workspace socket when its extra is installed, else ``None``.
 
         The server's ``workspace_direct_access`` decides whether anyone gets a
         token for it; without one, every call is refused.
         """
-        try:
-            from omnigent.host.workspace_service import start_workspace_socket
-        except ImportError:
+        from omnigent.host.workspace_binding import bind_workspace_socket, workspace_api_installed
+
+        if not workspace_api_installed():
             _logger.debug("No `omnigent[workspace-api]`; the workspace socket is off")
             return None
-        return await start_workspace_socket(self._workspace_reader, host_id=self._identity.host_id)
+        return bind_workspace_socket()
+
+    async def _serve_workspace_socket(self, binding: WorkspaceSocketBinding) -> None:
+        """Serve the bound workspace socket; a failure withdraws it from later hellos."""
+        listener: WorkspaceSocket | None = None
+        try:
+            # The service's imports take a few hundred ms; keep them off the loop.
+            service = await asyncio.to_thread(
+                importlib.import_module, "omnigent.host.workspace_service"
+            )
+            listener = await service.start_workspace_socket(
+                self._workspace_reader, host_id=self._identity.host_id, binding=binding
+            )
+        except asyncio.CancelledError:
+            binding.discard()
+            raise
+        except Exception:
+            _logger.warning(
+                "Workspace socket failed to start; direct access is off", exc_info=True
+            )
+        if listener is None:
+            binding.discard()
+            self._workspace_binding = None
+        self._workspace_socket = listener
+
+    async def _warm_up_after_first_dial(self) -> None:
+        """Give the first dial a head start, then begin discovery and optional warm-up."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(
+                self._first_dial_settled.wait(), timeout=_FIRST_DIAL_WARMUP_MAX_WAIT_S
+            )
+        # Discovery runs whether or not the server is reachable, so the next
+        # hello can carry its result.
+        self._start_capability_discovery()
+        # The probes' imports take a few hundred ms; load them off the loop so
+        # a launch that follows registration is not stuck behind them.
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(_import_model_probe_modules)
+        # Prewarm model listings once per host lifetime; reconnects keep the result.
+        self._ensure_model_options_prewarm()
+        binding = self._workspace_binding
+        if binding is not None and self._workspace_socket_task is None:
+            self._workspace_socket_task = asyncio.create_task(
+                self._serve_workspace_socket(binding), name="host-workspace-socket-start"
+            )
 
     def _workspace_reader(self, workspace: str) -> WorkspaceReader:
         """Return the cached reader for an existing workspace directory.
@@ -4293,6 +4370,10 @@ class HostProcess:
         return HostSetMcpServerEnabledResultFrame(frame.request_id, "ok", server=summary)
 
     async def _handle_mcp_tools(self, frame: HostMcpToolsFrame) -> HostMcpToolsResultFrame:
+        if self._mcp_tools is None:
+            from omnigent.host.mcp_tools import HostMcpTools
+
+            self._mcp_tools = HostMcpTools()
         try:
             result = await self._mcp_tools.probe(
                 frame.harness, frame.server, frame.plugin, frame.source_id
@@ -5289,7 +5370,7 @@ class HostProcess:
         self._suspend_task = asyncio.create_task(
             watch_for_resume(self._on_resume_from_suspend), name="host-suspend-watch"
         )
-        self._workspace_socket = await self._start_workspace_socket()
+        self._workspace_binding = self._bind_workspace_socket()
         # Warm the runner zygote now: start() blocks on its one-time import
         # of the runner graph (~1-2s), which otherwise lands inside the first
         # session launch of the daemon's life. Best-effort — a failure
@@ -5301,12 +5382,10 @@ class HostProcess:
             )
         backoff = _RECONNECT_BASE_S
         try:
-            # Warm the pre-launch model listings once for the host lifetime so a
-            # first picker or launch can use the shared store instead of waiting
-            # on a harness probe. This is independent of any one server tunnel:
-            # reconnecting must not discard useful cold-start work.
-            self._ensure_model_options_prewarm()
-            self._start_capability_discovery()
+            self._deferred_warmup_task = asyncio.create_task(
+                self._warm_up_after_first_dial(), name="host-deferred-warmup"
+            )
+            self._deferred_warmup_task.add_done_callback(_log_deferred_warmup_failure)
             while True:
                 if self._lifecycle_lost.is_set():
                     break
@@ -5321,6 +5400,7 @@ class HostProcess:
                     # ``run_host_process`` can fail loud.
                     raise
                 except Exception as exc:
+                    self._first_dial_settled.set()
                     if self._lifecycle_lost.is_set():
                         # The lifecycle monitor aborted the tunnel to retire this
                         # stale daemon; the resulting disconnect is expected, so
@@ -5346,7 +5426,13 @@ class HostProcess:
                     # Refused on loopback is decisive: nothing listens on the
                     # port and no network path can heal it, so bound the
                     # retries. Remote refusals retry forever (outages recover).
-                    if _connection_refused(exc) and _url_is_loopback(self._server_url):
+                    refused = _connection_refused(exc)
+                    first_refusal = refused and self._refused_since is None
+                    if not refused:
+                        self._refused_since = None
+                    elif first_refusal:
+                        self._refused_since = time.monotonic()
+                    if refused and _url_is_loopback(self._server_url):
                         self._refused_streak += 1
                         if self._refused_streak >= _LOOPBACK_REFUSED_FATAL_ATTEMPTS:
                             _logger.error(
@@ -5446,7 +5532,24 @@ class HostProcess:
                             classified_recycle = False
                     recycle = woke or classified_recycle
                     wait_s = _RECONNECT_BASE_S if recycle else backoff
-                    _logger.warning(
+                    log_level = logging.WARNING
+                    if not recycle and self._refused_since is not None:
+                        refused_window_s = (
+                            _REFUSED_PROMPT_WINDOW_LOOPBACK_S
+                            if _url_is_loopback(self._server_url)
+                            else _REFUSED_PROMPT_WINDOW_REMOTE_S
+                        )
+                        refused_for_s = time.monotonic() - self._refused_since
+                        if refused_for_s < refused_window_s:
+                            wait_s = min(
+                                wait_s,
+                                _REFUSED_RETRY_S * (1 + random.random() * _RECONNECT_JITTER),
+                            )
+                            if not first_refusal:
+                                # One warning per outage; the prompt retries would flood the log.
+                                log_level = logging.DEBUG
+                    _logger.log(
+                        log_level,
                         "Host tunnel disconnected: %s. Reconnecting in %.1fs%s",
                         exc,
                         wait_s,
@@ -5459,8 +5562,6 @@ class HostProcess:
                     # check breaks instead of reconnecting one more time.
                     with contextlib.suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(self._lifecycle_lost.wait(), timeout=wait_s)
-                    import random
-
                     if recycle:
                         backoff = _RECONNECT_BASE_S
                     else:
@@ -5471,6 +5572,12 @@ class HostProcess:
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         finally:
+            # Stop the warm-up first so it cannot start a prewarm during teardown.
+            if self._deferred_warmup_task is not None:
+                self._deferred_warmup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._deferred_warmup_task
+                self._deferred_warmup_task = None
             model_options_prewarm_task = self._model_options_prewarm_task
             if model_options_prewarm_task is not None:
                 model_options_prewarm_task.cancel()
@@ -5502,9 +5609,17 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._suspend_task
                 self._suspend_task = None
+            if self._workspace_socket_task is not None:
+                self._workspace_socket_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._workspace_socket_task
+                self._workspace_socket_task = None
             if self._workspace_socket is not None:
                 await self._workspace_socket.stop()
                 self._workspace_socket = None
+            elif self._workspace_binding is not None:
+                self._workspace_binding.discard()
+            self._workspace_binding = None
             # After the socket stops, so no request is left to ask for the stores again.
             await _close_working_copy_snapshots()
             if self._lifecycle_task is not None:
@@ -5679,6 +5794,7 @@ class HostProcess:
         self._login_redirect_streak = 0
         self._auth_retry_streak = 0
         self._refused_streak = 0
+        self._refused_since = None
         self._transient_404_streak = 0
         self._conn_upgrade_accepted = True
         # A completed upgrade proves the endpoint healthy — the next drop's
@@ -5945,10 +6061,10 @@ class HostProcess:
     ) -> None:
         """Register at once, then service the connection.
 
-        Startup capability discovery keeps running in the background; the
-        readiness loop publishes its result as soon as it finishes.
+        Startup capability discovery runs in the background, started only
+        after the hello so its probes cannot delay registration; the readiness
+        loop publishes its result as soon as it finishes.
         """
-        self._start_capability_discovery()
         _tel_opt_out = False
         try:
             from omnigent.telemetry.client import is_disabled as _tel_disabled
@@ -5977,8 +6093,8 @@ class HostProcess:
             installation_id=_tel_install_id,
             capabilities=list(HOST_CAPABILITIES),
             connection_id=connection_id,
-            workspace_socket=str(listener.path) if (listener := self._workspace_socket) else None,
-            workspace_token_key=listener.token_key if listener else None,
+            workspace_socket=str(binding.path) if (binding := self._workspace_binding) else None,
+            workspace_token_key=binding.token_key if binding else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
         )
         try:
@@ -5986,11 +6102,14 @@ class HostProcess:
         except Exception as exc:
             raise HostConnectError(f"Could not encode host.hello: {exc}") from exc
         await self._send_text(ws, encoded_hello)
+        self._first_dial_settled.set()
+        self._start_capability_discovery()
         # A completed failed boot probe gets another best-effort chance only
         # after registration reaches the server. Keeping this out of the outer
         # connection-attempt loop avoids repeatedly spawning native probes while
         # the server is offline. Successful or in-flight work is retained.
-        self._ensure_model_options_prewarm()
+        if self._model_options_prewarm_task is not None:
+            self._ensure_model_options_prewarm()
         self._ws = ws
         readiness_task = asyncio.create_task(
             self._harness_readiness_loop(
