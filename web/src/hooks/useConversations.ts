@@ -2570,7 +2570,10 @@ export async function fetchAllArchivedProjectNames(signal?: AbortSignal): Promis
       // moved) carries first-class `project_id` and no legacy label.
       if (conv.project_id) memberProjectIds.add(conv.project_id);
     }
-    if (!page.has_more || !page.last_id) break;
+    if (!page.has_more) break;
+    if (!page.last_id || page.last_id === after) {
+      throw new Error("Archived project scan returned an incomplete page");
+    }
     after = page.last_id;
   }
   if (memberProjectIds.size > 0) {

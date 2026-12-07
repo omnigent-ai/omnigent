@@ -621,6 +621,24 @@ describe("superseded list fetches", () => {
 });
 
 describe("fetchAllArchivedProjectNames", () => {
+  it.each([
+    ["missing", null],
+    ["repeated", "a"],
+  ])("rejects a %s cursor instead of returning incomplete names", async (_case, cursor) => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({ data: [{ id: "a", archived: true }], last_id: "a", has_more: true }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({ data: [{ id: "b", archived: true }], last_id: cursor, has_more: true }),
+      );
+
+    await expect(fetchAllArchivedProjectNames()).rejects.toThrow(
+      "Archived project scan returned an incomplete page",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("pages through all archived sessions and returns distinct sorted project names", async () => {
     fetchMock
       .mockResolvedValueOnce(
