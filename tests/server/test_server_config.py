@@ -645,7 +645,18 @@ def test_branding_logo_rejects_symlinked_assets_directory(
     assert branding_logo_asset() is None
 
 
-_DEFAULT_EXTENSIONS = {".zip", ".docx", ".xlsx", ".pptx", ".db", ".sqlite", ".sqlite3"}
+_DEFAULT_EXTENSIONS = {
+    ".zip",
+    ".docx",
+    ".xlsx",
+    ".pptx",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".mp4",
+    ".mov",
+    ".webm",
+}
 
 
 @pytest.mark.parametrize(

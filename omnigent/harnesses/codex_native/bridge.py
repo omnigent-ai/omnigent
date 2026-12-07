@@ -22,7 +22,11 @@ from typing import TYPE_CHECKING, Literal
 
 from omnigent.harnesses.codex_egress import CertificateFailure
 from omnigent.native import native_bridge_common, policy_allow_cache
-from omnigent.process_logging import DATA_DIR_ENV_VAR
+from omnigent.process_logging import (
+    DATA_DIR_ENV_VAR,
+    HARNESS_STDERR_ENABLED_ENV_VAR,
+    harness_stderr_capture_enabled,
+)
 
 if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
@@ -43,6 +47,10 @@ CODEX_NATIVE_CONFIGURED_COMMAND_STARTUP_TIMEOUT_SECONDS = 120.0
 # Give the runner time to publish bridge state or its startup error at the end
 # of the configured-command watchdog before the executor reports a generic miss.
 CODEX_NATIVE_STARTUP_PUBLICATION_GRACE_SECONDS = 5.0
+# Startup-record code for a live pane that is still starting past its budget.
+# Chat turns wait on it rather than fail; the thread start or the launch's end
+# replaces it.
+CODEX_STARTUP_PENDING_CODE = "agent_startup_pending"
 
 _CODEX_COMPOSER_GLYPH = "›"
 _CODEX_DISABLED_COMPOSER_TEXT = frozenset(
@@ -414,7 +422,7 @@ def codex_mcp_config_overrides(
     Return ``-c`` config overrides that register the Omnigent MCP server.
 
     The overrides configure codex to launch ``serve-mcp`` from
-    :mod:`omnigent.harnesses.claude_native.bridge` as a stdio MCP server.
+    :mod:`omnigent.harnesses.codex_native.mcp_bridge` as a stdio MCP server.
     ``serve-mcp`` reads ``tool_relay.json`` from *bridge_dir*
     dynamically on every ``tools/list`` call, so relay tools appear
     as soon as the runner writes the file.
@@ -434,7 +442,7 @@ def codex_mcp_config_overrides(
         [
             "-I",
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "omnigent.harnesses.codex_native.mcp_bridge",
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),
@@ -445,6 +453,7 @@ def codex_mcp_config_overrides(
         f"mcp_servers.omnigent.args={args_toml}",
         f"mcp_servers.omnigent.tool_timeout_sec={OMNIGENT_MCP_TOOL_TIMEOUT_S}",
         f"mcp_servers.omnigent.env.{DATA_DIR_ENV_VAR}={json.dumps(str(native_bridge_common.native_bridge_data_dir()))}",
+        f'mcp_servers.omnigent.env.{HARNESS_STDERR_ENABLED_ENV_VAR}="{int(harness_stderr_capture_enabled())}"',
     ]
 
 
@@ -1414,6 +1423,31 @@ def record_app_server_stopped(bridge_dir: Path) -> None:
     :returns: None.
     """
     if not bridge_dir.is_dir() or read_bridge_startup_error(bridge_dir) is not None:
+        return
+    failure = CODEX_APP_SERVER_STOPPED
+    write_bridge_startup_error(
+        bridge_dir,
+        failure.message,
+        code=failure.code,
+        title=failure.title,
+        remediation=failure.remediation,
+    )
+
+
+def end_startup_pending(bridge_dir: Path) -> None:
+    """
+    Replace a still-starting record once the launch behind it has ended.
+
+    A chat turn waits while the record says Codex is still starting. Only the
+    thread start clears that record, so a launch that ends without one (its
+    pane closed, the session torn down) records that its app-server stopped,
+    and the waiting turn fails with that cause instead of waiting on.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :returns: None.
+    """
+    recorded = read_bridge_startup_failure(bridge_dir)
+    if recorded is None or recorded.code != CODEX_STARTUP_PENDING_CODE:
         return
     failure = CODEX_APP_SERVER_STOPPED
     write_bridge_startup_error(
