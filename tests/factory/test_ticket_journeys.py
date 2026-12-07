@@ -820,6 +820,60 @@ async def test_storage_errors_keep_status_retry_advice_and_private_text_separate
     assert "private" not in response.text and "private" not in caplog.text
 
 
+@pytest.mark.parametrize("unavailable", [False, True])
+async def test_imported_kpi_metadata_errors_keep_retry_advice(
+    board: Any, monkeypatch: pytest.MonkeyPatch, unavailable: bool, caplog: Any
+) -> None:
+    """An escaped metadata outage after successful inventory must not become permanent damage."""
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+    from tests.factory.test_ticket_contracts import REFERENCE
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    await board.request("POST", title="Import for KPI", external_ref=REFERENCE)
+    path = f"/v1/projects/{board.project}/kpis"
+    response = await board.client.put(
+        path,
+        headers=AS_ALICE,
+        json={
+            "kpis": [
+                {
+                    "name": "Finished tickets",
+                    "metric": "tickets_shipped",
+                    "why": "Track delivery",
+                    "target": 1,
+                    "direction": "at_least",
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    # Warm the actual lifetime cache; an outage must never return its stale history.
+    assert (await board.client.get(path + "/values", headers=AS_ALICE)).status_code == 200
+
+    def fail_creation(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if sql.lstrip().upper().startswith("SELECT") and "FROM project_ticket_events" in sql:
+            if unavailable:
+                cipher.failure = "decrypt"
+            else:
+                cipher.damage = 0
+
+    engine = board.factory.tickets._engine
+    sa.event.listen(engine, "before_cursor_execute", fail_creation)
+    try:
+        response = await board.client.get(path + "/values", headers=AS_ALICE)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", fail_creation)
+        cipher.failure, cipher.damage = None, None
+    assert response.status_code == (503 if unavailable else 500), response.text
+    assert response.json()["error"]["code"] == (
+        "storage_unavailable" if unavailable else "stored_content_unreadable"
+    )
+    assert response.headers.get("retry-after") == ("1" if unavailable else None)
+    assert "private" not in response.text and "key service" not in caplog.text
+
+
 async def test_filter_routes_bind_capabilities_lanes_and_counts(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

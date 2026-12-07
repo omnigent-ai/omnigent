@@ -848,8 +848,24 @@ def test_external_reference_round_trip_and_lifetime(
     from omnigent.factory.beta import kpi_values, kpis
     from tests.db.test_envelope import _BatchCipher
 
+    class CreationCipher(_BatchCipher):
+        creation_failure: str | None = None
+
+        def decrypt_many(self, workspace_id: int, items: Any) -> Any:
+            from omnigent.db.compression import decode
+
+            opened = super().decrypt_many(workspace_id, items)
+            for index, frame in enumerate(opened):
+                if isinstance(frame, bytes) and EXTERNAL_CREATE_KEY in decode(frame):
+                    if self.creation_failure == "unavailable":
+                        raise RuntimeError("private key-service details")
+                    if self.creation_failure == "damaged":
+                        opened[index] = envelope.EnvelopeDecodeError("private damaged content")
+            return opened
+
+    cipher = CreationCipher()
     if encrypted:
-        monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+        monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     factory, owner = service
     alias = {**REFERENCE, "provider": "GITLAB", "host": "GITLAB.EXAMPLE.COM."}
     arguments = {
@@ -1014,6 +1030,29 @@ def test_external_reference_round_trip_and_lifetime(
         current.id
     ]
     assert cached_stage.payload["incarnation"] == current_incarnation
+    if encrypted:
+        # The escaped outage occurs after inventory succeeds, even with live history cached.
+        for failure, error in (
+            ("unavailable", envelope.EnvelopeCipherUnavailableError),
+            ("damaged", envelope.EnvelopeDecodeError),
+        ):
+            cipher.creation_failure = failure
+            try:
+                for read in (
+                    lambda: factory.tickets.ticket_incarnations(owner.project.id, [current.id]),
+                    lambda: kpi_values._tickets(factory, owner.project.id, Counter()),
+                    lambda: kpis.rebuild_stage_moves(factory, owner.project.id, current.id),
+                ):
+                    with pytest.raises(error):
+                        read()
+                state = next(
+                    row
+                    for row in inbox.read_state(factory, owner)["data"]
+                    if row["ticket_id"] == current.id
+                )
+                assert state["unread"] and state["seen_position"] is None
+            finally:
+                cipher.creation_failure = None
     inbox.mark_seen(factory, owner, current.id, 1)
     assert next(
         row for row in inbox.read_state(factory, owner)["data"] if row["ticket_id"] == current.id

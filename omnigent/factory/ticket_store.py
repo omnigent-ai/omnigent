@@ -363,6 +363,7 @@ class TicketIncarnations:
 
     values: dict[str, str]
     unreadable: frozenset[str] = frozenset()
+    unavailable: EnvelopeCipherUnavailableError | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -886,6 +887,8 @@ class SqlAlchemyProjectTicketStore:
     def ticket_incarnations(self, project_id: str, ticket_ids: Sequence[str]) -> dict[str, str]:
         """Read known import lifetimes, refusing uncertain evidence for history consumers."""
         page = self.ticket_incarnation_page(project_id, ticket_ids)
+        if page.unavailable is not None:
+            raise page.unavailable
         if page.unreadable:
             raise EnvelopeDecodeError("Unreadable ticket incarnation metadata")
         return page.values
@@ -915,6 +918,7 @@ class SqlAlchemyProjectTicketStore:
                     )
                 )
             )
+            unavailable = None
             try:
                 payloads = open_json_envelope_page(
                     current_workspace_id(),
@@ -922,7 +926,8 @@ class SqlAlchemyProjectTicketStore:
                     max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
                     domain=FACTORY_ENVELOPE_DOMAIN,
                 )
-            except EnvelopeCipherUnavailableError:
+            except EnvelopeCipherUnavailableError as exc:
+                unavailable = exc
                 payloads = [None] * len(rows)
             known, unreadable = {}, set()
             for (ticket_id, _), payload in zip(rows, payloads, strict=True):
@@ -932,7 +937,7 @@ class SqlAlchemyProjectTicketStore:
                     known[ticket_id] = incarnation
             if unreadable:
                 _logger.warning("Ticket incarnation metadata is unreadable")
-            return TicketIncarnations(known, frozenset(unreadable))
+            return TicketIncarnations(known, frozenset(unreadable), unavailable)
 
     def ticket_for_read_marker(
         self, project_id: str, ticket_id: str
