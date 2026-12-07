@@ -6,6 +6,7 @@ import {
   MoreHorizontalIcon,
   PencilIcon,
   RefreshCwIcon,
+  ScrollTextIcon,
   SearchIcon,
   Settings2Icon,
   Trash2Icon,
@@ -39,7 +40,9 @@ import { projectHomePath } from "./projectHomeNavigation";
 import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 import { FactoryProjectActions } from "./FactoryProjectActions";
 import { FactoryPhoneSearch } from "./FactoryPhoneSearch";
+import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
+import { teamAccess } from "./FactoryTeamDialog";
 
 interface ProjectComposerState {
   open: boolean;
@@ -223,12 +226,19 @@ function ProjectHomeActionsMenu({
   const factory = useFactoryProject(projectName);
   const { canCreateSession } = factory;
   const stagesProjectId = factory.canEdit ? factory.projectId : null;
-  // The project the stage dialog opened for; losing access to it, or another project,
+  // Everyone who reads a Factory project reads its mandate; Managers and the owner change it.
+  const mandateProjectId = factory.projectId;
+  const canEditMandate =
+    factory.permissionLevel !== null &&
+    teamAccess(factory.owner, factory.permissionLevel).canManage;
+  // The project each dialog opened for; losing access to it, or another project,
   // closes the dialog for good rather than until the access comes back.
   const [editingStages, setEditingStages] = useState<string | null>(null);
   if (editingStages !== null && editingStages !== stagesProjectId) setEditingStages(null);
+  const [editingMandate, setEditingMandate] = useState<string | null>(null);
+  if (editingMandate !== null && editingMandate !== mandateProjectId) setEditingMandate(null);
   // Set as the menu closes, so its focus return doesn't pull focus out of the dialog.
-  const openingStages = useRef(false);
+  const opening = useRef<"stages" | "mandate" | null>(null);
   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   useProjectHomePaletteCommands(
     projectName,
@@ -238,8 +248,9 @@ function ProjectHomeActionsMenu({
   const buttonClass = cn("text-muted-foreground", isMobile && "mobile-touch-target");
   const iconClass = isMobile ? "size-5" : undefined;
   const itemClass = cn("mobile-touch-target", isMobile && "gap-2.5 px-2.5 py-2");
-  // A shared project's Editor still edits its stages; the rest is the owner's.
-  if (!ownerActions && stagesProjectId === null) return null;
+  // A shared project's members still read its mandate, and its Editors edit its stages;
+  // the rest is the owner's.
+  if (!ownerActions && mandateProjectId === null) return null;
   return (
     <div className={isMobile ? "contents" : "flex shrink-0 items-center gap-0.5"}>
       {ownerActions && (
@@ -265,7 +276,7 @@ function ProjectHomeActionsMenu({
         modal={!isMobile}
         onOpenChange={(open) => {
           if (open) {
-            openingStages.current = false;
+            opening.current = null;
             actions.onMenuOpen();
           } else {
             actions.onMenuClose();
@@ -293,13 +304,15 @@ function ProjectHomeActionsMenu({
             isMobile && "w-[calc(100vw-2rem)] max-w-[calc(100vw-2rem)]",
           )}
           onCloseAutoFocus={(event) => {
-            if (!openingStages.current) {
+            const dialog = opening.current;
+            if (dialog === null) {
               actions.onCloseAutoFocus(event);
               return;
             }
             event.preventDefault();
-            openingStages.current = false;
-            setEditingStages(stagesProjectId);
+            opening.current = null;
+            if (dialog === "stages") setEditingStages(stagesProjectId);
+            else setEditingMandate(mandateProjectId);
           }}
         >
           {isMobile && <SessionMenuHeader title={projectName} />}
@@ -313,11 +326,23 @@ function ProjectHomeActionsMenu({
             <DropdownMenuItem
               className={itemClass}
               onSelect={() => {
-                openingStages.current = true;
+                opening.current = "stages";
               }}
             >
               <Columns3Icon className="size-3.5" />
               Edit stages
+            </DropdownMenuItem>
+          )}
+          {mandateProjectId !== null && (
+            <DropdownMenuItem
+              className={itemClass}
+              data-testid="project-edit-mandate"
+              onSelect={() => {
+                opening.current = "mandate";
+              }}
+            >
+              <ScrollTextIcon className="size-3.5" />
+              {canEditMandate ? "Edit mandate" : "View mandate"}
             </DropdownMenuItem>
           )}
           {ownerActions && actions.mute && (
@@ -356,6 +381,14 @@ function ProjectHomeActionsMenu({
           projectId={editingStages}
           owner={factory.owner}
           onClose={() => setEditingStages(null)}
+        />
+      )}
+      {editingMandate !== null && editingMandate === mandateProjectId && (
+        <FactoryMandateDialog
+          projectId={editingMandate}
+          projectName={projectName}
+          owner={factory.owner}
+          onClose={() => setEditingMandate(null)}
         />
       )}
     </div>
