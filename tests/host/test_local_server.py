@@ -8,6 +8,7 @@ Covers ``omnigent.host.local_server``: reuse-vs-respawn detection
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import subprocess
@@ -841,6 +842,24 @@ def test_register_then_clear_local_server_round_trip(
     # Both files die together — a stale sig must not outlive the pidfile.
     assert not pid_file.exists()
     assert not sig_file.exists()
+
+    # A server with an HTTPS listener records its port for status and the
+    # browser origin, and clearing removes that record too.
+    https_file = _patch_https_sidecar(monkeypatch, tmp_path)
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "1")
+    local_server.register_local_server(8000, https_port=8001)
+    assert https_file.read_text().strip() == "8001"
+    monkeypatch.setattr(
+        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:8000"
+    )
+    assert local_server.local_server_status().https_url == "https://127.0.0.1:8001"
+    local_server.clear_local_server_record()
+    assert not https_file.exists()
+
+    # Re-registering as plain HTTP removes a stale HTTPS record.
+    https_file.write_text("8001\n")
+    local_server.register_local_server(8000)
+    assert not https_file.exists()
 
 
 def test_register_local_server_stamps_matching_sig(
@@ -1889,3 +1908,247 @@ def test_runtime_module_subprocesses_use_safe_import_paths() -> None:
                         options.append(option.value)
     assert launches > 0
     assert violations == []
+
+
+def _patch_https_sidecar(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point the HTTPS-port sidecar and certificates at *tmp_path* and clear any env opinion."""
+    from omnigent.host import local_https
+
+    path = tmp_path / "local_server.https_port"
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_HTTPS_PORT_PATH", path)
+    monkeypatch.setattr(local_https, "tls_dir", lambda: tmp_path / "tls")
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "")
+    monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS")
+    return path
+
+
+def test_server_config_signature_tracks_https_stickily(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only an explicit opinion changes the HTTPS part of the signature;
+    commands without one keep what the running server has."""
+    from omnigent.host import local_https
+
+    sidecar = _patch_https_sidecar(monkeypatch, tmp_path)
+    plain = local_server.server_config_signature()
+
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "1")
+    with_https = local_server.server_config_signature()
+    assert with_https != plain
+    # Signed from a cold start, it already covers the certificate the new
+    # server prepares at boot, so the next command reuses that server.
+    local_https.ensure_local_certificate()
+    assert local_server.server_config_signature() == with_https
+
+    # No opinion: follows the running server's sidecar.
+    monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS")
+    sidecar.write_text("6768\n")
+    assert local_server.server_config_signature() == with_https
+
+    # `start --no-https` overrides the sidecar.
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "0")
+    assert local_server.server_config_signature() == plain
+    # Remote host daemons ignore the local server's listeners.
+    remote_plain = local_server.server_config_signature(include_features=False)
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "1")
+    assert local_server.server_config_signature(include_features=False) == remote_plain
+
+
+def _spawn_capturing_args(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    spawns: list[dict[str, Any]] = []
+
+    class _Proc:
+        pid = 9200
+
+        def __init__(self, args: list[str], *, env: dict[str, str], **_kwargs: object) -> None:
+            spawns.append({"args": args, "env": env})
+
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(local_server.subprocess, "Popen", _Proc)
+    monkeypatch.setattr(local_server, "_pid_listening_on_port", lambda port: 9200)
+    return spawns
+
+
+def test_ensure_spawns_https_listener_when_requested(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``start --https`` restarts a plain server with an HTTPS port and
+    records that port for later commands."""
+    _patch_spawn_env(monkeypatch, tmp_path)
+    sidecar = _patch_https_sidecar(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:6767"
+    )
+    (tmp_path / "local_server.sig").write_text(local_server.server_config_signature() + "\n")
+    stopped: list[bool] = []
+    monkeypatch.setattr(local_server, "stop_local_omnigent_server", lambda: stopped.append(True))
+    monkeypatch.setattr(local_server, "pick_local_port", lambda preferred=6767: preferred)
+    certificates: list[bool] = []
+    from omnigent.host import local_https
+
+    monkeypatch.setattr(local_https, "ensure_local_certificate", lambda: certificates.append(True))
+    spawns = _spawn_capturing_args(monkeypatch)
+
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "1")
+    result = local_server.ensure_local_omnigent_server()
+
+    assert stopped == [True]
+    assert certificates == [True]
+    assert result.url == "http://127.0.0.1:6767"
+    args = spawns[0]["args"]
+    assert args[args.index("--https-port") + 1] == "6768"
+    assert args[args.index("--port") + 1] == "6767"
+    assert spawns[0]["env"]["OMNIGENT_LOCAL_HTTPS"] == "1"
+    assert sidecar.read_text().strip() == "6768"
+
+
+def test_drift_respawn_without_opinion_keeps_https(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A respawn for some other drift (an upgrade, an auth change) must keep
+    HTTPS even though stopping the old server clears its sidecar."""
+    _patch_spawn_env(monkeypatch, tmp_path)
+    sidecar = _patch_https_sidecar(monkeypatch, tmp_path)
+    sidecar.write_text("6768\n")
+    monkeypatch.setattr(
+        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:6767"
+    )
+    (tmp_path / "local_server.sig").write_text("stale-signature-0000\n")
+    (tmp_path / "local_server.pid").write_text("4242\n6767\n")
+    monkeypatch.setattr(local_server, "_terminate_pid", lambda pid: None)
+    monkeypatch.setattr(local_server, "pick_local_port", lambda preferred=6767: preferred)
+    from omnigent.host import local_https
+
+    monkeypatch.setattr(local_https, "ensure_local_certificate", lambda: None)
+    spawns = _spawn_capturing_args(monkeypatch)
+
+    local_server.ensure_local_omnigent_server()
+
+    assert "--https-port" in spawns[0]["args"]
+    assert sidecar.read_text().strip() == "6768"
+
+
+def test_reissued_certificate_respawns_a_matching_https_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The listener loads its certificate at boot, so renewing it must
+    replace a server that otherwise matches; an unchanged one is reused."""
+    from omnigent.host import local_https
+
+    _patch_spawn_env(monkeypatch, tmp_path)
+    sidecar = _patch_https_sidecar(monkeypatch, tmp_path)
+    sidecar.write_text("6768\n")
+    local_https.ensure_local_certificate()
+    (tmp_path / "local_server.sig").write_text(local_server.server_config_signature() + "\n")
+    monkeypatch.setattr(
+        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:6767"
+    )
+    stopped: list[bool] = []
+    monkeypatch.setattr(local_server, "stop_local_omnigent_server", lambda: stopped.append(True))
+    monkeypatch.setattr(local_server, "pick_local_port", lambda preferred=6767: preferred)
+    spawns = _spawn_capturing_args(monkeypatch)
+
+    assert local_server.ensure_local_omnigent_server().spawned is False
+    assert spawns == []
+
+    real_now = local_https._now()
+    monkeypatch.setattr(local_https, "_now", lambda: real_now + datetime.timedelta(days=340))
+    assert local_server.ensure_local_omnigent_server().spawned is True
+    assert stopped == [True]
+    assert "--https-port" in spawns[0]["args"]
+
+
+def test_no_https_respawns_plain_and_drops_the_sidecar(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_spawn_env(monkeypatch, tmp_path)
+    sidecar = _patch_https_sidecar(monkeypatch, tmp_path)
+    sidecar.write_text("6768\n")
+    (tmp_path / "local_server.sig").write_text(local_server.server_config_signature() + "\n")
+    (tmp_path / "local_server.pid").write_text("4242\n6767\n")
+    monkeypatch.setattr(
+        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:6767"
+    )
+    monkeypatch.setattr(local_server, "_terminate_pid", lambda pid: None)
+    monkeypatch.setattr(local_server, "pick_local_port", lambda preferred=6767: preferred)
+    spawns = _spawn_capturing_args(monkeypatch)
+
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "0")
+    local_server.ensure_local_omnigent_server()
+
+    assert "--https-port" not in spawns[0]["args"]
+    assert spawns[0]["env"]["OMNIGENT_LOCAL_HTTPS"] == "0"
+    assert not sidecar.exists()
+
+
+def test_ensure_retries_when_a_foreign_process_takes_the_https_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A concurrent spawner can take the probed HTTPS port before the child
+    binds it; that startup failure retries on fresh ports like plain-port
+    contention."""
+    _patch_spawn_env(monkeypatch, tmp_path)
+    sidecar = _patch_https_sidecar(monkeypatch, tmp_path)
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "1")
+    from omnigent.host import local_https
+
+    monkeypatch.setattr(local_https, "ensure_local_certificate", lambda: None)
+    monkeypatch.setattr(local_server, "pick_local_port", lambda preferred=6767: preferred)
+    free_ports = iter([9111, 9112])
+    monkeypatch.setattr(local_server, "_find_free_local_port", lambda: next(free_ports))
+    monkeypatch.setattr(local_server.subprocess, "Popen", _proc_cls_with_pids([9001, 9002]))
+    owners = {6767: None, 6768: 4242, 9111: 9002}
+    monkeypatch.setattr(local_server, "_pid_listening_on_port", lambda port: owners[port])
+    monkeypatch.setattr(local_server, "_terminate_pid", _raise_if_called)
+
+    def _wait(base_url: str, proc: object, log_path: object, timeout: float = 45.0) -> None:
+        if "6767" in base_url:
+            raise click.ClickException("Background local server failed to start")
+
+    monkeypatch.setattr(local_server, "_wait_for_local_omnigent_server", _wait)
+
+    result = local_server.ensure_local_omnigent_server()
+
+    assert result.url == "http://127.0.0.1:9111"
+    assert sidecar.read_text().strip() == "9112"
+
+
+def test_https_port_never_equals_the_plain_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(local_server, "pick_local_port", lambda preferred=6767: 7000)
+    free_ports = iter([7000, 7001])
+    monkeypatch.setattr(local_server, "_find_free_local_port", lambda: next(free_ports))
+
+    assert local_server._pick_https_port(7000) == 7001
+
+
+def test_browser_origin_uses_https_only_for_the_local_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sidecar = _patch_https_sidecar(monkeypatch, tmp_path)
+    monkeypatch.setattr(local_server, "_read_local_server_pid_file", lambda: (4242, 6767))
+
+    assert local_server.local_server_browser_origin("http://127.0.0.1:6767/") == (
+        "http://127.0.0.1:6767"
+    )
+    sidecar.write_text("6768\n")
+    assert local_server.local_server_browser_origin("http://127.0.0.1:6767") == (
+        "https://127.0.0.1:6768"
+    )
+    assert local_server.local_server_browser_origin("http://localhost:6767") == (
+        "https://127.0.0.1:6768"
+    )
+    # A remote server or another loopback port keeps its own origin.
+    assert local_server.local_server_browser_origin("https://remote.example.com") == (
+        "https://remote.example.com"
+    )
+    assert local_server.local_server_browser_origin("http://127.0.0.1:9999") == (
+        "http://127.0.0.1:9999"
+    )
+
+    from omnigent.conversation_browser import conversation_url
+
+    assert conversation_url("http://127.0.0.1:6767", "conv_1") == (
+        "https://127.0.0.1:6768/c/conv_1"
+    )
