@@ -2,7 +2,8 @@
 
 Checks both schema paths (the migration and the ORM metadata) for the table's
 columns, primary key, session index and SQLite-family checks, that it has no
-database-level foreign key (schema Rule R032), and that its downgrade drops it.
+database-level foreign key (schema Rule R032), and that its upgrade and downgrade
+can be retried after their DDL committed but the version stamp did not.
 """
 
 from __future__ import annotations
@@ -13,16 +14,18 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from omnigent.db.db_models import SqlSessionReadState
-from omnigent.db.utils import _build_alembic_config, clear_engine_cache, get_or_create_engine
+from omnigent.db.utils import _get_current_db_revision, clear_engine_cache, get_or_create_engine
+from tests.db.test_migration_beta_events_purge_index import engine as engine
+from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _PREVIOUS = "2f989bb985f7"
 _REVISION = "5c1956797b51"
 _TABLE = "session_read_states"
+_INDEX = "ix_session_read_states_session_id"
 _SQLITE_SCHEMA_PATHS = ["migration", "metadata"]
 _SCHEMA_PATHS = [
     *_SQLITE_SCHEMA_PATHS,
@@ -89,12 +92,12 @@ def test_columns_primary_key_and_index(db_engine: Engine) -> None:
         "session_id",
     ]
     indexes = {index["name"]: index for index in inspector.get_indexes(_TABLE)}
-    assert indexes["ix_session_read_states_session_id"]["column_names"] == [
+    assert indexes[_INDEX]["column_names"] == [
         "workspace_id",
         "session_id",
         "user_id",
     ]
-    assert not indexes["ix_session_read_states_session_id"]["unique"]
+    assert not indexes[_INDEX]["unique"]
     assert inspector.get_foreign_keys(_TABLE) == []
 
 
@@ -148,21 +151,31 @@ def test_sqlite_refuses_a_non_boolean_unread_flag(db_engine: Engine) -> None:
         conn.execute(insert, {"session_id": b"short", "unread": 0})
 
 
-def test_downgrade_drops_the_table_and_upgrade_restores_it(tmp_path: Path) -> None:
-    uri = f"sqlite:///{tmp_path / 'read_states.db'}"
-    engine = get_or_create_engine(uri)
-    assert _TABLE in sa.inspect(engine).get_table_names()
+def test_upgrade_and_downgrade_retry_after_unstamped_ddl(engine: Engine) -> None:
+    """Each step skips DDL that committed before its version stamp, and restores the index."""
 
-    config = _build_alembic_config(uri)
+    def stamp(revision: str) -> None:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text("UPDATE alembic_version SET version_num = :revision"),
+                {"revision": revision},
+            )
+
+    _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
+    assert not sa.inspect(engine).has_table(_TABLE)
+    stamp(_REVISION)
+    _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
+    assert _get_current_db_revision(engine) == _PREVIOUS
+
+    _migrate_on_one_connection(engine, _REVISION)
+    read_states = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
     with engine.begin() as conn:
-        config.attributes["connection"] = conn
-        command.downgrade(config, _PREVIOUS)
-    assert _TABLE not in sa.inspect(engine).get_table_names()
-
+        conn.execute(_read_state(read_states))
     with engine.begin() as conn:
-        config.attributes["connection"] = conn
-        command.upgrade(config, _REVISION)
-    assert _TABLE in sa.inspect(engine).get_table_names()
-
-    engine.dispose()
-    clear_engine_cache()
+        {index.name: index for index in read_states.indexes}[_INDEX].drop(conn)
+    stamp(_PREVIOUS)
+    _migrate_on_one_connection(engine, _REVISION)
+    assert _get_current_db_revision(engine) == _REVISION
+    assert sa.inspect(engine).has_index(_TABLE, _INDEX)
+    with engine.connect() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(read_states)).scalar() == 1

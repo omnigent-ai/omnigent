@@ -37,6 +37,7 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 _TABLE = "session_read_states"
+_INDEX = "ix_session_read_states_session_id"
 # Dialects that store a value of any type in any column, and ignore VARCHAR lengths.
 _SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
 _SQLITE_CHECKS = {
@@ -61,10 +62,19 @@ _SQLITE_CHECKS = {
 
 
 def upgrade() -> None:
-    """Create the ``session_read_states`` table."""
+    """Create the ``session_read_states`` table and index, skipping any that exist."""
+    bind = op.get_bind()
+    if not sa.inspect(bind).has_table(_TABLE):
+        _create_table(bind.dialect.name)
+    # Finds every user's row for one session, to delete them with it.
+    if not sa.inspect(bind).has_index(_TABLE, _INDEX):
+        op.create_index(_INDEX, _TABLE, ["workspace_id", "session_id", "user_id"], unique=False)
+
+
+def _create_table(dialect_name: str) -> None:
     checks = (
         [sa.CheckConstraint(sql, name=name) for name, sql in _SQLITE_CHECKS.items()]
-        if op.get_bind().dialect.name in _SQLITE_FAMILY
+        if dialect_name in _SQLITE_FAMILY
         else []
     )
     op.create_table(
@@ -88,16 +98,9 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("workspace_id", "user_id", "session_id"),
         *checks,
     )
-    # Finds every user's row for one session, to delete them with it.
-    op.create_index(
-        "ix_session_read_states_session_id",
-        _TABLE,
-        ["workspace_id", "session_id", "user_id"],
-        unique=False,
-    )
 
 
 def downgrade() -> None:
-    """Drop the ``session_read_states`` index and table."""
-    op.drop_index("ix_session_read_states_session_id", table_name=_TABLE)
-    op.drop_table(_TABLE)
+    """Drop the ``session_read_states`` table and its index, if present."""
+    if sa.inspect(op.get_bind()).has_table(_TABLE):
+        op.drop_table(_TABLE)
