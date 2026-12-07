@@ -485,6 +485,7 @@ async def test_attention_turns_and_viewed_messages(make: Any, db_uri: str, mode:
         "agent",
         "project-hidden",
         "project-shared",
+        "payloads",
     ],
 )
 @pytest.mark.asyncio
@@ -513,6 +514,61 @@ async def test_attention_lists_only_live_owned_sessions(
         SqlProjectShareProvider(db_uri).grant(entity, ALICE, LEVEL_READ, actor=BOB)
     store = SqlAlchemyConversationStore(db_uri)
     session = store.create_conversation(project_id=project, title="Private result")
+    if state == "payloads":
+        # An invalid first page must not hide a valid marker behind its continuation cursor.
+        beta = app.state.factory.beta
+        variants = [
+            {"v": 1, "pending": True, "project_id": project},
+            {
+                "v": 2,
+                "pending": True,
+                "project_id": project,
+                "message_id": "future",
+                "status": "completed",
+            },
+            {
+                "v": 1,
+                "pending": True,
+                "project_id": project,
+                "message_id": 42,
+                "status": "completed",
+            },
+            {
+                "v": 1,
+                "pending": True,
+                "project_id": [project],
+                "message_id": "bad",
+                "status": "completed",
+            },
+            {"v": 1, "pending": True, "project_id": project, "message_id": "bad", "status": []},
+        ]
+        sessions = sorted(
+            [session, *[store.create_conversation(project_id=project) for _ in variants]],
+            key=lambda row: row.id,
+        )
+        scope = beta.ensure_user_scope(ALICE)
+        assert scope is not None
+        for row, payload in zip(sessions, variants, strict=False):
+            SqlAlchemyPermissionStore(db_uri).grant(ALICE, row.id, LEVEL_OWNER)
+            assert beta.put_doc(scope, "attention", row.id, payload)
+        valid = sessions[-1]
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, valid.id, LEVEL_OWNER)
+        assert beta.put_attention(project, ALICE, valid.id, "valid-message", "completed")
+        after = None
+        for row in sessions:
+            page = beta.list_docs(scope, "attention", limit=1, after=after)
+            response = await client.get(
+                "/v1/factory/attention", params={"limit": 1, **({"after": after} if after else {})}
+            )
+            assert response.status_code == 200, response.text
+            result = response.json()
+            assert [entry["message_id"] for entry in result["data"]] == (
+                ["valid-message"] if row.id == valid.id else []
+            )
+            assert result["next_cursor"] == page.next_cursor
+            after = result["next_cursor"]
+            assert (after is None) == (row.id == valid.id)
+        return
     permissions = SqlAlchemyPermissionStore(db_uri)
     if state != "no-grant":
         permissions.grant(ALICE, session.id, LEVEL_OWNER)

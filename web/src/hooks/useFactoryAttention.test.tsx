@@ -20,6 +20,7 @@ it.each([
   "viewer-off",
   "on",
   "clear-fails",
+  "bulk-rate-limit",
   "unsupported",
   "continuation",
 ] as const)(
@@ -46,6 +47,8 @@ it.each([
       if (mode === "continuation" && _url.includes("after="))
         return new Response("Unavailable", { status: 503 });
       if (init?.method === "POST") {
+        if (mode === "bulk-rate-limit")
+          return new Response("Slow down", { status: 429, headers: { "Retry-After": "60" } });
         if (mode === "clear-fails") return new Response("unavailable", { status: 503 });
         pending = false;
         return new Response(JSON.stringify({ cleared: true }));
@@ -103,6 +106,21 @@ it.each([
       await act(() => vi.advanceTimersByTimeAsync(60_000));
       expect(fetcher).toHaveBeenCalledTimes(3);
       expect(result.current.feed.items).toHaveLength(1);
+    } else if (mode === "bulk-rate-limit") {
+      // HTTP errors must retain both the failed batch and markers not submitted yet.
+      await waitFor(() => expect(result.current.feed.items).toHaveLength(1));
+      const targets = Array.from({ length: 101 }, (_, n) => ({
+        ...item,
+        session_id: `s${n}`,
+        message_id: `m${n}`,
+      }));
+      await act(async () => {
+        expect(await result.current.feed.acknowledgeMany(targets)).toEqual({
+          remaining: targets,
+          retryAfterSeconds: 60,
+        });
+      });
+      expect(result.current.feed.items).toEqual([item]);
     } else {
       await waitFor(() => expect(result.current.feed.items).toHaveLength(1));
       expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);

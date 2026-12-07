@@ -6,6 +6,7 @@ import {
   useQueryClient,
   type InfiniteData,
 } from "@tanstack/react-query";
+import { ApiError } from "@/lib/sessionsApi";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
@@ -136,8 +137,13 @@ export function useFactoryAttention(
               ],
               retryAfterSeconds: result.retry_after_seconds,
             };
-        } catch {
-          return { remaining: targets.slice(offset), retryAfterSeconds: 1 };
+        } catch (error) {
+          const delay = error instanceof ApiError ? error.retryAfterMs : null;
+          return {
+            remaining: targets.slice(offset),
+            retryAfterSeconds:
+              delay !== null && Number.isFinite(delay) && delay >= 0 ? delay / 1000 : 1,
+          };
         }
       }
       return { remaining: targets.slice(500), retryAfterSeconds: 0 };

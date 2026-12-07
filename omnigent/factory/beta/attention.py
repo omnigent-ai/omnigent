@@ -95,7 +95,12 @@ def add_routes(router, gate) -> None:
         pending = [
             doc
             for doc in page.items
-            if doc.payload.get("pending") is True
+            if doc.payload.get("v") == 1
+            and all(
+                isinstance(doc.payload.get(field), str) and doc.payload[field]
+                for field in ("project_id", "message_id", "status")
+            )
+            and doc.payload.get("pending") is True
             and doc.expires_day is not None
             and doc.expires_day >= day_of(now_epoch())
         ]
