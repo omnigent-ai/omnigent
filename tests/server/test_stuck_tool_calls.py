@@ -256,7 +256,8 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                 for _ in range(128):
                     idle = stores.create_conversation(project_id=project_id)
                     _session_status_cache[idle.id] = "idle"
-                stores.set_labels(worker_id, {f"example.label.{i}": "unused" for i in range(128)})
+                for sid in (worker_id, router_id):
+                    stores.set_labels(sid, {f"example.label.{i}": "unused" for i in range(128)})
             with recorded_statements(db_uri) as many_idle_queries:
                 await check.check_once()
             for statement in many_idle_queries:
@@ -282,6 +283,25 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
         failure = _failed_receipt_write(db_uri) if scenario == "receipt-retry" else nullcontext()
         with failure, recorded_statements(db_uri) as statements:
             await check.check_once()
+        if scenario == "query-budget":
+            # The actual overdue delivery must project labels as well as candidate reads.
+            label_reads = [
+                " ".join(sql.lower().split()).replace('"', "").replace("`", "")
+                for sql in statements
+                if sql.lstrip().upper().startswith("SELECT") and "conversation_labels" in sql
+            ]
+            assert label_reads
+            key_counts = []
+            for sql in label_reads:
+                where = sql.partition(" where ")[2].partition(" order by ")[0]
+                assert "conversation_labels.key in (" in where, sql
+                key_counts.append(
+                    where.partition("conversation_labels.key in (")[2].count(",") + 1
+                )
+            # Queue admission also reads its fixed set of ten lifecycle keys.
+            assert max(key_counts) <= 10
+            assert key_counts.count(2) >= 4
+            assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) <= 64
         if scenario == "factory-off":
             assert statements == []
         excluded = scenario in {

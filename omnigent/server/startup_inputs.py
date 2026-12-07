@@ -377,7 +377,11 @@ class ManagedStartupInputs:
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
             )
         else:
-            conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+            conv = await asyncio.to_thread(
+                self.conversations.get_conversation,
+                session_id,
+                label_keys=(STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL),
+            )
             settled = _settled_startup(conv) if conv is not None else None
             if settled is not None:
                 # Settled after this was admitted, possibly after the settlement

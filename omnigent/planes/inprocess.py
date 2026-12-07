@@ -62,7 +62,9 @@ class InProcessTurnDelivery:
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._inputs is None or request.workspace_id != current_workspace_id():
             return False
-        conv = await asyncio.to_thread(self._inputs.conversations.get_conversation, session_id)
+        conv = await asyncio.to_thread(
+            self._inputs.conversations.get_conversation, session_id, label_keys=request.label_keys
+        )
         if conv is None or conv.project_id != request.project_id:
             return False
         return await deliver_turn(

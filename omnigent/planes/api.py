@@ -29,6 +29,7 @@ class TurnDeliveryRequest(BaseModel):
     text: str
     user_id: str | None
     automatic: str | None = None
+    label_keys: tuple[str, ...] | None = None
 
 
 class TurnDeliveryReply(BaseModel):

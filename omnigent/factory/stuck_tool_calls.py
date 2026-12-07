@@ -335,6 +335,7 @@ class StuckToolCallCheck:
                     stable_id=receipt,
                     text=text,
                     automatic="stuck_tool_call",
+                    label_keys=(PROJECT_IDENTITY_LABEL_KEY, CLOSED_LABEL_KEY),
                 ),
             )
             if accepted is True:
