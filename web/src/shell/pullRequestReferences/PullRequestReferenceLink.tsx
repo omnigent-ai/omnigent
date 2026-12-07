@@ -10,6 +10,7 @@ import {
   type ReactNode,
   type RefObject,
   useEffect,
+  useId,
   useRef,
   useState,
 } from "react";
@@ -50,6 +51,31 @@ export interface PullRequestReferenceLinkBehavior {
   onClick: (pullRequest: CodeHostPullRequest, event: MouseEvent<HTMLAnchorElement>) => void;
   /** Null where it offers none, so a reference with no details either stays a plain link. */
   cardAction: (pullRequest: CodeHostPullRequest) => ReactNode;
+  /** Where a plain click opens the PR, when that isn't the link itself; else undefined. */
+  clickDescription?: (pullRequest: CodeHostPullRequest) => string | undefined;
+}
+
+/**
+ * Where a plain click opens a PR link, when that isn't the link itself: in its title beside
+ * `title`, and as its accessible description, given by the hidden `description` element.
+ */
+export function usePullRequestClickDescription(
+  behavior: PullRequestReferenceLinkBehavior | undefined,
+  pullRequest: CodeHostPullRequest,
+  title: string | undefined,
+): { title: string | undefined; describedBy: string | undefined; description: ReactNode } {
+  const id = useId();
+  const where = behavior?.clickDescription?.(pullRequest);
+  if (!where) return { title, describedBy: undefined, description: null };
+  return {
+    title: title ? `${where} · ${title}` : where,
+    describedBy: id,
+    description: (
+      <span id={id} hidden>
+        {where}
+      </span>
+    ),
+  };
 }
 
 /** The card's state, by what the read said: the PR's lifecycle, or why there's none. */
