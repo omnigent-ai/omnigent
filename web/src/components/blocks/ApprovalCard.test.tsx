@@ -2909,12 +2909,33 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
     />
   );
 
-  it("gives a read-only viewer no answer controls", () => {
+  it("gives a read-only viewer no answer controls, and keeps the request readable", () => {
     render(approvalCard({ answerable: false }));
 
+    expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
+    expect(screen.getByText("rm -rf /tmp/cache")).toBeInTheDocument();
     expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /reject/i })).toBeNull();
+  });
+
+  it("shows a read-only viewer a question and its options without inputs or Submit", () => {
+    render(
+      approvalCard({
+        elicitationId: "elic_ro_q",
+        message: "Pick one",
+        answerable: false,
+        askUserQuestion: { questions: [framework] },
+      }),
+    );
+
+    const questions = screen.getByTestId("approval-card-questions");
+    expect(within(questions).getByText("Which framework?")).toBeInTheDocument();
+    expect(within(questions).getByText("React")).toBeInTheDocument();
+    expect(within(questions).getByText("Vue")).toBeInTheDocument();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.queryByRole("button", { name: /submit|cancel/i })).toBeNull();
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
   });
 
   it("says a send failed offline and resends the same verdict on Retry", () => {
@@ -2939,11 +2960,13 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
-  it("treats a refused send as read-only, with no Retry", () => {
+  it("treats a refused send as read-only, with no Retry, and keeps the request readable", () => {
     render(
       approvalCard({ onSubmit: vi.fn(), sendFailure: { reason: "forbidden", action: "accept" } }),
     );
 
+    expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
+    expect(screen.getByText("rm -rf /tmp/cache")).toBeInTheDocument();
     expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
@@ -2995,9 +3018,10 @@ describe("ApprovalCard — unconfirmed native delivery and answers that didn't r
     />
   );
 
-  it("gives a read-only viewer no retry for an unconfirmed native delivery", () => {
+  it("gives a read-only viewer no retry for an unconfirmed native delivery, and keeps the request readable", () => {
     render(nativeCard({ answerable: false }));
 
+    expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
     expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /retry sending/i })).toBeNull();
   });

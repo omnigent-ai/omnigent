@@ -99,7 +99,7 @@ import {
 import { ExitPlanModeReview } from "./ExitPlanModeReview";
 import { FileEditDiffView } from "./FileEditBody";
 import { ToolValueView } from "./ToolValueView";
-import { SessionMentionPill } from "./ChatMarkdown";
+import { FilePathAwareMessageResponse, SessionMentionPill } from "./ChatMarkdown";
 
 const AUTO_RESOLVED_DETAIL =
   "This request was answered outside this view, for example in the " +
@@ -348,6 +348,31 @@ function ShellCommandView({
           )}
         </>
       )}
+    </div>
+  );
+}
+
+/** A question and its options as plain text, for a viewer who can't answer it. */
+function ReadOnlyQuestions({
+  questions,
+}: {
+  questions: ComponentProps<typeof AskUserQuestionForm>["questions"];
+}) {
+  return (
+    <div className="flex flex-col gap-3 text-sm" data-testid="approval-card-questions">
+      {questions.map((question) => (
+        <div key={question.question} className="flex flex-col gap-1">
+          <span className="text-foreground">{question.question}</span>
+          <ul className="flex flex-col gap-0.5 text-muted-foreground">
+            {question.options.map((option) => (
+              <li key={option.label}>
+                {option.label}
+                {option.description ? ` — ${option.description}` : ""}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
     </div>
   );
 }
@@ -862,6 +887,9 @@ export function ApprovalCard({
   const retrySend = sendFailure
     ? () => submit(elicitationId, sendFailure.action, sendFailure.content, sendFailure.meta)
     : undefined;
+  const waitingForEditor = (
+    <span className="text-sm text-muted-foreground">Waiting for an editor.</span>
+  );
   const sendFailureText =
     sendFailure?.reason === "offline" ? "Not sent. You're offline." : "Not sent. Couldn't send.";
   const sendFailureNotice =
@@ -876,25 +904,6 @@ export function ApprovalCard({
         </Button>
       </div>
     ) : null;
-
-  if (status === "pending" && readOnly) {
-    return (
-      <Alert
-        data-testid="approval-card"
-        data-state="pending"
-        className={cn("flex flex-col gap-2 py-3 px-4", className)}
-      >
-        <AlertTitle className="flex items-center gap-2 text-ui">
-          <MessageCircleQuestionMark className="size-4 text-muted-foreground" />
-          {isAskUserQuestion ? askUserQuestionTitle : "Approval required"}
-        </AlertTitle>
-        <AlertDescription className="flex flex-col gap-2">
-          {requesterLine}
-          <span>Waiting for an editor.</span>
-        </AlertDescription>
-      </Alert>
-    );
-  }
 
   if (status === "pending" && nativeDelivery && nativeDelivery.state !== "ready") {
     const unconfirmed = nativeDelivery.state === "unconfirmed";
@@ -915,6 +924,7 @@ export function ApprovalCard({
               ? "Kiro hasn't confirmed your decision. The previous attempt may still be pending."
               : "This request stays pending until Kiro confirms your decision."}
           </span>
+          {readOnly && <ElicitationMessage message={message} className="whitespace-pre-line" />}
           {formattedPreview && (
             <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
               {formattedPreview}
@@ -929,17 +939,20 @@ export function ApprovalCard({
               {sendFailureText}
             </p>
           )}
-          {unconfirmed && nativeDelivery.action && (
-            <div className="flex flex-wrap gap-2">
-              <Button
-                size="sm"
-                onClick={() => submit(elicitationId, nativeDelivery.action!, undefined)}
-                componentId="approval.retry_delivery"
-              >
-                Retry sending {nativeDelivery.action === "accept" ? "approval" : "rejection"}
-              </Button>
-            </div>
-          )}
+          {readOnly
+            ? waitingForEditor
+            : unconfirmed &&
+              nativeDelivery.action && (
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    onClick={() => submit(elicitationId, nativeDelivery.action!, undefined)}
+                    componentId="approval.retry_delivery"
+                  >
+                    Retry sending {nativeDelivery.action === "accept" ? "approval" : "rejection"}
+                  </Button>
+                </div>
+              )}
         </AlertDescription>
       </Alert>
     );
@@ -1173,22 +1186,38 @@ export function ApprovalCard({
         {isExitPlanMode ? (
           <>
             <span>Claude finished planning and wants to proceed.</span>
-            <ExitPlanModeReview
-              plan={planMarkdown}
-              onAcceptAuto={submitAllowAllEdits}
-              onAccept={() => submitBinary("accept")}
-              onReject={submitPlanRejection}
-              acceptKeys={approveKeys}
-            />
+            {readOnly ? (
+              <>
+                <div className="text-ui text-foreground">
+                  <FilePathAwareMessageResponse>{planMarkdown}</FilePathAwareMessageResponse>
+                </div>
+                {waitingForEditor}
+              </>
+            ) : (
+              <ExitPlanModeReview
+                plan={planMarkdown}
+                onAcceptAuto={submitAllowAllEdits}
+                onAccept={() => submitBinary("accept")}
+                onReject={submitPlanRejection}
+                acceptKeys={approveKeys}
+              />
+            )}
           </>
         ) : isAskUserQuestion ? (
-          <AskUserQuestionForm
-            key={`${elicitationId}:${askQuestionsKey}`}
-            elicitationId={elicitationId}
-            questions={askPayload.questions}
-            onSubmit={submitAnswers}
-            onReject={() => submitBinary("decline")}
-          />
+          readOnly ? (
+            <>
+              <ReadOnlyQuestions questions={askPayload.questions} />
+              {waitingForEditor}
+            </>
+          ) : (
+            <AskUserQuestionForm
+              key={`${elicitationId}:${askQuestionsKey}`}
+              elicitationId={elicitationId}
+              questions={askPayload.questions}
+              onSubmit={submitAnswers}
+              onReject={() => submitBinary("decline")}
+            />
+          )
         ) : isCodexCommandApproval ? (
           <>
             <span>Codex wants to run this command.</span>
@@ -1202,7 +1231,7 @@ export function ApprovalCard({
                 <code className="rounded bg-muted px-1 py-0.5 font-mono">{codexCommand.cwd}</code>
               </span>
             )}
-            {codexCommandButtons}
+            {readOnly ? waitingForEditor : codexCommandButtons}
           </>
         ) : (
           <>
@@ -1232,7 +1261,18 @@ export function ApprovalCard({
               <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
             )}
             {directoryScope}
-            {isExternalUrl ? (
+            {readOnly ? (
+              <>
+                {isMultiChoice && (
+                  <ul className="flex flex-col gap-0.5 text-sm" data-testid="approval-card-options">
+                    {optionLabels.map((optLabel) => (
+                      <li key={optLabel}>{optLabel}</li>
+                    ))}
+                  </ul>
+                )}
+                {waitingForEditor}
+              </>
+            ) : isExternalUrl ? (
               <div className={cn("flex flex-wrap gap-2 pt-1", MOBILE_CHOICE_LIST_CLASS)}>
                 <Button size="sm" className={MOBILE_CHOICE_CLASS} asChild>
                   <a href={url!} target="_blank" rel="noopener noreferrer">
