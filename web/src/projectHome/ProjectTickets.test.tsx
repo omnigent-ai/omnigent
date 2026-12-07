@@ -1414,6 +1414,21 @@ describe("Project ticket board", () => {
     );
   });
 
+  it("folds a cut agent list into a bare + that the name and tooltip agree with", async () => {
+    ticket.agents = ["Lead", "Reviewer", "Analyst"].map((persona) => ({
+      agent_name: "claude-native-ui",
+      harness: "claude-native",
+      persona,
+    }));
+    ticket.agents_has_more = true;
+    renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
+    const stack = await screen.findByTestId("ticket-agents");
+    expect([...stack.children].map((chip) => chip.textContent)).toEqual(["L", "R", "+"]);
+    expect(stack).toHaveAccessibleName("Involved: Lead, Reviewer, Analyst, and others");
+    fireEvent.focus(stack);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(/Analyst.*and others$/);
+  });
+
   it("keeps snapshot and legacy history readable after stage rename or removal", async () => {
     vi.mocked(api.getTicketStages).mockResolvedValue({
       stages: [

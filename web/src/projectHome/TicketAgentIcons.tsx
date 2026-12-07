@@ -37,6 +37,14 @@ export function stackedOrbCount(orbs: number, hasMore = false) {
   return Math.min(orbs, MAX_AGENT_ORBS - 1) + 1;
 }
 
+/**
+ * The fold orb's text: how many more, or a bare "+" when the server cut the list short, since
+ * no count it could show would be the real one.
+ */
+export function foldOrbLabel(hidden: number, others: boolean) {
+  return others || hidden < 1 ? "+" : `+${hidden}`;
+}
+
 /** The stack's one name: everyone involved, for screen readers and the tooltip. */
 export function involvedLabel(names: string[], others: boolean) {
   return `Involved: ${names.join(", ")}${others ? ", and others" : ""}`;
@@ -120,7 +128,7 @@ export function TicketAgentIcons({
           <span
             className={cn(ORB_CLASS, "text-[11px] font-medium text-muted-foreground tabular-nums")}
           >
-            {hidden > 0 ? `+${hidden}` : "+"}
+            {foldOrbLabel(hidden, others)}
           </span>
         )}
       </span>
