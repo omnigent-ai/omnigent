@@ -5,6 +5,8 @@ final class SettingsStore: ObservableObject {
   @Published var serverURL: String? {
     didSet {
       defaults.set(serverURL, forKey: Keys.serverURL)
+      // The widgets show one server's sessions; drop them once another server, or none, is saved.
+      widgetSnapshots.clear(unlessOrigin: serverURL.flatMap(URL.init(string:))?.omnigentOrigin)
       // Choosing another server ends a refused server's suppression.
       if let suppressed = autoOpenSuppressedServer, suppressed != serverURL {
         autoOpenSuppressedServer = nil
@@ -24,10 +26,12 @@ final class SettingsStore: ObservableObject {
   }
 
   private let defaults: UserDefaults
+  private let widgetSnapshots: WidgetSnapshotStore
   private let maxRecentServers = 5
 
-  init(defaults: UserDefaults = .standard) {
+  init(defaults: UserDefaults = .standard, widgetSnapshots: WidgetSnapshotStore = .shared) {
     self.defaults = defaults
+    self.widgetSnapshots = widgetSnapshots
     #if DEBUG
       // UI tests pass `--omnigent-reset-state` to start each case with NO
       // saved/recent server, so a deep link to `localhost:8000` always hits the
