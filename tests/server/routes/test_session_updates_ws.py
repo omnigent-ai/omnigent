@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -31,6 +32,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.websocket import receive_json_before
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
@@ -154,7 +156,9 @@ def _seed_session(
     return conv.id
 
 
-def _recv_until(ws: object, wanted: set[str], *, max_frames: int = 50) -> dict[str, object]:
+def _recv_until(
+    ws: Any, wanted: set[str], *, max_frames: int = 50, deadline: float | None = None
+) -> dict[str, Any]:
     """
     Read frames until one whose ``type`` is in ``wanted`` arrives.
 
@@ -163,15 +167,35 @@ def _recv_until(ws: object, wanted: set[str], *, max_frames: int = 50) -> dict[s
 
     :param ws: The connected test WebSocket.
     :param wanted: Frame ``type`` values to stop on, e.g. ``{"changed"}``.
-    :param max_frames: Safety bound so a missing frame fails fast rather
-        than hanging.
+    :param max_frames: Maximum number of frames to inspect, including skipped frames.
+    :param deadline: Optional absolute monotonic deadline, including skipped frames.
     :returns: The first matching frame as a parsed dict.
     """
     for _ in range(max_frames):
-        frame = json.loads(ws.receive_text())  # type: ignore[attr-defined]
+        frame = (
+            receive_json_before(ws, deadline)
+            if deadline is not None
+            else json.loads(ws.receive_text())
+        )
         if frame.get("type") in wanted:
             return frame
     raise AssertionError(f"no frame in {wanted} after {max_frames} frames")
+
+
+def test_timed_receive_cancels_an_idle_read_without_losing_the_socket(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as socket:
+        with pytest.raises(TimeoutError):
+            receive_json_before(socket, time.monotonic() + 0.05)
+        socket.send_json({"type": "watch", "session_ids": []})
+        assert _recv_until(socket, {"snapshot"}, deadline=time.monotonic() + 5) == {
+            "type": "snapshot",
+            "items": [],
+        }
 
 
 def test_watch_returns_snapshot_of_accessible_sessions(

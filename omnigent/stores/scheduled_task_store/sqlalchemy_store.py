@@ -64,10 +64,12 @@ from omnigent.db.enum_codecs import (
 from omnigent.db.keyset import keyset_after
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.errors import ErrorCode, OmnigentError
@@ -81,6 +83,7 @@ from omnigent.server.scheduled.schedule import (
     fits_reminder,
     is_queued_trigger_key,
     is_trigger_automation,
+    manual_session_id,
     next_scheduled_time,
     occurrence_host_id,
     original_trigger_key,
@@ -642,7 +645,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
     _active_boot_batch_size = 10_000
     _cleanup_batch_size = 100
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
         Initialize the SQLAlchemy scheduled-task store.
 
@@ -655,7 +658,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         super().__init__(storage_location)
         self._dispatch_enabled = False
         self._trigger_poll_seconds: int | None = None
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.scheduled_task_store",
@@ -1196,7 +1199,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         return run_write_transaction(self._session_immediate, "release_task_session", write)
 
-    def delete(self, scheduled_task_id: str) -> bool:
+    def delete(
+        self,
+        scheduled_task_id: str,
+        *,
+        guard: Callable[[ScheduledTask], None] | None = None,
+    ) -> bool:
         """Hide the task, then remove history in bounded transactions, preserving live claims."""
 
         def write(session: Session) -> bool:
@@ -1218,6 +1226,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             removed = row is not None and row.state != encode_scheduled_task_state("deleted")
             if removed:
                 assert row is not None
+                if guard is not None:
+                    guard(_to_entity(row))
                 row.state = encode_scheduled_task_state("deleted")
                 row.next_run_at = None
                 row.updated_at = now_epoch()
@@ -2256,6 +2266,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row = session.get(SqlScheduledTask, (task.workspace_id, task.id), with_for_update=True)
             if row is None or row.state == encode_scheduled_task_state("deleted"):
                 return None
+            authorized_session = manual_session_id(trigger_key)
+            if authorized_session is not None and (
+                row.session_id != authorized_session
+                or row.session_mode != encode_scheduled_task_session_mode("continue")
+            ):
+                raise OmnigentError(
+                    "The automation target changed; retry the request", code=ErrorCode.CONFLICT
+                )
             run = SqlScheduledTaskRun(
                 workspace_id=task.workspace_id,
                 id=run_id,
@@ -2333,6 +2351,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             attempt = retry_attempt(row.trigger_key)
             queued = is_queued_trigger_key(row.trigger_key)
             snapshot = _to_entity(task)
+            authorized_session = manual_session_id(row.trigger_key)
+            if authorized_session is not None and (
+                snapshot.session_id != authorized_session or snapshot.session_mode != "continue"
+            ):
+                _skip_run(row, now, "authorized_session_changed")
+                return None
             if queued and snapshot != queued_task:
                 # The scheduler decided on an older task; its next poll decides again.
                 return None

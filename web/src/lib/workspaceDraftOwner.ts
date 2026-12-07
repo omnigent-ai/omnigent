@@ -70,9 +70,12 @@ export function useWorkspaceDraftOwner(): string {
   return draftOwner();
 }
 
+/** Whose drafts they are while nobody is known to be signed in. */
+export const SIGNED_OUT_DRAFT_OWNER = "(signed out)";
+
 /** Who drafts belong to now: the workspace user, or a fixed owner before one is known. */
 export function draftOwner(): string {
-  return getCurrentUserId() ?? "(signed out)";
+  return getCurrentUserId() ?? SIGNED_OUT_DRAFT_OWNER;
 }
 
 /** Forget the workspace user and its listeners, so a test starts clean. */

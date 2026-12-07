@@ -358,9 +358,12 @@ button.chip:hover { background: var(--line); }
 .track-dot[data-s='blocked'] { background: var(--blocked); }
 .track-dot[data-s='na'] { background: none; border: 1.5px dashed var(--line); width: 8px; height: 8px; }
 .track-stage[data-empty='true'] .track-dots::before { content: ''; display: block; width: 100%; height: 0; border-top: 1.5px dashed var(--line); }
+.track-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 6px; padding: 0; list-style: none; font-size: 11px; color: var(--muted); }
+.track-legend li { display: flex; align-items: center; gap: 5px; }
 @keyframes now { 50% { box-shadow: 0 0 0 4px var(--state-soft, var(--active-soft)); } }
 .task-sessions { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
 .task-sessions .session-link { font-weight: 500; font-size: 13px; }
+.task-session { display: inline-flex; align-items: center; gap: 8px; }
 .others { margin-top: 16px; }
 .others summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 .others-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; }
@@ -496,7 +499,7 @@ ${SPACE_KIT_HELPERS}
     finished_unreported: 'Stopped before it reported',
     interrupted: 'Stopped before it finished',
   };
-  var LIVE_TEXT = { running: 'Running', needs_input: 'Needs your input', waiting: 'Waiting', failed: 'Failed', idle: 'Idle', done: 'Finished', unchecked: 'Not checked yet' };
+  var LIVE_TEXT = { running: 'Running', needs_input: 'Awaiting response', waiting: 'Waiting', failed: 'Failed', idle: 'Idle', done: 'Finished', unchecked: 'Not checked yet' };
   // Next up shows a step only when the session's estimate that the viewer clicks it reaches its
   // pattern's bar. A shown step nobody clicked or hid within IGNORED_MS counts as ignored.
   var DEFAULT_BAR = 0.7;
@@ -542,7 +545,18 @@ ${SPACE_KIT_HELPERS}
   // stopped, so a long list is covered over several polls. seen holds the walk in
   // progress, last the previous complete walk; a session in neither is not checked yet.
   var LIVE_PAGES_PER_POLL = 3;
-  var live = { on: false, timer: null, seen: dict(), last: dict(), cursor: null, polling: false, error: '' };
+  // How often live status reads the sessions: sooner while a card shows Awaiting response, so an
+  // answer shows quickly. At 3 s and up to LIVE_PAGES_PER_POLL pages a read, that stays well
+  // under the 240 calls a minute the SDK allows a space.
+  var LIVE_POLL_MS = 20000;
+  var LIVE_POLL_WAITING_MS = 3000;
+  // Coalesces the reads an answer asks for, so a burst of report changes reads once.
+  var LIVE_SOON_MS = 100;
+  // pending: the sessions Omnigent can show an answer UI for, kept current while live status is
+  // on (null until it first reports); stopPending ends that. It only decides where Answer shows:
+  // a session's status always comes from the polls.
+  // soon: a read asked for after an answer (again, when it waits for the read in flight).
+  var live = { on: false, timer: null, soon: null, again: false, seen: dict(), last: dict(), cursor: null, polling: false, error: '', pending: null, stopPending: null };
   var renderQueued = false;
   var viewDirty = true;
   var previewSeeded = false;
@@ -989,14 +1003,18 @@ ${SPACE_KIT_HELPERS}
 
   function setLive(on) {
     live.on = on;
-    if (live.timer) { clearInterval(live.timer); live.timer = null; }
+    if (live.timer) { clearTimeout(live.timer); live.timer = null; }
+    if (live.soon) { clearTimeout(live.soon); live.soon = null; }
+    live.again = false;
     live.seen = dict();
     live.last = dict();
     live.cursor = null;
     live.walk = (live.walk || 0) + 1;
+    if (live.stopPending) { live.stopPending(); live.stopPending = null; }
+    live.pending = null;
     if (on) {
       pollLive();
-      live.timer = setInterval(pollLive, 20000);
+      watchPendingInput();
     }
     schedule();
   }
@@ -1008,9 +1026,11 @@ ${SPACE_KIT_HELPERS}
     (function read(cursor) {
       var params = { limit: 100 };
       if (cursor) params.after = cursor;
+      var at = Date.now();
       client.sessions.list(params).then(function (page) {
-        if (walk !== live.walk) { live.polling = false; return; }
-        var at = Date.now();
+        // Live status was turned off (and maybe on again) meanwhile: start this activation's own
+        // reads, which waited for this one.
+        if (walk !== live.walk) { live.polling = false; pollLive(); return; }
         ((page && page.items) || []).forEach(function (session) {
           if (session && typeof session.id === 'string') live.seen[session.id] = { session: session, at: at };
         });
@@ -1028,9 +1048,11 @@ ${SPACE_KIT_HELPERS}
         if (next && pages < LIVE_PAGES_PER_POLL) { read(next); return; }
         live.polling = false;
         schedule();
+        if (live.again) { live.again = false; pollFromStart(); return; }
+        nextLivePoll();
       }, function (error) {
         live.polling = false;
-        if (walk !== live.walk) return;
+        if (walk !== live.walk) { pollLive(); return; }
         live.error = error && error.code === 'PERMISSION_DENIED'
           ? 'Live status is off: this space was not allowed to see your sessions.'
           : 'Could not read live status: ' + message(error);
@@ -1038,6 +1060,46 @@ ${SPACE_KIT_HELPERS}
         notice(live.error, 'error');
       });
     })(live.cursor);
+  }
+  // The next read: sooner while any card shows Awaiting response.
+  function nextLivePoll() {
+    if (!live.on) return;
+    if (live.timer) clearTimeout(live.timer);
+    var waiting = Object.keys(sessionsById()).some(function (sessionId) { return liveState(sessionId) === 'needs_input'; });
+    live.timer = setTimeout(function () { live.timer = null; pollLive(); }, waiting ? LIVE_POLL_WAITING_MS : LIVE_POLL_MS);
+  }
+  // A read from the first page, not where the last walk stopped, so it reaches the session just
+  // answered.
+  function pollFromStart() {
+    live.cursor = null;
+    live.seen = dict();
+    pollLive();
+  }
+  // After an answer: one read soon, however many changes ask for it; after the read in flight.
+  function pollSoon() {
+    if (!live.on || live.soon) return;
+    live.soon = setTimeout(function () {
+      live.soon = null;
+      if (live.polling) { live.again = true; return; }
+      if (live.timer) { clearTimeout(live.timer); live.timer = null; }
+      pollFromStart();
+    }, LIVE_SOON_MS);
+  }
+  // Which sessions Omnigent can show an answer UI for, as it reports them the moment that changes.
+  function watchPendingInput() {
+    if (!client.sessions.onPendingInputChange) return;
+    live.stopPending = client.sessions.onPendingInputChange(function (items) {
+      var pending = dict();
+      (items || []).forEach(function (item) { if (item && typeof item.sessionId === 'string') pending[item.sessionId] = item; });
+      // A session that left the report may have been answered: read the sessions soon.
+      var left = Object.keys(live.pending || {}).some(function (sessionId) { return !owns(pending, sessionId); });
+      live.pending = pending;
+      schedule();
+      if (left) pollSoon();
+    }, function () {
+      // Without it there is no Answer; the polls still give each session's status. The handle
+      // stays, so turning live status off still removes the listener.
+    });
   }
   // What the live poll last saw of a session, with when, or null when it hasn't seen it.
   function liveSeen(sessionId) {
@@ -1249,6 +1311,21 @@ ${SPACE_KIT_HELPERS}
     return el('div', { class: 'next-item', id: 'next-' + step.id, 'data-nudge': step.nudge || null, 'data-omnigent-ref': ref('steps/' + step.id), 'data-omnigent-label': step.label }, children);
   }
 
+  // Answer, for a session waiting for the viewer: Omnigent shows the session's own question or
+  // approval beside the button and takes the answer there. Empty when there's nothing to answer.
+  function answerButton(sessionId) {
+    // Only for a session Omnigent reports waiting: it shows the answer UI of those alone.
+    if (preview || !live.pending || !owns(live.pending, sessionId) || !client.sessions.showPendingInput) return document.createDocumentFragment();
+    return el('button', { type: 'button', class: 'link-button answer', text: 'Answer', on: { click: function (event) {
+      client.sessions.showPendingInput(sessionId, { anchor: event.currentTarget }).then(function (result) {
+        if (result && result.answered) pollSoon();
+        schedule();
+      }, function (error) {
+        notice('Could not show what it asks: ' + message(error), 'error');
+      });
+    } } });
+  }
+
   // A session worth watching: a link with its live status, its reason and its journal outcome.
   function sessionCard(session) {
     var state = liveState(session.id, session.status);
@@ -1266,6 +1343,7 @@ ${SPACE_KIT_HELPERS}
         el('span', { text: session.title || 'Untitled session' }),
       ]),
       meta.length ? el('div', { class: 'session-meta', text: meta.join(' · ') }) : null,
+      answerButton(session.id),
       session.outcome ? el('div', { class: 'session-meta', text: session.outcome }) : null,
       steps.length ? el('div', { class: 'steps-bar', 'aria-hidden': 'true' }, steps.map(function (step) { return el('i', { 'data-s': step.status, title: step.step + ': ' + step.status }); })) : null,
     ]);
@@ -1294,7 +1372,10 @@ ${SPACE_KIT_HELPERS}
     var watched = sessions.filter(function (session) { return session.why; });
     var quiet = sessions.filter(function (session) { return !session.why; });
     var box = document.createDocumentFragment();
-    if (quiet.length) box.appendChild(el('div', { class: 'task-sessions' }, quiet.map(sessionLink)));
+    // Every session that is not watched still gets Answer when Omnigent reports it waiting.
+    if (quiet.length) box.appendChild(el('div', { class: 'task-sessions' }, quiet.map(function (session) {
+      return el('span', { class: 'task-session' }, [sessionLink(session), answerButton(session.id)]);
+    })));
     if (watched.length) {
       box.appendChild(el('div', { class: 'block-label', text: 'Keep an eye on' }));
       box.appendChild(el('div', { class: 'watch' }, watched.map(sessionCard)));
@@ -1319,7 +1400,7 @@ ${SPACE_KIT_HELPERS}
     openSteps: openSteps, laterSteps: laterSteps, sure: sure, patternOf: patternOf, hitRatio: hitRatio,
     ordered: ordered, stepState: stepState, requestStep: requestStep,
     stepButton: stepButton, stepCard: stepCard, sessionCard: sessionCard, sessionTitle: sessionTitle,
-    openSession: openSession, liveState: liveState, ref: ref, rerender: function () { schedule(); },
+    openSession: openSession, liveState: liveState, answerButton: answerButton, ref: ref, rerender: function () { schedule(); },
     calm: calm, canAct: false, canWrite: false, preview: false,
   };
   function syncKit() { kit.canAct = canAct; kit.canWrite = canWrite; kit.preview = preview; }
@@ -1428,7 +1509,7 @@ ${SPACE_KIT_HELPERS}
     $('others').hidden = list.length === 0;
     $('others-count').textContent = list.length === 1 ? '1 other session' : list.length + ' other sessions';
     $('others-list').replaceChildren.apply($('others-list'), list.map(function (session) {
-      return el('li', {}, [sessionLink(session), session.other ? el('span', { class: 'session-meta', text: plain(session.other) }) : null]);
+      return el('li', {}, [sessionLink(session), answerButton(session.id), session.other ? el('span', { class: 'session-meta', text: plain(session.other) }) : null]);
     }));
   }
 
@@ -1707,7 +1788,8 @@ ${SPACE_KIT_HELPERS}
     radarLoaded = true;
     if (preview && !radarDoc && !previewSeeded && snapshot.status === 'live') seedPreview();
     var value = radar();
-    if (value && !$('window').dataset.touched) $('window').value = String([1, 3, 7, 14].indexOf(value.window_days) !== -1 ? value.window_days : 3);
+    // Show the radar's own range when the select offers it; otherwise fall back to the default.
+    if (value && !$('window').dataset.touched) { var days = String(value.window_days); $('window').value = Array.prototype.some.call($('window').options, function (option) { return option.value === days; }) ? days : '3'; }
     schedule();
   }
   function onLayout(snapshot) {
@@ -1852,6 +1934,7 @@ const KIT_BODY = `
           <option value="3" selected>3 days</option>
           <option value="7">7 days</option>
           <option value="14">14 days</option>
+          <option value="30">30 days</option>
         </select>
       </label>
       <button type="button" id="scan" class="primary" data-omnigent-requires="action" hidden>Rescan</button>
@@ -1888,6 +1971,13 @@ const KIT_BODY = `
       <div id="why-hidden" class="why-hidden" hidden></div>
       <p id="next-empty" class="next-empty" hidden>Nothing needs you right now. Next up shows a step only when your past work says it is due and you will want it.</p>
     </section>
+    <ul id="track-legend" class="track-legend" aria-label="What the dots on each track mean">
+      <li><i class="track-dot" data-s="done" aria-hidden="true"></i>Done</li>
+      <li><i class="track-dot" data-s="current" aria-hidden="true"></i>Now</li>
+      <li><i class="track-dot" data-s="blocked" aria-hidden="true"></i>Blocked</li>
+      <li><i class="track-dot" data-s="todo" aria-hidden="true"></i>To do</li>
+      <li><i class="track-dot" data-s="na" aria-hidden="true"></i>Not needed</li>
+    </ul>
     <div id="view" class="view"></div>
     <section id="shipped" class="shipped" hidden>
       <h2>Shipped recently</h2>
@@ -1969,8 +2059,10 @@ waits on or blocks; taskSessions(task) is one element with its sessions, session
 same sessions as data, and sessionLink(session) a short link with live status;
 dependents(task) are the tasks waiting on it; stepButton(task, step) is a next step that runs
 and shows its progress; stepCard(task, step) adds its reason, evidence and a way to hide it;
-sessionCard(session) is a session with its live status and journal outcome; liveState(id,
-saved) is a session's state, unchecked until live status has read it; openSession(id);
+sessionCard(session) is a session with its live status and journal outcome, with Answer while
+it waits for the viewer; liveState(id, saved) is a session's state, unchecked until live status
+has read it; answerButton(id) is Answer for a session waiting for the viewer (Omnigent shows
+the session's own question or approval beside it), empty otherwise; openSession(id);
 openSteps(task) are the steps sure enough to show (confidence at or above their pattern's bar)
 that the viewer has not hidden; laterSteps(task) are those Next up does not show already: draw
 only these as buttons; sure(step); patternOf(step) is its pattern or null; ordered(tasks) puts
@@ -2078,7 +2170,7 @@ export const WHERE_WAS_I_GUIDE = [
   "1. Read the `layout` record, and the `render_reports` record for the published revision from `sys_space_get`. If it says `failed`, restore the previous look first (Restoring).",
   "2. List sessions with `sys_session_list` (visibility `mine`). Rows are ordered by creation, not activity: read at most 4 pages with `cursor` and keep the sessions whose `last_activity_at` (Unix seconds) is within `window_days`, at most 30, most recent first. When pages remain, set `sessions_unchecked`. Skip this space session and sessions you started for its next steps.",
   "3. For each kept session read a little: title and status, then its journal with `sys_journal_read` when available, else `sys_session_get_history` limited to its last few items. Never read whole transcripts. On a rescan, read again only sessions active since `scanned_at`.",
-  "4. Coverage first: every kept session goes in `sessions`, under a task or with `other`. Another space's session (its first message says it is a space session, or it carries a space's actions) is `other` (\"a space session\"), not evidence of a change: ignore its hides, and use its step failures only when it worked on the same change's code. A change the viewer is actively working on must never be missing; when unsure whether a session is a change, make it a task.",
+  "4. Coverage first: every session the scan kept (at most 30 in a scan, the most recent active first) goes in `sessions`, under a task or with `other`. Another space's session (its first message says it is a space session, or it carries a space's actions) is `other` (\"a space session\"), not evidence of a change: ignore its hides, and use its step failures only when it worked on the same change's code. A change the viewer is actively working on must never be missing; when unsure whether a session is a change, make it a task.",
   "5. Place each task on its track from evidence: commits and pushes, a PR opened, review comments, CI runs, merges, deploys, flag ramps, metric checks, an impact write-up. Several sessions about one change are one task; link tasks that wait on each other with `depends_on`.",
   "6. Update the patterns record and choose next steps (Patterns, Next up). Leave out steps in `dismissed`; drop steps whose `step_runs` say done.",
   "7. Keep the IDs of tasks and next steps that are still the same thing, so the page moves them instead of redrawing, and keep a finished task as `done` for one more scan.",

@@ -1,3 +1,4 @@
+// @vitest-environment node
 // The page's rule for retrying a bulk run's change, against the same cases main's grant follows,
 // and the loop that sends it again: how long it waits, how often, and when it stops.
 

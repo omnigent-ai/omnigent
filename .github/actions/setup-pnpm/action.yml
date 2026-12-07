@@ -18,8 +18,43 @@ runs:
   using: composite
   steps:
     - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      id: pnpm
+      continue-on-error: true
+      env:
+        npm_config_fetch_timeout: "60000"
+        npm_config_fetch_retries: "1"
+        npm_config_fetch_retry_mintimeout: "1000"
+        npm_config_fetch_retry_maxtimeout: "5000"
       with:
         standalone: true
+
+    - name: Check the first pnpm installation
+      id: pnpm-check
+      continue-on-error: true
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/check-version.mjs"
+
+    - name: Remove the incomplete pnpm installation
+      if: steps.pnpm.outcome == 'failure' || steps.pnpm-check.outcome == 'failure'
+      shell: bash
+      run: rm -rf "$HOME/setup-pnpm"
+
+    - name: Retry the pnpm setup
+      uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      id: pnpm-retry
+      if: steps.pnpm.outcome == 'failure' || steps.pnpm-check.outcome == 'failure'
+      env:
+        npm_config_fetch_timeout: "60000"
+        npm_config_fetch_retries: "1"
+        npm_config_fetch_retry_mintimeout: "1000"
+        npm_config_fetch_retry_maxtimeout: "5000"
+      with:
+        standalone: true
+
+    - name: Verify the pinned pnpm version
+      if: ${{ !cancelled() }}
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/check-version.mjs"
 
     - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
       with:

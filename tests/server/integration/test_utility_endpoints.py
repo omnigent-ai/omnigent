@@ -101,7 +101,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": False,
         "chat_composer_codemirror": False,
-        "workflows": False,
+        "workflows": True,
         "session_overview": False,
         "project_kanban": True,
         "vega_lite_charts": False,
@@ -121,6 +121,8 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
         "factory": False,
+        "terminal_theme_colors": False,
+        "terminal_file_upload": False,
     }
     assert data["sibling_sessions"] is True
     # Spaces are off: the top-level capabilities the web reads say so too.

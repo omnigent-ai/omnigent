@@ -1438,6 +1438,15 @@ Cross-harness journeys:
   Both use real loopback WebSockets with a controlled peer.
   `tests/harnesses/codex_native/test_codex_native_app_server_event_stream.py` adds multiple waiting
   consumers and reconnecting the same client to receive fresh events.
+- **`disconnect`, Codex app-server startup (component tests):**
+  `tests/harnesses/codex_native/app_server/test_startup.py::test_start_recovers_a_preinitialization_failure_on_the_same_transport`
+  runs a controlled child through silence, an unanswered initialize request,
+  and a fatal thread-start resource refusal. Its replacement must initialize
+  on the same URL and the original child must be reaped. The same module checks
+  the one-replacement limit, cancellation during backoff, and permanent errors.
+  This launcher is shared by `omnigent codex`, New Chat, and a cold resume on
+  an existing session. Run with plain `uv run pytest`; no vendor CLI or live
+  provider is used, and the test does not exhaust the host's real resources.
 - **`disconnect`, Codex startup consumers (component tests):**
   `tests/harnesses/codex_native/session/test_subscription.py::test_wait_for_thread_started_fails_when_stream_ends`
   checks the CLI error with a fake client;

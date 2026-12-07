@@ -21,6 +21,8 @@ interface SpaceRailState {
   fullScreenSpaceId: string | null;
   /** Opens the Create session menu once it mounts, before a session exists. */
   createSessionMenuRequested: boolean;
+  /** Opens a session's Open session menu once it mounts, for a control shown only there. */
+  sessionMenuRequested: string | null;
   /**
    * Text space code put in New session's composer for that menu's Create session to send,
    * with the space it came from. Full screen hides the composer, so the menu shows it for the
@@ -67,6 +69,7 @@ export const useSpaceRailRequest = create<SpaceRailState>(() => ({
   newSessionMaximized: false,
   fullScreenSpaceId: null,
   createSessionMenuRequested: false,
+  sessionMenuRequested: null,
   createSessionReview: null,
   createSessionReviewShownFor: null,
   frameConnections: {},
@@ -141,6 +144,21 @@ export function spaceFillsScreen(spaceId: string): boolean {
  * `review`, the menu shows the message space code wrote for the session before Create session
  * can send it.
  */
+/**
+ * Opens the Open session menu of the full screen space beside `sessionId`, for a control of its
+ * composer that only shows there (the composer's own picker shortcuts and commands ask).
+ */
+export function requestSpaceSessionMenu(sessionId: string): void {
+  useSpaceRailRequest.setState({ sessionMenuRequested: sessionId });
+}
+
+/** Takes a request to open `sessionId`'s Open session menu; true when there was one. */
+export function takeSpaceSessionMenuRequest(sessionId: string): boolean {
+  if (useSpaceRailRequest.getState().sessionMenuRequested !== sessionId) return false;
+  useSpaceRailRequest.setState({ sessionMenuRequested: null });
+  return true;
+}
+
 export function requestSpaceCreateSessionMenu(review: SpacePromptReview | null = null): void {
   useSpaceRailRequest.setState({ createSessionMenuRequested: true, createSessionReview: review });
 }
@@ -242,6 +260,7 @@ export function resetSpaceRailRequests(): void {
     newSessionMaximized: false,
     fullScreenSpaceId: null,
     createSessionMenuRequested: false,
+    sessionMenuRequested: null,
     createSessionReview: null,
     createSessionReviewShownFor: null,
     frameConnections: {},

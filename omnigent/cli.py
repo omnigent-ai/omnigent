@@ -138,6 +138,7 @@ from omnigent.util.uuid import normalize_uuid
 if TYPE_CHECKING:
     import httpx
 
+    from omnigent.db.utils import SchemaOptions, SchemaPolicy
     from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
     from omnigent.inner.databricks_executor import _DatabricksBearerAuth
     from omnigent.install_ledger import InstallLedger
@@ -1563,7 +1564,13 @@ def _apply_bind_auth_defaults(host: str) -> None:
             click.echo(f"  ⚠ {_exposure}", err=True)
 
 
-def _create_memory_store(backend: str | None, db_uri: str, memory_config: object) -> Any:  # type: ignore[explicit-any]  # returns MemoryStore (optional deps)
+def _create_memory_store(
+    backend: str | None,
+    db_uri: str,
+    memory_config: object,
+    *,
+    schema_policy: SchemaPolicy = "create",
+) -> Any:  # type: ignore[explicit-any]  # returns MemoryStore (optional deps)
     """
     Create the long-term memory backend.
 
@@ -1587,9 +1594,10 @@ def _create_memory_store(backend: str | None, db_uri: str, memory_config: object
     config = memory_config if isinstance(memory_config, dict) else {}
     chosen = backend or config.get("backend") or "sqlalchemy"
     if chosen == "sqlalchemy":
+        from omnigent.db.utils import schema_options
         from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 
-        return SqlAlchemyMemoryStore(db_uri)
+        return SqlAlchemyMemoryStore(db_uri, **schema_options(schema_policy))
     if chosen != "hindsight":
         raise click.ClickException(
             f"Unknown memory backend {chosen!r}; expected 'sqlalchemy' or 'hindsight'."
@@ -4678,7 +4686,7 @@ def _adopt_cli_runner_process(proc: subprocess.Popen[bytes]) -> None:
 @contextlib.contextmanager
 def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
     """
-    Bind before app startup and retain the socket until the server exits.
+    Bind and listen before app startup, retaining the socket until the server exits.
 
     Mirrors uvicorn's TCP bind shape closely enough for CLI preflight:
     IPv6 is selected when the host contains ``":"``, and
@@ -4695,6 +4703,8 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             listener.bind((host, port))
+            # Match uvicorn's default backlog while making the port exclusive during startup.
+            listener.listen(2048)
         except OSError as exc:
             reason = exc.strerror or str(exc)
             raise click.ClickException(
@@ -4704,6 +4714,13 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 
 
 @cli.group("server", invoke_without_command=True)
+@click.option(
+    "--plane",
+    type=click.Choice(["all", "session", "project"]),
+    default="all",
+    hidden=True,
+    help="Advanced: run only the session or project plane (default: all).",
+)
 @click.option(
     "--host",
     default="127.0.0.1",
@@ -4717,6 +4734,12 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
     show_default=True,
     type=int,
     help="Port to listen on.",
+)
+@click.option(
+    "--listen-fd",
+    type=int,
+    default=None,
+    hidden=True,
 )
 @click.option(
     "--database-uri",
@@ -4815,8 +4838,10 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 @click.pass_context
 def server(
     ctx: click.Context,
+    plane: str,
     host: str,
     port: int,
+    listen_fd: int | None,
     database_uri: str | None,
     conversation_database_uri: str | None,
     artifact_location: str | None,
@@ -4868,10 +4893,17 @@ def server(
         var that ``create_app`` reads; ``None`` leaves the env var untouched.
     :returns: None.
     """
+    if plane != "all" and (background or ctx.invoked_subcommand is not None):
+        raise click.UsageError("A non-all --plane is supported only for a foreground server.")
+
     if ctx.invoked_subcommand is not None:
         # A subcommand (stop/status) handles this invocation; the body
         # below is the server path for the bare ``server`` group.
         return
+
+    if plane == "project" and agent_dirs:
+        raise click.UsageError("Agent registration is unavailable with --plane project")
+    schema_kwargs: SchemaOptions = {"schema_policy": "verify"} if plane != "all" else {}
 
     # Socket binds use bare IPv6 addresses; URLs use brackets.
     if host.startswith("[") and host.endswith("]"):
@@ -4904,7 +4936,13 @@ def server(
     port_source = ctx.get_parameter_source("port")
     port_was_explicit = port_source is click.core.ParameterSource.COMMANDLINE
     listener = None
-    if port_was_explicit:
+    if listen_fd is not None:
+        from omnigent.server_listener import inherited_server_listener
+
+        listener = ctx.with_resource(inherited_server_listener(listen_fd))
+        if listener.getsockname()[:2] != (host, port):
+            raise click.UsageError("Inherited listener does not match --host and --port")
+    elif port_was_explicit:
         listener = ctx.with_resource(_bind_server_listener(host, port))
         if port == 0:
             port = int(listener.getsockname()[1])
@@ -4944,7 +4982,8 @@ def server(
     # Likewise a non-loopback bind (`--host 0.0.0.0`, a real deploy) is exempt
     # and binds the exact port.
     _is_canonical_local_server = (
-        host in ("127.0.0.1", "localhost")
+        plane == "all"
+        and host in ("127.0.0.1", "localhost")
         and database_uri is None
         and artifact_location is None
         and not port_was_explicit
@@ -5050,22 +5089,24 @@ def server(
         SqlAlchemyScheduledTaskStore,
     )
 
-    agent_store = SqlAlchemyAgentStore(db_uri, conv_db_uri)
-    file_store = SqlAlchemyFileStore(db_uri)
-    conversation_store = SqlAlchemyConversationStore(db_uri, conv_db_uri)
-    comment_store = SqlAlchemyCommentStore(db_uri)
-    inbox_item_store = SqlAlchemyInboxItemStore(db_uri)
-    proactive_agent_settings_store = ProactiveAgentSettingsStore(db_uri)
-    policy_store = SqlAlchemyPolicyStore(db_uri)
-    permission_store = SqlAlchemyPermissionStore(db_uri)
-    scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
-    project_store = SqlAlchemyProjectStore(db_uri)
-    memory_store = _create_memory_store(memory_backend, db_uri, cfg.get("memory"))
+    agent_store = SqlAlchemyAgentStore(db_uri, conv_db_uri, **schema_kwargs)
+    file_store = SqlAlchemyFileStore(db_uri, **schema_kwargs)
+    conversation_store = SqlAlchemyConversationStore(db_uri, conv_db_uri, **schema_kwargs)
+    comment_store = SqlAlchemyCommentStore(db_uri, **schema_kwargs)
+    inbox_item_store = SqlAlchemyInboxItemStore(db_uri, **schema_kwargs)
+    proactive_agent_settings_store = ProactiveAgentSettingsStore(db_uri, **schema_kwargs)
+    policy_store = SqlAlchemyPolicyStore(db_uri, **schema_kwargs)
+    permission_store = SqlAlchemyPermissionStore(db_uri, **schema_kwargs)
+    scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri, **schema_kwargs)
+    project_store = SqlAlchemyProjectStore(db_uri, **schema_kwargs)
+    memory_store = _create_memory_store(memory_backend, db_uri, cfg.get("memory"), **schema_kwargs)
     preference_store = None
     if authority_id is not None:
         from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
 
-        preference_store = SqlAlchemyPreferenceStore(db_uri, authority_id=authority_id)
+        preference_store = SqlAlchemyPreferenceStore(
+            db_uri, authority_id=authority_id, **schema_kwargs
+        )
     artifact_store = _create_artifact_store(art_loc)
     from omnigent.stores.space_store.local import LocalSpaceStore
 
@@ -5159,7 +5200,7 @@ def server(
 
     from omnigent.stores.host_store import HostStore
 
-    host_store = HostStore(db_uri)
+    host_store = HostStore(db_uri, **schema_kwargs)
 
     # Managed sandbox hosts (host_type="managed" sessions): parse the
     # config's `sandbox:` section up front so an operator typo stops
@@ -5259,7 +5300,7 @@ def server(
     if isinstance(auth_provider, _UAP) and auth_provider._source == "accounts":
         from omnigent.server.accounts_store import SqlAlchemyAccountStore
 
-        account_store = SqlAlchemyAccountStore(db_uri)
+        account_store = SqlAlchemyAccountStore(db_uri, **schema_kwargs)
 
     from omnigent.process_logging import configure_process_logging
 
@@ -5269,6 +5310,7 @@ def server(
     )
 
     app = create_app(
+        plane=plane,
         host_session_recovery=True,
         agent_store=agent_store,
         file_store=file_store,
@@ -7304,12 +7346,19 @@ def _import_rejected_as_too_large(response: httpx.Response) -> bool:
     is_flag=True,
     help="Replace a previously imported chat from the same harness session.",
 )
+@click.option(
+    "--no-host",
+    is_flag=True,
+    help="Don't bind the imported chat to this machine; use for transcripts copied "
+    "from another machine.",
+)
 def import_session_command(
     harness: str,
     source_session_id: str | None,
     recent_session_count: int | None,
     server: str | None,
     force: bool,
+    no_host: bool,
 ) -> None:
     """Import chats from supported local coding harnesses.
 
@@ -7391,10 +7440,13 @@ def import_session_command(
     # If this machine is itself a host, bind the imported session to it so it
     # resumes where the transcript came from. Read-only: never mints an identity
     # on a machine that isn't already a host. Read from the effective config
-    # path so an OMNIGENT_CONFIG_HOME override is honored.
+    # path so an OMNIGENT_CONFIG_HOME override is honored. --no-host skips the
+    # read so a transcript copied from another machine stays unbound.
     from omnigent.host.identity import load_host_identity_if_present
 
-    host_identity = load_host_identity_if_present(_effective_global_config_path())
+    host_identity = (
+        None if no_host else load_host_identity_if_present(_effective_global_config_path())
+    )
 
     def _import_one(target: tuple[ImportSource, str]) -> _SessionImportResult:
         # Each target carries its own harness so an "all" batch can span them.

@@ -1357,6 +1357,25 @@ async def _fetch_native_launch_snapshot(
     return snapshot
 
 
+def _factory_launch_args(snapshot: dict[str, Any], harness: str) -> list[str] | None:
+    """Apply the role policy only to sessions carrying role approval labels."""
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
+
+    labels = snapshot.get("labels")
+    launch_args = snapshot.get("terminal_launch_args")
+    if not isinstance(labels, dict) or not (
+        PROJECT_IDENTITY_LABEL_KEY in labels or ROLE_APPROVAL_REQUIRED_LABEL_KEY in labels
+    ):
+        return launch_args
+
+    from omnigent.factory.role_launch import role_relaunch_args
+
+    return role_relaunch_args(harness, labels, launch_args)
+
+
 async def _kiro_native_launch_config(
     *,
     session_id: str,
@@ -1368,7 +1387,7 @@ async def _kiro_native_launch_config(
         session_id=session_id,
         runtime_label="Kiro",
     )
-    terminal_launch_args = snapshot.get("terminal_launch_args")
+    terminal_launch_args = _factory_launch_args(snapshot, "kiro-native")
     if terminal_launch_args is not None and not (
         isinstance(terminal_launch_args, list)
         and all(isinstance(arg, str) for arg in terminal_launch_args)
@@ -1408,6 +1427,7 @@ async def _pi_native_launch_config(
     *,
     session_id: str,
     server_client: httpx.AsyncClient | None,
+    harness: str = "pi-native",
 ) -> _PiNativeLaunchConfig:
     """
     Fetch and validate a session's persisted native-terminal launch config.
@@ -1423,7 +1443,7 @@ async def _pi_native_launch_config(
         session_id=session_id,
         runtime_label="Pi",
     )
-    terminal_launch_args = snapshot.get("terminal_launch_args")
+    terminal_launch_args = _factory_launch_args(snapshot, harness)
     if terminal_launch_args is not None and not (
         isinstance(terminal_launch_args, list)
         and all(isinstance(arg, str) for arg in terminal_launch_args)
@@ -1546,7 +1566,7 @@ async def _codex_native_launch_config(
             session_id=session_id,
             runtime_label="Codex",
         )
-    terminal_launch_args = snapshot.get("terminal_launch_args")
+    terminal_launch_args = _factory_launch_args(snapshot, "codex-native")
     if terminal_launch_args is not None and not (
         isinstance(terminal_launch_args, list)
         and all(isinstance(arg, str) for arg in terminal_launch_args)
@@ -1709,7 +1729,7 @@ async def _opencode_native_launch_config(
         session_id=session_id,
         runtime_label="OpenCode",
     )
-    terminal_launch_args = snapshot.get("terminal_launch_args")
+    terminal_launch_args = _factory_launch_args(snapshot, "opencode-native")
     if terminal_launch_args is not None and not (
         isinstance(terminal_launch_args, list)
         and all(isinstance(arg, str) for arg in terminal_launch_args)
@@ -3494,6 +3514,7 @@ async def _auto_create_cursor_terminal(
     # Shared native-terminal snapshot reader (workspace + terminal_launch_args
     # + model_override), also used by the pi-native launch.
     launch_config = await _pi_native_launch_config(
+        harness="cursor-native",
         session_id=session_id,
         server_client=server_client,
     )
@@ -3779,6 +3800,7 @@ async def _auto_create_goose_terminal(
     # ``_pi_native_launch_config`` is a generic session-snapshot reader
     # (workspace + terminal_launch_args); reused here, not Pi-specific.
     launch_config = await _pi_native_launch_config(
+        harness="goose-native",
         session_id=session_id,
         server_client=server_client,
     )
@@ -3990,6 +4012,7 @@ async def _auto_create_hermes_terminal(
     # ``_pi_native_launch_config`` is a generic session-snapshot reader
     # (workspace + terminal_launch_args); reused here, not Pi-specific.
     launch_config = await _pi_native_launch_config(
+        harness="hermes-native",
         session_id=session_id,
         server_client=server_client,
     )
@@ -4383,6 +4406,7 @@ async def _auto_create_devin_terminal(
     # (workspace + terminal_launch_args + model_override); reused here, not
     # Pi-specific.
     launch_config = await _pi_native_launch_config(
+        harness="devin-native",
         session_id=session_id,
         server_client=server_client,
     )
@@ -4730,6 +4754,7 @@ async def _auto_create_qwen_terminal(
     # ``_pi_native_launch_config`` is a generic session-snapshot reader
     # (workspace + terminal_launch_args); reused here, not Pi-specific.
     launch_config = await _pi_native_launch_config(
+        harness="qwen-native",
         session_id=session_id,
         server_client=server_client,
     )
@@ -5026,6 +5051,7 @@ async def _auto_create_kimi_terminal(
     # ``_pi_native_launch_config`` is a generic session-snapshot reader
     # (workspace + terminal_launch_args); reused here, not Pi-specific.
     launch_config = await _pi_native_launch_config(
+        harness="kimi-native",
         session_id=session_id,
         server_client=server_client,
     )
@@ -5187,10 +5213,8 @@ class _CodexTerminalCli:
 
     :param command: Configured ``harness.codex-native.command`` wrapper, e.g.
         ``"user-codex-wrapper"``, or ``None`` to run the app-server's Codex binary.
-    :param wrapper_args: Configured args that prefix *command* verbatim, e.g.
-        ``("codex", "--")``. Empty without a configured command.
-    :param codex_args: Configured args passed to Codex itself when there is
-        no wrapper, e.g. ``("--sandbox", "danger-full-access")``.
+    :param wrapper_args: Arguments passed verbatim to the wrapper, e.g. ``("codex", "--")``.
+    :param codex_args: Configured Codex arguments whose permissions can be applied at preload.
     :param codex_cli_version: Probed wrapper Codex version on a wrapped resume,
         otherwise the app-server's, e.g. ``(0, 154, 0)``; ``None`` when unknown.
     """
@@ -5224,6 +5248,9 @@ async def _resolve_codex_terminal_cli(
         resolve_harness_args,
         resolve_harness_config,
     )
+    from omnigent.harnesses.codex_native.app_server import (
+        codex_remote_resume_omits_permission_args,
+    )
     from omnigent.inner.codex_executor import _codex_cli_version
 
     # Read project config from the session workspace; the runner's cwd may be gone.
@@ -5241,6 +5268,7 @@ async def _resolve_codex_terminal_cli(
             codex_args=configured_args,
             codex_cli_version=app_server.codex_cli_version,
         )
+    wrapper_end = len(configured_args)
     if not resume:
         codex_cli_version = app_server.codex_cli_version
     else:
@@ -5252,10 +5280,16 @@ async def _resolve_codex_terminal_cli(
                 "retaining the app-server-based compatibility fallback",
                 command,
             )
+        if codex_remote_resume_omits_permission_args(codex_cli_version):
+            # An outer launcher can have its own "--" and permission-like flags.
+            for index in range(1, len(configured_args)):
+                if configured_args[index - 1 : index + 1] == ("codex", "--"):
+                    wrapper_end = index + 1
+                    break
     return _CodexTerminalCli(
         command=command,
-        wrapper_args=configured_args,
-        codex_args=(),
+        wrapper_args=configured_args[:wrapper_end],
+        codex_args=configured_args[wrapper_end:],
         codex_cli_version=codex_cli_version,
     )
 
@@ -7342,7 +7376,7 @@ async def _auto_create_antigravity_terminal(
     # The user's pass-through agy args (e.g. ``--dangerously-skip-permissions``)
     # persisted by the CLI/web launch. Appended verbatim — bypass only happens
     # when the user put the flag here (see the docstring on web-attended perms).
-    raw_launch_args = snapshot.get("terminal_launch_args")
+    raw_launch_args = _factory_launch_args(snapshot, "antigravity-native")
     terminal_launch_args: tuple[str, ...] = ()
     if raw_launch_args is not None:
         if not (
@@ -9441,7 +9475,7 @@ def _claude_launch_metadata_from_envelope(
         turn_routing=routing_class.turn_routing,
         reasoning_effort=snapshot.reasoning_effort,
         model_override=snapshot.model_override,
-        terminal_launch_args=snapshot.terminal_launch_args,
+        terminal_launch_args=_factory_launch_args(snapshot.model_dump(), "claude-native"),
         external_session_id=snapshot.external_session_id,
         fork_source_external_id=(
             fork_source if isinstance(fork_source, str) and fork_source else None
@@ -9484,7 +9518,7 @@ async def _load_legacy_claude_launch_metadata(
     snapshot = response.json()
     effort = snapshot.get("reasoning_effort")
     model_override = snapshot.get("model_override")
-    launch_args = snapshot.get("terminal_launch_args")
+    launch_args = _factory_launch_args(snapshot, "claude-native")
     external_session_id = snapshot.get("external_session_id")
     labels = snapshot.get("labels")
     labels = labels if isinstance(labels, dict) else {}
@@ -9527,11 +9561,10 @@ async def _load_legacy_claude_launch_metadata(
     # Only a known mode name is logged, never arbitrary launch args.
     permission_mode = claude_launch_permission_mode(metadata.terminal_launch_args)
     _logger.info(
-        "Claude terminal launch config fetched: session=%s status=%s effort_set=%s "
+        "Claude terminal launch config fetched: session=%s effort_set=%s "
         "model_override_set=%s launch_args_count=%d permission_mode=%s "
         "external_session_id_set=%s",
         session_id,
-        response.status_code,
         metadata.reasoning_effort is not None,
         metadata.model_override is not None,
         len(metadata.terminal_launch_args or []),

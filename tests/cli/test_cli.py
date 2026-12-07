@@ -3004,6 +3004,8 @@ def test_server_command_keeps_explicit_port_bound_through_startup(
 
     def create_app_with_competing_listener(**kwargs: Any) -> Any:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as competitor:
+            # On Linux, two SO_REUSEADDR sockets can share a bound port until one listens.
+            competitor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             with pytest.raises(OSError):
                 competitor.bind(("127.0.0.1", port))
         captured["reserved_during_startup"] = True

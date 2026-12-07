@@ -40,8 +40,13 @@ and the recording protocol for comparing revisions.
 - `chat-link`: follow a Markdown file link in a message; a line citation opens
   Source at that line, rather than the rich editor, and a range (`:12-18`,
   `#L12-L18`) highlights every cited line. Right-clicking or long-pressing the
-  link offers Copy path, which copies its path (absolute when the workspace root
-  is known).
+  link opens its menu. Where the window's file action host runs (the tabs
+  sidebar), a path the resolver accepts gets the shared file actions: Open file
+  at the cited line (only once the file is found), Copy path, Copy relative path,
+  Copy link to file in a session, and, in the desktop app, Show in Finder and
+  Open in an editor. Without the tabs sidebar, on a page without the host (such
+  as the approval page), or for a path the resolver rejects, the menu offers
+  Copy path, which copies its path (absolute when the workspace root is known).
 - `tool-row`: click the path on an agent's Read, Write, or Edit row for a
   Markdown file, including one the agent just created; absolute paths open too.
 - `agent-api`: ask the agent to use `ui_open_file` with a workspace-relative
@@ -210,10 +215,15 @@ These runs do not cover every Markdown shape or establish the limits for every m
   `tests/browser_ui/files/test_file_line_navigation.py::test_citation_preserves_offline_markdown_draft_with_diff_preference`
   exercises a citation, offline editing, and the dirty-navigation guard. Its
   health polling uses simulated time; it is not a performance sample.
-- `chat-link` Copy path: the "copying a file link's path" component tests in
-  `web/src/components/blocks/ChatMarkdown.fileLinks.test.tsx` cover openable,
-  missing, and unverified links. Manually long-press a link in the mobile apps
-  and right-click one in the desktop app; neither should open the file.
+- `chat-link` menu: in `web/src/components/blocks/ChatMarkdown.fileLinks.test.tsx`,
+  the "copying a file link's path" tests cover the classic Copy path for
+  openable, missing, and unverified links. The "a file link's menu with the tabs
+  sidebar" tests cover the hosted actions, including a confirmed-missing link
+  with no Open file, rejected paths, and the no-host fallback.
+  `tests/e2e_ui/chat/test_citation_link_reveals_cited_line.py::test_chat_file_link_menu_opens_the_cited_line_and_copies_paths`
+  copies both paths and opens the cited line with the tabs sidebar on. Manually
+  long-press a link in the mobile apps and right-click one in the desktop app;
+  copying shouldn't open the file.
 - `changes`: manually open Markdown from Changes, exit diff, edit and save,
   then re-enter diff and verify the saved edit. The standard CUJ starts from a
   direct link; it does not establish this entry point's correctness.

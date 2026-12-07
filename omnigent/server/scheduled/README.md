@@ -386,8 +386,8 @@ A task that continues a session replaces steps 2 to 4 once it has a
 would, and sends the prompt, also while the session is busy with an earlier turn.
 It records `succeeded` once the prompt is delivered, without waiting for the turn.
 Trigger automations are the exception. A trigger automation is such a task whose
-prompt starts with the opening sentence of a Jira, Slack, GitHub, Linear or
-PagerDuty trigger template, the same check the web form uses. The database scheduler
+prompt starts with the opening sentence of a Jira, Slack, GitHub, Linear, PagerDuty or
+Google Calendar trigger template, the same check the web form uses. The database scheduler
 checks a trigger again two minutes after each poll (`TRIGGER_POLL_SECONDS`)
 instead of on its saved schedule, though never past the schedule's next
 occurrence: a schedule that ends (`COUNT` or `UNTIL`) still ends the trigger,
@@ -1094,8 +1094,9 @@ UI events use the host-provided `OmnigentHostConfig.analytics` sink:
 | UI / agent / API share | `scheduled_task_created` grouped by `creation_source`. |
 
 Template IDs are bounded: `custom`, `jira`, `slack`, `github`, `linear`, `pagerduty`,
+`google_calendar`,
 `follow-up-monitor`, `pr-sweep`, `news-digest`, or server-side `unknown` for
-unattributed/older clients. The current gallery offers Jira, Slack, GitHub, Linear, and PagerDuty;
+unattributed/older clients. The current gallery offers Jira, Slack, GitHub, Linear, PagerDuty, and Google Calendar;
 the three retired suggestion IDs remain accepted for older clients. Attribution records the selected template even if
 its prompt is edited. No task name, prompt, Jira query, channel, or repository
 text is recorded in these events. Attribution headers are diagnostic client claims;

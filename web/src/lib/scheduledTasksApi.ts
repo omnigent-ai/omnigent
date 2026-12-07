@@ -190,6 +190,7 @@ export const AUTOMATION_TEMPLATE_IDS = [
   "github",
   "linear",
   "pagerduty",
+  "google_calendar",
   "follow-up-monitor",
   "pr-sweep",
   "news-digest",
