@@ -315,7 +315,17 @@ export function ProjectTeamDialog({
                       title={role.reason ?? undefined}
                     >
                       <PersonaAvatar name={role.name} size="xs" />
-                      <span className="truncate text-muted-foreground">{role.name}</span>
+                      <div className="flex min-w-0 flex-col">
+                        <span className="truncate text-muted-foreground">{role.name}</span>
+                        {(role.named_by?.length ?? 0) > 0 && (
+                          <span
+                            className="text-xs text-amber-700 dark:text-amber-400"
+                            data-testid="project-team-retired-named-by"
+                          >
+                            Still named in {role.named_by?.map((named) => named.name).join(", ")}
+                          </span>
+                        )}
+                      </div>
                       <Button
                         type="button"
                         variant="ghost"

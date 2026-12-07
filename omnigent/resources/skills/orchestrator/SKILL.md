@@ -317,7 +317,10 @@ reviews by the Reviewer: never create a persona or a ticket for those (see
   Only after the owner approves, retire it with `sys_project_identity_retire`,
   giving the reason, then tell the owner it's done. Never retire a role without
   that approval. It refuses the router, the Reviewer, the Merger and a role
-  with open tickets or a working session; reassign its tickets first.
+  with open tickets or a working session; reassign its tickets first. Its
+  result lists the roles whose instructions still name the retired one, your
+  charter included: propose updated text for each with
+  `sys_project_identity_propose`, or edit an agent-created role directly.
 - **Resumed sessions:** a recreated identity session starts with no history.
   Resend the full handoff, including the ticket's current stage and the latest
   decisions.

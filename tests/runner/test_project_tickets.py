@@ -694,8 +694,9 @@ async def test_identity_session_reuses_the_named_identitys_session_and_messages_
 class _FakeTeam:
     """A project's identity routes: unique names, one session each, injectable faults."""
 
-    def __init__(self, roles=()):
+    def __init__(self, roles=(), retired=()):
         self.roles = [dict(role) for role in roles]
+        self.retired = [dict(row) for row in retired]
         self.inserts = 0
         self.session_failures = 0
 
@@ -706,7 +707,7 @@ class _FakeTeam:
             return httpx.Response(200, json={"project_id": PROJECT})
         if path == base and request.method == "GET":
             lead = {"id": "orchestrator", "name": "Lead", "builtin": True}
-            return httpx.Response(200, json={"data": [lead, *self.roles]})
+            return httpx.Response(200, json={"data": [lead, *self.roles], "retired": self.retired})
         if path == base and request.method == "POST":
             body = json.loads(request.content)
             if any(role["name"].casefold() == body["name"].casefold() for role in self.roles):
@@ -723,6 +724,20 @@ class _FakeTeam:
             }
             self.roles.append(role)
             return httpx.Response(200, json=role)
+        retiring = next(
+            (role for role in self.roles if path == f"{base}/{role['id']}/retire"), None
+        )
+        if retiring is not None:
+            self.roles.remove(retiring)
+            # The server lists the live roles whose instructions name the retired one.
+            named_by = [
+                {"id": role["id"], "name": role["name"]}
+                for role in self.roles
+                if retiring["name"] in role["instructions"]
+            ]
+            row = {"id": retiring["id"], "name": retiring["name"], "named_by": named_by}
+            self.retired.append(row)
+            return httpx.Response(200, json={"object": "project.identity.retired", **row})
         role = next(role for role in self.roles if path == f"{base}/{role['id']}/session")
         if self.session_failures:
             self.session_failures -= 1
@@ -743,6 +758,47 @@ class _FakeTeam:
 
 
 _MCP_PERSONA = "You are the project's MCP Engineer. You own MCP servers."
+
+
+def _owner_role(index: int, name: str, instructions: str) -> dict:
+    return {
+        "id": f"{index:032x}",
+        "name": name,
+        "builtin": False,
+        "instructions": instructions,
+        "created_by_session_id": None,
+        "active_session_id": None,
+        "active_session_state": None,
+    }
+
+
+async def test_retiring_a_role_points_the_lead_at_the_roles_that_still_name_it():
+    team = _FakeTeam(
+        [
+            _owner_role(1, "Access Engineer", "You own sharing."),
+            _owner_role(2, "Product Designer", "Sharing belongs to the Access Engineer."),
+            _owner_role(3, "Comms", "You write release notes."),
+        ]
+    )
+    result = await team.call(
+        "sys_project_identity_retire",
+        {"identity": "access engineer", "reason": "Merged into the Platform Engineer."},
+    )
+    assert [named["name"] for named in result["retired"]["named_by"]] == ["Product Designer"]
+    assert "sys_project_identity_propose" in result["next_step"]
+    # Later, the team list still flags it until the designer's text changes.
+    listed = await team.call("sys_project_identity_list", {})
+    assert listed["retired_still_named"] == [
+        {"retired": "Access Engineer", "named_by": ["Product Designer"]}
+    ]
+    assert "sys_project_identity_propose" in listed["next_step"]
+    team.retired[0]["named_by"] = []
+    assert set(await team.call("sys_project_identity_list", {})) == {"data"}
+    # A role nobody names retires with no extra step.
+    quiet = await team.call(
+        "sys_project_identity_retire", {"identity": "Comms", "reason": "Unused."}
+    )
+    assert quiet["retired"]["named_by"] == [] and "next_step" not in quiet
 
 
 async def test_fresh_project_staffs_a_specialist_that_the_team_list_then_shows():

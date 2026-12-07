@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -508,14 +509,43 @@ async def _record_role_event(
 _OWNER_RETIRED_ROLE_NAMES = frozenset({"reviewer", "merger"})
 
 
-def _retired_summary(retired: dict[str, Any]) -> dict[str, Any]:
-    """What a listing shows of a retired role."""
-    return {key: retired.get(key) for key in ("id", "name", "retired_at", "retired_by", "reason")}
+def _roles_naming(
+    name: str, project: Project, identities: list[ProjectIdentity]
+) -> list[dict[str, str]]:
+    """The live roles, the Lead's charter included, whose instructions still name *name*."""
+    words = name.split()
+    if not words:
+        return []
+    pattern = re.compile(
+        r"(?<!\w)" + r"\s+".join(re.escape(word) for word in words) + r"(?!\w)", re.IGNORECASE
+    )
+    named = (
+        [{"id": LEAD_IDENTITY_ID, "name": LEAD_NAME}]
+        if pattern.search(project.lead_charter or "")
+        else []
+    )
+    named += [
+        {"id": identity.id, "name": identity.name}
+        for identity in identities
+        if identity.name.casefold() != name.casefold() and pattern.search(identity.instructions)
+    ]
+    return named
 
 
-def _retired_roles(project: Project) -> list[dict[str, Any]]:
+def _retired_summary(
+    retired: dict[str, Any], project: Project, identities: list[ProjectIdentity]
+) -> dict[str, Any]:
+    """What a listing shows of a retired role, with the live roles that still name it."""
+    summary = {
+        key: retired.get(key) for key in ("id", "name", "retired_at", "retired_by", "reason")
+    }
+    summary["named_by"] = _roles_naming(retired.get("name") or "", project, identities)
+    return summary
+
+
+def _retired_roles(project: Project, identities: list[ProjectIdentity]) -> list[dict[str, Any]]:
     """The project's retired roles, most recently retired first."""
-    rows = [_retired_summary(row) for row in project.retired_roles.values()]
+    rows = [_retired_summary(row, project, identities) for row in project.retired_roles.values()]
     return sorted(rows, key=lambda row: row.get("retired_at") or 0, reverse=True)
 
 
@@ -1345,7 +1375,7 @@ def create_projects_router(
         for entry in data:
             entry["router"] = entry["id"] == router_id
         await _with_branches(request, project, data)
-        return {"object": "list", "data": data, "retired": _retired_roles(project)}
+        return {"object": "list", "data": data, "retired": _retired_roles(project, identities)}
 
     async def _with_branches(request: Request, project: Any, data: list[dict[str, Any]]) -> None:
         """Add each role's live branches, which the Team lists under it."""
@@ -1712,7 +1742,11 @@ def create_projects_router(
         await _record_role_event(request, project, user_id, "role.retired", identity.id, None)
         await _tell_owner_retired(project, retired, source)
         announce_projects_changed(project.user_id)
-        return {"object": "project.identity.retired", **_retired_summary(retired)}
+        remaining = [item for item in identities if item.id != identity.id]
+        return {
+            "object": "project.identity.retired",
+            **_retired_summary(retired, project, remaining),
+        }
 
     @router.post("/projects/{project_id}/identities/{identity_id}/restore")
     async def restore_identity(

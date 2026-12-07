@@ -618,6 +618,8 @@ export interface RetiredProjectRole {
   retired_at: number | null;
   retired_by: "lead" | "owner" | null;
   reason: string | null;
+  /** Live roles, the Lead included, whose instructions still name this one. */
+  named_by?: { id: string; name: string }[];
 }
 
 /** The project's retired roles, most recently retired first. */

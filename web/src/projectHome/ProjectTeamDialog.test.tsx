@@ -95,7 +95,12 @@ describe("ProjectTeamDialog", () => {
         retired_at: 1,
         retired_by: "lead",
         reason: "Merged into the Product Designer",
+        named_by: [
+          { id: "role-2", name: "zz Writer" },
+          { id: "orchestrator", name: "Lead" },
+        ],
       },
+      { id: "role-3", name: "zz Old", retired_at: 0, retired_by: "owner", reason: null },
     ];
     render(
       <QueryClientProvider client={new QueryClient()}>
@@ -104,7 +109,11 @@ describe("ProjectTeamDialog", () => {
     );
     const retired = await screen.findByTestId("project-team-retired");
     expect(retired).toHaveTextContent("zz Designer");
-    fireEvent.click(within(retired).getByRole("button", { name: "Restore" }));
+    // Only a role that live instructions still name says where.
+    const [namedBy, ...others] = within(retired).getAllByTestId("project-team-retired-named-by");
+    expect(namedBy).toHaveTextContent("Still named in zz Writer, Lead");
+    expect(others).toHaveLength(0);
+    fireEvent.click(within(retired).getAllByRole("button", { name: "Restore" })[0]);
     await waitFor(() =>
       expect(projectsApi.restoreProjectIdentity).toHaveBeenCalledWith("project", "role-1"),
     );

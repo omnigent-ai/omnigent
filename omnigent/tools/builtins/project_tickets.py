@@ -705,7 +705,9 @@ class SysProjectIdentityRetireTool(_TicketTool):
         "spend stay, and the owner can restore it from the Team dialog. The owner gets an "
         "Inbox notice with your reason. Only the Lead may call it. It refuses the router, "
         "the Reviewer and the Merger, and any role with open assigned tickets or a session "
-        "still working: reassign or wait first."
+        "still working: reassign or wait first. Its result's named_by lists the other roles, "
+        "and the Lead's charter, whose instructions still name the retired role: propose "
+        "updated text for each so no role sends work to it."
     )
     arguments = RetireIdentity
 
@@ -717,7 +719,8 @@ class SysProjectIdentityListTool(_TicketTool):
         "List this project's identities (the Team, excluding the built-in Lead): each one's "
         "name, ID, persona, whether an agent or the owner created it, and its session ID and "
         "state. Read it before creating an identity or staffing a workstream, so you reuse a "
-        "suitable role instead of creating a duplicate."
+        "suitable role instead of creating a duplicate. retired_still_named lists retired "
+        "roles whose names live roles' instructions still mention."
     )
     arguments = ListIdentities
 

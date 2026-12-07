@@ -264,10 +264,18 @@ async def execute_ticket_tool(
                 result = await request("PUT", path, json=body)
             return json.dumps(result, ensure_ascii=False)
         if name == "sys_project_identity_list":
-            roles = await _list_roles(f"/v1/projects/{project_id}/identities", request)
-            return json.dumps(
-                {"data": [_role_summary(role) for role in roles]}, ensure_ascii=False
-            )
+            listed = await request("GET", f"/v1/projects/{project_id}/identities")
+            roles = [entry for entry in listed["data"] if not entry["builtin"]]
+            result: dict[str, Any] = {"data": [_role_summary(role) for role in roles]}
+            still_named = [
+                {"retired": row["name"], "named_by": [named["name"] for named in row["named_by"]]}
+                for row in listed.get("retired") or []
+                if row.get("named_by")
+            ]
+            if still_named:
+                result["retired_still_named"] = still_named
+                result["next_step"] = _STALE_MENTIONS_STEP
+            return json.dumps(result, ensure_ascii=False)
         if name == "sys_project_identity_create":
             return await _create_identity(body, project_id, request)
         if name == "sys_project_identity_update":
@@ -688,6 +696,14 @@ def _deploy_status_here(status: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+_STALE_MENTIONS_STEP = (
+    "These roles' instructions still name a retired role. Read each one's current text "
+    "with sys_project_identity_list, then propose updated text with "
+    "sys_project_identity_propose (an owner-created role or the Lead's charter), or edit "
+    "an agent-created role with sys_project_identity_update."
+)
+
+
 async def _retire_identity(body: dict[str, Any], project_id: str, request: Any) -> str:
     """Retire a role by name or ID; the server enforces who may and when."""
     base = f"/v1/projects/{project_id}/identities"
@@ -697,7 +713,10 @@ async def _retire_identity(body: dict[str, Any], project_id: str, request: Any) 
     retired = await request(
         "POST", f"{base}/{identity['id']}/retire", json={"reason": body["reason"]}
     )
-    return json.dumps({"retired": retired}, ensure_ascii=False)
+    result: dict[str, Any] = {"retired": retired}
+    if retired.get("named_by"):
+        result["next_step"] = _STALE_MENTIONS_STEP
+    return json.dumps(result, ensure_ascii=False)
 
 
 async def _open_identity_session(

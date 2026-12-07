@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from omnigent.entities.project_routing import LEAD_IDENTITY_ID
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -25,10 +28,9 @@ async def test_the_lead_retires_a_role_and_the_owner_restores_it(
     project_id, lead_id = project["id"], project["main_session_id"]
     base = f"/v1/projects/{project_id}/identities"
 
-    async def role(name: str) -> dict:
-        created = await client.post(
-            base, json={"name": name, "instructions": f"You are the {name}."}, headers=owner
-        )
+    async def role(name: str, instructions: str | None = None) -> dict:
+        body = {"name": name, "instructions": instructions or f"You are the {name}."}
+        created = await client.post(base, json=body, headers=owner)
         assert created.status_code == 200, created.text
         return created.json()
 
@@ -37,6 +39,12 @@ async def test_the_lead_retires_a_role_and_the_owner_restores_it(
         await role("Reviewer"),
         await role("Merger"),
         await role("zz Busy"),
+    )
+    # Instructions that still name the designer: any case and spacing, a possessive too.
+    writer = await role("zz Writer", "Send layouts to the ZZ  designer's queue.")
+    await role("zz Planner", "The zz Designers guild reviews plans.")
+    SqlAlchemyProjectStore(db_uri).set_lead_charter(
+        project_id, user_id=ALICE, charter="Route design work to the zz Designer."
     )
     designer_session = _agent_session(db_uri, project_id, designer["id"])
     SqlAlchemyProjectStore(db_uri).set_identity_session(
@@ -88,10 +96,21 @@ async def test_the_lead_retires_a_role_and_the_owner_restores_it(
     # The Lead retires the designer: gone from the team, its session closed, listed as retired.
     status, text = await retire(designer, as_lead)
     assert status == 200, text
+    # The Lead learns which instructions still name the retired role, its own charter included.
+    still_named = [LEAD_IDENTITY_ID, writer["id"]]
+    assert [named["id"] for named in json.loads(text)["named_by"]] == still_named
     listed = (await client.get(base, headers=owner)).json()
     assert designer["id"] not in [entry["id"] for entry in listed["data"]]
     [retired] = [row for row in listed["retired"] if row["id"] == designer["id"]]
     assert (retired["retired_by"], retired["reason"]) == ("lead", reason["reason"])
+    assert [named["id"] for named in retired["named_by"]] == still_named
+    # Once the writer's text is updated, the listing no longer flags it.
+    updated = await client.patch(
+        f"{base}/{writer['id']}", json={"instructions": "Send layouts to Ann."}, headers=owner
+    )
+    assert updated.status_code == 200, updated.text
+    [retired] = (await client.get(base, headers=owner)).json()["retired"]
+    assert [named["id"] for named in retired["named_by"]] == [LEAD_IDENTITY_ID]
     assert SqlAlchemyConversationStore(db_uri).get_conversation(designer_session).archived
 
     # Agents can't restore, and a config write can't drop the retired list.
