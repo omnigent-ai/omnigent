@@ -27,6 +27,10 @@ if TYPE_CHECKING:
 # trickled upload can't hold a slot: 50 MB gets about 200 s.
 MIN_READ_BYTES_PER_S = 256 * 1024
 MIN_READ_DEADLINE_S = 30.0
+# The runner's answers are bounded here too: the tunnel ignores HTTPX timeouts, and a
+# runner that stalls mid-write would otherwise keep the slot and the bytes.
+RUNNER_PROBE_DEADLINE_S = 10.0
+MIN_RUNNER_STAGE_DEADLINE_S = 120.0
 
 # Answered to the page, which words each one; never carries a name or a path.
 REFUSAL_MESSAGES = {
@@ -39,6 +43,7 @@ REFUSAL_MESSAGES = {
     "busy": "Another file is still being added.",
     "not_found": "The terminal isn't running.",
     "runner_unavailable": "The terminal's computer isn't connected.",
+    "runner_timeout": "The terminal's computer didn't answer in time. Try again.",
     "runner_outdated": "Update Omnigent on the terminal's computer to add files to terminals.",
     "agent_request": "Agents can't send files to terminals.",
     "sandbox_unsupported": "Files can't be added to this sandboxed terminal.",
@@ -123,6 +128,11 @@ def declared_length(request: Request, cap: int) -> int:
 def read_deadline_s(length: int) -> float:
     """How long a body of *length* bytes may take to arrive."""
     return max(MIN_READ_DEADLINE_S, length / MIN_READ_BYTES_PER_S)
+
+
+def runner_stage_deadline_s(length: int) -> float:
+    """How long the runner may take to take *length* bytes and answer their path."""
+    return max(MIN_RUNNER_STAGE_DEADLINE_S, length / MIN_READ_BYTES_PER_S)
 
 
 async def read_body(request: Request, length: int) -> bytes:

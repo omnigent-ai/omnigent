@@ -689,3 +689,50 @@ async def test_refuses_a_path_the_runner_answers_badly(
 
     assert resp.status_code == 502
     assert resp.json()["detail"]["code"] == "failed"
+
+
+class _SilentRunner(httpx.AsyncBaseTransport):
+    """A runner that never answers *stalls* requests and, as the tunnel does, ignores timeouts."""
+
+    def __init__(self, stalls: str) -> None:
+        self.stalls = stalls
+        self.waiting = asyncio.Event()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.method == self.stalls:
+            self.waiting.set()
+            await asyncio.Event().wait()
+        return httpx.Response(200, json={"max_bytes": TERMINAL_FILE_MAX_BYTES, "path": "/s/a.png"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stalls", "status", "code"),
+    [("GET", 503, "runner_unavailable"), ("POST", 504, "runner_timeout")],
+    ids=["probe", "stage"],
+)
+async def test_a_runner_that_never_answers_is_refused_in_time_and_frees_the_slot(
+    runner_globals_reset: None,  # noqa: F811
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stalls: str,
+    status: int,
+    code: str,
+) -> None:
+    del runner_globals_reset, data_dir
+    monkeypatch.setattr(terminal_file_upload, "RUNNER_PROBE_DEADLINE_S", 0.2)
+    monkeypatch.setattr(terminal_file_upload, "MIN_RUNNER_STAGE_DEADLINE_S", 0.2)
+    silent = _SilentRunner(stalls)
+    client = httpx.AsyncClient(transport=silent, base_url="http://runner")
+    set_runner_router(_Router(client))  # type: ignore[arg-type]
+    app = _app()
+    try:
+        resp = await asyncio.wait_for(_post(app), timeout=budget(10))
+        assert silent.waiting.is_set()
+        assert resp.status_code == status
+        assert resp.json()["detail"]["code"] == code
+        # The slot is free again: the session's next file is taken, not told to wait.
+        silent.stalls = "nothing"
+        assert (await _post(app)).status_code == 200
+    finally:
+        await client.aclose()
