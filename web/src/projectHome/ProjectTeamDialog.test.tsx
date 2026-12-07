@@ -113,6 +113,18 @@ describe("ProjectTeamDialog", () => {
     const [namedBy, ...others] = within(retired).getAllByTestId("project-team-retired-named-by");
     expect(namedBy).toHaveTextContent("Still named in zz Writer, Lead");
     expect(others).toHaveLength(0);
+    // Saving a role's text refreshes which roles still name a retired one.
+    retiredRoles.rows = [
+      { ...retiredRoles.rows[0], named_by: [{ id: "orchestrator", name: "Lead" }] },
+      retiredRoles.rows[1],
+    ];
+    fireEvent.change(screen.getByTestId("project-team-name"), { target: { value: "zz Editor" } });
+    fireEvent.click(screen.getByTestId("project-team-save"));
+    await waitFor(() =>
+      expect(within(retired).getByTestId("project-team-retired-named-by")).toHaveTextContent(
+        "Still named in Lead",
+      ),
+    );
     fireEvent.click(within(retired).getAllByRole("button", { name: "Restore" })[0]);
     await waitFor(() =>
       expect(projectsApi.restoreProjectIdentity).toHaveBeenCalledWith("project", "role-1"),

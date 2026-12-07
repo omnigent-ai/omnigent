@@ -159,17 +159,18 @@ export function ProjectTeamDialog({
       setDraft(EMPTY_DRAFT);
     },
   });
-  // Only the owner restores retired roles, so only the owner sees them.
+  // Only the owner restores retired roles, so only the owner sees them. Under the identities
+  // key, so any edit to a role's text also refreshes which roles still name a retired one.
   const retired = useQuery({
-    queryKey: ["project-retired-roles", projectId],
+    queryKey: [...projectIdentitiesKey(projectId), "retired"],
     queryFn: () => listRetiredProjectRoles(projectId),
     enabled: project !== undefined && !shared,
+    refetchOnMount: "always",
   });
   const restore = useMutation({
     mutationFn: (identityId: string) => restoreProjectIdentity(projectId, identityId),
     onSuccess: (identity) => {
       void refresh();
-      void client.invalidateQueries({ queryKey: ["project-retired-roles", projectId] });
       setSelected(identity.id);
       setDraft(draftOf(identity));
     },
@@ -311,31 +312,31 @@ export function ProjectTeamDialog({
                   {retired.data?.map((role) => (
                     <div
                       key={role.id}
-                      className="flex items-center gap-2 px-2 py-1 text-sm"
+                      className="px-2 py-1 text-sm"
                       title={role.reason ?? undefined}
                     >
-                      <PersonaAvatar name={role.name} size="xs" />
-                      <div className="flex min-w-0 flex-col">
+                      <div className="flex items-center gap-2">
+                        <PersonaAvatar name={role.name} size="xs" />
                         <span className="truncate text-muted-foreground">{role.name}</span>
-                        {(role.named_by?.length ?? 0) > 0 && (
-                          <span
-                            className="text-xs text-amber-700 dark:text-amber-400"
-                            data-testid="project-team-retired-named-by"
-                          >
-                            Still named in {role.named_by?.map((named) => named.name).join(", ")}
-                          </span>
-                        )}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="ml-auto h-7 px-2"
+                          disabled={restore.isPending}
+                          onClick={() => restore.mutate(role.id)}
+                        >
+                          Restore
+                        </Button>
                       </div>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="ml-auto h-7 px-2"
-                        disabled={restore.isPending}
-                        onClick={() => restore.mutate(role.id)}
-                      >
-                        Restore
-                      </Button>
+                      {(role.named_by?.length ?? 0) > 0 && (
+                        <p
+                          className="pl-6 text-[length:calc(var(--text-sm)-1px)] text-warning"
+                          data-testid="project-team-retired-named-by"
+                        >
+                          Still named in {role.named_by?.map((named) => named.name).join(", ")}
+                        </p>
+                      )}
                     </div>
                   ))}
                   {restore.isError && (
