@@ -855,6 +855,27 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         # Deleted tasks are dropped after paging so each query examines at most limit + 1 rows.
         return [_to_entity(row) for row in page if row.state != deleted], cursor
 
+    def list_retention_targets(
+        self, *, after: tuple[int, str] | None = None, limit: int = 20
+    ) -> builtins.list[tuple[int, str]]:
+        """Seek the scheduled_tasks primary key, reading at most one page of routing ids."""
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        statement = select(SqlScheduledTask.workspace_id, SqlScheduledTask.id)
+        if after is not None:
+            statement = statement.where(
+                keyset_after(
+                    self._engine.dialect.name,
+                    (SqlScheduledTask.workspace_id, SqlScheduledTask.id),
+                    after,
+                )
+            )
+        statement = statement.order_by(SqlScheduledTask.workspace_id, SqlScheduledTask.id).limit(
+            limit
+        )
+        with self._session("list_retention_targets") as session:
+            return [(row.workspace_id, row.id) for row in session.execute(statement)]
+
     def list_active(self) -> builtins.list[ScheduledTask]:
         """List active scheduled tasks ordered by ``created_at ASC, id ASC``."""
         with self._session("list_active_tasks") as session:

@@ -1449,6 +1449,9 @@ async def _continue_session(
     finally:
         _PROMPT_SEND_PROGRESS.reset(progress_token)
     await recorder.finish("succeeded", conversation_id=session_id)
+    from omnigent.server.scheduled import run_release
+
+    run_release.schedule(session_id)
     _logger.info("scheduled fire: task %s continued session %s", task.id, session_id)
 
 

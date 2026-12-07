@@ -319,6 +319,13 @@ class ScheduledTaskStore(ABC):
         """
         ...
 
+    def list_retention_targets(
+        self, *, after: tuple[int, str] | None = None, limit: int = 20
+    ) -> builtins.list[tuple[int, str]]:
+        """Page routing ids across workspaces by primary key, without reading task content."""
+        del after, limit
+        return []
+
     @abstractmethod
     def list_active_all_workspaces(self) -> builtins.list[ScheduledTask]:
         """
