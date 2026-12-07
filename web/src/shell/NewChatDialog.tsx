@@ -1211,13 +1211,26 @@ function agentHasAdvancedSettings(
 ): boolean {
   return (
     agent?.harness != null &&
-    agent.harness in brainHarnessLabels &&
+    Object.hasOwn(brainHarnessLabels, agent.harness) &&
     !nativeAgentHasCapability(agent, "permissionMode") &&
     !nativeAgentHasCapability(agent, "approvalMode") &&
     !nativeAgentHasCapability(agent, "cursorMode") &&
     !nativeAgentHasCapability(agent, "skipPermissions") &&
     !nativeAgentHasCapability(agent, "devinPermission")
   );
+}
+
+function validatedBrainHarness(
+  harness: string | null,
+  hasAdvancedSettings: boolean,
+  labels: Readonly<Record<string, string>>,
+): string | null {
+  return hasAdvancedSettings &&
+    harness !== null &&
+    harness !== AUTO_NATIVE_HARNESS_ID &&
+    Object.hasOwn(labels, harness)
+    ? harness
+    : null;
 }
 
 function NewChatPickerLoading({
@@ -2139,6 +2152,17 @@ export function AgentHarnessPicker({
   );
 }
 
+interface OwnedHarnessPick {
+  agentId: string;
+  harness: string | null;
+}
+
+function readCuratedHarnessPick(agentId: string): OwnedHarnessPick {
+  const remembered = readLastHarness(agentId);
+  // Top-level routing has no row in the curated menu.
+  return { agentId, harness: remembered === AUTO_NATIVE_HARNESS_ID ? null : remembered };
+}
+
 // Drafts survive navigation within this page load, with one slot per source.
 // Successful creation clears only its slot; a page refresh starts clean.
 export interface LandingDraft {
@@ -2175,7 +2199,8 @@ export interface LandingDraft {
   cursorExecMode: string;
   agySkipMode: string;
   devinPermissionMode: string;
-  pickedHarness: string | null;
+  harnessPick: OwnedHarnessPick | null;
+  curatedHarnessPick: OwnedHarnessPick | null;
   pickedModel: string;
   pickedEffort: string;
   costControlMode: CostControlMode;
@@ -2641,7 +2666,8 @@ function NewChatLandingContent({
       : {
           ...landingDraft,
           pickedAgentId: null,
-          pickedHarness: null,
+          harnessPick: null,
+          curatedHarnessPick: null,
           selectedHostId: null,
           sandboxSelected: false,
           sandboxProvider: null,
@@ -3152,10 +3178,16 @@ function NewChatLandingContent({
   // Per-session brain-harness override for bundle agents (polly / debby).
   // null = the agent spec's declared harness (no override sent). On agent
   // switch, seeded from the user's last stored pick for that agent.
-  const [pickedHarness, setPickedHarness] = useState<string | null>(
-    () =>
-      restoredDraft?.pickedHarness ??
-      readLastHarness(restoredDraft?.pickedAgentId ?? readLastAgentId()),
+  const [harnessPick, setHarnessPick] = useState<OwnedHarnessPick | null>(() => {
+    if (landingDraft?.project === projectParam) return landingDraft.harnessPick;
+    return pickedAgentId === null
+      ? null
+      : { agentId: pickedAgentId, harness: readLastHarness(pickedAgentId) };
+  });
+  // Curation can temporarily replace the agent without changing the user's
+  // selection. Keep the fallback's SDK separate so the original can return.
+  const [curatedHarnessPick, setCuratedHarnessPick] = useState<OwnedHarnessPick | null>(
+    () => restoredDraft?.curatedHarnessPick ?? null,
   );
   // Per-session model + reasoning effort for the claude-native model picker.
   // "" = unselected: nothing is checked and `model_override` / `reasoning_effort`
@@ -3287,7 +3319,8 @@ function NewChatLandingContent({
     cursorExecMode,
     agySkipMode,
     devinPermissionMode,
-    pickedHarness,
+    harnessPick,
+    curatedHarnessPick,
     pickedModel,
     pickedEffort,
     costControlMode,
@@ -3435,7 +3468,10 @@ function NewChatLandingContent({
     setSandboxSelected(false);
     setSandboxProfile(null);
     setSelectedHostId(null);
-    setPickedAgentId(projectParam !== "" ? null : readLastAgentId());
+    const agentId = projectParam !== "" ? null : readLastAgentId();
+    setPickedAgentId(agentId);
+    setHarnessPick(agentId === null ? null : { agentId, harness: readLastHarness(agentId) });
+    setCuratedHarnessPick(null);
     agentExplicitlySelectedRef.current = false;
     setWorkspace("");
     setBranchName("");
@@ -3860,7 +3896,26 @@ function NewChatLandingContent({
   } = useHostModelOptions(selectedHostId, "devin-native", canLoadHostModels("devin-native"), {
     poll: selectedNativeHarness === "devin-native",
   });
-  const previewHarness = selectedNativeHarness ?? pickedHarness ?? selectedAgent?.harness ?? null;
+  const selectedAgentHasAdvancedSettings = agentHasAdvancedSettings(
+    selectedAgent,
+    brainHarnessLabelsAll,
+  );
+  const matchingCuratedPick =
+    curatedHarnessPick?.agentId === effectiveAgentId ? curatedHarnessPick : null;
+  const activeHarnessPick = curationRejectedTheRememberedPick ? matchingCuratedPick : harnessPick;
+  const pickedHarness = activeHarnessPick?.harness ?? null;
+  const ownedBrainHarness = activeHarnessPick?.agentId === effectiveAgentId ? pickedHarness : null;
+  // Keep both Smart Routing sentinels on their existing paths. Unlike a
+  // sentinel, a concrete SDK always belongs to the agent it was picked for.
+  const effectivePickedHarness = isAutoHarness(pickedHarness)
+    ? pickedHarness
+    : validatedBrainHarness(
+        ownedBrainHarness,
+        selectedAgentHasAdvancedSettings,
+        brainHarnessLabelsAll,
+      );
+  const previewHarness =
+    selectedNativeHarness ?? effectivePickedHarness ?? selectedAgent?.harness ?? null;
   const previewSandboxProvider =
     sandboxProvider ?? (info !== "loading" ? info.sandbox_provider : null);
   const {
@@ -3911,8 +3966,8 @@ function NewChatLandingContent({
   );
   const sandboxHasModelCatalog = sandboxInferenceConfigured || sandboxDefaultModelsEnabled;
   const sandboxBlockedName =
-    selectedNativeHarness === null && pickedHarness !== null
-      ? (brainHarnessLabelsAll[pickedHarness] ?? pickedHarness)
+    selectedNativeHarness === null && effectivePickedHarness !== null
+      ? (brainHarnessLabelsAll[effectivePickedHarness] ?? effectivePickedHarness)
       : selectedAgent?.display_name;
   const sandboxCatalogError = sandboxSelectedUnsupported
     ? (sandboxModels.data?.error ?? noReachableModelsMessage(sandboxBlockedName))
@@ -4012,10 +4067,7 @@ function NewChatLandingContent({
   // picks native Claude Code or Codex per task. It rides a placeholder wrapper
   // agent for the create call, so the pick lives in pickedHarness alone.
   const smartRoutingHarnessSelected = pickedHarness === AUTO_NATIVE_HARNESS_ID;
-  const selectedAgentHasAdvancedSettings = agentHasAdvancedSettings(
-    selectedAgent,
-    brainHarnessLabelsAll,
-  );
+  const hasTopLevelRoutingPick = harnessPick?.harness === AUTO_NATIVE_HARNESS_ID;
   const brainRoutable = SMART_ROUTING_ARMS.every(
     (harness) =>
       smartRoutingSourceFor({
@@ -4166,7 +4218,7 @@ function NewChatLandingContent({
       return [{ label: "Permission mode", value: devinValue }, ...routingRow];
     }
     if (selectedAgent?.harness != null && selectedAgent.harness in brainHarnessLabelsAll) {
-      const active = pickedHarness ?? selectedAgent.harness;
+      const active = effectivePickedHarness ?? selectedAgent.harness;
       return [{ label: "SDK", value: brainHarnessLabelsAll[active] ?? active }, ...routingRow];
     }
     return routingRow;
@@ -4195,7 +4247,7 @@ function NewChatLandingContent({
     bypassSandbox,
     cursorExecMode,
     agySkipMode,
-    pickedHarness,
+    effectivePickedHarness,
     selectedNativeHarness,
   ]);
   const harnessTriggerDetails = configSummary.filter(
@@ -4450,17 +4502,22 @@ function NewChatLandingContent({
     );
   };
   const handleSetPickedHarness = useCallback(
-    (harness: string | null, agentId?: string) => {
+    (harness: string | null, agentId: string) => {
       setSmartRoutingDropped(null);
       setPickerEdits(null);
-      setPickedHarness(harness);
-      writeLastHarness(agentId ?? effectiveAgentId, harness);
+      const pick = { agentId, harness };
+      if (curationRejectedTheRememberedPick && agentId === effectiveAgentId) {
+        setCuratedHarnessPick(pick);
+      } else {
+        setHarnessPick(pick);
+      }
+      writeLastHarness(agentId, harness);
       _setCostControlMode(isAutoHarness(harness) ? "on" : null);
     },
-    [effectiveAgentId],
+    [curationRejectedTheRememberedPick, effectiveAgentId],
   );
   const activeSdk = selectedAgentHasAdvancedSettings
-    ? (pickedHarness ?? selectedAgent?.harness ?? null)
+    ? (effectivePickedHarness ?? selectedAgent?.harness ?? null)
     : null;
   const sdkEntries = selectedAgentHasAdvancedSettings
     ? Object.entries(brainHarnessLabels).filter(
@@ -4686,8 +4743,21 @@ function NewChatLandingContent({
     [...harnessEntries, ...agentEntries].map((agent) => {
       const native = nativeCodingAgentForAvailableAgent(agent);
       if (!native) {
-        const harness = agent.id === effectiveAgentId ? pickedHarness : readLastHarness(agent.id);
-        return [agent.id, brainHarnessLabelsAll[harness ?? agent.harness ?? ""] ?? "Default"];
+        const harness =
+          agent.id === effectiveAgentId
+            ? effectivePickedHarness
+            : validatedBrainHarness(
+                readLastHarness(agent.id),
+                agentHasAdvancedSettings(agent, brainHarnessLabelsAll),
+                brainHarnessLabelsAll,
+              );
+        const labelKey = harness ?? agent.harness ?? "";
+        return [
+          agent.id,
+          Object.hasOwn(brainHarnessLabelsAll, labelKey)
+            ? brainHarnessLabelsAll[labelKey]
+            : "Default",
+        ];
       }
       const saved = readRememberedHarnessOptions(native.harness);
       if (saved.routing === "on") return [agent.id, SMART_ROUTING_LABEL];
@@ -5184,9 +5254,15 @@ function NewChatLandingContent({
     if (!smartRoutingAvailabilityKnown) return;
     const wasAvailable = routingWasAvailable.current;
     routingWasAvailable.current = smartRoutingHarnessAvailable;
-    if (!smartRoutingHarnessSelected || smartRoutingHarnessAvailable) return;
-    setPickedHarness(null);
-    _setCostControlMode(null);
+    if (!hasTopLevelRoutingPick || smartRoutingHarnessAvailable) return;
+    // If curation already replaced the wrapper, keep the fallback's pick when
+    // the wrapper id is cleared and the curated slot stops being active.
+    const fallbackPick =
+      curationRejectedTheRememberedPick && effectiveAgentId !== null
+        ? (activeHarnessPick ?? readCuratedHarnessPick(effectiveAgentId))
+        : null;
+    setHarnessPick(fallbackPick);
+    _setCostControlMode(isAutoHarness(fallbackPick?.harness) ? "on" : null);
     // The placeholder wrapper was picked only to carry Smart Routing; under
     // curation the configured default decides instead of that leftover.
     if (smartRoutingCuratedAway) setPickedAgentId(null);
@@ -5194,11 +5270,14 @@ function NewChatLandingContent({
       setSmartRoutingDropped(smartRoutingUnavailableCause);
     }
   }, [
-    smartRoutingHarnessSelected,
+    hasTopLevelRoutingPick,
     smartRoutingAvailabilityKnown,
     smartRoutingHarnessAvailable,
     smartRoutingUnavailableCause,
     smartRoutingCuratedAway,
+    curationRejectedTheRememberedPick,
+    effectiveAgentId,
+    activeHarnessPick,
   ]);
   // Routing came back (host switched again, or the missing arm installed) —
   // there is nothing left to explain. An explicit pick clears it too, from the
@@ -5215,19 +5294,26 @@ function NewChatLandingContent({
   useEffect(() => {
     if (info === "loading" || smartRoutingEnabled) return;
     if (pickedHarness !== AUTO_HARNESS_ID) return;
-    setPickedHarness(null);
+    const setActiveHarnessPick = curationRejectedTheRememberedPick
+      ? setCuratedHarnessPick
+      : setHarnessPick;
+    setActiveHarnessPick((current) => (current ? { ...current, harness: null } : current));
     _setCostControlMode(null);
-  }, [info, smartRoutingEnabled, pickedHarness]);
-  // Curation replaced the remembered agent: re-seed brain and cost control
-  // from the agent that runs.
+  }, [info, smartRoutingEnabled, pickedHarness, curationRejectedTheRememberedPick]);
+  // Curation replaced the remembered agent: seed the SDK for the agent that
+  // runs, without replacing the original agent's pick.
   useEffect(() => {
-    if (!curationRejectedTheRememberedPick || effectiveAgentId === null) return;
-    const remembered = readLastHarness(effectiveAgentId);
-    // Top-level Smart Routing has no curated row either, so its sentinel is no
-    // more adopted here than it is restored above.
-    const inherited = remembered === AUTO_NATIVE_HARNESS_ID ? null : remembered;
-    setPickedHarness(inherited);
-    _setCostControlMode(isAutoHarness(inherited) ? "on" : null);
+    if (!curationRejectedTheRememberedPick || effectiveAgentId === null) {
+      // Start a fresh fallback visit if curation replaces the agent again.
+      setCuratedHarnessPick(null);
+      return;
+    }
+    const inherited = readCuratedHarnessPick(effectiveAgentId);
+    setCuratedHarnessPick((current) => {
+      if (current?.agentId === effectiveAgentId) return current;
+      return inherited;
+    });
+    _setCostControlMode(isAutoHarness(inherited.harness) ? "on" : null);
   }, [curationRejectedTheRememberedPick, effectiveAgentId]);
   const workspaceTrimmed = workspace.trim();
   const workspaceValid = isValidWorkspace(workspace);
@@ -5417,19 +5503,25 @@ function NewChatLandingContent({
       setSandboxRepoSelections(writes.sandboxRepos);
     }
     if (writes.hostId !== undefined) setSelectedHostId((cur) => cur ?? writes.hostId!);
-    if (writes.agentId !== undefined) {
-      setPickedAgentId((cur) => cur ?? writes.agentId!);
+    const agentId = writes.agentId;
+    if (agentId !== undefined) {
+      setPickedAgentId((cur) => cur ?? agentId);
       if (pickedAgentId === null) {
         // The last start's own harness pick (e.g. Smart Routing) outranks the
         // app-global one, which another project's start may have changed.
-        setPickedHarness(
-          writes.agentId === projectLaunch?.agentId && projectLaunch.pickedHarness !== undefined
+        const harness =
+          agentId === projectLaunch?.agentId && projectLaunch.pickedHarness !== undefined
             ? projectLaunch.pickedHarness
-            : readLastHarness(writes.agentId),
-        );
+            : readLastHarness(agentId);
+        // Keep a same-agent direct edit as one unit, including a routing
+        // sentinel or an explicit return to the default SDK.
+        setHarnessPick((current) => {
+          if (current?.agentId === agentId) return current;
+          return { agentId, harness };
+        });
         // Config-sourced seed into an empty slot (as opposed to the last-agent
         // fallback): the create omits the field until any other write flips this.
-        agentFromConfigRef.current = writes.agentId === prefillConfig?.agentId;
+        agentFromConfigRef.current = agentId === prefillConfig?.agentId;
       }
     }
     if (writes.workspace !== undefined) {
@@ -5522,7 +5614,7 @@ function NewChatLandingContent({
 
   const skillsHarness = autoRoutingSelected
     ? null
-    : (selectedNativeHarness ?? pickedHarness ?? selectedAgent?.harness ?? null);
+    : (selectedNativeHarness ?? effectivePickedHarness ?? selectedAgent?.harness ?? null);
   // Native prompts stay plain text; SDK skill invocations require the sandbox's catalog.
   const arcletSkills =
     sandboxSelected && effectiveSandboxProvider === "arclet" && isNativeTerminalAgent;
@@ -6103,7 +6195,8 @@ function NewChatLandingContent({
     agentFromConfigRef.current = false;
     setPickedAgentId(placeholder.id);
     writeLastAgentId(placeholder.id);
-    setPickedHarness(AUTO_NATIVE_HARNESS_ID);
+    setHarnessPick({ agentId: placeholder.id, harness: AUTO_NATIVE_HARNESS_ID });
+    setCuratedHarnessPick(null);
     writeLastHarness(placeholder.id, AUTO_NATIVE_HARNESS_ID);
     _setCostControlMode("on");
   };
@@ -6121,15 +6214,28 @@ function NewChatLandingContent({
       // clicking that wrapper's own row is a pick of the wrapper — clear the
       // sentinel so the explicit choice is what survives a reload.
       if (remembered === AUTO_NATIVE_HARNESS_ID) handleSetPickedHarness(null, agent.id);
-      else setPickedHarness(remembered);
+      else setHarnessPick({ agentId: agent.id, harness: remembered });
     }
     // Re-picking the placeholder leaves top-level Smart Routing. A bundle's
     // routed brain stays configured until changed through Agent Harness.
     else if (pickedHarness === AUTO_NATIVE_HARNESS_ID) handleSetPickedHarness(null, agent.id);
+    else if (agent.id !== pickedAgentId) {
+      // Confirming a fallback makes its own SDK the primary pick.
+      if (activeHarnessPick?.agentId === agent.id) {
+        setHarnessPick(activeHarnessPick);
+      } else if (!isAutoHarness(pickedHarness)) {
+        const remembered = readLastHarness(agent.id);
+        setHarnessPick({
+          agentId: agent.id,
+          harness: isAutoHarness(remembered) ? null : remembered,
+        });
+      }
+    }
     // An explicit pick — even of the value the config seeded — is the user's
     // own choice: send it with the create rather than default-filling.
     agentFromConfigRef.current = false;
     setPickedAgentId(agent.id);
+    setCuratedHarnessPick(null);
     writeLastAgentId(agent.id);
     if (pickerEdits?.agentId !== agent.id) {
       setPickerEdits(
@@ -6149,7 +6255,8 @@ function NewChatLandingContent({
     setPickerEdits(null);
     agentFromConfigRef.current = false;
     setPickedAgentId(PENDING_AGENT_ID);
-    setPickedHarness(null);
+    setHarnessPick(null);
+    setCuratedHarnessPick(null);
   };
 
   function selectHost(hostId: string) {
@@ -6698,7 +6805,7 @@ function NewChatLandingContent({
                 // adapter can re-derive the native model/effort/permission identity.
                 harness: smartRoutingHarnessSelected
                   ? null
-                  : (selectedNativeHarness ?? pickedHarness ?? null),
+                  : (selectedNativeHarness ?? effectivePickedHarness),
                 costControlModeOverride: costControlOverride ?? null,
                 boundAgentId: effectiveAgentId,
                 // Name (not just id) so the in-session temp composer can evaluate
@@ -6817,7 +6924,7 @@ function NewChatLandingContent({
           // routing hint is separate from first-input delivery.
           harness_override: smartRoutingHarnessSelected
             ? AUTO_HARNESS_ID
-            : (pickedHarness ?? undefined),
+            : (effectivePickedHarness ?? undefined),
           smart_routing_message:
             smartRoutingHarnessSelected || pinnedNativeRoutes ? initialPrompt : undefined,
         });
@@ -6988,7 +7095,7 @@ function NewChatLandingContent({
             ...(launchedAgentId !== null && launchedAgentId !== PENDING_AGENT_ID
               ? {
                   agentId: launchedAgentId,
-                  pickedHarness,
+                  pickedHarness: effectivePickedHarness,
                   ...(launchedOptions !== null
                     ? {
                         harness: selectedNativeHarness ?? undefined,
