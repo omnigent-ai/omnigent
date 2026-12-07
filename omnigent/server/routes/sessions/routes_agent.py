@@ -569,34 +569,27 @@ def register_agent_routes(
             )
 
         async def store_and_update_bundle() -> Any:
-            try:
-                await to_thread_joined(artifact_store.put, new_loc, bundle_bytes)
-                if agent_store.supports_config_edit:
-                    updated_agent = await to_thread_joined(
-                        agent_store.update,
-                        agent.id,
-                        new_loc,
-                        user_id,
-                        description=spec.description,
-                    )
-                else:
-                    updated_agent = await to_thread_joined(
-                        agent_store.update, agent.id, new_loc, user_id
-                    )
-                if updated_agent is None:
-                    raise OmnigentError(
-                        f"Agent not found: {agent.id!r}",
-                        code=ErrorCode.NOT_FOUND,
-                    )
-            except BaseException:
-                try:
-                    await to_thread_joined(artifact_store.delete, new_loc)
-                except Exception:
-                    _logger.warning(
-                        "Failed to remove agent bundle after an unsuccessful replacement",
-                        exc_info=True,
-                    )
-                raise
+            # An update may fail after committing, or a concurrent request may
+            # publish this content-addressed key. Retain a possible orphan on
+            # failure rather than delete a blob without proof that it is unreferenced.
+            await to_thread_joined(artifact_store.put, new_loc, bundle_bytes)
+            if agent_store.supports_config_edit:
+                updated_agent = await to_thread_joined(
+                    agent_store.update,
+                    agent.id,
+                    new_loc,
+                    user_id,
+                    description=spec.description,
+                )
+            else:
+                updated_agent = await to_thread_joined(
+                    agent_store.update, agent.id, new_loc, user_id
+                )
+            if updated_agent is None:
+                raise OmnigentError(
+                    f"Agent not found: {agent.id!r}",
+                    code=ErrorCode.NOT_FOUND,
+                )
 
             if agent_cache is not None:
                 # Only server agents may expand ${VAR} against the server env;

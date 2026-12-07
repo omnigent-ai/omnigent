@@ -329,7 +329,7 @@ async def test_agent_and_bundle_routes_never_name_project_id(
 
 
 @pytest.mark.asyncio
-async def test_cancelled_bundle_replacement_finishes_consistently_and_failure_rolls_back(
+async def test_cancelled_bundle_replacement_and_ambiguous_failures_keep_bundles_readable(
     agent_app: FastAPI,
     alice: httpx.AsyncClient,
     no_column_db_uri: str,
@@ -337,7 +337,7 @@ async def test_cancelled_bundle_replacement_finishes_consistently_and_failure_ro
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Task cancellation drains replacement; a failed row update removes its new blob."""
+    """Drain cancellation and preserve artifacts when update outcome is uncertain."""
     with workspace_scope(fresh_workspace):
         created = await alice.post(
             "/v1/sessions", data={"metadata": "{}"}, files=_bundle_part("atlas", "v1")
@@ -392,18 +392,15 @@ async def test_cancelled_bundle_replacement_finishes_consistently_and_failure_ro
         assert stored_agent is not None
         assert stored_agent.bundle_location == new_location
 
-        failed_replacement = build_agent_bundle("atlas", description="failed")
+        failed_replacement = build_agent_bundle("atlas", description="failed-before-commit")
         failed_location = bundle_location(agent_id, failed_replacement)
 
-        def write_then_fail(store: LocalArtifactStore, key: str, data: bytes) -> None:
-            original_put(store, key, data)
+        original_update = SqlAlchemyAgentStore.update
 
-        monkeypatch.setattr(LocalArtifactStore, "put", write_then_fail)
-        monkeypatch.setattr(
-            SqlAlchemyAgentStore,
-            "update",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("row update failed")),
-        )
+        def fail_before_commit(store: SqlAlchemyAgentStore, *_args, **_kwargs):
+            raise RuntimeError("row update failed before commit")
+
+        monkeypatch.setattr(SqlAlchemyAgentStore, "update", fail_before_commit)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=agent_app, raise_app_exceptions=False),
             base_url="http://test",
@@ -414,7 +411,9 @@ async def test_cancelled_bundle_replacement_finishes_consistently_and_failure_ro
                 files={"bundle": ("bundle.tar.gz", failed_replacement, "application/gzip")},
             )
         assert failure.status_code == 500, failure.text
-        assert not artifacts.exists(failed_location)
+        # Retaining a possibly orphaned content-addressed artifact is safer
+        # than deleting one that another replacement may have published.
+        assert artifacts.exists(failed_location)
         still_current = await alice.get(f"/v1/sessions/{session_id}/agent")
         still_current_contents = await alice.get(
             f"/v1/sessions/{session_id}/agent/contents"
@@ -424,6 +423,37 @@ async def test_cancelled_bundle_replacement_finishes_consistently_and_failure_ro
         stored_after_failure = SqlAlchemyAgentStore(no_column_db_uri).get(agent_id)
         assert stored_after_failure is not None
         assert stored_after_failure.bundle_location == new_location
+
+        committed_replacement = build_agent_bundle("atlas", description="committed-then-error")
+        committed_location = bundle_location(agent_id, committed_replacement)
+
+        def commit_then_fail(store: SqlAlchemyAgentStore, *args, **kwargs):
+            original_update(store, *args, **kwargs)
+            raise RuntimeError("row update failed after commit")
+
+        monkeypatch.setattr(SqlAlchemyAgentStore, "update", commit_then_fail)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=agent_app, raise_app_exceptions=False),
+            base_url="http://test",
+            headers=alice.headers,
+        ) as ambiguous_client:
+            ambiguous = await ambiguous_client.put(
+                f"/v1/sessions/{session_id}/agent",
+                files={"bundle": ("bundle.tar.gz", committed_replacement, "application/gzip")},
+            )
+        assert ambiguous.status_code == 500, ambiguous.text
+        assert artifacts.exists(committed_location)
+        persisted_agent = await alice.get(f"/v1/sessions/{session_id}/agent")
+        persisted_contents = await alice.get(
+            f"/v1/sessions/{session_id}/agent/contents"
+        )
+        assert persisted_agent.status_code == 200, persisted_agent.text
+        assert persisted_agent.json()["version"] == 3
+        assert persisted_contents.status_code == 200, persisted_contents.text
+        assert persisted_contents.content == committed_replacement
+        stored_after_ambiguous_failure = SqlAlchemyAgentStore(no_column_db_uri).get(agent_id)
+        assert stored_after_ambiguous_failure is not None
+        assert stored_after_ambiguous_failure.bundle_location == committed_location
 
 
 
