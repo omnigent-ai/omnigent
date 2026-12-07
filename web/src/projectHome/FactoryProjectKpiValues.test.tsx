@@ -459,3 +459,26 @@ it("keeps a role's refusal to that role, so the project's KPIs still show", asyn
   expect(await screen.findByRole("region", { name: "Shipped" })).toBeInTheDocument();
   expect(client.getQueryData(factoryKeys.kpiValuesRefusal(PROJECT))).not.toBe("denied");
 });
+
+it("retries a role's read after a transient failure", async () => {
+  let failures = 1;
+  const { client } = setup((url) => {
+    if (!url.searchParams.has("identity_id")) return [200, values()];
+    if (failures > 0) {
+      failures -= 1;
+      return [503, { error: { message: "Try later" } }];
+    }
+    return [200, values([metric({ name: "Role value" })])];
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <FactoryRoleKpiValues projectId={PROJECT} identityId="role-1" />
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Could not load this role's KPI values.",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByRole("region", { name: "Role value" })).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).toBeNull();
+});

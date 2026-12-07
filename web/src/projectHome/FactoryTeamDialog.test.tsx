@@ -2436,6 +2436,15 @@ describe("a role's KPIs in the Team", () => {
             target: 3,
             direction: "at_least",
             by_day: [{ day: 20000, value: 4 }],
+            // The Summary would show this; the compact tile must not.
+            trend: {
+              first_day: 20000,
+              last_day: 20006,
+              value: 4,
+              sample_size: null,
+              status: "met",
+              by_day: [],
+            },
           }),
         ],
         [REVIEWER_ID]: [kpi("Reviews done", 9)],
