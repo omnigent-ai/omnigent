@@ -76,6 +76,21 @@ describe("Otto's notification settings", () => {
     expect(sound).not.toBeChecked();
   });
 
+  it("saves how often Otto suggests", async () => {
+    const user = userEvent.setup();
+    renderWithOtto(<OttoNotificationsGroup />);
+    const frequency = await screen.findByRole("combobox", { name: "How often Otto suggests" });
+    expect(frequency).toHaveTextContent("Normal (3 a day)");
+    await user.click(frequency);
+    await user.click(await screen.findByRole("option", { name: "Keep me posted (8 a day)" }));
+    await waitFor(() =>
+      expect(saveOttoNotificationPrefs).toHaveBeenCalledWith(
+        { suggestions: "more", quietHours: { timezone: deviceTimeZone() } },
+        expect.anything(),
+      ),
+    );
+  });
+
   it("doesn't offer an end hour equal to the start", async () => {
     const user = userEvent.setup();
     renderWithOtto(<OttoNotificationsGroup />);

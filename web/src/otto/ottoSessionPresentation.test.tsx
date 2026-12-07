@@ -1,11 +1,16 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { withoutHiddenItems } from "@/components/chat/SideChatPane";
 import type { AnyBlock } from "@/lib/blocks";
+import { authenticatedFetch } from "@/lib/identity";
 import type { Bubble } from "@/lib/renderItems";
 import type { OttoTranscriptView } from "./ottoChat";
 import { ottoRowExtras } from "./ottoSessionPresentation";
+import { renderWithOtto } from "./testUtils";
+
+vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 
 const block = (itemId: string | null) => ({ type: "text", ctx: { itemId } }) as unknown as AnyBlock;
 const row = (stableId: string, itemIds: string[]) =>
@@ -43,6 +48,7 @@ describe("Otto in the normal session chat", () => {
                 },
               },
             ],
+            suggestions: [],
           },
         ],
       ]),
@@ -61,5 +67,58 @@ describe("Otto in the normal session chat", () => {
     expect(screen.getByTestId("otto-card")).toHaveTextContent("Turn on Factory");
     screen.getByTestId("otto-receipt").click();
     expect(onOpenThread).toHaveBeenCalledWith("web-app Lead");
+  });
+
+  it("puts a told message's suggestion controls under its row, and Do it sends to Otto", async () => {
+    const posted: { url: string; body: unknown }[] = [];
+    vi.mocked(authenticatedFetch).mockImplementation(async (url, init) => {
+      if (init?.method === "POST")
+        posted.push({ url: String(url), body: JSON.parse(String(init.body)) });
+      const body = String(url) === "/v1/assistant/rules" ? { rules: [], suggestions: {} } : {};
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const view: OttoTranscriptView = {
+      hiddenItemIds: new Set(),
+      extrasByItemId: new Map([
+        [
+          "told",
+          {
+            receipts: [],
+            cards: [],
+            suggestions: [
+              {
+                id: "automation_failing:t1",
+                text: "Look at the red nightly sync.",
+                why: "It failed its last 2 runs.",
+                sources: [],
+                trigger: { kind: "automation_failing", subject: "t1" },
+              },
+            ],
+          },
+        ],
+      ]),
+    };
+
+    const extras = ottoRowExtras(
+      [row("row-1", ["person"]), row("row-2", ["told"])],
+      view,
+      undefined,
+      "otto-1",
+    );
+
+    expect([...extras.keys()]).toEqual(["row-2"]);
+    renderWithOtto(<>{extras.get("row-2")}</>);
+    const suggestion = screen.getByTestId("otto-suggestion");
+    expect(suggestion).toHaveTextContent("Look at the red nightly sync.");
+    for (const name of ["Snooze", "Dismiss", "Less like this"]) {
+      expect(
+        within(suggestion).getByRole("button", { name: new RegExp(name) }),
+      ).toBeInTheDocument();
+    }
+    await userEvent.setup().click(within(suggestion).getByRole("button", { name: "Do it" }));
+    expect(posted.some((request) => request.url.includes("/v1/sessions/otto-1/"))).toBe(true);
   });
 });

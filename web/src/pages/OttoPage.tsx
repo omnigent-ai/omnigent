@@ -128,6 +128,7 @@ export function OttoPage() {
     items: items.data ?? EMPTY_ITEMS,
     greeting,
     onOpenThread: openActivity,
+    sessionId,
   });
 
   if (status.isPending || (opened.isPending && status.data?.state === "not_started")) {

@@ -24,8 +24,12 @@ from omnigent.server.assistant_messages import (
     CARD_TITLE_MAX_CHARS,
     REF_LABEL_MAX_CHARS,
     REQUESTED_BY_MAX_CHARS,
+    SUGGESTION_SOURCES_MAX,
+    SUGGESTION_TEXT_MAX_CHARS,
+    SUGGESTION_WHY_MAX_CHARS,
     TELL_DIRECTIONS,
     TELL_REFS_MAX,
+    TELL_SUGGESTIONS_MAX,
     TELL_TEXT_MAX_CHARS,
 )
 from omnigent.server.assistant_settings import (
@@ -33,6 +37,7 @@ from omnigent.server.assistant_settings import (
     FLAG_KINDS,
     FLAG_OUTCOMES,
     FLAG_REASON_MAX_CHARS,
+    TRIGGER_KINDS,
 )
 from omnigent.server.assistant_write_limits import (
     LABEL_KEY_MAX_CHARS,
@@ -229,7 +234,9 @@ class TellPersonTool(_AssistantWorkspaceTool):
     tool_description = (
         "Tell the person something in their Otto chat. This is the only way a background turn "
         "speaks: anything you don't pass here stays in Activity. Pass refs for the threads, "
-        "tickets or mail the message is about. A message from you is never an approval."
+        "tickets or mail the message is about. Put each suggestion in suggestions, with the "
+        "trigger its brief or nudge row named, so the person can act on it, snooze it, "
+        "dismiss it or ask for less like it. A message from you is never an approval."
     )
     parameters = _object(
         {
@@ -258,6 +265,55 @@ class TellPersonTool(_AssistantWorkspaceTool):
                         },
                     },
                     required=("direction", "label"),
+                ),
+            },
+            "suggestions": {
+                "type": "array",
+                "maxItems": TELL_SUGGESTIONS_MAX,
+                "items": _object(
+                    {
+                        "text": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": SUGGESTION_TEXT_MAX_CHARS,
+                            "description": "What you suggest, in one or two sentences.",
+                        },
+                        "why": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": SUGGESTION_WHY_MAX_CHARS,
+                            "description": "Why they're seeing it: the pattern and its source.",
+                        },
+                        "sources": {
+                            "type": "array",
+                            "maxItems": SUGGESTION_SOURCES_MAX,
+                            "items": _object(
+                                {
+                                    "label": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": REF_LABEL_MAX_CHARS,
+                                    },
+                                    "href": {
+                                        "type": "string",
+                                        "description": "A path inside Omnigent, e.g. /otto.",
+                                    },
+                                },
+                                required=("label", "href"),
+                            ),
+                        },
+                        "trigger": _object(
+                            {
+                                "kind": {"type": "string", "enum": list(TRIGGER_KINDS)},
+                                "subject": {
+                                    "type": "string",
+                                    "description": "The subject the row's trigger named.",
+                                },
+                            },
+                            required=("kind",),
+                        ),
+                    },
+                    required=("text", "trigger"),
                 ),
             },
         },

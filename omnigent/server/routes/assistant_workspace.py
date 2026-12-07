@@ -1,6 +1,7 @@
 """Otto's workspace routes: projects, Needs you, flags, snoozes and notifications.
 
-Person routes (``/v1/assistant/notifications``, ``/v1/assistant/needs-you/{id}/snooze``) refuse
+Person routes (``/v1/assistant/notifications``, ``/v1/assistant/needs-you/{id}/snooze``,
+``/v1/assistant/rules`` and ``/v1/assistant/suggestions/{id}/snooze|dismiss``) refuse
 agent calls. Agent routes live under ``/v1/assistant/agent/`` and serve the tools Otto calls. Each
 checks that the caller is the owner's Otto session and reads only what the owner can read.
 """
@@ -39,15 +40,26 @@ from omnigent.server.assistant_project_reads import (
     project_view,
     resolve_project,
 )
+from omnigent.server.assistant_rules import (
+    add_rule,
+    delete_rule,
+    edit_rule,
+    rules_view,
+    set_suggestion_state,
+)
 from omnigent.server.assistant_settings import (
     NOTIFICATIONS_KEY,
     flag_id,
     flags_of,
     merge_notifications,
     notifications_settings,
+    parse_suggestion_id,
     validate_flag_body,
     validate_item_id,
     validate_notifications,
+    validate_rule_body,
+    validate_rule_edit,
+    validate_rule_id,
     validate_snooze,
     validate_unflag,
 )
@@ -151,6 +163,65 @@ def create_assistant_workspace_router(
             props={"kind": item_kind(item), "choice": choice},
         )
         return snoozed
+
+    @router.post("/assistant/suggestions/{suggestion:path}/snooze")
+    async def snooze_suggestion(
+        request: Request, suggestion: str, body: Annotated[Any, Body()]
+    ) -> dict[str, Any]:
+        _, owner = person_owner(request, auth_provider)
+        parse_suggestion_id(suggestion)
+        now = now_epoch()
+        until, _choice = validate_snooze(body, now=now)
+        return await asyncio.to_thread(
+            set_suggestion_state,
+            profiles,
+            owner,
+            suggestion,
+            state="snoozed",
+            until=until,
+            now=now,
+        )
+
+    @router.post("/assistant/suggestions/{suggestion:path}/dismiss")
+    async def dismiss_suggestion(request: Request, suggestion: str) -> dict[str, Any]:
+        _, owner = person_owner(request, auth_provider)
+        parse_suggestion_id(suggestion)
+        return await asyncio.to_thread(
+            set_suggestion_state,
+            profiles,
+            owner,
+            suggestion,
+            state="dismissed",
+            until=None,
+            now=now_epoch(),
+        )
+
+    @router.get("/assistant/rules")
+    async def read_rules(request: Request) -> dict[str, Any]:
+        _, owner = person_owner(request, auth_provider)
+        settings = await asyncio.to_thread(profiles.get_settings, owner)
+        return rules_view(settings, now_epoch())
+
+    @router.post("/assistant/rules")
+    async def create_rule(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
+        _, owner = person_owner(request, auth_provider)
+        fields = validate_rule_body(body)
+        return await asyncio.to_thread(add_rule, profiles, owner, fields, now=now_epoch())
+
+    @router.patch("/assistant/rules/{rule_id}")
+    async def change_rule(
+        request: Request, rule_id: str, body: Annotated[Any, Body()]
+    ) -> dict[str, Any]:
+        _, owner = person_owner(request, auth_provider)
+        rule = validate_rule_id(rule_id)
+        text = validate_rule_edit(body)
+        return await asyncio.to_thread(edit_rule, profiles, owner, rule, text, now=now_epoch())
+
+    @router.delete("/assistant/rules/{rule_id}")
+    async def forget_rule(request: Request, rule_id: str) -> dict[str, Any]:
+        _, owner = person_owner(request, auth_provider)
+        await asyncio.to_thread(delete_rule, profiles, owner, validate_rule_id(rule_id))
+        return {"deleted": True}
 
     @router.get("/assistant/agent/overview")
     async def agent_overview(request: Request) -> dict[str, Any]:

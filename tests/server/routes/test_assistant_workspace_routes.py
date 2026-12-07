@@ -859,3 +859,82 @@ async def test_otto_routes_answer_404_while_its_feature_flag_is_off(
     response = await workspace.client.get(SETTINGS_PATH, headers=_as(ALICE))
 
     assert response.status_code == 404
+
+
+# Suggestion rules and suggestion states
+
+
+RULES_PATH = "/v1/assistant/rules"
+
+
+async def test_a_person_saves_edits_and_deletes_a_rule(workspace: Workspace) -> None:
+    created = await workspace.client.post(
+        RULES_PATH,
+        json={
+            "text": "Less like this: archive idle sessions",
+            "trigger_kind": "sessions_idle",
+            "from_suggestion": "sessions_idle:~ab12",
+        },
+        headers=_as(ALICE),
+    )
+    assert created.status_code == 200, created.text
+    rule = created.json()
+    assert (rule["trigger_kind"], rule["project_id"]) == ("sessions_idle", None)
+
+    edited = await workspace.client.patch(
+        f"{RULES_PATH}/{rule['id']}", json={"text": "Never offer to archive"}, headers=_as(ALICE)
+    )
+    assert edited.status_code == 200, edited.text
+    listed = (await workspace.client.get(RULES_PATH, headers=_as(ALICE))).json()
+    assert [entry["text"] for entry in listed["rules"]] == ["Never offer to archive"]
+    # Bob's rules are his own.
+    assert (await workspace.client.get(RULES_PATH, headers=_as(BOB))).json()["rules"] == []
+
+    deleted = await workspace.client.delete(f"{RULES_PATH}/{rule['id']}", headers=_as(ALICE))
+    assert deleted.json() == {"deleted": True}
+    assert (await workspace.client.get(RULES_PATH, headers=_as(ALICE))).json()["rules"] == []
+
+
+async def test_a_person_snoozes_and_dismisses_suggestions(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clock(monkeypatch, NOW)
+    snoozed = await workspace.client.post(
+        "/v1/assistant/suggestions/ask_waiting:T-12/snooze",
+        json={"until": NOW + 3600, "choice": "hour"},
+        headers=_as(ALICE),
+    )
+    dismissed = await workspace.client.post(
+        "/v1/assistant/suggestions/sessions_idle:~ab12/dismiss", json={}, headers=_as(ALICE)
+    )
+
+    assert snoozed.json() == {"id": "ask_waiting:T-12", "state": "snoozed", "until": NOW + 3600}
+    assert dismissed.json()["state"] == "dismissed"
+    states = (await workspace.client.get(RULES_PATH, headers=_as(ALICE))).json()["suggestions"]
+    assert states == {
+        "ask_waiting:T-12": {"state": "snoozed", "until": NOW + 3600},
+        "sessions_idle:~ab12": {"state": "dismissed", "until": None},
+    }
+    unknown = await workspace.client.post(
+        "/v1/assistant/suggestions/everything:1/dismiss", json={}, headers=_as(ALICE)
+    )
+    assert unknown.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("post", RULES_PATH, {"text": "Less of everything"}),
+        ("get", RULES_PATH, None),
+        ("post", "/v1/assistant/suggestions/ask_waiting:T-12/dismiss", {}),
+    ],
+)
+async def test_otto_cannot_write_or_read_the_persons_rules(
+    workspace: Workspace, method: str, path: str, body: Any
+) -> None:
+    kwargs = {"json": body} if body is not None else {}
+    response = await getattr(workspace.client, method)(
+        path, headers=_as(ALICE, workspace.otto), **kwargs
+    )
+
+    assert response.status_code == 403, response.text

@@ -6,6 +6,9 @@ import type { NeedsYouItem } from "./ottoApi";
 
 export type DesktopAlerts = "needs_you" | "all" | "off";
 
+/** How many suggestions Otto attaches to its messages: quiet is 1 a day, normal 3, more 8. */
+export type SuggestionFrequency = "quiet" | "normal" | "more";
+
 export interface QuietHours {
   enabled: boolean;
   /** Working hours on weekdays, as whole hours 0–23; outside them, and on weekends, is quiet. */
@@ -41,6 +44,7 @@ export interface OttoNotificationPrefs {
   sound: boolean;
   desktop: DesktopAlerts;
   quietHours: QuietHours;
+  suggestions: SuggestionFrequency;
 }
 
 export const DEFAULT_OTTO_NOTIFICATION_PREFS: OttoNotificationPrefs = {
@@ -48,6 +52,7 @@ export const DEFAULT_OTTO_NOTIFICATION_PREFS: OttoNotificationPrefs = {
   sound: false,
   desktop: "needs_you",
   quietHours: { enabled: true, startHour: 9, endHour: 18, timezone: null },
+  suggestions: "normal",
 };
 
 /** `GET /v1/assistant/notifications`; `PATCH` takes any subset (proposed). */
@@ -61,9 +66,11 @@ export interface OttoNotificationPrefsWire {
     end_hour: number;
     timezone: string | null;
   };
+  suggestions: SuggestionFrequency;
 }
 
 const DESKTOP_CHOICES: readonly DesktopAlerts[] = ["needs_you", "all", "off"];
+const SUGGESTION_CHOICES: readonly SuggestionFrequency[] = ["quiet", "normal", "more"];
 
 function hourOr(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 23
@@ -82,6 +89,10 @@ export function notificationPrefsFromWire(
     sound: typeof wire?.sound === "boolean" ? wire.sound : fallback.sound,
     desktop:
       wire?.desktop && DESKTOP_CHOICES.includes(wire.desktop) ? wire.desktop : fallback.desktop,
+    suggestions:
+      wire?.suggestions && SUGGESTION_CHOICES.includes(wire.suggestions)
+        ? wire.suggestions
+        : fallback.suggestions,
     quietHours: {
       enabled: typeof quiet?.enabled === "boolean" ? quiet.enabled : fallback.quietHours.enabled,
       startHour: hourOr(quiet?.start_hour, fallback.quietHours.startHour),
@@ -97,6 +108,7 @@ export interface OttoNotificationPrefsPatch {
   sound?: boolean;
   desktop?: DesktopAlerts;
   quietHours?: Partial<QuietHours>;
+  suggestions?: SuggestionFrequency;
 }
 
 export function applyNotificationPrefsPatch(
@@ -108,6 +120,7 @@ export function applyNotificationPrefsPatch(
     sound: patch.sound ?? prefs.sound,
     desktop: patch.desktop ?? prefs.desktop,
     quietHours: { ...prefs.quietHours, ...patch.quietHours },
+    suggestions: patch.suggestions ?? prefs.suggestions,
   };
 }
 
@@ -122,6 +135,7 @@ export function notificationPrefsPatchToWire(patch: OttoNotificationPrefsPatch):
     ...(patch.toasts !== undefined && { toasts: patch.toasts }),
     ...(patch.sound !== undefined && { sound: patch.sound }),
     ...(patch.desktop !== undefined && { desktop: patch.desktop }),
+    ...(patch.suggestions !== undefined && { suggestions: patch.suggestions }),
     ...(quiet && {
       quiet_hours: {
         ...(quiet.enabled !== undefined && { enabled: quiet.enabled }),

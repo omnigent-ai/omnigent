@@ -1,16 +1,28 @@
 // React Query hooks over Otto's client (`ottoApi`), kept in their own module so tests
 // can stub the client's functions.
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useEffect } from "react";
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { type ActivityFilter, listOttoActivity } from "./activityApi";
 import {
+  type NewOttoRule,
+  type OttoRules,
   type OttoStatus,
   type SnoozeChoice,
   answerOttoPrompt,
+  createOttoRule,
+  deleteOttoRule,
+  dismissSuggestion,
   getOttoStatus,
+  getOttoRules,
   listNeedsYou,
   getOttoNotificationPrefs,
   listOttoItems,
@@ -21,7 +33,9 @@ import {
   runOttoPersonAction,
   sendToOtto,
   snoozeNeedsYou,
+  snoozeSuggestion,
   snoozeUntil,
+  updateOttoRule,
 } from "./ottoApi";
 import type { OttoPersonAction } from "./ottoChat";
 import { type OttoNotificationPrefs, applyNotificationPrefsPatch } from "./ottoNotifications";
@@ -35,6 +49,7 @@ export const OTTO_QUERY_KEYS = {
   prompts: (sessionId: string) => ["otto", "prompts", sessionId] as const,
   activity: (filter: ActivityFilter) => ["otto", "activity", filter] as const,
   notificationPrefs: ["otto", "notification-prefs"] as const,
+  rules: ["otto", "rules"] as const,
 };
 
 /** Otto is off unless the server advertises the `assistant` feature. */
@@ -238,5 +253,84 @@ export function useRunOttoPersonAction() {
         queryClient.invalidateQueries({ queryKey: ["factory", action.project.id] }),
       ]);
     },
+  });
+}
+
+/** The person's rules and suggestion states, read once; writes update them in place. */
+export function useOttoRules() {
+  const enabled = useOttoEnabled();
+  return useQuery({
+    queryKey: OTTO_QUERY_KEYS.rules,
+    queryFn: getOttoRules,
+    enabled,
+  });
+}
+
+/** Changes the loaded rules in place, so a write doesn't reread them. */
+function updateLoadedRules(queryClient: QueryClient, update: (rules: OttoRules) => OttoRules) {
+  queryClient.setQueryData<OttoRules>(OTTO_QUERY_KEYS.rules, (current) =>
+    current === undefined ? current : update(current),
+  );
+}
+
+export function useSnoozeSuggestion() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ suggestionId, choice }: { suggestionId: string; choice: SnoozeChoice }) =>
+      snoozeSuggestion(suggestionId, snoozeUntil(choice), choice),
+    onSuccess: (state, { suggestionId }) =>
+      updateLoadedRules(queryClient, (rules) => ({
+        ...rules,
+        suggestions: { ...rules.suggestions, [suggestionId]: state },
+      })),
+  });
+}
+
+export function useDismissSuggestion() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (suggestionId: string) => dismissSuggestion(suggestionId),
+    onSuccess: (state, suggestionId) =>
+      updateLoadedRules(queryClient, (rules) => ({
+        ...rules,
+        suggestions: { ...rules.suggestions, [suggestionId]: state },
+      })),
+  });
+}
+
+export function useCreateOttoRule() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (rule: NewOttoRule) => createOttoRule(rule),
+    onSuccess: (saved) =>
+      updateLoadedRules(queryClient, (rules) => ({
+        ...rules,
+        rules: [...rules.rules, saved],
+      })),
+  });
+}
+
+export function useUpdateOttoRule() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ ruleId, text }: { ruleId: string; text: string }) =>
+      updateOttoRule(ruleId, text),
+    onSuccess: (saved) =>
+      updateLoadedRules(queryClient, (rules) => ({
+        ...rules,
+        rules: rules.rules.map((rule) => (rule.id === saved.id ? saved : rule)),
+      })),
+  });
+}
+
+export function useDeleteOttoRule() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (ruleId: string) => deleteOttoRule(ruleId),
+    onSuccess: (_deleted, ruleId) =>
+      updateLoadedRules(queryClient, (rules) => ({
+        ...rules,
+        rules: rules.rules.filter((rule) => rule.id !== ruleId),
+      })),
   });
 }

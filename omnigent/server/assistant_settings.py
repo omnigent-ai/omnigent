@@ -312,3 +312,119 @@ def snoozes_of(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         for item_id, entry in stored.items()
         if isinstance(entry, dict) and isinstance(entry.get("until"), int)
     }
+
+
+# ── Suggestion rules and suggestion states ────────────
+
+RULES_KEY = "rules"
+SUGGESTION_STATES_KEY = "suggestion_states"
+#: What a suggestion can be about, as the trigger that raised it.
+TRIGGER_KINDS = (
+    "brief",
+    "ask_waiting",
+    "session_waiting",
+    "automation_failing",
+    "ticket_stalled",
+    "sessions_idle",
+)
+MAX_RULES = 20
+RULE_TEXT_MAX_CHARS = 200
+#: Snoozed and dismissed suggestions kept; the oldest go first.
+MAX_SUGGESTION_STATES = 40
+SUGGESTION_ID_MAX_CHARS = 160
+_SUBJECT = re.compile(r"[\w.#@~-][\w.#@:~-]{0,127}")
+_RULE_ID = re.compile(r"r_[0-9a-f]{12}")
+_RULE_FIELDS = frozenset({"text", "trigger_kind", "project_id", "from_suggestion"})
+
+
+def suggestion_id(kind: str, subject: str | None, token: str) -> str:
+    """A suggestion's id: its trigger, so snoozing or dismissing it needs no lookup.
+
+    A suggestion with no subject gets ``kind:~token``, which never matches a trigger.
+    """
+    return f"{kind}:{subject}" if subject else f"{kind}:~{token}"
+
+
+def parse_suggestion_id(value: object) -> tuple[str, str | None]:
+    """``(kind, subject)`` of a suggestion id; ``subject`` is ``None`` for a subject-less one."""
+    if not isinstance(value, str) or len(value) > SUGGESTION_ID_MAX_CHARS:
+        raise _invalid("Unknown suggestion")
+    kind, _, subject = value.partition(":")
+    if kind not in TRIGGER_KINDS or not _SUBJECT.fullmatch(subject):
+        raise _invalid("Unknown suggestion")
+    return kind, None if subject.startswith("~") else subject
+
+
+def valid_subject(value: object) -> bool:
+    """Whether *value* can be a trigger's subject: a short id, not starting with ``~``."""
+    return isinstance(value, str) and not value.startswith("~") and bool(_SUBJECT.fullmatch(value))
+
+
+def _rule_text(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise _invalid("text must be a non-empty string")
+    text = " ".join(value.split())
+    if len(text) > RULE_TEXT_MAX_CHARS or _UNSAFE_TEXT.search(text):
+        raise _invalid(f"text must be one line of at most {RULE_TEXT_MAX_CHARS} characters")
+    return text
+
+
+def validate_rule_body(body: object) -> dict[str, str | None]:
+    """The fields of a new rule: the person's words, and what it applies to if anything."""
+    fields = require_object(body, "Rule")
+    reject_unknown_fields(fields, _RULE_FIELDS, "Rule")
+    trigger_kind = fields.get("trigger_kind")
+    if trigger_kind is not None and trigger_kind not in TRIGGER_KINDS:
+        raise _invalid(f"trigger_kind must be one of {', '.join(TRIGGER_KINDS)}")
+    project_id = fields.get("project_id")
+    if project_id is not None:
+        project_id = _ref_id(project_id, "project_id")
+    from_suggestion = fields.get("from_suggestion")
+    if from_suggestion is not None:
+        parse_suggestion_id(from_suggestion)
+    return {
+        "text": _rule_text(fields.get("text")),
+        "trigger_kind": trigger_kind,
+        "project_id": project_id,
+        "from_suggestion": from_suggestion,
+    }
+
+
+def validate_rule_edit(body: object) -> str:
+    """The new text of a rule edit; only the person's words change."""
+    fields = require_object(body, "Rule")
+    reject_unknown_fields(fields, frozenset({"text"}), "Rule")
+    return _rule_text(fields.get("text"))
+
+
+def validate_rule_id(value: object) -> str:
+    if not isinstance(value, str) or not _RULE_ID.fullmatch(value):
+        raise OmnigentError("Rule not found", code=ErrorCode.NOT_FOUND)
+    return value
+
+
+def rules_of(settings: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The person's rules, oldest first."""
+    stored = settings.get(RULES_KEY)
+    if not isinstance(stored, list):
+        return []
+    return [
+        rule for rule in stored if isinstance(rule, dict) and isinstance(rule.get("text"), str)
+    ]
+
+
+def suggestion_states_of(settings: Mapping[str, Any], now: int) -> dict[str, dict[str, Any]]:
+    """Dismissed suggestions, and snoozed ones whose snooze hasn't ended, by suggestion id."""
+    stored = settings.get(SUGGESTION_STATES_KEY)
+    if not isinstance(stored, dict):
+        return {}
+    states: dict[str, dict[str, Any]] = {}
+    for key, entry in stored.items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("state") == "dismissed":
+            states[key] = {"state": "dismissed", "until": None, "at": entry.get("at")}
+        elif entry.get("state") == "snoozed" and isinstance(entry.get("until"), int):
+            if entry["until"] > now:
+                states[key] = {"state": "snoozed", "until": entry["until"], "at": entry.get("at")}
+    return states

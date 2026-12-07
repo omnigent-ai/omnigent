@@ -314,6 +314,11 @@ describe("preferences", () => {
       applyNotificationPrefsPatch(DEFAULT_OTTO_NOTIFICATION_PREFS, { quietHours: { startHour: 8 } })
         .quietHours,
     ).toEqual({ ...DEFAULT_OTTO_NOTIFICATION_PREFS.quietHours, startHour: 8 });
+    expect(notificationPrefsPatchToWire({ suggestions: "more" })).toEqual({ suggestions: "more" });
+    expect(
+      applyNotificationPrefsPatch(DEFAULT_OTTO_NOTIFICATION_PREFS, { suggestions: "quiet" })
+        .suggestions,
+    ).toBe("quiet");
   });
 
   it("fall back to the defaults field by field", () => {
@@ -322,12 +327,14 @@ describe("preferences", () => {
       notificationPrefsFromWire({
         toasts: false,
         desktop: "loud" as never,
+        suggestions: "often" as never,
         quiet_hours: { enabled: false, start_hour: 25, end_hour: 17, timezone: "Mars/Olympus" },
       }),
     ).toEqual({
       toasts: false,
       sound: false,
       desktop: "needs_you",
+      suggestions: "normal",
       quietHours: { enabled: false, startHour: 9, endHour: 17, timezone: null },
     });
     expect(
@@ -335,6 +342,7 @@ describe("preferences", () => {
         quiet_hours: { enabled: true, start_hour: 8, end_hour: 16, timezone: "Europe/London" },
       }).quietHours.timezone,
     ).toBe("Europe/London");
+    expect(notificationPrefsFromWire({ suggestions: "more" }).suggestions).toBe("more");
   });
 
   it("send desktop alerts for Needs you by default, and Otto's messages only when chosen", () => {

@@ -197,6 +197,17 @@ export const OTTO_DESKTOP_ENTRY = settingsEntry({
   choices: ["Needs you only", "Needs you and Otto's messages", "Off"],
 });
 
+export const OTTO_SUGGESTIONS_ENTRY = settingsEntry({
+  id: "otto-suggestions",
+  section: "general",
+  available: (availability) => availability.assistant,
+  label: "How often Otto suggests",
+  description: "How many suggestions Otto attaches to its messages in a day.",
+  keywords: ["otto", "assistant", "suggestions", "nudges", "how often", "frequency"],
+  // As the select names them.
+  choices: ["Quiet (1 a day)", "Normal (3 a day)", "Keep me posted (8 a day)"],
+});
+
 export const OTTO_QUIET_HOURS_ENTRY = settingsEntry({
   id: "otto-quiet-hours",
   section: "general",
@@ -313,6 +324,7 @@ export const GENERAL_SETTINGS = [
   OTTO_TOASTS_ENTRY,
   OTTO_SOUND_ENTRY,
   OTTO_DESKTOP_ENTRY,
+  OTTO_SUGGESTIONS_ENTRY,
   OTTO_QUIET_HOURS_ENTRY,
 
   GLOBAL_SHORTCUT_ENTRY,

@@ -72,6 +72,19 @@ const checked = (action: unknown) => ({
   do: action,
 });
 
+/** A `suggestion` block as the server writes it after a told message's receipts. */
+function suggestionBlock(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    type: "suggestion",
+    id: "brief:d1",
+    text: "Look at the red web-app build.",
+    why: "It has failed on each of the last three runs.",
+    sources: [{ label: "web-app", href: "/projects/web-app" }],
+    trigger: { kind: "automation_failing", subject: "web-app" },
+    ...overrides,
+  };
+}
+
 /** A `tell_person` call and the message the server writes for it. */
 function told(text: string, refs: unknown[] = []): ConversationItem[] {
   const written = message("assistant", text);
@@ -120,6 +133,7 @@ describe("Otto's chat", () => {
         receipts: [
           { id: expect.any(String), direction: "from", label: "web-app Lead", atMs: 2_000_000 },
         ],
+        suggestions: [],
         atMs: expect.any(Number),
         background: true,
       },
@@ -332,6 +346,65 @@ describe("Otto's chat", () => {
     });
   });
 
+  it("attaches a told message's suggestions, with their why, sources and trigger", () => {
+    const [entry] = toOttoChatEntries([
+      doorbell(),
+      ...told("The web-app build is red.", [suggestionBlock({ why: null })]),
+    ]);
+    expect(entry).toMatchObject({
+      kind: "otto",
+      suggestions: [
+        {
+          id: "brief:d1",
+          text: "Look at the red web-app build.",
+          why: null,
+          sources: [{ label: "web-app", href: "/projects/web-app" }],
+          trigger: { kind: "automation_failing", subject: "web-app" },
+        },
+      ],
+    });
+  });
+
+  it("drops malformed suggestions and links that leave the app, and keeps three", () => {
+    const [entry] = toOttoChatEntries([
+      doorbell(),
+      ...told("Three things.", [
+        suggestionBlock({ id: "bad-kind", trigger: { kind: "gossip", subject: null } }),
+        suggestionBlock({ id: "no-text", text: "   " }),
+        suggestionBlock({
+          id: "s1",
+          sources: [
+            { label: "Elsewhere", href: "https://example.com/" },
+            { label: "Protocol-relative", href: "//example.com/" },
+            { label: "Ticket", href: "/tickets/T-1" },
+            { label: "", href: "/tickets/T-2" },
+          ],
+        }),
+        suggestionBlock({ id: "s2" }),
+        suggestionBlock({ id: "s3" }),
+        suggestionBlock({ id: "s4" }),
+      ]),
+    ]);
+    expect(entry).toMatchObject({
+      kind: "otto",
+      text: "Three things.",
+      suggestions: [
+        { id: "s1", sources: [{ label: "Ticket", href: "/tickets/T-1" }] },
+        { id: "s2" },
+        { id: "s3" },
+      ],
+    });
+  });
+
+  it("shows suggestions only on a told message", () => {
+    const untold = {
+      ...message("assistant", "The web-app build."),
+      content: [{ type: "output_text", text: "The web-app build." }, suggestionBlock()],
+    } as MessageItem;
+    const entries = toOttoChatEntries([message("user", "What's red?"), untold]);
+    expect(entries[1]).toMatchObject({ kind: "otto", suggestions: [] });
+  });
+
   it("shows an error in the person's turn in plain words", () => {
     const error = {
       id: "e1",
@@ -410,6 +483,19 @@ describe("tool labels", () => {
     expect(view.extrasByItemId.get(reply.id)?.cards).toMatchObject([
       { id: proposed.id, card: { personAction: action } },
     ]);
+  });
+
+  it("puts a told message's suggestions under that message", () => {
+    const asked = message("user", "Anything I should look at?");
+    const [tellCall, toldMessage] = told("Two things.", [suggestionBlock()]);
+    const answered = message("assistant", "Done.");
+
+    const view = ottoTranscriptView([asked, tellCall, toldMessage, answered]);
+
+    expect(view.extrasByItemId.get(toldMessage.id)?.suggestions).toMatchObject([
+      { id: "brief:d1", trigger: { kind: "automation_failing", subject: "web-app" } },
+    ]);
+    expect(view.extrasByItemId.get(answered.id)).toBeUndefined();
   });
 
   it("keeps the person's own turn, tool calls included, and shows cards under Otto's messages", () => {

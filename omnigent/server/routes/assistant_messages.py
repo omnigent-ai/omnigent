@@ -18,7 +18,14 @@ from omnigent.entities.conversation import ConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime import session_stream
 from omnigent.server.assistant_card_actions import resolve_card_action
-from omnigent.server.assistant_messages import TellRef, tell_item, validate_card, validate_tell
+from omnigent.server.assistant_messages import (
+    TellRef,
+    TellSuggestion,
+    tell_item,
+    validate_card,
+    validate_tell,
+    validate_tell_suggestions,
+)
 from omnigent.server.assistant_metrics import record_told
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._assistant_authority import (
@@ -31,9 +38,13 @@ from omnigent.stores.project_ticket_store import ProjectTicketStore
 
 
 def _write_message(
-    conversations: ConversationStore, session_id: str, text: str, refs: list[TellRef]
+    conversations: ConversationStore,
+    session_id: str,
+    text: str,
+    refs: list[TellRef],
+    suggestions: list[TellSuggestion],
 ) -> ConversationItem:
-    persisted = conversations.append(session_id, [tell_item(text, refs)])[0]
+    persisted = conversations.append(session_id, [tell_item(text, refs, suggestions)])[0]
     event = OutputItemDoneEvent(type="response.output_item.done", item=persisted.to_api_dict())
     session_stream.publish(session_id, event.model_dump())
     return persisted
@@ -78,7 +89,10 @@ def create_assistant_messages_router(
             permissions=permissions,
         )
         text, refs = validate_tell(body)
-        item = await asyncio.to_thread(_write_message, conversations, source, text, refs)
+        suggestions = validate_tell_suggestions(body)
+        item = await asyncio.to_thread(
+            _write_message, conversations, source, text, refs, suggestions
+        )
         marked = await _mark_told(request, owner, refs)
         await asyncio.to_thread(record_told, request.app, conversations, owner, source)
         return {"object": "assistant.told", "item_id": item.id, "marked": marked}

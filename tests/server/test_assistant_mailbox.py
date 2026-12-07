@@ -634,22 +634,25 @@ async def test_the_needs_you_list_reads_due_reminders_from_the_mailbox(
     assert read_reminders(inputs).items == []
 
 
-async def test_the_sweep_runs_the_brief_and_nudges_and_rings_even_when_they_fail(
+async def test_a_stuck_brief_and_nudge_sweep_never_holds_a_doorbell(
     store: AssistantMailStore, bell: _Bell, clock: _Clock, mailbox: AssistantMailbox
 ) -> None:
     @dataclass
     class _Suggestions:
-        sweeps: int = 0
+        started: asyncio.Event = field(default_factory=asyncio.Event)
 
-        async def maybe_sweep(self) -> None:
-            self.sweeps += 1
-            raise RuntimeError("profiles unavailable")
+        async def sweep(self) -> None:
+            self.started.set()
+            await asyncio.Event().wait()
 
     suggestions = _Suggestions()
     mailbox.suggestions = suggestions  # type: ignore[assignment]
     store.append_notice(_OWNER, reason="refused", text="Send refused", dedupe_key="refused:1")
+    mailbox.start()
+    try:
+        await asyncio.wait_for(suggestions.started.wait(), timeout=5)
+        await asyncio.wait_for(mailbox.tick(), timeout=5)
+    finally:
+        await mailbox.stop()
 
-    await mailbox.tick()
-
-    assert suggestions.sweeps == 1
-    assert bell.rings == [(_OTTO, _OWNER)]
+    assert bell.rings[-1] == (_OTTO, _OWNER)

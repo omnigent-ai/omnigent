@@ -8,12 +8,14 @@ import type { ConversationItem } from "@/lib/conversationItems";
 import type { Bubble } from "@/lib/renderItems";
 import { OttoCardView, OttoReceipts } from "./OttoChatView";
 import { type OttoTranscriptView, ottoTranscriptView } from "./ottoChat";
+import { OttoSuggestionControls } from "./OttoSuggestionControls";
 
-/** Each shown row's receipts and cards, keyed by the row's stable id. */
+/** Each shown row's receipts, cards and suggestions, keyed by the row's stable id. */
 export function ottoRowExtras(
   bubbles: Bubble[],
   view: OttoTranscriptView,
   onOpenThread?: (counterpart: string) => void,
+  sessionId: string | null = null,
 ): Map<string, ReactNode> {
   const extras = new Map<string, ReactNode>();
   for (const bubble of bubbles) {
@@ -35,6 +37,10 @@ export function ottoRowExtras(
           .map(({ id, card }) => (
             <OttoCardView key={id} id={id} card={card} />
           ))}
+        <OttoSuggestionControls
+          sessionId={sessionId}
+          suggestions={found.flatMap((entry) => entry.suggestions)}
+        />
       </div>,
     );
   }
@@ -45,11 +51,14 @@ export function useOttoPresentation({
   items,
   greeting,
   onOpenThread,
+  sessionId = null,
 }: {
   items: ConversationItem[];
   /** Shown above an empty conversation. */
   greeting: ReactNode;
   onOpenThread: (counterpart: string) => void;
+  /** Otto's session, where a suggestion's "Do it" sends the person's message. */
+  sessionId?: string | null;
 }): ChatPresentation {
   const view = useMemo(() => ottoTranscriptView(items), [items]);
   return useMemo<ChatPresentation>(
@@ -57,8 +66,8 @@ export function useOttoPresentation({
       header: (empty) => (empty ? greeting : null),
       assistant: { name: "Otto", icon: <OttoIcon className="size-4" aria-hidden /> },
       hiddenItemIds: view.hiddenItemIds,
-      responseExtras: (bubbles) => ottoRowExtras(bubbles, view, onOpenThread),
+      responseExtras: (bubbles) => ottoRowExtras(bubbles, view, onOpenThread, sessionId),
     }),
-    [greeting, view, onOpenThread],
+    [greeting, view, onOpenThread, sessionId],
   );
 }

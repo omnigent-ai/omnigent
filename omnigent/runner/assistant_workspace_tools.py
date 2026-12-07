@@ -31,7 +31,7 @@ _ROUTES: dict[str, tuple[str, str, tuple[str, ...]]] = {
         "/v1/assistant/agent/notifications",
         ("toasts", "sound", "desktop", "quiet_hours"),
     ),
-    "tell_person": ("POST", "/v1/assistant/agent/tell", ("text", "refs")),
+    "tell_person": ("POST", "/v1/assistant/agent/tell", ("text", "refs", "suggestions")),
     "assistant_propose": (
         "POST",
         "/v1/assistant/agent/propose",

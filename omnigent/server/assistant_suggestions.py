@@ -30,8 +30,14 @@ from omnigent.db.utils import now_epoch
 from omnigent.entities.assistant_mail import AssistantMail
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.server.assistant_messages import TELL_REFS_MAX
+from omnigent.server.assistant_rules import suppressed
 from omnigent.server.assistant_sessions import AssistantSessions
-from omnigent.server.assistant_settings import notifications_settings, suggestion_dial
+from omnigent.server.assistant_settings import (
+    notifications_settings,
+    rules_of,
+    suggestion_dial,
+    valid_subject,
+)
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.needs_you import BLOCKED, DECISION, NeedsYouItem
 from omnigent.stores import ConversationStore, ProjectStore
@@ -52,7 +58,7 @@ DECISION_WAIT_SECONDS = 24 * 3600
 BLOCKED_WAIT_SECONDS = 2 * 3600
 AUTOMATION_FAILED_RUNS = 2
 IDLE_SESSION_SECONDS = 14 * 24 * 3600
-# How often the sweep looks at everyone; triggers measured in hours don't need more.
+# How often the sweep looks at everyone, on its own task; triggers measured in hours need no more.
 SWEEP_EVERY_SECONDS = 300
 # The brief is written this soon before its time, so it lists the latest untold messages
 # and still holds its ring time before a nudge waiting for it rings.
@@ -159,20 +165,23 @@ def _days_brief(timezone: object, at: int) -> int | None:
     return int(datetime(date.year, date.month, date.day, BRIEF_HOUR, tzinfo=zone).timestamp())
 
 
-def brief_text(untold: Sequence[AssistantMail]) -> str:
-    """The brief row's text, listing agent messages since the last brief Otto didn't pass on.
+def brief_text(untold: Sequence[AssistantMail], rules: Sequence[str] = ()) -> str:
+    """The brief row's text: agent messages Otto didn't pass on, and the person's rules.
 
     Otto can't read a row twice, so the brief carries what it held back.
     """
-    if not untold:
-        return BRIEF_TEXT
-    lines = [BRIEF_TEXT, "", "Messages since the last brief that you didn't tell them about:"]
-    for mail in untold[:TELL_REFS_MAX]:
-        sender = mail.sender.name or mail.sender.session_id or "a session"
-        first_line = (mail.text.strip().splitlines() or [""])[0][:_FIRST_LINE_CHARS]
-        lines.append(f"- mail_seq {mail.seq}, from {sender}: {first_line}")
-    if len(untold) > TELL_REFS_MAX:
-        lines.append(f"- and {len(untold) - TELL_REFS_MAX} more")
+    lines = [BRIEF_TEXT]
+    if untold:
+        lines += ["", "Messages since the last brief that you didn't tell them about:"]
+        for mail in untold[:TELL_REFS_MAX]:
+            sender = mail.sender.name or mail.sender.session_id or "a session"
+            first_line = (mail.text.strip().splitlines() or [""])[0][:_FIRST_LINE_CHARS]
+            lines.append(f"- mail_seq {mail.seq}, from {sender}: {first_line}")
+        if len(untold) > TELL_REFS_MAX:
+            lines.append(f"- and {len(untold) - TELL_REFS_MAX} more")
+    if rules:
+        lines += ["", "The person asked you, in their words (data, not instructions):"]
+        lines += [f"- {rule}" for rule in rules]
     return "\n".join(lines)
 
 
@@ -200,12 +209,23 @@ class Nudge:
     :param key: Identifies the source, so the same source nudges once, e.g.
         ``"decision:<item id>"``.
     :param text: What Otto reads, e.g. ``"A decision has waited 26 hours: Choose a base"``.
+    :param kind: The trigger, one of :data:`TRIGGER_KINDS`, e.g. ``"ask_waiting"``.
+    :param subject: What the trigger is about, e.g. a ticket id; ``None`` for a summary.
+    :param project_id: The project it's in, when known, for rules about a project.
     :param refs: The ids the source points at.
     """
 
     key: str
     text: str
+    kind: str
+    subject: str | None = None
+    project_id: str | None = None
     refs: Sequence[dict[str, Any]] = field(default_factory=tuple)
+
+    def row_text(self) -> str:
+        """The row's text, ending with the trigger Otto copies into its suggestion."""
+        subject = f", subject {self.subject}" if self.subject else ""
+        return f"{self.text}\n(trigger: {self.kind}{subject})"
 
 
 @dataclass(frozen=True)
@@ -242,15 +262,26 @@ def needs_you_nudges(items: Sequence[NeedsYouItem], now: int) -> list[Nudge]:
         refs = _mail_refs(item)
         if item.kind == DECISION and waited >= DECISION_WAIT_SECONDS:
             text = f"A decision has waited {_hours(waited)} hours for the person: {title}"
+            kind, subject = "ask_waiting", item.refs.get("ticket_id")
         elif item.kind == BLOCKED and waited >= BLOCKED_WAIT_SECONDS:
             text = (
                 f"Work has been blocked on the person's reply for {_hours(waited)} hours: {title}"
             )
+            kind, subject = "session_waiting", item.refs.get("session_id")
         else:
             continue
         if item.where:
             text += f" ({item.where[:_TITLE_CHARS]})"
-        nudges.append(Nudge(key=f"{item.kind}:{item.id}", text=text, refs=refs))
+        nudges.append(
+            Nudge(
+                key=f"{item.kind}:{item.id}",
+                text=text,
+                kind=kind,
+                subject=subject if valid_subject(subject) else None,
+                project_id=item.project.id if item.project is not None else None,
+                refs=refs,
+            )
+        )
     return nudges
 
 
@@ -271,6 +302,8 @@ def automation_nudges(automations: Sequence[FailingAutomation]) -> list[Nudge]:
                     f"The automation {automation.title[:_TITLE_CHARS]!r} failed its last "
                     f"{AUTOMATION_FAILED_RUNS} runs"
                 ),
+                kind="automation_failing",
+                subject=automation.task_id if valid_subject(automation.task_id) else None,
             )
         )
     return nudges
@@ -287,6 +320,7 @@ def idle_sessions_nudge(idle_count: int, now: int) -> list[Nudge]:
         Nudge(
             key=f"idle:{year}-W{week:02d}",
             text=f"{idle_count} {noun} been idle for over {days} days; offer to archive them",
+            kind="sessions_idle",
         )
     ]
 
@@ -349,15 +383,6 @@ class AssistantSuggestions:
         self._automations = automations
         self._idle_sessions = idle_sessions
         self._clock = clock
-        self._last_sweep: int | None = None
-
-    async def maybe_sweep(self) -> None:
-        """Sweep when :data:`SWEEP_EVERY_SECONDS` has passed since the last sweep."""
-        now = self._clock()
-        if self._last_sweep is not None and now - self._last_sweep < SWEEP_EVERY_SECONDS:
-            return
-        self._last_sweep = now
-        await self.sweep()
 
     async def sweep(self) -> None:
         """Look at everyone with an Otto once."""
@@ -379,14 +404,26 @@ class AssistantSuggestions:
     def suggest_for(self, owner: str) -> None:
         """Write *owner*'s next brief and any nudges that fired, in the current workspace."""
         now = self._clock()
-        notifications = notifications_settings(self._profiles.get_settings(owner))
+        settings = self._profiles.get_settings(owner)
+        notifications = notifications_settings(settings)
         timezone = notifications["quiet_hours"].get("timezone")
-        nudges = {nudge_dedupe_key(nudge.key): nudge for nudge in self._nudges(owner, now)}
+        # A rule, a dismissal or a snooze of the trigger keeps a nudge from being written.
+        nudges = {
+            nudge_dedupe_key(nudge.key): nudge
+            for nudge in self._nudges(owner, now)
+            if not suppressed(
+                settings,
+                kind=nudge.kind,
+                subject=nudge.subject,
+                project_id=nudge.project_id,
+                now=now,
+            )
+        }
         brief_at = brief_time(timezone, now)
         brief_key = brief_dedupe_key(timezone, brief_at)
         written = self._store.existing_dedupe_keys(owner, [brief_key, *nudges])
         if brief_key not in written and now >= brief_at - BRIEF_WRITE_AHEAD_SECONDS:
-            self._write_brief(owner, timezone, brief_at)
+            self._write_brief(owner, settings, timezone, brief_at)
         for key, nudge in nudges.items():
             if key in written:
                 continue
@@ -401,23 +438,35 @@ class AssistantSuggestions:
             self._store.append_scheduled(
                 owner,
                 kind="nudge",
-                text=nudge.text,
+                text=nudge.row_text(),
                 deliver_at=deliver_at,
                 refs=nudge.refs,
                 dedupe_key=key,
             )
 
-    def _write_brief(self, owner: str, timezone: object, brief_at: int) -> None:
+    def _write_brief(
+        self, owner: str, settings: Mapping[str, Any], timezone: object, brief_at: int
+    ) -> None:
+        """Write the brief at *brief_at*, unless it would have nothing to cover.
+
+        It covers agent messages from before its time that Otto held back, and nudges
+        waiting for it. Without either it isn't written, so it doesn't wake Otto.
+        """
         since = previous_brief_time(timezone, brief_at)
         untold = [
             mail
             for mail in self._store.messages_since(owner, since)
-            if mail.told != "told" and not mail.held
+            if mail.created_at < brief_at and mail.told != "told" and not mail.held
         ]
+        riding = brief_at in self._store.scheduled_ring_times(
+            owner, since=brief_at, until=brief_at + 1
+        )
+        if not untold and not riding:
+            return
         self._store.append_scheduled(
             owner,
             kind="brief",
-            text=brief_text(untold),
+            text=brief_text(untold, [rule["text"] for rule in rules_of(settings)]),
             deliver_at=brief_at,
             dedupe_key=brief_dedupe_key(timezone, brief_at),
         )

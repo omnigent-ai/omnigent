@@ -25887,6 +25887,166 @@
         ]
       }
     },
+    "/v1/assistant/rules": {
+      "get": {
+        "operationId": "read_rules_v1_assistant_rules_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Read Rules V1 Assistant Rules Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Rules",
+        "tags": [
+          "assistant"
+        ]
+      },
+      "post": {
+        "operationId": "create_rule_v1_assistant_rules_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Rule V1 Assistant Rules Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Rule",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/rules/{rule_id}": {
+      "delete": {
+        "operationId": "forget_rule_v1_assistant_rules__rule_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "rule_id",
+            "required": true,
+            "schema": {
+              "title": "Rule Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Forget Rule V1 Assistant Rules  Rule Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Forget Rule",
+        "tags": [
+          "assistant"
+        ]
+      },
+      "patch": {
+        "operationId": "change_rule_v1_assistant_rules__rule_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "rule_id",
+            "required": true,
+            "schema": {
+              "title": "Rule Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Change Rule V1 Assistant Rules  Rule Id  Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Change Rule",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
     "/v1/assistant/seen": {
       "post": {
         "operationId": "mark_assistant_seen_v1_assistant_seen_post",
@@ -25960,6 +26120,104 @@
           }
         },
         "summary": "Send",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/suggestions/{suggestion}/dismiss": {
+      "post": {
+        "operationId": "dismiss_suggestion_v1_assistant_suggestions__suggestion__dismiss_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "suggestion",
+            "required": true,
+            "schema": {
+              "title": "Suggestion",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Dismiss Suggestion V1 Assistant Suggestions  Suggestion  Dismiss Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Dismiss Suggestion",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/suggestions/{suggestion}/snooze": {
+      "post": {
+        "operationId": "snooze_suggestion_v1_assistant_suggestions__suggestion__snooze_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "suggestion",
+            "required": true,
+            "schema": {
+              "title": "Suggestion",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Snooze Suggestion V1 Assistant Suggestions  Suggestion  Snooze Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Snooze Suggestion",
         "tags": [
           "assistant"
         ]

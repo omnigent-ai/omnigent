@@ -18,6 +18,7 @@ import {
   OTTO_HOUR_LABELS,
   OTTO_QUIET_HOURS_ENTRY,
   OTTO_SOUND_ENTRY,
+  OTTO_SUGGESTIONS_ENTRY,
   OTTO_TOASTS_ENTRY,
 } from "@/pages/settings/search/catalog/general";
 import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
@@ -28,6 +29,7 @@ import {
   DEFAULT_TIMEZONE,
   type DesktopAlerts,
   type OttoNotificationPrefsPatch,
+  type SuggestionFrequency,
   deviceTimeZone,
 } from "./ottoNotifications";
 import {
@@ -44,6 +46,16 @@ const DESKTOP_LABELS: Record<DesktopAlerts, string> = {
 
 function isDesktopAlerts(value: string): value is DesktopAlerts {
   return value === "needs_you" || value === "all" || value === "off";
+}
+
+const SUGGESTION_LABELS: Record<SuggestionFrequency, string> = {
+  quiet: "Quiet (1 a day)",
+  normal: "Normal (3 a day)",
+  more: "Keep me posted (8 a day)",
+};
+
+function isSuggestionFrequency(value: string): value is SuggestionFrequency {
+  return value === "quiet" || value === "normal" || value === "more";
 }
 
 export const OTTO_ALERTS_BLOCKED =
@@ -134,6 +146,34 @@ export function OttoNotificationsGroup() {
               {(Object.keys(DESKTOP_LABELS) as DesktopAlerts[]).map((value) => (
                 <SelectItem key={value} value={value}>
                   {DESKTOP_LABELS[value]}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </SettingsItem>
+        <SettingsItem
+          entry={OTTO_SUGGESTIONS_ENTRY}
+          className="flex items-start justify-between gap-6"
+        >
+          <SettingsEntryLabel entry={OTTO_SUGGESTIONS_ENTRY} className="flex-1" />
+          <Select
+            value={prefs.suggestions}
+            onValueChange={(value) => {
+              if (isSuggestionFrequency(value)) update({ suggestions: value });
+            }}
+            componentId="settings.general.otto_suggestions"
+            valueHasNoPii
+          >
+            <SelectTrigger
+              {...settingsControlProps(OTTO_SUGGESTIONS_ENTRY)}
+              className="w-64 shrink-0"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent {...settingsOverlayProps(OTTO_SUGGESTIONS_ENTRY)}>
+              {(Object.keys(SUGGESTION_LABELS) as SuggestionFrequency[]).map((value) => (
+                <SelectItem key={value} value={value}>
+                  {SUGGESTION_LABELS[value]}
                 </SelectItem>
               ))}
             </SelectContent>

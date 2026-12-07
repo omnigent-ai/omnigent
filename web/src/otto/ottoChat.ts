@@ -19,7 +19,7 @@ import {
   isMessageItem,
 } from "@/lib/conversationItems";
 import { parseToolOutput } from "@/lib/toolValue";
-import { isInAppPath } from "./ottoApi";
+import { type SuggestionKind, isInAppPath, isSuggestionKind } from "./ottoApi";
 
 export const TELL_PERSON_TOOL = "tell_person";
 export const PROPOSE_TOOL = "assistant_propose";
@@ -70,6 +70,19 @@ export type OttoPersonAction =
     }
   | { action: "factory_on"; project: PersonActionProject };
 
+/** A suggestion Otto attaches to a message it told the person, with what it is based on. */
+export interface OttoSuggestion {
+  id: string;
+  text: string;
+  why: string | null;
+  /** In-app links only. */
+  sources: { label: string; href: string }[];
+  trigger: { kind: SuggestionKind; subject: string | null };
+}
+
+/** The most suggestions shown under one message. */
+const MAX_SUGGESTIONS = 3;
+
 /** M3 ("ask first") previews a change Otto will make once confirmed; M4 ("you do it") hands
  * the person something only they can do: a link to the item, and maybe a button for it. */
 export interface OttoCard {
@@ -96,6 +109,7 @@ export type OttoChatEntry =
       id: string;
       text: string;
       receipts: OttoReceipt[];
+      suggestions: OttoSuggestion[];
       atMs: number | null;
       background: boolean;
     }
@@ -166,6 +180,49 @@ function receiptsFromRefs(value: unknown, itemId: string): OttoReceipt[] {
       },
     ];
   });
+}
+
+function sourcesFromValue(value: unknown): OttoSuggestion["sources"] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((source): OttoSuggestion["sources"] => {
+    if (source === null || typeof source !== "object") return [];
+    const record = source as Record<string, unknown>;
+    const label = stringField(record, "label");
+    const href = stringField(record, "href");
+    return label !== null && href !== null && isInAppPath(href) ? [{ label, href }] : [];
+  });
+}
+
+/** One `suggestion` block the server wrote, or null when it's malformed. */
+function suggestionFromBlock(block: unknown): OttoSuggestion | null {
+  if (block === null || typeof block !== "object") return null;
+  const record = block as Record<string, unknown>;
+  if (record.type !== "suggestion") return null;
+  const id = stringField(record, "id");
+  const text = stringField(record, "text");
+  const trigger =
+    record.trigger !== null && typeof record.trigger === "object"
+      ? (record.trigger as Record<string, unknown>)
+      : null;
+  const kind = trigger?.kind;
+  if (id === null || text === null || trigger === null || !isSuggestionKind(kind)) return null;
+  return {
+    id,
+    text,
+    why: stringField(record, "why"),
+    sources: sourcesFromValue(record.sources),
+    trigger: { kind, subject: stringField(trigger, "subject") },
+  };
+}
+
+/** The suggestions a told message carries: malformed ones dropped, at most three kept. */
+function suggestionsFromContent(content: readonly unknown[]): OttoSuggestion[] {
+  return content
+    .flatMap((block) => {
+      const suggestion = suggestionFromBlock(block);
+      return suggestion ? [suggestion] : [];
+    })
+    .slice(0, MAX_SUGGESTIONS);
 }
 
 function cardFromArguments(args: Record<string, unknown>): OttoCard | null {
@@ -384,6 +441,7 @@ export function toOttoChatEntries(items: ConversationItem[]): OttoChatEntry[] {
           id: item.id,
           text,
           receipts: receiptsFromRefs(item.content.filter(isReceiptBlock), item.id),
+          suggestions: isTold ? suggestionsFromContent(item.content) : [],
           atMs: itemTimeMs(item),
           background,
         });
@@ -428,20 +486,21 @@ export function statusSummary(steps: OttoStatusStep[]): string {
 export interface OttoTranscriptExtras {
   receipts: OttoReceipt[];
   cards: { id: string; card: OttoCard }[];
+  suggestions: OttoSuggestion[];
 }
 
 /** How Otto's session reads in the normal session chat. */
 export interface OttoTranscriptView {
   /** Items left out: background work Otto didn't tell the person, and its own speaking calls. */
   hiddenItemIds: Set<string>;
-  /** Receipts and cards, keyed by the shown item they sit under. */
+  /** Receipts, cards and suggestions, keyed by the shown item they sit under. */
   extrasByItemId: Map<string, OttoTranscriptExtras>;
 }
 
 function extrasFor(view: OttoTranscriptView, itemId: string): OttoTranscriptExtras {
   let extras = view.extrasByItemId.get(itemId);
   if (!extras) {
-    extras = { receipts: [], cards: [] };
+    extras = { receipts: [], cards: [], suggestions: [] };
     view.extrasByItemId.set(itemId, extras);
   }
   return extras;
@@ -514,6 +573,8 @@ export function ottoTranscriptView(items: ConversationItem[]): OttoTranscriptVie
     if (isTold && isMessageItem(item)) {
       const refs = item.content.filter(isReceiptBlock);
       if (refs.length) extrasFor(view, item.id).receipts.push(...receiptsFromRefs(refs, item.id));
+      const suggestions = suggestionsFromContent(item.content);
+      if (suggestions.length) extrasFor(view, item.id).suggestions.push(...suggestions);
     }
   }
   return view;

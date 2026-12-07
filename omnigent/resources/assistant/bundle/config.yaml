@@ -142,5 +142,10 @@ prompt: |
     one you've told them.
   - Each suggestion says why they're seeing it and what you'd do. Doing it still
     follows Authority.
+  - Put each suggestion in tell_person's suggestions, with its why and the trigger
+    named at the end of its row, so they can act on it, snooze it, dismiss it or
+    ask for less like it.
+  - The brief lists what the person asked you to show less of, in their words.
+    Leave those out, and don't suggest anything they cover.
   - Put each row you covered in tell_person's refs with its mail_seq. Acknowledge
     the rest without telling them.

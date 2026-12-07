@@ -113,6 +113,41 @@ async def test_tell_person_writes_otto_message_with_a_receipt_per_reference(
     }
 
 
+async def test_tell_person_writes_its_suggestions_with_ids_from_their_triggers(
+    otto_chat: SimpleNamespace,
+) -> None:
+    told = await otto_chat.client.post(
+        TELL,
+        json={
+            "text": "Two things.",
+            "suggestions": [
+                {
+                    "text": "Answer the branch question on T-12.",
+                    "why": "It has waited 26 hours.",
+                    "sources": [{"label": "T-12", "href": "/projects/p1?ticket=T-12"}],
+                    "trigger": {"kind": "ask_waiting", "subject": "T-12"},
+                },
+                {"text": "Archive 4 idle sessions.", "trigger": {"kind": "sessions_idle"}},
+            ],
+        },
+        headers=_as(ALICE, otto_chat.otto),
+    )
+
+    assert told.status_code == 200, told.text
+    (message,) = _messages(otto_chat, otto_chat.otto)
+    first, second = message["content"][1:]
+    assert first == {
+        "type": "suggestion",
+        "id": "ask_waiting:T-12",
+        "text": "Answer the branch question on T-12.",
+        "why": "It has waited 26 hours.",
+        "sources": [{"label": "T-12", "href": "/projects/p1?ticket=T-12"}],
+        "trigger": {"kind": "ask_waiting", "subject": "T-12"},
+    }
+    assert second["id"].startswith("sessions_idle:~")
+    assert (second["why"], second["sources"]) == (None, [])
+
+
 async def test_a_told_message_is_what_the_unread_dot_points_at(
     otto_chat: SimpleNamespace,
 ) -> None:
@@ -190,6 +225,24 @@ async def test_tell_person_is_refused_from_any_session_that_is_not_otto(
         {"text": "ok", "refs": [{"direction": "to", "label": "x", "extra": 1}]},
         {"text": "ok", "refs": [{"direction": "to", "label": "x"}] * (TELL_REFS_MAX + 1)},
         {"text": "ok", "unknown": True},
+        {"text": "ok", "suggestions": [{"text": "x", "trigger": {"kind": "anything"}}]},
+        {
+            "text": "ok",
+            "suggestions": [{"text": "x", "trigger": {"kind": "brief", "subject": "~1"}}],
+        },
+        {"text": "ok", "suggestions": [{"text": "", "trigger": {"kind": "brief"}}]},
+        {"text": "ok", "suggestions": [{"text": "x"}]},
+        {
+            "text": "ok",
+            "suggestions": [
+                {
+                    "text": "x",
+                    "trigger": {"kind": "brief"},
+                    "sources": [{"label": "out", "href": "https://example.com"}],
+                }
+            ],
+        },
+        {"text": "ok", "suggestions": [{"text": "x", "trigger": {"kind": "brief"}}] * 4},
         {},
     ],
 )

@@ -40,6 +40,9 @@ from omnigent.entities.assistant_mail import (
     OverdueReply,
 )
 from omnigent.server.assistant_sessions import AssistantSessions, NoAssistantSessions
+from omnigent.server.assistant_suggestions import (
+    SWEEP_EVERY_SECONDS as SUGGESTIONS_SWEEP_SECONDS,
+)
 from omnigent.server.assistant_suggestions import AssistantSuggestions
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.assistant_mail_store import AssistantMailStore
@@ -212,6 +215,7 @@ class AssistantMailbox:
         self._task: asyncio.Task[None] | None = None
         # Writes each person's morning brief and nudges; set once its sources are wired.
         self.suggestions: AssistantSuggestions | None = None
+        self._suggestions_task: asyncio.Task[None] | None = None
 
     @property
     def sessions(self) -> AssistantSessions:
@@ -354,16 +358,33 @@ class AssistantMailbox:
     # ── The sweeper ───────────────────────────────────
 
     def start(self) -> None:
-        """Run the sweeper on the current event loop until :meth:`stop`."""
+        """Run the sweeper, and the brief and nudge sweep beside it, until :meth:`stop`.
+
+        They run as separate tasks, so a slow nudge sweep never holds a doorbell back.
+        """
         if self._task is None:
             self._task = asyncio.create_task(self._run(), name="assistant-mailbox-sweeper")
+        if self._suggestions_task is None and self.suggestions is not None:
+            self._suggestions_task = asyncio.create_task(
+                self._run_suggestions(self.suggestions), name="assistant-suggestions-sweeper"
+            )
 
     async def stop(self) -> None:
-        task, self._task = self._task, None
-        if task is not None:
+        tasks = [task for task in (self._task, self._suggestions_task) if task is not None]
+        self._task = self._suggestions_task = None
+        for task in tasks:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+
+    @staticmethod
+    async def _run_suggestions(suggestions: AssistantSuggestions) -> None:
+        while True:
+            try:
+                await suggestions.sweep()
+            except Exception:
+                _logger.exception("The brief and nudge sweep failed; it will run again")
+            await asyncio.sleep(SUGGESTIONS_SWEEP_SECONDS)
 
     async def _run(self) -> None:
         while True:
@@ -374,12 +395,7 @@ class AssistantMailbox:
             await asyncio.sleep(SWEEP_INTERVAL_SECONDS)
 
     async def tick(self) -> None:
-        """One sweep: briefs and nudges when due, due doorbells, then overdue replies."""
-        if self.suggestions is not None:
-            try:
-                await self.suggestions.maybe_sweep()
-            except Exception:
-                _logger.exception("The brief and nudge sweep failed; it will run again")
+        """One sweep: due doorbells, then overdue replies."""
         now = self._clock()
         for due in await asyncio.to_thread(self.store.due_mailboxes, now, limit=_SWEEP_PAGE):
             try:

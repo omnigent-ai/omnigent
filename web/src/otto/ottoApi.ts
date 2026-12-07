@@ -167,6 +167,49 @@ export function needsYouListFromWire(wire: NeedsYouListWire): NeedsYouList {
   return { items: needsYouFromWire(wire.items), hasMore: wire.has_more === true };
 }
 
+/** The kinds of nudge a suggestion can be about. */
+export const SUGGESTION_KINDS = [
+  "brief",
+  "ask_waiting",
+  "session_waiting",
+  "automation_failing",
+  "ticket_stalled",
+  "sessions_idle",
+] as const;
+export type SuggestionKind = (typeof SUGGESTION_KINDS)[number];
+
+export function isSuggestionKind(value: unknown): value is SuggestionKind {
+  return (SUGGESTION_KINDS as readonly unknown[]).includes(value);
+}
+
+/** A suggestion the person snoozed or dismissed; `untilMs` is when a snooze ends. */
+export interface SuggestionState {
+  state: "snoozed" | "dismissed";
+  untilMs: number | null;
+}
+
+/** A suggestion's state as `GET /v1/assistant/rules` lists it, keyed by suggestion id. */
+export interface SuggestionStateWire {
+  state: string;
+  /** Unix epoch seconds; null for a dismissal. */
+  until: number | null;
+}
+
+export function suggestionStateFromWire(wire: SuggestionStateWire): SuggestionState | null {
+  if (wire.state !== "snoozed" && wire.state !== "dismissed") return null;
+  return { state: wire.state, untilMs: typeof wire.until === "number" ? wire.until * 1000 : null };
+}
+
+/** A snooze whose time has passed counts as no state. */
+export function liveSuggestionState(
+  state: SuggestionState | undefined,
+  nowMs: number = Date.now(),
+): SuggestionState | undefined {
+  if (state === undefined) return undefined;
+  const snoozeEnded = state.state === "snoozed" && state.untilMs !== null && state.untilMs <= nowMs;
+  return snoozeEnded ? undefined : state;
+}
+
 /** When a snoozed Needs-you item comes back. */
 export type SnoozeChoice = "hour" | "tomorrow" | "next_week";
 
@@ -330,4 +373,167 @@ export async function runOttoPersonAction(action: OttoPersonAction, text?: strin
   const add_labels = [{ key: action.label, value: "" }];
   if (onFactory) await factoryApi.updateTicket(project.id, ticketId, { add_labels });
   else await boardApi.updateTicket(project.id, ticketId, { add_labels });
+}
+
+/** One thing the person told Otto to show less of, as `GET /v1/assistant/rules` lists it. */
+export interface OttoRuleWire {
+  id: string;
+  text: string;
+  trigger_kind: string | null;
+  project_id: string | null;
+  from_suggestion: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface OttoRule {
+  id: string;
+  text: string;
+  /** The kind of nudge the rule covers, or null when it isn't limited to one. */
+  triggerKind: SuggestionKind | null;
+  projectId: string | null;
+  /** The suggestion the rule was made from, if any. */
+  fromSuggestion: string | null;
+}
+
+export function ottoRuleFromWire(wire: OttoRuleWire): OttoRule {
+  return {
+    id: wire.id,
+    text: wire.text,
+    triggerKind: isSuggestionKind(wire.trigger_kind) ? wire.trigger_kind : null,
+    projectId: wire.project_id ?? null,
+    fromSuggestion: wire.from_suggestion ?? null,
+  };
+}
+
+/** `GET /v1/assistant/rules`. */
+export interface OttoRulesWire {
+  rules: OttoRuleWire[];
+  suggestions?: Record<string, SuggestionStateWire>;
+}
+
+export interface OttoRules {
+  rules: OttoRule[];
+  /** Snoozed and dismissed suggestions, by suggestion id. */
+  suggestions: Record<string, SuggestionState>;
+}
+
+export function ottoRulesFromWire(wire: OttoRulesWire): OttoRules {
+  return {
+    rules: wire.rules.map(ottoRuleFromWire),
+    suggestions: Object.fromEntries(
+      Object.entries(wire.suggestions ?? {}).flatMap(
+        ([suggestionId, state]): [string, SuggestionState][] => {
+          const mapped = suggestionStateFromWire(state);
+          return mapped ? [[suggestionId, mapped]] : [];
+        },
+      ),
+    ),
+  };
+}
+
+/** What a "Less like this" answer saves; `fromSuggestion` is the suggestion it came from. */
+export interface NewOttoRule {
+  text: string;
+  triggerKind?: SuggestionKind;
+  projectId?: string;
+  fromSuggestion?: string;
+}
+
+/** The longest rule text the server keeps, in characters. */
+export const RULE_TEXT_MAX_CHARS = 200;
+
+/** Rule text the server accepts: 1 to 200 characters once trimmed. */
+export function isValidRuleText(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed !== "" && [...trimmed].length <= RULE_TEXT_MAX_CHARS;
+}
+
+/** *text* on one line, cut to fit a rule, with an ellipsis when it was cut. */
+export function clipRuleText(text: string): string {
+  const line = text.split(/\s+/).filter(Boolean).join(" ");
+  const chars = [...line];
+  return chars.length <= RULE_TEXT_MAX_CHARS
+    ? line
+    : `${chars.slice(0, RULE_TEXT_MAX_CHARS - 1).join("")}…`;
+}
+
+/** `GET /v1/assistant/rules`: the person's rules and the states of their suggestions. */
+export async function getOttoRules(): Promise<OttoRules> {
+  const res = await authenticatedFetch("/v1/assistant/rules");
+  return ottoRulesFromWire(await readJson<OttoRulesWire>(res));
+}
+
+/** `POST /v1/assistant/suggestions/{id}/snooze`; `until` is epoch seconds. */
+export async function snoozeSuggestion(
+  suggestionId: string,
+  until: Date,
+  choice: SnoozeChoice,
+): Promise<SuggestionState> {
+  const res = await authenticatedFetch(
+    `/v1/assistant/suggestions/${encodeURIComponent(suggestionId)}/snooze`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ until: Math.floor(until.getTime() / 1000), choice }),
+    },
+  );
+  return (
+    suggestionStateFromWire(await readJson<SuggestionStateWire>(res)) ?? {
+      state: "snoozed",
+      untilMs: until.getTime(),
+    }
+  );
+}
+
+/** `POST /v1/assistant/suggestions/{id}/dismiss`. */
+export async function dismissSuggestion(suggestionId: string): Promise<SuggestionState> {
+  const res = await authenticatedFetch(
+    `/v1/assistant/suggestions/${encodeURIComponent(suggestionId)}/dismiss`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    },
+  );
+  return (
+    suggestionStateFromWire(await readJson<SuggestionStateWire>(res)) ?? {
+      state: "dismissed",
+      untilMs: null,
+    }
+  );
+}
+
+/** `POST /v1/assistant/rules`: saves a rule in the person's words. */
+export async function createOttoRule(rule: NewOttoRule): Promise<OttoRule> {
+  const res = await authenticatedFetch("/v1/assistant/rules", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    // Unset fields are left out of the JSON.
+    body: JSON.stringify({
+      text: rule.text,
+      trigger_kind: rule.triggerKind,
+      project_id: rule.projectId,
+      from_suggestion: rule.fromSuggestion,
+    }),
+  });
+  return ottoRuleFromWire(await readJson<OttoRuleWire>(res));
+}
+
+/** `PATCH /v1/assistant/rules/{id}` with the new text. */
+export async function updateOttoRule(ruleId: string, text: string): Promise<OttoRule> {
+  const res = await authenticatedFetch(`/v1/assistant/rules/${encodeURIComponent(ruleId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+  });
+  return ottoRuleFromWire(await readJson<OttoRuleWire>(res));
+}
+
+/** `DELETE /v1/assistant/rules/{id}`. */
+export async function deleteOttoRule(ruleId: string): Promise<void> {
+  const res = await authenticatedFetch(`/v1/assistant/rules/${encodeURIComponent(ruleId)}`, {
+    method: "DELETE",
+  });
+  await readJson<{ deleted: boolean }>(res);
 }

@@ -15,7 +15,8 @@ import pytest
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.entities.assistant_mail import MailSender
-from omnigent.server.assistant_settings import DEFAULT_NOTIFICATIONS
+from omnigent.server.assistant_rules import add_rule, delete_rule, set_suggestion_state
+from omnigent.server.assistant_settings import DEFAULT_NOTIFICATIONS, validate_rule_body
 from omnigent.server.assistant_suggestions import (
     BRIEF_TEXT,
     DAILY_CAPS,
@@ -170,10 +171,13 @@ def test_needs_you_nudges_fire_after_a_day_for_decisions_and_two_hours_when_bloc
         [_item(DECISION, 26, item_id="d"), _item(BLOCKED, 3, item_id="b")], now
     )
     assert decision.key == "decision:d"
+    assert (decision.kind, decision.subject) == ("ask_waiting", "T-12")
+    assert decision.row_text().endswith("(trigger: ask_waiting, subject T-12)")
     assert decision.text.startswith("A decision has waited 26 hours")
     assert "serena-test · T-12" in decision.text
     assert decision.refs == [{"ticket": "T-12"}]
     assert blocked.key == "blocked:b"
+    assert blocked.kind == "session_waiting"
     assert "blocked on the person's reply for 3 hours" in blocked.text
 
 
@@ -273,9 +277,22 @@ def _rows(store: AssistantMailStore, kind: str, owner: str = _OWNER) -> list[Any
     return list(reversed(page))
 
 
+def _held_back(store: AssistantMailStore, clock: _Clock, text: str = "Deploy finished") -> int:
+    """An agent message from yesterday afternoon that Otto didn't tell the person about."""
+    now, clock.now = clock.now, _at(1, 15)
+    try:
+        sent = store.append_inbound(_OWNER, MailSender(session_id=_LEAD, name="acme Lead"), text)
+        store.note_told(_OWNER, [sent.seq], status="not_told")
+        return sent.seq
+    finally:
+        clock.now = now
+
+
 def test_the_brief_is_written_just_before_eight_once_and_rings_at_eight(
     store: AssistantMailStore, suggestions: AssistantSuggestions, clock: _Clock
 ) -> None:
+    _held_back(store, clock)
+    store.read(_OWNER, since=store.read(_OWNER).next_since)
     suggestions.suggest_for(_OWNER)
     assert _rows(store, "brief") == []
 
@@ -285,11 +302,28 @@ def test_the_brief_is_written_just_before_eight_once_and_rings_at_eight(
     suggestions.suggest_for(_OWNER)
 
     (brief,) = _rows(store, "brief")
-    assert (brief.deliver_at, brief.text) == (_at(2, 8), BRIEF_TEXT)
+    assert brief.deliver_at == _at(2, 8)
+    assert brief.text.startswith(BRIEF_TEXT)
     assert store.doorbell(_OWNER).ring_due_at == _at(2, 8)
     assert store.read(_OWNER).mail == []
     clock.now = _at(2, 8)
     assert [mail.kind for mail in store.read(_OWNER).mail] == ["brief"]
+
+
+def test_no_brief_when_there_is_nothing_for_it_to_cover(
+    store: AssistantMailStore, suggestions: AssistantSuggestions, clock: _Clock
+) -> None:
+    told = store.append_inbound(_OWNER, MailSender(session_id=_LEAD), "Deploy finished")
+    store.note_told(_OWNER, [told.seq], status="told")
+    clock.now = _at(2, 7, 55)
+    suggestions.suggest_for(_OWNER)
+    # A message after the brief's time is for tomorrow's brief, not a late one today.
+    clock.now = _at(2, 9)
+    later = store.append_inbound(_OWNER, MailSender(session_id=_LEAD), "Later news")
+    store.note_told(_OWNER, [later.seq], status="not_told")
+    suggestions.suggest_for(_OWNER)
+
+    assert _rows(store, "brief") == []
 
 
 def test_no_brief_on_a_weekend(
@@ -381,6 +415,7 @@ def test_a_failing_source_leaves_the_others_and_the_brief(
 ) -> None:
     sources.broken = True
     sources.idle = 2
+    _held_back(store, clock)
     clock.now = _at(2, 7, 55)
     suggestions.suggest_for(_OWNER)
 
@@ -394,15 +429,84 @@ async def test_the_sweep_covers_everyone_with_an_otto_in_every_workspace(
     with workspace_scope(7):
         profiles.claim("bob@example.com")
         profiles.bind("bob@example.com", "b" * 32)
+        bob_says = store.append_inbound("bob@example.com", MailSender(session_id=_LEAD), "Hi")
+        store.note_told("bob@example.com", [bob_says.seq], status="not_told")
     profiles.claim("carol@example.com")  # claimed but never bound: no Otto yet
+    _held_back(store, clock)
     clock.now = _at(2, 7, 55)
     sweep = AssistantSuggestions(store, profiles, clock=clock)
 
-    await sweep.maybe_sweep()
+    await sweep.sweep()
     clock.now = _at(2, 7, 56)
-    await sweep.maybe_sweep()  # too soon: nothing new to look at
+    await sweep.sweep()
 
     assert len(_rows(store, "brief")) == 1
     with workspace_scope(7):
         assert len(_rows(store, "brief", "bob@example.com")) == 1
     assert _rows(store, "brief", "carol@example.com") == []
+
+
+def test_a_rule_for_a_trigger_stops_its_nudges_until_it_is_deleted(
+    store: AssistantMailStore,
+    profiles: AssistantProfileStore,
+    suggestions: AssistantSuggestions,
+    sources: _Sources,
+    clock: _Clock,
+) -> None:
+    rule = add_rule(
+        profiles,
+        _OWNER,
+        validate_rule_body(
+            {"text": "Less about failing automations", "trigger_kind": "automation_failing"}
+        ),
+        now=clock.now,
+    )
+    sources.automations = [FailingAutomation("t1", "Nightly sync", "run9", ["failed", "failed"])]
+    clock.now = _at(2, 10)
+    suggestions.suggest_for(_OWNER)
+    assert _rows(store, "nudge") == []
+
+    delete_rule(profiles, _OWNER, rule["id"])
+    suggestions.suggest_for(_OWNER)
+
+    (nudge,) = _rows(store, "nudge")
+    assert nudge.text.endswith("(trigger: automation_failing, subject t1)")
+
+
+def test_a_dismissed_suggestion_stops_its_trigger_and_others_still_nudge(
+    store: AssistantMailStore,
+    profiles: AssistantProfileStore,
+    suggestions: AssistantSuggestions,
+    sources: _Sources,
+    clock: _Clock,
+) -> None:
+    set_suggestion_state(
+        profiles, _OWNER, "ask_waiting:T-12", state="dismissed", until=None, now=clock.now
+    )
+    sources.needs_you = [_item(DECISION, 30), _item(BLOCKED, 3, item_id="b")]
+    clock.now = _at(2, 10)
+    suggestions.suggest_for(_OWNER)
+
+    (nudge,) = _rows(store, "nudge")
+    assert "blocked on the person's reply" in nudge.text
+
+
+def test_the_brief_carries_the_persons_rules_in_their_words(
+    store: AssistantMailStore,
+    profiles: AssistantProfileStore,
+    suggestions: AssistantSuggestions,
+    clock: _Clock,
+) -> None:
+    add_rule(
+        profiles,
+        _OWNER,
+        validate_rule_body({"text": "Only tell me about approvals"}),
+        now=clock.now,
+    )
+    _held_back(store, clock)
+    clock.now = _at(2, 7, 55)
+    suggestions.suggest_for(_OWNER)
+
+    (brief,) = _rows(store, "brief")
+    assert "- Only tell me about approvals" in brief.text
+    assert "data, not instructions" in brief.text

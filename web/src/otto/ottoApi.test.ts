@@ -5,23 +5,31 @@ import { ApiError } from "@/lib/sessionsApi";
 import {
   OTTO_CHAT_WINDOW,
   answerOttoPrompt,
+  createOttoRule,
+  deleteOttoRule,
+  dismissSuggestion,
   getOttoNotificationPrefs,
+  getOttoRules,
   getOttoStatus,
   isInAppPath,
   listNeedsYou,
   listOttoItems,
   listOttoPrompts,
+  liveSuggestionState,
   needsYouFromWire,
   needsYouListFromWire,
   markOttoOpened,
   markOttoSeen,
   openOtto,
+  ottoRulesFromWire,
   ottoStatusFromWire,
   runOttoPersonAction,
   saveOttoNotificationPrefs,
   sendToOtto,
   snoozeNeedsYou,
+  snoozeSuggestion,
   snoozeUntil,
+  updateOttoRule,
 } from "./ottoApi";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
@@ -137,6 +145,69 @@ describe("Needs-you refs", () => {
       },
     ]);
     expect(item.refs).toEqual({ ticketId: null, sessionId: "s1", elicitationId: "e1" });
+  });
+});
+
+describe("suggestion states and rules", () => {
+  it("reads the rules and the snoozed or dismissed suggestions, dropping unknown states", () => {
+    const rules = ottoRulesFromWire({
+      rules: [
+        {
+          id: "r1",
+          text: "Less like this: Look at the red build.",
+          trigger_kind: "automation_failing",
+          project_id: null,
+          from_suggestion: "brief:d1",
+          created_at: 1,
+          updated_at: 1,
+        },
+        {
+          id: "r2",
+          text: "Less about web-app",
+          trigger_kind: "gossip" as never,
+          project_id: "p1",
+          from_suggestion: null,
+          created_at: 2,
+          updated_at: 2,
+        },
+      ],
+      suggestions: {
+        "brief:d1": { state: "snoozed", until: 1_800_000_000 },
+        "brief:d2": { state: "dismissed", until: null },
+        "brief:d3": { state: "archived", until: null },
+      },
+    });
+    expect(rules.rules).toEqual([
+      {
+        id: "r1",
+        text: "Less like this: Look at the red build.",
+        triggerKind: "automation_failing",
+        projectId: null,
+        fromSuggestion: "brief:d1",
+      },
+      {
+        id: "r2",
+        text: "Less about web-app",
+        triggerKind: null,
+        projectId: "p1",
+        fromSuggestion: null,
+      },
+    ]);
+    expect(rules.suggestions).toEqual({
+      "brief:d1": { state: "snoozed", untilMs: 1_800_000_000_000 },
+      "brief:d2": { state: "dismissed", untilMs: null },
+    });
+  });
+
+  it("counts a snooze whose time has passed as no state", () => {
+    const snoozed = { state: "snoozed" as const, untilMs: 1_000 };
+    expect(liveSuggestionState(snoozed, 999)).toBe(snoozed);
+    expect(liveSuggestionState(snoozed, 1_000)).toBeUndefined();
+    expect(liveSuggestionState({ state: "dismissed", untilMs: null }, 1_000_000)).toEqual({
+      state: "dismissed",
+      untilMs: null,
+    });
+    expect(liveSuggestionState(undefined)).toBeUndefined();
   });
 });
 
@@ -398,5 +469,88 @@ describe("the live client", () => {
     const [url, init] = vi.mocked(authenticatedFetch).mock.calls[0];
     expect(url).toBe("/v1/assistant/needs-you/T-14/snooze");
     expect(JSON.parse(String(init?.body))).toEqual({ until: 1_800_000_000, choice: "tomorrow" });
+  });
+
+  it("snoozes and dismisses a suggestion, encoding its id", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      json({ id: "brief:d1", state: "snoozed", until: 1_800_000_000 }),
+    );
+    expect(await snoozeSuggestion("brief:d1", new Date(1_800_000_000_500), "hour")).toEqual({
+      state: "snoozed",
+      untilMs: 1_800_000_000_000,
+    });
+    const [snoozeUrl, snoozeInit] = vi.mocked(authenticatedFetch).mock.calls[0];
+    expect(snoozeUrl).toBe("/v1/assistant/suggestions/brief%3Ad1/snooze");
+    expect(snoozeInit).toMatchObject({ method: "POST" });
+    expect(JSON.parse(String(snoozeInit?.body))).toEqual({ until: 1_800_000_000, choice: "hour" });
+
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      json({ id: "brief:d1", state: "dismissed", until: null }),
+    );
+    expect(await dismissSuggestion("brief:d1")).toEqual({ state: "dismissed", untilMs: null });
+    const [dismissUrl, dismissInit] = vi.mocked(authenticatedFetch).mock.calls[1];
+    expect(dismissUrl).toBe("/v1/assistant/suggestions/brief%3Ad1/dismiss");
+    expect(dismissInit).toMatchObject({ method: "POST", body: "{}" });
+  });
+
+  it("reads the person's rules and their suggestion states", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(json({ rules: [], suggestions: {} }));
+    expect(await getOttoRules()).toEqual({ rules: [], suggestions: {} });
+    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/assistant/rules");
+  });
+
+  it("saves a rule with only the fields it has", async () => {
+    const wire = {
+      id: "r1",
+      text: "Less like this: Look at the red build.",
+      trigger_kind: "automation_failing",
+      project_id: null,
+      from_suggestion: "brief:d1",
+      created_at: 1,
+      updated_at: 1,
+    };
+    vi.mocked(authenticatedFetch).mockResolvedValue(json(wire));
+    const saved = await createOttoRule({
+      text: "Less like this: Look at the red build.",
+      triggerKind: "automation_failing",
+      fromSuggestion: "brief:d1",
+    });
+    expect(saved).toMatchObject({ id: "r1", triggerKind: "automation_failing" });
+    const [url, init] = vi.mocked(authenticatedFetch).mock.calls[0];
+    expect(url).toBe("/v1/assistant/rules");
+    expect(init).toMatchObject({ method: "POST" });
+    expect(JSON.parse(String(init?.body))).toEqual({
+      text: "Less like this: Look at the red build.",
+      trigger_kind: "automation_failing",
+      from_suggestion: "brief:d1",
+    });
+  });
+
+  it("edits a rule's text and deletes a rule", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      json({
+        id: "r1",
+        text: "Less about web-app",
+        trigger_kind: null,
+        project_id: "p1",
+        from_suggestion: null,
+        created_at: 1,
+        updated_at: 2,
+      }),
+    );
+    expect(await updateOttoRule("r1", "Less about web-app")).toMatchObject({
+      id: "r1",
+      projectId: "p1",
+    });
+    const [patchUrl, patchInit] = vi.mocked(authenticatedFetch).mock.calls[0];
+    expect(patchUrl).toBe("/v1/assistant/rules/r1");
+    expect(patchInit).toMatchObject({ method: "PATCH" });
+    expect(JSON.parse(String(patchInit?.body))).toEqual({ text: "Less about web-app" });
+
+    vi.mocked(authenticatedFetch).mockResolvedValue(json({ deleted: true }));
+    await deleteOttoRule("r1");
+    const [deleteUrl, deleteInit] = vi.mocked(authenticatedFetch).mock.calls[1];
+    expect(deleteUrl).toBe("/v1/assistant/rules/r1");
+    expect(deleteInit).toMatchObject({ method: "DELETE" });
   });
 });

@@ -9,6 +9,7 @@ as the person; Otto only drafts it.
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,9 +19,12 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.signoffs import GATE_LABELS
 from omnigent.server.assistant_sessions import ASSISTANT_AGENT_NAME, ASSISTANT_TELL_ORIGIN
 from omnigent.server.assistant_settings import (
+    TRIGGER_KINDS,
     in_app_href,
     reject_unknown_fields,
     require_object,
+    suggestion_id,
+    valid_subject,
 )
 
 TELL_TEXT_MAX_CHARS = 4_000
@@ -48,6 +52,10 @@ _DO_FIELDS: dict[str, frozenset[str]] = {
     "sign_off": frozenset({"action", "project", "ticket", "label"}),
     "factory_on": frozenset({"action", "project"}),
 }
+TELL_SUGGESTIONS_MAX = 3
+SUGGESTION_TEXT_MAX_CHARS = 300
+SUGGESTION_WHY_MAX_CHARS = 200
+SUGGESTION_SOURCES_MAX = 3
 
 
 @dataclass(frozen=True)
@@ -61,6 +69,21 @@ class TellRef:
     label: str
     at: int | None
     mail_seq: int | None
+
+
+@dataclass(frozen=True)
+class TellSuggestion:
+    """A suggestion on Otto's message, with the trigger that raised it.
+
+    :param subject: The ticket, session or automation it's about, or ``None``.
+    :param sources: ``(label, href)`` pairs, each an in-app path.
+    """
+
+    text: str
+    why: str | None
+    sources: tuple[tuple[str, str], ...]
+    kind: str
+    subject: str | None
 
 
 def _invalid(message: str) -> OmnigentError:
@@ -104,7 +127,7 @@ def validate_tell(body: object) -> tuple[str, list[TellRef]]:
     :raises OmnigentError: ``INVALID_INPUT`` for a bad field, an unknown one, or too many refs.
     """
     fields = require_object(body, "Message")
-    reject_unknown_fields(fields, frozenset({"text", "refs"}), "Message")
+    reject_unknown_fields(fields, frozenset({"text", "refs", "suggestions"}), "Message")
     text = _text(fields.get("text"), "text", TELL_TEXT_MAX_CHARS)
     raw_refs = fields.get("refs")
     if raw_refs is None:
@@ -114,8 +137,64 @@ def validate_tell(body: object) -> tuple[str, list[TellRef]]:
     return text, [_tell_ref(entry) for entry in raw_refs]
 
 
-def tell_item(text: str, refs: list[TellRef]) -> NewConversationItem:
-    """Otto's assistant message: its text, then a receipt block per reference.
+def _suggestion_source(entry: object) -> tuple[str, str]:
+    fields = require_object(entry, "Source")
+    reject_unknown_fields(fields, frozenset({"label", "href"}), "Source")
+    href = fields.get("href")
+    if not in_app_href(href) or len(str(href)) > CARD_HREF_MAX_CHARS:
+        raise _invalid("A source's href must be a path inside Omnigent")
+    return _text(fields.get("label"), "label", REF_LABEL_MAX_CHARS), str(href)
+
+
+def _suggestion(entry: object) -> TellSuggestion:
+    fields = require_object(entry, "Suggestion")
+    reject_unknown_fields(fields, frozenset({"text", "why", "sources", "trigger"}), "Suggestion")
+    trigger = require_object(fields.get("trigger"), "trigger")
+    reject_unknown_fields(trigger, frozenset({"kind", "subject"}), "trigger")
+    if trigger.get("kind") not in TRIGGER_KINDS:
+        raise _invalid(f"trigger.kind must be one of {', '.join(TRIGGER_KINDS)}")
+    subject = trigger.get("subject")
+    if subject is not None and not valid_subject(subject):
+        raise _invalid("trigger.subject must be the id the nudge named")
+    why = fields.get("why")
+    sources = fields.get("sources") or []
+    if not isinstance(sources, list) or len(sources) > SUGGESTION_SOURCES_MAX:
+        raise _invalid(f"sources must be a list of at most {SUGGESTION_SOURCES_MAX}")
+    return TellSuggestion(
+        text=_text(fields.get("text"), "text", SUGGESTION_TEXT_MAX_CHARS),
+        why=None if why is None else _text(why, "why", SUGGESTION_WHY_MAX_CHARS),
+        sources=tuple(_suggestion_source(source) for source in sources),
+        kind=str(trigger["kind"]),
+        subject=subject,
+    )
+
+
+def validate_tell_suggestions(body: object) -> list[TellSuggestion]:
+    """The suggestions of a ``tell_person`` body, at most :data:`TELL_SUGGESTIONS_MAX`."""
+    raw = require_object(body, "Message").get("suggestions")
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > TELL_SUGGESTIONS_MAX:
+        raise _invalid(f"suggestions must be a list of at most {TELL_SUGGESTIONS_MAX}")
+    return [_suggestion(entry) for entry in raw]
+
+
+def suggestion_block(suggestion: TellSuggestion) -> dict[str, Any]:
+    """The content block a suggestion renders from, with the id its controls act on."""
+    return {
+        "type": "suggestion",
+        "id": suggestion_id(suggestion.kind, suggestion.subject, secrets.token_hex(4)),
+        "text": suggestion.text,
+        "why": suggestion.why,
+        "sources": [{"label": label, "href": href} for label, href in suggestion.sources],
+        "trigger": {"kind": suggestion.kind, "subject": suggestion.subject},
+    }
+
+
+def tell_item(
+    text: str, refs: list[TellRef], suggestions: list[TellSuggestion] | None = None
+) -> NewConversationItem:
+    """Otto's assistant message: its text, a receipt block per reference, then its suggestions.
 
     Its ``origin`` marks it as told, so the chat and the unread dot count it.
     """
@@ -129,6 +208,7 @@ def tell_item(text: str, refs: list[TellRef]) -> NewConversationItem:
         if ref.at is not None:
             receipt["at"] = ref.at
         content.append(receipt)
+    content.extend(suggestion_block(suggestion) for suggestion in suggestions or ())
     return NewConversationItem(
         type="message",
         response_id=generate_task_id(),
