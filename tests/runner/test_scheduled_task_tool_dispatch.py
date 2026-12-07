@@ -692,10 +692,12 @@ class _ProjectsClient(_RecordingClient):
         *,
         create_status: int = 200,
         info: _Resp | None = None,
+        list_failure: _Resp | httpx.HTTPError | None = None,
     ) -> None:
         super().__init__(info=info)
         self.projects = projects
         self.create_status = create_status
+        self.list_failure = list_failure
 
     async def get(
         self, url: str, *, params: dict[str, str] | None = None, timeout: object = None
@@ -703,6 +705,10 @@ class _ProjectsClient(_RecordingClient):
         if url != "/v1/projects":
             return await super().get(url, params=params, timeout=timeout)
         self.calls.append(("GET", url, params))
+        if isinstance(self.list_failure, httpx.HTTPError):
+            raise self.list_failure
+        if self.list_failure is not None:
+            return self.list_failure
         return _Resp(body={"data": list(self.projects), "has_more": False})
 
     async def post(
@@ -751,11 +757,20 @@ async def test_project_name_is_sent_as_the_resolved_project_id(
     args: dict[str, object] = {**_REVIEW_FIELDS, "project_name": "  triage "}
     if tool_name == "sys_scheduled_task_update":
         args["scheduled_task_id"] = _TASK_ID
-    await _execute_scheduled_task_tool(tool_name, json.dumps(args), server_client=client)
+    await _execute_scheduled_task_tool(
+        tool_name, json.dumps(args), server_client=client, conversation_id="conv_source"
+    )
 
     assert [url for verb, url, _ in client.calls if verb == "GET"].count("/v1/info") == 1
     creates = [body for verb, url, body in client.calls if (verb, url) == ("POST", "/v1/projects")]
     assert creates == ([{"name": "triage"}] if created else [])
+    writes = [call for call in client.calls if call[0] in ("POST", "PATCH")]
+    project_headers = [
+        headers
+        for call, headers in zip(writes, client.headers, strict=True)
+        if call[1] == "/v1/projects"
+    ]
+    assert project_headers == [{ORCHESTRATION_SOURCE_HEADER: "conv_source"}] * len(creates)
     _, url, body = client.calls[-1]
     assert url.startswith("/v1/scheduled-tasks")
     assert body is not None and body["project_id"] == filed_into
@@ -895,11 +910,20 @@ async def test_create_skips_the_default_project(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("create_status", [500, 403], ids=["server-error", "not-permitted"])
+@pytest.mark.parametrize(
+    ("create_status", "list_failure"),
+    [
+        (500, None),
+        (403, None),
+        (200, _Resp(status_code=500, body={"detail": "boom"})),
+        (200, httpx.ConnectError("connection refused")),
+    ],
+    ids=["server-error", "not-permitted", "list-fails", "transport-error"],
+)
 async def test_create_fails_before_scheduling_when_the_default_project_cannot_be_made(
-    create_status: int,
+    create_status: int, list_failure: _Resp | httpx.HTTPError | None
 ) -> None:
-    client = _ProjectsClient([], create_status=create_status)
+    client = _ProjectsClient([], create_status=create_status, list_failure=list_failure)
     out = await _execute_scheduled_task_tool(
         "sys_scheduled_task_create",
         json.dumps(_PLAIN_CREATE),
