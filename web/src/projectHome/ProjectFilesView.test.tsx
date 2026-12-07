@@ -1333,3 +1333,165 @@ describe("Factory files", () => {
     });
   });
 });
+
+it("retains refused and reopened link drafts across delayed saves", async () => {
+  let refuse = true;
+  let completeSave: ((response: Response) => void) | undefined;
+  const writes: unknown[] = [];
+  serve((path, init) => {
+    if (path === `${base}/files/links` && init?.method === "POST") {
+      writes.push(JSON.parse(String(init.body)));
+      return refuse
+        ? json({ error: { message: "Use an HTTP or HTTPS link", code: "invalid_input" } }, 400)
+        : new Promise<Response>((resolve) => {
+            completeSave = resolve;
+          });
+    }
+    return undefined;
+  });
+  const client = show(
+    <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Save link" }));
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Design doc" } });
+  fireEvent.change(screen.getByLabelText("URL"), { target: { value: "https://example.com/doc" } });
+  fireEvent.change(screen.getByLabelText("Description (optional)"), { target: { value: "Draft" } });
+  fireEvent.click(screen.getAllByRole("button", { name: "Save link" }).at(-1)!);
+  await screen.findByText("Use an HTTP or HTTPS link");
+  expect(screen.getByLabelText("Title")).toHaveValue("Design doc");
+  refuse = false;
+  fireEvent.click(screen.getAllByRole("button", { name: "Save link" }).at(-1)!);
+  await waitFor(() => expect(screen.getByLabelText("Title")).toBeDisabled());
+  expect(screen.getByLabelText("URL")).toBeDisabled();
+  expect(screen.getByLabelText("Description (optional)")).toBeDisabled();
+  await waitFor(() => expect(completeSave).toBeDefined());
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByLabelText("URL")).not.toBeInTheDocument());
+  fireEvent.click(screen.getByRole("button", { name: "Save link" }));
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Another draft" } });
+  fireEvent.change(screen.getByLabelText("URL"), {
+    target: { value: "https://example.com/another" },
+  });
+  completeSave!(json({ ...file, type: "link", link_url: "https://example.com/doc" }, 201));
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  expect(screen.getByLabelText("Title")).toHaveValue("Another draft");
+  expect(screen.getByLabelText("URL")).toHaveValue("https://example.com/another");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(writes).toEqual(
+    Array(2).fill({
+      title: "Design doc",
+      link_url: "https://example.com/doc",
+      description: "Draft",
+      folder: "",
+    }),
+  );
+});
+
+it("opens and edits saved links without content or comment requests", async () => {
+  const saved = {
+    ...file,
+    type: "link",
+    bytes: 0,
+    content_type: "application/x.omnigent-link",
+    link_url: "https://example.com/doc",
+  };
+  let updated: unknown;
+  serve((path, init) => {
+    if (path === `${base}/files/file/link` && init?.method === "PATCH") {
+      updated = JSON.parse(String(init.body));
+      return json({ ...saved, title: "Revised title" });
+    }
+    if (path === `${base}/files/file`) return json(saved);
+    return undefined;
+  });
+  show(
+    <ProjectFileViewer
+      projectId="project"
+      fileId="file"
+      level={LEVEL_EDIT}
+      onClose={vi.fn()}
+      onDeleted={vi.fn()}
+    />,
+  );
+  const link = await screen.findByRole("link", { name: "Open link: https://example.com/doc" });
+  expect(link).toHaveAttribute("href", "https://example.com/doc");
+  expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  expect(screen.queryByRole("button", { name: "Download" })).not.toBeInTheDocument();
+  expect(
+    vi
+      .mocked(authenticatedFetch)
+      .mock.calls.some(([path]) => /\/(content|comments)$/.test(String(path))),
+  ).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Edit link" }));
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Revised title" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save link" }));
+  await waitFor(() =>
+    expect(updated).toEqual({ title: "Revised title", link_url: saved.link_url, description: "" }),
+  );
+});
+
+it("keeps saved links read-only for viewers and refuses unsafe stored destinations", async () => {
+  serve((path) =>
+    path === `${base}/files/file`
+      ? json({ ...file, type: "link", link_url: "javascript:alert(1)" })
+      : undefined,
+  );
+  show(
+    <ProjectFileViewer
+      projectId="project"
+      fileId="file"
+      level={LEVEL_READ}
+      onClose={vi.fn()}
+      onDeleted={vi.fn()}
+    />,
+  );
+  await screen.findByText("This link cannot be opened safely.");
+  expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Edit link" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Delete file…" })).not.toBeInTheDocument();
+});
+
+it.each([405, 501])(
+  "disables unsupported saved links across surfaces while keeping uploads available (%s)",
+  async (status) => {
+    serve((path, init) =>
+      path === `${base}/files/links` && init?.method === "POST"
+        ? json({ detail: "Method not available" }, status)
+        : undefined,
+    );
+    show(
+      <>
+        <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />
+        <FactoryTicketAttachments
+          projectId="project"
+          ticketId="ticket"
+          level={LEVEL_EDIT}
+          canEdit
+        />
+      </>,
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "Save link" })[0]!);
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Document" } });
+    fireEvent.change(screen.getByLabelText("URL"), {
+      target: { value: "https://example.com/doc" },
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save link" }).at(-1)!);
+    await screen.findAllByText("Saved links are not available on this server. Uploads still work.");
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole("button", { name: "Save link" })
+          .every((button) => button.hasAttribute("disabled")),
+      ).toBe(true),
+    );
+    expect(screen.getByLabelText("Title")).toHaveValue("Document");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: "Upload" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Upload file" })).toBeEnabled();
+    expect(
+      screen
+        .getAllByRole("button", { name: "Save link" })
+        .every((button) => button.hasAttribute("disabled")),
+    ).toBe(true);
+  },
+);

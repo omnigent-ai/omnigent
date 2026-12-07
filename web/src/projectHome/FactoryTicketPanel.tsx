@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent,
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
@@ -39,6 +40,13 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { canReturnFocusTo } from "@/lib/focusReturn";
+import {
+  isComposerAltNewlineKey,
+  isComposerSendKey,
+  readSubmitWithModEnter,
+} from "@/lib/composerSendShortcutPreferences";
+import { insertComposerText } from "@/lib/composerText";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import {
   commentOnTicket,
   factoryKeys,
@@ -75,7 +83,6 @@ import {
 } from "./FactoryTicketInlineEditor";
 import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
-import { submitOnCommandEnter } from "./factoryFormKeys";
 import {
   clearSentFactoryDrafts,
   dropDraftsOnRefusal,
@@ -753,6 +760,7 @@ function TicketActivity({
   commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
   const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
+  const isMobile = useIsMobileViewport();
   const queryClient = useQueryClient();
   // One per ticket, so a post still pending when the panel reopens, or sign-in settles, isn't
   // made twice.
@@ -772,9 +780,21 @@ function TicketActivity({
   );
   function post(event: FormEvent) {
     event.preventDefault();
-    // Ctrl/Cmd+Enter submits even while the button is disabled, so a pending post is checked here.
+    // Keyboard submits can arrive while the button is disabled.
     if (text.trim() && queryClient.isMutating({ mutationKey }) === 0) {
       comment.mutate({ sent: text, sender: factoryDraftSender() });
+    }
+  }
+  function commentKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.defaultPrevented || isImeCompositionKeyEvent(event)) return;
+    if (isComposerAltNewlineKey(event)) {
+      event.preventDefault();
+      const input = event.currentTarget;
+      const retainedLength = input.value.length - (input.selectionEnd - input.selectionStart);
+      if (input.maxLength < 0 || retainedLength < input.maxLength) insertComposerText(input, "\n");
+    } else if (isComposerSendKey(event, readSubmitWithModEnter(), isMobile)) {
+      event.preventDefault();
+      if (!event.repeat) event.currentTarget.form?.requestSubmit();
     }
   }
   return (
@@ -800,7 +820,7 @@ function TicketActivity({
             rows={3}
             roles={roles}
             onValueChange={setText}
-            onKeyDown={submitOnCommandEnter}
+            onKeyDown={commentKeyDown}
           />
           {comment.isError && <WriteError error={comment.error} />}
           <Button type="submit" size="sm" className="self-end" disabled={!text.trim() || posting}>

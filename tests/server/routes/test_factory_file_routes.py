@@ -648,3 +648,129 @@ async def test_disabled_file_access_refuses_without_queries(
         assert not statements
     finally:
         factory.close()
+
+
+async def test_saved_links_share_scoped_listing_folders_and_ticket_lifecycle(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Critical journey: blobless links retain file permissions, provenance and cleanup."""
+    client, app, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    tickets_url = f"/v1/projects/{project_id}/tickets"
+    ticket = _ok(await client.post(tickets_url, json={"title": "Design"}, headers=AS_ALICE))
+    fields = {
+        "title": "Design document",
+        "link_url": "https://EXAMPLE.com/doc?q=1#plan",
+        "description": "Working draft",
+        "folder": "design",
+        "ticket_id": ticket["id"],
+    }
+
+    def no_blob_io(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("A saved link must not read, write or delete blob bytes")
+
+    artifacts = _blobs(app)
+    for operation in ("get", "put", "delete"):
+        monkeypatch.setattr(artifacts, operation, no_blob_io)
+    saved = _created(await client.post(url + "/links", json=fields, headers=AS_ALICE))
+    assert (saved["type"], saved["kind"], saved["bytes"]) == ("link", "upload", 0)
+    assert saved["link_url"] == "https://example.com/doc?q=1#plan"
+    assert saved["folder"] == "design" and saved["ticket_id"] == ticket["id"]
+    assert _ok(await client.get(f"{url}/{saved['id']}", headers=AS_ALICE)) == saved
+    # Even cache validation must not pretend a link has downloadable bytes.
+    assert (
+        await client.get(saved["url"], headers={**AS_ALICE, "If-None-Match": "*"})
+    ).status_code == 400
+    attachments = f"{tickets_url}/{ticket['id']}/attachments"
+    [entry] = _ok(await client.get(attachments, headers=AS_ALICE))["data"]
+    assert entry["file"] == saved and entry["output"]["file_id"] == saved["id"]
+    assert "link_url" not in entry["output"]
+    agent_headers = _from_agent(db_uri, ALICE)
+    edit = {"title": "Final design", "link_url": "https://example.com/final"}
+    for method, path, body in (
+        ("PATCH", f"{url}/{saved['id']}/link", edit),
+        ("PATCH", f"{url}/{saved['id']}", {"folder": "other"}),
+        ("DELETE", f"{url}/{saved['id']}", None),
+    ):
+        assert (
+            await client.request(method, path, json=body, headers=agent_headers)
+        ).status_code == 403
+    updated = _ok(await client.patch(f"{url}/{saved['id']}/link", json=edit, headers=AS_ALICE))
+    assert updated["title"] == "Final design" and updated["description"] == ""
+    assert updated["kind"] == "upload" and updated["ticket_id"] == ticket["id"]
+    moved = _ok(
+        await client.patch(f"{url}/{saved['id']}", json={"folder": "archive"}, headers=AS_ALICE)
+    )
+    assert moved["folder"] == "archive" and moved["link_url"] == edit["link_url"]
+    [entry] = _ok(await client.get(attachments, headers=AS_ALICE))["data"]
+    assert entry["file"]["link_url"] == edit["link_url"]
+    assert "link_url" not in entry["output"]
+    agent_link = _created(
+        await client.post(
+            url + "/links", json={**fields, "ticket_id": None}, headers=agent_headers
+        )
+    )
+    assert agent_link["kind"] == "artifact" and agent_link["session_id"] is not None
+    first = _ok(await client.get(url, params={"limit": 1}, headers=AS_ALICE))
+    rest = _ok(
+        await client.get(url, params={"limit": 1, "after": first["next_cursor"]}, headers=AS_ALICE)
+    )
+    assert [item["id"] for item in first["data"] + rest["data"]] == [agent_link["id"], saved["id"]]
+    _ok(await client.patch(f"{url}/{agent_link['id']}/link", json=edit, headers=agent_headers))
+    _ok(await client.delete(f"{url}/{agent_link['id']}", headers=agent_headers))
+    _share(db_uri, project_id, LEVEL_READ)
+    assert (await client.get(f"{url}/{saved['id']}", headers=AS_BOB)).status_code == 200
+    assert (await client.post(url + "/links", json=fields, headers=AS_BOB)).status_code == 403
+    assert (
+        await client.patch(f"{url}/{saved['id']}/link", json=edit, headers=AS_BOB)
+    ).status_code == 403
+    assert (await client.delete(f"{url}/{saved['id']}", headers=AS_BOB)).status_code == 403
+    # Output history survives link deletion without retaining its previous destination.
+    _ok(await client.delete(f"{url}/{saved['id']}", headers=AS_ALICE))
+    [entry] = _ok(await client.get(attachments, headers=AS_ALICE))["data"]
+    assert entry["file"] is None and "link_url" not in entry["output"]
+    # Ticket deletion uses its output events and the coordinated blobless cleanup.
+    saved = _created(await client.post(url + "/links", json=fields, headers=AS_ALICE))
+    assert app.state.factory.delete_ticket(project_id, ticket["id"]) is True
+    assert app.state.factory.file_store.get(saved["id"]) is None
+
+
+async def test_saved_link_validation_and_failed_attachment_leave_no_file(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Critical data safety: invalid metadata and failed output publication leave no link."""
+    client, app, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    fields = {"title": "Document", "link_url": "https://example.com/doc"}
+    for invalid in (
+        {"title": " "},
+        {"link_url": "javascript:alert(1)"},
+        {"description": "😀" * files.DESCRIPTION_MAX_CHARS},
+        {"ticket_id": "0" * 32},
+    ):
+        assert (
+            await client.post(url + "/links", json={**fields, **invalid}, headers=AS_ALICE)
+        ).status_code in (400, 404)
+    ticket = _ok(
+        await client.post(
+            f"/v1/projects/{project_id}/tickets", json={"title": "Draft"}, headers=AS_ALICE
+        )
+    )
+
+    def full(*_args: Any, **_kwargs: Any) -> Any:
+        raise ticket_store_module.TicketEventCapError("Activity is full")
+
+    monkeypatch.setattr(app.state.factory.tickets, "append_event", full)
+    failed = await client.post(
+        url + "/links", json={**fields, "ticket_id": ticket["id"]}, headers=AS_ALICE
+    )
+    assert failed.status_code == 409
+    assert _ok(await client.get(url, headers=AS_ALICE))["data"] == []
+    saved = _created(await client.post(url + "/links", json=fields, headers=AS_ALICE))
+    oversized = await client.patch(
+        f"{url}/{saved['id']}/link",
+        json={**fields, "description": "😀" * files.DESCRIPTION_MAX_CHARS},
+        headers=AS_ALICE,
+    )
+    assert oversized.status_code == 400
+    assert _ok(await client.get(f"{url}/{saved['id']}", headers=AS_ALICE))["description"] == ""

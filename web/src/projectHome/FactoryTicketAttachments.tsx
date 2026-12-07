@@ -3,6 +3,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { factoryFilesUnsupported, factoryKeys, listTicketAttachments } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 import { FilePages, ProjectFileRow, ProjectFileUpload, fileReadDenied } from "./ProjectFiles";
+import { ProjectLinkCreate } from "./ProjectLinks";
 import { ProjectFileViewer } from "./ProjectFileViewer";
 
 export function FactoryTicketAttachments({
@@ -57,7 +58,12 @@ export function FactoryTicketAttachments({
         <p className="text-sm text-muted-foreground">No attachments loaded.</p>
       )}
       <FilePages query={attachments} label="attachments" />
-      {canEdit && !accessLost && <ProjectFileUpload projectId={projectId} ticketId={ticketId} />}
+      {canEdit && !accessLost && (
+        <div className="flex flex-wrap gap-2">
+          <ProjectFileUpload projectId={projectId} ticketId={ticketId} />
+          <ProjectLinkCreate projectId={projectId} ticketId={ticketId} />
+        </div>
+      )}
       {fileId && !accessLost && (
         <ProjectFileViewer
           key={fileId}

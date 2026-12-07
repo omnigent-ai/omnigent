@@ -17,7 +17,6 @@ import {
   ChevronsRightLeftIcon,
   Rows3Icon,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -46,6 +45,8 @@ import { finishedSummary } from "@/lib/factoryStages";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
+import { LANE_DIVIDER_CLASS } from "./factoryBoardStyles";
+import { StageBadge } from "./FactoryStageAppearance";
 
 /** Past this many lanes, the rest start collapsed and load their counts when opened. */
 export const OPEN_LANES = TICKET_COUNTS_MAX_LANES;
@@ -276,22 +277,23 @@ export function FactoryTicketGroups({
       style={{ paddingBottom: overlayClearance }}
     >
       <div className="flex min-w-fit flex-col gap-2">
-        <div className="sticky top-0 z-10 grid gap-3 bg-background px-2 pb-1" style={columns}>
+        <div className="sticky top-0 z-10 grid gap-4 bg-background px-2 pb-1" style={columns}>
           {stages.map((stage) => {
             const count = stageCounts.get(stage.id);
             const fold = foldControlFor?.(stage);
             return (
               <h2
                 key={stage.id}
-                className="flex items-center justify-between gap-1 px-1.5 pt-1.5 text-sm font-medium text-muted-foreground"
+                className="flex h-9 items-center justify-between gap-1 text-sm font-medium text-muted-foreground"
               >
-                <Badge className="border-transparent bg-muted text-foreground">{stage.name}</Badge>
-                <span className="flex items-center gap-1">
+                <StageBadge stage={stage} showInstructions className="h-6 rounded-md px-2.5" />
+                <span className="flex h-6 items-center gap-1">
                   {count && <span className="tabular-nums">{formatTicketCount(count)}</span>}
                   {fold && (
                     <Button
                       variant="ghost"
                       size="icon-xs"
+                      className="size-6"
                       data-fold-finished=""
                       aria-label="Fold finished stages"
                       title="Fold finished stages"
@@ -414,11 +416,7 @@ function GroupLane({
     (countsSource.isPending || countsSource.isFetching);
   const label = laneLabel(group, lane);
   return (
-    <section
-      aria-label={`${label} lane`}
-      data-testid="factory-group-lane"
-      className="rounded-xl bg-muted/30"
-    >
+    <section aria-label={`${label} lane`} data-testid="factory-group-lane" className="border-t">
       <div className="sticky left-0 flex w-fit items-center gap-2">
         <h3>
           <button
@@ -455,7 +453,7 @@ function GroupLane({
         )}
       </div>
       {open && (
-        <div className="grid gap-3 px-2 pb-2" style={columns}>
+        <div className="grid gap-4 px-2 pb-2" style={columns}>
           {stages.map((stage) => (
             <GroupCell
               key={stage.id}
@@ -490,7 +488,10 @@ function FinishedCell({
       role="group"
       aria-label={`Finished: ${label}`}
       title={label}
-      className="flex items-start justify-between gap-1 px-1.5 pt-1.5 text-sm text-muted-foreground"
+      className={cn(
+        "relative flex items-start justify-between gap-1 px-1.5 pt-1.5 text-sm text-muted-foreground",
+        LANE_DIVIDER_CLASS,
+      )}
     >
       Finished
       {total !== undefined && <span className="tabular-nums">{total}</span>}
@@ -552,7 +553,11 @@ function GroupCell({
     );
   }
   return (
-    <div role="group" aria-label={stage.name} className="flex min-w-0 flex-col">
+    <div
+      role="group"
+      aria-label={stage.name}
+      className={cn("relative flex min-w-0 flex-col", LANE_DIVIDER_CLASS)}
+    >
       {count && (count.count > 0 || count.more) && (
         <span className="self-end px-1.5 pb-1 text-xs text-muted-foreground tabular-nums">
           {formatTicketCount(count)}
