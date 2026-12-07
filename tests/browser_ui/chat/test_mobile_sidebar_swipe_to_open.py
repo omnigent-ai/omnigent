@@ -126,13 +126,33 @@ def _drag(
 ) -> dict[str, float]:
     """Drag one finger by (dx, dy); return the drawer's box just before lifting."""
     _record_input(page)
-    _send_touch(cdp, {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
+    # The hook measures event timestamps, so scheduling delays must not become a hold.
+    start_time = time.time()
+    step_seconds = step_ms / 1000
+    _send_touch(
+        cdp,
+        {"type": "touchStart", "touchPoints": [{"x": x, "y": y}], "timestamp": start_time},
+    )
     for step in range(1, steps + 1):
         point = {"x": x + dx * step / steps, "y": y + dy * step / steps}
-        _send_touch(cdp, {"type": "touchMove", "touchPoints": [point]})
+        _send_touch(
+            cdp,
+            {
+                "type": "touchMove",
+                "touchPoints": [point],
+                "timestamp": start_time + step * step_seconds,
+            },
+        )
         page.wait_for_timeout(step_ms)
     box_before_lift = _drawer_box(page)
-    _send_touch(cdp, {"type": "touchEnd", "touchPoints": []})
+    _send_touch(
+        cdp,
+        {
+            "type": "touchEnd",
+            "touchPoints": [],
+            "timestamp": start_time + (steps + 1) * step_seconds,
+        },
+    )
     return box_before_lift
 
 
