@@ -4418,9 +4418,10 @@ def test_slack_unlink_stops_only_the_owners_manager(
     db_uri: str,
     created_by_link: bool,
     cleanup_fails: bool,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from sqlalchemy import event
+
     from omnigent.factory.beta.slack_manager import stop_manager
     from omnigent.server.auth import LEVEL_READ
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -4448,15 +4449,20 @@ def test_slack_unlink_stops_only_the_owners_manager(
         stop_manager(store, _uid("project"), binding, actor="other@example.com")
     assert store.get(task_id).state == "active"
 
-    def refuse_cleanup(task_id: str) -> int:
-        raise ValueError("private grant failure")
+    # A database outage during grant deletion must not undo an owner's manager retirement.
+    def refuse_cleanup(cursor: Any, statement: str, parameters: Any, context: Any) -> None:
+        if statement.lstrip().startswith("DELETE") and "scheduled_task_shares" in statement:
+            cursor.execute('SELECT * FROM "private grant failure"')
 
-    with monkeypatch.context() as fault:
-        if cleanup_fails:
-            fault.setattr(permissions, "delete_for_scheduled_task", refuse_cleanup)
+    if cleanup_fails:
+        event.listen(permissions._engine, "do_execute", refuse_cleanup)
+    try:
         stop_manager(
             store, _uid("project"), binding, actor="owner@example.com", permissions=permissions
         )
+    finally:
+        if cleanup_fails:
+            event.remove(permissions._engine, "do_execute", refuse_cleanup)
     assert task_id not in {task.id for task in store.list_active()}
     if cleanup_fails:
         assert "grant cleanup" in caplog.text

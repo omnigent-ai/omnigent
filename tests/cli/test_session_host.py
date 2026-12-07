@@ -287,26 +287,31 @@ def test_sync_client_resends_only_a_wrong_replica_miss_once(
     assert keys == expected_keys
 
 
+# Keep the transition grid once per replay policy; repair only needs endpoint wiring coverage.
+_MANAGER_REFUSALS = [
+    (("host-owner",), True),
+    (("host-owner", "host-owner"), False),
+    (("host-owner", None), True),
+    ((None, None), False),
+    (("host-owner", None, None), False),
+]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "path,method,replay_safe",
+    "path,method,replay_safe,refusals,succeeds",
     [
-        ("/v1/projects/project/slack/links", "POST", True),
-        ("/v1/projects/project/slack/links/link/repair", "POST", True),
-        ("/v1/scheduled-tasks/task", "PATCH", True),
-        ("/v1/scheduled-tasks/task", "PATCH", False),
+        (path, method, True, refusals, succeeds)
+        for path, method in [
+            ("/v1/projects/project/slack/links", "POST"),
+            ("/v1/scheduled-tasks/task", "PATCH"),
+        ]
+        for refusals, succeeds in _MANAGER_REFUSALS
+    ]
+    + [
+        ("/v1/projects/project/slack/links/link/repair", "POST", True, ("host-owner",), True),
+        ("/v1/scheduled-tasks/task", "PATCH", False, ("host-owner",), False),
     ],
-)
-@pytest.mark.parametrize(
-    "refusals,succeeds",
-    [
-        (("host-owner",), True),
-        (("host-owner", "host-owner"), False),
-        (("host-owner", None), True),
-        ((None, None), False),
-        (("host-owner", None, None), False),
-    ],
-    ids=["named", "repeated-named", "named-keyless", "repeated-keyless", "named-repeated-keyless"],
 )
 async def test_manager_setup_retries_a_named_host_only_once(
     path: str,
@@ -355,3 +360,41 @@ async def test_manager_setup_retries_a_named_host_only_once(
     assert response.status_code == (200 if succeeds else 400)
     if not succeeds:
         assert response.json()["error"]["message"] == "Your host just moved; try again."
+
+
+@pytest.mark.asyncio
+async def test_ordinary_patch_stream_is_not_buffered_before_network_refusal() -> None:
+    # Early network refusal must not consume an ordinary stream just because its URL is PATCH.
+    from omnigent.session_host import SessionRoutingTransport
+
+    consumed = False
+    requests: list[str] = []
+
+    async def content():
+        nonlocal consumed
+        consumed = True
+        yield b'{"name":"streamed edit"}'
+
+    class RefusingNetwork(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert not consumed
+            requests.append(str(request.url))
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "wrong_replica",
+                        "slice_key": None,
+                        "message": "Original refusal",
+                    }
+                },
+            )
+
+    async with httpx.AsyncClient(
+        transport=SessionRoutingTransport(transport=RefusingNetwork()),
+        base_url="http://localhost",
+    ) as client:
+        result = await client.patch("/v1/scheduled-tasks/task", content=content())
+    assert result.status_code == 400 and result.json()["error"]["message"] == "Original refusal"
+    assert requests == ["http://localhost/v1/scheduled-tasks/task"]
+    assert not consumed

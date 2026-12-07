@@ -262,6 +262,8 @@ the header menu), and each place is a separate entry point.
   A client link replaces the workspace ID, including a manually entered value;
   archive links and raw channel IDs preserve a manually entered workspace ID.
   Linking also creates one private continuing Slack manager automation for the channel.
+  Scheduling runs on the session plane today; moving per-project Factory automation scheduling
+  to the project service is planned for a later change.
   Settings show Active, Paused, Needs repair or Lead not started. Repair is offered only
   for managers that need repair; paused managers show "Resume from Automations." Repair
   preserves a usable continuation session and never resumes a paused manager.

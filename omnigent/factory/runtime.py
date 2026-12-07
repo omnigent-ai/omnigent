@@ -561,6 +561,12 @@ class FactoryRuntime:
         except Exception:
             _logger.warning("Couldn't queue Factory usage", exc_info=True)
 
+    def configure_slack_managers(self, app_state: Any) -> None:
+        """Install lazy session adapters without opening Factory stores."""
+        from omnigent.factory.slack_manager_sessions import configure_slack_managers
+
+        configure_slack_managers(self, app_state)
+
     def may_be_enabled(self) -> bool:
         """Whether an unknown project owner could have Factory enabled. Runs no query."""
         return self._may_be_enabled is None or self._may_be_enabled()

@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import uuid
+from functools import partial
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
 
+from omnigent.db import envelope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import current_workspace_id
-from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.kinds import COUNTER_KIND_CODE
+from omnigent.factory.beta.slack_manager import (
+    manager_configuration,
+    stop_deleted_project_managers,
+)
 from omnigent.factory.beta.store import (
     WORKSPACE_SCOPE,
     Claimed,
@@ -22,6 +27,11 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from omnigent.factory.beta.workers import run_sweep
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock
 
 pytestmark = pytest.mark.usefixtures("_beta_registry")
@@ -123,56 +133,91 @@ def test_a_moved_binding_locks_both_claims_before_any_counter(
 
 @pytest.mark.parametrize("failure", ["refusal", "cipher", "storage"])
 def test_cleanup_refusal_skips_one_project_and_still_walks_claims(
+    db_uri: str,
     store: SqlAlchemyBetaFactoryStore,
+    request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     failure: str,
 ) -> None:
-    from omnigent.errors import ErrorCode, OmnigentError
-
+    # Real boundary failures must spare healthy projects and leave refused cleanup retryable.
+    runtime = FactoryRuntime(
+        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
+    )
+    request.addfinalizer(runtime.close)
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    runtime.slack_manager_tasks = lambda: tasks
+    runtime.slack_manager_permissions = SqlAlchemyPermissionStore(db_uri)
+    prepare = partial(stop_deleted_project_managers, runtime)
+    cipher = _XorCipher()
     # Both projects are deleted. Their bindings and claims outlive them.
     refused, healthy = "1" * 32, "2" * 32
+    managers: dict[str, str] = {}
     for project_id, channel in ((refused, "C0REFUSED"), (healthy, "C0HEALTHY")):
-        store.put_with_claim(
-            project_id,
-            "slack_binding",
-            uuid.uuid4().hex,
-            {"v": 1, "channel_id": channel},
-            claim_kind="slack_channel",
+        binding, manager = uuid.uuid4().hex, uuid.uuid4().hex
+        managers[project_id] = manager
+        tasks.create(
+            manager,
+            "Slack manager",
+            **manager_configuration(project_id, binding, channel),
+            user_id="owner@example.com",
+            agent_id=uuid.uuid4().hex,
+            timezone="UTC",
         )
+        payload = {
+            "v": 1,
+            "channel_id": channel,
+            "linked_by": "owner@example.com",
+            "manager_task_id": manager,
+            "created_manager_task_id": manager,
+        }
+        store.put_with_claim(
+            project_id, "slack_binding", binding, payload, claim_kind="slack_channel"
+        )
+        if failure == "cipher" and project_id == refused:
+            with monkeypatch.context() as encryption:
+                encryption.setitem(envelope._ciphers, envelope.FACTORY_ENVELOPE_DOMAIN, cipher)
+                with store._engine.begin() as connection:
+                    connection.execute(
+                        sa.update(SqlBetaFactoryDoc)
+                        .where(
+                            SqlBetaFactoryDoc.project_id == project_id,
+                            SqlBetaFactoryDoc.kind == _code("slack_binding"),
+                        )
+                        .values(payload=payload)
+                    )
     for index in range(3):
         store.put_doc(healthy, "note", f"k{index}", {"v": 1})
-    # The healthy project takes several delete batches, but preparation happens once.
+    # Several delete batches must finish despite the other project's refusal.
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
-    prepared = []
+    lease = f"slack-manager-cleanup:{current_workspace_id()}:{refused}"
+    if failure == "refusal":
+        assert runtime.beta.acquire_lease(lease, "private cleanup details", 3600) == {}
 
-    def prepare(project_id: str) -> None:
-        assert current_workspace_id() == 0
-        prepared.append(project_id)
-        if failure == "cipher":
-            store.list_docs_after_gate(project_id, "slack_binding")
-        elif project_id == refused:
-            if failure == "storage":
-                from sqlalchemy.exc import SQLAlchemyError
+    def unavailable_storage(cursor: Any, statement: str, parameters: Any, context: Any) -> None:
+        if (
+            statement.lstrip().startswith("SELECT")
+            and "beta_factory_docs.payload" in statement
+            and any(
+                value == refused for row in context.compiled_parameters for value in row.values()
+            )
+        ):
+            cursor.execute('SELECT * FROM "private cleanup details"')
 
-                raise SQLAlchemyError("private cleanup details")
-            raise OmnigentError("private cleanup details", code=ErrorCode.CONFLICT)
-
-    read_bindings = store.list_docs_after_gate
-
-    def cipher_outage(project_id: str, *args: Any, **kwargs: Any) -> Any:
-        if project_id == refused:
-            raise EnvelopeCipherUnavailableError("private cleanup details")
-        return read_bindings(project_id, *args, **kwargs)
-
-    with monkeypatch.context() as fault:
-        if failure == "cipher":
-            fault.setattr(store, "list_docs_after_gate", cipher_outage)
+    if failure == "storage":
+        sa.event.listen(runtime.beta._engine, "do_execute", unavailable_storage)
+    try:
         run_sweep(store, holder="cleanup-test", before_delete=prepare, sleep=lambda _seconds: None)
-    assert prepared == [refused, healthy]
+    finally:
+        if failure == "storage":
+            sa.event.remove(runtime.beta._engine, "do_execute", unavailable_storage)
+    if failure == "cipher":
+        monkeypatch.setitem(envelope._ciphers, envelope.FACTORY_ENVELOPE_DOMAIN, cipher)
     assert store.list_docs(refused, "slack_binding").items
     assert store.list_docs(healthy, "slack_binding").items == []
     assert store.list_docs(healthy, "note").items == []
+    assert tasks.get(managers[refused]).state == "active"
+    assert tasks.get(managers[healthy]) is None
     # Claim cleanup must run even though a refused binding remains.
     for channel in ("C0REFUSED", "C0HEALTHY"):
         assert store.get_doc(WORKSPACE_SCOPE, "slack_channel", channel) is None
@@ -180,8 +225,8 @@ def test_cleanup_refusal_skips_one_project_and_still_walks_claims(
     assert "private cleanup details" not in caplog.text
     # A completed pass resets its cursor, so the refused project is retried next time.
     assert store.acquire_lease("sweep", "cleanup-test", 1) == {}
-    run_sweep(
-        store, holder="cleanup-test", before_delete=prepared.append, sleep=lambda _seconds: None
-    )
-    assert prepared == [refused, healthy, refused]
+    if failure == "refusal":
+        runtime.beta.release_lease(lease, "private cleanup details")
+    run_sweep(store, holder="cleanup-test", before_delete=prepare, sleep=lambda _seconds: None)
     assert store.list_docs(refused, "slack_binding").items == []
+    assert tasks.get(managers[refused]) is None

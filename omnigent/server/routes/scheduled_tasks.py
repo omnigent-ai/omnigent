@@ -42,6 +42,8 @@ from omnigent.entities.scheduled_task import (
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.slack_manager_edits import begin_manager_edit
+from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
@@ -80,7 +82,6 @@ from omnigent.server.routes.scheduled_task_permissions import (
     register_scheduled_task_permissions_routes,
     request_from_agent,
     require_agent_keeps_shared_target,
-    scheduled_task_owner_id,
     scheduled_task_shareable,
     scheduled_task_sharing_supported,
     scheduled_task_viewer_role,
@@ -855,36 +856,6 @@ def create_scheduled_tasks_router(
         """The live scheduler off app state, or ``None`` if not running."""
         return getattr(request.app.state, "scheduled_task_scheduler", None)
 
-    async def _validate_host(
-        request: Request,
-        *,
-        user_id: str | None,
-        host_id: str | None,
-        require_current_account: bool = False,
-    ) -> None:
-        if host_id is not None:
-            host_store = getattr(request.app.state, "host_store", None)
-            if host_store is not None:
-                host = await asyncio.to_thread(
-                    resolve_host_owner,
-                    user_id=user_id,
-                    host_id=host_id,
-                    host_store=host_store,
-                )
-                if require_current_account and user_id is not None:
-                    from omnigent.db.account_authority import account_generation
-
-                    if host.account_generation != account_generation(user_id):
-                        raise OmnigentError(
-                            "The host's account registration was revoked", code=ErrorCode.FORBIDDEN
-                        )
-                if host.sandbox_provider is not None:
-                    raise OmnigentError(
-                        "automations cannot use an existing sandbox; "
-                        "select a new sandbox for each run",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
-
     async def _validate_launch_inputs(
         request: Request,
         *,
@@ -919,7 +890,7 @@ def create_scheduled_tasks_router(
         an unconfigured server rejects the task at create instead of failing every
         fire.
         """
-        user_id = scheduled_task_owner_id(owner)
+        user_id = None if owner == RESERVED_USER_LOCAL else owner
         agent = await validate_session_agent(
             user_id=user_id,
             agent_id=agent_id,
@@ -964,7 +935,21 @@ def create_scheduled_tasks_router(
                 except ValueError as exc:
                     raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
             return agent, workspace, validated_model, validated_effort
-        await _validate_host(request, user_id=user_id, host_id=host_id)
+        if host_id is not None:
+            host_store = getattr(request.app.state, "host_store", None)
+            if host_store is not None:
+                host = await asyncio.to_thread(
+                    resolve_host_owner,
+                    user_id=user_id,
+                    host_id=host_id,
+                    host_store=host_store,
+                )
+                if host.sandbox_provider is not None:
+                    raise OmnigentError(
+                        "automations cannot use an existing sandbox; "
+                        "select a new sandbox for each run",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
         if workspace is None:
             # The fire resolves an omitted workspace to the authorized host's HOME.
             return agent, None, validated_model, validated_effort
@@ -1038,7 +1023,7 @@ def create_scheduled_tasks_router(
         Only read routes use this; every change stays owner-only.
         """
         owner = _owner(request)
-        caller_id = scheduled_task_owner_id(owner)
+        caller_id = None if owner == RESERVED_USER_LOCAL else owner
         task = await asyncio.to_thread(store.get, scheduled_task_id)
         # Proactive tasks stay hidden here too, as in ``_require_owned``.
         role = (
@@ -1596,7 +1581,7 @@ def create_scheduled_tasks_router(
     async def _target_agent(existing: ScheduledTask, fields: dict[str, Any], owner: str) -> Agent:
         """The agent an update leaves *existing* bound to."""
         return await validate_session_agent(
-            user_id=scheduled_task_owner_id(owner),
+            user_id=None if owner == RESERVED_USER_LOCAL else owner,
             agent_id=fields.get("agent_id") or existing.agent_id,
             agent_store=agent_store,
             permission_store=permission_store,
@@ -1635,13 +1620,10 @@ def create_scheduled_tasks_router(
                 code=ErrorCode.INVALID_INPUT,
             )
         owner = _owner(request)
-        task = _require_owned(scheduled_task_id, scheduled_task_owner_id(owner))
+        task = _require_owned(scheduled_task_id, None if owner == RESERVED_USER_LOCAL else owner)
         if task.kind != "automation":
             raise OmnigentError("Only an automation can be cloned", code=ErrorCode.INVALID_INPUT)
-        from omnigent.factory.slack_trigger import factory_target
-
-        if factory_target(task.prompt) is not None:
-            raise OmnigentError("Slack managers cannot be cloned", code=ErrorCode.INVALID_INPUT)
+        manager_marker_policy(task.prompt, "clone")
         if body is not None and body.host_id is not None and body.host_id != task.host_id:
             raise OmnigentError(
                 "host_id must be the automation's own host", code=ErrorCode.INVALID_INPUT
@@ -1711,7 +1693,7 @@ def create_scheduled_tasks_router(
             )
         max_retries = _new_task_max_retries(request, body)
         _require_overlap_mode_support(request, body.overlap_mode)
-        owner_id = scheduled_task_owner_id(owner)
+        owner_id = None if owner == RESERVED_USER_LOCAL else owner
         timezone = await asyncio.to_thread(_resolve_create_timezone, body, store, owner_id)
         permission_mode = validate_scheduled_permission_mode(body.permission_mode)
         # A reminder runs where its session does, so one in a sandbox wakes that sandbox.
@@ -1907,7 +1889,7 @@ def create_scheduled_tasks_router(
         try:
             await asyncio.to_thread(
                 store.set_default_timezone,
-                scheduled_task_owner_id(owner),
+                None if owner == RESERVED_USER_LOCAL else owner,
                 body.timezone,
             )
         except NotImplementedError as exc:
@@ -1938,7 +1920,7 @@ def create_scheduled_tasks_router(
         here.
         """
         owner = _owner(request)
-        owner_id = scheduled_task_owner_id(owner)
+        owner_id = None if owner == RESERVED_USER_LOCAL else owner
         tasks = [
             t
             for t in store.list(
@@ -1977,7 +1959,7 @@ def create_scheduled_tasks_router(
     ) -> AutomationFailurePage:
         """Latest sessionless failures; session-linked failures use the session Inbox."""
         owner = _owner(request)
-        owner_id = scheduled_task_owner_id(owner)
+        owner_id = None if owner == RESERVED_USER_LOCAL else owner
         cursor = None
         if after is not None:
             try:
@@ -2422,7 +2404,7 @@ def create_scheduled_tasks_router(
         The database scheduler also returns ``run_id`` to identify the queued run.
         """
         owner = _owner(request)
-        owner_id = scheduled_task_owner_id(owner)
+        owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
         restricted = await require_automation_scope(request, task.session_id, task.project_id)
@@ -2478,7 +2460,7 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
-        owner_id = scheduled_task_owner_id(owner)
+        owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = _require_owned(scheduled_task_id, owner_id)
         await require_automation_scope(
             request, stored.session_id, stored.project_id, rrule=stored.rrule
@@ -2493,70 +2475,9 @@ def create_scheduled_tasks_router(
         for name in ("session_mode", "mcp_services", "max_retries", "overlap_mode"):
             if fields.get(name) is None:
                 fields.pop(name, None)
-        from omnigent.factory.slack_trigger import factory_target, manager_workspace_fields
-
-        factory = getattr(request.app.state, "factory", None)
-        manager_preparation_enabled = (
-            factory is not None
-            and factory.may_be_enabled()
-            and factory.enabled_for(existing.user_id)
+        manager_edit = await begin_manager_edit(
+            request, existing, fields, body.model_fields_set, _SESSION_BOUND_FIELDS
         )
-        # A null prompt is unchanged, as in the store; an explicit empty string is an edit.
-        manager_prompt = fields["prompt"] if fields.get("prompt") is not None else existing.prompt
-        manager_target = factory_target(manager_prompt) if manager_preparation_enabled else None
-        resets_manager = manager_target is not None and (
-            ("session_id" in fields and fields["session_id"] is None)
-            or (fields.get("state") == "active" and existing.session_id is None)
-            or fields.get("session_mode") == "new"
-            or any(
-                name in fields and fields[name] != getattr(existing, name)
-                for name in _SESSION_BOUND_FIELDS
-            )
-        )
-        if manager_target is not None and fields.get("state") == "active" and not resets_manager:
-            resume_problem = getattr(factory, "slack_manager_resume_problem", None)
-            if resume_problem is None:
-                raise OmnigentError(
-                    "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
-                )
-            problem = await asyncio.to_thread(resume_problem, existing, manager_target)
-            if problem is not None:
-                raise OmnigentError(problem, code=ErrorCode.CONFLICT)
-        if manager_target is not None and "host_id" in body.model_fields_set:
-            await _validate_host(
-                request, user_id=owner_id, host_id=body.host_id, require_current_account=True
-            )
-        if resets_manager:
-            # Only enabled Factory preparation adds a routing check before writes.
-            check_host = getattr(factory, "slack_manager_check_host", None)
-            if check_host is None:
-                raise OmnigentError(
-                    "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
-                )
-            from omnigent.errors import WrongReplicaError
-
-            try:
-                placement = await check_host(
-                    existing.user_id,
-                    fields.get("host_id", existing.host_id),
-                    manager_target[0],
-                    fields.get("execution_target", existing.execution_target),
-                )
-            except WrongReplicaError as error:
-                # Placement has made no writes; later workspace refusals have no such promise.
-                error.replay_safe = True
-                raise
-            if placement is None:
-                raise OmnigentError(
-                    "Start the Lead, then retry this edit", code=ErrorCode.CONFLICT
-                )
-            if placement.host_id != existing.host_id:
-                for name, value in manager_workspace_fields(
-                    existing, discard_routing=True
-                ).items():
-                    fields.setdefault(name, value)
-            fields["host_id"] = placement.host_id
-            fields["execution_target"] = placement.execution_target
         _require_retry_support(request, fields.get("max_retries", 0))
         _require_overlap_mode_support(request, fields.get("overlap_mode", "allow"))
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)
@@ -2806,13 +2727,9 @@ def create_scheduled_tasks_router(
         # Rechecked under the task's lock, so a grant made meanwhile counts.
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
 
-        prepared_manager_session = None
-        factory = getattr(request.app.state, "factory", None)
-        manager_executor = factory.slack_manager_executor if factory is not None else None
-
         def guard(locked: ScheduledTask) -> None:
-            if prepared_manager_session is not None:
-                prepared_manager_session.guard(locked)
+            if manager_edit is not None:
+                manager_edit.guard(locked)
             if agent_scope_enabled(request):
                 for target, destination, rule in (
                     (locked.session_id, locked.project_id, locked.rrule),
@@ -2850,60 +2767,8 @@ def create_scheduled_tasks_router(
             await require_agent_keeps_shared_target(request, fields, existing, permission_store)
             if fields.get("project_id") is not None:
                 fields["project_id"] = await _owned_project_id(project_owner, fields["project_id"])
-            # Enabled Factory prepares before the swap. While it is off, a task
-            # left marked and sessionless stays paused unless it is deleted.
-            manager_prompt = (
-                fields["prompt"] if fields.get("prompt") is not None else existing.prompt
-            )
-            desired_target = factory_target(manager_prompt)
-            loses_session = fields.get("session_id", existing.session_id) is None and (
-                "session_id" in fields or fields.get("state") == "active"
-            )
-            if loses_session and desired_target is not None and manager_preparation_enabled:
-                if fields.get("session_mode", existing.session_mode) != "continue":
-                    raise OmnigentError(
-                        "Slack managers must continue a private session", code=ErrorCode.CONFLICT
-                    )
-                prepare_reset = getattr(factory, "slack_manager_prepare_reset", None)
-                if prepare_reset is None or manager_executor is None:
-                    raise OmnigentError(
-                        "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
-                    )
-                preparation = asyncio.ensure_future(
-                    manager_executor.run(
-                        prepare_reset,
-                        existing,
-                        replace(
-                            existing,
-                            **{key: value for key, value in fields.items() if key != "prompt"},
-                            prompt=manager_prompt,
-                        ),
-                    )
-                )
-                try:
-                    prepared_manager_session = await asyncio.shield(preparation)
-                except asyncio.CancelledError:
-                    await await_cleanup_task(preparation)
-                    prepared = preparation.result()
-                    if prepared is not None:
-                        await await_cleanup_task(
-                            asyncio.create_task(manager_executor.run(prepared.discard))
-                        )
-                    raise
-                if prepared_manager_session is not None:
-                    fields["session_id"] = prepared_manager_session.session_id
-                    fields["host_id"] = prepared_manager_session.host_id
-                else:
-                    # Beta availability cannot fail a core edit or enable an unverified poller.
-                    fields["session_id"] = None
-                    fields["state"] = "paused"
-            if (
-                not manager_preparation_enabled
-                and desired_target is not None
-                and (fields.get("state") or existing.state) != "deleted"
-                and fields.get("session_id", existing.session_id) is None
-            ):
-                fields["state"] = "paused"
+            if manager_edit is not None:
+                await manager_edit.prepare(fields)
             # Off the event loop: a deployment's store may call out while it writes.
             updating = asyncio.ensure_future(
                 asyncio.to_thread(
@@ -2924,11 +2789,8 @@ def create_scheduled_tasks_router(
             if updated is None:
                 raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
         except Exception as exc:
-            if prepared_manager_session is not None:
-                assert manager_executor is not None
-                await await_cleanup_task(
-                    asyncio.create_task(manager_executor.run(prepared_manager_session.discard))
-                )
+            if manager_edit is not None:
+                await manager_edit.discard()
             # The task never bound the copy, so nothing else uses it.
             if new_copy is not None:
                 agent_store.delete(new_copy.id)
@@ -2967,7 +2829,7 @@ def create_scheduled_tasks_router(
         The ownership lookup remains synchronous; remove the timer after deletion.
         """
         owner = _owner(request)
-        owner_id = scheduled_task_owner_id(owner)
+        owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         await require_automation_scope(request, task.session_id, task.project_id)
         from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
@@ -3013,7 +2875,7 @@ def create_scheduled_tasks_router(
 
     def _load_owned_by_caller(request: Request, scheduled_task_id: str) -> ScheduledTask:
         owner = _owner(request)
-        task = _require_owned(scheduled_task_id, scheduled_task_owner_id(owner))
+        task = _require_owned(scheduled_task_id, None if owner == RESERVED_USER_LOCAL else owner)
         # A grant would also share the timer's session.
         _refuse_timer(task)
         return task
@@ -3055,7 +2917,7 @@ def create_scheduled_tasks_router(
         )
         if conv is None:
             raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
-        return scheduled_task_owner_id(user_id), conv
+        return (None if user_id == RESERVED_USER_LOCAL else user_id), conv
 
     # A session remembers its running /loop in a label holding its timer's id,
     # changed by compare-and-swap, so clients arming or stopping at once, on any

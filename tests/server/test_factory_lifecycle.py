@@ -7,7 +7,7 @@ import contextlib
 import json
 import re
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -530,8 +530,10 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
 async def test_retention_asks_the_gate_before_each_run(
     db_uri: str, beta_doc_kind: str, opens_later: bool
 ) -> None:
-    # Real worker effects catch a startup-only gate that looks safe in loop-only tests.
+    # Real retention must gate every pass and retire managers before their bindings vanish.
     from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
     expired, orphan = uuid.uuid4().hex, uuid.uuid4().hex
     # Only purge can remove the live project's expired document; sweep owns the orphan.
@@ -539,6 +541,29 @@ async def test_retention_asks_the_gate_before_each_run(
     store = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
     for project in (expired, orphan):
         assert store.put_doc(project, beta_doc_kind, "k", {"v": 1})
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    binding, manager = uuid.uuid4().hex, uuid.uuid4().hex
+    tasks.create(
+        manager,
+        "Slack manager",
+        **manager_configuration(orphan, binding, "C0RETENTION"),
+        user_id=OWNER,
+        agent_id=uuid.uuid4().hex,
+        timezone="UTC",
+    )
+    store.put_with_claim(
+        orphan,
+        "slack_binding",
+        binding,
+        {
+            "v": 1,
+            "channel_id": "C0RETENTION",
+            "manager_task_id": manager,
+            "created_manager_task_id": manager,
+            "linked_by": OWNER,
+        },
+        claim_kind="slack_channel",
+    )
     with get_or_create_engine(db_uri).begin() as connection:
         connection.execute(
             sa.update(SqlBetaFactoryDoc)
@@ -550,6 +575,8 @@ async def test_retention_asks_the_gate_before_each_run(
     runtime = FactoryRuntime(
         db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
     )
+    runtime.slack_manager_tasks = lambda: tasks
+    runtime.slack_manager_permissions = SqlAlchemyPermissionStore(db_uri)
     closed_ticks, pass_finished = asyncio.Event(), asyncio.Event()
     gate_open, ran, checks = False, False, 0
 
@@ -587,10 +614,17 @@ async def test_retention_asks_the_gate_before_each_run(
             .select_from(SqlBetaFactoryDoc)
             .where(
                 SqlBetaFactoryDoc.project_id.in_([expired, orphan]),
-                SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[beta_doc_kind].code,
+                SqlBetaFactoryDoc.kind.in_(
+                    [kinds.DOC_KINDS[beta_doc_kind].code, kinds.DOC_KINDS["slack_binding"].code]
+                ),
             )
         )
-    assert remaining == (0 if opens_later else 2)
+    assert remaining == (0 if opens_later else 3)
+    saved = tasks.get(manager)
+    if opens_later:
+        assert saved is None
+    else:
+        assert saved is not None and saved.state == "active"
     assert task is not None and task.cancelled()
 
 
@@ -935,51 +969,3 @@ async def test_post_delete_failure_keeps_success_and_removes_sql_read_markers(
         )
     assert "Post-delete Factory cleanup failed" in caplog.text
     assert "private failure details" not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_retention_prepares_deleted_project_managers_before_sweep(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.factory.beta import slack_manager, workers
-
-    runs: list[str] = []
-    cleaned: list[tuple[FactoryRuntime, str]] = []
-    project_id = uuid.uuid4().hex
-    monkeypatch.setattr(
-        slack_manager,
-        "stop_deleted_project_managers",
-        lambda runtime, project: cleaned.append((runtime, project)),
-    )
-    gate_checked, swept = asyncio.Event(), asyncio.Event()
-    loop = asyncio.get_running_loop()
-    gate = {"on": False}
-
-    def enabled() -> bool:
-        loop.call_soon_threadsafe(gate_checked.set)
-        return gate["on"]
-
-    def sweep(store: Any, holder: str, *, before_delete: Callable[[str], None]) -> int:
-        before_delete(project_id)
-        runs.append("sweep")
-        loop.call_soon_threadsafe(swept.set)
-        return 0
-
-    monkeypatch.setattr(workers, "run_purge", lambda store, holder: runs.append("purge") or 0)
-    monkeypatch.setattr(workers, "run_sweep", sweep)
-    runtime = FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
-    )
-    task = asyncio.create_task(runtime.run_beta_retention(enabled=enabled, interval_seconds=0.01))
-    try:
-        await asyncio.wait_for(gate_checked.wait(), 2)
-        assert runs == [] and runtime._stores == {}
-        gate["on"] = True
-        await asyncio.wait_for(swept.wait(), 2)
-    finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-        runtime.close()
-    assert runs[:2] == ["purge", "sweep"]
-    assert cleaned and all(item == (runtime, project_id) for item in cleaned)

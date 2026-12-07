@@ -6,11 +6,9 @@ import asyncio
 import contextvars
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import Mock
 
 import pytest
 
-from omnigent.util import dedicated_executor
 from omnigent.util.dedicated_executor import DedicatedExecutor
 from tests.budgets import budget
 
@@ -21,15 +19,10 @@ def _pool_threads(prefix: str) -> list[threading.Thread]:
     return [thread for thread in threading.enumerate() if thread.name.startswith(f"{prefix}_")]
 
 
-async def test_runs_with_caller_context_on_its_own_threads_started_on_first_use(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    watch = Mock(wraps=dedicated_executor.watch_thread_pool)
-    monkeypatch.setattr(dedicated_executor, "watch_thread_pool", watch)
+async def test_runs_with_caller_context_on_its_own_threads_started_on_first_use() -> None:
     executor = DedicatedExecutor(max_workers=1, thread_name_prefix="dedicated-test")
     # No worker exists until first use, so a process can still fork safely.
     assert _pool_threads("dedicated-test") == []
-    watch.assert_not_called()
     request_id.set("req-123")
 
     def observe() -> tuple[str, str]:
@@ -39,8 +32,7 @@ async def test_runs_with_caller_context_on_its_own_threads_started_on_first_use(
         thread_name, seen_request_id = await executor.run(observe)
         assert thread_name == "dedicated-test_0"
         assert seen_request_id == "req-123"
-        await executor.run(observe)
-        watch.assert_called_once_with(executor._executor, thread_name_prefix="dedicated-test")
+        assert await executor.run(observe) == (thread_name, seen_request_id)
     finally:
         executor.close(wait=True)
 

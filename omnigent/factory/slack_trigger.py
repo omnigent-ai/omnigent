@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from omnigent.entities import ScheduledTask
@@ -81,3 +81,14 @@ class ManagerHostUnavailableError(OmnigentError):
         super().__init__(
             "Connect a host, then Repair, then Resume from Automations.", code=ErrorCode.CONFLICT
         )
+
+
+def manager_marker_policy(prompt: str, operation: Literal["share", "clone", "private"]) -> bool:
+    """Keep saved manager markers private during rollback, without any store access."""
+    if factory_target(prompt) is None:
+        return False
+    if operation == "share":
+        raise OmnigentError("Slack managers must remain private", code=ErrorCode.FORBIDDEN)
+    if operation == "clone":
+        raise OmnigentError("Slack managers cannot be cloned", code=ErrorCode.INVALID_INPUT)
+    return True

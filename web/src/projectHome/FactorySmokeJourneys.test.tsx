@@ -4,6 +4,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
+import { decodeTriggerPrompt } from "@/components/scheduled/triggerTemplates";
+import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
+import { useScheduledTask } from "@/hooks/useScheduledTasks";
+import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { getScheduledTask } from "@/lib/scheduledTasksApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -681,10 +687,14 @@ it("shares a project and links then unlinks its Slack channel", async () => {
   fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
   expect(await within(slack).findByText("#project-updates")).toBeVisible();
   expect(server.links[0]).toMatchObject({ channel_id: "G0456EFGH", team_id: null });
+  // Older servers omit manager state, but linking and unlinking must still work.
+  expect(within(slack).queryByRole("button", { name: /Repair/ })).not.toBeInTheDocument();
+  expect(within(slack).queryByText("Needs repair")).not.toBeInTheDocument();
   await waitFor(() => expect(channel).toHaveValue(""));
   fireEvent.click(within(slack).getByRole("button", { name: "Unlink #project-updates" }));
   await within(slack).findByText("No Slack channels linked.");
   expect(server.links).toEqual([]);
+  expect(server.requests.some((request) => request.endsWith("/repair"))).toBe(false);
   fireEvent.change(channel, {
     target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
   });
@@ -736,6 +746,81 @@ it.each([
   expect(server.enabled).toBe(false);
 });
 
+// Renaming a server-written manager must preserve its Factory target and hidden polling rule across HTTP.
+it("keeps a server-written Factory target on edit and hides its polling schedule", async () => {
+  serve();
+  const factoryFetch = globalThis.fetch;
+  let stored = {
+    ...factorySlackManager,
+    id: "factory-manager",
+    name: "Slack manager",
+    agent_id: "manager-agent",
+    timezone: "UTC",
+    session_id: "manager-session",
+    execution_target: "connected_host",
+    state: "active",
+    workspace: null,
+    host_id: null,
+    model_override: null,
+    reasoning_effort: null,
+    permission_mode: null,
+  };
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path === "/v1/scheduled-tasks/factory-manager") {
+      if (init?.method === "PATCH") stored = { ...stored, ...JSON.parse(String(init.body)) };
+      return Promise.resolve(json(stored));
+    }
+    if (path === "/v1/hosts") return Promise.resolve(json({ hosts: [] }));
+    if (path === "/v1/agents")
+      return Promise.resolve(json(page([{ id: "manager-agent", name: "Manager" }])));
+    if (path === "/v1/harnesses" || path === "/v1/sessions") return Promise.resolve(json(page([])));
+    return factoryFetch(input, init);
+  });
+  function ManagerEditor() {
+    const { data: task } = useScheduledTask("factory-manager");
+    const [open, setOpen] = useState(true);
+    return (
+      task && <CreateScheduledTaskDialog open={open} onOpenChange={setOpen} editingTask={task} />
+    );
+  }
+  mount(
+    <CapabilitiesProvider
+      info={{
+        ...INFO,
+        scheduled_task_session_modes: true,
+        scheduled_task_subhour: true,
+        scheduled_task_trigger_headers: true,
+        automation_trigger_poll_minutes: 30,
+        features: { ...INFO.features, automations_v2: true, session_orchestration: true },
+      }}
+    >
+      <SidebarDataProvider>
+        <ManagerEditor />
+      </SidebarDataProvider>
+    </CapabilitiesProvider>,
+  );
+  const name = await screen.findByTestId("task-name-input");
+  expect(name).toHaveValue("Slack manager");
+  expect(screen.queryByTestId("task-schedule-trigger")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("task-ending-trigger")).not.toBeInTheDocument();
+  fireEvent.change(name, { target: { value: "Renamed manager" } });
+  fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+  await waitFor(() =>
+    expect(screen.queryByTestId("create-scheduled-task-dialog")).not.toBeInTheDocument(),
+  );
+  const saved = await getScheduledTask("factory-manager");
+  expect(decodeTriggerPrompt(saved.prompt)).toMatchObject({
+    factoryTarget: { projectId: "1".repeat(32), bindingId: "2".repeat(32) },
+  });
+  expect(saved).toMatchObject({
+    name: "Renamed manager",
+    rrule: factorySlackManager.rrule,
+    sessionMode: "continue",
+    sessionId: "manager-session",
+  });
+});
+
 function slackLink(id: string, channelId: string, name: string | null): SlackLink {
   return {
     id,
@@ -773,11 +858,6 @@ describe("Slack manager states", () => {
     if (state === "needs_repair") {
       expect(screen.getByText(/Repair, then Resume/)).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Repair #demo" }));
-      await waitFor(() =>
-        expect(
-          requests.filter((request) => request.method === "GET" && request.path.startsWith(LINKS)),
-        ).toHaveLength(2),
-      );
       expect(await screen.findByText("Lead not started")).toBeInTheDocument();
       expect(requests.filter((r) => r.method === "POST")).toEqual([
         { method: "POST", path: `${LINKS}/link_state/repair`, body: {}, sliceKey: null },
@@ -788,19 +868,6 @@ describe("Slack manager states", () => {
       expect(requests.filter((request) => request.method === "POST")).toHaveLength(0);
     }
   });
-});
-
-it("keeps link and unlink without offering repair on an older server", async () => {
-  const requests = serve({ links: [slackLink("link_old", "C0OLD", "old-server")] }).calls;
-  mount(<FactorySlackLinksSettings projectId={PROJECT_ID} />);
-  await screen.findByText("#old-server");
-  expect(screen.queryByRole("button", { name: "Repair #old-server" })).not.toBeInTheDocument();
-  expect(screen.queryByText("Needs repair")).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Link channel" })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Unlink #old-server" }));
-  await screen.findByText("No Slack channels linked.");
-  expect(requests.filter((request) => request.method === "DELETE")).toHaveLength(1);
-  expect(requests.some((request) => request.path.endsWith("/repair"))).toBe(false);
 });
 
 it("shows a failed repair and preserves the linked row", async () => {

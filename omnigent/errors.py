@@ -658,7 +658,7 @@ class WrongReplicaError(OmnigentError):
     :param host_id: The host whose tunnel serves the request, e.g.
         ``"a1b2c3d4..."``. Stored in the bare-hex form the host dials with,
         since ingress routes on the literal key.
-    :param replay_safe: Whether this refusal precedes every write in a manager PATCH.
+    :param replay_safe: Whether this refusal is certified to precede every write.
     """
 
     def __init__(self, message: str, *, host_id: str, replay_safe: bool = False) -> None:

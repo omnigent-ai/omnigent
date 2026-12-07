@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -14,6 +13,7 @@ from omnigent.cli_auth import (
     UNKEYED_REQUEST_EXTENSION,
     databricks_request_headers,
 )
+from omnigent.factory.slack_manager_routing import route_manager_setup
 from omnigent.util.uuid import uuid_to_bytes
 
 # Local httpx metadata naming the host a request was addressed to; never sent as a header.
@@ -185,9 +185,7 @@ def _create_body_host(request: httpx.Request) -> str | None:
     return host_id if isinstance(host_id, str) else None
 
 
-async def _wrong_replica_refusal(
-    response: httpx.Response, *, require_replay_safe: bool = False
-) -> dict | None:
+async def _wrong_replica_refusal(response: httpx.Response) -> dict | None:
     """The error object of a wrong_replica refusal, or None. Event streams are never read."""
     if response.status_code != 400:
         return None
@@ -199,8 +197,6 @@ async def _wrong_replica_refusal(
     except (ValueError, AttributeError):
         return None
     if isinstance(error, dict) and error.get("code") == "wrong_replica":
-        if require_replay_safe and error.get("replay_safe") is not True:
-            return None
         return error
     return None
 
@@ -241,56 +237,7 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         parts = _split_session_path(request)
         if parts is None:
-            setup = (
-                request.method == "POST"
-                and re.search(
-                    r"/v1/projects/[^/]+/slack/links(?:/[^/]+/repair)?$", request.url.path
-                )
-            ) or (
-                request.method == "PATCH"
-                and re.search(r"/v1/scheduled-tasks/[^/]+$", request.url.path)
-            )
-            if not setup:
-                return await self._send(request)
-            # A manager PATCH promises replay safety only at its early placement check.
-            await request.aread()
-            response = await self._send(request)
-            refusal = await _wrong_replica_refusal(
-                response, require_replay_safe=request.method == "PATCH"
-            )
-            if refusal is None or "slice_key" not in refusal:
-                return response
-            named = refusal["slice_key"]
-            if not isinstance(named, str) and named is not None:
-                return response
-            await response.aclose()
-            base_path = request.url.path.partition("/v1/")[0]
-            base_url = str(request.url.copy_with(path=base_path, query=None))
-            _readdress_to_refused_host(request, base_url, named or "")
-            response = await self._send(request)
-            repeated = await _wrong_replica_refusal(
-                response, require_replay_safe=request.method == "PATCH"
-            )
-            if (
-                named
-                and repeated is not None
-                and "slice_key" in repeated
-                and repeated["slice_key"] is None
-            ):
-                await response.aclose()
-                address_request(request, base_url, "")
-                response = await self._send(request)
-                repeated = await _wrong_replica_refusal(
-                    response, require_replay_safe=request.method == "PATCH"
-                )
-            if repeated is not None:
-                await response.aclose()
-                return httpx.Response(
-                    400,
-                    json={"error": repeated | {"message": "Your host just moved; try again."}},
-                    request=request,
-                )
-            return response
+            return await route_manager_setup(request, self._send)
         if not _resends_from_its_files(request.stream):
             # Read the body once so a retry can resend it; only session routes need that.
             await request.aread()

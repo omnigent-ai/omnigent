@@ -31,6 +31,7 @@ from omnigent.db.account_authority import (
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.auth import (
@@ -300,7 +301,7 @@ async def automation_managing_session(
     if session is None or not task_id:
         return None
     task = await asyncio.to_thread(scheduled_task_store.get, task_id)
-    owner_id = scheduled_task_owner_id(viewer_id)
+    owner_id = None if viewer_id in (None, RESERVED_USER_LOCAL) else viewer_id
     if (
         task is None
         or not owns_scheduled_task(task, owner_id)
@@ -493,10 +494,7 @@ def register_scheduled_task_permissions_routes(
         """
         store = require_sharing(request, granting=True)
         task = await owned_task(request, scheduled_task_id)
-        from omnigent.factory.slack_trigger import factory_target
-
-        if factory_target(task.prompt) is not None:
-            raise OmnigentError("Slack managers must remain private", code=ErrorCode.FORBIDDEN)
+        manager_marker_policy(task.prompt, "share")
         if not body.user_id.strip():
             raise OmnigentError(
                 "Name a user or group to share the automation with",

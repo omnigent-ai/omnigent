@@ -46,7 +46,13 @@ ROLE_KPI_DEFINITION = {**KPI_DEFINITION, "name": "Builder deliveries", "target":
 
 
 def beta_app(
-    db_uri: str, tmp_path: Path, features: str, *, people: bool = False, local_owner: bool = False
+    db_uri: str,
+    tmp_path: Path,
+    features: str,
+    *,
+    people: bool = False,
+    local_owner: bool = False,
+    plane: str = "all",
 ) -> FastAPI:
     """A server with Factory's stores; *people* signs callers in by header, with permissions."""
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
@@ -69,6 +75,7 @@ def beta_app(
         project_store=SqlAlchemyProjectStore(db_uri),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         project_access_provider=SqlProjectShareProvider(db_uri),
+        plane=plane,
         **accounts,
     )
 
@@ -80,9 +87,16 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator
     opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
 
     async def build(
-        features: str, *, opted_in: bool, people: bool = False, local_owner: bool = False
+        features: str,
+        *,
+        opted_in: bool,
+        people: bool = False,
+        local_owner: bool = False,
+        plane: str = "all",
     ) -> tuple[FastAPI, httpx.AsyncClient, str, str]:
-        app = beta_app(db_uri, tmp_path, features, people=people, local_owner=local_owner)
+        app = beta_app(
+            db_uri, tmp_path, features, people=people, local_owner=local_owner, plane=plane
+        )
         client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
@@ -129,24 +143,11 @@ async def test_beta_hooks_join_whatever_the_gates_and_only_once(
     """Hook registration stays idempotent while the project gates are closed."""
     app, _, _, _ = await make("", opted_in=False)
     runtime = app.state.factory
-    assert runtime.slack_manager_preflight is None
-    assert runtime.slack_manager_prepare_reset is None
-    assert runtime.slack_manager_resume_problem is None
     runtime.start_beta_hooks()
-    preflight = runtime.slack_manager_preflight
-    reset = runtime.slack_manager_prepare_reset
-    resume = runtime.slack_manager_resume_problem
-    assert callable(preflight) and callable(reset) and callable(resume)
     runtime.start_beta_hooks()
-    assert runtime.slack_manager_preflight is preflight
-    assert runtime.slack_manager_prepare_reset is reset
-    assert runtime.slack_manager_resume_problem is resume
     assert _registered(runtime) == (1, 1, True)
     # Closing stops them, and a restarted server joins them again, once.
     runtime.close()
-    assert runtime.slack_manager_preflight is None
-    assert runtime.slack_manager_prepare_reset is None
-    assert runtime.slack_manager_resume_problem is None
     assert _registered(runtime) == (0, 0, False)
     runtime.start_beta_hooks()
     assert _registered(runtime) == (1, 1, True)
