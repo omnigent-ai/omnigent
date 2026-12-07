@@ -141,6 +141,10 @@ describe("pendingInputSessionTitle", () => {
     );
   });
 
+  it("keeps a session whose own title is 'New session'", () => {
+    expect(pendingInputSessionTitle(row("s1", 1, 1, { title: "New session" }))).toBe("New session");
+  });
+
   it("calls an untitled session 'Untitled session', not 'New session'", () => {
     expect(pendingInputSessionTitle(row("s1", 1, 1))).toBe("Untitled session");
   });

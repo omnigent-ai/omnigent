@@ -92,6 +92,7 @@ export function spacePendingInputItems(
 
 /** A waiting session's name in its answer UI. Untitled sessions are not called "New session", the composer's name. */
 export function pendingInputSessionTitle(row: Conversation): string {
+  if (row.title) return row.title;
   const label = conversationDisplayLabel(row);
   return label === UNTITLED_CONVERSATION_LABEL ? "Untitled session" : label;
 }
