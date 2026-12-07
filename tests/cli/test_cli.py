@@ -58,7 +58,6 @@ from omnigent.cli import (
     _wrapper_guard_error,
     cli,
 )
-from omnigent.cli_auth import PINNED_DATABRICKS_ORG_ENV_VAR
 from omnigent.cli_config import (
     _adopt_ambient_credentials,
     _announce_auto_configured_credentials,
@@ -6152,7 +6151,6 @@ def test_config_server_prints_the_configured_server_with_its_workspace(
     expected: str,
 ) -> None:
     """A wrapper that routes through the ``server`` config reads the result, workspace included."""
-    monkeypatch.delenv(PINNED_DATABRICKS_ORG_ENV_VAR, raising=False)
     monkeypatch.setattr(
         "omnigent.cli._load_effective_config",
         lambda: {"server": "https://acct.example.com/api/2.0/omnigent?o=123"},

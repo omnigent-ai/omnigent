@@ -12645,7 +12645,7 @@ def config_grp() -> None:
     \b
     Subcommands:
       list    Show the effective defaults + configured credentials (by harness).
-      server  Print the server that remote commands such as import contact.
+      server  Print the configured server, else the local one already running.
       set     Set one or more defaults (KEY=VALUE).
       unset   Remove one or more defaults.
     """
@@ -12674,11 +12674,12 @@ def config_list() -> None:
 @config_grp.command("server")
 @click.option("--json", "json_output", is_flag=True, help="Emit JSON.")
 def config_server(json_output: bool) -> None:
-    """Print the server that remote commands such as import contact.
+    """Print the configured server, else the local one already running.
 
-    That is the configured ``server`` default, else a local server already
-    running in the background. A wrapper that routes the CLI to a server
-    through its config can read the result instead of repeating its rules.
+    The configured ``server`` default is what remote commands such as
+    ``import`` contact, so a wrapper that routes the CLI to a server through
+    its config can read the result instead of repeating its rules. A
+    ``server`` of ``local`` counts as no remote server.
 
     :param json_output: Emit ``{"api_base": ..., "org_id": ...}`` instead of a URL.
     :returns: None.
@@ -14140,10 +14141,12 @@ def _resolve_server_url(server: str) -> ServerUrl:
     canonical = _workspace_api_server_url(candidate)
     if canonical == _probe_root(candidate) and not _databricks_root_is_usable(candidate):
         return _resolved(expanded)  # the canonical host is no better; keep what the user typed
+    # On stderr, like the expansion's notices, so machine-readable stdout stays parseable.
     click.echo(
         f"Note: {display_server_url(normalized)} did not answer as a workspace; "
         f"using its canonical host "
-        f"{display_server_url(f'{canonical}?o={org_id}' if org_id else canonical)}."
+        f"{display_server_url(f'{canonical}?o={org_id}' if org_id else canonical)}.",
+        err=True,
     )
     return _resolved(canonical)
 
