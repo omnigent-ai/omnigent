@@ -25,6 +25,9 @@ from omnigent.terminals.file_staging import (
 
 KEY = "omnigent-terminal-ab12cd"
 _BWRAP = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
+_NOT_ROOT = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores directory permissions"
+)
 
 
 @pytest.fixture
@@ -696,6 +699,7 @@ def test_the_runner_quota_frees_what_a_removed_terminal_staged(anchor: Path) -> 
     assert staging.stage(_area(anchor, "second"), "a.png", b"x" * 10).exists()
 
 
+@_NOT_ROOT
 def test_removal_a_terminal_blocks_leaves_entries_and_logs_no_name(
     anchor: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -739,6 +743,7 @@ def test_discard_ignores_a_path_outside_the_terminals_staging(anchor: Path, outs
     assert (outside / "sentinel").read_text() == "keep"
 
 
+@_NOT_ROOT
 def test_a_staging_dir_the_terminal_made_read_only_refuses_rather_than_raising(
     anchor: Path,
 ) -> None:
