@@ -207,6 +207,21 @@ class SpaceError(Exception):
         self.status = status
 
 
+def _require_approved(revision: dict, publication: dict, capability: str) -> None:
+    """Refuse a data call that the published space doesn't declare and have approved.
+
+    :raises SpaceError: ``PERMISSION_DENIED`` with status 403 otherwise.
+    """
+    if capability not in revision["capabilities"] or capability not in publication["value"].get(
+        "approved_capabilities", []
+    ):
+        raise SpaceError(
+            "PERMISSION_DENIED",
+            "The published space is not approved for this capability",
+            403,
+        )
+
+
 class FrontendRevisionChanged(Conflict):
     """The frame asked for a revision that is no longer the published one."""
 
@@ -1409,14 +1424,17 @@ class SpaceService:
         """Make a copy the viewer owns: the published revision, published again in the copy,
         and with ``include_data`` the records of its collections. Comments, grants, the
         action ledger and space sessions stay with the source, and the copy keeps no link
-        to it. Needs read access to a published space.
+        to it. Needs read access to a published space; with ``include_data`` the published
+        revision must also declare and have approved ``data.read``.
 
         :param body: ``{"name"?, "include_data"?}``; the name defaults to ``Copy of <name>``.
         :returns: The copy, as :meth:`get` answers it.
+        :raises SpaceError: ``PERMISSION_DENIED`` (403) with ``include_data`` when ``data.read``
+            is not approved; nothing is created.
         :raises CapacityExceeded: When the data to copy exceeds :data:`MAX_COPIED_RECORDS`
             records; nothing is created.
         """
-        space, _, revision, _ = self._active(app_id)
+        space, _, revision, publication = self._active(app_id)
         include_data = body.get("include_data", False)
         if not isinstance(include_data, bool):
             raise InvalidInput("include_data must be a boolean")
@@ -1426,6 +1444,9 @@ class SpaceService:
             if name is not None
             else ("Copy of " + space.name)[:MAX_SPACE_NAME_CHARS]
         )
+        if include_data:
+            # Reading records is what data.read approves, as it is for any other reader.
+            _require_approved(revision, publication, "data.read")
         # Read before creating anything, so a refused copy leaves no space behind. Viewer
         # collections' records are each viewer's own and are never copied.
         shared = set(revision["collections"]) - set(revision.get("collection_scopes", {}))
@@ -3027,15 +3048,7 @@ class SpaceService:
         writes = {"data.v1.create", "data.v1.replace", "data.v1.delete"}
         if method not in reads | writes:
             raise SpaceError("UNSUPPORTED", "This space operation is not supported", 400)
-        required = "data.write" if method in writes else "data.read"
-        if required not in revision["capabilities"] or required not in publication["value"].get(
-            "approved_capabilities", []
-        ):
-            raise SpaceError(
-                "PERMISSION_DENIED",
-                "The published space is not approved for this capability",
-                403,
-            )
+        _require_approved(revision, publication, "data.write" if method in writes else "data.read")
         if method == "data.v1.changes":
             return self._changes(space, revision, params)
         collection = _identifier(params.get("collection"), "collection")

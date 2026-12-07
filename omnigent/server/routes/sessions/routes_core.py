@@ -3722,11 +3722,6 @@ def register_core_routes(
           may be unchanged, so list membership must be re-read), and
           ``{"type": "heartbeat"}`` when idle.
 
-        Optional feature extensions accept additional watch fields. Factory accepts
-        ``tickets: [{project_id, ticket_id}]`` (at most ten); omitted preserves it,
-        an empty list clears it. It emits ``ticket_activity`` with a position or
-        ``ticket_removed`` without one, rechecking access on every scan.
-
         Watched-row freshness is pull-based — each interval the server
         re-reads the watched ids (the same read ``GET /v1/sessions`` does)
         and emits only what changed. *Discovery* of sessions the client

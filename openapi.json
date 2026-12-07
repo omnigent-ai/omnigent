@@ -31026,7 +31026,7 @@
     },
     "/v1/spaces/{app_id}/copy": {
       "post": {
-        "description": "Make a copy the caller owns of a published space they can read, from\n`{\"name\"?, \"include_data\"?}`: its published code and, with `include_data`, its\nrecords. Answers the copy with 201.",
+        "description": "Make a copy the caller owns of a published space they can read, from\n`{\"name\"?, \"include_data\"?}`: its published code and, with `include_data`, its\nrecords. With `include_data` the space must also approve `data.read`, else 403.\nAnswers the copy with 201.",
         "operationId": "copy_space_v1_spaces__app_id__copy_post",
         "parameters": [
           {

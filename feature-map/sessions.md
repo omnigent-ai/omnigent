@@ -186,7 +186,13 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/NewProjectButton.test.tsx`).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
-  place of session Kanban. Selecting a card opens ticket details, comments and
+  place of session Kanban. With beta availability, **KPI values · Beta** lets
+  Viewers read project values, server target results and daily values for the
+  last 7 or 30 completed UTC days. Unavailable or unmeasured values stay distinct
+  from zero; collection limits are shown and permission refusals hide cached
+  values. A lifetime-history limit has its own visible refusal and hides cached
+  metrics (`web/src/projectHome/FactoryProjectKpiValues.test.tsx`).
+  Selecting a card opens ticket details, comments and
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
@@ -246,7 +252,10 @@ the header menu), and each place is a separate entry point.
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.
   Markdown uses hardened Factory prose: remote images are blocked and raw HTML
-  stays text.
+  stays text. **Show source** exposes literal Markdown for text selection and
+  comments. Ticket → Attachments → **Upload file** accepts the server-supported
+  image, PDF, text and code extensions. Large files stay download-only instead
+  of allocating a browser preview.
   Older ticket servers without file routes keep usable tickets and show a
   Files-unavailable state; Factory-off links show no files or attachments
   and make no Factory requests (`web/src/projectHome/ProjectFilesView.test.tsx`).
@@ -632,6 +641,10 @@ the header menu), and each place is a separate entry point.
   Choose **Insights · Beta** when available to view recorded activity and its UTC
   date range. Escape or **Close** returns to the board. Service errors offer
   **Retry insights**; revoked access hides the view and its entry point.
+  Choose **KPI values · Beta** when available, then use **Window** to select the
+  last 7 or 30 completed UTC days. Expand **Daily values** for the daily series.
+  A history-too-large notice means the project's lifetime history exceeds the
+  calculation limit; selecting a shorter window cannot resolve it.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked

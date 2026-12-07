@@ -294,7 +294,13 @@ export function useSessionAgents(enabled = true) {
     () => (enabled && mine.data ? discoverSessionAgents(mine.data) : undefined),
     [enabled, mine.data],
   );
-  return { ...mine, data };
+  // A disabled reader ignores the shared Mine list, including its failures.
+  return {
+    data,
+    error: enabled ? mine.error : null,
+    isError: enabled && mine.isError,
+    refetch: mine.refetch,
+  };
 }
 
 /**
