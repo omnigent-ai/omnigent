@@ -1635,7 +1635,6 @@ describe("Factory project KPI definitions", () => {
     const heldValues: (() => void)[] = [];
     const initial = { ...measured, metric: "future_metric" };
     let kpis = [{ ...measured, name: "A newer definition" }];
-    let refuseReload = false;
     let deferReload = false;
     let finishReload!: (reply: Reply) => void;
     let deferRead = false;
@@ -1693,11 +1692,6 @@ describe("Factory project KPI definitions", () => {
             finishSave = resolve;
           });
         }
-        if (method === "GET" && refuseReload)
-          return [
-            503,
-            { error: { code: "unavailable", message: "Reload temporarily unavailable" } },
-          ];
         if (method === "GET" && deferReload)
           return new Promise<Reply>((resolve) => {
             finishReload = resolve;
@@ -1730,7 +1724,6 @@ describe("Factory project KPI definitions", () => {
     act(() => client.setQueryData(factoryKeys.kpis(PROJECT_ID), { revision, kpis }));
     fireEvent.click(dialog.getByRole("button", { name: "Save KPIs" }));
     await dialog.findByRole("alert");
-    refuseReload = false;
     deferReload = true;
     // Reset produces an uncached first fetch; invalidation alone would reuse it.
     holdNextValues = true;
