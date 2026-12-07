@@ -213,6 +213,11 @@ def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: s
         "sharing-mode",
         "future-setting",
         "runner-shell",
+        "cwd-agent",
+        "cwd-database",
+        "cwd-conversations",
+        "cwd-artifacts",
+        "cwd-equivalent",
     ],
 )
 def test_identical_base_path_invocation_reuses_recorded_pair(
@@ -298,6 +303,26 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
         "/proxy",
         "--no-open",
     ]
+    if case.startswith("cwd-"):
+        monkeypatch.setenv("OMNIGENT_PLANE_LOCAL_PAIR", "1")
+        for directory in ("a", "b"):
+            bundle = tmp_path / directory / "x"
+            bundle.mkdir(parents=True)
+            (bundle / "config.yaml").write_text(
+                f"spec_version: 1\nname: {directory}\n"
+                "executor:\n  type: omnigent\n  config:\n    harness: claude-sdk\n"
+            )
+            from omnigent.spec import load
+
+            assert load(bundle).name == directory
+        monkeypatch.chdir(tmp_path / "a")
+        arguments += {
+            "cwd-agent": ["--agent", "./x"],
+            "cwd-database": ["--database-uri", "sqlite:///relative.db"],
+            "cwd-conversations": ["--conversation-database-uri", "sqlite:///relative.db"],
+            "cwd-artifacts": ["--artifact-location", "./artifacts"],
+            "cwd-equivalent": ["--agent", str(tmp_path / "a" / "x")],
+        }[case]
     if case in {"environment-config", "foreground-config-parity"}:
         monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "user"))
         user = tmp_path / "user" / "config.yaml"
@@ -398,7 +423,13 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
         assert resolved["cfg"] == {} and resolved["config_path"] is None
         assert os.environ["OMNIGENT_CONFIG"] == str(config)
         return
-    effective = _resolve_server_configuration(str(config), None, None, None)
+    with cli.commands["server"].make_context("server", list(arguments)) as ctx:
+        effective = _resolve_server_configuration(
+            ctx.params["config_path"],
+            ctx.params["database_uri"],
+            ctx.params["conversation_database_uri"],
+            ctx.params["artifact_location"],
+        )
     if case in {"background-equivalent", "background-config-differs"}:
         arguments.remove("--no-open")
         arguments += [
@@ -438,6 +469,7 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
         "ambient-provider",
         "proxy-default",
         "runner-shell",
+        "cwd-equivalent",
     }
     if case in {"background-equivalent", "background-config-differs"}:
         arguments = ["--two-process"]
@@ -554,6 +586,8 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
                 assert adoptable(tmp_path) is None
                 assert "not adoptable" in caplog.text
             return
+        if case.startswith("cwd-"):
+            monkeypatch.chdir(tmp_path / "b")
         result = CliRunner().invoke(cli, ["server", *arguments])
         if changed:
             assert result.exit_code != 0, result.output

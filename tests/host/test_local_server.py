@@ -161,6 +161,52 @@ def test_local_server_url_if_healthy_none_when_no_pidfile(
         "single-local-optout",
         "pair-local-optout",
         "pair-runtime-drift",
+        *[
+            "pair-client-" + name
+            for name in (
+                "OMNIGENT_HOST_NO_OPEN",
+                "OMNIGENT_HOST_OPEN_IN_DESKTOP",
+                "OMNIGENT_HOST_NAME",
+                "OMNIGENT_HOST_ID",
+                "OMNIGENT_HOST_LIFECYCLE_POLL_S",
+                "OMNIGENT_BANG_CONTEXT_MAX",
+                "OMNIGENT_BANG_DISPLAY_MAX",
+                "OMNIGENT_BANG_TIMEOUT_S",
+                "OMNIGENT_SESSIONS_ADAPTER_DEBUG",
+                "OMNIGENT_HEADLESS_TIMEOUT_S",
+                "OMNIGENT_MODEL",
+                "OMNIGENT_NO_BANNER",
+                "OMNIGENT_NO_SPINNER",
+                "OMNIGENT_THEME",
+                "OMNIGENT_NO_UPDATE_CHECK",
+                "OMNIGENT_SKIP_WEB_UI",
+                "OMNIGENT_INDEX_URL",
+                "OMNIGENT_SKIP_ONBOARD",
+                "OMNIGENT_RESUME_COMMAND_PREFIX",
+                "OMNIGENT_API_KEY",
+                "OMNIGENT_SERVER",
+                "OMNIGENT_REMOTE_AUTH_TOKEN",
+                "OMNIGENT_CLAUDE_STARTUP_PROFILE",
+                "OMNIGENT_FULL_TRACEBACK",
+                "OMNIGENT_SESSION_ENV_PASSTHROUGH",
+                "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
+                "OMNIGENT_BACKGROUND_TITLE_CLAUDE_MODEL",
+                "OMNIGENT_CLAUDE_LAUNCHER",
+                "OMNIGENT_WRAPPER_COMMAND",
+                "OMNIGENT_MCP_AUTH_STATUS_FILE",
+                "OMNIGENT_CLAUDE_PATH",
+                "OMNIGENT_CODEX_PATH",
+                "OMNIGENT_CURSOR_PATH",
+                "OMNIGENT_DEVIN_PATH",
+                "OMNIGENT_KIRO_PATH",
+                "OMNIGENT_PI_PATH",
+                "OMNIGENT_GOOSE_PATH",
+                "OMNIGENT_HERMES_PATH",
+                "OMNIGENT_QWEN_PATH",
+                "OMNIGENT_KIMI_PATH",
+                "OMNIGENT_OPENCODE_PATH",
+            )
+        ],
     ],
 )
 def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_path, context):
@@ -212,6 +258,8 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_p
                 }
             )
         )
+    if context.startswith("pair-client-"):
+        monkeypatch.setenv(context.removeprefix("pair-client-"), "changed-client-context")
     exists = Path.exists
 
     def checked_exists(path):

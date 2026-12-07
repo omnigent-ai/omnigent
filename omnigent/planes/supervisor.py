@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -189,6 +190,47 @@ _POLICY_EXCLUSIONS = {
     "OMNIGENT_RELAY_FILE": "A harness receives its per-launch relay path.",
     "OMNIGENT_INFERENCE_CONFIG": "The runner receives a session-specific inference overlay.",
     "OMNIGENT_STARTUP_CONTEXT": "The launcher stamps per-invocation startup context.",
+    "OMNIGENT_HOST_NO_OPEN": "The host controls whether its client opens a browser.",
+    "OMNIGENT_HOST_OPEN_IN_DESKTOP": "The host chooses the client window for opening a session.",
+    "OMNIGENT_HOST_NAME": "The connecting host supplies its own display name.",
+    "OMNIGENT_HOST_ID": "The connecting host supplies its own identity.",
+    "OMNIGENT_HOST_LIFECYCLE_POLL_S": "The host chooses its client reconnect polling interval.",
+    "OMNIGENT_BANG_CONTEXT_MAX": "The REPL limits locally captured shell context.",
+    "OMNIGENT_BANG_DISPLAY_MAX": "The REPL limits displayed shell output.",
+    "OMNIGENT_BANG_TIMEOUT_S": "The REPL limits its local shell commands.",
+    "OMNIGENT_SESSIONS_ADAPTER_DEBUG": "The REPL chooses its client diagnostics.",
+    "OMNIGENT_HEADLESS_TIMEOUT_S": "The headless client chooses how long to wait.",
+    "OMNIGENT_MODEL": "The chat client selects the model for its request.",
+    "OMNIGENT_NO_BANNER": "The client controls its startup banner.",
+    "OMNIGENT_NO_SPINNER": "The client controls progress presentation.",
+    "OMNIGENT_THEME": "The client selects its terminal theme.",
+    "OMNIGENT_NO_UPDATE_CHECK": "The CLI controls its update reminder.",
+    "OMNIGENT_SKIP_WEB_UI": "The installer chooses whether to build the UI.",
+    "OMNIGENT_INDEX_URL": "The updater selects its package index.",
+    "OMNIGENT_SKIP_ONBOARD": "The CLI controls its onboarding prompt.",
+    "OMNIGENT_RESUME_COMMAND_PREFIX": "The client chooses the command in its resume hint.",
+    "OMNIGENT_API_KEY": "The configuration client submits its own authentication credential.",
+    "OMNIGENT_SERVER": "The configuration client selects its remote endpoint.",
+    "OMNIGENT_REMOTE_AUTH_TOKEN": "The chat client supplies its outbound authentication token.",
+    "OMNIGENT_CLAUDE_STARTUP_PROFILE": "The CLI controls diagnostic timing output.",
+    "OMNIGENT_FULL_TRACEBACK": "Crash presentation controls library-frame collapsing.",
+    "OMNIGENT_MCP_AUTH_STATUS_FILE": "Read only by the host and its executors.",
+    "OMNIGENT_SESSION_ENV_PASSTHROUGH": "The host selects per-session environment.",
+    "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S": "The host and runner choose when to reap native panes.",
+    "OMNIGENT_BACKGROUND_TITLE_CLAUDE_MODEL": "The runner selects its host-managed title model.",
+    "OMNIGENT_CLAUDE_LAUNCHER": "The host selects the launcher for its Claude process.",
+    "OMNIGENT_WRAPPER_COMMAND": "The CLI names its wrapper in client hints.",
+    "OMNIGENT_CLAUDE_PATH": "The host or executor selects its own harness executable.",
+    "OMNIGENT_CODEX_PATH": "The host or executor selects its own harness executable.",
+    "OMNIGENT_CURSOR_PATH": "The host or executor selects its own harness executable.",
+    "OMNIGENT_DEVIN_PATH": "The host or executor selects its own harness executable.",
+    "OMNIGENT_KIRO_PATH": "The host or executor selects its own harness executable.",
+    "OMNIGENT_PI_PATH": "The host or executor selects its own harness executable.",
+    "OMNIGENT_GOOSE_PATH": "The host or executor selects its own harness executable.",
+    "OMNIGENT_HERMES_PATH": "The host or executor selects its own harness executable.",
+    "OMNIGENT_QWEN_PATH": "The host or executor selects its own harness executable.",
+    "OMNIGENT_KIMI_PATH": "The host or executor selects its own harness executable.",
+    "OMNIGENT_OPENCODE_PATH": "The host or executor selects its own harness executable.",
 }
 _POLICY_EXCLUDED_PREFIXES = {
     "OMNIGENT_PLANE_": "Private transport and local-pair metadata are per-launch plumbing.",
@@ -200,6 +242,98 @@ _POLICY_EXCLUDED_PREFIXES = {
 }
 # This server-side runner allow-list is policy, despite its runner-prefixed name.
 _POLICY_INCLUDED_CONTEXT_NAMES = {"OMNIGENT_RUNNER_TUNNEL_TOKEN"}
+
+
+def absolute_startup_path(value: str) -> str:
+    """Anchor a local startup path to the caller without dereferencing symlinks."""
+    return str(Path(value).expanduser().absolute())
+
+
+def _startup_database_uri(value: str) -> str:
+    from sqlalchemy.engine import make_url
+
+    url = make_url(value)
+    if url.get_backend_name() == "sqlite" and url.database not in (None, "", ":memory:"):
+        # SQLite URI filenames keep their URI syntax and query parameters.
+        database = url.database
+        if database.startswith("file:"):
+            if url.query.get("mode") == "memory" or database == "file::memory:":
+                return value
+            database = "file:" + absolute_startup_path(database.removeprefix("file:"))
+        else:
+            database = absolute_startup_path(database)
+        return url.set(database=database).render_as_string(hide_password=False)
+    return value
+
+
+def startup_environment() -> dict[str, str]:
+    """Use the same filesystem locations in policy snapshots and child environments."""
+    environment = dict(os.environ)
+    for name in (
+        "OMNIGENT_DATA_DIR",
+        "OMNIGENT_CONFIG_HOME",
+        "OMNIGENT_CONFIG",
+        "OMNIGENT_ADMIN_LIST_PATH",
+        "OMNIGENT_ADMIN_CREDENTIALS_PATH",
+        "OMNIGENT_OIDC_ALLOWED_DOMAINS_PATH",
+        "OMNIGENT_GITHUB_APP_PRIVATE_KEY_PATH",
+        "OMNIGENT_MCP_REGISTRY",
+        "OMNIGENT_DICTATION_MODEL_DIR",
+        "OMNIGENT_DICTATION_PUNCT_DIR",
+        "OMNIGENT_WEB_UI_DIST",
+        "OMNIGENT_KUBERNETES_KUBECONFIG",
+    ):
+        if value := environment.get(name):
+            environment[name] = absolute_startup_path(value)
+    if value := environment.get("OMNIGENT_DATABASE_URI"):
+        environment["OMNIGENT_DATABASE_URI"] = _startup_database_uri(value)
+    if value := environment.get("OMNIGENT_BUILTIN_AGENT_DIRS"):
+        environment["OMNIGENT_BUILTIN_AGENT_DIRS"] = os.pathsep.join(
+            absolute_startup_path(entry.strip())
+            for entry in value.split(os.pathsep)
+            if entry.strip()
+        )
+    return environment
+
+
+def resolve_startup_paths(
+    options: dict[str, Any], configuration: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve filesystem inputs once for both the pair signature and child startup."""
+    from omnigent.cli import _space_location
+
+    options = dict(options)
+    options["agent_dirs"] = tuple(
+        absolute_startup_path(path) for path in options.get("agent_dirs", ())
+    )
+    resolved = dict(configuration)
+    for name in ("cfg", "server_config"):
+        if isinstance(resolved.get(name), dict):
+            config = resolved[name] = deepcopy(resolved[name])
+            for keys in (
+                ("sandbox", "boxlite", "local", "home_dir"),
+                ("sandbox", "kubernetes", "kubeconfig"),
+            ):
+                section = config
+                for key in keys[:-1]:
+                    section = section.get(key, {})
+                    if not isinstance(section, dict):
+                        break
+                if isinstance(section, dict) and isinstance(value := section.get(keys[-1]), str):
+                    if value.strip():
+                        section[keys[-1]] = absolute_startup_path(value.strip())
+    if path := resolved.get("config_path"):
+        resolved["config_path"] = absolute_startup_path(path)
+    for name in ("database_uri", "conversation_database_uri"):
+        if value := resolved.get(name):
+            resolved[name] = _startup_database_uri(value)
+    if value := resolved.get("artifact_location"):
+        if not value.startswith("dbfs:/Volumes/"):
+            resolved["artifact_location"] = absolute_startup_path(value)
+    resolved["space_location"] = absolute_startup_path(
+        _space_location(resolved.get("cfg", {}), resolved.get("config_path"))
+    )
+    return options, resolved
 
 
 def http_stack_options() -> dict[str, Any]:
@@ -232,7 +366,7 @@ def _startup_policy(
 
     environment = {
         name: value
-        for name, value in sorted(os.environ.items())
+        for name, value in sorted(startup_environment().items())
         if name.startswith("OMNIGENT_")
         and name not in _POLICY_EXCLUSIONS
         and (
@@ -283,7 +417,7 @@ def _startup_policy(
     ):
         if file_path:
             try:
-                files[name] = Path(file_path).read_text()
+                files[name] = Path(absolute_startup_path(str(file_path))).read_text()
             except OSError:
                 raise click.ClickException(
                     "Cannot read a server policy file; refusing reuse."
@@ -292,7 +426,7 @@ def _startup_policy(
         "environment": environment,
         "http_stack": http_stack_options(),
         "files": files,
-        "configuration_path": str(path.resolve()) if path is not None else None,
+        "configuration_path": absolute_startup_path(str(path)) if path is not None else None,
         "auth_source": resolve_auth_source(),
         "auth_enabled": _auth_enabled(),
         "base_path": _resolve_effective_base_path(),
@@ -333,13 +467,9 @@ def signature(
     key = _signature_key(root, create=not keyed)
     from omnigent.host.local_server import _resolve_effective_base_path
 
-    resolved = {
-        name: value for name, value in (configuration or {}).items() if name != "config_path"
-    }
+    options, resolved = resolve_startup_paths(options, configuration or {})
+    resolved.pop("config_path", None)
     cfg = resolved.get("cfg", {})
-    from omnigent.cli import _space_location
-
-    resolved["space_location"] = _space_location(cfg, (configuration or {}).get("config_path"))
     memory = cfg.get("memory") if isinstance(cfg.get("memory"), dict) else {}
     # Hash behavior, not whether a value arrived as a default or a rendered child argument.
     config = {
@@ -767,7 +897,7 @@ def run_pair(
     for signum in (signal.SIGINT, signal.SIGTERM):
         previous[signum] = signal.signal(signum, lambda *_: shutdown.set())
     env = {
-        **os.environ,
+        **startup_environment(),
         TOKEN: secrets.token_hex(32),
         INTERNAL_SOCKET: str(lease.root / "plane-session.sock"),
         PROJECT_SOCKET: str(lease.root / "plane-project.sock"),

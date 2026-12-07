@@ -566,11 +566,17 @@ if "--plane" in sys.argv:
                     assert adopted.returncode == 0, adopted.stdout + adopted.stderr
                     assert read_record()["parent"] == before
                 else:
+                    previous_children = record["children"]
                     old_parent = record["parent"]["pid"]
                     os.kill(old_parent, signal.SIGKILL)
                     poll_until(lambda pid=old_parent: gone(pid), timeout_s=10, interval_s=0.1)
                     record = background()
                     assert record["parent"]["pid"] != old_parent
+                    from omnigent.planes.supervisor import _process
+
+                    assert all(_process(child) is None for child in previous_children), (
+                        "Crash recovery leaked the previous generation before cleanup"
+                    )
                 remember_record()
                 assert len(record["children"]) == 2
                 child_envs = [psutil.Process(item["pid"]).environ() for item in record["children"]]

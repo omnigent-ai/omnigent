@@ -4988,6 +4988,11 @@ def server(
 
     from omnigent.planes import supervisor
 
+    if two_process or plane_child:
+        os.environ.update(supervisor.startup_environment())
+        if config_path is not None:
+            config_path = supervisor.absolute_startup_path(config_path)
+
     child_transport = supervisor.consume_child_transport(supervised=plane_child)
     if child_transport is not None:
         supervisor.watch_parent(child_transport.parent_fd)
@@ -5112,6 +5117,10 @@ def server(
         resolved_configuration = _resolve_server_configuration(
             config_path, database_uri, conversation_database_uri, artifact_location
         )
+        pair_options, resolved_configuration = supervisor.resolve_startup_paths(
+            ctx.params, resolved_configuration
+        )
+        agent_dirs = tuple(pair_options["agent_dirs"])
         from omnigent.server.managed_hosts import parse_sandbox_config
 
         try:
@@ -5135,7 +5144,7 @@ def server(
                 "OMNIGENT_ACCOUNTS_COOKIE_SECRET", load_or_generate_cookie_secret(cookie_root)
             )
         pair_signature = supervisor.signature(
-            ctx.params,
+            pair_options,
             configuration=resolved_configuration,
             local_server=pair_local,
         )
@@ -5201,6 +5210,10 @@ def server(
         resolved_configuration = _resolve_server_configuration(
             config_path, database_uri, conversation_database_uri, artifact_location
         )
+    if plane_child:
+        _, resolved_configuration = supervisor.resolve_startup_paths(
+            ctx.params, resolved_configuration
+        )
     cfg = resolved_configuration["cfg"]
     authority_id = resolved_configuration["authority_id"]
     server_config = resolved_configuration["server_config"]
@@ -5240,7 +5253,9 @@ def server(
     artifact_store = _create_artifact_store(art_loc)
     from omnigent.stores.space_store.local import LocalSpaceStore
 
-    space_location = _space_location(cfg, config_path)
+    space_location = resolved_configuration.get("space_location") or _space_location(
+        cfg, config_path
+    )
     # With spaces off the store does no cleanup and touches nothing until a deleted account
     # notes its spaces' cleanup, which waits until spaces are on again.
     from omnigent.server.feature_flags import Feature, resolve_feature_flags
