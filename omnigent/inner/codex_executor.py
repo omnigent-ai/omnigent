@@ -3244,6 +3244,9 @@ class _CodexAppServerSession:
                 exc,
             )
         brokered_gateway = self._env.get(BROKERED_CODEX_ENV) == "1"
+        minimal_config = (
+            self._signer is not None or brokered_gateway or codex_minimal_config_requested()
+        )
         populate_codex_skills_from_bundle(
             self._codex_home_dir,
             self._bundle_dir,
@@ -3282,7 +3285,7 @@ class _CodexAppServerSession:
             _populate_codex_home_config,
             self._codex_home_dir,
             config_source,
-            minimal_config=True if self._signer is not None or brokered_gateway else None,
+            minimal_config=minimal_config,
             inject_hooks=router_bridge_dir is not None,
             extend_model_catalog=(
                 not brokered_gateway and codex_extended_catalog_requested(self._env)
@@ -3318,9 +3321,7 @@ class _CodexAppServerSession:
                 router_bridge_dir,
                 session_id=codex_router_session_id(self._env),
                 user_hooks_source=(
-                    None
-                    if codex_minimal_config_requested()
-                    else config_source / _CODEX_HOOKS_FILENAME
+                    None if minimal_config else config_source / _CODEX_HOOKS_FILENAME
                 ),
             )
         # Override CODEX_HOME so Codex stores its data (including conversation
