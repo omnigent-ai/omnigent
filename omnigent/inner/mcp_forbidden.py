@@ -15,7 +15,9 @@ _CLI_WRAPPER = re.compile(
     r"\s*(?:<tool_use_error>)?\s*(?:Error calling tool(?: \([^)\n]*\))?: )?(?:Error: )?"
 )
 # The MCP TypeScript client's own HTTP failures, as the CLI's bundled SDK words them:
-#   "Streamable HTTP error: Error POSTing to endpoint: <body>" (status not named)
+#   "Streamable HTTP error: Error POSTing to endpoint: <body>" and the newer transport's
+#   bare "Error POSTing to endpoint: <body>" (status kept only in a field the CLI drops,
+#   so a 403 and a 500 read alike: never a refusal)
 #   "Error POSTing to endpoint (HTTP 403): <body>"
 #   "SSE error: Non-200 status code (403)"
 #   "Streamable HTTP error: Server returned 403 after trying upscoping"
@@ -33,13 +35,6 @@ _CLIENT_ERROR = re.compile(
     r"(?::\s*)?"
     r")"
 )
-# Words of a refusal body, read only when the client's message omits the status.
-_HTTP_REFUSAL = re.compile(
-    r"\b(?:403|forbidden|insufficient[_ ]scope|access[_ ]denied|permission[_ ]denied"
-    r"|not (?:authorized|permitted) to|(?:lacks?|does not have) (?:the )?(?:[\w-]+ )?"
-    r"(?:access|permission|permissions|role|group))\b",
-    re.IGNORECASE,
-)
 _TRAILING_TAG = re.compile(r"\s*</[A-Za-z_]+>\s*$")
 
 
@@ -50,6 +45,10 @@ def mcp_forbidden_reason(error: str) -> str | None:
     A tool's result text quoting such an error later on, and JSON-RPC errors, which
     tools also raise for per-resource denials, do not. A tool whose whole error text
     is such a message (a verbatim proxy) cannot be told apart and still counts.
+    A message that names no status is never a refusal, whatever its body says: both
+    streamable-HTTP transports report a plain 403 and a 500 alike ("Error POSTing to
+    endpoint: <body>"), so on streamable-HTTP servers only insufficient_scope refusals
+    are detected. Plain 403s are detected on SSE servers, which name the status.
 
     :param error: A failed MCP tool call's error text, e.g.
         ``"Error POSTing to endpoint (HTTP 403): Caller lacks the analysts role"``.
@@ -67,11 +66,9 @@ def mcp_forbidden_reason(error: str) -> str | None:
         or client["stepup"]
         or ("403" if client["scope"] else None)
     )
-    detail = error[client.end() :]
-    # A named status decides; a body's words count only when the client omits it.
-    if status is not None:
-        return _clean(detail) if status == "403" else None
-    return _clean(detail) if _HTTP_REFUSAL.search(detail) else None
+    if status != "403":
+        return None
+    return _clean(error[client.end() :])
 
 
 def _clean(detail: str) -> str:

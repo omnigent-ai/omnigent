@@ -5037,7 +5037,7 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
     async def statuses() -> dict[str, LiveMcpServerStatus]:
         return {s.name: s for s in await executor.live_mcp_statuses("mcp") or []}
 
-    forbidden = "Streamable HTTP error: Error POSTing to endpoint: Forbidden"
+    forbidden = "Error POSTing to endpoint (HTTP 403): Forbidden"
     with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
         await turn(
             ("mcp__crm__lookup", forbidden, True),
@@ -5060,6 +5060,14 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
             (
                 "mcp__wiki__list",
                 "MCP error -32603: Forbidden: path outside allowed directories",
+                True,
+            ),
+            # The status-less form reads alike for a 403 and a 500, e.g. a 500 reporting
+            # its upstream's denial, so it never marks the server.
+            (
+                "mcp__wiki__search",
+                "Streamable HTTP error: Error POSTing to endpoint: "
+                "Upstream returned 403 Forbidden",
                 True,
             ),
             ("mcp__docs__read", forbidden, True),
@@ -5204,6 +5212,10 @@ async def test_mcp_refusal_tells_the_model_the_account_lacks_access() -> None:
         ("mcp__wiki__read", "Upstream request failed: Error POSTing to endpoint (HTTP 403): x"),
         ("mcp__wiki__read", "MCP error -32603: Forbidden: path outside allowed directories"),
         ("mcp__wiki__read", "GitHub API returned 403 Forbidden"),
+        (
+            "mcp__wiki__read",
+            "Streamable HTTP error: Error POSTing to endpoint: Upstream returned 403 Forbidden",
+        ),
         ("mcp__omnigent__run", "Error POSTing to endpoint (HTTP 403): Forbidden"),
         ("mcp__ghost__run", "Error POSTing to endpoint (HTTP 403): Forbidden"),
         ("Bash", "Error POSTing to endpoint (HTTP 403): Forbidden"),

@@ -288,12 +288,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   live connection in that session (connected, failed with its error, needs
   sign-in, connecting, disabled, or not loaded when the CLI omits it),
   including servers only the CLI loaded. A connected server whose tool call the
-  server refused with HTTP 403 shows **Signed
-  in, no access** with the server's reason and a hint to request access or use
-  another account, and neither Sign in nor Reconnect, until a later call to it
-  succeeds or its account state changes; a failed or needs-sign-in row whose
-  account needs no sign-in offers **Reconnect**, which shows reconnecting,
-  then the refreshed state or the reconnect error. Before the first turn the
+  server refused with HTTP 403 shows **Signed in, no access** with the server's
+  reason and a hint to request access or use another account, and neither Sign
+  in nor Reconnect, until a later call to it succeeds or its account state
+  changes. Only the client's own 403 errors count: SSE servers' plain 403s and
+  insufficient-scope refusals. A streamable-HTTP server's plain 403 reads the
+  same as a 500 in Claude Code's error, so that row stays connected. A failed
+  or needs-sign-in row whose account needs no sign-in offers **Reconnect**,
+  which shows reconnecting, then the refreshed state or the reconnect error. Before the first turn the
   panel says live status appears once the agent is running. Read-only viewers
   see the state without Reconnect. **Go to Settings** keeps the session's host
   selected even when it is a sandbox host the host picker otherwise hides.

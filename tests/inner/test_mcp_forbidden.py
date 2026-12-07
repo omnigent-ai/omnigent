@@ -10,20 +10,19 @@ from omnigent.inner.mcp_forbidden import mcp_forbidden_reason
 @pytest.mark.parametrize(
     ("error", "reason"),
     [
-        ("Streamable HTTP error: Error POSTing to endpoint: Forbidden", "Forbidden"),
+        # A real 403 is read from a status-bearing form, whatever its body says.
         (
             "Error POSTing to endpoint (HTTP 403): ",
             "The server refused this account (HTTP 403).",
         ),
         (
+            "Error POSTing to endpoint (HTTP 403): Team membership required",
+            "Team membership required",
+        ),
+        (
             "Streamable HTTP error: Error POSTing to endpoint (HTTP 403): "
             '{"error": "Unauthorized (401)"}',
             '{"error": "Unauthorized (401)"}',
-        ),
-        (
-            "Streamable HTTP error: Error POSTing to endpoint: User does not have the "
-            "analysts role",
-            "User does not have the analysts role",
         ),
         ("SSE error: Non-200 status code (403)", "The server refused this account (HTTP 403)."),
         (
@@ -42,12 +41,6 @@ from omnigent.inner.mcp_forbidden import mcp_forbidden_reason
             "(HTTP 403): Caller lacks the sales role</tool_use_error>",
             "Caller lacks the sales role",
         ),
-        # A status-naming prefix inside the server's body is not the client's status.
-        (
-            "Streamable HTTP error: Error POSTing to endpoint: Forbidden; proxy said "
-            "Error POSTing to endpoint (HTTP 502): x",
-            "Forbidden; proxy said Error POSTing to endpoint (HTTP 502): x",
-        ),
         (
             "<tool_use_error>Error: Error POSTing to endpoint (HTTP 403): Forbidden\nfor this "
             "tenant</tool_use_error>",
@@ -65,6 +58,17 @@ def test_client_refusals_carry_the_servers_reason(error: str, reason: str) -> No
         # A tool reporting its own upstream's refusal is the tool's business.
         "GitHub API returned 403 Forbidden for repo acme/app",
         '{"error": "forbidden"}',
+        # The status-less streamable-HTTP form reads the same for a 403 and a 500, so
+        # its body never makes a refusal, e.g. a 500 reporting an upstream's denial.
+        "Streamable HTTP error: Error POSTing to endpoint: Upstream returned 403 Forbidden",
+        "Streamable HTTP error: Error POSTing to endpoint: Forbidden",
+        "Streamable HTTP error: Error POSTing to endpoint: ",
+        # The newer streamable transport drops the prefix and still names no status.
+        "Error POSTing to endpoint: Forbidden",
+        "<tool_use_error>Error calling tool (mcp__x__y): Error POSTing to endpoint: Forbidden"
+        "</tool_use_error>",
+        "Streamable HTTP error: Error POSTing to endpoint: Forbidden; proxy said "
+        "Error POSTing to endpoint (HTTP 403): x",
         # A status the client names decides, whatever the body says.
         "Error POSTing to endpoint (HTTP 401): forbidden",
         "Streamable HTTP error: Error POSTing to endpoint (HTTP 500): permission denied",
