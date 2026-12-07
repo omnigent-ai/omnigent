@@ -358,6 +358,29 @@ async def test_an_otto_card_prompt_asks_the_person_to_confirm_on_otto(
     ]
 
 
+async def test_a_permission_prompt_in_otto_links_to_otto_and_others_keep_their_page(
+    server: Any, db_uri: str
+) -> None:
+    _, client = server
+    otto = _session(db_uri, ALICE, "Otto")
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        otto, {ASSISTANT_LABEL_KEY: "1"}, server_owned=True
+    )
+    ordinary = _session(db_uri, ALICE, "Fix the nightly sync")
+    _approval(otto, "elicit_shell_otto")
+    _approval(ordinary, "elicit_shell_ordinary")
+
+    alice = await _needs_you(client, ALICE)
+
+    hrefs = {
+        item["refs"]["session_id"]: item["href"]
+        for item in alice["items"]
+        if item["kind"] == "approval"
+    }
+    assert hrefs == {otto: "/otto", ordinary: f"/approve/{ordinary}/elicit_shell_ordinary"}
+    assert _titles(alice) == [APPROVAL_TITLE, APPROVAL_TITLE]
+
+
 async def test_approvals_come_before_questions_and_the_cap_reports_more(
     server: Any, db_uri: str
 ) -> None:

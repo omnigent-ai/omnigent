@@ -327,12 +327,17 @@ def _has_question_form(params: Mapping[str, Any]) -> bool:
     return isinstance(form, dict) and isinstance(form.get("questions"), list)
 
 
+def _is_otto_session(conversation: Any) -> bool:
+    """Whether *conversation* is a person's Otto, whose prompts are answered on /otto."""
+    return bool((conversation.labels or {}).get(ASSISTANT_LABEL_KEY))
+
+
 def _otto_card_title(params: Mapping[str, Any], conversation: Any) -> str | None:
     """The card heading of an Otto prompt the person confirms on /otto, else ``None``.
 
     Only a prompt in Otto's own session, with a version 1 ``assistant_card``, qualifies.
     """
-    if not (conversation.labels or {}).get(ASSISTANT_LABEL_KEY):
+    if not _is_otto_session(conversation):
         return None
     card = params.get("assistant_card")
     if not isinstance(card, dict) or card.get("version") != 1:
@@ -437,7 +442,11 @@ def read_session_prompts(inputs: NeedsYouInputs) -> SourceRead:
         else:
             message = params.get("message") or params.get("content_preview") or "a tool call"
             title = f"Approve: {_clip(str(message).replace('**', ''), TITLE_MAX_CHARS - 9)}"
-            href = f"/approve/{quote(holder, safe='')}/{quote(elicitation_id, safe='')}"
+            href = (
+                "/otto"
+                if _is_otto_session(conversation)
+                else f"/approve/{quote(holder, safe='')}/{quote(elicitation_id, safe='')}"
+            )
         items.append(
             NeedsYouItem(
                 id=f"{APPROVAL}:{holder}:{elicitation_id}",
