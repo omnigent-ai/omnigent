@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
-import { boardLanes, ticketLane } from "./boardGrouping";
+import { boardLanes, laneStartsOpen, ticketLane } from "./boardGrouping";
 
 function ticket(id: string, fields: Partial<ProjectTicket> = {}): ProjectTicket {
   return {
@@ -108,6 +108,30 @@ describe("boardLanes", () => {
       "cy.diaz@example.com",
       "zoe.west@example.com",
       "",
+    ]);
+  });
+
+  // Past the first 8 lanes, one holding an ask on you must start open without moving; the
+  // order rule alone puts such a lane last and collapsed, which reading the sort doesn't show.
+  it("starts the first 8 lanes open, and any later one with a ticket waiting on you, in place", () => {
+    const viewer = "me@example.com";
+    const names = ["ann", "bo", "cy", "di", "ed", "fay", "gus", "hal", "ivy", "zoe"];
+    const asks = { reason: "owner" as const, responders: [viewer], raised_by_user_id: null };
+    const lanes = boardLanes(
+      names.map((name) =>
+        ticket(name, {
+          requested_by: `${name}@example.com`,
+          waiting_on: name === "zoe" ? asks : null,
+        }),
+      ),
+      "owner",
+      viewer,
+    );
+    expect(lanes.map((lane) => lane.key.split("@")[0])).toEqual(names);
+    expect(lanes.map((lane, index) => (laneStartsOpen(lane, index) ? "open" : "shut"))).toEqual([
+      ...Array(8).fill("open"),
+      "shut",
+      "open",
     ]);
   });
 

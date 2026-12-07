@@ -42,7 +42,7 @@ import { isCancelledStage, type ProjectTicket, type TicketStage } from "@/lib/pr
 import { PersonAvatar, personLabel, personTitle, RequesterName } from "./TicketActor";
 import {
   boardLanes,
-  OPEN_LANE_LIMIT,
+  laneStartsOpen,
   ticketLane,
   useBoardGrouping,
   type BoardGrouping,
@@ -676,7 +676,7 @@ function GroupedTicketBoard({
           <p className="px-2 py-4 text-sm text-muted-foreground">No tickets</p>
         )}
         {lanes.map((lane, index) => {
-          const open = openedByHand[lane.key] ?? index < OPEN_LANE_LIMIT;
+          const open = openedByHand[lane.key] ?? laneStartsOpen(lane, index);
           return (
             <section
               key={lane.key}

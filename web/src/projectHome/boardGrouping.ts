@@ -4,6 +4,7 @@
 import { useEffect, useState } from "react";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
+import { needsWhom } from "./ticketWaitingOn";
 import { personFirstName } from "./TicketActor";
 
 export const BOARD_GROUPINGS = ["none", "owner", "assignee", "kind"] as const;
@@ -40,6 +41,8 @@ export interface BoardLane {
   /** The ticket has no value for the grouping; this lane sorts last. */
   empty: boolean;
   tickets: ProjectTicket[];
+  /** Some ticket in the lane waits on the viewer, so the lane starts open wherever it sits. */
+  needsViewer: boolean;
 }
 
 function labelValue(ticket: ProjectTicket, key: string): string | null {
@@ -52,7 +55,7 @@ export function ticketLane(
   ticket: ProjectTicket,
   grouping: Exclude<BoardGrouping, "none">,
   viewerId: string | null,
-): Omit<BoardLane, "tickets"> {
+): Omit<BoardLane, "tickets" | "needsViewer"> {
   if (grouping === "owner") {
     // The person the ticket was handed to, or else its requester. This matches the server's
     // `owner_id`.
@@ -87,8 +90,10 @@ export function boardLanes(
   for (const ticket of tickets) {
     const lane = ticketLane(ticket, grouping, viewerId);
     const existing =
-      lanes.get(lane.key) ?? lanes.set(lane.key, { ...lane, tickets: [] }).get(lane.key)!;
+      lanes.get(lane.key) ??
+      lanes.set(lane.key, { ...lane, tickets: [], needsViewer: false }).get(lane.key)!;
     existing.tickets.push(ticket);
+    if (needsWhom(ticket.waiting_on, viewerId)?.kind === "you") existing.needsViewer = true;
   }
   const viewerKey = grouping === "owner" ? viewerId?.toLowerCase() : undefined;
   return [...lanes.values()].sort(
@@ -98,6 +103,11 @@ export function boardLanes(
       left.label.localeCompare(right.label, undefined, { numeric: true, sensitivity: "base" }) ||
       left.key.localeCompare(right.key),
   );
+}
+
+/** Whether a lane starts open: the first few, and any holding a ticket that waits on you. */
+export function laneStartsOpen(lane: BoardLane, index: number): boolean {
+  return index < OPEN_LANE_LIMIT || lane.needsViewer;
 }
 
 function groupingKey(projectId: string) {
