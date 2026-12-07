@@ -143,6 +143,7 @@ from omnigent.host.frames import (
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
     HostWorkspaceCallFrame,
+    HostWorkspaceCancelFrame,
     ImportSessionChunkingUnsupportedError,
     decode_host_frame,
     encode_host_frame,
@@ -563,9 +564,10 @@ except ValueError:
 # full default timeout on each reconnect after an established tunnel drops.
 _INITIAL_CONNECT_OPEN_TIMEOUT_S = 10.0
 _RECONNECT_OPEN_TIMEOUT_S = 3.0
-# Each consecutive reconnect handshake timeout doubles the next one up to this
-# cap, so a replica that is slow to accept during a handoff is still reached.
-_RECONNECT_OPEN_TIMEOUT_CAP_S = 30.0
+# Each consecutive handshake timeout doubles the next one up to this cap, so a
+# server slow to accept (a replica handoff, or a fresh host's first connect
+# under load) is still reached.
+_OPEN_TIMEOUT_CAP_S = 30.0
 # Consecutive handshake recycle failures before the prompt cadence gives way
 # to normal backoff. An ingress cycle is brief; sustained 502 responses are an
 # outage and shouldn't hammer the endpoint twice a second.
@@ -959,6 +961,17 @@ _LOGIN_REDIRECT_FATAL_ATTEMPTS = 3
 # an edge/proxy can answer with a multi-KB HTML error page; cap it so a legit
 # refusal reason stays readable and a stray HTML blob can't flood the terminal.
 _UPGRADE_BODY_MAX_CHARS = 300
+
+
+async def _close_working_copy_snapshots() -> None:
+    """Remove this host's working-copy stores; a failure is logged, never ends shutdown."""
+    try:
+        # Imported here too, so even a failed import can't end shutdown early.
+        from omnigent.host.workspace_git import snapshots
+
+        await snapshots.close()
+    except Exception:
+        _logger.warning("Couldn't remove the working-copy snapshot stores", exc_info=True)
 
 
 class HostConnectError(Exception):
@@ -1432,8 +1445,9 @@ class HostProcess:
         # Past a bound the reconnect loop escalates instead of fast-recycling.
         self._recycle_streak = 0
         self._silent_connect_streak = 0
-        # Reset to the short default by an accepted upgrade.
-        self._reconnect_open_timeout_s = _RECONNECT_OPEN_TIMEOUT_S
+        # The next handshake's open timeout: tolerant until the first accepted
+        # upgrade, short after it, doubled by each handshake timeout.
+        self._open_timeout_s = _INITIAL_CONNECT_OPEN_TIMEOUT_S
         # Per-connection markers feeding the silent-connect streak.
         self._conn_upgrade_accepted = False
         self._conn_frame_received = False
@@ -1510,6 +1524,9 @@ class HostProcess:
         # Strong refs to in-flight frame tasks (create_task results are
         # otherwise GC-able); each discards itself on completion.
         self._frame_tasks: set[asyncio.Task[None]] = set()
+        # Workspace calls in progress, by tunnel connection and request id, so the server can
+        # stop a streaming read whose caller left.
+        self._workspace_calls: dict[tuple[int, str], tuple[str, asyncio.Task[object]]] = {}
         # Background watcher that force-drops a stale tunnel on wake from system
         # suspend (laptop sleep) so the reconnect loop reattaches at once
         # instead of waiting out the ~90s keepalive timeout. See run() /
@@ -4282,10 +4299,19 @@ class HostProcess:
         """Read the bound session bundle using this host's existing credentials."""
         from urllib.parse import quote
 
+        from omnigent.automations_availability import (
+            ACCEPTED_TOOL_GROUPS_HEADER,
+            NEGOTIATED_TOOL_GROUPS,
+        )
+
         path = quote(frame.session_id or "", safe="")
         return httpx.get(
             f"{self._server_url}/v1/sessions/{path}/agent/contents",
-            headers=self._build_connect_headers(),
+            # This host parses every tool group, so it reads the bundle as written.
+            headers={
+                **self._build_connect_headers(),
+                ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+            },
             timeout=10.0,
             # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
             # deleted bundle; verify like the host tunnel does instead.
@@ -4361,12 +4387,19 @@ class HostProcess:
         :returns: The catalog listing, or ``None`` when unavailable.
         """
         from omnigent.harnesses.claude_native.main import (
+            PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S,
             claude_launch_catalog,
             resolve_native_claude_config,
+            reusing_live_claude_discovery,
         )
 
+        def _resolve_prelaunch_config():
+            # The picker polls; a recent live model discovery answers it.
+            with reusing_live_claude_discovery(PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S):
+                return resolve_native_claude_config(spec=None)
+
         try:
-            config = await asyncio.to_thread(resolve_native_claude_config, spec=None)
+            config = await asyncio.to_thread(_resolve_prelaunch_config)
             rows = await claude_launch_catalog(config)
         except Exception:  # no catalog, never a crash
             _logger.warning("Claude model catalog unavailable", exc_info=True)
@@ -4577,7 +4610,12 @@ class HostProcess:
                 limit=_coerce_int(params.get("limit", 500)),
             )
         if op == "github_info":
-            return r.github_info(session_id, cast("str | None", params.get("pr_url")))
+            return r.github_info(
+                session_id,
+                cast("str | None", params.get("pr_url")),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
+            )
         if op == "github_review_threads":
             return r.github_review_threads(
                 session_id,
@@ -4585,6 +4623,8 @@ class HostProcess:
                 str(params.get("after", "")),
                 str(params.get("head_sha", "")),
                 str(params.get("base_sha", "")),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_review_thread_comments":
             return r.github_review_thread_comments(
@@ -4592,6 +4632,7 @@ class HostProcess:
                 str(params.get("pr_url", "")),
                 str(params.get("thread_id", "")),
                 str(params.get("after", "")),
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_changes":
             return r.github_changes(
@@ -5453,6 +5494,8 @@ class HostProcess:
             if self._workspace_socket is not None:
                 await self._workspace_socket.stop()
                 self._workspace_socket = None
+            # After the socket stops, so no request is left to ask for the stores again.
+            await _close_working_copy_snapshots()
             if self._lifecycle_task is not None:
                 self._lifecycle_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -5575,11 +5618,7 @@ class HostProcess:
         from omnigent.telemetry.request_headers import pop_client_user_agent
 
         user_agent = pop_client_user_agent(ws_headers)
-        open_timeout = (
-            self._reconnect_open_timeout_s
-            if self._ever_connected
-            else _INITIAL_CONNECT_OPEN_TIMEOUT_S
-        )
+        open_timeout = self._open_timeout_s
         try:
             ws_cm = websockets.asyncio.client.connect(
                 url,
@@ -5597,10 +5636,7 @@ class HostProcess:
             )
             ws = await ws_cm.__aenter__()
         except TimeoutError:
-            if self._ever_connected:
-                self._reconnect_open_timeout_s = min(
-                    open_timeout * 2, _RECONNECT_OPEN_TIMEOUT_CAP_S
-                )
+            self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
             raise
         except (InvalidURI, InvalidStatus) as exc:
             if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
@@ -5632,7 +5668,7 @@ class HostProcess:
         # A completed upgrade proves the endpoint healthy — the next drop's
         # prompt reconnect is wanted again.
         self._recycle_streak = 0
-        self._reconnect_open_timeout_s = _RECONNECT_OPEN_TIMEOUT_S
+        self._open_timeout_s = _RECONNECT_OPEN_TIMEOUT_S
         record_websocket_connected("host", reconnect=reconnect)
         connection_id = uuid.uuid4().hex
         connected_at = time.monotonic()
@@ -6072,6 +6108,44 @@ class HostProcess:
         if isinstance(frame, HostConnectionErrorFrame):
             self._raise_connection_error(frame)
 
+    async def _serve_workspace_call(
+        self, ws: websockets.asyncio.client.ClientConnection, frame: HostWorkspaceCallFrame
+    ) -> None:
+        """Answer a workspace call, kept findable by its request id until it ends."""
+        from omnigent.host.workspace_service import serve_tunnel_call
+
+        key = (id(ws), frame.request_id)
+        task = asyncio.current_task()
+        if task is not None:
+            self._workspace_calls[key] = (frame.method, task)
+        try:
+            # Closed on cancel too, so a stopped read releases what it holds.
+            async with contextlib.aclosing(
+                serve_tunnel_call(self._workspace_reader, frame)
+            ) as replies:
+                # Reply per message so a long ReadFile stays within the per-reply timeout.
+                async for reply in replies:
+                    await self._send_text(ws, self._encode_frame(reply))
+        finally:
+            if self._workspace_calls.get(key, (None, None))[1] is task:
+                del self._workspace_calls[key]
+
+    def _cancel_workspace_call(
+        self, ws: websockets.asyncio.client.ClientConnection, frame: HostWorkspaceCancelFrame
+    ) -> None:
+        """Stop a streaming read whose caller left; anything else runs on to its end."""
+        from omnigent.host.workspace_methods import CANCELLABLE_STREAMS
+
+        call = self._workspace_calls.get((id(ws), frame.request_id))
+        if call is None:
+            _logger.debug("No workspace call %s to cancel", frame.request_id)
+            return
+        method, task = call
+        if method not in CANCELLABLE_STREAMS:
+            _logger.debug("Workspace call %s (%s) can't be cancelled", frame.request_id, method)
+            return
+        task.cancel()
+
     def _start_frame_task(self, ws: websockets.asyncio.client.ClientConnection, raw: str) -> None:
         """Handle one inbound frame on its own task, off the receive loop.
 
@@ -6342,11 +6416,9 @@ class HostProcess:
         elif isinstance(frame, HostListWorktreesFrame):
             await self._send_text(ws, self._encode_frame(await self._handle_list_worktrees(frame)))
         elif isinstance(frame, HostWorkspaceCallFrame):
-            from omnigent.host.workspace_service import serve_tunnel_call
-
-            # Reply per message so a long ReadFile stays within the server's per-reply timeout.
-            async for reply in serve_tunnel_call(self._workspace_reader, frame):
-                await self._send_text(ws, self._encode_frame(reply))
+            await self._serve_workspace_call(ws, frame)
+        elif isinstance(frame, HostWorkspaceCancelFrame):
+            self._cancel_workspace_call(ws, frame)
         elif isinstance(frame, HostFsRequestFrame):
             # Git status and directory walks can block, so run the read
             # off the event loop and reply when it completes.

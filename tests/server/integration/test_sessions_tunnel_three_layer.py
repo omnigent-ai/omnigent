@@ -1926,17 +1926,39 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
     await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
     sessions_module._session_status_cache[session_id] = "running"
     sessions_module._session_active_response_cache[session_id] = "response-live-elsewhere"
+    lookup_started = threading.Event()
+    release_lookup = threading.Event()
+    real_lookup = store.list_conversations_by_runner_id
+
+    def lookup_after_liveness_write(lookup_runner_id: str):  # type: ignore[no-untyped-def]
+        if lookup_runner_id == runner_id:
+            lookup_started.set()
+            if not release_lookup.wait(timeout=budget(10.0)):
+                raise TimeoutError("disconnect lookup was never released")
+        return real_lookup(lookup_runner_id)
+
+    monkeypatch.setattr(store, "list_conversations_by_runner_id", lookup_after_liveness_write)
     try:
         await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
         await communicator.wait(timeout=budget(2.0))
+        assert await asyncio.to_thread(lookup_started.wait, budget(5.0))
+        grace_task = next(
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name() == f"runner-disconnect-grace-{runner_id}"
+        )
         # Let this replica's own disconnect-time liveness write land first,
         # then stamp the row the way the replica now holding the tunnel does.
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(
+            asyncio.wrap_future(session_live_state.submit("drain_runner_liveness", lambda: None)),
+            timeout=budget(5.0),
+        )
         if foreign_write:
             own = session_live_state.last_liveness_stamp(runner_id)
             assert own is not None, "the hello did not record this replica's own stamp"
             store.touch_runner_liveness([runner_id], own + 1)
-        await asyncio.sleep(grace * 3)
+        release_lookup.set()
+        await asyncio.wait_for(asyncio.shield(grace_task), timeout=budget(5.0))
         cached = sessions_module._session_status_cache.get(session_id)
         if foreign_write:
             assert cached is None, (
@@ -1948,6 +1970,7 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
             # proving the foreign write, not the setup, spares the session.
             assert cached == "failed", f"expected the grace timer to fail the turn, got {cached!r}"
     finally:
+        release_lookup.set()
         sessions_module._session_status_cache.pop(session_id, None)
         sessions_module._session_active_response_cache.pop(session_id, None)
 
@@ -2538,19 +2561,16 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
     }
     grace = 0.2
     hold = {"expired": 1.0, "host_flaps_expired": 1.5}.get(scenario, 30.0)
+    finite_hold = scenario in {"expired", "host_flaps_expired"}
     monkeypatch.setattr(sessions_module, "RUNNER_DISCONNECT_GRACE_S", grace)
     monkeypatch.setattr(sessions_module, "HOST_OFFLINE_HOLD_S", hold)
     monkeypatch.setattr(sessions_module, "HOST_OFFLINE_RECHECK_S", 0.05)
     _stub_connect_hook_for_pumpless_ws(ap_app, monkeypatch)
     host_checks: list[str] = []
-    first_host_check: float | None = None
     # What the host row reads: offline, back online, or unreadable.
     host_row: list[bool | None] = [scenario != "host_online"]
 
     async def scripted_host_row_offline(host_store: object, host_id: str) -> bool | None:
-        nonlocal first_host_check
-        if first_host_check is None:
-            first_host_check = asyncio.get_running_loop().time()
         host_checks.append(host_id)
         return host_row[0]
 
@@ -2582,14 +2602,16 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
     host_id = "0123456789abcdef0123456789abcdef"
     hold_now = 0.0
     within_grace_recheck = asyncio.Event()
-    if local_host_return:
-        # Control hold deadlines while the tunnel and event loop keep real timers.
+    # Hold deadlines follow the scripted clock, so a slow event loop cannot expire them.
+    scripted_clock = local_host_return or finite_hold
+    if scripted_clock:
         hold_loop = SimpleNamespace(time=lambda: hold_now)
         monkeypatch.setattr(
             server_app,
             "asyncio",
             SimpleNamespace(**(vars(asyncio) | {"get_running_loop": lambda: hold_loop})),
         )
+    if local_host_return:
         registry = ap_app.state.tunnel_registry
         wait_for_runner = registry.wait_for_runner
 
@@ -2822,7 +2844,9 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
             return
         if scenario.startswith("host_flaps_") or scenario == "host_back_unreadable":
             # Each brief host return must earn a fresh, uninterrupted runner grace.
-            for _ in range(1 if scenario == "host_back_unreadable" else 2):
+            for index in range(1 if scenario == "host_back_unreadable" else 2):
+                if scripted_clock:
+                    hold_now = grace * (index + 1)
                 host_row[0] = False
                 await asyncio.wait_for(_host_checked(1), timeout=budget(5.0))
                 host_row[0] = None if scenario == "host_back_unreadable" else True
@@ -2925,12 +2949,14 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
             assert sessions_module._session_status_cache[session_id] == expected_status
             return
         # Expiry, or one more grace after the host returned: the turn fails.
-        timeout = budget(5.0)
-        if scenario == "host_flaps_expired":
-            # Returning hosts cannot restart or extend the original absolute hold.
-            assert first_host_check is not None
-            timeout = first_host_check + hold + 0.3 - asyncio.get_running_loop().time()
-        error = await asyncio.wait_for(_failed(), timeout=timeout)
+        if finite_hold:
+            if scenario == "host_flaps_expired":
+                # Returning hosts cannot restart or extend the original absolute hold.
+                hold_now = hold - grace
+                await asyncio.wait_for(_host_checked(2), timeout=budget(5.0))
+                assert sessions_module._session_status_cache.get(session_id) == "running"
+            hold_now = hold
+        error = await asyncio.wait_for(_failed(), timeout=budget(5.0))
         if local_host_return:
             # Settle the old turn before launch rotates its binding, keeping the cause
             # across a replacement runner's passive reconnect.

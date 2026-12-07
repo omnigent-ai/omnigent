@@ -2128,6 +2128,79 @@ async def test_message_relaunch_never_connected_names_phase_and_logs_error(
     )
 
 
+@pytest.mark.parametrize("status", ["dead", "unknown"])
+async def test_message_relaunch_reports_exit_cause_when_status_beats_exit_report(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    """A runner the host already forgot still reports why it exited.
+
+    The host drops a dead runner before it sends its exit report, so the
+    status verdict can arrive first. The 503 must carry the reported cause,
+    not the generic never-connected message.
+    """
+    from omnigent.runtime import set_runner_client
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    monkeypatch.setattr(routes_events, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
+    daemon_report = "The server rejected this host's credentials, so the runner could not connect."
+
+    comm = await _connect_host(app)
+    session = await _inline_launch_session(client, comm)
+    session_id = session["id"]
+    await _stop_host_session(client, comm, session_id)
+
+    set_runner_client(None)
+
+    async def _launch_then_verdict_then_report() -> None:
+        launch = await _serve_one_launch(comm, launch_status="launched")
+        deadline = Deadline(30.0)
+        for _ in range(40):
+            output = await comm.receive_output(timeout=deadline.next_wait(30.0))
+            if output["type"] != "websocket.send":
+                continue
+            frame = decode_host_frame(output["text"])
+            if isinstance(frame, HostRunnerStatusFrame):
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostRunnerStatusResultFrame(request_id=frame.request_id, status=status)
+                        ),
+                    }
+                )
+                break
+        await asyncio.sleep(0.05)
+        report = HostRunnerExitedFrame(
+            runner_id=token_bound_runner_id(launch.binding_token),
+            error=daemon_report,
+        )
+        await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(report)})
+
+    responder = asyncio.create_task(_launch_then_verdict_then_report())
+    try:
+        msg_resp = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "hi?"}]},
+            },
+        )
+    finally:
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            _ = await responder
+
+    assert msg_resp.status_code == 503, msg_resp.text
+    error = msg_resp.json()["error"]
+    assert error["code"] == "runner_unavailable"
+    assert daemon_report in error["message"], error["message"]
+    assert "never connected" not in error["message"], error["message"]
+
+
 async def _relaunch_then_report_exit(
     client: httpx.AsyncClient,
     comm: ApplicationCommunicator,
@@ -4901,6 +4974,11 @@ async def test_rider_of_a_refused_relaunch_surfaces_the_refusal(
 
     assert first.status_code in (200, 202), first.text
     assert second.status_code in (200, 202), second.text
+    # Each message was consumed into a turn the refusal failed, and its accepted reply
+    # says so, so a sender that needs the prompt to run doesn't count it as sent.
+    for response in (first, second):
+        assert response.json()["rejected"] is True, response.text
+        assert "omnigent setup" in response.json()["reason"], response.text
     # Reaching here at all is the guard: a rider that loses the refusal falls
     # into the 30s connect wait and the wait_for above fires. What the
     # transcript must show is that every banner carries the actionable
@@ -5546,6 +5624,8 @@ async def test_side_chat_message_source_refusal_persists_error_turn(
     assert response.status_code == 202, (
         f"expected the message to be consumed, got {response.status_code}: {response.text}"
     )
+    assert response.json()["rejected"] is True
+    assert response.json()["reason"] == expected_message
     items = await client.get(f"/v1/sessions/{side_chat_id}/items")
     assert items.status_code == 200, items.text
     data = items.json()["data"]

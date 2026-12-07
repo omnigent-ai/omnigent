@@ -1,5 +1,10 @@
 import { useCallback, useMemo } from "react";
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  type InfiniteData,
+  useInfiniteQuery,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
@@ -49,18 +54,53 @@ const SAVED_WORKFLOWS_KEY = ["saved-workflows"];
 const SHARED_WORKFLOWS_KEY = ["shared-workflows"];
 
 /**
+ * What a reload found: the workflows loaded so far, whether more pages remain, and
+ * whether it failed, which leaves the workflows the list held before.
+ */
+export interface ReloadedWorkflows {
+  workflows: readonly SavedWorkflow[];
+  hasMore: boolean;
+  failed: boolean;
+}
+
+const NOTHING_RELOADED: ReloadedWorkflows = {
+  workflows: NO_WORKFLOWS,
+  hasMore: false,
+  failed: false,
+};
+
+const nextSharedPage = (last: SharedWorkflowPage) => last.next_cursor ?? undefined;
+const nextSavedPage = (last: WorkflowPage) =>
+  last.has_more ? (last.next_cursor ?? last.last_id ?? undefined) : undefined;
+
+/** A refetch's pages as one list, with more to load when the last page names a next one. */
+function reloadedWorkflows<Page extends { data: SavedWorkflow[] }>(
+  result: { data?: InfiniteData<Page>; isError: boolean },
+  nextPage: (last: Page) => string | undefined,
+): ReloadedWorkflows {
+  const last = result.data?.pages.at(-1);
+  return {
+    workflows: result.data?.pages.flatMap((page) => page.data) ?? NO_WORKFLOWS,
+    hasMore: last !== undefined && nextPage(last) !== undefined,
+    failed: result.isError,
+  };
+}
+
+/**
  * The workflows other people shared with the user, ordered by ID. Empty on servers
  * that don't share workflows.
  *
  * @param enabled - Whether to load them now.
  * @returns The workflows, each with `viewer_role` `"viewer"` and its owner's name;
- *   `isLoading`, `isError`, `refresh` and `pagination` as for {@link useSavedWorkflows}.
+ *   `isLoading`, `isError`, `refresh`, `reload` and `pagination` as for
+ *   {@link useSavedWorkflows}.
  */
 export function useSharedWorkflows({ enabled = true }: { enabled?: boolean } = {}): {
   workflows: readonly SavedWorkflow[];
   isLoading: boolean;
   isError: boolean;
   refresh: () => void;
+  reload: () => Promise<ReloadedWorkflows>;
   pagination: WorkflowPagination;
 } {
   const serverInfo = useServerInfo();
@@ -76,7 +116,7 @@ export function useSharedWorkflows({ enabled = true }: { enabled?: boolean } = {
       return (await res.json()) as SharedWorkflowPage;
     },
     initialPageParam: null as string | null,
-    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    getNextPageParam: nextSharedPage,
     staleTime: 30_000,
     enabled: enabled && supported,
   });
@@ -86,23 +126,32 @@ export function useSharedWorkflows({ enabled = true }: { enabled?: boolean } = {
   );
   const { refetch } = query;
   // refetch() ignores `enabled`, so a server that doesn't share workflows is never asked.
-  const refresh = useCallback(() => {
-    if (enabled && supported) void refetch();
-  }, [enabled, supported, refetch]);
+  const reload = useCallback(
+    async () =>
+      enabled && supported ? reloadedWorkflows(await refetch(), nextSharedPage) : NOTHING_RELOADED,
+    [enabled, supported, refetch],
+  );
+  const refresh = useCallback(() => void reload(), [reload]);
+  const { fetchNextPage, isFetchingNextPage } = query;
+  const hasMore = supported && query.hasNextPage;
+  // One object until paging changes: composers pass it to a memoized menu on every keystroke.
+  const pagination = useMemo<WorkflowPagination>(
+    () => ({
+      hasMore,
+      loadingMore: isFetchingNextPage,
+      loadMore: () => {
+        if (enabled && hasMore && !isFetchingNextPage) void fetchNextPage();
+      },
+    }),
+    [enabled, hasMore, isFetchingNextPage, fetchNextPage],
+  );
   return {
     workflows: supported ? workflows : NO_WORKFLOWS,
     isLoading: supported && query.isLoading,
     isError: supported && query.isError,
     refresh,
-    pagination: {
-      hasMore: supported && query.hasNextPage,
-      loadingMore: query.isFetchingNextPage,
-      loadMore: () => {
-        if (enabled && supported && query.hasNextPage && !query.isFetchingNextPage) {
-          void query.fetchNextPage();
-        }
-      },
-    },
+    reload,
+    pagination,
   };
 }
 
@@ -114,8 +163,9 @@ export function useSharedWorkflows({ enabled = true }: { enabled?: boolean } = {
  * @param includeShared - Also list the workflows shared with the user, after their own,
  *   e.g. for Run a workflow.
  * @returns The workflows; `isLoading` while the first load is in flight; `isError` when
- *   it failed; and `refresh`, which reloads them, e.g. as the "+" menu opens after the
- *   agent saved one.
+ *   it failed; `refresh`, which reloads them, e.g. as the "+" menu opens after the
+ *   agent saved one; and `reload`, which also resolves with what the reload found,
+ *   e.g. before taking an empty list as final.
  */
 export function useSavedWorkflows({
   enabled = true,
@@ -125,6 +175,7 @@ export function useSavedWorkflows({
   isLoading: boolean;
   isError: boolean;
   refresh: () => void;
+  reload: () => Promise<ReloadedWorkflows>;
   pagination: WorkflowPagination;
 } {
   const serverInfo = useServerInfo();
@@ -144,20 +195,29 @@ export function useSavedWorkflows({
       return (await res.json()) as WorkflowPage;
     },
     initialPageParam: null as string | null,
-    getNextPageParam: (last) =>
-      last.has_more ? (last.next_cursor ?? last.last_id ?? undefined) : undefined,
+    getNextPageParam: nextSavedPage,
     staleTime: 30_000,
     enabled: enabled && supported,
   });
   const shared = useSharedWorkflows({ enabled: enabled && includeShared });
   const { refetch } = query;
-  const refreshShared = shared.refresh;
+  const reloadShared = shared.reload;
   // refetch() ignores `enabled`, so a server without saved workflows is never asked.
   // The shared list reloads too, e.g. one shared since the "+" menu last opened.
-  const refresh = useCallback(() => {
-    if (enabled && supported) void refetch();
-    if (includeShared) refreshShared();
-  }, [enabled, supported, refetch, includeShared, refreshShared]);
+  const reload = useCallback(async (): Promise<ReloadedWorkflows> => {
+    const [ownReload, sharedReload] = await Promise.all([
+      enabled && supported
+        ? refetch().then((result) => reloadedWorkflows(result, nextSavedPage))
+        : NOTHING_RELOADED,
+      includeShared ? reloadShared() : NOTHING_RELOADED,
+    ]);
+    return {
+      workflows: [...ownReload.workflows, ...sharedReload.workflows],
+      hasMore: ownReload.hasMore || sharedReload.hasMore,
+      failed: ownReload.failed || sharedReload.failed,
+    };
+  }, [enabled, supported, refetch, includeShared, reloadShared]);
+  const refresh = useCallback(() => void reload(), [reload]);
   const owned = useMemo(
     () => query.data?.pages.flatMap((page) => page.data) ?? NO_WORKFLOWS,
     [query.data],
@@ -168,23 +228,30 @@ export function useSavedWorkflows({
     [owned, sharedWorkflows],
   );
   const ownedHasMore = supported && query.hasNextPage;
+  const { fetchNextPage, isFetchingNextPage } = query;
+  const sharedPagination = shared.pagination;
+  const pagination = useMemo<WorkflowPagination>(
+    () => ({
+      // The user's own workflows load first, then the rest of the shared ones.
+      hasMore: ownedHasMore || (includeShared && sharedPagination.hasMore),
+      loadingMore: isFetchingNextPage || sharedPagination.loadingMore,
+      loadMore: () => {
+        if (ownedHasMore) {
+          if (enabled && !isFetchingNextPage) void fetchNextPage();
+        } else if (includeShared) {
+          sharedPagination.loadMore();
+        }
+      },
+    }),
+    [ownedHasMore, includeShared, sharedPagination, isFetchingNextPage, enabled, fetchNextPage],
+  );
   return {
     workflows: supported ? workflows : NO_WORKFLOWS,
     isLoading: query.isLoading,
     isError: query.isError,
     refresh,
-    pagination: {
-      // The user's own workflows load first, then the rest of the shared ones.
-      hasMore: ownedHasMore || (includeShared && shared.pagination.hasMore),
-      loadingMore: query.isFetchingNextPage || shared.pagination.loadingMore,
-      loadMore: () => {
-        if (ownedHasMore) {
-          if (enabled && !query.isFetchingNextPage) void query.fetchNextPage();
-        } else if (includeShared) {
-          shared.pagination.loadMore();
-        }
-      },
-    },
+    reload,
+    pagination,
   };
 }
 

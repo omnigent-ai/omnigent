@@ -1,7 +1,7 @@
 # Session journal
 
-Workflows and journals are off by default. Add `workflows` to the server's
-`OMNIGENT_FEATURES` and restart the server to enable their APIs, UI and agent
+Workflows and journals are on by default in 0.25. Add `-workflows` to the server's
+`OMNIGENT_FEATURES` and restart the server to disable their APIs, UI and agent
 tools. The server's flag also controls tool discovery on separate hosts.
 Disabling it leaves saved workflows and journal entries intact.
 
@@ -62,7 +62,14 @@ The newest status for a step is its current one:
 
 The workflow skill keeps the agent working while any step is ready or started:
 it ends its turn only once everything left is done, failed or waiting for the
-user, unless told to stop sooner.
+user, unless told to stop sooner. While a run has work pending, the agent also
+keeps a progress timer: `sys_timer_set` repeating every 3 minutes, which brings
+it back to the run if its turn ends early. On a server with the
+`session_timers` feature on, a top-level session's timer is saved there and
+survives the runner restarting. The agent cancels it when the run finishes,
+waits only on you, or is stopped. Claude Code runs the journal and timer tools
+without its own permission prompt or auto-mode check, since a timer's turn has
+no one to answer either; Omnigent's policies still apply to them.
 
 A status belongs to a step ID within a run, not to a plan version. Replanning
 or saving the plan keeps that progress. Starting another invocation resets it;
@@ -180,9 +187,9 @@ reasoning effort for the step's complexity, starting from its own.
 For a saved workflow, the agent passes `workflow_id` to `sys_session_create`,
 so that session starts with the workflow's plan and appears in the workflow's
 runs. That session reports back with `sys_session_message` when its plan
-finishes, and the agent also checks on it periodically with a background timer
-of its own. Workers get the relevant inputs, decisions, authorization and
-limits, and report blockers to their coordinating session. That session
+finishes, and the agent also checks on it each time its progress timer fires.
+Workers get the relevant inputs, decisions, authorization and limits, and
+report blockers to their coordinating session. That session
 resolves them or consolidates the remaining human question instead of sending
 the user to each worker. With the `sibling_sessions` feature on, these sessions
 are grouped with the session that started them.
@@ -239,10 +246,20 @@ automation's **Workflow (optional)** field. Each run follows the workflow as
 saved, without a plan review. No one is watching the run, so nothing in it
 waits for you.
 Each run gets its own new session: a schedule can't continue one session, and
-a trigger starts a session for each match rather than one task session. On a
-server that advertises `session_create_workflow_id` in `/v1/info`, a trigger's
-session starts as a run of the workflow, so the workflow's page lists it right
-away; otherwise the session loads the workflow when it starts work.
+a trigger starts a session for each match rather than one task session. A
+schedule's session starts as a run of the workflow, with the workflow's saved
+steps as its plan, so the workflow's page lists it as soon as it fires. Over the
+API, on a server that advertises `scheduled_task_workflow_id` in `/v1/info`,
+send the workflow's ID as `workflow_id` and the run's details as
+`workflow_details`: the automation stores the workflow, and the server writes the
+prompt that runs it, `/workflow Run the saved workflow "<name>" (ID <id>).`
+followed by any details after a blank line. A client can still send that prompt
+itself, and the automation then stores the workflow it names. Create and update
+refuse a workflow its owner can't run. If the workflow is
+deleted or no longer shared with the owner, the next run fails with
+`workflow_missing` and the automation is paused. On a server that advertises
+`session_create_workflow_id` in `/v1/info`, a trigger's session starts as a run
+of the workflow too; otherwise the session loads the workflow when it starts work.
 The agent first looks up missing inputs, chooses reversible defaults and tries
 bounded recovery within your existing authorization. It records its choices
 in the journal. Missing input or approval justifies a failure only with the
