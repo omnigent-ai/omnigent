@@ -1396,6 +1396,7 @@ def _board_scan(
     found: list[tuple[Ticket, dict[str, str]]] = []
     cursor, more = after, True
     while budget[0] > 1 and more:
+        source_limit = min(TICKET_PAGE_MAX, budget[0] - 1)
         with _store_errors():
             page = factory.tickets.list_tickets(
                 caller.project.id,
@@ -1405,9 +1406,11 @@ def _board_scan(
                 if owner is not None
                 else (),
                 after=cursor,
-                limit=min(TICKET_PAGE_MAX, budget[0] - 1),
+                limit=source_limit,
             )
-            budget[0] -= len(page.items) + int(page.next_cursor is not None)
+            # Owner rows can leave between selecting their keys and loading them.
+            # A continuation proves a full key window even when some rows disappeared.
+            budget[0] -= source_limit + 1 if page.next_cursor is not None else len(page.items)
             asks = (
                 factory.tickets.board_asks(caller.project.id, page.items)
                 if selected.needs == "you"
@@ -1421,8 +1424,7 @@ def _board_scan(
                 found.append((ticket, hit))
                 if len(found) == limit:
                     return found, cursor if more or index + 1 < len(page.items) else None
-        if not page.items:
-            cursor = page.next_cursor
+        cursor = page.next_cursor
     return found, cursor if more else None
 
 

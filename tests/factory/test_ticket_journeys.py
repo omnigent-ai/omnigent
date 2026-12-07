@@ -961,15 +961,21 @@ async def test_board_action_filters_page_and_count_the_same_asks(
             assert not any("FROM project_tickets" in sql for sql in statements)
 
 
-@pytest.mark.parametrize("query", ["needs=input", "needs=you", "needs=input&owner=" + ALICE])
 @pytest.mark.parametrize(
-    "matches,candidates", [(99, 99), (100, 100), (101, 101), (100, 600), (100, 601)]
+    "query,matches,candidates,racing",
+    [
+        (query, matches, candidates, False)
+        for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE)
+        for matches, candidates in ((99, 99), (100, 100), (101, 101), (100, 600), (100, 601))
+    ]
+    + [pytest.param("needs=input&owner=" + ALICE, 100, 600, True, id="owner-moves-between-reads")],
 )
 async def test_board_action_filter_totals_are_proved_within_one_budget(
     board: Any,
     query: str,
     matches: int,
     candidates: int,
+    racing: bool,
 ) -> None:
     """Guards sparse-page and shared-budget counts; a hundred observed matches is not 100+."""
     from omnigent.db.db_models import SqlProjectTicket
@@ -1026,6 +1032,25 @@ async def test_board_action_filter_totals_are_proved_within_one_budget(
             }
         elif candidates >= 600:
             assert grouped["lanes"][1]["stages"][0] == {"id": "open", **expected}
+    if racing:
+        # Real owner changes between the key and row reads must still spend the scan budget.
+        def move_selected(connection: Any, statement: Any, *_args: Any) -> None:
+            if not isinstance(statement, sa.sql.Select) or "project_tickets.id IN" not in str(
+                statement
+            ):
+                return
+            chosen = statement.compile().params["id_1"]
+            connection.execute(sa.update(table).where(table.c.id.in_(chosen)).values(owner_id=BOB))
+
+        sa.event.listen(store._engine, "before_execute", move_selected)
+        try:
+            page = await call("GET", "?" + query + "&limit=100")
+        finally:
+            sa.event.remove(store._engine, "before_execute", move_selected)
+        assert page["data"] == [] and page["next_cursor"]
+        resumed = await call("GET", "?" + query + "&limit=100&after=" + page["next_cursor"])
+        assert {row["id"] for row in resumed["data"]} == {row["id"] for row in rows[:matches]}
+        return
     if candidates >= 600:
         for endpoint in ("?", "/search?q=needle&", "?owner=" + ALICE + "&"):
             page = await call("GET", endpoint + query + "&limit=100")
