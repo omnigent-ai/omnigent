@@ -1484,6 +1484,57 @@ async def test_privacy_repair_keeps_paused_until_owner_resumes(make: Any) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("activation", ["sessionless-resume", "explicit-reset"])
+async def test_shared_automation_cannot_resume_as_manager(make: Any, activation: str) -> None:
+    """Shared-task conversion bypassed Resume's refusal; both paths escaped review."""
+    from omnigent.server.auth import LEVEL_READ
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    binding = (await _link(client, project)).json()
+    tasks = app.state.scheduled_task_store
+    manager = tasks.get(binding["manager_task_id"])
+    response = await client.post(
+        "/v1/scheduled-tasks",
+        json={
+            "name": "Shared ordinary automation",
+            "prompt": "Summarize the daily notes.",
+            "agent_id": manager.agent_id,
+            "rrule": "FREQ=HOURLY",
+            "timezone": "UTC",
+            "session_mode": "continue",
+        },
+    )
+    assert response.status_code == 200, response.text
+    task_id = response.json()["id"]
+    tasks.update(task_id, state="paused" if activation == "sessionless-resume" else "active")
+    permissions = app.state.permission_store
+    permissions.grant_for_scheduled_task(BOB, task_id, LEVEL_READ)
+    before = tasks.get(task_id)
+    grants = permissions.list_for_scheduled_task(task_id)
+    conversations = app.state.factory.conversation_store
+    sessions = {row.id for row in conversations.list_conversations(limit=100).data}
+    change: dict[str, Any] = {"prompt": manager.prompt, "state": "active"}
+    if activation == "explicit-reset":
+        change["session_id"] = None
+    refused = await client.patch(f"/v1/scheduled-tasks/{task_id}", json=change)
+    assert refused.status_code == 409 and "remove sharing before resuming" in refused.text, (
+        refused.text
+    )
+    assert tasks.get(task_id) == before
+    assert permissions.list_for_scheduled_task(task_id) == grants
+    assert {row.id for row in conversations.list_conversations(limit=100).data} == sessions
+    assert permissions.revoke_for_scheduled_task(BOB, task_id)
+    resumed = await client.patch(f"/v1/scheduled-tasks/{task_id}", json=change)
+    assert resumed.status_code == 200, resumed.text
+    saved = tasks.get(task_id)
+    assert saved.state == "active" and saved.session_id is not None
+    assert {row.id for row in conversations.list_conversations(limit=100).data} - sessions == {
+        saved.session_id
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["none", "pause", "failure"])
 async def test_automation_reset_prepares_private_session_before_swap(
     make: Any, monkeypatch: pytest.MonkeyPatch, race: str

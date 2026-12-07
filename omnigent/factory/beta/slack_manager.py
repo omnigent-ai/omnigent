@@ -202,11 +202,18 @@ def manager_state(
     return "active"
 
 
+def _manager_sharing_problem(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
+    if has_scheduled_task_grants(factory.slack_manager_permissions, task.id):
+        return "This Slack manager is shared; remove sharing before resuming it."
+    return None
+
+
 def _binding_problem(
     factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any]
 ) -> str | None:
-    if has_scheduled_task_grants(factory.slack_manager_permissions, task.id):
-        return "This Slack manager is shared; remove sharing before resuming it."
+    problem = _manager_sharing_problem(factory, task)
+    if problem is not None:
+        return problem
     if payload.get("manager_task_id") == task.id:
         if task.session_id and _usable_manager_session(factory, task) is not None:
             return None
@@ -349,6 +356,9 @@ def prepare_manager_reset(
     binding = factory.beta.get_doc(project_id, BINDING_KIND, binding_id)
     if binding is None or binding.payload.get("v") != 1:
         raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
+    problem = _manager_sharing_problem(factory, previous)
+    if problem is not None:
+        raise OmnigentError(problem, code=ErrorCode.CONFLICT)
     prepared = _prepare_manager_session(
         factory, desired, target, associated=binding.payload.get("manager_task_id") == previous.id
     )
