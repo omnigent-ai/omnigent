@@ -14,3 +14,8 @@ export function safeProjectLinkUrl(destination: string | null | undefined): stri
   const parsed = parseHttpUrl(destination);
   return parsed && !parsed.username && !parsed.password ? destination : null;
 }
+
+export function projectLinkName(destination: string | null | undefined, name?: string): string {
+  const safe = safeProjectLinkUrl(destination);
+  return name?.trim() || (safe ? new URL(safe).hostname.slice(0, 200) : "Link");
+}

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { safeProjectLinkUrl } from "./projectLinkUrl";
+import { projectLinkName, safeProjectLinkUrl } from "./projectLinkUrl";
 
 it.each([
   null,
@@ -19,6 +19,12 @@ it.each([
   "https://example.com/doc\u007f",
 ])("refuses unsafe stored destination %j", (destination) => {
   expect(safeProjectLinkUrl(destination)).toBeNull();
+});
+
+it("derives an optional link name locally without changing the destination", () => {
+  expect(projectLinkName("https://example.com/document")).toBe("example.com");
+  expect(projectLinkName("https://example.com/document", "  Planning doc  ")).toBe("Planning doc");
+  expect(projectLinkName("javascript:alert(1)")).toBe("Link");
 });
 
 it.each([
