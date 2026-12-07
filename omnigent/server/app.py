@@ -75,6 +75,7 @@ from omnigent.extensions.registry import plugin_state as load_extension_plugin_s
 from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.instructions import FactoryInstructionsProvider
+from omnigent.factory.lead_rollover import LeadRollover
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_ids import UUID_SESSION_IDS
@@ -2856,10 +2857,17 @@ def create_app(
         )
         if factory_notifications is not None:
             factory_notifications.start(turn_end_enabled=factory_background_open)
+        factory_rollover = (
+            LeadRollover(app) if app.state.factory is not None and plane != "project" else None
+        )
+        if factory_rollover is not None:
+            factory_rollover.start(enabled=lambda: True)
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if factory_rollover is not None:
+                await factory_rollover.stop()
             if factory_notifications is not None:
                 await factory_notifications.stop()
             if unregister_factory_instructions is not None:

@@ -648,6 +648,7 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
     for changes in (
         {"enabled": True},
         {"board_readers": [uuid.uuid4().hex]},
+        {"orchestrator_rollover": {"enabled": False}},
         {"mandate": "x"},
     ):
         with pytest.raises(OmnigentError) as refused:
@@ -820,10 +821,17 @@ def test_known_settings_are_checked_before_they_are_stored(
             "mandate": "a" * PROJECT_MANDATE_MAX_BYTES,
             "board_readers": [other],
             "review_stage": "code_review",
+            "orchestrator_rollover": {},
         },
     )
     assert accepted is not None and factory_settings(accepted.config)["board_readers"] == [other]
     assert factory_settings(accepted.config)["review_stage"] == "code_review"
+    # This grid guards JSON type coercion and default opt-in in stored settings.
+    assert factory_settings(accepted.config)["orchestrator_rollover"] == {
+        "enabled": True,
+        "items": 1500,
+        "context_ratio": 0.5,
+    }
     for changes in (
         {"enabled": "yes"},
         {"mandate": 7},
@@ -839,6 +847,26 @@ def test_known_settings_are_checked_before_they_are_stored(
         {"stages": default_stages().document()},
         {"review_stage": "Code Review"},
         {"review_stage": ["review"]},
+        *(
+            {"orchestrator_rollover": value}
+            for value in (
+                True,
+                [],
+                {"unknown": 1},
+                {"enabled": 1},
+                {"enabled": "false"},
+                {"items": True},
+                {"items": 0},
+                {"items": -1},
+                {"items": 1.5},
+                {"items": 2**31},
+                {"context_ratio": True},
+                {"context_ratio": 0},
+                {"context_ratio": 1.1},
+                {"context_ratio": float("nan")},
+                {"context_ratio": float("inf")},
+            )
+        ),
     ):
         with pytest.raises(OmnigentError) as refused:
             settings.update(project_id, actor_user_id=OWNER, changes=changes)

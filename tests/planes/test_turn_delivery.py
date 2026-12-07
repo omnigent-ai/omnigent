@@ -141,7 +141,7 @@ async def test_delivery_acceptance_grid(
                         json=request.model_dump(),
                         headers={"X-Omnigent-Plane-Token": TOKEN},
                     )
-                assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
+                assert response.headers["X-Omnigent-Plane-Api"] == "1.2"
                 assert response.status_code == (
                     200 if expected else 404 if expected is False else 503
                 )
@@ -186,13 +186,13 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
                 )
             assert response.status_code == 401
             assert response.json()["code"] == "unauthorized"
-            assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
+            assert response.headers["X-Omnigent-Plane-Api"] == "1.2"
             assert statements == []
         response = await client.post(
             "/internal/v1/missing", headers={"X-Omnigent-Plane-Token": TOKEN}
         )
         assert response.status_code == 404 and response.json()["code"] == "not_found"
-        assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
+        assert response.headers["X-Omnigent-Plane-Api"] == "1.2"
         app.state.feature_flags = FeatureFlags()
         with recorded_statements(db_uri) as statements:
             response = await client.post(
@@ -267,7 +267,7 @@ async def test_golden_requests_and_replies(
                         headers={"X-Omnigent-Plane-Token": TOKEN, "X-Workspace-Id": "999"},
                     )
                     assert response.status_code == 200 and response.json() == reply
-                    assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
+                    assert response.headers["X-Omnigent-Plane-Api"] == "1.2"
                 async with HttpTurnDelivery(
                     token=TOKEN, transport=httpx.ASGITransport(app=internal)
                 ) as client:

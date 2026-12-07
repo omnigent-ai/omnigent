@@ -46,6 +46,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    PROJECT_IDENTITY_ROLLOVER_PREFIX,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
@@ -312,6 +313,10 @@ async def test_a_project_without_factory_refuses_an_identity_session_without_a_f
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        *(
+            PROJECT_IDENTITY_ROLLOVER_PREFIX + name
+            for name in ("reservation", "successor", "predecessor", "finished")
+        ),
     ],
 )
 async def test_clients_cant_set_the_identity_label(
@@ -333,6 +338,17 @@ async def test_clients_cant_set_the_identity_label(
         headers=HEADERS,
     )
     assert patched.status_code == 400
+    # Reserved metadata must stay immutable when a client tries the empty-value clear form.
+    session_id = created.json()["id"]
+    SqlAlchemyConversationStore(db_uri).set_labels(session_id, {label: identity_id})
+    cleared = await client.patch(
+        f"/v1/sessions/{session_id}", json={"labels": {label: ""}}, headers=HEADERS
+    )
+    assert cleared.status_code == 400
+    assert (
+        SqlAlchemyConversationStore(db_uri).get_conversation(session_id).labels[label]
+        == identity_id
+    )
 
 
 @pytest.mark.parametrize(
@@ -1359,7 +1375,7 @@ async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri:
                 )
                 assert response.status_code == 200, response.text
                 assert {**response.json(), "session_id": "<allocated>"} == reply
-                assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
+                assert response.headers["X-Omnigent-Plane-Api"] == "1.2"
                 retried = await client.create(body)
                 assert retried.session_id == response.json()["session_id"] and retried.joined
             assert not [sql for sql in statements if "project_identities" in sql.lower()]
@@ -3508,3 +3524,397 @@ async def test_role_starts_and_deleted_claims_keep_deployment_session_ids(
         assert again.status_code == 200 and again.json()["session_id"] == started_id
     finally:
         app.state.factory.close()
+
+
+@pytest.mark.parametrize(
+    "items,compacted,tokens,window,enabled,expected",
+    [
+        (1500, 0, "0", "0", True, True),
+        (1500, 1499, "0", "0", True, False),
+        (1499, 0, "499", "1000", True, False),
+        (1, 0, "500", "1000", True, True),
+        (1, 0, "bad", "1000", True, False),
+        (1, 0, "500", "0", True, False),
+        (1500, 0, "1000", "1000", False, False),
+    ],
+)
+async def test_lead_rollover_threshold_contract(
+    items: int, compacted: int, tokens: str, window: str, enabled: bool, expected: bool
+) -> None:
+    # This grid guards the interaction of compaction offsets, reported ratios and opt-out.
+    from omnigent.entities import Conversation
+    from omnigent.factory.lead_rollover import over_threshold
+    from omnigent.factory.project_settings import validate_orchestrator_rollover
+
+    conversation = Conversation(
+        id=uuid.uuid4().hex,
+        root_conversation_id=uuid.uuid4().hex,
+        created_at=0,
+        updated_at=0,
+        next_position=items,
+        labels={"omnigent.last_context_tokens": tokens, "omnigent.last_context_window": window},
+    )
+    settings = validate_orchestrator_rollover({"enabled": enabled})
+    assert over_threshold(conversation, settings, compacted_position=compacted) is expected
+
+
+async def test_lead_handoff_reads_bounded_open_ticket_history(
+    client_for: Any, db_uri: str
+) -> None:
+    # Real histories guard against losing human asks or leaking closed tickets at the cap.
+    from omnigent.factory.lead_rollover import HANDOFF_MAX_BYTES, build_handoff
+    from omnigent.factory.ticket_store import EventActor
+
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    factory = client._transport.app.state.factory
+    project = factory.project(project_id)
+    old_id = uuid.uuid4().hex
+    assert project is not None
+    ticket = factory.tickets.create_ticket(
+        project_id,
+        title="Keep this work",
+        description="Still in progress",
+        labels=[{"key": "needs-human", "value": "Please approve the release"}],
+        stage_id="open",
+        actor=EventActor(user_id=ALICE),
+    )
+    for actor, text in (
+        (EventActor(user_id=ALICE), "Please preserve my request"),
+        (EventActor(user_id=ALICE, session_id=old_id), "The Lead will continue this work"),
+        (EventActor(user_id=ALICE, session_id=uuid.uuid4().hex), "Unrelated worker reply"),
+    ):
+        factory.tickets.append_event(
+            project_id, ticket.id, kind="comment", payload={"text": text}, actor=actor
+        )
+    factory.tickets.create_ticket(
+        project_id,
+        title="Closed work must stay out",
+        description="",
+        stage_id="done",
+        actor=EventActor(user_id=ALICE),
+    )
+    handoff = build_handoff(factory, project, old_id)
+    assert "Please preserve my request" in handoff
+    assert "Please approve the release" in handoff
+    assert "The Lead will continue this work" in handoff
+    assert "Unrelated worker reply" not in handoff
+    assert "Closed work must stay out" not in handoff
+    for index in range(32):
+        factory.tickets.create_ticket(
+            project_id,
+            title=f"More work {index}",
+            description="漢" * 2000,
+            stage_id="open",
+            actor=EventActor(user_id=ALICE),
+        )
+    handoff = build_handoff(factory, project, old_id)
+    assert len(handoff.encode()) <= HANDOFF_MAX_BYTES
+    assert handoff.count('"ticket_id"') <= 30
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+async def test_role_seed_is_history_only_until_the_project_binds_and_sends_a_turn(
+    client_for: Any, db_uri: str, form: str
+) -> None:
+    # The transport journey guards against a seeded losing candidate executing as Lead.
+    from omnigent.db.db_models import current_workspace_id
+
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    app = client._transport.app
+    _use_role_form(client, form)
+    role_request = RoleSessionRequest(
+        workspace_id=current_workspace_id(),
+        project_id=project_id,
+        identity_id=LEAD_IDENTITY_UUID,
+        start_key=f"rollover:{uuid.uuid4().hex}",
+        user_id=ALICE,
+        title="Lead",
+        fields={"agent_id": PROJECT_AGENT_ID},
+        seed=[_message("History-only handoff")],
+    )
+    first, joined = await asyncio.gather(
+        app.state.role_sessions.create(role_request), app.state.role_sessions.create(role_request)
+    )
+    assert first.session_id == joined.session_id
+    store = app.state.factory.conversation_store
+    history = store.list_items(first.session_id).data
+    assert len(history) == 1 and history[0].response_id == "seed"
+    assert history[0].data.content[0]["text"] == "History-only handoff"
+    assert store.list_pending_inputs(first.session_id) == []
+    identity = app.state.factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert identity is not None and identity.active_session_id is None
+    assert app.state.factory.identities.set_active_session(
+        project_id, LEAD_IDENTITY_UUID, first.session_id, expected=None
+    )
+    if form == "inprocess":
+        loser = await app.state.role_sessions.create(
+            role_request.model_copy(update={"start_key": "losing-rollover"})
+        )
+        assert not app.state.factory.identities.set_active_session(
+            project_id, LEAD_IDENTITY_UUID, loser.session_id, expected=None
+        )
+        await app.state.role_sessions.discard(loser.session_id)
+        assert store.get_conversation(loser.session_id).archived
+        assert store.list_pending_inputs(loser.session_id) == []
+
+
+async def test_role_seed_size_is_rejected_by_the_internal_http_receiver(
+    client_for: Any, db_uri: str
+) -> None:
+    # The receiver must enforce its own limit even when a sender bypasses validation.
+    from pydantic import ValidationError
+
+    from omnigent.db.db_models import current_workspace_id
+
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    payload = {
+        "workspace_id": current_workspace_id(),
+        "project_id": project_id,
+        "identity_id": LEAD_IDENTITY_UUID,
+        "start_key": "oversized-seed",
+        "user_id": ALICE,
+        "title": "Lead",
+        "fields": {"agent_id": PROJECT_AGENT_ID},
+        "seed": [_message("漢" * 9000)],
+    }
+    with pytest.raises(ValidationError):
+        RoleSessionRequest.model_validate(payload)
+    internal = create_session_plane_app(client._transport.app, auth=SharedTokenAuth("seed-token"))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=internal), base_url="http://internal"
+    ) as remote:
+        response = await remote.post(
+            "/internal/v1/role-sessions",
+            json=payload,
+            headers={"X-Omnigent-Plane-Token": "seed-token"},
+        )
+    assert response.status_code == 422
+
+
+async def test_role_seed_keeps_the_current_lead_when_http_receiver_is_older(
+    client_for: Any, db_uri: str
+) -> None:
+    # A real older-version HTTP boundary guards against silently dropping the handoff.
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.planes.api import PLANE_API_HEADER
+
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    app = client._transport.app
+    internal = create_session_plane_app(app, auth=SharedTokenAuth("old-seed-token"))
+
+    @internal.middleware("http")
+    async def older_version(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        response.headers[PLANE_API_HEADER] = "1.1"
+        return response
+
+    before = app.state.factory.conversation_store.list_conversations().data
+    async with HttpRoleSessions(
+        token="old-seed-token", transport=httpx.ASGITransport(app=internal)
+    ) as remote:
+        with pytest.raises(OmnigentError) as refused:
+            await remote.create(
+                RoleSessionRequest(
+                    workspace_id=current_workspace_id(),
+                    project_id=project_id,
+                    identity_id=LEAD_IDENTITY_UUID,
+                    start_key="old-receiver",
+                    user_id=ALICE,
+                    title="Lead",
+                    fields={"agent_id": PROJECT_AGENT_ID},
+                    seed=[_message("Handoff")],
+                )
+            )
+    assert refused.value.code == ErrorCode.RUNNER_UNAVAILABLE
+    assert app.state.factory.conversation_store.list_conversations().data == before
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "items",
+        "ratio",
+        "reserved",
+        "swapped",
+        "two-replicas",
+        "overflow",
+        "disabled",
+        "http",
+        "off",
+    ],
+)
+async def test_lead_rollover_crash_and_delivery_contract(
+    client_for: Any, db_uri: str, phase: str
+) -> None:
+    # Durable phase recovery and real queues guard against lost or duplicated late inputs.
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.db.utils import now_epoch
+    from omnigent.entities.conversation import NewConversationItem
+    from omnigent.factory.lead_rollover import (
+        FINISHED,
+        PREDECESSOR,
+        RESERVATION,
+        SUCCESSOR,
+        LeadRollover,
+        history_seed,
+    )
+
+    client = client_for("factory" if phase != "off" else "")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    app = client._transport.app
+    factory = app.state.factory
+    store = factory.conversation_store
+    old = store.create_conversation(
+        project_id=project_id,
+        agent_id=PROJECT_AGENT_ID,
+        labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+    )
+    permissions = app.state.permission_store
+    permissions.ensure_user(ALICE)
+    permissions.grant(ALICE, old.id, LEVEL_OWNER)
+    factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, old.id)
+    factory.settings.update(
+        project_id,
+        actor_user_id=ALICE,
+        changes={
+            "orchestrator_rollover": {
+                "items": 1500 if phase == "ratio" else 1,
+                "enabled": phase != "disabled",
+            }
+        },
+    )
+    store.append(
+        old.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="original",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "Initial work"}]
+                ),
+                created_by=ALICE,
+            )
+        ],
+    )
+    if phase == "http":
+        _use_role_form(client, "http")
+    rollover = LeadRollover(app)
+    if phase in {"off", "http", "disabled"}:
+        with recorded_statements(db_uri) as statements:
+            assert await rollover.check(old.id, ALICE)
+        if phase == "off":
+            assert statements == []
+        assert not [
+            sql
+            for sql in statements
+            if sql.lstrip().lower().startswith(("insert", "update", "delete"))
+        ]
+        assert (
+            factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID).active_session_id
+            == old.id
+        )
+        assert store.get_conversation(old.id).labels == old.labels
+        return
+    # A crash left the snapshot reservation behind; new input arrived before archival.
+    if phase not in {"items", "ratio"}:
+        store.set_labels(
+            old.id, {RESERVATION: json.dumps({"at": 0, "position": 1, "token": "old"})}
+        )
+    if phase == "ratio":
+        store.set_labels(
+            old.id, {"omnigent.last_context_tokens": "500", "omnigent.last_context_window": "1000"}
+        )
+    store.append(
+        old.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="late",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "Preserve this late request"}],
+                ),
+                created_by=ALICE,
+            )
+        ],
+    )
+    if phase == "overflow":
+        store.append(
+            old.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="late",
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": f"Late request {index}"}],
+                    ),
+                    created_by=ALICE,
+                )
+                for index in range(40)
+            ],
+        )
+    if phase == "swapped":
+        candidate = await app.state.role_sessions.create(
+            RoleSessionRequest(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                identity_id=LEAD_IDENTITY_UUID,
+                start_key=f"rollover:{LEAD_IDENTITY_UUID}:{old.id}",
+                user_id=ALICE,
+                title="Lead",
+                fields={"agent_id": PROJECT_AGENT_ID},
+                seed=history_seed("Saved handoff"),
+            )
+        )
+        store.set_labels(candidate.session_id, {PREDECESSOR: old.id})
+        assert factory.identities.set_active_session(
+            project_id, LEAD_IDENTITY_UUID, candidate.session_id, expected=old.id
+        )
+    if phase == "two-replicas":
+        await asyncio.gather(rollover.check(old.id, ALICE), LeadRollover(app).check(old.id, ALICE))
+    else:
+        assert not await rollover.check(old.id, ALICE)  # No runner can receive a turn yet.
+    active = factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID).active_session_id
+    assert active != old.id
+    assert store.get_conversation(old.id).archived
+    assert store.get_conversation(old.id).labels[SUCCESSOR] == active
+    assert store.get_conversation(active).labels[PREDECESSOR] == old.id
+    history = store.list_items(active).data
+    assert len(history) == 1 and history[0].response_id == "seed"
+    assert store.list_pending_inputs(active) == []
+    # A remote session heartbeat makes the real durable turn queue available without a runner.
+    app.state.host_sharded = True
+    runner_id = f"runner-{uuid.uuid4().hex}"
+    store.set_runner_id(active, runner_id)
+    store.touch_runner_liveness([runner_id], now_epoch())
+    recovered = LeadRollover(app)
+    assert await recovered.check(old.id, ALICE)
+    # Simulate a crash after the inputs committed but before completion was recorded.
+    store.delete_label(active, FINISHED)
+    assert await recovered.check(old.id, ALICE)
+    queued = store.list_pending_inputs(active)
+    if phase == "overflow":
+        assert len(queued) == 32
+        assert "41 transcript items" in str(queued[-1].data)
+    elif phase in {"items", "ratio"}:
+        assert len(queued) == 1
+    else:
+        assert len(queued) == 2
+        assert sum("Preserve this late request" in str(item.data) for item in queued) == 1
+    assert "active Lead" in str(queued[0].data)
+    assert store.get_conversation(active).labels[FINISHED] == "1"
+    assert (
+        len(
+            [
+                session
+                for session in store.list_conversations(include_archived=True).data
+                if session.project_id == project_id
+            ]
+        )
+        == 2
+    )

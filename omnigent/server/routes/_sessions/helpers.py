@@ -11973,10 +11973,11 @@ def _reject_server_reserved_label_seed(
     from omnigent.stores.conversation_store import (
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        PROJECT_IDENTITY_ROLLOVER_PREFIX,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     )
 
-    if any(
+    if any(key.lower().startswith(PROJECT_IDENTITY_ROLLOVER_PREFIX) for key in labels) or any(
         key in labels
         for key in (
             PROJECT_IDENTITY_LABEL_KEY,

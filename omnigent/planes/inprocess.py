@@ -178,6 +178,7 @@ class InProcessRoleSessions:
             self._starts.clear()
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
+        request = RoleSessionRequest.model_validate(request.model_dump())
         if request.authority is not None:
             with account_authority_scope(request.authority.user_id, request.authority.generation):
                 return await self._join(request)

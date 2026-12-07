@@ -313,6 +313,7 @@ class FactoryRuntime:
         )
         self._cost_callbacks: list[Callable[[SessionCostDelta], None]] = []
         self._turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
+        self._local_turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
@@ -761,15 +762,22 @@ class FactoryRuntime:
         return self._add_hook(self._cost_callbacks, callback, enabled)
 
     def on_turn_end(
-        self, callback: Callable[[SessionTurnEnd], None], *, enabled: Callable[[], bool]
+        self,
+        callback: Callable[[SessionTurnEnd], None],
+        *,
+        enabled: Callable[[], bool],
+        local: bool = False,
     ) -> Callable[[], None]:
         """Call *callback*, off the request path, when a turn in a Factory session ends.
 
         Registers nothing unless the server's background gate is open. Each event
         rechecks the gate before loading its session and owner. Turn ends can repeat,
         so callbacks must be idempotent.
+        Local callbacks stay on the session process when other events go to project.
         """
-        return self._add_hook(self._turn_callbacks, callback, enabled)
+        return self._add_hook(
+            self._local_turn_callbacks if local else self._turn_callbacks, callback, enabled
+        )
 
     def _add_hook(
         self,
@@ -836,7 +844,9 @@ class FactoryRuntime:
     ) -> Conversation | None:
         """Retain an observed boundary, or capture it while handling the terminal event."""
         if (
-            not self._turn_callbacks and self._session_event_sender is None
+            not self._turn_callbacks
+            and not self._local_turn_callbacks
+            and self._session_event_sender is None
         ) or not self.may_be_enabled():
             return None
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
@@ -858,7 +868,11 @@ class FactoryRuntime:
     ) -> None:
         """Resolve the current owner while retaining the captured transcript boundary."""
         if (
-            (not self._turn_callbacks and self._session_event_sender is None)
+            (
+                not self._turn_callbacks
+                and not self._local_turn_callbacks
+                and self._session_event_sender is None
+            )
             or not self.may_be_enabled()
             or conversation.project_id is None
         ):
@@ -877,10 +891,17 @@ class FactoryRuntime:
         """Check the project gate under the event owner's authority on the hook worker."""
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
             if (
-                (self._turn_callbacks or self._session_event_sender is not None)
+                (
+                    self._turn_callbacks
+                    or self._local_turn_callbacks
+                    or self._session_event_sender is not None
+                )
                 and self.may_be_enabled()
                 and self.session_active(conversation, owner_id)
             ):
+                self._run_hooks(
+                    self._local_turn_callbacks, SessionTurnEnd(conversation, owner_id, status)
+                )
                 sender = self._session_event_sender
                 if sender is not None and sender.remote_ready(conversation.project_id):
                     assert conversation.project_id is not None

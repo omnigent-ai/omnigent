@@ -19,6 +19,7 @@ tickets of removed stages.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -124,6 +125,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         "board_readers",
         "landing",
         WORK_RULES_SETTING,
+        "orchestrator_rollover",
         ROUTER_SETTING,
         REVIEWER_SETTING,
         EXTRA_REVIEWERS_SETTING,
@@ -177,6 +179,22 @@ def _enabled(settings: Mapping[str, Any]) -> bool:
 
 def _invalid(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+
+
+def validate_orchestrator_rollover(value: object) -> dict[str, Any]:
+    """Validate the automatic Lead rollover settings, filling omitted defaults."""
+    if not isinstance(value, dict) or value.keys() - {"enabled", "items", "context_ratio"}:
+        raise _invalid("orchestrator_rollover must contain only enabled, items and context_ratio")
+    enabled = value.get("enabled", True)
+    items = value.get("items", 1500)
+    ratio = value.get("context_ratio", 0.5)
+    if type(enabled) is not bool:
+        raise _invalid("orchestrator_rollover.enabled must be true or false")
+    if type(items) is not int or not 0 < items <= 2_147_483_647:
+        raise _invalid("orchestrator_rollover.items must be a positive 32-bit integer")
+    if type(ratio) not in (int, float) or not 0 < ratio <= 1 or not math.isfinite(ratio):
+        raise _invalid("orchestrator_rollover.context_ratio must be greater than 0 and at most 1")
+    return {"enabled": enabled, "items": items, "context_ratio": float(ratio)}
 
 
 def validate_mandate(value: object) -> str:
@@ -269,6 +287,8 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_mandate(value)
     if key == WORK_RULES_SETTING:
         return validate_work_rules(value).document()
+    if key == "orchestrator_rollover":
+        return validate_orchestrator_rollover(value)
     if key == REVIEWER_SETTING:
         if not isinstance(value, str) or not _PROJECT_ID.fullmatch(value):
             raise _invalid(f"{REVIEWER_SETTING} must be an identity id")

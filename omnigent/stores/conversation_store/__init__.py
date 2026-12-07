@@ -252,6 +252,7 @@ _LABEL_SWAP_ATTEMPTS = 5
 CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
 # Server-owned: the project identity a session was started as. Forks don't copy it.
 PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
+PROJECT_IDENTITY_ROLLOVER_PREFIX = PROJECT_IDENTITY_LABEL_KEY + ".rollover."
 # Server-owned: creation has reserved the role but can still roll back.
 PROJECT_IDENTITY_PENDING_LABEL_KEY = "omnigent.project_identity_pending"
 # Server-owned approval provenance, inherited independently of identity binding.
