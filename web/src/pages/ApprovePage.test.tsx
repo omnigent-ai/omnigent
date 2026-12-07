@@ -91,16 +91,15 @@ describe("ApprovePage states", () => {
   });
 
   it("shows a Bash command's text on a directory-grant approval page", async () => {
-    vi.mocked(identity.authenticatedFetch)
-      .mockResolvedValueOnce(
-        jsonResponse({
-          status: "pending",
-          message: "Claude wants to call **Bash**",
-          policy_name: "claude_native_permission",
-          content_preview: 'Bash({"command": "git push\\norigin release"})',
-          permission_directories: ["/worktrees/branch"],
-        }),
-      );
+    vi.mocked(identity.authenticatedFetch).mockResolvedValueOnce(
+      jsonResponse({
+        status: "pending",
+        message: "Claude wants to call **Bash**",
+        policy_name: "claude_native_permission",
+        content_preview: 'Bash({"command": "git push\\norigin release"})',
+        permission_directories: ["/worktrees/branch"],
+      }),
+    );
     renderPage();
 
     expect(await screen.findByTestId("approval-card-command")).toHaveTextContent(
