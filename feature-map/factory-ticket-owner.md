@@ -1,34 +1,42 @@
 # Factory ticket owner
 
-## How to get to it
+Choose an existing project member to own a ticket without changing its requester, role Assignee or access.
 
-Open a Factory ticket. Its Owner property records responsibility separately
-from Requested by and the role Assignee. Project Managers and Owners can open
-the picker and choose an existing project member; Viewers and Editors can read
-the owner. The picker pages candidates only while open and cannot grant access.
+## Sub-features
 
-## Contract and compatibility
+- `owner-property`: recorded responsibility and read-only fallback.
+- `owner-picker`: human Managers page existing project people only while open.
+- `owner-conflict`: compare-and-swap rejects stale choices and requires reload.
+- `owner-preservation`: edits, stage changes and comments keep the owner; handoffs audit before/after/actor.
 
-The human-only owner command requires the previously observed owner. It checks
-caller and target membership again under the existing project/ticket lock,
-returns a conflict for stale changes, and audits the authenticated actor and old
-and new owners. A no-op writes no event. Ordinary ticket edits, stage changes
-and comments preserve responsibility. Requester and sign-off routing are
-unchanged. There is no schema migration.
+## How to get to it (user POV)
 
-All ticket writers must be upgraded before owner handoffs are used: an older
-writer resets responsibility to requester. Rollback must retain the preserving
-writer behavior. Older servers omitting owner_id show a read-only unavailable
-property. A stale picker requires an explicit ticket reload before a new choice.
+Open a Factory ticket from its board or direct link. Owner is in ticket properties;
+Requested by and role Assignee remain separate. A Manager opens Owner to choose
+an existing project member. Viewers, Editors and older servers are read-only.
 
-## Verification
+## Driving it with the repro environment
 
-The existing writer and HTTP scenarios cover preservation, human Manager
-authority, fresh target membership, conflicts, handback and audit/no-op behavior.
-The existing board scenarios cover candidate pagination, stale reload/retry,
-compare-and-swap payloads, drafts and read-only fallbacks.
+Preconditions: Factory is available, the project exists and all its ticket
+writers run the owner-preserving version. Run `just dev` from this checkout,
+using the shared local database. Use an existing project and ticket.
 
-Run `just dev` from this checkout. Open an existing Factory ticket and inspect
-Owner, Requested by and Assignee. On a project with eligible existing members,
-open Owner and inspect the list without changing grants. With a second manager,
-verify a stale picker requires reload and that unrelated unsent drafts remain.
+Inspect Owner and open its picker without changing any grant. Only existing
+members appear, paged with More people. On a project with eligible test members,
+change responsibility and confirm requester/access are unchanged. A stale
+picker requires explicit Reload ticket before choosing again. Unsent description
+and comment drafts remain mounted. Viewers/Editors cannot change the owner.
+
+The existing writer/HTTP scenarios cover preserved ownership, human Manager
+access, fresh target membership, stale changes, handback, no-op and audit. The
+existing board scenarios cover paging, CAS payload, conflict reload/retry,
+drafts and read-only fallbacks. A single-user real demo can inspect the controls
+without performing a handoff; multi-user behavior is exercised by those tests.
+
+## Gotchas
+
+Ticket ownership grants no sign-off or project authority. Candidate listing
+never creates or upgrades a grant, and the write rechecks target eligibility.
+Every writer must be upgraded before handoffs are used: older writers reset
+owner to requester. Rollback retains owner-preserving behavior. Legacy NULL
+owners and candidate-list refinements are separate non-blocking follow-ups.
