@@ -14,6 +14,7 @@ import { useViewerId } from "./useViewerId";
 import { isStaleCursorError } from "@/lib/staleCursor";
 import {
   fetchConversationsPage,
+  nextSessionPageParam,
   retryListFetch,
   timeInitialConversationLoad,
   useConversations,
@@ -25,6 +26,11 @@ import {
 function savedScopeData(rows: Conversation[], sortBy: SessionSortBy): ScopeCacheData {
   const sorted = [...rows].sort((a, b) => compareSessionRows(a, b, sortBy));
   return { pages: [sessionRowsPage(sorted)], pageParams: [undefined], windowSize: sorted.length };
+}
+
+function nextScopeCursor(data: ScopeCacheData | undefined): string | undefined {
+  const tail = data?.pages.at(-1);
+  return tail ? nextSessionPageParam(tail, data?.requestedCursors ?? []) : undefined;
 }
 
 export function useScopeCache(
@@ -131,9 +137,8 @@ export function useScopeCache(
         refreshing = client.getQueryCache().find({ queryKey, exact: true });
       }
       if (controller.signal.aborted) return;
-      const tail = client.getQueryData<ScopeCacheData>(queryKey)?.pages.at(-1);
-      if (!tail?.has_more || !tail.last_id) return;
-      const after = tail.last_id;
+      const after = nextScopeCursor(client.getQueryData<ScopeCacheData>(queryKey));
+      if (!after) return;
       const pending = (async () => {
         const page = await fetchConversationsPage({
           after,
@@ -174,8 +179,12 @@ export function useScopeCache(
 
   const { mutateAsync } = pagination;
   const fetchNextPage = useCallback(async () => {
-    const tail = client.getQueryData<ScopeCacheData>(queryKey)?.pages.at(-1);
-    if (!enabled || pendingPage.current || !tail?.has_more || !tail.last_id) return;
+    if (
+      !enabled ||
+      pendingPage.current ||
+      !nextScopeCursor(client.getQueryData<ScopeCacheData>(queryKey))
+    )
+      return;
     const controller = new AbortController();
     pendingPage.current = controller;
     try {
@@ -202,7 +211,7 @@ export function useScopeCache(
     savedData,
     refetch,
     fetchNextPage,
-    hasNextPage: Boolean(query.data?.pages.at(-1)?.has_more),
+    hasNextPage: Boolean(nextScopeCursor(query.data)),
     isFetching:
       enabled &&
       (query.isFetching ||

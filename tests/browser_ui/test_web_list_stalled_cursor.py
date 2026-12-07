@@ -1,4 +1,4 @@
-"""Browser journey for a session list whose server reuses an older cursor."""
+"""Real list, search and project UI queries retain rows when cursors stop progressing."""
 
 from __future__ import annotations
 
@@ -8,15 +8,15 @@ import pytest
 from playwright.sync_api import Page, Request, expect
 
 from tests.browser_ui.conftest import BrowserContract
-from tests.browser_ui.test_sessions_appearance import appearance_url
+from tests.browser_ui.test_sessions_appearance import (
+    appearance_features as appearance_features,
+)
+from tests.browser_ui.test_sessions_appearance import (
+    appearance_url as appearance_url,
+)
 
 
-@pytest.fixture
-def appearance_features() -> dict[str, bool]:
-    return {}
-
-
-def _page_rows(page_number: int) -> list[dict[str, object]]:
+def _page_rows(page_number: int, scope: str) -> list[dict[str, object]]:
     first = page_number * 30
     return [
         {
@@ -27,28 +27,43 @@ def _page_rows(page_number: int) -> list[dict[str, object]]:
             "updated_at": first + index + 1,
             "status": "idle",
             "labels": {},
+            "project_id": "project-1" if scope == "project" else None,
             "permission_level": None,
         }
-        for index in range(30)
+        for index in range(8 if scope == "search" else 30)
     ]
 
 
-def test_sidebar_keeps_loaded_rows_and_stops_after_a_multi_cursor_cycle(
+@pytest.mark.parametrize("scope", ["conversation", "search", "project"])
+@pytest.mark.parametrize(
+    "cursors",
+    [["cursor-a", "cursor-a"], ["cursor-a", "cursor-b", "cursor-a"]],
+    ids=["repeated-cursor", "cursor-cycle"],
+)
+def test_lists_keep_loaded_rows_and_bound_repeated_cursors(
     page: Page,
     appearance_url: str,
     browser_contract: BrowserContract,
+    scope: str,
+    cursors: list[str],
 ) -> None:
-    cursors = ["cursor-a", "cursor-b", "cursor-a"]
     requested: list[str | None] = []
 
     def session_list(request: Request) -> dict[str, object]:
         params = parse_qs(urlparse(request.url).query)
-        if "pinned" in params:
+        targeted = (
+            params.get("search_query") == ["Page"]
+            if scope == "search"
+            else params.get("project") == ["Example project"]
+            if scope == "project"
+            else params.get("visibility") == ["mine"] and "pinned" not in params
+        )
+        if not targeted:
             return {"object": "list", "data": [], "has_more": False}
         after = params.get("after", [None])[0]
         requested.append(after)
-        page_number = 0 if after is None else 1 if after == "cursor-a" else 2
-        rows = _page_rows(page_number)
+        page_number = {None: 0, "cursor-a": 1, "cursor-b": 2}[after]
+        rows = _page_rows(page_number, scope)
         return {
             "object": "list",
             "data": rows,
@@ -58,26 +73,40 @@ def test_sidebar_keeps_loaded_rows_and_stops_after_a_multi_cursor_cycle(
         }
 
     browser_contract.json("/v1/sessions", session_list)
+    if scope == "project":
+        browser_contract.json(
+            "/v1/sessions/projects",
+            [{"id": "project-1", "name": "Example project"}],
+        )
+        page.add_init_script("localStorage.setItem('omnigent:project-folder-collapse', 'false')")
+    page.clock.install()
     page.goto(appearance_url)
-    expect(page.get_by_text("Page 1 row 01", exact=True)).to_be_visible()
-    sidebar = page.get_by_test_id("sidebar-conversation-list").locator("xpath=ancestor::nav[1]")
+    if scope == "search":
+        page.get_by_role("button", name="Search", exact=True).click()
+        page.get_by_test_id("command-palette-input").fill("Page")
+        page.clock.fast_forward(350)
+        surface = page.get_by_role("dialog")
+    else:
+        if scope == "project":
+            page.get_by_role("button", name="Example project", exact=True).locator(
+                "[data-section-toggle]"
+            ).first.click()
+        surface = page.get_by_test_id("sidebar-conversation-list").locator(
+            "xpath=ancestor::nav[1]"
+        )
 
-    def response_for(cursor: str):
-        def matches(response) -> bool:
-            params = parse_qs(urlparse(response.url).query)
-            return (
-                urlparse(response.url).path == "/v1/sessions"
-                and params.get("after") == [cursor]
-                and "project" not in params
-            )
+    expect(surface.get_by_text("Page 1 row 01", exact=True)).to_be_attached()
+    for page_number in range(1, len(cursors)):
+        if scope == "search":
+            surface.get_by_role("option", name="Show more", exact=True).click()
+        else:
+            surface.evaluate("element => element.scrollTo(0, element.scrollHeight)")
+        expect(surface.get_by_text(f"Page {page_number + 1} row 01", exact=True)).to_be_attached()
 
-        return matches
-
-    for cursor in ("cursor-a", "cursor-b"):
-        with page.expect_response(response_for(cursor)):
-            sidebar.evaluate("element => element.scrollTo(0, element.scrollHeight)")
-
-    expect(page.get_by_text("Page 1 row 01", exact=True)).to_be_attached()
-    expect(page.get_by_text("Page 3 row 01", exact=True)).to_be_attached()
-    page.wait_for_timeout(250)
-    assert requested == [None, "cursor-a", "cursor-b"]
+    expect(surface.get_by_text("Page 1 row 01", exact=True)).to_be_attached()
+    if scope == "search":
+        expect(surface.get_by_role("option", name="Show more", exact=True)).to_have_count(0)
+    else:
+        surface.evaluate("element => element.scrollTo(0, element.scrollHeight)")
+    page.clock.fast_forward(1000)
+    assert requested == [None, *cursors[:-1]]

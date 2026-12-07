@@ -10,6 +10,8 @@ export type ScopeBoundary = Pick<Conversation, "id" | "updated_at" | "created_at
 export type ScopeCacheData = ConversationsInfiniteData & {
   windowSize: number;
   boundary?: ScopeBoundary;
+  /** Cursors already requested on the walk ending at the retained boundary. */
+  requestedCursors?: string[];
 };
 
 /**
@@ -70,6 +72,7 @@ export function refreshScopeWindow(
     pageParams: [undefined],
     windowSize,
     boundary: overlaps ? current?.boundary : boundaryOf(incoming),
+    requestedCursors: overlaps ? current?.requestedCursors : undefined,
   };
 }
 
@@ -79,6 +82,7 @@ export function appendScopePage(
   pageSize: number,
   sortBy: SessionSortBy = "updated_at",
 ): ScopeCacheData {
+  const after = current.pages.at(-1)?.last_id;
   const rows = dedupeSessionRows([
     ...current.pages.flatMap((page) => page.data),
     ...incoming.data,
@@ -89,6 +93,9 @@ export function appendScopePage(
     windowSize:
       (current.windowSize ?? current.pages.flatMap((page) => page.data).length) + pageSize,
     boundary: boundaryOf(incoming),
+    requestedCursors: after
+      ? [...(current.requestedCursors ?? []), after]
+      : current.requestedCursors,
   };
 }
 

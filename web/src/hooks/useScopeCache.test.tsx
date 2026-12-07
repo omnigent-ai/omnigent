@@ -84,6 +84,73 @@ const wrapper = ({ children }: { children: ReactNode }) => (
 );
 const cached = () => client.getQueryData<ScopeCacheData>(key)!;
 
+it.each([
+  { name: "missing cursor", cursors: ["a", null] },
+  { name: "repeated cursor", cursors: ["a", "a"] },
+  { name: "cursor cycle", cursors: ["a", "b", "a"] },
+])("retains loaded sidebar rows and stops a $name", async ({ cursors }) => {
+  fetchPage.mockReset();
+  cursors.forEach((cursor, index) => {
+    fetchPage.mockResolvedValueOnce({
+      ...sessionRowsPage(rows(index + 1, 1), true),
+      last_id: cursor,
+    });
+  });
+  const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });
+  await waitFor(() => expect(result.current.isSuccess).toBe(true));
+  for (let index = 1; index < cursors.length; index++) {
+    // Each page is requested using the cursor returned by its predecessor.
+    // oxlint-disable-next-line no-await-in-loop
+    await act(async () => {
+      await result.current.fetchNextPage();
+    });
+  }
+  await waitFor(() => {
+    expect(result.current.data?.pages[0].data.map((row) => row.id)).toEqual(
+      cursors.map((_cursor, index) => `s${index + 1}`),
+    );
+    expect(result.current.hasNextPage).toBe(false);
+  });
+  await act(async () => {
+    await result.current.fetchNextPage();
+  });
+  expect(fetchPage.mock.calls.map(([options]) => options.after)).toEqual([
+    undefined,
+    ...cursors.slice(0, -1),
+  ]);
+});
+
+it.each([1, 100])("retains cursor history only across capped refreshes (cap=%s)", async (cap) => {
+  const page = (start: number, cursor: string) => ({
+    ...sessionRowsPage(rows(start, 1), true),
+    last_id: cursor,
+  });
+  fetchPage
+    .mockReset()
+    .mockResolvedValueOnce(page(1, "a"))
+    .mockResolvedValueOnce(page(2, "a"))
+    .mockResolvedValueOnce(page(1, "a"))
+    .mockResolvedValueOnce({ ...page(3, "c"), has_more: false });
+  const { result } = renderHook(() => useScopeCache("mine", false, true, cap, null, 1), {
+    wrapper,
+  });
+  await waitFor(() => expect(result.current.isSuccess).toBe(true));
+  await act(async () => {
+    await result.current.fetchNextPage();
+  });
+  await waitFor(() => expect(result.current.hasNextPage).toBe(false));
+  await act(async () => {
+    await result.current.refetch();
+  });
+  await waitFor(() => expect(result.current.hasNextPage).toBe(cap !== 1));
+  await act(async () => {
+    await result.current.fetchNextPage();
+  });
+  expect(fetchPage.mock.calls.map(([options]) => options.after)).toEqual(
+    cap === 1 ? [undefined, "a", undefined] : [undefined, "a", undefined, "a"],
+  );
+});
+
 it.each(["mine", "shared"] as const)(
   "refreshes the complete loaded %s window in one request",
   async (scope) => {
