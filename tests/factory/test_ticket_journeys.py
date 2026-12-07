@@ -835,6 +835,7 @@ async def test_public_gitlab_pipeline_summary_and_retry_grid(
     ("case", "state"),
     [
         ("present", "present"),
+        ("retained-stage-settings", "present"),
         ("reopened", "not_completed"),
         ("racing-reopen", "present"),
         ("recompleted-empty", "absent"),
@@ -865,6 +866,43 @@ async def test_pinned_result_read_grid(
     if case != "no-final":
         await call("POST", ticket + "/comments", text=FINAL, final=True)
         await call("POST", ticket + "/comments", text=newest, final=True)
+    if case == "retained-stage-settings":
+        # Retained-stage edits change the answer without moving the ticket or its activity.
+        snapshots = []
+        for complete in (True, False, True):
+            board.factory.settings.update_stages(
+                board.project,
+                actor=ticket_store.EventActor(user_id=ALICE),
+                document={
+                    "stages": [
+                        {"id": "open", "name": "Open"},
+                        {
+                            "id": "done",
+                            "name": "Done",
+                            "is_complete": complete,
+                            "outcome": "done" if complete else None,
+                        },
+                        {
+                            "id": "archived",
+                            "name": "Archived",
+                            "is_complete": True,
+                            "outcome": "done",
+                        },
+                    ]
+                },
+                moves={},
+            )
+            with recorded_statements(db_uri) as reads:
+                snapshots.append(await call("GET", ticket + "/final-result"))
+            assert sum("FROM project_tickets" in sql for sql in reads) == 1
+            assert sum("FROM project_ticket_events" in sql for sql in reads) == int(complete)
+        original, active, restored = snapshots
+        assert [entry["state"] for entry in snapshots] == ["present", "not_completed", "present"]
+        assert len({(entry["stage_id"], entry["last_position"]) for entry in snapshots}) == 1
+        assert original["stage_settings_fingerprint"] != active["stage_settings_fingerprint"]
+        assert active["stage_settings_fingerprint"] != restored["stage_settings_fingerprint"]
+        # Identical restored settings make the original answer current again.
+        assert original == restored
     if case in {"reopened", "recompleted-empty", "recompleted-final"}:
         await call("PATCH", ticket, stage_id="open")
         if case != "reopened":

@@ -1167,18 +1167,25 @@ def _view_roles(
 def final_result(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
     """Read at most one activity page; never mistake incomplete history for absence.
 
-    The watermark bounds both the scan and the response. A client must discard it
-    when it knows of a newer ticket revision, especially after a reopen.
+    The watermark identifies result-relevant state, not a unique generation. Its
+    settings fingerprint covers resolved stage ids and completion flags, the only
+    current stage fields selection reads. Restoring identical settings restores
+    the same result, so A to B to A safely reuses A's fingerprint. Clients compare
+    it together with the ticket's stage id and activity position.
     """
     require_level(caller, LEVEL_READ)
     ticket = _found(factory, caller, ticket_id)
+    stages = _stages(caller.project)
+    stage_settings = sorted((stage.id, stage.is_complete) for stage in stages.stages)
     response: dict[str, Any] = {
         "stage_id": ticket.stage_id,
         "last_position": ticket.next_event_position - 1,
+        "stage_settings_fingerprint": hashlib.sha256(
+            json.dumps(stage_settings, separators=(",", ":")).encode()
+        ).hexdigest(),
         "state": "not_completed",
         "result": None,
     }
-    stages = _stages(caller.project)
     stage = stages.get(ticket.stage_id)
     if stage is None or not stage.is_complete:
         return response
