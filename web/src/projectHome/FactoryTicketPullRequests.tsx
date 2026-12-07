@@ -1,4 +1,4 @@
-// A ticket's linked pull requests: each stays a link, and shows its live GitHub state
+// A ticket's linked pull requests: each stays a link, and shows its live provider state
 // and CI once the server reads them.
 
 import { useId, useRef, useState } from "react";
@@ -250,9 +250,26 @@ function PullRequestRows({
     retry: false,
   });
   const byUrl = new Map((statuses.data?.data ?? []).map((status) => [status.url, status]));
-  return links.map(({ url, parsed }) => (
-    <li key={url}>
-      <TicketPullRequestLink url={url} parsed={parsed} status={byUrl.get(url)} />
-    </li>
-  ));
+  return links.map(({ url, parsed }) => {
+    const status = byUrl.get(url);
+    const retryable =
+      status?.availability === "unavailable" &&
+      ["rate_limited", "timeout", "provider_error"].includes(status.reason);
+    return (
+      <li key={url}>
+        <TicketPullRequestLink url={url} parsed={parsed} status={status} />
+        {retryable && (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={statuses.isFetching}
+            aria-label={`Retry status for ${url}`}
+            onClick={() => void statuses.refetch()}
+          >
+            Retry status
+          </Button>
+        )}
+      </li>
+    );
+  });
 }

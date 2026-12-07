@@ -17,7 +17,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from omnigent.factory import inbox, tickets
+from omnigent.factory import gitlab_status, inbox, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
 from omnigent.factory.ticket_outputs import OUTPUT_URL_MAX_CHARS, OUTPUTS_MAX
@@ -394,19 +394,35 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     async def pull_request_statuses(
         request: Request, ticket_id: TicketId, caller: person, after: Cursor = None
     ) -> dict[str, Any]:
-        """Live GitHub state and CI of the ticket's linked pull requests, read-only, for a
-        person: agents don't read GitHub through it with their user's account.
+        """Live state and CI for a person, on the linked listing page at the same cursor.
 
-        Read as the caller's connected GitHub account, else without credentials, and
-        cached per account, for the listing page at the same ``after``. A PR GitHub won't
-        show is left out; its link stays.
+        GitHub uses the caller's connection or public reads; GitLab reads only public
+        MRs on configured instances. Neither provider receives the other's credentials.
         """
         linked = await run(request, caller, tickets.pull_requests, ticket_id, after=after)
         urls = [pr["url"] for pr in linked["data"]]
-        if not any(github_pr_status.is_github_pull_request(url) for url in urls):
-            return {"object": "list", "data": []}
-        scope, token = await github_pr_status.viewer_credential(request.app.state, caller.user_id)
-        statuses = await github_pr_status.pull_request_statuses(urls, scope=scope, token=token)
+        github_urls = [url for url in urls if github_pr_status.is_github_pull_request(url)]
+
+        async def github() -> list[dict[str, Any]]:
+            if not github_urls:
+                return []
+            scope, token = await github_pr_status.viewer_credential(
+                request.app.state, caller.user_id
+            )
+            return await github_pr_status.pull_request_statuses(
+                github_urls, scope=scope, token=token
+            )
+
+        batches = await asyncio.gather(
+            github(), gitlab_status.pull_request_statuses(urls), return_exceptions=True
+        )
+        by_url = {
+            status["url"]: status
+            for batch in batches
+            if isinstance(batch, list)
+            for status in batch
+        }
+        statuses = [by_url[url] for url in urls if url in by_url]
         return {"object": "list", "data": statuses}
 
     @router.get(ticket_path + "/sessions")
