@@ -1,20 +1,21 @@
 // Factory components must complete their main flows together through real hooks and HTTP adapters.
 import { useState, type ReactNode } from "react";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import type {
-  FactoryShare,
-  FactoryStage,
-  ProjectIdentity,
-  SlackLink,
-  Ticket,
-  TicketEdit,
-  TicketEvent,
+import {
+  factoryKeys,
+  type FactoryShare,
+  type FactoryStage,
+  type ProjectIdentity,
+  type SlackLink,
+  type Ticket,
+  type TicketEdit,
+  type TicketEvent,
 } from "@/lib/factoryApi";
 import { resolveIdentity } from "@/lib/identity";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
@@ -124,6 +125,7 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     links: [] as SlackLink[],
     seen: -1,
     refuseEdit: false,
+    editGate: null as Promise<void> | null,
     requests: [] as string[],
   };
   const settings = () => ({
@@ -202,6 +204,11 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
       if (method === "PATCH") {
         if (state.refuseEdit)
           return json({ error: { code: "forbidden", message: "Edit refused" } }, 403);
+        if (state.editGate) {
+          const gate = state.editGate;
+          state.editGate = null;
+          await gate;
+        }
         const { outputs, ...edit } = body as TicketEdit;
         Object.assign(state.ticket, edit);
         if (outputs) state.outputs.push(...outputs.map(({ url }) => ({ url })));
@@ -390,10 +397,48 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Edit refused");
   expect(title).toHaveValue("Fix the redirect loop");
+  const editKey = [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "edit"];
+  let releaseSuccessfulEdit!: () => void;
+  server.editGate = new Promise<void>((resolve) => {
+    releaseSuccessfulEdit = resolve;
+  });
   server.refuseEdit = false;
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(view.client.isMutating({ mutationKey: editKey })).toBe(1));
+  const submission = {
+    sent: { title: "Fix the redirect loop" },
+    sender: { owner: OWNER, known: true },
+    scope: JSON.stringify([OWNER, PROJECT_ID, TICKET_ID]),
+  };
+  const pending = view.client.getMutationCache().build(view.client, {
+    mutationKey: editKey,
+    gcTime: Number.POSITIVE_INFINITY,
+    mutationFn: async (_variables: typeof submission) => new Promise<void>(() => {}),
+  });
+  void pending.execute(submission);
+  const otherTicketKey = [...factoryKeys.ticket(PROJECT_ID, "a".repeat(32)), "edit"];
+  const otherFailure = view.client.getMutationCache().build(view.client, {
+    mutationKey: otherTicketKey,
+    gcTime: Number.POSITIVE_INFINITY,
+    mutationFn: async (_variables: typeof submission) => {
+      throw new Error("Another ticket was refused");
+    },
+  });
+  await act(async () => {
+    await expect(otherFailure.execute(submission)).rejects.toThrow("Another ticket was refused");
+    releaseSuccessfulEdit();
+  });
   await screen.findByRole("heading", { name: "Fix the redirect loop" });
   expect(server.ticket.title).toBe("Fix the redirect loop");
+  const editAttempts = view.client
+    .getMutationCache()
+    .findAll({ mutationKey: editKey, exact: true });
+  expect(editAttempts).toContain(pending);
+  expect(editAttempts).toHaveLength(2);
+  expect(
+    view.client.getMutationCache().findAll({ mutationKey: otherTicketKey, exact: true }),
+  ).toContain(otherFailure);
+  act(() => view.client.getMutationCache().remove(pending));
 
   const box = screen.getByRole("textbox", { name: "Comment" });
   fireEvent.change(box, { target: { value: "Ask @eng" } });

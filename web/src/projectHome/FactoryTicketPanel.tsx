@@ -629,6 +629,8 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
             clearSentFactoryDrafts(projectId, ticketId, { [field]: value }, sender);
         }
         const cache = queryClient.getMutationCache();
+        // This save is still pending here, so it becomes the one bounded success kept until
+        // this owner lands another edit. Other pending attempts remain in flight.
         for (const mutation of cache.findAll({ mutationKey, exact: true })) {
           const earlier = mutation.state.variables as TicketEditSubmission | undefined;
           if (mutation.state.status !== "pending" && earlier?.sender.owner === sender.owner)
