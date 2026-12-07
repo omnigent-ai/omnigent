@@ -442,6 +442,20 @@ describe("WorkflowSessionDialog", () => {
       expect(submit()).toBeEnabled();
     });
 
+    it("holds the remembered agent while its lookup runs after the session list settled", () => {
+      rememberAgents(null, "ag_only_in_a_session");
+      vi.mocked(useAvailableAgents).mockReturnValue({
+        data: [CLAUDE_CODE, CODEX],
+        isPlaceholderData: false,
+        pinnedAgentsResolved: false,
+        pinnedLookupPending: true,
+      } as unknown as ReturnType<typeof useAvailableAgents>);
+      renderDialog();
+
+      expect(screen.getByTestId("workflow-session-agent")).not.toHaveTextContent("Claude Code");
+      expect(submit()).toBeDisabled();
+    });
+
     it("runs no other agent in place of an unresolved remembered one", () => {
       rememberAgents(null, "ag_only_in_a_session");
       partialAgents();

@@ -2550,6 +2550,7 @@ function NewChatLandingContent({
     isError: agentsError,
     isPlaceholderData: agentsAreCatalogOnly,
     pinnedAgentsResolved,
+    pinnedLookupPending,
   } = useAvailableAgents({
     pinnedAgentIds: [
       prefillConfig?.agentId,
@@ -2561,7 +2562,8 @@ function NewChatLandingContent({
   // A slow or failing session list must not hold the composer: the catalog and the
   // caller's own agents are enough once the stored agent ids were looked up directly.
   // Without that lookup, a partial list still waits for the session list.
-  const agentsArePlaceholder = agentsAreCatalogOnly && !pinnedAgentsResolved;
+  const agentsArePlaceholder =
+    (agentsAreCatalogOnly && !pinnedAgentsResolved) || pinnedLookupPending;
   const info = useServerInfo();
   // refetchOnFocus: returning from a terminal `omni setup` must clear the
   // readiness badge even if the live push was missed while the tab was hidden.

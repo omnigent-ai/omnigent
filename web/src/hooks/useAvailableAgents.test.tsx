@@ -2243,7 +2243,7 @@ describe("useAvailableAgents without waiting for the session list", () => {
     await waitFor(() =>
       expect(fetchMock.mock.calls.some((call) => call[0] === AGENT_URL)).toBe(true),
     );
-    await waitFor(() => expect(result.current.data).toBeDefined());
+    await waitFor(() => expect(result.current.pinnedLookupPending).toBe(false));
     expect(result.current.isPlaceholderData).toBe(true);
     expect(result.current.pinnedAgentsResolved).toBe(false);
     expect(result.current.data?.map((a) => a.id)).not.toContain("ag_upload");
@@ -2413,7 +2413,7 @@ describe("useAvailableAgents without waiting for the session list", () => {
     await waitFor(() =>
       expect(fetchMock.mock.calls.some((call) => call[0] === AGENT_URL)).toBe(true),
     );
-    await waitFor(() => expect(result.current.data).toBeDefined());
+    await waitFor(() => expect(result.current.pinnedLookupPending).toBe(false));
     expect(result.current.isPlaceholderData).toBe(true);
     expect(result.current.pinnedAgentsResolved).toBe(false);
   });

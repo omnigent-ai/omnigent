@@ -419,6 +419,7 @@ export function WorkflowSessionForm({
     data: agents,
     isPlaceholderData: agentsArePartial,
     pinnedAgentsResolved,
+    pinnedLookupPending,
   } = useAvailableAgents({
     pinnedAgentIds: [choices.agentId, lastAgentId].filter(
       (id): id is string => id != null && id !== "",
@@ -441,7 +442,8 @@ export function WorkflowSessionForm({
       if (id == null) continue;
       const found = agentList.find((a) => a.id === id);
       if (found) return { agent: found, pending: false };
-      if (agentsArePartial && !pinnedAgentsResolved) return { agent: undefined, pending: true };
+      if ((agentsArePartial && !pinnedAgentsResolved) || pinnedLookupPending)
+        return { agent: undefined, pending: true };
     }
     return { agent: undefined, pending: false };
   })();

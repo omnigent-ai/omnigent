@@ -375,8 +375,13 @@ export async function prefetchAvailableAgentDetails(
   }
 }
 
-const combineLookupResults = (results: { data?: AvailableAgent | null }[]) =>
-  results.map((result) => result.data ?? null);
+const combineLookupResults = (
+  results: { data?: AvailableAgent | null; isSuccess: boolean; isError: boolean }[],
+) =>
+  results.map((result) => ({
+    agent: result.data ?? null,
+    settled: result.isSuccess || result.isError,
+  }));
 
 const agentByIdQueryKey = (id: string) => ["available-agent-by-id", id] as const;
 
@@ -815,9 +820,10 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
   });
   const pinnedLookupAgents = useMemo(
     () =>
-      pinnedLookups.filter(
-        (agent): agent is AvailableAgent =>
-          agent !== null && !(catalog?.suppressedNames.has(agentRootName(agent.name)) ?? false),
+      pinnedLookups.flatMap(({ agent }) =>
+        agent !== null && !(catalog?.suppressedNames.has(agentRootName(agent.name)) ?? false)
+          ? [agent]
+          : [],
       ),
     [pinnedLookups, catalog],
   );
@@ -840,6 +846,14 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
       ),
     [pinnedLookupAgents, acpHarnessIds, harnessLabels],
   );
+  // A lookup still on its way, whatever the session list has done: an absent stored
+  // agent may be about to resolve, so a consumer must not pick another one yet.
+  const pinnedLookupPending =
+    pinnedKey !== "" &&
+    !pinnedAgentsResolved &&
+    ((catalog === undefined && !catalogQuery.isError) ||
+      !userAgentsSettled ||
+      (lookupPinnedAgents && pinnedLookups.some(({ settled }) => !settled)));
   // Render catalog, owned, and resolved pinned agents while session discovery loads.
   // Consumers check `pinnedAgentsResolved` before judging stored ids.
   const placeholderData = useMemo(() => {
@@ -883,5 +897,7 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
     isLoading: query.isLoading || (enabled && query.isPending && catalogQuery.isPending),
     /** Whether every stored id missing from a placeholder list was found by id, so it can be judged. */
     pinnedAgentsResolved,
+    /** A stored-agent lookup is still running, even after the session list settled. */
+    pinnedLookupPending,
   };
 }
