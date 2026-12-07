@@ -1322,6 +1322,70 @@ describe("TerminalSession", () => {
     expect(() => session.find("build", options, "next")).not.toThrow();
   });
 
+  it("re-searches in place: the selected match stays as the view's find searches again", async () => {
+    // The view re-searches on a changed option, theme or reconnect, clearing first.
+    const { session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    await new Promise<void>((resolve) => {
+      term.write("build one\r\nbuild two\r\nbuild three\r\n", resolve);
+    });
+    const results: { index: number; count: number }[] = [];
+    session.onFindResults((result) => results.push(result));
+    const options = terminalSearchOptions(
+      DEFAULT_FIND_OPTIONS,
+      terminalFindColors("#ffffff", "#d4972a"),
+    );
+    session.find("build", options, "previous");
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+
+    for (let repeat = 0; repeat < 3; repeat += 1) {
+      session.clearFind();
+      session.find("build", { ...options, incremental: true }, "previous");
+    }
+    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+    expect(term.getSelectionPosition()?.start.y).toBe(1);
+    session.dispose();
+  });
+
+  it("counts output that arrives during a search, and scrolls to a match above the screen", async () => {
+    const { session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    const write = (data: string) =>
+      new Promise<void>((resolve) => {
+        term.write(data, resolve);
+      });
+    // The first match scrolls off into the scrollback.
+    await write(`build first\r\n${"filler\r\n".repeat(term.rows * 2)}build second\r\n`);
+    const results: { index: number; count: number }[] = [];
+    session.onFindResults((result) => results.push(result));
+    const options = terminalSearchOptions(
+      DEFAULT_FIND_OPTIONS,
+      terminalFindColors("#ffffff", "#d4972a"),
+    );
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 1, count: 2 });
+
+    // New matching output updates the count once it settles, keeping the selected match.
+    await write("build third\r\n");
+    // The addon re-counts 200 ms after output settles.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 300);
+    });
+    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+
+    // The first match is above the screen, so stepping to it scrolls up. jsdom has no layout
+    // for xterm to scroll, so the scroll it asks for is what's checked.
+    expect(term.buffer.active.viewportY).toBeGreaterThan(0);
+    const scrollLines = vi.spyOn(term, "scrollLines");
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 0, count: 3 });
+    expect(term.getSelectionPosition()?.start.y).toBe(0);
+    expect(scrollLines).toHaveBeenCalledTimes(1);
+    expect(scrollLines.mock.calls[0]![0]).toBeLessThan(-term.rows);
+    session.dispose();
+  });
+
   it("does not trust raw pane OSC 52 clipboard writes", async () => {
     vi.spyOn(performance, "now").mockReturnValue(10_000);
     const onClipboardRequest = vi.fn();

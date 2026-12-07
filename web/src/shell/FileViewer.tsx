@@ -135,6 +135,7 @@ import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { isFileComment } from "@/lib/localReviewComments";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
+import { isComponentFindActive } from "@/lib/findRouting";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
 import { usePendingWork } from "@/hooks/usePendingWork";
@@ -1312,6 +1313,8 @@ function FileViewerBody({
     const handler = (e: KeyboardEvent) => {
       if (!(hasCommandModifier(e) && !e.altKey && !e.shiftKey && e.key === "f")) return;
       if (!viewerIsActiveSurfaceRef.current) return;
+      // A focused terminal's or review's find takes the key, even after a link in it opened this file.
+      if (e.defaultPrevented || isComponentFindActive()) return;
       e.preventDefault();
       e.stopPropagation();
       setSearchOpen(true);

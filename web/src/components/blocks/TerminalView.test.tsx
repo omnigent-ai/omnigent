@@ -1505,16 +1505,28 @@ describe("find in terminal", () => {
     fireEvent.change(field, { target: { value: "build" } });
     expect(session.find).toHaveBeenLastCalledWith(
       "build",
-      expect.objectContaining({ caseSensitive: false, regex: false }),
+      expect.objectContaining({ caseSensitive: false, regex: false, incremental: true }),
       "previous",
     );
+    // An option toggle searches again in place, as typing does.
+    fireEvent.click(within(findBar()!).getByRole("button", { name: "Match case" }));
+    expect(session.find).toHaveBeenLastCalledWith(
+      "build",
+      expect.objectContaining({ caseSensitive: true, incremental: true }),
+      "previous",
+    );
+    fireEvent.click(within(findBar()!).getByRole("button", { name: "Match case" }));
     act(() => session.findResults?.({ index: 2, count: 3 }));
     expect(screen.getByTestId("terminal-find-status")).toHaveTextContent("3 of 3");
 
+    // Enter and Shift+Enter move to another match, so they don't search in place.
+    const lastOptions = () => session.find.mock.calls.at(-1)![1] as { incremental?: boolean };
     fireEvent.keyDown(field, { key: "Enter" });
     expect(session.find).toHaveBeenLastCalledWith("build", expect.anything(), "next");
+    expect(lastOptions().incremental).toBeUndefined();
     fireEvent.keyDown(field, { key: "Enter", shiftKey: true });
     expect(session.find).toHaveBeenLastCalledWith("build", expect.anything(), "previous");
+    expect(lastOptions().incremental).toBeUndefined();
 
     fireEvent.click(within(findBar()!).getByRole("button", { name: "Use regular expression" }));
     fireEvent.change(field, { target: { value: "build (" } });

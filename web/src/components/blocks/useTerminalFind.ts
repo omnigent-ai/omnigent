@@ -84,7 +84,8 @@ export function useTerminalFind({
     return getTarget()?.onFindResults(setResults);
   }, [open, getTarget, targetKey]);
 
-  // Each change searches afresh, keeping the selected match while it still matches.
+  // Each change (query, options, theme, reconnect) searches afresh in place: the selected match
+  // stays while it still matches. Only Enter and Shift+Enter move to another one.
   useEffect(() => {
     if (!open) return;
     const target = getTarget();
@@ -93,7 +94,7 @@ export function useTerminalFind({
       setResults(null);
       return;
     }
-    target?.find(query, searchOptions, "previous");
+    target?.find(query, { ...searchOptions, incremental: true }, "previous");
   }, [open, query, searchable, searchOptions, getTarget, targetKey]);
 
   const step = useCallback(
