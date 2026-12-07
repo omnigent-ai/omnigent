@@ -61,7 +61,7 @@ async function launchThisMachineDesktop({ backend, scratch, recordDir, preload =
 }
 
 async function sessionRailDiagnostics(window) {
-  const state = { animationFrame: false };
+  const state = {};
   let deadline;
   const nativeState = (async () => {
     const nativeWindow = await desktopBrowserWindow(window);
@@ -102,16 +102,17 @@ async function sessionRailDiagnostics(window) {
         new Promise((resolve) => {
           const frame = requestAnimationFrame(() => {
             clearTimeout(timer);
-            resolve(true);
+            resolve("fired");
           });
           const timer = setTimeout(() => {
             cancelAnimationFrame(frame);
-            resolve(false);
+            resolve("none within 1 s");
           }, 1000);
         }),
     );
   })().catch((error) => {
     state.rendererError = error.message;
+    state.animationFrame = `probe failed: ${error.message}`;
   });
   try {
     await Promise.race([
@@ -123,6 +124,7 @@ async function sessionRailDiagnostics(window) {
   } finally {
     clearTimeout(deadline);
   }
+  state.animationFrame ??= "probe failed: diagnostic deadline exceeded";
   return state;
 }
 
