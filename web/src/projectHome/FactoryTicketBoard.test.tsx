@@ -7194,6 +7194,264 @@ describe("Factory ticket inline media", () => {
   );
 });
 
+// Crosses list hydration, status priority, shared refresh and feature gates; pure mapping checks miss stale live claims.
+it("keeps card status truthful across waits, shared refresh, outages and hidden pages", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.setSystemTime(new Date("2026-12-07T12:00:00Z"));
+  const viewer = "reader@example.test";
+  identity.owner = viewer;
+  const epoch = Math.floor(Date.now() / 1000);
+  const serverEpoch = epoch - 3600;
+  const agent = {
+    session_id: "linked",
+    name: "Builder",
+    state: "running",
+    last_update: serverEpoch - 60,
+    raised_ask: false,
+    can_respond: false,
+  };
+  const status = {
+    observed_at: serverEpoch,
+    wait: null,
+    agents: [agent],
+    agents_total: 1,
+    agents_total_capped: false,
+  };
+  const wait = (
+    kind: string,
+    reason: string | null = null,
+    responders: string[] = [],
+    until: number | null = null,
+  ) => ({ kind, reason, responders, until, raised_at: epoch });
+  const cases = [
+    ["Question", { ...status, wait: wait("person", "question", [viewer]) }, "Waiting on you"],
+    [
+      "Other person",
+      { ...status, wait: wait("person", "question", ["pat@example.test"]) },
+      "Waiting on Pat",
+    ],
+    ["Unrouted", { ...status, wait: wait("person", "question") }, "Waiting on a response"],
+    ...["product", "risk", "owner"].map(
+      (kind) =>
+        [
+          kind,
+          { ...status, wait: wait("sign_off", `${kind}-ok`) },
+          kind === "product" ? "Waiting on product approval" : `Waiting on ${kind} sign-off`,
+        ] as const,
+    ),
+    ...(["ahead", "behind"] as const).flatMap((direction) => {
+      const observedAt = direction === "ahead" ? serverEpoch : epoch + 3600;
+      const clockStatus = { ...status, observed_at: observedAt };
+      return [
+        [
+          `Timed (${direction})`,
+          { ...clockStatus, wait: wait("until", null, [], observedAt + 30) },
+          "Waiting until",
+        ],
+        [
+          `Reached (${direction})`,
+          { ...clockStatus, wait: wait("until", null, [], observedAt - 1) },
+          "Wait time reached",
+        ],
+      ] as const;
+    }),
+    ["Malformed", { ...status, wait: wait("unknown") }, "Waiting"],
+    [
+      "Old update",
+      { ...status, agents: [{ ...agent, last_update: serverEpoch - 1900 }] },
+      "Possibly stalled",
+    ],
+    ["Running", status, "Linked session running"],
+    [
+      "Hidden",
+      {
+        ...status,
+        agents: [{ ...agent, name: null, state: "unknown", last_update: null }],
+        agents_total: 500,
+        agents_total_capped: true,
+      },
+      "Session activity unknown",
+    ],
+    [
+      "Idle",
+      { ...status, agents: [{ ...agent, state: "idle", last_update: serverEpoch - 3600 }] },
+      null,
+    ],
+    ["Older server", undefined, null],
+  ] as const;
+  let unavailable = false;
+  let releasePage: (() => void) | undefined;
+  let holdPage = true;
+  const recorded = serve({
+    owned: true,
+    level: LEVEL_READ,
+    betaAvailable: true,
+    override: (method, path, _body, url) => {
+      if (method !== "GET" || path !== `/v1/projects/${PROJECT_ID}/tickets`) return;
+      if (unavailable) return [503, {}];
+      if (url.searchParams.get("after") === "status-more") {
+        const page: Reply = [
+          200,
+          { data: [ticket({ id: "extra", title: "Another agent ticket" })], next_cursor: null },
+        ] as const;
+        if (!holdPage) return page;
+        holdPage = false;
+        return new Promise((resolve) => {
+          releasePage = () => resolve(page);
+        });
+      }
+      return [
+        200,
+        {
+          data:
+            url.searchParams.get("stage_id") === "open"
+              ? cases.map(([title, card_status], index) =>
+                  ticket({
+                    id: `status-${index}`,
+                    title,
+                    card_status,
+                    ...(title === "Question"
+                      ? {
+                          labels: [{ key: "needs-human", value: "" }],
+                          ask: {
+                            reason: "question",
+                            question: "Please answer",
+                            responders: [viewer],
+                          },
+                        }
+                      : {}),
+                  }),
+                )
+              : [],
+          next_cursor: url.searchParams.get("stage_id") === "open" ? "status-more" : null,
+        },
+      ];
+    },
+  });
+  const client = renderHome(true);
+  await screen.findByText("Older server");
+  const card = (title: string) => within(screen.getByText(title, { exact: true }).closest("a")!);
+  for (const [title, _status, expected] of cases) {
+    if (expected)
+      expect
+        .soft(card(title).getByTestId("factory-card-status"), title)
+        .toHaveTextContent(expected);
+    else expect(card(title).queryByTestId("factory-card-status-text")).toBeNull();
+  }
+  expect(card("Question").getByRole("img", { name: "Needs you" })).toBeInTheDocument();
+  expect(card("Hidden").getByText("500+ agents")).toBeVisible();
+  expect(card("Hidden").queryByText("Builder")).toBeNull();
+  expect(card("Running").getByText(/Last recorded session update:/)).toBeInTheDocument();
+  expect(card("Older server").queryByTestId("factory-card-status")).toBeNull();
+  const lists = () =>
+    recorded.filter(({ path }) => path.split("?")[0] === `/v1/projects/${PROJECT_ID}/tickets`)
+      .length;
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await waitFor(() => expect(releasePage).toBeDefined());
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(31_000);
+  });
+  await act(async () => {
+    releasePage!();
+  });
+  await screen.findByText("Another agent ticket");
+  const initial = lists();
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange"));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(31_000);
+  });
+  expect(lists()).toBe(initial);
+  visibility.mockReturnValue("visible");
+  await act(async () => {
+    fireEvent(document, new Event("visibilitychange"));
+  });
+  await waitFor(() => expect(lists()).toBeGreaterThan(initial));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(61_000);
+  });
+  expect(card("Running").getByTestId("factory-card-status-text")).toHaveTextContent(
+    "Linked session running",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Files" }));
+  await screen.findByRole("complementary", { name: "Files" });
+  expect(screen.getByText("Running", { exact: true })).toBeVisible();
+  unavailable = true;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(61_000);
+  });
+  expect(card("Running").getByTestId("factory-card-status-text")).toHaveTextContent(
+    "Session activity unknown",
+  );
+  expect(card("Old update").getByTestId("factory-card-status-text")).toHaveTextContent(
+    "Session activity unknown",
+  );
+  expect(card("Question").getByTestId("factory-card-status-text")).toHaveTextContent(
+    "Waiting on you",
+  );
+  for (const direction of ["ahead", "behind"]) {
+    expect
+      .soft(card(`Timed (${direction})`).getByTestId("factory-card-status-text"), direction)
+      .toHaveTextContent("Wait time reached");
+  }
+  expect(recorded.some(({ path }) => path.includes("/sessions/linked"))).toBe(false);
+  cleanup();
+  client.clear();
+  async function checkGate(factory: boolean) {
+    const gated = serve({
+      owned: true,
+      level: LEVEL_READ,
+      betaAvailable: false,
+      override: (method, path, _body, url) => {
+        if (method !== "GET" || path !== `/v1/projects/${PROJECT_ID}/tickets`) return;
+        return [
+          200,
+          {
+            data:
+              url.searchParams.get("stage_id") === "open"
+                ? [
+                    ticket({ title: "Gated running", card_status: status }),
+                    ticket({
+                      id: "gated-question",
+                      title: "Gated question",
+                      card_status: {
+                        ...status,
+                        wait: wait("person", "question", [viewer]),
+                      },
+                      labels: [{ key: "needs-human", value: "" }],
+                      ask: {
+                        reason: "question",
+                        question: "Please answer",
+                        responders: [viewer],
+                      },
+                    }),
+                  ]
+                : [],
+            next_cursor: null,
+          },
+        ];
+      },
+    });
+    const gatedClient = renderHome(factory);
+    if (factory) {
+      await screen.findByText("Gated running");
+      expect(screen.getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
+      expect(screen.queryByRole("img", { name: "Needs you" })).toBeNull();
+    } else await screen.findByTestId("sessions-board");
+    expect(screen.queryByTestId("factory-card-status")).toBeNull();
+    const before = factoryRequests(gated).length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(31_000);
+    });
+    expect(factoryRequests(gated)).toHaveLength(before);
+    if (!factory) expect(factoryRequests(gated)).toEqual([]);
+    cleanup();
+    gatedClient.clear();
+  }
+  await checkGate(true);
+  await checkGate(false);
+});
+
 describe("Rules contents", () => {
   it.each([
     { level: LEVEL_READ, owner: false },

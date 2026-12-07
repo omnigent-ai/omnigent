@@ -38,6 +38,7 @@ const CARD_LAYERS =
 
 /** Host-owned approval UI for a space's pending session, beside the element the space named. */
 export function SpacePendingInputPopover({
+  spaceName,
   title,
   items,
   failed = false,
@@ -46,6 +47,8 @@ export function SpacePendingInputPopover({
   areaRef,
   onClose,
 }: {
+  /** The space that asked, named first so the viewer knows what needs them. */
+  spaceName: string;
   /** The session's name, as the sidebar shows it. */
   title: string;
   /** The session's waiting prompts. */
@@ -198,7 +201,7 @@ export function SpacePendingInputPopover({
       tabIndex={-1}
       // The shell's Cmd/Ctrl+Enter would answer the open chat's prompt while this is open.
       {...{ [OWNS_COMMAND_ENTER_ATTRIBUTE]: "" }}
-      aria-label={`Answer ${title}`}
+      aria-label={`${spaceName} needs you`}
       data-testid="space-pending-input-popover"
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -223,7 +226,10 @@ export function SpacePendingInputPopover({
       )}
     >
       <div className="flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground">
-        <span className="min-w-0 flex-1 truncate">{title}</span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate font-medium text-foreground">{spaceName} needs you</span>
+          <span className="block truncate text-xs">{title}</span>
+        </span>
         <Button
           type="button"
           variant="ghost"

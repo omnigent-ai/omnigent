@@ -50,6 +50,7 @@ import {
 } from "@/lib/factoryApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
+import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
@@ -404,128 +405,134 @@ function FactoryProjectHome({
         hidden={!mainAreaVisible}
         className={cn("relative min-h-0 min-w-0 flex-1", mainAreaVisible ? "flex" : "hidden")}
       >
-        <TicketCardRelationsProvider>
-          <FactoryTicketBoard
-            projectId={projectId}
-            projectName={projectName}
-            stages={stages}
-            initialStageId={initialStageId}
-            canEdit={canEditBoard(level)}
-            groupings={ticketGroupings(settings.data)}
-            groupingsReported={settings.data.ticket_filter_groups !== undefined}
-            searchQuery={searchQuery}
-            selectedTicketId={ticketId}
-            scrollPaused={boardHidden}
-            betaViews={
-              settings.data.beta_available === true ? (
-                <FactoryProjectSpend projectId={projectId} />
-              ) : null
-            }
-            viewNavigation={
-              settings.data.beta_available === true ? (
-                <nav
-                  aria-label="Project views"
-                  data-variant="default"
-                  className={cn(tabsListVariants(), "h-8 shrink-0")}
-                >
-                  {(
-                    [
-                      ["board", "Board", PanelsTopLeftIcon],
-                      ["summary", "Summary", AlignLeftIcon],
-                      ["rules", "Rules", ScrollTextIcon],
-                    ] as const
-                  ).map(([view, label, Icon]) => (
-                    <Link
-                      key={view}
-                      to={viewHref(view)}
-                      aria-current={selectedView === view ? "page" : undefined}
-                      data-active={selectedView === view ? "" : undefined}
-                      className={tabsTriggerClassName("gap-1.5 px-3")}
-                      onClick={() => useProjectComposerStore.getState().setOpen(false)}
-                    >
-                      <Icon className="size-3.5" aria-hidden="true" />
-                      {label}
-                    </Link>
-                  ))}
-                </nav>
-              ) : null
-            }
-            summaryOpen={summaryOpen}
-            rulesOpen={rulesOpen}
-            rulesView={
-              settings.data.beta_available === true ? (
-                <FactoryProjectRules
+        <CardStatusProvider
+          projectId={projectId}
+          enabled={settings.data.beta_available === true}
+          visible={!boardHidden}
+        >
+          <TicketCardRelationsProvider>
+            <FactoryTicketBoard
+              projectId={projectId}
+              projectName={projectName}
+              stages={stages}
+              initialStageId={initialStageId}
+              canEdit={canEditBoard(level)}
+              groupings={ticketGroupings(settings.data)}
+              groupingsReported={settings.data.ticket_filter_groups !== undefined}
+              searchQuery={searchQuery}
+              selectedTicketId={ticketId}
+              scrollPaused={boardHidden}
+              betaViews={
+                settings.data.beta_available === true ? (
+                  <FactoryProjectSpend projectId={projectId} />
+                ) : null
+              }
+              viewNavigation={
+                settings.data.beta_available === true ? (
+                  <nav
+                    aria-label="Project views"
+                    data-variant="default"
+                    className={cn(tabsListVariants(), "h-8 shrink-0")}
+                  >
+                    {(
+                      [
+                        ["board", "Board", PanelsTopLeftIcon],
+                        ["summary", "Summary", AlignLeftIcon],
+                        ["rules", "Rules", ScrollTextIcon],
+                      ] as const
+                    ).map(([view, label, Icon]) => (
+                      <Link
+                        key={view}
+                        to={viewHref(view)}
+                        aria-current={selectedView === view ? "page" : undefined}
+                        data-active={selectedView === view ? "" : undefined}
+                        className={tabsTriggerClassName("gap-1.5 px-3")}
+                        onClick={() => useProjectComposerStore.getState().setOpen(false)}
+                      >
+                        <Icon className="size-3.5" aria-hidden="true" />
+                        {label}
+                      </Link>
+                    ))}
+                  </nav>
+                ) : null
+              }
+              summaryOpen={summaryOpen}
+              rulesOpen={rulesOpen}
+              rulesView={
+                settings.data.beta_available === true ? (
+                  <FactoryProjectRules
+                    projectId={projectId}
+                    active={rulesOpen && mainAreaVisible}
+                    settings={settings.data}
+                    owner={owner}
+                    onTeam={() => {
+                      setTeamSelection("orchestrator");
+                      teamButton.current?.click();
+                    }}
+                    onMandate={() => setRulesDialog("mandate")}
+                    onShare={() => shareButton.current?.click()}
+                    onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
+                    onSettings={owner ? () => setRulesDialog("settings") : undefined}
+                  />
+                ) : null
+              }
+              summaryView={
+                settings.data.beta_available === true ? (
+                  <FactoryProjectSummary
+                    key={projectId}
+                    projectId={projectId}
+                    permissionLevel={level}
+                    owner={owner}
+                    active={summaryOpen && mainAreaVisible}
+                  />
+                ) : null
+              }
+              teamButton={
+                <FactoryTeamButton
+                  buttonRef={teamButton}
+                  initialSelection={teamSelection}
+                  onClosed={() => setTeamSelection("orchestrator")}
                   projectId={projectId}
-                  active={rulesOpen && mainAreaVisible}
-                  settings={settings.data}
-                  owner={owner}
-                  onTeam={() => {
-                    setTeamSelection("orchestrator");
-                    teamButton.current?.click();
+                  projectName={projectName}
+                  access={teamAccess(owner, level)}
+                />
+              }
+              filesButton={
+                <Button
+                  ref={filesButton}
+                  size="sm"
+                  variant={filesOpen ? "secondary" : "outline"}
+                  aria-expanded={filesOpen}
+                  aria-controls={filesOpen ? `factory-project-files-${projectId}` : undefined}
+                  onClick={() => {
+                    if (filesOpen) closeFiles();
+                    else {
+                      const next = new URLSearchParams(searchParams);
+                      next.set("view", "files");
+                      next.delete(PROJECT_PANEL_TICKET_PARAM);
+                      next.delete(PROJECT_PANEL_CHAT_PARAM);
+                      useProjectComposerStore.getState().setOpen(false);
+                      replaceSearchParams(next);
+                    }
                   }}
-                  onMandate={() => setRulesDialog("mandate")}
-                  onShare={() => shareButton.current?.click()}
-                  onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
-                  onSettings={owner ? () => setRulesDialog("settings") : undefined}
-                />
-              ) : null
-            }
-            summaryView={
-              settings.data.beta_available === true ? (
-                <FactoryProjectSummary
-                  key={projectId}
+                >
+                  <FolderIcon className="size-4" />
+                  Files
+                </Button>
+              }
+              shareButton={
+                <FactoryShareButton
+                  buttonRef={shareButton}
                   projectId={projectId}
-                  permissionLevel={level}
+                  projectName={projectName}
                   owner={owner}
-                  active={summaryOpen && mainAreaVisible}
+                  level={level}
                 />
-              ) : null
-            }
-            teamButton={
-              <FactoryTeamButton
-                buttonRef={teamButton}
-                initialSelection={teamSelection}
-                onClosed={() => setTeamSelection("orchestrator")}
-                projectId={projectId}
-                projectName={projectName}
-                access={teamAccess(owner, level)}
-              />
-            }
-            filesButton={
-              <Button
-                ref={filesButton}
-                size="sm"
-                variant={filesOpen ? "secondary" : "outline"}
-                aria-expanded={filesOpen}
-                aria-controls={filesOpen ? `factory-project-files-${projectId}` : undefined}
-                onClick={() => {
-                  if (filesOpen) closeFiles();
-                  else {
-                    const next = new URLSearchParams(searchParams);
-                    next.set("view", "files");
-                    next.delete(PROJECT_PANEL_TICKET_PARAM);
-                    next.delete(PROJECT_PANEL_CHAT_PARAM);
-                    useProjectComposerStore.getState().setOpen(false);
-                    replaceSearchParams(next);
-                  }
-                }}
-              >
-                <FolderIcon className="size-4" />
-                Files
-              </Button>
-            }
-            shareButton={
-              <FactoryShareButton
-                buttonRef={shareButton}
-                projectId={projectId}
-                projectName={projectName}
-                owner={owner}
-                level={level}
-              />
-            }
-            overlayClearance={overlayClearance}
-          />
-        </TicketCardRelationsProvider>
+              }
+              overlayClearance={overlayClearance}
+            />
+          </TicketCardRelationsProvider>
+        </CardStatusProvider>
         {composer}
       </div>
       {ticketId !== null && (
