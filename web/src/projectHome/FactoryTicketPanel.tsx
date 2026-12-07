@@ -70,6 +70,7 @@ import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivi
 import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import {
   TicketAssigneePicker,
   TicketLabelChips,
@@ -513,6 +514,16 @@ export function FactoryTicketPanel({
               }
             }}
           />
+          {isEndStage(stages, stage) && (
+            <FactoryTicketFinalResult
+              projectId={projectId}
+              ticket={ticket}
+              stages={stages}
+              active={!activityPaused}
+              updating={ticketQuery.isFetching}
+              fallbackSessionId={leadSessionId}
+            />
+          )}
           {changeStage.isError && <WriteError error={changeStage.error} />}
           <FactoryTicketAttachments
             projectId={projectId}
