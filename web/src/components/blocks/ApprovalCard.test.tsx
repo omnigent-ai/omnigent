@@ -2919,6 +2919,14 @@ describe("ApprovalCard — shell command and working directory", () => {
     );
   });
 
+  it("keeps the received preview when no command can be recovered from it", () => {
+    render(<ApprovalCard {...props} contentPreview={'Bash({"description": "Lists the fi'} />);
+
+    expect(screen.queryByTestId("approval-card-command")).toBeNull();
+    expect(screen.getByText(/"description"/)).toBeInTheDocument();
+    expect(screen.getByTestId("approval-card-command-truncated")).toBeInTheDocument();
+  });
+
   it("shows the request's other fields, including a sandbox override", () => {
     const contentPreview = `Bash(${JSON.stringify({
       command: "printf review-check",

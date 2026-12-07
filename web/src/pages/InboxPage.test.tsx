@@ -62,7 +62,7 @@ vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
   const actual = await importActual<typeof approvalCard>();
   return {
     ApprovalCard: (props: ComponentProps<typeof actual.ApprovalCard>) => {
-      if (props.nativeDelivery || props.permissionDirectories || props.askUserQuestion)
+      if (props.nativeDelivery || props.permissionDirectories || props.askUserQuestion || props.cwd)
         return <actual.ApprovalCard {...props} />;
       const { elicitationId, message, status, allowAutoMode, onSubmit, requester } = props;
       return (
@@ -472,12 +472,14 @@ describe("InboxPage approval items", () => {
       pendingElicitations: [
         rawElicitation("eli_1", "Claude wants to call **Bash**", {
           content_preview: 'Bash({"command": "git push origin release\\n# later"})',
+          cwd: "/work/project",
         }),
       ],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     renderPage();
 
     const item = await screen.findByTestId("inbox-item");
+    expect(within(item).getByTestId("approval-card-cwd")).toHaveTextContent("/work/project");
     const toggle = within(item).getByRole("button", { name: /My Session/ });
     fireEvent.click(toggle);
     await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));

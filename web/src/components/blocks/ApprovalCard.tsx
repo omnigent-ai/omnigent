@@ -281,16 +281,29 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
 }
 
 /** The command a shell prompt would run, with a note when the preview cut it short. */
-function ShellCommandView({ subject }: { subject: BashCommandSubject }) {
+function ShellCommandView({
+  subject,
+  preview,
+}: {
+  subject: BashCommandSubject;
+  /** The request's preview text, shown when no command could be recovered from it. */
+  preview: string;
+}) {
   return (
     <div className="flex flex-col gap-2 text-sm">
-      {subject.command && (
+      {subject.command ? (
         <pre
           data-testid="approval-card-command"
           className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words"
         >
           {subject.command}
         </pre>
+      ) : (
+        preview && (
+          <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
+            {preview}
+          </pre>
+        )
       )}
       {subject.commandTruncated && (
         <span data-testid="approval-card-command-truncated" className="text-muted-foreground">
@@ -1143,7 +1156,7 @@ export function ApprovalCard({
               </span>
             )}
             {shellCommand !== null ? (
-              <ShellCommandView subject={shellCommand} />
+              <ShellCommandView subject={shellCommand} preview={formattedPreview} />
             ) : (
               formattedPreview && (
                 <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
