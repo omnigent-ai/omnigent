@@ -3156,13 +3156,27 @@ async function fetchAllProjectSessions(project: string): Promise<Conversation[]>
   return [...members.values()];
 }
 
-const DROPPED_CREATE_LOOKUP_ATTEMPTS = 6;
+// Covers the network returning after a wake and a quick create committing its
+// session; an offline create reports its failure once this ends.
+export const DROPPED_CREATE_LOOKUP_WINDOW_MS = 30_000;
 const DROPPED_CREATE_LOOKUP_INTERVAL_MS = 2_000;
+
+function pauseUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
 
 /**
  * Find the caller's newest session matching `match` after its create request
- * failed in transport, which the server still finishes. Retries while the server
- * is unreachable; returns `null` once it lists no match or the attempts run out.
+ * failed in transport; the server still finishes it, possibly later. Asks until
+ * a match, a non-retryable answer, the lookup window ends, or `signal` aborts.
  */
 export async function findDroppedCreateSession(
   match: (row: Conversation) => boolean,
@@ -3174,29 +3188,42 @@ export async function findDroppedCreateSession(
     limit: "20",
     visibility: "mine",
   });
-  for (let attempt = 0; attempt < DROPPED_CREATE_LOOKUP_ATTEMPTS; attempt += 1) {
-    if (attempt > 0) {
-      // eslint-disable-next-line no-await-in-loop
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, DROPPED_CREATE_LOOKUP_INTERVAL_MS);
-      });
-    }
-    if (signal.aborted) return null;
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
-        signal: listDeadlineSignal(signal),
-      });
-      if (res.ok) {
+  const lookup = new AbortController();
+  const endLookup = () => lookup.abort();
+  const windowTimer = setTimeout(endLookup, DROPPED_CREATE_LOOKUP_WINDOW_MS);
+  if (signal.aborted) endLookup();
+  else signal.addEventListener("abort", endLookup, { once: true });
+  try {
+    while (!lookup.signal.aborted) {
+      let res: Response | null = null;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
+          signal: listDeadlineSignal(lookup.signal),
+        });
+      } catch {
+        // Unreachable, timed out, or ended; the loop condition decides.
+      }
+      if (res?.ok) {
         // eslint-disable-next-line no-await-in-loop
         const page = (await res.json()) as ConversationsPage;
-        return page.data.find(match) ?? null;
+        const found = page.data.find(match);
+        if (found !== undefined) return found;
+      } else if (res !== null) {
+        // eslint-disable-next-line no-await-in-loop
+        if (!isRetryableRequestError(await apiErrorFromResponse(res))) return null;
       }
-    } catch {
-      // Still unreachable; try again.
+      // eslint-disable-next-line no-await-in-loop
+      await pauseUnlessAborted(DROPPED_CREATE_LOOKUP_INTERVAL_MS, lookup.signal);
     }
+    return null;
+  } catch {
+    // A body that isn't a session page won't become one on a retry.
+    return null;
+  } finally {
+    clearTimeout(windowTimer);
+    signal.removeEventListener("abort", endLookup);
   }
-  return null;
 }
 
 /**

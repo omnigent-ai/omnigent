@@ -18,6 +18,7 @@ import {
   markSessionsDeleting,
   fetchAllArchivedProjectNames,
   fetchProjectSessionIds,
+  DROPPED_CREATE_LOOKUP_WINDOW_MS,
   findDroppedCreateSession,
   renameConversation,
   useArchiveConversation,
@@ -3349,23 +3350,21 @@ describe("fetchProjectSessionIds", () => {
 
 describe("findDroppedCreateSession", () => {
   const isOurs = (row: { labels?: Record<string, string> }) => row.labels?.token === "ours";
+  const page = (...tokens: string[]) =>
+    mockResponse({ data: tokens.map((token) => ({ id: `conv_${token}`, labels: { token } })) });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   it("keeps asking while the server is unreachable, then returns the matching row", async () => {
-    vi.useFakeTimers();
-    onTestFinished(() => {
-      vi.useRealTimers();
-    });
     fetchMock
       .mockRejectedValueOnce(new TypeError("Failed to fetch"))
       .mockResolvedValueOnce(mockResponse({ detail: "Bad gateway" }, { ok: false, status: 502 }))
-      .mockResolvedValueOnce(
-        mockResponse({
-          data: [
-            { id: "conv_other", labels: { token: "theirs" } },
-            { id: "conv_ours", labels: { token: "ours" } },
-          ],
-        }),
-      );
+      .mockResolvedValueOnce(page("theirs", "ours"));
 
     const found = findDroppedCreateSession(isOurs, new AbortController().signal);
     await vi.advanceTimersByTimeAsync(4_000);
@@ -3380,25 +3379,53 @@ describe("findDroppedCreateSession", () => {
     });
   });
 
-  it("returns null once the server lists no match, or after its last attempt", async () => {
+  it("keeps asking while the server lists no match, then returns the session once listed", async () => {
+    fetchMock
+      .mockResolvedValueOnce(page("theirs"))
+      .mockResolvedValueOnce(page("theirs"))
+      .mockResolvedValueOnce(page("ours", "theirs"));
+
+    const found = findDroppedCreateSession(isOurs, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(4_000);
+
+    await expect(found).resolves.toMatchObject({ id: "conv_ours" });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("returns null when the lookup window ends without a match", async () => {
+    fetchMock.mockImplementation(async () => page("theirs"));
+
+    const found = findDroppedCreateSession(isOurs, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(DROPPED_CREATE_LOOKUP_WINDOW_MS);
+
+    await expect(found).resolves.toBe(null);
+    const calls = fetchMock.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetchMock).toHaveBeenCalledTimes(calls);
+  });
+
+  it("stops at an answer a retry cannot change", async () => {
     fetchMock.mockResolvedValueOnce(
-      mockResponse({ data: [{ id: "conv_other", labels: { token: "theirs" } }] }),
+      mockResponse({ detail: "Forbidden" }, { ok: false, status: 403 }),
     );
+
     await expect(findDroppedCreateSession(isOurs, new AbortController().signal)).resolves.toBe(
       null,
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 
-    vi.useFakeTimers();
-    onTestFinished(() => {
-      vi.useRealTimers();
-    });
-    fetchMock.mockReset();
-    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
-    const unreachable = findDroppedCreateSession(isOurs, new AbortController().signal);
-    await vi.advanceTimersByTimeAsync(60_000);
-    await expect(unreachable).resolves.toBe(null);
-    expect(fetchMock).toHaveBeenCalledTimes(6);
+  it("stops waiting as soon as the caller aborts", async () => {
+    fetchMock.mockImplementation(async () => page("theirs"));
+    const caller = new AbortController();
+
+    const found = findDroppedCreateSession(isOurs, caller.signal);
+    await vi.advanceTimersByTimeAsync(0);
+    caller.abort();
+
+    await expect(found).resolves.toBe(null);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

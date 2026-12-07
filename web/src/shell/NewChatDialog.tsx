@@ -6892,6 +6892,7 @@ function NewChatLandingContent({
           } catch (error) {
             // A sleep or network drop can lose the response of a create the
             // server still finishes, and with it a client-sent first prompt.
+            // The pushed row can still win while this looks.
             const dropped = sandboxSelected
               ? null
               : await findDroppedCreateSession(matchOwnCreate, abortPush.signal);
