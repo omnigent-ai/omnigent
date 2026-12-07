@@ -21,10 +21,12 @@ export function SpaceOpeningScreen() {
     (state) =>
       opening !== null && spaceCount(state.frameConnections, opening.spaceId) > opening.connections,
   );
+  // The space's frame never came up, or the session can't show it: the screen gives way.
   const failed = useSpaceRailRequest(
     (state) =>
       opening !== null &&
       (spaceCount(state.failedStarts, opening.spaceId) > opening.failures ||
+        spaceCount(state.frameTimeouts, opening.spaceId) > opening.timeouts ||
         state.fullScreenUnavailable?.spaceId === opening.spaceId),
   );
   const location = useLocation();

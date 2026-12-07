@@ -99,6 +99,8 @@ describe("a space's link", () => {
     // The session's page is a new entry, so it carries the decision on.
     act(() => navigate!("/c/conv_7"));
     expect(screen.getByLabelText("keep sidebar")).toHaveTextContent("true");
+    // A space opened from inside Omnigent shows no opening screen.
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
   });
 
   it("tells the session's page to close the sidebar for a link opened fresh", async () => {
@@ -113,6 +115,8 @@ describe("a space's link", () => {
     );
 
     expect(await screen.findByLabelText("keep sidebar")).toHaveTextContent("false");
+    // A link opened fresh shows the opening screen until the space is on screen beside the session.
+    expect(useSpaceRailRequest.getState().opening).toMatchObject({ spaceId: "board" });
   });
 
   it("shows the opening screen for a link opened fresh", async () => {

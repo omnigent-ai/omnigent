@@ -52,6 +52,8 @@ interface SpaceRailState {
    * after the move to the new session's page and before the session shows the space itself.
    */
   handoffCover: string | null;
+  /** How many times a frame of each space missed its connection deadline. */
+  frameTimeouts: Record<string, number>;
   /**
    * A space opened from a link in this tab, until its frame connects beside the session or the
    * open fails. Until then the page shows the opening screen, not the session it moves to.
@@ -64,9 +66,10 @@ export interface SpaceOpening {
   spaceId: string;
   /** The space's name, once it is known. */
   name: string | null;
-  /** The space's frame connections and failed starts when the open began. */
+  /** The space's frame connections, failed starts and frame timeouts when the open began. */
   connections: number;
   failures: number;
+  timeouts: number;
 }
 
 /** A message space code wrote for a new session, and the space it came from. */
@@ -89,6 +92,7 @@ export const useSpaceRailRequest = create<SpaceRailState>(() => ({
   createSessionReviewShownFor: null,
   frameConnections: {},
   failedStarts: {},
+  frameTimeouts: {},
   fullScreenUnavailable: null,
   handoffCover: null,
   opening: null,
@@ -219,6 +223,16 @@ export function noteSpaceFrameConnected(spaceId: string): void {
   }));
 }
 
+/** Notes that a frame of `spaceId` missed its connection deadline. */
+export function noteSpaceFrameTimedOut(spaceId: string): void {
+  useSpaceRailRequest.setState((state) => ({
+    frameTimeouts: {
+      ...state.frameTimeouts,
+      [spaceId]: spaceCount(state.frameTimeouts, spaceId) + 1,
+    },
+  }));
+}
+
 /** Notes that the session started beside `spaceId` couldn't show it. */
 export function noteSpaceStartFailed(spaceId: string): void {
   useSpaceRailRequest.setState((state) => ({
@@ -281,6 +295,7 @@ export function beginSpaceOpening(spaceId: string, name: string | null): void {
       name,
       connections: spaceCount(state.frameConnections, spaceId),
       failures: spaceCount(state.failedStarts, spaceId),
+      timeouts: spaceCount(state.frameTimeouts, spaceId),
     },
     // A "can't show it" mark left by an earlier visit would end this open at once.
     ...(state.fullScreenUnavailable?.spaceId === spaceId ? { fullScreenUnavailable: null } : {}),
@@ -311,6 +326,7 @@ export function resetSpaceRailRequests(): void {
     createSessionReviewShownFor: null,
     frameConnections: {},
     failedStarts: {},
+    frameTimeouts: {},
     fullScreenUnavailable: null,
     handoffCover: null,
     opening: null,

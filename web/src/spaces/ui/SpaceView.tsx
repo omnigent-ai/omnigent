@@ -259,6 +259,12 @@ export function SpaceView({
       {renderToolbar(<SpaceCommentsButton comments={comments} buttonRef={commentsButtonRef} />)}
     </div>
   );
+  // An unpublished space shows its building state, which mounts no frame, so a space opened from a
+  // link in this tab stops waiting for one (see `beginSpaceOpening`).
+  const unpublished = !space.published_revision;
+  useEffect(() => {
+    if (unpublished) endSpaceOpening(space.id);
+  }, [unpublished, space.id]);
   const reload = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: [...SPACES_KEY, "content", space.id] });
     onReloadSpace();

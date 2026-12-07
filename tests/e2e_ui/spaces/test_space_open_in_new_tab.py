@@ -1,10 +1,6 @@
-"""E2E: a space link opened in a new tab shows the opening screen, not the session first.
+"""E2E: a fresh space link covers its destination session until the space is on screen.
 
-The link's page starts the open, and the session it moves to (or New session, for a space with
-no session yet) stays hidden until the space's frame is on screen beside it. This samples the
-page on every animation frame while it opens and checks that, until the space's frame appears,
-no composer is in the DOM before the opening screen does and the topmost element at the centre of
-the page is the opening screen. A space's page is static, so no LLM or host runs.
+Covers the existing-session and New-session destinations, without a model or host.
 """
 
 from __future__ import annotations
@@ -17,24 +13,29 @@ from playwright.sync_api import Page, expect
 from tests.e2e_ui.spaces.space_setup import STORY, published_space, space_with_session, story
 
 _UI_MS = 20_000
-# Records the page on every animation frame: whether the opening screen shows, whether a composer
-# is in the DOM, whether a space frame is, and what is on top at the centre of the page.
+_OPENING = '[data-testid="space-opening-screen"]'
+# Records the page on every animation frame: whether the opening screen shows, whether a space
+# frame is in the DOM, whether the centre of the page is the opening screen, and whether the
+# session's composer is what the viewer would see at its own centre.
 _RECORDER = r"""
 (() => {
   const OPENING = '[data-testid="space-opening-screen"]';
   window.__frames = [];
   const sample = () => {
-    const opening = document.querySelector(OPENING);
     const composer = document.querySelector('textarea');
-    const frame = document.querySelector('iframe[title^="Space:"]') !== null;
-    const top = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
+    const at = (x, y) => document.elementFromPoint(x, y);
+    const centre = at(window.innerWidth / 2, window.innerHeight / 2);
+    let composerExposed = false;
+    if (composer) {
+      const r = composer.getBoundingClientRect();
+      const top = at(r.x + r.width / 2, r.y + r.height / 2);
+      composerExposed = top !== null && (top === composer || composer.contains(top));
+    }
     window.__frames.push({
-      onSessionRoute: !location.pathname.startsWith('/space/'),
-      opening: opening !== null,
-      composer: composer !== null,
-      frame,
-      centreInOpening: top !== null && top.closest(OPENING) !== null,
-      centreTag: top ? top.tagName.toLowerCase() : null,
+      opening: document.querySelector(OPENING) !== null,
+      frame: document.querySelector('iframe[title^="Space:"]') !== null,
+      centreInOpening: centre !== null && centre.closest(OPENING) !== null,
+      composerExposed,
     });
     requestAnimationFrame(sample);
   };
@@ -63,16 +64,16 @@ def test_space_link_in_new_tab_shows_opening_screen_until_space_is_shown(
     expect(story(page)).to_be_visible()
 
     frames = page.evaluate("window.__frames")
+    first_opening = next((i for i, f in enumerate(frames) if f["opening"]), None)
     first_frame = next((i for i, f in enumerate(frames) if f["frame"]), None)
+    assert first_opening is not None, "the opening screen never showed"
     assert first_frame is not None, "the space's frame never appeared"
-    before_frame = frames[:first_frame]
-    # The session page (its chat, or New session's composer) is not on the screen before the
-    # space appears: the centre of the page is the opening screen whenever the session route shows.
-    exposed = [f for f in before_frame if f["onSessionRoute"] and not f["centreInOpening"]]
-    assert not exposed, f"session page showed before the space: {json.dumps(exposed[:3])}"
-    first_opening = next((i for i, f in enumerate(before_frame) if f["opening"]), None)
-    assert first_opening is not None, "the opening screen never showed before the space"
-    first_composer = next((i for i, f in enumerate(before_frame) if f["composer"]), None)
-    assert first_composer is None or first_composer > first_opening, (
-        "the composer mounted before the opening screen"
+    # The session's composer is never what the viewer sees, from the first sample to the last.
+    exposed = [i for i, f in enumerate(frames) if f["composerExposed"]]
+    assert not exposed, (
+        f"session composer showed at samples {exposed[:3]}: {json.dumps(frames[exposed[0]])}"
     )
+    # While the opening screen shows, it is on top of the page.
+    uncovered = [i for i, f in enumerate(frames) if f["opening"] and not f["centreInOpening"]]
+    assert not uncovered, f"page showed beneath the opening screen at samples {uncovered[:3]}"
+    assert first_opening <= first_frame, "the space's frame came before the opening screen"

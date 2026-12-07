@@ -595,7 +595,7 @@ describe("a space beside a session", () => {
     expect(useSpaceRailRequest.getState().opening).toBeNull();
   });
 
-  it("releases an opening screen for a page that needs a newer SDK, so its notice shows", async () => {
+  it("explains a page written for a newer SDK, and releases an opening screen so it shows", async () => {
     beginSpaceOpening("board", "Launch board");
     vi.mocked(getSpaceContent).mockResolvedValue({
       revision_id: "rev-1",
@@ -607,21 +607,8 @@ describe("a space beside a session", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "This space needs a newer version of Omnigent",
     );
-    expect(useSpaceRailRequest.getState().opening).toBeNull();
-  });
-
-  it("explains a page written for a newer SDK", async () => {
-    vi.mocked(getSpaceContent).mockResolvedValue({
-      revision_id: "rev-1",
-      html: "",
-      sdk_version: SPACE_SDK_VERSION + 1,
-      capabilities: [],
-    });
-    renderView();
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "This space needs a newer version of Omnigent",
-    );
     expect(screen.queryByTestId("space-frame")).toBeNull();
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
   });
 });
 
@@ -634,12 +621,17 @@ describe("a space with nothing published", () => {
     ["unknown", /may still be working on it; not all of its sessions could be checked/],
     ["interrupted", "Your space session stopped"],
     ["idle", "Tell this session what it should build."],
-  ])("shows a %s space session's state", async (status, text) => {
-    vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: "conv_1", status });
-    vi.mocked(getSpace).mockResolvedValue(draft);
-    renderView(draft);
-    expect(await screen.findByText(text)).toBeInTheDocument();
-  });
+  ])(
+    "shows a %s space session's state, and releases an opening screen so it shows",
+    async (status, text) => {
+      beginSpaceOpening("draft", "Draft");
+      vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: "conv_1", status });
+      vi.mocked(getSpace).mockResolvedValue(draft);
+      renderView(draft);
+      expect(await screen.findByText(text)).toBeInTheDocument();
+      expect(useSpaceRailRequest.getState().opening).toBeNull();
+    },
+  );
 
   it("tells viewers who can't edit that the owner hasn't published it", async () => {
     vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: null, status: "none" });

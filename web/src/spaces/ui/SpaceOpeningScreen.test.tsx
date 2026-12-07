@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   beginSpaceOpening,
   noteSpaceFrameConnected,
+  noteSpaceFrameTimedOut,
   noteSpaceFullScreenUnavailable,
   noteSpaceStartFailed,
   resetSpaceRailRequests,
@@ -68,6 +69,13 @@ describe("the opening screen", () => {
     beginSpaceOpening("board", "Launch board");
     renderAt("/?space=board");
     act(() => noteSpaceStartFailed("board"));
+    expect(screen.queryByTestId("space-opening-screen")).toBeNull();
+  });
+
+  it("gives way when the space's frame misses its connection deadline", () => {
+    beginSpaceOpening("board", "Launch board");
+    renderAt(SESSION_PATH);
+    act(() => noteSpaceFrameTimedOut("board"));
     expect(screen.queryByTestId("space-opening-screen")).toBeNull();
   });
 

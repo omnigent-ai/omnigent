@@ -65,7 +65,7 @@ describe("per-space counts", () => {
 });
 
 describe("a space opened from a link in this tab", () => {
-  it("counts its frame connections and failed starts from the moment it begins", () => {
+  it("counts its frame connections, failed starts and frame timeouts from the moment it begins", () => {
     noteSpaceFrameConnected("space-a");
     beginSpaceOpening("space-a", "Board");
     expect(useSpaceRailRequest.getState().opening).toEqual({
@@ -73,6 +73,7 @@ describe("a space opened from a link in this tab", () => {
       name: "Board",
       connections: 1,
       failures: 0,
+      timeouts: 0,
     });
   });
 

@@ -1677,8 +1677,23 @@ describe("frame error reports and open timing", () => {
 
     expect(frame()).toBeInTheDocument();
     expect(reported()).toHaveBeenCalledExactlyOnceWith("app-1", { category: "connect_timeout" });
-    // The frame never came up, so a space opened from a link in this tab stops waiting on it.
-    expect(spaceCount(useSpaceRailRequest.getState().failedStarts, "app-1")).toBe(1);
+    // The frame never came up, so a space opened from a link in this tab stops waiting on it. A
+    // failed start would end a handoff too, and a late hello still completes one.
+    expect(spaceCount(useSpaceRailRequest.getState().frameTimeouts, "app-1")).toBe(1);
+    expect(spaceCount(useSpaceRailRequest.getState().failedStarts, "app-1")).toBe(0);
+  });
+
+  it("does not report a connect timeout once the frame has said hello", () => {
+    vi.useFakeTimers();
+    const { frame, frameWindow } = renderWithCapabilities();
+    greet(frameWindow(), { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame()) });
+
+    act(() => {
+      vi.advanceTimersByTime(SPACE_LIMITS.connectTimeoutMs);
+    });
+
+    expect(reported()).not.toHaveBeenCalled();
+    expect(spaceCount(useSpaceRailRequest.getState().frameTimeouts, "app-1")).toBe(0);
   });
 
   it("reports a declined sessions read, and not an allowed one", async () => {
