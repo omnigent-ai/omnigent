@@ -86,6 +86,7 @@ from omnigent.harness_plugins import (
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.process_logging import redact_log_text
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
 from omnigent.runtime import (
@@ -907,6 +908,24 @@ _NO_RESPONSE_RETURNED = "No response returned."
 # Nginx's nonstandard "client closed request" status: the request was torn
 # down before a response could be sent.
 _HTTP_CLIENT_CLOSED_REQUEST = 499
+
+# How much of a failure's reason a debug row repeats.
+_ERROR_DETAIL_MAX_LEN = 300
+
+
+def _bounded_error_detail(detail: str) -> str:
+    """*detail* on one line, cut to :data:`_ERROR_DETAIL_MAX_LEN` characters.
+
+    Redacts first: a secret truncated mid-token would leave a fragment the
+    sink's redaction pattern no longer matches.
+
+    :param detail: A failure reason, e.g. the ``OmnigentError`` message behind a
+        ``400 invalid_input`` session create.
+    """
+    flat = " ".join(redact_log_text(detail).split())
+    if len(flat) <= _ERROR_DETAIL_MAX_LEN:
+        return flat
+    return flat[: _ERROR_DETAIL_MAX_LEN - 1] + "…"
 
 
 def _session_id_from_request(request: Request) -> str | None:
@@ -3641,6 +3660,10 @@ def create_app(
 
         failed = False
         status_code: int | None = None
+        # The exception that failed the request, when one escaped the route: the
+        # reason a failed creation row below carries when no handler classified
+        # it into the audit bag.
+        failure: BaseException | None = None
         started_at = server_metrics.request_started()
         try:
             response = await call_next(request)
@@ -3650,6 +3673,7 @@ def create_app(
         except RuntimeError as exc:
             if str(exc) != _NO_RESPONSE_RETURNED:
                 failed = True
+                failure = exc
                 raise
             # The downstream app was cancelled mid-flight (client disconnect /
             # request teardown) before sending anything: BaseHTTPMiddleware
@@ -3668,8 +3692,9 @@ def create_app(
                 status_code=_HTTP_CLIENT_CLOSED_REQUEST,
                 headers={"X-Request-Id": request_id},
             )
-        except Exception:
+        except Exception as exc:
             failed = True
+            failure = exc
             raise
         finally:
             request_failed = failed or (status_code is not None and status_code >= 500)
@@ -3712,6 +3737,21 @@ def create_app(
                         error_code=(
                             _bag.get("code")
                             or (f"http_{status_code}" if status_code else "request_interrupted")
+                        )
+                        if creation_failed
+                        else None,
+                        # Why the creation failed, e.g. the message behind a 400
+                        # invalid_input or an unhandled 500, so the row says what
+                        # was rejected. One line, at most _ERROR_DETAIL_MAX_LEN
+                        # characters, redacted before the cut; the sink's own
+                        # redaction still applies like any attribute.
+                        error=(
+                            _bag.get("error")
+                            or (
+                                _bounded_error_detail(str(failure))
+                                if failure is not None and str(failure)
+                                else None
+                            )
                         )
                         if creation_failed
                         else None,
@@ -3788,6 +3828,9 @@ def create_app(
             error_category=exc.category.value,
             error_impact=exc.impact.value,
             error_phase=exc.phase.value,
+            # The reason, so a failed create's debug row says what was invalid
+            # (one line, at most _ERROR_DETAIL_MAX_LEN characters).
+            error=_bounded_error_detail(exc.message),
         )
         if exc.code == ErrorCode.RUNNER_UNAVAILABLE:
             # A session state, not a fault: the user's machine is asleep or

@@ -119,6 +119,74 @@ async def test_creation_request_correlation_and_classification(
     assert ends[0]["attributes"]["creation_kind"] == expected_kind
 
 
+def test_error_detail_is_one_bounded_line() -> None:
+    from omnigent.server.app import _bounded_error_detail
+
+    assert _bounded_error_detail("a\n  b") == "a b"
+    bounded = _bounded_error_detail("x" * 2000)
+    assert len(bounded) == 300 and bounded.endswith("…")
+
+
+def test_error_detail_redacts_before_truncation() -> None:
+    from omnigent.server.app import _bounded_error_detail
+
+    # The secret starts inside the final 300 characters: a truncate-first
+    # implementation would cut the token mid-way and leave a raw dapi fragment
+    # the sink's redaction pattern can no longer match.
+    filler = "a" * 285
+    token = "dapi0123456789abcdefghij"
+    detail = _bounded_error_detail(f"{filler} {token}")
+    assert detail == f"{filler} [REDACTED]"
+    assert len(detail) <= 300
+    assert "dapi" not in detail
+
+
+@pytest.mark.asyncio
+async def test_failed_creation_row_names_the_rejection(client: httpx.AsyncClient) -> None:
+    """A coded create rejection carries its reason on the ``error`` attribute.
+
+    The 7-day ``session_creation_failed`` sample held only stage/status_code/
+    error_code, so a 400 ``invalid_input`` retry storm was unreadable — the row
+    now repeats the message the client was shown.
+    """
+    agent = await create_test_agent(client, name="creation-reason")
+    with capture_debug_rows("server") as rows:
+        response = await client.post(
+            "/v1/sessions", json={"agent_id": agent["id"], "host_type": "managed"}
+        )
+    assert response.status_code >= 400
+    failed = next(row for row in rows if row["event_name"] == "session_creation_failed")
+    assert failed["attributes"]["error_code"] == "invalid_input"
+    assert failed["attributes"]["error"] == " ".join(response.json()["error"]["message"].split())
+
+
+@pytest.mark.asyncio
+async def test_failed_creation_row_names_an_unhandled_failure(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unhandled create failure names the exception on the row too.
+
+    The catch-all handler runs outside the request middleware, so the
+    middleware itself carries the escaping exception onto the row.
+    """
+    from omnigent.server.routes.sessions import routes_core
+
+    agent = await create_test_agent(client, name="creation-crash")
+
+    def _boom(agent_id: str | None) -> None:
+        raise RuntimeError("the create backing store is on fire")
+
+    monkeypatch.setattr(routes_core, "reject_proactive_agent_id", _boom)
+    with capture_debug_rows("server") as rows, pytest.raises(RuntimeError, match="on fire"):
+        # ServerErrorMiddleware answers 500, then re-raises for the server to
+        # log — which ASGITransport surfaces here.
+        response = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+        assert response.status_code == 500
+    failed = next(row for row in rows if row["event_name"] == "session_creation_failed")
+    assert failed["attributes"]["error_code"] == "request_interrupted"
+    assert failed["attributes"]["error"] == "the create backing store is on fire"
+
+
 @pytest.mark.asyncio
 async def test_session_created_logs_parent_session_id_for_child(
     client: httpx.AsyncClient,
