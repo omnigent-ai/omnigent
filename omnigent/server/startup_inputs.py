@@ -94,7 +94,7 @@ def catch_up_message(*, since: int, count: int, now: float, on_board: bool) -> s
     return (
         f"Catch-up: this session couldn't receive messages for about {minutes} minute"
         f"{'' if minutes == 1 else 's'} (since {started}), so about {count} automatic update"
-        f"{'' if count == 1 else 's'} (ticket digests, ticket updates or scheduled prompts) "
+        f"{'' if count == 1 else 's'} (ticket digests, ticket updates or similar notices) "
         "expired instead of being delivered. Messages people typed and messages from "
         "other sessions were kept. "
         + (
@@ -138,9 +138,9 @@ def automatic_kind(item: ConversationItem, session_id: str | None = None) -> str
         if isinstance(item.data, (MessageData, SlashCommandData))
         else None
     )
-    if options is None:
+    if options is None or options.scheduled_run is not None:
         return None
-    return options.automatic or ("scheduled_prompt" if options.scheduled_run is not None else None)
+    return options.automatic
 
 
 def initial_input_id(session_id: str) -> str:

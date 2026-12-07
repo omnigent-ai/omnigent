@@ -210,7 +210,8 @@ async def test_expired_automatic_windows_keep_authored_inputs_and_queue_one_catc
     first = await save("Ticket activity", "ticket_update")
     clock[0] += 60
     with scheduled_run_scope(scheduled_run_context):
-        await save("Scheduled activity")
+        authored.append(await save("Scheduled activity"))
+    await save("More ticket activity", "ticket_update")
     clock[0] += 60
     await save("Digest activity", "digest")
     clock[0] += 86400
@@ -248,7 +249,7 @@ async def test_expired_automatic_windows_keep_authored_inputs_and_queue_one_catc
         assert {item.id for item in authored} < {item.id for item in pending}
 
         clock[0] += 60
-        second = await save("A later scheduled prompt", "scheduled_prompt")
+        second = await save("A later ticket update", "ticket_update")
         clock[0] += 86400
         await service._expire_stale(session.id)
         await service._catch_up(app, session.id)
@@ -285,7 +286,9 @@ async def test_expired_automatic_windows_keep_authored_inputs_and_queue_one_catc
         await service.shutdown()
 
 
-@pytest.mark.parametrize("fault", ["invalid_ledger", "full_queue", "refused_note"])
+@pytest.mark.parametrize(
+    "fault", ["invalid_ledger", "full_queue", "refused_note", "refused_scheduled_prompt"]
+)
 async def test_catch_up_failures_leave_authored_inputs_deliverable(
     auth_app: FastAPI, db_uri: str, fault: str
 ) -> None:
@@ -295,8 +298,11 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
 
     from omnigent.db.db_models import SqlConversationLabel
     from omnigent.db.utils import get_or_create_engine
+    from omnigent.server import session_live_state
+    from omnigent.server.scheduled.telemetry import run_log_context
     from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
     from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
     service = auth_app.state.startup_inputs
     store = service.conversations
@@ -331,7 +337,31 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
         note = await save("Catch up on missed updates", "catch_up")
         await service._deliver(auth_app, session.id, note)
         assert store.get_item(session.id, note.id).status == "failed"
-    human = await save("A person's instruction")
+    scheduled = None
+    run = None
+    if fault == "refused_scheduled_prompt":
+        # A real run catches silent prompt expiry that can later report false success.
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "automations"})
+        scheduled = SqlAlchemyScheduledTaskStore(db_uri)
+        task = scheduled.create(
+            uuid4().hex,
+            "Hourly check",
+            "Check the workspace",
+            "FREQ=HOURLY",
+            None,
+            uuid4().hex,
+            "UTC",
+            host_id=host_id,
+            workspace="/tmp/workspace",
+        )
+        run = scheduled.create_run(
+            uuid4().hex, task.id, "running", 1000, conversation_id=session.id
+        )
+        session_live_state.configure(store, scheduled)
+        with scheduled_run_scope(run_log_context(task, run)):
+            human = await save(task.prompt)
+    else:
+        human = await save("A person's instruction")
     if fault == "invalid_ledger":
         with get_or_create_engine(db_uri).begin() as connection:
             connection.execute(
@@ -343,7 +373,7 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
                     updated_at=human.created_at,
                 )
             )
-    else:
+    elif fault != "refused_scheduled_prompt":
         store.record_automatic_expiry(session.id, trigger=uuid4().hex, since=human.created_at)
         if fault == "full_queue":
             store.append(
@@ -369,8 +399,16 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
         await asyncio.gather(*service._deliveries.values())
         assert store.get_item(session.id, human.id).status == "failed"
         assert any(item.type == "error" for item in store.list_items(session.id).data)
+        if scheduled is not None and run is not None:
+            assert store.get_item(session.id, human.id).response_id == PENDING_INPUT_RESPONSE_ID
+            await poll_until_async(lambda: scheduled.get_run(run.id).status == "failed")
+            await service._housekeeping(auth_app, session.id)
+            assert store.get_automatic_expiry(session.id) is None
+            assert [item.id for item in store.list_pending_inputs(session.id)] == [human.id]
     finally:
         await service.shutdown()
+        if scheduled is not None:
+            session_live_state.configure(store, auth_app.state.scheduled_task_store)
 
 
 async def test_workflow_plan_is_available_while_managed_first_input_waits_for_host(
