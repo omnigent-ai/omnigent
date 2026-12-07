@@ -53,6 +53,10 @@ BRIDGE_DIR_ENV_VAR = "HARNESS_HERMES_NATIVE_BRIDGE_DIR"
 _BRIDGE_ROOT = Path(tempfile.gettempdir()) / f"omnigent-{stable_user_id()}" / "hermes-native"
 _TMUX_FILE = "tmux.json"
 _TMUX_READY_TIMEOUT_S = 30.0
+# A fresh per-session HERMES_HOME cold-starts Hermes (runtime preparation and
+# home maintenance), which can take over 30 s before state.db exists. Only the
+# delivery readiness gates use this; interrupt and kill keep the short timeout.
+_FIRST_INPUT_READY_TIMEOUT_S = 90.0
 _TMUX_SEND_TIMEOUT_S = 10.0
 _POLL_INTERVAL_S = 0.2
 _PASTE_SETTLE_S = 0.3
@@ -409,6 +413,11 @@ def write_policy_hook_config(
                 "--bridge-dir",
                 str(bridge_dir),
             ],
+            # Hermes points TMPDIR of its child processes at a scratch dir inside the
+            # session home, but the bridge validates bridge_dir against roots derived
+            # from $TMPDIR. Pin the runner's temp dir so serve-mcp accepts bridge_dir
+            # (the claude-native MCP config does the same).
+            "env": {"TMPDIR": tempfile.gettempdir()},
         },
     }
 
@@ -928,7 +937,7 @@ def inject_user_message(
     bridge_dir: Path,
     *,
     content: str,
-    timeout_s: float = _TMUX_READY_TIMEOUT_S,
+    timeout_s: float = _FIRST_INPUT_READY_TIMEOUT_S,
 ) -> None:
     """Deliver a web-UI user message into the Hermes TUI via a tmux bracketed paste.
 
