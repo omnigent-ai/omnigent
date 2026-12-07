@@ -6164,6 +6164,9 @@ async def _auto_create_codex_terminal(
         # Persist trust for every merged hook so the review finds nothing to
         # review. See trust_all_codex_hooks.
         trust_all_hooks=True,
+        minimal_config=(
+            _launch_spec is not None and _launch_spec.executor.config.get("minimal_config") is True
+        ),
         # The host-global background janitor reconciles crash-leftover
         # app-servers. A targeted same-session reap remains synchronous only
         # for the resume path where an old writer can block correctness.

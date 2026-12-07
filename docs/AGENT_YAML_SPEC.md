@@ -165,6 +165,36 @@ turned off. Locked profiles still require `web_search: false` and
 Upgrade runners before relying on these restrictions on ordinary routes. Older
 runners ignore the spec's tool switches on those routes.
 
+### Codex user configuration
+
+Codex sessions start from a private Codex home populated from the host user's
+`~/.codex` (or `$CODEX_HOME`), so they load that user's MCP servers, plugins,
+hooks, `AGENTS.md`, rules and other `config.toml` settings. To run an agent with
+only its own spec, set `minimal_config: true` in `executor.config`:
+
+```yaml
+spec_version: 1
+name: codex-worker
+executor:
+  type: omnigent
+  config:
+    harness: codex-native        # or codex
+    minimal_config: true
+skills: none
+```
+
+The private home then keeps only the Codex login and the provider-routing
+settings (`model_provider`, `model_providers` and `profiles`). MCP servers from
+an explicitly selected Codex profile still load. Omnigent's own tools, the
+spec's MCP servers and Omnigent's policy hook are unaffected. Pair the option
+with `skills: none` to hide host skills as well.
+
+The value must be a YAML boolean; omitting it or setting it to `null` keeps the
+default. `minimal_config: false` does not undo a runner operator's
+`HARNESS_CODEX_MINIMAL_CONFIG=true`. Set the option before the session first
+starts: a resumed session keeps the instructions and settings its private home
+already contains. Older runners ignore this option.
+
 ### Pi context files
 
 With `harness: pi` or `pi-native`, Pi automatically appends context files such

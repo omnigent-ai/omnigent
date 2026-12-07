@@ -1723,8 +1723,8 @@ def _bind_codex_gateway_credential(env: dict[str, str], spec: AgentSpec) -> None
 def _apply_codex_tool_switches(env: dict[str, str], spec: AgentSpec) -> None:
     """Apply the spec's Codex tool switches on every route.
 
-    The switches only restrict: ``web_search: true`` or
-    ``disable_native_tools: false`` never re-enables tools the operator disabled.
+    The switches only restrict: ``web_search: true``, ``disable_native_tools: false``
+    or ``minimal_config: false`` never re-enables what the operator disabled.
     """
     config = spec.executor.config
     for key in ("web_search", "disable_native_tools"):
@@ -1740,6 +1740,8 @@ def _apply_codex_tool_switches(env: dict[str, str], spec: AgentSpec) -> None:
         env["HARNESS_CODEX_ENABLE_WEB_SEARCH"] = "false"
     if config.get("disable_native_tools") is True:
         env["HARNESS_CODEX_DISABLE_NATIVE_TOOLS"] = "true"
+    if config.get("minimal_config") is True:
+        env["HARNESS_CODEX_MINIMAL_CONFIG"] = "true"
 
 
 def _build_codex_spawn_env(

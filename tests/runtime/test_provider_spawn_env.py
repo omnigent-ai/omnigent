@@ -625,13 +625,17 @@ def test_codex_permissive_switches_keep_operator_restrictions(
 ) -> None:
     monkeypatch.setenv("HARNESS_CODEX_ENABLE_WEB_SEARCH", "false")
     monkeypatch.setenv("HARNESS_CODEX_DISABLE_NATIVE_TOOLS", "true")
+    monkeypatch.setenv("HARNESS_CODEX_MINIMAL_CONFIG", "true")
     spec = _make_spec(harness="codex")
-    spec.executor.config.update({"web_search": True, "disable_native_tools": False})
+    spec.executor.config.update(
+        {"web_search": True, "disable_native_tools": False, "minimal_config": False}
+    )
 
     env = _build_harness_spawn_env(_build_codex_spawn_env(spec))
 
     assert env["HARNESS_CODEX_ENABLE_WEB_SEARCH"] == "false"
     assert env["HARNESS_CODEX_DISABLE_NATIVE_TOOLS"] == "true"
+    assert env["HARNESS_CODEX_MINIMAL_CONFIG"] == "true"
 
 
 def _parse_bundle(directory: Path, config_yaml: str) -> AgentSpec:
@@ -644,17 +648,19 @@ def _parse_bundle(directory: Path, config_yaml: str) -> AgentSpec:
     "provider_config", [{}, _openai_default_config()], ids=["codex-login", "key-provider"]
 )
 @pytest.mark.parametrize(
-    ("web_search_yaml", "disable_native_tools_yaml", "tool_env"),
+    ("web_search_yaml", "disable_native_tools_yaml", "minimal_config_yaml", "tool_env"),
     [
         (
             "false",
             "true",
+            "true",
             {
                 "HARNESS_CODEX_ENABLE_WEB_SEARCH": "false",
                 "HARNESS_CODEX_DISABLE_NATIVE_TOOLS": "true",
+                "HARNESS_CODEX_MINIMAL_CONFIG": "true",
             },
         ),
-        ("null", "null", {}),
+        ("null", "null", "null", {}),
     ],
     ids=["restrictive", "null"],
 )
@@ -664,6 +670,7 @@ def test_codex_spec_tool_switches_reach_ordinary_spawn_env(
     provider_config: dict[str, object],
     web_search_yaml: str,
     disable_native_tools_yaml: str,
+    minimal_config_yaml: str,
     tool_env: dict[str, str],
 ) -> None:
     _write_config(config_home, provider_config)
@@ -678,6 +685,7 @@ executor:
     harness: codex
     disable_native_tools: {disable_native_tools_yaml}
     web_search: {web_search_yaml}
+    minimal_config: {minimal_config_yaml}
 """,
     )
 
@@ -686,7 +694,12 @@ executor:
     assert {
         key: value
         for key, value in env.items()
-        if key in ("HARNESS_CODEX_ENABLE_WEB_SEARCH", "HARNESS_CODEX_DISABLE_NATIVE_TOOLS")
+        if key
+        in (
+            "HARNESS_CODEX_ENABLE_WEB_SEARCH",
+            "HARNESS_CODEX_DISABLE_NATIVE_TOOLS",
+            "HARNESS_CODEX_MINIMAL_CONFIG",
+        )
     } == tool_env
 
 

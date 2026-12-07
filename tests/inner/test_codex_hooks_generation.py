@@ -300,6 +300,33 @@ def test_app_server_argv_carries_no_hook_trust_flag(
     assert "--session-id conv_abc" in payload["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
 
 
+def test_minimal_config_routing_session_omits_user_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    monkeypatch.setenv("HARNESS_CODEX_MINIMAL_CONFIG", "true")
+
+    _argv, hooks = _start_app_server(
+        tmp_path,
+        monkeypatch,
+        env={
+            CODEX_ROUTER_DIR_ENV_VAR: str(bridge),
+            CODEX_ROUTER_SESSION_ID_ENV_VAR: "conv_abc",
+        },
+    )
+
+    assert hooks.payload is not None
+    commands = {
+        hook["command"]
+        for entries in hooks.payload["hooks"].values()
+        for entry in entries
+        for hook in entry["hooks"]
+    }
+    assert commands
+    assert not commands & {"user-pre", "user-stop"}
+
+
 def test_app_server_keeps_symlinked_hooks_when_routing_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import stat
 import traceback
 from pathlib import Path
@@ -328,6 +329,7 @@ async def test_cold_start_rejects_shared_home_before_modifying_it(
     spawn.assert_not_called()
 
 
+@pytest.mark.parametrize("requested_by", ["runner-env", "agent-spec"])
 @pytest.mark.parametrize(
     ("profile", "version"),
     [
@@ -341,6 +343,7 @@ async def test_cold_start_minimal_config_preserves_explicit_profile_mcps(
     monkeypatch: pytest.MonkeyPatch,
     profile: str | None,
     version: tuple[int, int, int],
+    requested_by: str,
 ) -> None:
     source = tmp_path / "source"
     source.mkdir()
@@ -350,13 +353,21 @@ async def test_cold_start_minimal_config_preserves_explicit_profile_mcps(
     source_config.write_text(base + legacy_profile)
     profile_config = source / "work.config.toml"
     profile_config.write_text('[mcp_servers.explicit]\ncommand = "old"\n')
+    (source / "AGENTS.md").write_text("Personal instructions.\n")
+    (source / "rules").mkdir()
+    user_hook = {"hooks": [{"type": "command", "command": "user-pre"}]}
+    (source / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [user_hook]}}))
     monkeypatch.setenv("CODEX_HOME", str(source))
-    monkeypatch.setenv("HARNESS_CODEX_MINIMAL_CONFIG", "true")
+    if requested_by == "runner-env":
+        monkeypatch.setenv("HARNESS_CODEX_MINIMAL_CONFIG", "true")
+    else:
+        monkeypatch.delenv("HARNESS_CODEX_MINIMAL_CONFIG", raising=False)
     monkeypatch.setattr(app_server, "_codex_cli_version", AsyncMock(return_value=version))
     _disable_codex_startup_rpc(monkeypatch)
     private = tmp_path / "private"
     server = _test_app_server(tmp_path, private, tmp_path / "bridge", tmp_path)
     server.config_profile = profile
+    server.minimal_config = requested_by == "agent-spec"
 
     await server.start()
     await server.close()
@@ -364,6 +375,11 @@ async def test_cold_start_minimal_config_preserves_explicit_profile_mcps(
     expected = {"explicit", "omnigent"} if profile else {"omnigent"}
     config_path = private / "config.toml"
     assert set(tomllib.loads(config_path.read_text())["mcp_servers"]) == expected
+    assert not (private / "AGENTS.md").exists()
+    assert not (private / "rules").exists()
+    hooks = json.loads((private / "hooks.json").read_text())["hooks"]
+    assert hooks["PreToolUse"]
+    assert user_hook not in hooks["PreToolUse"]
 
     if profile and version < (0, 134, 0):
         source_config.write_text(base + legacy_profile.replace('"old"', '"new"'))

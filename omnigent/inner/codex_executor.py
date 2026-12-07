@@ -3317,7 +3317,11 @@ class _CodexAppServerSession:
                 self._codex_home_dir,
                 router_bridge_dir,
                 session_id=codex_router_session_id(self._env),
-                user_hooks_source=config_source / _CODEX_HOOKS_FILENAME,
+                user_hooks_source=(
+                    None
+                    if codex_minimal_config_requested()
+                    else config_source / _CODEX_HOOKS_FILENAME
+                ),
             )
         # Override CODEX_HOME so Codex stores its data (including conversation
         # history) in a private temp directory rather than the user's ~/.codex/.
