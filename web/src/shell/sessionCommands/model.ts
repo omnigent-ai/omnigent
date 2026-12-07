@@ -83,6 +83,7 @@ const OPENS_DIALOG: ReadonlySet<SessionCommandId> = new Set<SessionCommandId>([
   "move-to-project",
   "move-to-nest",
   "stop",
+  "restart",
   "archive",
   "delete",
   "leave",
@@ -90,6 +91,7 @@ const OPENS_DIALOG: ReadonlySet<SessionCommandId> = new Set<SessionCommandId>([
 
 const DESTRUCTIVE: ReadonlySet<SessionCommandId> = new Set<SessionCommandId>([
   "stop",
+  "restart",
   "delete",
   "leave",
 ]);
@@ -99,6 +101,7 @@ export const OWNER_ONLY_REASONS = {
   share: "Only the session owner can share this session",
   rename: "Only the session owner can rename this session",
   stop: "Only the session owner can stop this session",
+  restart: "Only the session owner can restart this session",
   archive: "Only the session owner can archive this session",
   unarchive: "Only the session owner can unarchive this session",
 } as const;
@@ -125,6 +128,7 @@ const KEYWORDS: Record<SessionCommandId, readonly string[]> = {
   "move-to-project": ["project", "folder", "file", "move"],
   "move-to-nest": ["nest", "family", "group", "unnest", "remove from nest"],
   stop: ["terminate", "kill", "runner", "halt"],
+  restart: ["relaunch", "reboot", "reload", "mcp"],
   archive: ["hide", "done"],
   unarchive: ["restore", "unhide"],
   delete: ["remove", "trash"],
@@ -204,6 +208,7 @@ const LABELS: Record<SessionCommandId, string> = {
   "move-to-project": "Add to project",
   "move-to-nest": "Move to nest",
   stop: "Stop session",
+  restart: "Restart session",
   archive: "Archive",
   unarchive: "Unarchive",
   delete: "Delete",
@@ -253,6 +258,10 @@ function availabilityOf(id: SessionCommandId, facts: SessionCommandFacts): Comma
       return when(owner && facts.nestable, AVAILABLE);
     case "stop":
       return when(facts.stoppable, ownerOnly(facts, OWNER_ONLY_REASONS.stop));
+    // As the row menu shows it: a restart stops first, so it applies exactly
+    // where Stop does.
+    case "restart":
+      return when(facts.stoppable, ownerOnly(facts, OWNER_ONLY_REASONS.restart));
     case "archive":
       return when(!facts.archived, ownerOnly(facts, OWNER_ONLY_REASONS.archive));
     case "unarchive":
@@ -354,6 +363,7 @@ export const SESSION_COMMAND_PICKS: Partial<Record<SessionCommandId, SessionComm
     "Move to nest",
   ),
   stop: pick("Stop a Session…", "Stop which session?", "Stop"),
+  restart: pick("Restart a Session…", "Restart which session?", "Restart"),
   archive: pick("Archive a Session…", "Archive which session?", "Archive"),
   unarchive: pick("Unarchive a Session…", "Unarchive which session?", "Unarchive", {
     includesArchived: true,
