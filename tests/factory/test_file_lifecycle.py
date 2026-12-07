@@ -334,3 +334,28 @@ def test_finish_delete_only_removes_queued_files(lifecycle: Any, state: str) -> 
         assert files.get(pending.id) is None and not blobs.exists(pending.id)
     else:
         assert files.get(pending.id) == before and blobs.get(pending.id) == b"before"
+
+
+def test_blobless_links_use_deletion_fence_and_bounded_project_cleanup(
+    lifecycle: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Critical data safety: links drain without blob I/O and cannot escape project deletion."""
+    service, files, blobs, project = lifecycle
+    fields = {
+        "filename": "link",
+        "content_type": "application/x.omnigent-link",
+        "size": 0,
+        "metadata": {"factory": {"type": "link", "kind": "upload"}},
+        "has_content": False,
+    }
+    saved = [service.register(project, **fields) for _ in range(2)]
+
+    def no_delete(_key: str) -> None:
+        raise AssertionError("Link cleanup must not delete blobs")
+
+    monkeypatch.setattr(blobs, "delete", no_delete)
+    assert not service.drain(project, blobs, max_batches=1, batch_size=1)
+    with pytest.raises(OmnigentError, match="being removed"):
+        service.register(project, **fields)
+    assert service.drain(project, blobs, max_batches=2, batch_size=1)
+    assert all(files.get(item.id) is None for item in saved)

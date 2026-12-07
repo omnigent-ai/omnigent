@@ -20,6 +20,7 @@ import {
   fileReadDenied,
   refreshProjectFileLists,
 } from "./ProjectFiles";
+import { ProjectLinkCreate } from "./ProjectLinks";
 import { ProjectFileViewer } from "./ProjectFileViewer";
 
 /** Include implied parents of file paths and registered empty folders. */
@@ -142,7 +143,12 @@ export function ProjectFilesView({
             </>
           )}
         </h2>
-        {writable && <ProjectFileUpload projectId={projectId} folder={folder} label="Upload" />}
+        {writable && (
+          <>
+            <ProjectFileUpload projectId={projectId} folder={folder} label="Upload" />
+            <ProjectLinkCreate projectId={projectId} folder={folder} />
+          </>
+        )}
         {writable && (
           <Button
             size="sm"

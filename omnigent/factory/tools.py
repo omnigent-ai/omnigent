@@ -34,6 +34,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
 from omnigent.factory.access import FactoryCaller, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
+from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
@@ -192,6 +193,10 @@ class _ArtifactList(_Arguments):
     limit: int = Field(default=files.ATTACHMENT_PAGE_DEFAULT, ge=1, le=files.FILE_PAGE_MAX)
 
 
+class _LinkUpdate(LinkEdit):
+    file_id: str = Id
+
+
 class _FileView(_Arguments):
     file_id: str = Id
     offset: int = Field(
@@ -265,6 +270,15 @@ def _in_thread(action: Callable[..., Any], *names: str, **fixed: Any) -> _Run:
         return await asyncio.to_thread(
             action, call.factory, call.caller, *positional, **values, **fixed
         )
+
+    return run
+
+
+def _fenced_file_write(action: Callable[..., Any], *names: str) -> _Run:
+    write = _in_thread(action, *names)
+
+    async def run(call: _Call, arguments: BaseModel) -> _ToolText:
+        return _ToolText(files.fenced(await write(call, arguments)))
 
     return run
 
@@ -595,6 +609,22 @@ TOOLS: tuple[_Tool, ...] = (
         "page can hold few files while next_cursor goes on." + _SCOPE,
         _ArtifactList,
         _artifact_list,
+    ),
+    _Tool(
+        "link_save",
+        "Save an HTTP or HTTPS link to a document or app as a project artifact (Editor). "
+        "Requires title and link_url; optional description, folder and ticket_id. "
+        "Never fetches the destination. Returns the saved record." + _SCOPE,
+        LinkCreate,
+        _fenced_file_write(files.save_link),
+    ),
+    _Tool(
+        "link_update",
+        "Edit title, link_url and description of an agent-authored saved link (Editor). "
+        "Omitting description clears it. Ticket association and provenance stay unchanged."
+        + _SCOPE,
+        _LinkUpdate,
+        _fenced_file_write(files.update_link, "file_id"),
     ),
     _Tool(
         "file_view",
